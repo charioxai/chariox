@@ -24,12 +24,22 @@ export type CatalogModelOption = {
  */
 export type BackendProviderId = string
 
+/** One sign-in method advertised by the kernel's provider table (`provider_commands`). */
+export type ProviderLoginMethodEntry = {
+  readonly value: string
+  readonly label: string
+  readonly vault_origin?: string
+  readonly only_when_preferred?: boolean
+}
+
 /** One provider as the kernel lists it (its `provider_commands` entry); the web names no provider itself. */
 export type ProviderRegistryEntry = {
   readonly id: string
   readonly display_name: string
   readonly backends: readonly { readonly id: string; readonly label: string }[]
   readonly hosts_third_party_models: boolean
+  readonly login_methods?: readonly ProviderLoginMethodEntry[]
+  readonly reports_usage_meters?: boolean
   /**
    * Absent for authoritative wire metadata from `provider_commands`. Set when derived from a
    * pre-registry kernel snapshot: `"catalog"` matched entries in `provider_catalog.all`, while
@@ -82,11 +92,28 @@ function rebuildProviderIndex(): void {
   thirdPartyBackends = nextThirdParty
 }
 
+function sameLoginMethods(
+  left: readonly ProviderLoginMethodEntry[] | undefined,
+  right: readonly ProviderLoginMethodEntry[] | undefined,
+): boolean {
+  const a = left ?? []
+  const b = right ?? []
+  if (a.length !== b.length) return false
+  return a.every((item, index) =>
+    item.value === b[index]!.value
+    && item.label === b[index]!.label
+    && item.vault_origin === b[index]!.vault_origin
+    && Boolean(item.only_when_preferred) === Boolean(b[index]!.only_when_preferred),
+  )
+}
+
 function sameProviderEntry(left: ProviderRegistryEntry, right: ProviderRegistryEntry): boolean {
   return left.id === right.id
     && left.display_name === right.display_name
     && left.hosts_third_party_models === right.hosts_third_party_models
+    && left.reports_usage_meters === right.reports_usage_meters
     && left.derived === right.derived
+    && sameLoginMethods(left.login_methods, right.login_methods)
     && left.backends.length === right.backends.length
     && left.backends.every((backend, backendIndex) => backend.id === right.backends[backendIndex]!.id && backend.label === right.backends[backendIndex]!.label)
 }
@@ -129,6 +156,14 @@ export function setProviderRegistry(entries: readonly ProviderRegistryEntry[]): 
   for (const entry of entries) {
     const existing = byId.get(entry.id)
     if (existing && shouldKeepExistingEntry(existing, entry)) continue
+    if (existing && existing.derived === undefined && entry.derived === undefined) {
+      byId.set(entry.id, {
+        ...entry,
+        ...(entry.login_methods !== undefined ? {} : existing.login_methods !== undefined ? { login_methods: existing.login_methods } : {}),
+        ...(entry.reports_usage_meters !== undefined ? {} : existing.reports_usage_meters !== undefined ? { reports_usage_meters: existing.reports_usage_meters } : {}),
+      })
+      continue
+    }
     byId.set(entry.id, entry)
   }
   const next = [...byId.values()].sort((left, right) => left.id.localeCompare(right.id))
@@ -182,6 +217,23 @@ function deriveProviderEntry(id: string, catalog: ProviderCatalog | null): Provi
   return { id, display_name: displayName, backends: [{ id, label: displayName }], hosts_third_party_models: false, derived: "fallback" }
 }
 
+function readLoginMethods(raw: unknown): ProviderLoginMethodEntry[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const parsed: ProviderLoginMethodEntry[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue
+    const entry = item as { value?: unknown; label?: unknown; vault_origin?: unknown; only_when_preferred?: unknown }
+    if (typeof entry.value !== "string" || !entry.value || typeof entry.label !== "string" || !entry.label) continue
+    parsed.push({
+      value: entry.value,
+      label: entry.label,
+      ...(typeof entry.vault_origin === "string" && entry.vault_origin ? { vault_origin: entry.vault_origin } : {}),
+      ...(entry.only_when_preferred === true ? { only_when_preferred: true } : {}),
+    })
+  }
+  return parsed.length > 0 ? parsed : undefined
+}
+
 /**
  * The providers in a snapshot's `provider_commands` section, or null when it names none readably.
  * Kernels before the provider-registry wire fields send `{ provider }` entries without `display_name`
@@ -193,18 +245,28 @@ export function readProviderRegistry(section: unknown, catalog?: ProviderCatalog
   const entries: ProviderRegistryEntry[] = []
   let hasRichMetadata = true
   for (const value of values) {
-    const entry = value as { provider?: unknown; display_name?: unknown; backends?: unknown; hosts_third_party_models?: unknown } | null
+    const entry = value as {
+      provider?: unknown
+      display_name?: unknown
+      backends?: unknown
+      hosts_third_party_models?: unknown
+      login_methods?: unknown
+      reports_usage_meters?: unknown
+    } | null
     if (!entry || typeof entry.provider !== "string" || typeof entry.display_name !== "string" || !Array.isArray(entry.backends)) {
       hasRichMetadata = false
       break
     }
     const backends = entry.backends.map((backend) => backend as { id?: unknown; label?: unknown })
     if (!backends.every((backend) => typeof backend.id === "string" && typeof backend.label === "string")) return null
+    const loginMethods = readLoginMethods(entry.login_methods)
     entries.push({
       id: entry.provider,
       display_name: entry.display_name,
       backends: backends as { id: string; label: string }[],
       hosts_third_party_models: entry.hosts_third_party_models === true,
+      ...(loginMethods ? { login_methods: loginMethods } : {}),
+      ...(typeof entry.reports_usage_meters === "boolean" ? { reports_usage_meters: entry.reports_usage_meters } : {}),
     })
   }
   if (hasRichMetadata) return entries
@@ -237,16 +299,27 @@ export function readStoredProviderRegistry(value: unknown): ProviderRegistryEntr
   if (!Array.isArray(value)) return null
   const entries: ProviderRegistryEntry[] = []
   for (const item of value) {
-    const entry = item as { id?: unknown; display_name?: unknown; backends?: unknown; hosts_third_party_models?: unknown; derived?: unknown } | null
+    const entry = item as {
+      id?: unknown
+      display_name?: unknown
+      backends?: unknown
+      hosts_third_party_models?: unknown
+      login_methods?: unknown
+      reports_usage_meters?: unknown
+      derived?: unknown
+    } | null
     if (!entry || typeof entry !== "object" || typeof entry.id !== "string" || typeof entry.display_name !== "string" || !Array.isArray(entry.backends)) return null
     const backends = entry.backends.map((backend) => backend as { id?: unknown; label?: unknown } | null)
     if (!backends.every((backend) => backend && typeof backend === "object" && typeof backend.id === "string" && typeof backend.label === "string")) return null
     const derived = entry.derived === "catalog" || entry.derived === "fallback" ? entry.derived : undefined
+    const loginMethods = readLoginMethods(entry.login_methods)
     entries.push({
       id: entry.id,
       display_name: entry.display_name,
       backends: backends.map((backend) => ({ id: backend!.id as string, label: backend!.label as string })),
       hosts_third_party_models: entry.hosts_third_party_models === true,
+      ...(loginMethods ? { login_methods: loginMethods } : {}),
+      ...(typeof entry.reports_usage_meters === "boolean" ? { reports_usage_meters: entry.reports_usage_meters } : {}),
       ...(derived ? { derived } : {}),
     })
   }
@@ -256,6 +329,16 @@ export function readStoredProviderRegistry(value: unknown): ProviderRegistryEntr
 /** A provider's own name (Claude for claude, claude-p and claude-headless alike), as the kernel names it. */
 export function providerFamilyName(providerId: string): string {
   return entryByIdOrBackend.get(providerId)?.display_name ?? providerId
+}
+
+/** Sign-in methods advertised by the kernel for `providerId`, or empty when the kernel omitted them. */
+export function providerLoginMethods(providerId: string): readonly ProviderLoginMethodEntry[] {
+  return entryByIdOrBackend.get(providerId.trim().toLowerCase())?.login_methods ?? []
+}
+
+/** Whether the kernel's provider entry reports plan/quota usage meters (defaults to `true` when omitted by an older kernel). */
+export function providerReportsUsageMeters(providerId: string): boolean {
+  return entryByIdOrBackend.get(providerId.trim().toLowerCase())?.reports_usage_meters ?? true
 }
 
 /** Where a provider stands in the kernel's list; one the web has not read comes last. */

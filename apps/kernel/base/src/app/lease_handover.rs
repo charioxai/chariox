@@ -7,6 +7,7 @@ use crate::agent::AgentInstance;
 use crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase;
 use crate::execution_lease::{
     ExecutionLease, LeasedAgent, LeasedCompletionReplay, LeasedWorkflowTurnBinding,
+    QueuedLeasedPromptSteer,
 };
 use crate::git_observer::{CompletedGitTurnActionProjection, CompletedTurnSettlementStatus};
 use crate::history::PromptEnding;
@@ -37,6 +38,11 @@ pub struct LeaseHandover {
     // The agent's active and queued remote workflow turns by worker prompt: a provider that goes
     // on across the swap keeps its run id, and its workflow tools reach the home through these.
     workflow_turns: BTreeMap<String, LeasedWorkflowTurnBinding>,
+    // Steers attached to a queued backing prompt while its worker provider run was still Starting:
+    // handed over so their Dispatching receipts settle once the replacement worker dispatches or
+    // drops that queued prompt.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    queued_steers: BTreeMap<String, Vec<QueuedLeasedPromptSteer>>,
     // Its turn held for worker capacity, with the steers it took, at its place in the queue.
     held_turns: Vec<(usize, super::remote_lease::LeasedTurnWaitingForCapacity)>,
     // The agent's provider run, whatever its provider. A Codex or Claude process that goes on
@@ -92,6 +98,18 @@ impl DaemonApp {
                         .filter(|(_, binding)| binding.leased_agent_id == leased_agent.id)
                         .map(|(key, binding)| (key.clone(), binding.clone()))
                         .collect(),
+                    queued_steers: self
+                        .leased_queued_steers
+                        .iter()
+                        .filter_map(|(backing_prompt_id, steers)| {
+                            let matching: Vec<_> = steers
+                                .iter()
+                                .filter(|steer| steer.leased_agent_id == leased_agent.id)
+                                .cloned()
+                                .collect();
+                            (!matching.is_empty()).then(|| (backing_prompt_id.clone(), matching))
+                        })
+                        .collect(),
                     held_turns: self
                         .leased_turns_waiting_for_capacity
                         .iter()
@@ -141,6 +159,17 @@ impl DaemonApp {
             .extend(held_turns.into_iter().map(|(_, held)| held));
     }
 
+    #[cfg(test)]
+    pub(crate) fn restore_handed_over_lease_for_test(
+        &mut self,
+        handover: LeaseHandover,
+    ) -> Result<(), DaemonError> {
+        let held = self.restore_handed_over_lease(handover)?;
+        self.leased_turns_waiting_for_capacity
+            .extend(held.into_iter().map(|(_, held)| held));
+        Ok(())
+    }
+
     fn restore_handed_over_lease(
         &mut self,
         handover: LeaseHandover,
@@ -156,6 +185,7 @@ impl DaemonApp {
             projection_delivery,
             pending_notices,
             workflow_turns,
+            queued_steers,
             held_turns,
             run,
         } = handover;
@@ -170,6 +200,10 @@ impl DaemonApp {
             || workflow_turns
                 .values()
                 .any(|binding| binding.leased_agent_id != leased_agent.id)
+            || queued_steers
+                .values()
+                .flat_map(|steers| steers.iter())
+                .any(|steer| steer.leased_agent_id != leased_agent.id)
             || held_turns
                 .iter()
                 .any(|(_, held)| held.leased_agent_id() != leased_agent.id)
@@ -203,6 +237,7 @@ impl DaemonApp {
                 .insert(leased_agent.id.clone(), caller);
         }
         self.leased_workflow_turns.extend(workflow_turns);
+        self.leased_queued_steers.extend(queued_steers);
         if let Some(delivery) = projection_delivery {
             self.leased_projection_deliveries
                 .insert(leased_agent.id.clone(), delivery);

@@ -4,6 +4,7 @@ import { memo, type RefObject } from "react"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { usePhonePromptHeight } from "./phone-prompt-height.js"
 import { phonePromptStyles } from "./phone-prompt-styles.js"
+export { phonePromptStyles }
 import { PhoneFieldDictation, type PhoneFieldDictationProps } from "./phone-field-dictation.js"
 
 warmHeadStyle("phone-prompt", phonePromptStyles)

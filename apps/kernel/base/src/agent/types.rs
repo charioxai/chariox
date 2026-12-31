@@ -739,6 +739,16 @@ impl AgentInstance {
         })
     }
 
+    pub fn usage_limit_auto_resuming(&self) -> bool {
+        self.usage_limit_stop().is_some_and(|stop| {
+            self.matches_usage_limit_profile(&stop.provider, &stop.account_profile)
+                && matches!(
+                    stop.state,
+                    UsageLimitStopState::Armed { .. } | UsageLimitStopState::Resuming { .. }
+                )
+        })
+    }
+
     pub fn matches_usage_limit_profile(&self, provider: &str, account_profile: &str) -> bool {
         let selected = self.provider_account_profile();
         // The default selector can resolve to a named account when the provider starts.
@@ -1225,6 +1235,18 @@ impl AgentInstance {
 
     pub fn set_usage_limit_stop(&mut self, stop: Option<UsageLimitStop>) {
         self.usage_limit_stop = stop;
+        if self.usage_limit_auto_resuming() && self.state == AgentState::Error {
+            self.state = AgentState::Idle;
+        } else if self.usage_limit_stop().is_some_and(|stop| {
+            self.matches_usage_limit_profile(&stop.provider, &stop.account_profile)
+                && matches!(
+                    stop.state,
+                    UsageLimitStopState::Asking | UsageLimitStopState::Declined
+                )
+        }) && self.state == AgentState::Idle
+        {
+            self.state = AgentState::Error;
+        }
         self.last_activity_at_ms = crate::session::unix_epoch_ms();
     }
 

@@ -221,3 +221,56 @@ test("#456 with Settings open, an agent hears that a removal failed and never th
   assert.equal(started, 3)
   assert.equal(behind, 0, "a removal the open list refused is not started again behind it")
 })
+
+test("row 3046: agent.wait_cancel accepts all:true through shell-ui-host and refuses empty input", async () => {
+  const kernel = {
+    id: "kernel-1" as KernelId,
+    name: "Studio",
+    connectivity: { state: "connected" },
+    heartbeatAt: null,
+    roomList: { state: "ready" },
+    projects: [{
+      id: "proj-1",
+      name: "Work",
+      rooms: [{
+        room: { id: "room-1", title: "Alpha" },
+        agents: [{ id: "agent-1", name: "Main" }],
+      }],
+    }],
+  } as unknown as OutlineKernel
+  const seen: unknown[] = []
+  const state = initialShellState()
+  const roomWin = {
+    id: "win-1",
+    kind: "room",
+    kernel: "kernel-1",
+    roomId: "room-1",
+    title: "Alpha",
+    tabs: [{ id: "tab-1", kind: "room", kernel: "kernel-1", roomId: "room-1", title: "Alpha" }],
+    activeTabId: "tab-1",
+  }
+  const context = {
+    state: {
+      ...state,
+      desks: [{ ...state.desks[0]!, windows: [roomWin] }],
+    },
+    outline: [kernel],
+    currentKernel: kernel,
+    change: () => {},
+    agentPane: async (command: unknown) => {
+      seen.push(command)
+      return { ok: true, detail: { stopped: 3, skipped: 1 } }
+    },
+    root: () => document.body,
+  } as unknown as ShellUiContext
+  const uiHost = makeHost(document.body, context)
+
+  const out = await uiHost.run(call("agent.wait_cancel", { room: "Alpha", all: true }), new AbortController().signal)
+  assert.deepEqual(out, { window: "win-1", stopped: 3, skipped: 1 })
+  assert.deepEqual(seen, [{ kind: "cancelWait", all: true }])
+
+  await assert.rejects(
+    uiHost.run(call("agent.wait_cancel", { room: "Alpha" }), new AbortController().signal),
+    /Provide all: true, wake_id, or both task_id and started_at_ms/,
+  )
+})

@@ -8,6 +8,7 @@ import { useCallback, useRef, useState, type ReactNode } from "react"
 import { applyToMachines, type KernelId, type OutlineKernel } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
 import { useSelectedMachine } from "./selected-machine.js"
+import "./press-styles.js"
 
 export function useApplyToAllMachines({ setting, kernels, appliesOn, apply }: {
   /** What the row sets, in the person's words ("volume"): the action reads "Apply volume to all machines". */

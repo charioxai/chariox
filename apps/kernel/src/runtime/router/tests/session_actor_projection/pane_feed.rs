@@ -94,6 +94,7 @@ impl Pane {
                 interaction_id: interaction_id.into(),
                 choice_id: choice_id.into(),
                 custom_reply: None,
+                username: None,
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::agent::RemoteAgentBinding;
 use crate::agent::{AgentInstance, GridPosition};
@@ -787,6 +789,7 @@ fn room_list_snapshot(
         provider_accounts: Vec::new(),
         git_credentials: Vec::new(),
         assistants: Vec::new(),
+        assistant_default_cleared_at_ms: None,
         schema_version: 11,
         inventory_version: inventory_version.to_string(),
         structural_version: format!("structural-{inventory_version}"),
@@ -1615,6 +1618,22 @@ fn room_list_row_deltas_carry_assistants() {
         room_list_rows_changed_event(one.clone(), Some(&one)).is_none(),
         "nothing changed, nothing sent"
     );
+
+    let mut cleared = none.clone();
+    cleared.structural_version = "inventory-cleared".to_string();
+    cleared.assistant_default_cleared_at_ms = Some(42_000);
+    let Some(KernelEvent::RoomListRowsChanged {
+        assistant_default_cleared_at_ms,
+        ..
+    }) = room_list_rows_changed_event(cleared.clone(), Some(&none))
+    else {
+        panic!("a default clear timestamp change must emit a delta")
+    };
+    assert_eq!(assistant_default_cleared_at_ms, Some(42_000));
+    assert!(
+        room_list_rows_changed_event(cleared.clone(), Some(&cleared)).is_none(),
+        "unchanged clear timestamp emits no delta"
+    );
 }
 
 #[test]
@@ -1659,4 +1678,235 @@ fn a_stopped_writer_is_refused_by_its_own_code_in_the_registered_words() {
 
     let full = map_kernel_error(&DaemonError::StorageFull { volume: None });
     assert_eq!(full.code, "storage_full", "a full disk is another state");
+}
+
+#[test]
+fn room_list_event_projection_tracks_over_100_rooms_without_oversized_baseline_or_false_removals() {
+    let max_event_bytes = crate::transport::perf_budget::budget("event_envelope_bytes");
+    let mut projection = RoomListEventProjection::default();
+    let initial_sessions = (0..120)
+        .map(|index| session_summary(&format!("session-{index:03}"), 1))
+        .collect::<Vec<_>>();
+    let initial = room_list_snapshot("inventory-1", initial_sessions.clone());
+
+    let initial_events = projection.project(initial);
+    assert!(
+        matches!(
+            initial_events.as_slice(),
+            [KernelEvent::RoomListChanged { inventory_version }]
+                if inventory_version == "inventory-1"
+        ),
+        "oversized initial baseline must rely on RoomListChanged + paged snapshot rather than exceeding event_envelope_bytes: {initial_events:?}"
+    );
+
+    // Adding session-120 must emit only session-120 and never report any existing Room as removed.
+    let mut with_added = initial_sessions.clone();
+    with_added.push(session_summary("session-120", 1));
+    let added_events = projection.project(room_list_snapshot("inventory-2", with_added.clone()));
+    assert_eq!(added_events.len(), 1);
+    let encoded_added = serde_json::to_vec(&added_events[0]).unwrap();
+    assert!(
+        encoded_added.len() <= max_event_bytes,
+        "incremental event must fit event budget: {}",
+        encoded_added.len()
+    );
+    match &added_events[0] {
+        KernelEvent::RoomListRowsChanged {
+            sessions,
+            removed_session_ids,
+            sessions_total,
+            ..
+        } => {
+            assert_eq!(
+                sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                vec!["session-120"]
+            );
+            assert!(
+                removed_session_ids.is_empty(),
+                "displaced live Rooms must never appear in removed_session_ids"
+            );
+            assert_eq!(*sessions_total, 121);
+        }
+        other => panic!("expected RoomListRowsChanged, got {other:?}"),
+    }
+
+    // Updating an older Room beyond index 100 and deleting one specific Room emits exact changes.
+    let mut after_edit = with_added;
+    after_edit.retain(|s| s.id != "session-115");
+    after_edit[110] = session_summary("session-110", 2);
+    let edit_events = projection.project(room_list_snapshot("inventory-3", after_edit));
+    assert_eq!(edit_events.len(), 1);
+    match &edit_events[0] {
+        KernelEvent::RoomListRowsChanged {
+            sessions,
+            removed_session_ids,
+            sessions_total,
+            ..
+        } => {
+            assert_eq!(
+                sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                vec!["session-110"]
+            );
+            assert_eq!(removed_session_ids, &vec!["session-115".to_string()]);
+            assert_eq!(*sessions_total, 120);
+        }
+        other => panic!("expected RoomListRowsChanged, got {other:?}"),
+    }
+}
+
+#[test]
+fn room_list_rows_changed_events_chunks_large_live_deltas_within_event_budget() {
+    let max_event_bytes = crate::transport::perf_budget::budget("event_envelope_bytes");
+    let previous = room_list_snapshot(
+        "inventory-a",
+        (0..120)
+            .map(|index| session_summary(&format!("session-{index:03}"), 1))
+            .collect(),
+    );
+    let current = room_list_snapshot(
+        "inventory-b",
+        (0..120)
+            .map(|index| session_summary(&format!("session-{index:03}"), 2))
+            .collect(),
+    );
+
+    let mut projection = RoomListEventProjection::default();
+    let _ = projection.project(previous);
+    let events = projection.project(current);
+    assert!(
+        events.len() > 1,
+        "120 changed Rooms must split across multiple bounded RoomListRowsChanged chunks"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for event in &events {
+        let bytes = serde_json::to_vec(event).unwrap().len();
+        assert!(
+            bytes <= max_event_bytes,
+            "every chunk must fit within event_envelope_bytes ({bytes} > {max_event_bytes})"
+        );
+        match event {
+            KernelEvent::RoomListRowsChanged {
+                inventory_version,
+                sessions,
+                removed_session_ids,
+                sessions_total,
+                ..
+            } => {
+                assert_eq!(inventory_version, "inventory-b");
+                assert_eq!(*sessions_total, 120);
+                assert!(removed_session_ids.is_empty());
+                for session in sessions {
+                    assert!(
+                        seen.insert(session.id.clone()),
+                        "duplicate session in chunk"
+                    );
+                }
+            }
+            other => panic!("expected RoomListRowsChanged chunk, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        120,
+        "every changed Room must appear once across chunks"
+    );
+}
+
+#[test]
+fn room_list_rows_changed_events_falls_back_to_room_list_changed_for_single_oversized_room() {
+    let max_event_bytes = crate::transport::perf_budget::budget("event_envelope_bytes");
+    let mut projection = RoomListEventProjection::default();
+    let baseline = room_list_snapshot("inventory-a", vec![session_summary("session-big", 1)]);
+    let _ = projection.project(baseline);
+
+    let mut oversized = session_summary("session-big", 2);
+    oversized.alias = Some("x".repeat(max_event_bytes + 1024));
+    let next = room_list_snapshot("inventory-b", vec![oversized]);
+    let events = projection.project(next);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [KernelEvent::RoomListChanged { inventory_version }]
+                if inventory_version == "inventory-b"
+        ),
+        "a single row over event_envelope_bytes must fall back to RoomListChanged instead of sending an oversized rows chunk: {events:?}"
+    );
+    let encoded = serde_json::to_vec(&events[0]).unwrap();
+    assert!(encoded.len() <= max_event_bytes);
+}
+
+#[test]
+fn room_list_full_vs_cut_projection_cost_at_90_and_300_rooms() {
+    use std::time::Instant;
+
+    for count in [90usize, 300usize] {
+        let base_sessions = (0..count)
+            .map(|index| session_summary(&format!("session-{index:03}"), 1))
+            .collect::<Vec<_>>();
+        let baseline = room_list_snapshot("inventory-0", base_sessions.clone());
+
+        // Warm both projections on baseline.
+        let mut cut_projection = RoomListEventProjection::default();
+        let cut_base = crate::runtime::room_list_sessions::recent_snapshot(baseline.clone())
+            .expect("cut baseline");
+        let _ = cut_projection.project(cut_base);
+
+        let mut full_projection = RoomListEventProjection::default();
+        let _ = full_projection.project(baseline.clone());
+
+        // Unchanged snapshot must emit nothing (0 events, 0 bytes).
+        assert!(
+            full_projection.project(baseline.clone()).is_empty(),
+            "unchanged snapshot at {count} Rooms must send nothing"
+        );
+
+        let iterations = 50usize;
+        let mut cut_bytes = 0usize;
+        let mut full_bytes = 0usize;
+
+        let cut_start = Instant::now();
+        for step in 1..=iterations {
+            let mut next_sessions = base_sessions.clone();
+            next_sessions[0] = session_summary("session-000", (step + 1) as u64);
+            let next = room_list_snapshot(&format!("inventory-{step}"), next_sessions);
+            let cut = crate::runtime::room_list_sessions::recent_snapshot(next).unwrap();
+            let events = cut_projection.project(cut);
+            for event in &events {
+                cut_bytes += serde_json::to_vec(event).unwrap().len();
+            }
+        }
+        let cut_us = cut_start.elapsed().as_micros() / iterations as u128;
+
+        let full_start = Instant::now();
+        for step in 1..=iterations {
+            let mut next_sessions = base_sessions.clone();
+            next_sessions[0] = session_summary("session-000", (step + 1) as u64);
+            let next = room_list_snapshot(&format!("inventory-{step}"), next_sessions);
+            let events = full_projection.project(next);
+            assert_eq!(events.len(), 1, "single-Room change emits one event");
+            match &events[0] {
+                KernelEvent::RoomListRowsChanged {
+                    sessions,
+                    removed_session_ids,
+                    ..
+                } => {
+                    assert_eq!(
+                        sessions.len(),
+                        1,
+                        "unchanged Rooms must not be sent at {count} Rooms"
+                    );
+                    assert!(removed_session_ids.is_empty());
+                }
+                other => panic!("expected RoomListRowsChanged, got {other:?}"),
+            }
+            full_bytes += serde_json::to_vec(&events[0]).unwrap().len();
+        }
+        let full_us = full_start.elapsed().as_micros() / iterations as u128;
+
+        eprintln!(
+            "row2994_cost rooms={count} cut_us_per_change={cut_us} full_us_per_change={full_us} cut_bytes_per_change={} full_bytes_per_change={}",
+            cut_bytes / iterations,
+            full_bytes / iterations
+        );
+    }
 }

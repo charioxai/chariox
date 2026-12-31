@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Transfer a retained watch and its source binding in the transaction that admits the wait.
 use super::*;
 
@@ -180,15 +182,10 @@ pub fn transfer(
     {
         wait_takeovers::record(tx, &holder.task_id, &own[first_moved..])?;
     }
-    if holder.wait.is_some() {
+    if holder.wait.is_some() || holder.state == ExecutionState::Waiting {
         settled_waits::close(tx, &mut holder, reason)?;
-    } else {
-        if holder.state == ExecutionState::Waiting {
-            holder.state = ExecutionState::Done;
-        }
-        if holder.state != ExecutionState::Cancelled {
-            holder.reason = reason;
-        }
+    } else if holder.state != ExecutionState::Cancelled {
+        holder.reason = reason;
     }
     holder.revision += 1;
     save(tx, &holder)

@@ -12,7 +12,8 @@ export const PASSWORD_CAPTURE_WORLD = '__chariox_password_capture';
 const DEFAULT_TTL_MS = 120_000;
 const MAX_PAYLOAD_BYTES = 32_768;
 const MAX_PASSWORD_BYTES = 16_384;
-const MAX_USERNAME_CHARS = 200;
+const MAX_STORED_USERNAME_CHARS = 512;
+const MAX_DISPLAY_USERNAME_CHARS = 200;
 const MAX_LABEL_CHARS = 160;
 const MAX_PENDING_GLOBAL = 16;
 const MASKED_PLACEHOLDER = /^[\u2022\u25CF\u2219\u00B7*]{4,}$/;
@@ -26,19 +27,32 @@ function siteDisplay(origin) {
   }
 }
 
-function cleanUsername(raw, password) {
+// Private username stored encrypted inside the Vault SiteLogin pair.
+// Kept full up to 512 chars (matching Rust MAX_SITE_LOGIN_USERNAME_CHARS) and never dropped
+// because a short password happens to appear as a substring inside the username.
+function cleanStoredUsername(raw) {
   if (typeof raw !== 'string') return '';
-  const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, MAX_USERNAME_CHARS);
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  if (!cleaned || [...cleaned].length > MAX_STORED_USERNAME_CHARS) return '';
+  return cleaned;
+}
+
+// Display-only username for the owner's in-browser confirmation sentence; never used for storage
+// and never used for `default_prompt` (which stays site-only so plaintext metadata never carries
+// a username or truncated username prefix).
+function cleanDisplayUsername(raw, password) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, MAX_DISPLAY_USERNAME_CHARS);
   if (!cleaned || cleaned === password || cleaned.includes(password)) return '';
   return cleaned;
 }
 
-function formatSavePrompt(origin, username) {
+function formatSavePrompt(origin, displayUsername) {
   const site = siteDisplay(origin);
-  if (username) {
+  if (displayUsername) {
     return {
-      message: `Save password for ${username} on ${site} to Vault?`,
-      default_prompt: `${site} (${username})`.slice(0, MAX_LABEL_CHARS),
+      message: `Save password for ${displayUsername} on ${site} to Vault?`,
+      default_prompt: site.slice(0, MAX_LABEL_CHARS),
     };
   }
   return {
@@ -148,7 +162,8 @@ export class BrowserPasswordCapture {
     if (!validPassword(password)) return;
     // Skip prompting when the submitted password was already filled from Vault in this session.
     if (this.owner.protectedValues?.has(password)) return;
-    const username = cleanUsername(parsed?.username, password);
+    const storedUsername = cleanStoredUsername(parsed?.username);
+    const displayUsername = cleanDisplayUsername(parsed?.username, password);
     const documentId = this.owner.documentIdsByTarget.get(context.target);
     if (typeof documentId !== 'string' || !documentId) return;
 
@@ -160,7 +175,7 @@ export class BrowserPasswordCapture {
     }
 
     const dialogId = randomUUID();
-    const { message, default_prompt } = formatSavePrompt(context.origin, username);
+    const { message, default_prompt } = formatSavePrompt(context.origin, displayUsername);
     const timer = setTimeout(() => {
       this.discard(dialogId);
     }, this.ttlMs);
@@ -171,7 +186,7 @@ export class BrowserPasswordCapture {
       target_id: context.target,
       document_id: documentId,
       origin: context.origin,
-      username,
+      username: storedUsername,
       password,
       default_prompt,
       timer,

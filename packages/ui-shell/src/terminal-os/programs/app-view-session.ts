@@ -20,6 +20,7 @@ import {
 } from "../../user-app-views/native-app-view.js"
 import type { AppViewLoadProgress, AppViewTier } from "@chariox/app-view-host/delivery.mjs"
 import { reportUiError } from "../ui-error.js"
+import { readAppStartFailure, type AppStartFailureAction } from "./app-start-failure.js"
 import {
   advanceInputAttempt,
   canSwapReplacement,
@@ -75,6 +76,7 @@ export interface AppViewSession {
 export type AppViewFailure =
   | { readonly kind: "needs-update"; readonly protocol: number | null }
   | { readonly kind: "app-needs-update" }
+  | { readonly kind: "start-failed"; readonly message: string; readonly action: AppStartFailureAction }
   | { readonly kind: "failed" }
 
 function classifyOpenFailure(error: unknown): AppViewFailure {
@@ -83,6 +85,15 @@ function classifyOpenFailure(error: unknown): AppViewFailure {
   }
   if (error instanceof AppViewAppUpdateRequiredError) {
     return { kind: "app-needs-update" }
+  }
+  const detail = readAppStartFailure(error)
+  if (detail) {
+    if (detail.action === "update-app") return { kind: "app-needs-update" }
+    return {
+      kind: "start-failed",
+      message: detail.message,
+      action: detail.action,
+    }
   }
   return { kind: "failed" }
 }

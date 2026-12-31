@@ -250,6 +250,16 @@ impl ProviderRunActorMailbox {
         run: RuntimeProviderRun,
         ending: super::RunEnding,
     ) {
+        let reply = self.begin_terminate(provider_run_id.clone(), run, ending);
+        self.finish_terminate(&provider_run_id, reply, std::time::Instant::now());
+    }
+
+    pub(in crate::provider) fn begin_terminate(
+        &self,
+        provider_run_id: String,
+        run: RuntimeProviderRun,
+        ending: super::RunEnding,
+    ) -> Option<mpsc::Receiver<()>> {
         self.operation_lanes.forget(&provider_run_id);
         let sender = {
             let mut workers = self
@@ -271,21 +281,7 @@ impl ProviderRunActorMailbox {
         }) {
             Ok(()) => {
                 self.operation_lanes.record_command_enqueued();
-                if let Err(error) = completion_rx.recv_timeout(self.terminate_completion_timeout())
-                {
-                    crate::logging::error_with_fields(
-                        "daemon.provider_run_actor",
-                        "provider run actor terminate command did not complete before cleanup",
-                        serde_json::json!({
-                            "provider_run_id": provider_run_id,
-                            "error": error.to_string(),
-                        }),
-                    );
-                    // The structured runtime owns persistent provider children. If its
-                    // worker cannot acknowledge termination, dropping the runtime slot
-                    // is the final teardown authority and prevents an orphan process.
-                    self.clear_runtime(&provider_run_id);
-                }
+                Some(completion_rx)
             }
             Err(error) => {
                 self.operation_lanes.record_enqueue_rejection();
@@ -299,7 +295,36 @@ impl ProviderRunActorMailbox {
                         "error": error.to_string(),
                     }),
                 );
+                None
             }
+        }
+    }
+
+    pub(in crate::provider) fn finish_terminate(
+        &self,
+        provider_run_id: &str,
+        reply: Option<mpsc::Receiver<()>>,
+        started: std::time::Instant,
+    ) {
+        let Some(completion_rx) = reply else {
+            return;
+        };
+        if let Err(error) = completion_rx.recv_timeout(
+            self.terminate_completion_timeout()
+                .saturating_sub(started.elapsed()),
+        ) {
+            crate::logging::error_with_fields(
+                "daemon.provider_run_actor",
+                "provider run actor terminate command did not complete before cleanup",
+                serde_json::json!({
+                    "provider_run_id": provider_run_id,
+                    "error": error.to_string(),
+                }),
+            );
+            // The structured runtime owns persistent provider children. If its
+            // worker cannot acknowledge termination, dropping the runtime slot
+            // is the final teardown authority and prevents an orphan process.
+            self.clear_runtime(provider_run_id);
         }
     }
 
@@ -657,6 +682,51 @@ mod tests {
             .lock()
             .expect("worker map should not be poisoned")
             .contains_key("run-terminate"));
+    }
+
+    #[test]
+    fn row2879_room_stop_reaches_every_worker_before_waiting_for_the_first() {
+        use crate::provider::{LaunchProviderRequest, ProviderProcessService, RunEnding};
+        let mut service = ProviderProcessService::new();
+        let mailbox = service.run_actor_mailbox();
+        mailbox.wait_for_terminate_like_production_in_tests();
+        let mut lanes = Vec::new();
+        for agent in ["first", "second"] {
+            let run = service
+                .launch_run_detached(
+                    LaunchProviderRequest::new("s", "dev-stub", "stub", "default", "test")
+                        .with_agent_id(agent),
+                )
+                .unwrap();
+            let (sender, lane) = tokio_mpsc::channel(1);
+            mailbox
+                .workers
+                .lock()
+                .unwrap()
+                .insert(run.id().into(), sender);
+            lanes.push(lane);
+        }
+        let closing = std::thread::spawn(move || {
+            service.terminate_session_runs_provider_only("s", RunEnding::Ended)
+        });
+        // Withhold both answers until both stop commands are present.
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while lanes.iter().any(|lane| lane.is_empty()) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let together = lanes.iter().all(|lane| !lane.is_empty());
+        for lane in &mut lanes {
+            if let Ok(ProviderRunActorCommand::Terminate { completion, .. }) = lane.try_recv() {
+                let _ = completion.send(());
+            }
+        }
+        drop(lanes);
+        let outcome = closing.join().unwrap().unwrap();
+        assert_eq!(outcome.runs().len(), 2);
+        assert!(
+            together,
+            "the second worker was blocked behind the first acknowledgement"
+        );
     }
 
     #[test]

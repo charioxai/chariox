@@ -254,7 +254,7 @@ impl TerminalStreamService {
             let recipient_attachment_ids = Vec::from(output.recipient_attachment_ids.as_ref());
             let record = TerminalOutputRecord {
                 record_id: None,
-                sequence: output.sequence,
+                sequence: output.sequence.filter(|&seq| seq > 0),
                 sequence_end: None,
                 sequence_byte_lengths: Vec::new(),
                 timestamp_ms: unix_epoch_ms(),
@@ -393,7 +393,7 @@ impl TerminalStreamService {
     ) -> TerminalOutputRecord {
         let record = TerminalOutputRecord {
             record_id: None,
-            sequence,
+            sequence: sequence.filter(|&seq| seq > 0),
             sequence_end: None,
             sequence_byte_lengths: Vec::new(),
             timestamp_ms: unix_epoch_ms(),
@@ -677,7 +677,7 @@ impl TerminalStreamService {
             message: message.into(),
         };
 
-        self.push_notice_record(record.clone(), history_sequence);
+        self.push_notice_record(record.clone(), history_sequence.filter(|&seq| seq > 0));
         self.refresh_health();
         record
     }

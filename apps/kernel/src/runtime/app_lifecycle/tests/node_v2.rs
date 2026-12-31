@@ -946,3 +946,566 @@ export default handlers;
     control.lifecycle().shutdown_blocking().unwrap();
     let _ = fs::set_permissions(&worker_bin, fs::Permissions::from_mode(0o700));
 }
+
+#[test]
+fn row_2350_store_auto_update_preserves_data_and_rolls_back_failed_migration_leaving_old_version_running(
+) {
+    use base64::Engine as _;
+    use chariox_app_package::v2::{ActionDoes, AgentActionGroup};
+    use chariox_app_package::{Migration, Migrations};
+    use ed25519_dalek::Signer as _;
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    crate::test_support::isolated_env_test!();
+    let scratch = Scratch::new();
+    let (worker_bin, node_bin) = trusted_node_runtime(&scratch.0);
+
+    let signing = SigningKey::from_bytes(&[107u8; 32]);
+    let publisher = TrustedPublisher {
+        publisher_id: "com.example.row2350node".into(),
+        key_id: "node-k1".into(),
+        public_key: signing.verifying_key(),
+    };
+    let pub_b64 =
+        base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+
+    let tools = json!({
+        "tools": [
+            {
+                "name": "add",
+                "description": "Add a note",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["title"],
+                    "additionalProperties": false,
+                    "properties": { "title": { "type": "string" } }
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "required": ["items"],
+                    "additionalProperties": false,
+                    "properties": { "items": { "type": "array", "items": { "type": "string" } } }
+                }
+            },
+            {
+                "name": "list",
+                "description": "List notes",
+                "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} },
+                "outputSchema": {
+                    "type": "object",
+                    "required": ["items"],
+                    "additionalProperties": false,
+                    "properties": { "items": { "type": "array", "items": { "type": "string" } } }
+                }
+            }
+        ]
+    });
+    let index_mjs = r#"
+import registry from 'chariox:app/registry@1.0.0';
+import state from 'chariox:app/state@1.0.0';
+
+export const handlers = {
+  register() {
+    registry.tool('add');
+    registry.tool('list');
+    registry.lifecycle('health_check');
+    registry.lifecycle('startup');
+  },
+  async callTool(name, inputJson) {
+    const input = JSON.parse(inputJson);
+    if (name === 'add') {
+      const existing = await state.get('items');
+      const items = existing ? JSON.parse(existing.value) : [];
+      items.push(input.title);
+      await state.transact({
+        schemaVersion: 0,
+        checks: [{ key: 'items', version: existing ? existing.version : null }],
+        writes: [{ tag: 'put', val: ['items', JSON.stringify(items)] }],
+        occurrences: [],
+        wakes: [],
+      });
+      return JSON.stringify({ items });
+    }
+    if (name === 'list') {
+      const existing = await state.get('items');
+      const items = existing ? JSON.parse(existing.value) : [];
+      return JSON.stringify({ items });
+    }
+    throw { code: 'HANDLER_NOT_FOUND', message: name };
+  },
+  async deliverEvent() { return 'null'; },
+  async lifecycle(event) {
+    if (event === 'health_check') return JSON.stringify({ status: 'ok' });
+    if (event === 'startup') return JSON.stringify({ started: true });
+    return null;
+  },
+  async deliverWake() {},
+};
+export default handlers;
+"#;
+    let failing_migration_mjs = r#"
+export async function migrate(_from, to, { state }) {
+  const existing = await state.get('items');
+  await state.transact({
+    schemaVersion: to,
+    checks: [{ key: 'items', version: existing ? existing.version : null }],
+    writes: [
+      { tag: 'put', val: ['items', JSON.stringify(['corrupted-by-v11'])] },
+      { tag: 'put', val: ['partial_write', JSON.stringify(true)] },
+    ],
+    occurrences: [],
+    wakes: [],
+  });
+  // Brief pause after committing so the test witness can observe the real SQLite write before
+  // the migration throws and triggers snapshot rollback.
+  await new Promise(resolve => setTimeout(resolve, 250));
+  throw { code: 'NOTES_BAD_MIGRATION', message: 'failed after mutating state' };
+}
+"#;
+
+    let pack_version = |version: &str, with_failing_migration: bool| -> Vec<u8> {
+        let migrations = with_failing_migration.then(|| Migrations {
+            directory: "migrations".into(),
+            target_version: 1,
+            steps: vec![Migration {
+                from: 0,
+                to: 1,
+                entry: "migrations/0-to-1.mjs".into(),
+            }],
+        });
+        let manifest = ManifestV2 {
+            schema: "chariox.app.v2".into(),
+            app_id: "com.example.row2350node.notes".into(),
+            version: version.into(),
+            display_name: Some("Row 2350 Notes".into()),
+            icon: None,
+            publisher: Publisher {
+                id: publisher.publisher_id.clone(),
+                key_id: publisher.key_id.clone(),
+                name: "Row 2350 Node Publisher".into(),
+            },
+            app_contract_version: chariox_app_package::v2::APP_CONTRACT_VERSION_V2,
+            resource_policy: "chariox.app.resources.v1".into(),
+            world: None,
+            broker_contract: Some("1.1.0".into()),
+            required_features: vec![RequiredFeature::NodeV8],
+            runtime: RuntimeV2::Node {
+                entry: "runtime/index.mjs".into(),
+            },
+            build: Build {
+                language: "javascript".into(),
+                toolchain: "node-lts@24".into(),
+                sdk_version: "0.1.0".into(),
+            },
+            ui: Some(Ui {
+                entry: "ui/index.html".into(),
+                agent_panel: None,
+                links: Default::default(),
+                window_mode: Default::default(),
+            }),
+            tools: Some("schemas/tools.json".into()),
+            events: None,
+            actions: None,
+            ui_actions: None,
+            agent_actions: vec![AgentActionGroup {
+                id: "all".into(),
+                name: "Use Notes".into(),
+                does: ActionDoes::Change,
+                labels: Default::default(),
+                per: Vec::new(),
+                actions: vec!["add".into(), "list".into()],
+            }],
+            capabilities: Capabilities::default(),
+            migrations,
+            idempotent_tools: vec!["list".into()],
+        };
+        let mut files = BTreeMap::from([
+            ("runtime/index.mjs".into(), index_mjs.as_bytes().to_vec()),
+            (
+                "ui/index.html".into(),
+                b"<!doctype html><main>Row 2350 Notes</main>".to_vec(),
+            ),
+            (
+                "schemas/tools.json".into(),
+                serde_json::to_vec(&tools).unwrap(),
+            ),
+        ]);
+        if with_failing_migration {
+            files.insert(
+                "migrations/0-to-1.mjs".into(),
+                failing_migration_mjs.as_bytes().to_vec(),
+            );
+        }
+        chariox_app_package::v2::pack(&manifest, &files, &signing, &[], &PackageLimits::default())
+            .expect("pack node v2 auto-update fixture")
+    };
+
+    let v1_pkg = pack_version("1.0.0", false);
+    let v11_bad_pkg = pack_version("1.1.0", true);
+    let v12_ok_pkg = pack_version("1.2.0", false);
+
+    let make_catalog = |version: &str, pkg: &[u8]| -> (Vec<u8>, String, Vec<u8>) {
+        let now_ms = crate::session::unix_epoch_ms();
+        let sha = format!("sha256:{:x}", Sha256::digest(pkg));
+        let catalog = serde_json::to_vec(&json!({
+            "schema": "chariox.store.catalog.v1",
+            "generated_at_ms": now_ms.saturating_sub(1_000),
+            "expires_at_ms": now_ms.saturating_add(3_600_000),
+            "publisher": {
+                "id": publisher.publisher_id,
+                "name": "Row 2350 Node Publisher",
+                "key_id": publisher.key_id
+            },
+            "apps": [{
+                "app_id": "com.example.row2350node.notes",
+                "display_name": "Row 2350 Notes",
+                "summary": "Notes",
+                "description": "Notes",
+                "category": "Productivity",
+                "version": version,
+                "publisher": {
+                    "id": publisher.publisher_id,
+                    "name": "Row 2350 Node Publisher",
+                    "key_id": publisher.key_id
+                },
+                "min_kernel_protocol": 1,
+                "required_features": ["node_v8"],
+                "runtime_engine": "node",
+                "package_url": format!("/v1/packages/com.example.row2350node.notes/{version}/notes.chariox-app"),
+                "package_sha256": sha,
+                "package_bytes": pkg.len() as u64
+            }]
+        }))
+        .unwrap();
+        let sig =
+            base64::engine::general_purpose::STANDARD.encode(signing.sign(&catalog).to_bytes());
+        (catalog, sig, pkg.to_vec())
+    };
+
+    let served = Arc::new(Mutex::new(make_catalog("1.0.0", &v1_pkg)));
+    let served_srv = Arc::clone(&served);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let line = req.lines().next().unwrap_or("");
+            let (catalog, sig, pkg) = served_srv.lock().unwrap().clone();
+            if line.starts_with("GET /v1/catalog.json") {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    catalog.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&catalog);
+            } else if line.starts_with("GET /v1/catalog.sig") {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    sig.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(sig.as_bytes());
+            } else if line.starts_with("GET /v1/packages/") {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    pkg.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&pkg);
+            }
+        }
+    });
+
+    let mut config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(scratch.0.join("history"));
+    config.user_config.state.path = Some(scratch.0.join("kernel.sqlite").display().to_string());
+    config.user_config.history.operational.path =
+        Some(scratch.0.join("operational.sqlite").display().to_string());
+    config.user_config.artifacts.operational.root =
+        Some(scratch.0.join("artifacts").display().to_string());
+    config.user_config.artifacts.operational.index_path = Some(
+        scratch
+            .0
+            .join("artifact-index.sqlite")
+            .display()
+            .to_string(),
+    );
+    config.user_config.store = crate::config::UserStoreConfig {
+        url: Some(format!("http://{addr}")),
+        publisher_id: Some(publisher.publisher_id.clone()),
+        key_id: Some(publisher.key_id.clone()),
+        public_key_base64: Some(pub_b64),
+    };
+
+    let rt = runtime();
+    let app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
+    let cfg_store = app.config_projection_store();
+    let sessions = app.session_state_store();
+    let agents = app.agents().clone();
+    let attachments = app.attachments().clone();
+    let providers = app.providers().clone();
+    let tracking = app.provider_process_tracking_store();
+    let slices = app.slices();
+    let projection = app.session_state_projection_store();
+    let runs = app.provider_run_projection_store();
+    let history = app.operational_history_store();
+    let durable = app.durable_state_store();
+    let prompts = app.prompt_state_owner();
+    let turns = app.active_turn_store();
+    let activity = app.prompt_activity_store();
+    let claims = app.prompt_workspace_claim_store();
+    let outputs = app.structured_output_record_store();
+    let terminal = app.terminal_stream_store();
+    let workflow = app.workflow_design_event_store();
+    let meta = app.metaagent_event_store();
+    let workspace = app.workspace_coordinator();
+    let state = crate::runtime::state::KernelRuntimeState::new_with_owned_state(
+        Arc::new(tokio::sync::Mutex::new(app)),
+        cfg_store,
+        sessions,
+        agents,
+        attachments,
+        providers,
+        tracking,
+        slices,
+        projection,
+        runs,
+        history,
+        durable,
+        prompts,
+        turns,
+        activity,
+        claims,
+        outputs,
+        terminal,
+        workflow,
+        meta,
+        workspace,
+    );
+    crate::runtime::store::clear_catalog_cache_for_test();
+    let control = state.app_control().clone();
+    control.fixture_node_runtime(worker_bin.clone(), node_bin);
+    let store = state.durable_state_store().clone();
+    let owner = state.kernel_owner_user_id();
+
+    // 1. Install v1.0.0 through the real Store install path.
+    let install_req =
+        crate::local::LocalDaemonRequest::Store(crate::local::StoreRequest::Install {
+            app_id: "com.example.row2350node.notes".into(),
+            version: Some("1.0.0".into()),
+            request_id: "r2350-node-v1".into(),
+            session_id: None,
+        });
+    let mut install_cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "r2350-v1",
+        None,
+        None,
+        &install_req,
+    );
+    install_cmd.caller.user_id = Some(owner.clone());
+    let crate::local::LocalDaemonRequest::Store(ref inner) = install_req else {
+        unreachable!();
+    };
+    rt.block_on(async {
+        crate::runtime::store::execute(&config, &state, &install_cmd, inner)
+            .await
+            .expect("Store v1.0.0 install accepted");
+        let limit = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            control.installs().pump(&state).await;
+            if let Ok(op) = store.first_app_install_status(&owner, "r2350-node-v1") {
+                assert_ne!(
+                    op.phase,
+                    InstallPhase::Failed,
+                    "v1.0.0 install failed: {:?}",
+                    op.failure
+                );
+                if op.phase == InstallPhase::Committed {
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < limit, "v1.0.0 never committed");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+    let id = store
+        .first_app_install_status(&owner, "r2350-node-v1")
+        .unwrap()
+        .token
+        .installation_id;
+    wait(|| control.active_app_lease(&owner, &id).is_some());
+
+    // Write real user data in v1.0.0.
+    let call_tool = |local: &str, args: serde_json::Value, op_id: &str| -> serde_json::Value {
+        wait(|| control.active_app_lease(&owner, &id).is_some());
+        let lease = control.active_app_lease(&owner, &id).unwrap();
+        let full_name = lease
+            .catalog()
+            .app_catalog()
+            .tools()
+            .find(|spec| spec.local_name == local)
+            .unwrap()
+            .name
+            .clone();
+        let resp = store
+            .enqueue_app_tool(
+                lease.reserve_call(Duration::from_secs(10)).unwrap(),
+                &full_name,
+                args,
+                CallerContext {
+                    actor: Actor::Agent("agent-1".into()),
+                    room_id: Some("room-1".into()),
+                    operation_id: op_id.into(),
+                    task_id: None,
+                    turn_id: None,
+                },
+                AppOperationBudget::from_supervisor(|| false),
+            )
+            .unwrap();
+        store
+            .accept_app_tool_reply(rt.block_on(resp.receive()).unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        call_tool("add", json!({ "title": "keep-me" }), "r2350-add"),
+        json!({ "items": ["keep-me"] })
+    );
+    assert_eq!(
+        call_tool("list", json!({}), "r2350-list-before"),
+        json!({ "items": ["keep-me"] })
+    );
+
+    // 2. Phase A: publish v1.1.0 whose migration mutates data BEFORE failing!
+    // Poll SQLite from a witness thread while v1.1.0 runs so we prove `partial_write` actually
+    // committed via `state.transact` before the failure rolled it back.
+    *served.lock().unwrap() = make_catalog("1.1.0", &v11_bad_pkg);
+    crate::runtime::store::clear_catalog_cache_for_test();
+    let witness_stop = Arc::new(AtomicBool::new(false));
+    let saw_partial_write = Arc::new(AtomicBool::new(false));
+    let witness_stop_bg = Arc::clone(&witness_stop);
+    let saw_partial_bg = Arc::clone(&saw_partial_write);
+    let witness_path = store.path().to_path_buf();
+    let witness_thread = std::thread::spawn(move || {
+        use rusqlite::OptionalExtension;
+        while !witness_stop_bg.load(Ordering::Acquire) {
+            if let Ok(conn) = rusqlite::Connection::open(&witness_path) {
+                let _ = conn.busy_timeout(Duration::from_millis(50));
+                let val: Option<String> = conn
+                    .query_row(
+                        "SELECT value_json FROM app_state_values WHERE key='partial_write'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                if val.as_deref() == Some("true") {
+                    saw_partial_bg.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    rt.block_on(crate::runtime::store::auto_update_store_apps(
+        &config, &state, &owner, true,
+    ));
+    witness_stop.store(true, Ordering::Release);
+    let _ = witness_thread.join();
+    assert!(
+        saw_partial_write.load(Ordering::Acquire),
+        "test witness must observe partial_write committed in SQLite before rollback"
+    );
+
+    // Old v1.0.0 stays active, snapshot rolled back partial writes, old worker runs & reads data!
+    let inst_after_fail = store.get_app_installation(&owner, &id).unwrap();
+    assert_eq!(inst_after_fail.generation, 1);
+    assert_eq!(inst_after_fail.pending_generation, None);
+    assert!(!inst_after_fail.admission_paused);
+    assert_eq!(
+        inst_after_fail.active.as_ref().unwrap().release.version,
+        "1.0.0"
+    );
+    assert_eq!(
+        inst_after_fail
+            .active
+            .as_ref()
+            .unwrap()
+            .release
+            .schema_version,
+        0
+    );
+
+    let progress_after_fail = control.store_installs().read(&store, &owner);
+    let failed_entry = progress_after_fail
+        .iter()
+        .rev()
+        .find(|entry| entry.app_id == "com.example.row2350node.notes")
+        .expect("failed auto-update must remain readable in StoreInstalls");
+    assert_eq!(failed_entry.step, crate::local::StoreInstallStep::Failed);
+    assert_eq!(
+        failed_entry.failure.as_deref(),
+        Some("app_lifecycle_registration")
+    );
+    assert_eq!(
+        call_tool("list", json!({}), "r2350-list-after-fail"),
+        json!({ "items": ["keep-me"] }),
+        "old v1.0.0 must stay running and read its exact pre-update data after failed migration rollback"
+    );
+    assert_eq!(
+        local_update::state_value(&store, "partial_write"),
+        None,
+        "partial write from failed migration must be rolled back"
+    );
+
+    // 3. Phase B: publish good v1.2.0 -> auto-update commits silently and preserves exact data!
+    *served.lock().unwrap() = make_catalog("1.2.0", &v12_ok_pkg);
+    crate::runtime::store::clear_catalog_cache_for_test();
+    rt.block_on(crate::runtime::store::auto_update_store_apps(
+        &config, &state, &owner, true,
+    ));
+    let inst_after_ok = store.get_app_installation(&owner, &id).unwrap();
+    assert!(
+        inst_after_ok.generation > inst_after_fail.generation,
+        "committed update must advance generation beyond failed attempt"
+    );
+    assert_eq!(
+        inst_after_ok.active.as_ref().unwrap().release.version,
+        "1.2.0"
+    );
+    assert_eq!(
+        call_tool("list", json!({}), "r2350-list-after-ok"),
+        json!({ "items": ["keep-me"] }),
+        "data must be identical before and after automatic Store update"
+    );
+    let progress_after_ok = control.store_installs().read(&store, &owner);
+    assert!(
+        !progress_after_ok
+            .iter()
+            .any(|entry| entry.app_id == "com.example.row2350node.notes"
+                && entry.step == crate::local::StoreInstallStep::Failed),
+        "old failed auto-update must clear once the newer release commits"
+    );
+    assert!(
+        store.app_agent_permissions(&owner, &id).unwrap().is_empty(),
+        "real automatic Store update must never auto-grant agent permissions"
+    );
+
+    control.lifecycle().stop_blocking(&owner, &id).unwrap();
+    control.lifecycle().shutdown_blocking().unwrap();
+    stop.store(true, Ordering::Release);
+    let _ = server.join();
+    let _ = fs::set_permissions(&worker_bin, fs::Permissions::from_mode(0o700));
+}

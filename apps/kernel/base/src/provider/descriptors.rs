@@ -83,6 +83,17 @@ impl LeaseAccountHandoff {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderLoginMethod {
+    pub value: &'static str,
+    pub label: &'static str,
+    /// When set, the sign-in method accepts an owner Vault entry bound to this origin.
+    pub vault_origin: Option<&'static str>,
+    /// Offered only when the machine explicitly names a preferred login method; omitted from the
+    /// default picker when no preference is reported.
+    pub only_when_preferred: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ProviderBackend {
     pub id: &'static str,
@@ -102,6 +113,11 @@ pub struct ProviderDescriptor {
     /// Whether the provider's own catalog lists other vendors' models (OpenCode does):
     /// every catalog id that no provider claims belongs to it.
     pub hosts_third_party_models: bool,
+    /// Enrollment methods this provider's adapter can run, in default order.
+    pub login_methods: &'static [ProviderLoginMethod],
+    /// Whether this provider reports plan/quota usage meters (`false` shows "Login saved" once
+    /// authenticated instead of waiting for usage meter readings).
+    pub reports_usage_meters: bool,
     /// Non-retrying lookup of this provider's installed CLI binary on disk.
     pub peek_executable: fn() -> Option<std::path::PathBuf>,
     /// Environment variable keys that select this provider's account root directories.
@@ -160,6 +176,21 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
             },
         ],
         hosts_third_party_models: false,
+        login_methods: &[
+            ProviderLoginMethod {
+                value: "terminal",
+                label: "Claude subscription",
+                vault_origin: None,
+                only_when_preferred: false,
+            },
+            ProviderLoginMethod {
+                value: "setup_token",
+                label: "Claude setup token (1 year)",
+                vault_origin: None,
+                only_when_preferred: true,
+            },
+        ],
+        reports_usage_meters: true,
         peek_executable: super::claude::peek_claude_executable,
         account_root_env_keys: &["CLAUDE_CONFIG_DIR"],
         invalidate_account_cache: super::invalidate_claude_account_catalog,
@@ -195,6 +226,13 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
             label: "Codex",
         }],
         hosts_third_party_models: false,
+        login_methods: &[ProviderLoginMethod {
+            value: "device_code",
+            label: "ChatGPT subscription",
+            vault_origin: None,
+            only_when_preferred: false,
+        }],
+        reports_usage_meters: true,
         peek_executable: super::codex::peek_codex_executable,
         account_root_env_keys: &["CODEX_HOME"],
         invalidate_account_cache: super::invalidate_codex_account_endpoint,
@@ -230,6 +268,27 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
             label: "OpenCode",
         }],
         hosts_third_party_models: true,
+        login_methods: &[
+            ProviderLoginMethod {
+                value: "opencode_go_api_key",
+                label: "OpenCode Go",
+                vault_origin: Some("https://opencode.ai"),
+                only_when_preferred: false,
+            },
+            ProviderLoginMethod {
+                value: "opencode_zen_api_key",
+                label: "OpenCode Zen",
+                vault_origin: Some("https://opencode.ai"),
+                only_when_preferred: false,
+            },
+            ProviderLoginMethod {
+                value: "terminal",
+                label: "Other OpenCode provider",
+                vault_origin: None,
+                only_when_preferred: false,
+            },
+        ],
+        reports_usage_meters: false,
         peek_executable: super::opencode::peek_opencode_executable,
         account_root_env_keys: &[
             "OPENCODE_CONFIG_DIR",
@@ -271,6 +330,13 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
             label: "Antigravity",
         }],
         hosts_third_party_models: false,
+        login_methods: &[ProviderLoginMethod {
+            value: "terminal",
+            label: "Google Antigravity sign-in",
+            vault_origin: None,
+            only_when_preferred: false,
+        }],
+        reports_usage_meters: false,
         peek_executable: super::antigravity::peek_antigravity_executable,
         account_root_env_keys: &[super::ANTIGRAVITY_GEMINI_DIR_ENV, "GEMINI_HOME"],
         invalidate_account_cache: super::invalidate_antigravity_account_catalog,
@@ -502,6 +568,21 @@ mod tests {
                 },
             ],
             hosts_third_party_models: false,
+            login_methods: &[
+                ProviderLoginMethod {
+                    value: "fifth_api_key",
+                    label: "Fifth API key",
+                    vault_origin: Some("https://fifth.example"),
+                    only_when_preferred: false,
+                },
+                ProviderLoginMethod {
+                    value: "fifth_token",
+                    label: "Fifth token",
+                    vault_origin: None,
+                    only_when_preferred: true,
+                },
+            ],
+            reports_usage_meters: false,
             peek_executable: || None,
             account_root_env_keys: &[],
             invalidate_account_cache: |_, _| {},
@@ -565,6 +646,16 @@ mod tests {
         assert_eq!(entry.backends.len(), 2);
         assert_eq!(entry.backends[0].id, "dev-fifth");
         assert_eq!(entry.backends[1].id, "dev-fifth-cli");
+        assert_eq!(entry.login_methods.len(), 2);
+        assert_eq!(entry.login_methods[0].value, "fifth_api_key");
+        assert_eq!(
+            entry.login_methods[0].vault_origin.as_deref(),
+            Some("https://fifth.example")
+        );
+        assert!(!entry.login_methods[0].only_when_preferred);
+        assert_eq!(entry.login_methods[1].value, "fifth_token");
+        assert!(entry.login_methods[1].only_when_preferred);
+        assert!(!entry.reports_usage_meters);
 
         let advertised = registry.advertised_provider_ids_from(&with_fifth);
         assert!(advertised.iter().any(|id| id == "dev-fifth"));

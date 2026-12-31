@@ -9,6 +9,7 @@ import { Icon } from "./icon.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { submenuParents, useChoiceMenu } from "./use-choice-menu.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
+import "./press-styles.js"
 
 function matchesQuery(choice: ProviderModelChoice, tokens: readonly string[]): boolean {
   return tokens.every(token => choice.searchText.includes(token))

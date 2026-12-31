@@ -4,8 +4,9 @@ import type { AgentRef } from "../prompt-target.js"
 import type { KernelConnectivity } from "../navigator/kernels-store.js"
 import type { RelayTokenIssuer } from "../platform/kernel-link.js"
 import { savingStopped, savingStoppedForGuest } from "../failure/saving-stopped.js"
+import { isPromptTooLargeError } from "../failure/plain-kernel-failure.js"
 
-/** Why a request to an agent did not go through: the kernel said no, the kernel cannot be reached, the sign-in or pairing behind the connection ended, the kernel is too old for this client, or the browser could not keep the copy a send is recovered from. */
+/** Why a request to an agent did not go through: the kernel said no, the kernel cannot be reached, the sign-in or pairing behind the connection ended, the kernel is too old for this client, the browser could not keep the copy a send is recovered from, or the attached files exceeded the request size limit. */
 export type PromptFailureCause =
   | { readonly kind: "refused"; readonly reason: string }
   /** Row 2135: the machine can no longer save, so it takes nothing new; its notice in the Notification center says what to do, to its owner and not to a guest. */
@@ -14,6 +15,7 @@ export type PromptFailureCause =
   | { readonly kind: "signed-out"; readonly issuer: RelayTokenIssuer }
   | { readonly kind: "needs-update" }
   | { readonly kind: "unsaved" }
+  | { readonly kind: "too-large" }
 
 /** What a person's request to one agent (a prompt they sent, a Stop they pressed) ran into, shown in that agent's pane until it no longer applies. */
 export interface PromptFailure {
@@ -29,6 +31,7 @@ export interface PromptFailureText { readonly what: string; readonly todo: strin
 
 /** The cause as the kernel's connection shows it now; a connected kernel that failed a request refused it. */
 export function promptFailureCause(connectivity: KernelConnectivity | undefined, error: unknown): PromptFailureCause {
+  if (isPromptTooLargeError(error)) return { kind: "too-large" }
   if (savingStopped(error)) return { kind: "saving-stopped", ...(savingStoppedForGuest(error) ? { guest: true } : {}) }
   switch (connectivity?.state) {
     case "offline": case "unknown": case "connecting": case "reconnecting": case "unreachable": return { kind: "offline" }

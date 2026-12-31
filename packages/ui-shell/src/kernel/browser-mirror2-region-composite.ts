@@ -10,9 +10,54 @@ export const translation = (transform: string): boolean => {
   const m = new DOMMatrixReadOnly(transform)
   return m.is2D && m.a === 1 && m.b === 0 && m.c === 0 && m.d === 1
 }
-const hasMask = (value: string | undefined): boolean => Boolean(value && !/^(?:none(?:\s*,\s*none)*)$/i.test(value.trim()))
+type MaskStyleDeclaration = CSSStyleDeclaration & {
+  webkitMaskImage?: string
+  webkitMaskComposite?: string
+  webkitMaskSize?: string
+  webkitMaskRepeat?: string
+  webkitMaskPosition?: string
+  webkitMaskClip?: string
+  webkitMaskOrigin?: string
+}
+
+// Keep identical to `hasEffectiveMask` in apps/kernel/slice-linux-docker/docker/kernel-browser-mirror2-observer.mjs;
+// packages/ui-shell/src/kernel/browser-mirror2-region-mask.test.ts enforces parity across one shared case table.
+export function hasEffectiveMask(style: MaskStyleDeclaration): boolean {
+  const img = style.maskImage, wImg = style.webkitMaskImage
+  if ((!img || img === 'none') && (!wImg || wImg === 'none')) return false
+  const isNone = (v: string | undefined): boolean => !v || /^(?:none(?:\s*,\s*none)*)$/i.test(v.trim())
+  if (isNone(img) && isNone(wImg)) return false
+  const all = (v: string | undefined, re: RegExp): boolean => !v || v.split(',').every(p => re.test(p.trim()))
+  if (!all(style.maskMode, /^(?:alpha|match-source)$/i)
+    || !all(style.maskComposite, /^add$/i) || !all(style.webkitMaskComposite, /^(?:add|source-over)$/i)
+    || !all(style.maskSize, /^auto$/i) || !all(style.webkitMaskSize, /^auto$/i)
+    || !all(style.maskRepeat, /^repeat$/i) || !all(style.webkitMaskRepeat, /^repeat$/i)
+    || !all(style.maskPosition, /^0% 0%$/) || !all(style.webkitMaskPosition, /^0% 0%$/)
+    || !all(style.maskClip, /^border-box$/i) || !all(style.webkitMaskClip, /^border-box$/i)
+    || !all(style.maskOrigin, /^border-box$/i) || !all(style.webkitMaskOrigin, /^border-box$/i)) return true
+  const splitTop = (s: string): string[] | null => {
+    const out: string[] = []; let d = 0, p = 0
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '(') d++; else if (s[i] === ')' && --d < 0) return null
+      else if (s[i] === ',' && d === 0) { out.push(s.slice(p, i).trim()); p = i + 1 }
+    }
+    return d === 0 ? (out.push(s.slice(p).trim()), out) : null
+  }
+  const RGB = /^rgb\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)(?:\s+(?:0|-?(?:\d+\.?\d*|\.\d+)(?:%|px|deg|rad|grad|turn))){0,2}$/
+  const PRE = /^(?:to|top|bottom|left|right|center|at|from|circle|ellipse|closest-side|farthest-side|closest-corner|farthest-corner|contain|cover|0|-?(?:\d+\.?\d*|\.\d+)(?:%|px|deg|rad|grad|turn))$/i
+  const opaqueGrad = (raw: string): boolean => {
+    const layers = splitTop(raw.trim())
+    return Boolean(layers?.length) && layers!.every(s => {
+      const m = /^(?:(?:-webkit-)?(?:repeating-)?(?:linear|radial)|(?:repeating-)?conic)-gradient\((.+)\)$/i.exec(s)
+      const args = m && splitTop(m[1]); let stops = 0
+      return Boolean(args) && args!.every((a, i) => RGB.test(a) ? ++stops : i === 0 && a.split(/\s+/).every(t => PRE.test(t))) && stops >= 2
+    })
+  }
+  return (!isNone(img) && !opaqueGrad(img!)) || (!isNone(wImg) && !opaqueGrad(wImg!))
+}
+
 const compositing = (style: CSSStyleDeclaration, filter: string): boolean =>
-  filter !== 'none' || !translation(style.transform) || style.rotate !== 'none' || style.scale !== 'none' || Number(style.opacity) < 1 || style.mixBlendMode !== 'normal' || hasMask(style.maskImage) || hasMask((style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage)
+  filter !== 'none' || !translation(style.transform) || style.rotate !== 'none' || style.scale !== 'none' || Number(style.opacity) < 1 || style.mixBlendMode !== 'normal' || hasEffectiveMask(style as MaskStyleDeclaration)
 
 // The filter a live surface puts on a `<video>` in the page to take the page's layers out of its picture
 // (browser-mirror2-region-layers.ts), and who put it there. It is a standing animation, not an inline style: the page's own

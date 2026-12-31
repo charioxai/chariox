@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { u32Constant } from '../lib/rust-wire-shapes.mjs'
-import { HASH_PINS_PATH, hashPinsProblem } from '../lib/protocol-hash-pins.mjs'
+import { CLIENT_WIRE_MANIFEST_PATH, HASH_PINS_PATH, clientWireManifestProblem, hashPinsProblem } from '../lib/protocol-hash-pins.mjs'
 import { rustCode } from '../lib/rust-production-source.mjs'
 
 // Protocol changes: a protocol bump re-pins the snapshot hashes in the protocol tests, with one command.
@@ -67,13 +67,17 @@ export default {
   name: 'protocol-hashes-rehashed',
   ratchet: 'diff',
   rule: 'AGENTS.md "Protocol changes": a bump updates the snapshot and hash tests',
-  rootFix: 'run pnpm protocol:rehash (through cargo-slot.sh like any cargo job) and commit the rewritten tests and fixtures/protocol-hash-pins.json (and declare every protocol_shapes/*.rs file in mod.rs)',
+  rootFix: 'run pnpm protocol:rehash (through cargo-slot.sh like any cargo job) and commit the rewritten tests and fixtures/protocol-hash-pins.json (declare every protocol_shapes/*.rs file in mod.rs, and renew apps/kernel/tests/client-wire/manifest.json with CHARIOX_UPDATE_CLIENT_WIRE=1 cargo test --locked -p chariox-kernel --test client_wire)',
   scan(ctx) {
     const [local, relayPeer] = [LOCAL, RELAY_PEER].map(spec => readConstant(ctx, spec))
     if (local === null || relayPeer === null) return []
     const findings = []
     const problem = hashPinsProblem(ctx.read(HASH_PINS_PATH), local, relayPeer)
     if (problem) findings.push({ file: HASH_PINS_PATH, line: 1, what: problem })
+    if (ctx.read('apps/kernel/tests/client_wire.rs') !== null || ctx.read(CLIENT_WIRE_MANIFEST_PATH) !== null) {
+      const clientWireProblem = clientWireManifestProblem(ctx.read(CLIENT_WIRE_MANIFEST_PATH), local)
+      if (clientWireProblem) findings.push({ file: CLIENT_WIRE_MANIFEST_PATH, line: 1, what: clientWireProblem })
+    }
     findings.push(...unnamedProtocolShapeFiles(ctx))
     return findings
   },

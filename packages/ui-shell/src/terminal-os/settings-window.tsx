@@ -32,7 +32,7 @@ import { openedSurface } from "./lazy-surfaces.js"
 import { LoadingMark } from "./loading-mark.js"
 import { TileBadge } from "./dock.js"
 import type { AccountsServices } from "./settings-accounts.js"
-import type { KernelSetup } from "./kernel-setup.js"
+import type { KernelSetup } from "./data/kernel-setup.js"
 import { useHolders } from "./data/use-resource.js"
 import type { UninstallAppRequest } from "./settings-apps.js"
 import type { SettingsPrograms } from "./settings-kernel-programs.js"
@@ -48,6 +48,8 @@ import { OptionChooser } from "./option-chooser.js"
 import type { ComponentUpdates } from "./data/use-component-updates.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
 import { ProviderAccountsModel } from "@chariox/terminal-domain/dist/provider-accounts/model.js"
+import "./press-styles.js"
+import { withPressStyles } from "./press-ready.js"
 
 installSettingsWindowStyles(settingsWindowStyles)
 
@@ -140,15 +142,18 @@ const sectionLooks: Readonly<Record<WorkspaceSettingsSection | "archived" | "add
 // Archived Rooms and Addresses follow Voice (dictation); neither is a saved choice (view-preferences.ts).
 const dictationIndex = settingsSections.indexOf("dictation")
 const sections = [...settingsSections.slice(0, dictationIndex + 1), "archived" as const, "addresses" as const, ...settingsSections.slice(dictationIndex + 1)].map(id => ({ id, ...sectionLooks[id] }))
-// Section pages load in one deferred chunk so opening Settings on phone (section list only) skips parsing and evaluating off-screen pages.
+// Section pages load in one deferred chunk so opening Settings on phone (section list only) paints the list first; background preloads start once idle.
 // Not lazy(): React then held a page that came a moment after Settings itself back for 300 ms.
 type SettingsPageProps = ComponentProps<typeof import("./settings-pages.js")["default"]>
-const { Surface: SettingsSectionPage } = openedSurface("settings-pages.load", () => import("./settings-pages.js"), (module, props: SettingsPageProps) => <module.default {...props} />, () => <ChunkLoadFailed message="Settings did not load." />, () => <LoadingMark />)
+const settingsSectionPage = openedSurface("settings-pages.load", withPressStyles(() => import("./settings-pages.js")), (module, props: SettingsPageProps) => <module.default {...props} />, () => <ChunkLoadFailed message="Settings did not load." />, () => <LoadingMark />)
+const SettingsSectionPage = settingsSectionPage.Surface
+export const loadSettingsPages = settingsSectionPage.load
 
 type CustomizeModule = typeof import("./appearance/customize.js")
-export const customizeChunk = deferredChunk<CustomizeModule>("appearance.customize", () => import("./appearance/customize.js"))
+export const customizeChunk = deferredChunk<CustomizeModule>("appearance.customize", withPressStyles(() => import("./appearance/customize.js")))
+export const deviceSettingsChunk = deferredChunk<DeviceSettingsModule>("device-settings.load", withPressStyles(() => import("./device-settings/device-settings-page.js")))
 type WifiSettingsProps = ComponentProps<typeof import("./wifi-settings.js")["WifiSettingsPage"]>
-const { Surface: WifiSettings } = openedSurface("wifi-settings.load", () => import("./wifi-settings.js"), (module, props: WifiSettingsProps) => <module.WifiSettingsPage {...props} />, () => <ChunkLoadFailed message="Wi-Fi settings did not load." />,
+const { Surface: WifiSettings } = openedSurface("wifi-settings.load", withPressStyles(() => import("./wifi-settings.js")), (module, props: WifiSettingsProps) => <module.WifiSettingsPage {...props} />, () => <ChunkLoadFailed message="Wi-Fi settings did not load." />,
   () => <div className="settings-window" data-wifi-settings role="status"><LoadingMark /></div>)
 type DeviceSettingsModule = typeof import("./device-settings/device-settings-page.js")
 
@@ -160,6 +165,19 @@ const PhoneBackTrap = memo(function PhoneBackTrap({ onBack }: { readonly onBack:
 const OVERLAY_FOCUS_SELECTOR = '[role="menu"], [role="dialog"], [role="alertdialog"], [role="listbox"], [aria-modal="true"], .account-menu-layer, .provider-menu, .session-flyout-panel, .app-popup-layer'
 
 const noopSubscribe = () => () => {}
+
+function scheduleIdle(task: () => void): () => void {
+  const host = typeof window === "undefined" ? undefined : (window as unknown as {
+    requestIdleCallback?: (cb: () => void, options?: { readonly timeout: number }) => number
+    cancelIdleCallback?: (id: number) => void
+  })
+  if (typeof host?.requestIdleCallback === "function") {
+    const id = host.requestIdleCallback(task, { timeout: 1500 })
+    return () => { host.cancelIdleCallback?.(id) }
+  }
+  const timer = setTimeout(task, 150)
+  return () => { clearTimeout(timer) }
+}
 
 export function useSettingsAccountsReady(registry: ProviderAccountsRegistry, kernel: OutlineKernel | null): boolean {
   const model = useMemo(() => kernel ? registry.forKernel(kernel.id, ProviderAccountsModel) : null, [registry, kernel?.id])
@@ -248,7 +266,9 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
     : isDeviceSettingsSection(section)
       ? !selectedKernel ? "appearance" : deviceHost.sections.includes(section) ? section : "about"
       : section
-  const [deviceModule, setDeviceModule] = useState<DeviceSettingsModule | null>(null)
+  const deviceChunkState = useSyncExternalStore(deviceSettingsChunk.subscribe, deviceSettingsChunk.state, deviceSettingsChunk.state)
+  const deviceModule = typeof deviceChunkState === "object" ? deviceChunkState : null
+  const deviceFailed = deviceChunkState === "failed"
   const editor = customizing && effectiveSection === "appearance" && typeof customize === "object" ? customize : null
   // Chrome keeps a failed load for the life of the page: the press that needs it offers the reload.
   const customizeFailed = customizing && effectiveSection === "appearance" && customize === "failed"
@@ -335,22 +355,33 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   const showWorkspace = !phone || (editor ? nodeDetail : detail)
   const preloadDeviceSettings = useCallback((target: HTMLElement) => {
     if (!target.hasAttribute("data-device-settings-section") || deviceModule) return
-    void import("./device-settings/device-settings-page.js").then(
-      module => setDeviceModule(current => current ?? module),
-      () => {},
-    )
+    void deviceSettingsChunk.load().catch(() => { /* preload retried on section open */ })
   }, [deviceModule])
   useFastTouchTap(list, Boolean(phone && showList), "[data-settings-section], [data-phone-page-back]", ".room-panel", preloadDeviceSettings)
   useFastTouchTap(workspace, Boolean(phone && showWorkspace), "[data-phone-page-back]")
+  const deviceSectionOpen = showWorkspace && isDeviceSettingsSection(effectiveSection)
+  useEffect(() => scheduleIdle(() => {
+    void loadSettingsPages().then(mod => mod.preloadSettingsSubPages()).catch(() => { /* background preload retried on section open */ })
+  }), [])
   useEffect(() => {
-    if (!showWorkspace || !selectedKernel || !isDeviceSettingsSection(effectiveSection) || deviceModule) return
-    let active = true
-    import("./device-settings/device-settings-page.js").then(
-      module => { if (active) setDeviceModule(() => module) },
-      error => reportUiError("device-settings.load", error),
-    )
-    return () => { active = false }
-  }, [showWorkspace, selectedKernel, effectiveSection, deviceModule])
+    if (!shown) return
+    return scheduleIdle(() => {
+      // Warm provider accounts model once idle after Settings opens so tapping Accounts renders filled rows in one step.
+      services.accounts.registry.forKernel(shown, ProviderAccountsModel)
+    })
+  }, [services.accounts.registry, shown])
+  useEffect(() => {
+    if (!shown || deviceModule) return
+    if (deviceSectionOpen) {
+      void deviceSettingsChunk.load().catch(() => { /* deferredChunk already reports fetch failures */ })
+      return
+    }
+    return scheduleIdle(() => {
+      if (deviceSettingsChunk.state() === "loading") {
+        void deviceSettingsChunk.load().catch(() => { /* background preload retried on section open */ })
+      }
+    })
+  }, [deviceSectionOpen, shown, deviceModule])
   const phoneBack = phone ? PhoneBackTrap : undefined
   // While updates wait on the selected machine, Software Update sits at the very top of Settings (above the device sections, with no Chariox break above it).
   const selectedUpdateCount = services.updates.countForKernel(shown as KernelId | null)
@@ -423,7 +454,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
           </>)}
         {showWorkspace ? <section className="workspace-surface settings-view"><Suspense fallback={<LoadingMark />}>{editor ? <editor.CustomizePage look={services.look} node={node} onNode={selectNode} Chooser={OptionChooser} phone={phone} PhoneBack={phoneBack} /> : customizeFailed ? <ChunkLoadFailed message="Customize did not load." /> : activeExtensionSection ? activeExtensionSection.render(settingsSlotContext) : mode && phoneKernel ? <PhoneModePage key={mode.id} mode={mode} enabled={mode.enabled} navigator={programs.navigator} kernel={phoneKernel} /> : isDeviceSettingsSection(effectiveSection) && selectedKernel ? (deviceModule ? <deviceModule.DeviceSettingsPage section={effectiveSection} navigator={programs.navigator} host={deviceHost} renderWifi={services.renderWifi ?? (context => (
           <WifiSettings key={context.kernelId} {...context} active={programs.current && (!phone || detail)} openVault={() => services.accounts.openVault(selectedKernel)} />
-        ))} /> : <LoadingMark />) : <SettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} onOpenMachines={() => chooseSection("machines")} onOpenLock={() => chooseSection("lock")} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} archived={archived} />}</Suspense></section> : null}
+        ))} /> : deviceFailed ? <ChunkLoadFailed message="Device settings did not load." /> : <LoadingMark />) : <SettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} onOpenMachines={() => chooseSection("machines")} onOpenLock={() => chooseSection("lock")} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} archived={archived} />}</Suspense></section> : null}
       </div>
     </section>
   )

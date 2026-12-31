@@ -10,7 +10,9 @@ import { useNotificationPreferences } from "../data/use-notification-preferences
 import { useOptionalResource } from "../data/use-resource.js"
 
 import { PersonNoticesContext } from "../data/person-notices.js"
-import { answerInboxCard, appOfferTransport, useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
+import { answerInboxCard, appOfferTransport } from "../data/inbox-answer-send.js"
+import { useInboxAnswer } from "../data/use-inbox-answer.js"
+import { useInboxMute } from "../data/inbox-mute.js"
 import { useTurnOnBatterySaving } from "../data/use-turn-on-battery-saving.js"
 import {
   inboxEntries,
@@ -40,6 +42,7 @@ import { KioskLinkContext } from "../shell-link.js"
 import { machinesStyles } from "../machines/machines-styles.js"
 import { MachineRowMenu } from "../machines/row-menu.js"
 import { usePasskeyHub } from "../passkey-context.js"
+import { useInboxQuestionsOnScreen } from "./inbox-questions-on-screen.js"
 import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenMessagesContext, OpenPhoneContext, OpenSoftwareUpdateContext } from "../pane-turn-info.js"
 import { PlaceholderView } from "../programs/program-window.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
@@ -93,6 +96,19 @@ function machineDisplayName(machine: OutlineKernel): string {
   const machineName = machine.machineName?.trim()
   if (machineName && !machineName.startsWith("kernel-")) return machineName
   return "Machine"
+}
+
+function inboxGroupKey(entry: InboxEntry): string {
+  const machineLabel = machineDisplayName(entry.kernel)
+  return entry.card.origin.kind === "app"
+    ? `${machineLabel} › ${entry.card.origin.appName ?? entry.card.origin.label}`
+    : entry.card.origin.kind === "assistant"
+      ? `${machineLabel} › ${entry.card.origin.agentName ?? entry.card.origin.label}`
+      : entry.card.roomId === "kernel-access"
+        ? `${machineLabel} › ${runtimeCardCopy.kernel_access_grant.group_label}`
+        : entry.card.roomId === ""
+          ? machineLabel
+          : `${machineLabel} › ${entry.roomTitle ?? "Room"}`
 }
 
 const INITIAL_PHONE_CARDS = 6
@@ -202,10 +218,10 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
     />
   }
   const actions: InteractionActions = {
-    answer: async (interaction, choiceId, reply, files) => {
+    answer: async (interaction, choiceId, reply, files, username) => {
       // A path the machine does not take is corrected in its field, so this card waits for the answer instead of leaving at once.
       if (entry.card.roomId === "" && interaction.folderPick && reply !== undefined) return actionsRef.current.nameFolder(entry, choiceId, reply)
-      if (!(await actionsRef.current.answer.run(entry, choiceId, reply, files))) throw new Error("The machine did not take your answer. Try again.")
+      if (!(await actionsRef.current.answer.run(entry, choiceId, reply, files, username))) throw new Error("The machine did not take your answer. Try again.")
     },
     ...actionsRef.current.offers(entry),
     sudo: async () => undefined,
@@ -514,6 +530,21 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     }
   }, [effectiveRenderLimit, needsYou, appCards, information, reconnecting])
 
+  const visibleQuestionItems = useMemo(() => {
+    if (!active || tab !== "inbox") return [] as readonly { readonly key: string; readonly interactionId: string }[]
+    return shownNeedsYou
+      .filter(entry =>
+        entry.card.kind === "needs_you"
+        && entry.answerable
+        && (!phone || !grouped || !folded.has(inboxGroupKey(entry))),
+      )
+      .map(entry => ({
+        key: entry.key,
+        interactionId: entry.card.kind === "needs_you" ? entry.card.interaction.id : "",
+      }))
+  }, [active, tab, shownNeedsYou, phone, grouped, folded])
+  useInboxQuestionsOnScreen(viewRef, visibleQuestionItems)
+
   // Row 1386: unlocking from a lock-screen notification card without an external app/room target
   // opens Notifications focused directly on that card rather than the top of Inbox.
   useEffect(() => {
@@ -614,16 +645,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     if (!grouped) return <div className="center-card-grid">{shown.map(card)}</div>
     const groups = new Map<string, InboxEntry[]>()
     for (const entry of shown) {
-      const machineLabel = machineDisplayName(entry.kernel)
-      const key = entry.card.origin.kind === "app"
-        ? `${machineLabel} › ${entry.card.origin.appName ?? entry.card.origin.label}`
-        : entry.card.origin.kind === "assistant"
-          ? `${machineLabel} › ${entry.card.origin.agentName ?? entry.card.origin.label}`
-          : entry.card.roomId === "kernel-access"
-            ? `${machineLabel} › ${runtimeCardCopy.kernel_access_grant.group_label}`
-          : entry.card.roomId === ""
-            ? machineLabel
-            : `${machineLabel} › ${entry.roomTitle ?? "Room"}`
+      const key = inboxGroupKey(entry)
       groups.set(key, [...(groups.get(key) ?? []), entry])
     }
     return [...groups].map(([key, group]) => {

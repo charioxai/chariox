@@ -744,6 +744,7 @@ impl KernelRuntimeState {
                         status: "timed_out", choice_id: None, reply: None,
                         withdrawn: false,
                         files: Vec::new(),
+                        site_login: false,
                     })
                 }
                 result = &mut resolution_rx => result,

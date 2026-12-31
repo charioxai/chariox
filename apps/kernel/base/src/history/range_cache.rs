@@ -27,8 +27,13 @@ pub struct RangeCache {
 struct Entry {
     key: RangeKey,
     epoch: u64,
-    /// The highest `rowid` among the events: rows written later have a higher one.
-    frontier: i64,
+    /// Highest `rowid` among this entry's own events. While these rows remain in
+    /// `history_events`, SQLite never assigns a new row a `rowid <= max_event_rowid`.
+    max_event_rowid: i64,
+    /// Table snapshot `MAX(rowid)` observed when this entry was last refreshed.
+    /// Every delete or rewrite calls `invalidate()` before releasing the write lock, so
+    /// any reused highest `rowid` invalidates this entry before the next append commits.
+    table_frontier: i64,
     bytes: usize,
     events: Vec<HistoryEvent>,
 }
@@ -44,9 +49,20 @@ pub struct RangeKey {
 /// A range taken out of the cache for one read: the events seen so far and where to continue.
 pub struct Cached {
     epoch: u64,
-    pub frontier: Option<i64>,
+    pub max_event_rowid: Option<i64>,
+    pub table_frontier: Option<i64>,
     bytes: usize,
     events: Vec<HistoryEvent>,
+}
+
+impl Cached {
+    /// Drops cached rows when a caller must reload the range from scratch.
+    pub fn reset_for_full_reload(&mut self) {
+        self.max_event_rowid = None;
+        self.table_frontier = None;
+        self.bytes = 0;
+        self.events.clear();
+    }
 }
 
 impl RangeCache {
@@ -72,13 +88,15 @@ impl RangeCache {
         match found {
             Some(entry) => Cached {
                 epoch,
-                frontier: Some(entry.frontier),
+                max_event_rowid: Some(entry.max_event_rowid),
+                table_frontier: Some(entry.table_frontier),
                 bytes: entry.bytes,
                 events: entry.events,
             },
             None => Cached {
                 epoch,
-                frontier: None,
+                max_event_rowid: None,
+                table_frontier: None,
                 bytes: 0,
                 events: Vec::new(),
             },
@@ -100,10 +118,12 @@ impl RangeCache {
         &self,
         key: RangeKey,
         mut cached: Cached,
+        snapshot_max_rowid: i64,
         found: Vec<(i64, usize, HistoryEvent)>,
     ) -> Vec<HistoryEvent> {
         for (rowid, size, event) in found {
-            cached.frontier = Some(cached.frontier.map_or(rowid, |seen| seen.max(rowid)));
+            cached.max_event_rowid =
+                Some(cached.max_event_rowid.map_or(rowid, |seen| seen.max(rowid)));
             cached.bytes += size;
             // Producers reserve sequences before they write, so a row can arrive behind a later one.
             let at = cached
@@ -112,7 +132,7 @@ impl RangeCache {
             cached.events.insert(at, event);
         }
         let events = cached.events.clone();
-        let Some(frontier) = cached.frontier else {
+        let Some(max_event_rowid) = cached.max_event_rowid else {
             return events;
         };
         let mut entries = self
@@ -128,7 +148,8 @@ impl RangeCache {
         entries.push_back(Entry {
             key,
             epoch: cached.epoch,
-            frontier,
+            max_event_rowid,
+            table_frontier: snapshot_max_rowid.max(max_event_rowid),
             bytes: cached.bytes,
             events: cached.events,
         });

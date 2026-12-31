@@ -43,8 +43,14 @@ pub(super) async fn execute_list_slices_request(
     config_projection: &DaemonConfigProjectionStore,
     _request: ListSlicesRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let candidates = runtime_state
-        .list_slices()
+    let existing = runtime_state.list_slices();
+    if existing.is_empty() && crate::slice::local_docker_slices_unavailable() {
+        return Err(DaemonError::MachineRequest {
+            code: "slice_service_missing".to_string(),
+            message: "This machine cannot run slices: its Chariox release has no slice service. Create the slice on a machine that runs slices.".to_string(),
+        });
+    }
+    let candidates = existing
         .into_iter()
         .filter(|slice| {
             slice.backend == crate::slice::SliceBackendKind::LocalDocker

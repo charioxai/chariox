@@ -99,6 +99,7 @@ test("row 2393: AssistantsWindow shows Default on exactly one assistant across m
   })
 
   const setDefaultCalls: string[] = []
+  const clearDefaultCalls: string[] = []
   const renderWith = async (selectedKey: string) => {
     await act(async () => {
       root.render(
@@ -112,6 +113,7 @@ test("row 2393: AssistantsWindow shows Default on exactly one assistant across m
           onSelect={() => {}}
           onCreate={() => {}}
           onSetDefault={key => setDefaultCalls.push(key)}
+          onClearDefault={key => clearDefaultCalls.push(key)}
           sessionFor={() => null}
         />,
       )
@@ -130,6 +132,10 @@ test("row 2393: AssistantsWindow shows Default on exactly one assistant across m
   assert.doesNotMatch(macRow.getAttribute("aria-label") ?? "", /, default$/, "non-default row aria-label must not mark default")
   assert.ok(host.querySelector("[data-assistant-default-badge]"), "footer marks the winning person default")
   assert.equal(host.querySelector('[data-action="set-default-assistant"]'), null)
+  const clearBtn = host.querySelector<HTMLButtonElement>('[data-action="clear-default-assistant"]')
+  assert.ok(clearBtn, "footer offers Clear default on the winning person default")
+  await act(async () => clearBtn.click())
+  assert.deepEqual(clearDefaultCalls, [assistantKey(assistantsAcrossMachines[0]!)])
 
   // 2) Selecting the older machine's assistant (Mac Studio, whose own kernel still has is_default=true)
   await renderWith(assistantKey(assistantsAcrossMachines[1]!))
@@ -189,4 +195,63 @@ test("row 2393: AssistantsMenuSection shows Default on at most one assistant acr
     )
   })
   assert.equal(host.querySelectorAll(".assistant-default-tag").length, 0, "filtered list for a non-winning machine must not falsely show Default")
+})
+
+test("row 2739: after default clear, AssistantsWindow and AssistantsMenuSection show no Default tag and no banner or question", async t => {
+  const prevRaf = window.requestAnimationFrame
+  const prevCaf = window.cancelAnimationFrame
+  window.requestAnimationFrame = cb => Number(setTimeout(() => cb(Date.now()), 0))
+  window.cancelAnimationFrame = id => clearTimeout(id)
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCaf
+  })
+
+  const clearedRows: readonly PersonAssistantRow[] = assistantsAcrossMachines.map(row => ({
+    ...row,
+    is_default: false,
+    default_since_ms: null,
+  }))
+
+  await act(async () => {
+    root.render(
+      <>
+        <AssistantsWindow
+          tab={tab}
+          navigator={stubNavigator}
+          kernels={kernels}
+          assistants={clearedRows}
+          selectedKey={assistantKey(clearedRows[1]!)}
+          focused
+          onSelect={() => {}}
+          onCreate={() => {}}
+          onSetDefault={() => {}}
+          onClearDefault={() => {}}
+          sessionFor={() => null}
+        />
+        <AssistantsMenuSection
+          rows={clearedRows}
+          totalCount={clearedRows.length}
+          machineLabel="All"
+          machineFiltered={false}
+          machineMenuOpen={false}
+          selectedKey={null}
+          emptyText={null}
+          now={10_000}
+        />
+      </>,
+    )
+  })
+
+  assert.equal(host.querySelectorAll(".assistant-window-row-default").length, 0)
+  assert.equal(host.querySelectorAll(".assistant-default-tag").length, 0)
+  assert.equal(host.querySelector("[data-assistant-default-badge]"), null)
+  assert.equal(host.querySelector('[data-action="clear-default-assistant"]'), null)
+  assert.ok(host.querySelector('[data-action="set-default-assistant"]'))
+  assert.equal(host.querySelector('[role="dialog"], [role="alertdialog"]'), null)
 })

@@ -164,7 +164,7 @@ fn cloud_enrolled_kernel_pairing_creates_safe_links_and_redeems_over_scoped_rela
         );
         let create = LocalDaemonRequest::CreateTerminalPairingLink(
             crate::local::CreateTerminalPairingLinkRequest {
-                terminal_type: None,
+                terminal_type: Some(crate::local::TerminalType::Cli),
                 alias: None,
                 expires_in_ms: Some(60_000),
             },
@@ -280,7 +280,7 @@ fn cloud_enrolled_kernel_pairing_creates_safe_links_and_redeems_over_scoped_rela
         // links or for links that have been revoked.
         let revoked_create = LocalDaemonRequest::CreateTerminalPairingLink(
             crate::local::CreateTerminalPairingLinkRequest {
-                terminal_type: None,
+                terminal_type: Some(crate::local::TerminalType::Cli),
                 alias: None,
                 expires_in_ms: Some(60_000),
             },

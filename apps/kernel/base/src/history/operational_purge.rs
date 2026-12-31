@@ -9,7 +9,7 @@
 //! and lease/compaction IDs are never deleted here.
 use std::time::Duration;
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 use super::OperationalHistoryStore;
 use crate::error::DaemonError;
@@ -171,9 +171,19 @@ impl OperationalHistoryStore {
             deleted_auxiliary_rows += tx
                 .execute(
                     "DELETE FROM history_archive_outbox
-                     WHERE event_id IN (SELECT event_id FROM history_events WHERE agent_id = ?1)
-                        OR (json_valid(event_json) AND json_extract(event_json, '$.agent_id') = ?1)",
-                    [agent_id.as_str()],
+                     WHERE event_id IN (
+                         SELECT event_id FROM history_events
+                         WHERE agent_id = ?1 AND (session_id IS NULL OR session_id = ?2)
+                     )
+                        OR (
+                            json_valid(event_json)
+                            AND json_extract(event_json, '$.agent_id') = ?1
+                            AND (
+                                json_extract(event_json, '$.session_id') IS NULL
+                                OR json_extract(event_json, '$.session_id') = ?2
+                            )
+                        )",
+                    params![agent_id.as_str(), session_id],
                 )
                 .map_err(|error| {
                     purge_error(
@@ -204,9 +214,11 @@ impl OperationalHistoryStore {
             deleted_auxiliary_rows += tx
                 .execute(
                     "DELETE FROM public_history_member
-                     WHERE sequence IN (SELECT sequence FROM public_history WHERE agent_id = ?1)
-                        OR event_ref IN (SELECT event_id FROM history_events WHERE agent_id = ?1)",
-                    [agent_id.as_str()],
+                     WHERE event_ref IN (
+                         SELECT event_id FROM history_events
+                         WHERE agent_id = ?1 AND (session_id IS NULL OR session_id = ?2)
+                     )",
+                    params![agent_id.as_str(), session_id],
                 )
                 .map_err(|error| {
                     purge_error(
@@ -233,8 +245,9 @@ impl OperationalHistoryStore {
         for agent_id in agent_ids {
             deleted_events += tx
                 .execute(
-                    "DELETE FROM history_events WHERE agent_id = ?1",
-                    [agent_id.as_str()],
+                    "DELETE FROM history_events
+                     WHERE agent_id = ?1 AND (session_id IS NULL OR session_id = ?2)",
+                    params![agent_id.as_str(), session_id],
                 )
                 .map_err(|error| {
                     purge_error(
@@ -260,20 +273,6 @@ impl OperationalHistoryStore {
                     error.to_string(),
                 )
             })?;
-        for agent_id in agent_ids {
-            deleted_auxiliary_rows += tx
-                .execute(
-                    "DELETE FROM public_history WHERE agent_id = ?1",
-                    [agent_id.as_str()],
-                )
-                .map_err(|error| {
-                    purge_error(
-                        Some(session_id),
-                        "delete public history by agent",
-                        error.to_string(),
-                    )
-                })?;
-        }
         deleted_auxiliary_rows += tx
             .execute(
                 "DELETE FROM public_history_retention WHERE session_id = ?1",
@@ -310,20 +309,6 @@ impl OperationalHistoryStore {
                     error.to_string(),
                 )
             })?;
-        for agent_id in agent_ids {
-            deleted_auxiliary_rows += tx
-                .execute(
-                    "DELETE FROM history_agent_handoff_briefs WHERE agent_id = ?1",
-                    [agent_id.as_str()],
-                )
-                .map_err(|error| {
-                    purge_error(
-                        Some(session_id),
-                        "delete handoff briefs by agent",
-                        error.to_string(),
-                    )
-                })?;
-        }
 
         tx.commit().map_err(|error| {
             purge_error(

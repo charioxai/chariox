@@ -495,6 +495,9 @@ class KernelLibShardRunnerTests(unittest.TestCase):
         self.assertEqual(MODULE.compute_shard_workers(18, cpus=4, mem_avail_mib=16384), 4)
         self.assertEqual(MODULE.compute_shard_workers(18, cpus=48, mem_avail_mib=98304), 18)
         self.assertEqual(MODULE.compute_shard_workers(18, cpus=48, mem_avail_mib=98304, max_workers=6), 6)
+        # Row 3092: fixed max_workers=4 yields identical worker count on 4-CPU and 16-CPU CI runners.
+        self.assertEqual(MODULE.compute_shard_workers(18, cpus=4, mem_avail_mib=14919, max_workers=4), 4)
+        self.assertEqual(MODULE.compute_shard_workers(18, cpus=16, mem_avail_mib=30164, max_workers=4), 4)
         self.assertEqual(MODULE.compute_shard_workers(18, cpus=8, mem_avail_mib=None), 8)
         with self.assertRaises(ValueError):
             MODULE.compute_shard_workers(0)

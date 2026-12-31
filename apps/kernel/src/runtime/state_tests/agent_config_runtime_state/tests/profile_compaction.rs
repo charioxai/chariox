@@ -869,6 +869,7 @@ async fn profile_compaction_does_not_block_session_commands_or_interaction_respo
             interaction_id: "missing-interaction".into(),
             choice_id: "deny".into(),
             custom_reply: None,
+            username: None,
             passkey: None,
             passkey_remember_minutes: None,
             files: None,

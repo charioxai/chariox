@@ -45,6 +45,7 @@ export function bundleAdapter({ version, platform, extractorSource }) {
       const manifest = JSON.parse(await readFile(join(image, "manifest.json")))
       for (const name of ["chariox", "chariox-kernel", "chariox-setup"]) if (!manifest.files.some(file => file.path === `bin/${name}`)) fail("chosen release does not carry CLI, kernel and Setup together")
       if (!manifest.files.some(file => file.path === "share/chariox/agent-trigger-gateway/agent-trigger-main.mjs")) fail("chosen release does not carry the local HTTP trigger server")
+      if (!manifest.files.some(file => file.path === "share/chariox/agent-trigger-gateway/workflow-publication-main.mjs")) fail("chosen release does not carry the workflow trigger server")
       const { chmod } = await import("node:fs/promises")
       for (const entry of manifest.files) {
         if (!/^(0[4567][0-7]{2})$/.test(entry.mode)) fail("invalid signed release mode")

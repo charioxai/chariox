@@ -6,16 +6,33 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState, useLayoutEffect } from "react"
 import { reportUiError } from "./ui-error.js"
 
-import { heldViewLink, roomExtensionsResource, type KernelId, type Navigator } from "@chariox/terminal-domain"
+import { deviceLockResource, heldViewLink, roomExtensionsResource, type KernelId, type Navigator } from "@chariox/terminal-domain"
 
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
-import { extensionGroups, extensionsChanged, startRoomExtensions, type RoomExtensionsSession } from "./room-extensions-session.js"
+import { extensionGroups, extensionsChanged, startRoomExtensions, type RoomExtensionsSession } from "./data/room-extensions-session.js"
 import { useStore } from "./use-store.js"
 import { useDataStore } from "./data/data-context.js"
+import { useOptionalResource } from "./data/use-resource.js"
+import "./press-styles.js"
 
-export const RoomExtensions = memo(function RoomExtensions({ navigator, kernelId, roomId, agentId, fixedAgent = false, onChanged }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agentId: string | null; readonly fixedAgent?: boolean; /** The kernel accepted a grant or revoke: the agents' audit has a new entry. */ readonly onChanged: () => void }) {
+export const RoomExtensions = memo(function RoomExtensions({ navigator, kernelId, roomId, agentId, fixedAgent = false, onChanged }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agentId: string | null; readonly fixedAgent?: boolean; readonly onChanged?: () => void }) {
   const store = useDataStore()
+  const [retired, setRetired] = useState(false)
+  const [retireEpoch, setRetireEpoch] = useState(0)
+  useEffect(() => {
+    setRetired(false)
+    const stopRetired = store.onRetired(() => {
+      const signedOut = typeof store.principal === "function" ? store.principal() === null : true
+      setRetired(signedOut)
+      setRetireEpoch(n => n + 1)
+    })
+    const stopSettled = store.onSettledAfterRetirement(() => setRetired(false))
+    return () => { stopRetired(); stopSettled() }
+  }, [store])
+  const lockView = useOptionalResource(deviceLockResource, kernelId, undefined)
+  const deviceLocked = lockView.state === "data" && lockView.data.enforced_for_client && (lockView.data.locked || lockView.data.chariox_locked)
+
   const [session, setSession] = useState<RoomExtensionsSession | null>(null)
   // The agent the person had in the prompt when the view opened; choosing another is the view's own business.
   const opening = useRef(agentId)
@@ -24,14 +41,32 @@ export const RoomExtensions = memo(function RoomExtensions({ navigator, kernelId
   onChangedRef.current = onChanged
   // Before the first picture, so a remembered list is on it.
   useLayoutEffect(() => {
+    if (retired) {
+      setSession(null)
+      return
+    }
     const link = heldViewLink(navigator, kernelId)
-    const started = startRoomExtensions(link, roomId, fixedAgent ? fixedId : opening.current, () => onChangedRef.current(), fixedAgent, {
+    const started = startRoomExtensions(link, roomId, fixedAgent ? fixedId : opening.current, () => onChangedRef.current?.(), fixedAgent, {
       read: agent => { const view = store.view(roomExtensionsResource, kernelId, { roomId, agentId: agent }); return view.state === "data" ? view.data : null },
+      readAny: () => {
+        for (const holder of store.holders(roomExtensionsResource)) {
+          if (holder.kernel !== kernelId) continue
+          try {
+            const parsed = JSON.parse(holder.params) as unknown
+            if (Array.isArray(parsed) && parsed[0] === roomId && typeof parsed[1] === "string") {
+              return { agentId: parsed[1], extensions: holder.data }
+            }
+          } catch { /* ignore malformed params */ }
+        }
+        return null
+      },
       save: (agent, extensions) => store.put(roomExtensionsResource, kernelId, { roomId, agentId: agent }, extensions),
+      forget: agent => store.forget(roomExtensionsResource, kernelId, { roomId, agentId: agent }),
     })
     setSession(started)
     return () => { started.close(); void link.close() }
-  }, [navigator, store, kernelId, roomId, fixedAgent, fixedId])
+  }, [navigator, store, kernelId, roomId, fixedAgent, fixedId, retired, retireEpoch])
+  if (retired || deviceLocked) return null
   return session ? <Panel session={session} fixedAgent={fixedAgent} /> : null
 })
 
@@ -63,10 +98,16 @@ const Panel = memo(function Panel({ session, fixedAgent }: { readonly session: R
       <label className="workflow-inspector-text"><span>Search extensions</span>
         <input data-extension-search value={state.search} placeholder="Name, description, adapter" onChange={event => session.search(event.target.value)} />
       </label>
-      {state.phase === "loading" && !state.listed ? <div className="workflow-extensions-loading"><span className="agent-dot working" aria-hidden="true" />Loading extensions</div> : null}
+      {state.stale ? <p className="settings-accounts-note" role="status" data-room-extensions-stale="true">Offline — showing last known extensions.</p> : null}
+      {state.phase === "loading" && !state.listed ? <div className="workflow-extensions-loading" data-deferred-loading="true"><span className="agent-dot working" aria-hidden="true" />Loading extensions</div> : null}
       {state.phase === "failed" ? <p className="workflow-settings-notice error" role="alert" data-extension-error>{state.reason}</p> : null}
       {state.phase !== "failed" && state.listed ? (
-        <div className="workflow-extensions-sections">
+        <div
+          className="workflow-extensions-sections"
+          onPointerDown={() => session.holdReorder(true)}
+          onPointerUp={() => session.holdReorder(false)}
+          onPointerCancel={() => session.holdReorder(false)}
+        >
           {extensionGroups.map(group => {
             const rows = rowsByKind.get(group.kind) ?? []
             return (
@@ -86,7 +127,7 @@ const Panel = memo(function Panel({ session, fixedAgent }: { readonly session: R
       ) : null}
       <div className="workflow-node-field-actions">
         {state.phase === "failed" ? <button type="button" className="workflow-settings-button" data-extension-retry onClick={() => { session.retry() }}>Try again</button> : null}
-        <ActionControl action="room.extensions"><button type="button" className="button-inverted" data-extension-apply disabled={state.phase !== "ready" || state.applying || !extensionsChanged(state)} onClick={() => { void session.apply() }}>{state.applying ? "Applying…" : "Apply"}</button></ActionControl>
+        <ActionControl action="room.extensions"><button type="button" className="button-inverted" data-extension-apply disabled={state.phase !== "ready" || state.stale || state.applying || !extensionsChanged(state)} onClick={() => { void session.apply() }}>{state.applying ? "Applying…" : "Apply"}</button></ActionControl>
       </div>
       {state.notice?.phase === "ready" ? <p className="workflow-settings-notice" role="status">{state.notice.message}</p> : null}
     </div>

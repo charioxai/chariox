@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Standalone Contacts app window (rows 1145, 1482): the shared iOS Contacts view over the person's contacts, on any of their machines.
-import { memo, useContext } from "react"
+import { memo, useContext, useMemo } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
-import type { KernelContactsClient, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
+import { deviceAreasResource, phoneStatusResource, type KernelContactsClient, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { pickConnectedContactsKernelId, useContactsData } from "../../data/use-contacts-client.js"
+import { MachineServicesContext } from "../../data/use-machine-services.js"
+import { useOptionalResource } from "../../data/use-resource.js"
 import { OpenMessagesContext, OpenPhoneContext } from "../../pane-turn-info.js"
 import { PlaceholderView } from "../program-window.js"
 import { contactsProgramStyles } from "./contacts-styles.js"
@@ -31,8 +33,25 @@ export const ContactsWindow = memo(function ContactsWindow({
 }: ContactsWindowProps) {
   useHeadStyle("contacts-program", contactsProgramStyles)
   const data = useContactsData(navigator, initial, kernels, injectedClient)
+  const servicesByKernel = useContext(MachineServicesContext)
+  const areas = useOptionalResource(deviceAreasResource, data.kernelId, undefined)
+  const livePhone = useOptionalResource(phoneStatusResource, data.kernelId, undefined)
   const openPhone = useContext(OpenPhoneContext)
   const openMessages = useContext(OpenMessagesContext)
+
+  // A computer without a phone must never show "This phone's address book" (e.g. Ubuntu desktop shipping empty evolution-data-server).
+  const advertised = data.kernelId && servicesByKernel ? servicesByKernel.get(data.kernelId) : undefined
+  const modemAvailable = areas.state === "data" && areas.data.some(row => row.area === "modem" && row.availability.state === "available")
+  const hasPhoneService = advertised?.phone
+    ?? (livePhone.state === "data" ? livePhone.data.voice_capable : undefined)
+    ?? (areas.state === "data" ? modemAvailable : undefined)
+  const allowPhoneBookNotice = servicesByKernel === null && hasPhoneService === undefined
+    ? true
+    : hasPhoneService === true
+  const viewData = useMemo(
+    () => (allowPhoneBookNotice || data.book === null ? data : { ...data, book: null }),
+    [allowPhoneBookNotice, data],
+  )
 
   const connecting = Boolean(navigator?.openViewLink && pickConnectedContactsKernelId(initial, kernels))
 
@@ -52,7 +71,7 @@ export const ContactsWindow = memo(function ContactsWindow({
   return (
     <div className="contacts-window" data-contacts-window>
       <ContactsView
-        data={data}
+        data={viewData}
         mode="standalone"
         initialImportPath={initialImportPath}
         onInitialImportHandled={onInitialImportHandled}

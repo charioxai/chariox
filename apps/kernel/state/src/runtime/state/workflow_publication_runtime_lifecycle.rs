@@ -62,8 +62,9 @@ pub struct WorkflowPublicationRuntimeProcessStore {
 }
 
 pub struct WorkflowPublicationRuntimeProcess {
-    pub child: Child,
+    pub child: Option<Child>,
     pub process_id: Option<u32>,
+    pub process_identity: Option<String>,
     pub host: String,
     pub port: u16,
     pub local_url: Option<String>,
@@ -97,6 +98,8 @@ pub struct PublicationRuntimeLaunchContext {
     pub cloud_deployment_id: Option<String>,
     pub expected_package_digest: Option<String>,
     pub binding: Option<WorkflowPublicationDeploymentBinding>,
+    /// Preferred loopback port when automatically recovering a local publication after restart.
+    pub preferred_port: Option<u16>,
 }
 
 pub async fn execute_control_workflow_publication_runtime_request(
@@ -305,6 +308,7 @@ pub async fn execute_bind_workflow_publication_deployment_request(
             cloud_deployment_id: Some(binding.deployment_id.clone()),
             expected_package_digest: Some(binding.package_digest.clone()),
             binding: Some(binding.clone()),
+            preferred_port: None,
         },
     )
     .await?;
@@ -438,6 +442,317 @@ pub async fn reconcile_bound_workflow_publication_runtimes(runtime_state: &Kerne
         recover_bound_publication_runtime(runtime_state, publication, binding, process_key, now_ms)
             .await;
     }
+    reconcile_local_workflow_publication_runtimes(runtime_state, now_ms).await;
+}
+
+pub fn local_publication_wants_running(publication: &WorkflowPublicationDefinition) -> bool {
+    if !publication.enabled()
+        || is_deployment_copy(publication)
+        || publication_deployment_binding(publication).is_some()
+        || stop_intended(publication)
+    {
+        return false;
+    }
+    let Some(deployment) = publication.deployment() else {
+        return false;
+    };
+    if deployment
+        .get("desired_state")
+        .and_then(serde_json::Value::as_str)
+        == Some("running")
+    {
+        return true;
+    }
+    deployment.get("kind").and_then(serde_json::Value::as_str) == Some("local_runtime")
+        && matches!(
+            deployment.get("status").and_then(serde_json::Value::as_str),
+            Some("running" | "starting" | "ready")
+        )
+}
+
+pub fn saved_local_publication_endpoint(
+    publication: &WorkflowPublicationDefinition,
+) -> (String, Option<u16>, Option<u32>, Option<String>) {
+    let deployment = publication.deployment();
+    let host = deployment
+        .and_then(|value| value.get("host"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_PUBLICATION_RUNTIME_HOST)
+        .to_string();
+    let port = deployment
+        .and_then(|value| value.get("port"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|port| *port != 0);
+    let process_id = deployment
+        .and_then(|value| value.get("process_id"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok());
+    let process_identity = deployment
+        .and_then(|value| value.get("process_identity"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    (host, port, process_id, process_identity)
+}
+
+#[cfg(target_os = "linux")]
+pub fn publication_process_identity(pid: u32) -> Option<String> {
+    let start = chariox_kernel_base::runtime::owned_process_signals::linux_start(pid).ok()??;
+    let boot = chariox_kernel_base::provider::process_owner::boot_id()?;
+    let namespace = fs::read_link(format!("/proc/{pid}/ns/pid")).ok()?;
+    Some(format!("{pid}:{start}:{boot}:{}", namespace.to_str()?))
+}
+
+#[cfg(target_os = "macos")]
+pub fn publication_process_identity(pid: u32) -> Option<String> {
+    let start = chariox_kernel_base::runtime::containment::process(pid)
+        .ok()?
+        .start;
+    let boot = chariox_kernel_base::provider::process_owner::boot_id()?;
+    Some(format!("{pid}:{start}:{boot}:host"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn publication_process_identity(_pid: u32) -> Option<String> {
+    None
+}
+
+pub fn verified_adopted_process(
+    process_id: Option<u32>,
+    process_identity: Option<&str>,
+) -> Option<u32> {
+    let pid = process_id?;
+    let expected = process_identity
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let current = publication_process_identity(pid)?;
+    (current == expected).then_some(pid)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_adopt_surviving_publication_runtime(
+    runtime_state: &KernelRuntimeState,
+    publication: &WorkflowPublicationDefinition,
+    process_key: &str,
+    host: &str,
+    port: u16,
+    saved_pid: Option<u32>,
+    saved_identity: Option<String>,
+    now_ms: u64,
+) -> bool {
+    let Some(verified_pid) = verified_adopted_process(saved_pid, saved_identity.as_deref()) else {
+        return false;
+    };
+    let Ok(Ok(snapshot)) = tokio::time::timeout(
+        Duration::from_millis(500),
+        publication_runtime_status_snapshot(host, port),
+    )
+    .await
+    else {
+        return false;
+    };
+    let expected_session = publication_runtime_session_id(publication);
+    let matches_publication = snapshot
+        .get("publication_id")
+        .and_then(serde_json::Value::as_str)
+        == Some(publication.id())
+        && snapshot
+            .get("runtime_session_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(expected_session)
+        && snapshot
+            .get("runtime")
+            .and_then(|runtime| runtime.get("reachable"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    if !matches_publication {
+        return false;
+    }
+    let process_id = Some(verified_pid);
+    let local_url = publication_local_url(host, port);
+    let kernel_url = publication_runtime_kernel_url(runtime_state, None);
+    let deployment = publication_runtime_deployment_metadata(
+        "running",
+        host,
+        port,
+        Some(local_url.as_str()),
+        &kernel_url,
+        process_id,
+        saved_identity.as_deref(),
+        None,
+    );
+    runtime_state
+        .owned
+        .workflow_publication_runtimes
+        .insert(
+            process_key.to_string(),
+            WorkflowPublicationRuntimeProcess {
+                child: None,
+                process_id,
+                process_identity: saved_identity,
+                host: host.to_string(),
+                port,
+                local_url: Some(local_url.clone()),
+            },
+        )
+        .await;
+    if let Err(error) = mark_publication_runtime_status(
+        runtime_state,
+        publication.session_id(),
+        publication.id(),
+        "running",
+        Some(Some(local_url)),
+        Some(deployment),
+    ) {
+        crate::logging::warn_with_fields(
+            "daemon.publication_runtime",
+            "failed to mark adopted publication runtime running",
+            serde_json::json!({
+                "session_id": publication.session_id(),
+                "publication_id": publication.id(),
+                "error": error.to_string(),
+            }),
+        );
+    }
+    let _ = persist_publication_deployment(runtime_state, publication.session_id());
+    runtime_state
+        .owned
+        .workflow_publication_runtimes
+        .record_recovery_running(process_key, now_ms)
+        .await;
+    true
+}
+
+async fn reconcile_local_workflow_publication_runtimes(
+    runtime_state: &KernelRuntimeState,
+    now_ms: u64,
+) {
+    let candidates = runtime_state
+        .owned
+        .session_store
+        .read()
+        .durable_session_refs()
+        .flat_map(|session| {
+            session
+                .workflow_publications()
+                .iter()
+                .filter(|publication| local_publication_wants_running(publication))
+                .cloned()
+        })
+        .collect::<Vec<_>>();
+    for publication in candidates {
+        let process_key =
+            publication_runtime_process_key(publication.session_id(), publication.id());
+        match runtime_state
+            .owned
+            .workflow_publication_runtimes
+            .running(&process_key)
+            .await
+        {
+            Ok(Some(_)) => {
+                runtime_state
+                    .owned
+                    .workflow_publication_runtimes
+                    .record_recovery_running(&process_key, now_ms)
+                    .await;
+                continue;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.publication_runtime",
+                    "failed to inspect local publication runtime",
+                    serde_json::json!({
+                        "session_id": publication.session_id(),
+                        "publication_id": publication.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+                continue;
+            }
+        }
+        if !runtime_state
+            .owned
+            .workflow_publication_runtimes
+            .recovery_due(&process_key, now_ms, "")
+            .await
+            || runtime_state
+                .owned
+                .workflow_publication_runtimes
+                .launching(&process_key)
+                .await
+        {
+            continue;
+        }
+        let (saved_host, saved_port, saved_pid, saved_identity) =
+            saved_local_publication_endpoint(&publication);
+        if publication_has_ingress(&publication) {
+            if let Some(port) = saved_port {
+                if try_adopt_surviving_publication_runtime(
+                    runtime_state,
+                    &publication,
+                    &process_key,
+                    &saved_host,
+                    port,
+                    saved_pid,
+                    saved_identity,
+                    now_ms,
+                )
+                .await
+                {
+                    continue;
+                }
+            }
+        }
+        let result = start_publication_runtime(
+            runtime_state,
+            ControlWorkflowPublicationRuntimeRequest {
+                session_id: publication.session_id().to_string(),
+                publication_ref: publication.id().to_string(),
+                action: WorkflowPublicationRuntimeAction::Start,
+                host: Some(saved_host),
+                port: None,
+                kernel_url: None,
+            },
+            publication.clone(),
+            process_key.clone(),
+            PublicationRuntimeLaunchContext {
+                preferred_port: saved_port,
+                ..PublicationRuntimeLaunchContext::default()
+            },
+        )
+        .await;
+        let finished_ms = crate::session::unix_epoch_ms();
+        match result {
+            Ok(_) => {
+                runtime_state
+                    .owned
+                    .workflow_publication_runtimes
+                    .record_recovery_launch(&process_key, finished_ms)
+                    .await;
+            }
+            Err(error) => {
+                runtime_state
+                    .owned
+                    .workflow_publication_runtimes
+                    .record_recovery_failure(&process_key, finished_ms)
+                    .await;
+                crate::logging::warn_with_fields(
+                    "daemon.publication_runtime",
+                    "failed to recover local publication runtime",
+                    serde_json::json!({
+                        "session_id": publication.session_id(),
+                        "publication_id": publication.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
+    }
 }
 
 pub async fn recover_bound_publication_runtime(
@@ -488,6 +803,7 @@ pub async fn recover_bound_publication_runtime(
             cloud_deployment_id: Some(binding.deployment_id.clone()),
             expected_package_digest: Some(binding.package_digest.clone()),
             binding: Some(binding.clone()),
+            preferred_port: None,
         },
     )
     .await;
@@ -643,20 +959,13 @@ pub async fn inspect_publication_runtime(
             publication.id(),
             "running",
             Some(local_url.clone()),
-            Some(publication_runtime_metadata_preserving_binding(
+            Some(running_publication_runtime_metadata(
                 &publication,
-                serde_json::json!({
-                    "kind": "local_runtime",
-                    "status": "running",
-                    "host": process.host,
-                    "port": process.port,
-                    "local_url": process.local_url,
-                    "process_id": process.process_id,
-                    "package_root": serde_json::Value::Null,
-                }),
+                process,
+                false,
             )),
         )?
-    } else if publication.status() == Some("error") {
+    } else if publication.status() == Some("error") || publication.runtime_last_error().is_some() {
         publication
     } else {
         mark_publication_runtime_status(
@@ -825,17 +1134,10 @@ pub async fn start_publication_runtime_claimed(
             publication.id(),
             "running",
             None,
-            Some(publication_runtime_metadata_preserving_binding(
+            Some(running_publication_runtime_metadata(
                 &publication,
-                serde_json::json!({
-                    "kind": "local_runtime",
-                    "status": "running",
-                    "host": existing.host,
-                    "port": existing.port,
-                    "local_url": existing.local_url,
-                    "process_id": existing.process_id,
-                    "package_root": serde_json::Value::Null,
-                }),
+                &existing,
+                true,
             )),
         )?;
         let open_url = refreshed.open_url().map(str::to_string);
@@ -862,14 +1164,31 @@ pub async fn start_publication_runtime_claimed(
         ),
         _ => None,
     };
-    let port = publication_runtime_port(&host, request.port, no_ingress)?;
+    let port = match publication_runtime_port_with_preferred(
+        &host,
+        request.port,
+        launch_context.preferred_port,
+        no_ingress,
+    ) {
+        Ok(port) => port,
+        Err(error) => {
+            let message = publication_runtime_error_message(&error);
+            let _ = mark_publication_runtime_error(
+                runtime_state,
+                &request.session_id,
+                publication.id(),
+                &message,
+            );
+            return Err(error);
+        }
+    };
     let kernel_url = publication_runtime_kernel_url(runtime_state, request.kernel_url.as_deref());
     let package_kernel_url = publication_runtime_package_kernel_url(
         &kernel_url,
         launch_context.expected_package_digest.as_deref(),
     );
     if let Err(error) = validate_publication_runtime_bind_address(&host, port, no_ingress) {
-        let message = error.to_string();
+        let message = publication_runtime_error_message(&error);
         let _ = mark_publication_runtime_error(
             runtime_state,
             &request.session_id,
@@ -888,11 +1207,12 @@ pub async fn start_publication_runtime_claimed(
         ) {
             Ok(digests) => digests,
             Err(error) => {
+                let message = publication_runtime_error_message(&error);
                 let _ = mark_publication_runtime_error(
                     runtime_state,
                     &request.session_id,
                     publication.id(),
-                    &error.to_string(),
+                    &message,
                 );
                 return Err(error);
             }
@@ -916,11 +1236,12 @@ pub async fn start_publication_runtime_claimed(
             match deployment_app_copy(runtime_state, &publication, binding).await {
                 Ok(session_id) => session_id,
                 Err(error) => {
+                    let message = publication_runtime_error_message(&error);
                     let _ = mark_publication_runtime_error(
                         runtime_state,
                         &request.session_id,
                         publication.id(),
-                        &error.to_string(),
+                        &message,
                     );
                     return Err(error);
                 }
@@ -933,21 +1254,53 @@ pub async fn start_publication_runtime_claimed(
     } else {
         Some(publication_local_url(&host, port))
     };
-    let mut command = crate::process_spawn::async_command(resolve_chariox_cli_bin()?);
+    let gateway_entry = match resolve_workflow_publication_gateway_entry() {
+        Ok(path) => path,
+        Err(error) => {
+            let message = publication_runtime_error_message(&error);
+            let _ = mark_publication_runtime_error(
+                runtime_state,
+                &request.session_id,
+                publication.id(),
+                &message,
+            );
+            return Err(error);
+        }
+    };
+    let node_bin = match super::agent_trigger_gateway::resolve_local_gateway_node(
+        "start workflow publication runtime",
+        "workflow trigger server",
+    )
+    .await
+    {
+        Ok(path) => path,
+        Err(error) => {
+            let message = publication_runtime_error_message(&error);
+            let _ = mark_publication_runtime_error(
+                runtime_state,
+                &request.session_id,
+                publication.id(),
+                &message,
+            );
+            return Err(error);
+        }
+    };
+    let mut command = crate::process_spawn::async_command(node_bin);
     command
-        .arg("serve")
-        .arg("source")
-        .arg(copy_session_id.as_deref().unwrap_or(&request.session_id))
-        .arg(publication.id())
-        .arg(port.to_string())
-        .arg("--host")
-        .arg(&host)
+        .arg(&gateway_entry)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env("HOST", &host)
+        .env("PORT", port.to_string())
+        .env(
+            "CHARIOX_PUBLICATION_SESSION_ID",
+            copy_session_id.as_deref().unwrap_or(&request.session_id),
+        )
+        .env("CHARIOX_PUBLICATION_ID", publication.id())
+        .env("CHARIOX_KERNEL_URL", &kernel_url);
     exit_gateway_with_kernel(&mut command);
-    command.arg("--kernel-url").arg(&kernel_url);
     if let Some(deployment_id) = launch_context.cloud_deployment_id.as_deref() {
-        command.arg("--cloud-deployment").arg(deployment_id);
+        command.env("CHARIOX_PUBLICATION_CLOUD_DEPLOYMENT_ID", deployment_id);
     }
     let caller_claims_config = launch_context
         .binding
@@ -957,11 +1310,49 @@ pub async fn start_publication_runtime_claimed(
     if let Some(path) = caller_claims_config.as_ref() {
         command.env("CHARIOX_PUBLICATION_CALLER_CLAIMS_CONFIG_FILE", path);
     }
+    let auth_token_file =
+        chariox_kernel_base::boundary_helpers::configured_kernel_local_auth_token()
+            .map(|token| {
+                write_one_shot_private_file(
+                    "chariox-workflow-publication-auth",
+                    ".token",
+                    token.as_bytes(),
+                )
+            })
+            .transpose()
+            .map_err(|error| {
+                if let Some(path) = caller_claims_config.as_ref() {
+                    let _ = fs::remove_file(path);
+                }
+                tracing::warn!(error = %error, "failed to write one-shot workflow publication auth token");
+                let message = "The trigger could not start on this machine.".to_string();
+                let _ = mark_publication_runtime_error(
+                    runtime_state,
+                    &request.session_id,
+                    publication.id(),
+                    &message,
+                );
+                publication_runtime_error("start workflow publication runtime", message)
+            })?;
+    if let Some(path) = auth_token_file.as_ref() {
+        command.env(
+            chariox_kernel_base::boundary_constants::KERNEL_LOCAL_AUTH_TOKEN_FILE_ENV,
+            path,
+        );
+    }
     let mut child = command.spawn().map_err(|error| {
         if let Some(path) = caller_claims_config.as_ref() {
             let _ = fs::remove_file(path);
         }
-        let message = format!("failed to launch chariox publication gateway: {error}");
+        if let Some(path) = auth_token_file.as_ref() {
+            let _ = fs::remove_file(path);
+        }
+        tracing::warn!(
+            entry = %gateway_entry.display(),
+            error = %error,
+            "failed to spawn workflow publication gateway"
+        );
+        let message = "The trigger could not start on this machine.".to_string();
         let _ = mark_publication_runtime_error(
             runtime_state,
             &request.session_id,
@@ -974,18 +1365,29 @@ pub async fn start_publication_runtime_claimed(
         }
     })?;
     let process_id = child.id();
-    if let Err(message) = wait_for_publication_runtime_start(
+    if let Err(detail) = wait_for_publication_runtime_start(
         &mut child,
         &host,
         port,
         no_ingress,
         caller_claims_config.as_deref(),
+        auth_token_file.as_deref(),
     )
     .await
     {
         if let Some(path) = caller_claims_config.as_ref() {
             let _ = fs::remove_file(path);
         }
+        if let Some(path) = auth_token_file.as_ref() {
+            let _ = fs::remove_file(path);
+        }
+        tracing::warn!(
+            session_id = %request.session_id,
+            publication_id = %publication.id(),
+            detail = %detail,
+            "workflow publication gateway failed to become ready"
+        );
+        let message = plain_publication_start_failure(&detail, port);
         let _ = mark_publication_runtime_error(
             runtime_state,
             &request.session_id,
@@ -1000,21 +1402,27 @@ pub async fn start_publication_runtime_claimed(
     if let Some(path) = caller_claims_config.as_ref() {
         let _ = fs::remove_file(path);
     }
+    if let Some(path) = auth_token_file.as_ref() {
+        let _ = fs::remove_file(path);
+    }
+    let process_identity = process_id.and_then(publication_process_identity);
     register_launched_runtime(
         runtime_state,
         &request.session_id,
         publication.id(),
         process_key,
         WorkflowPublicationRuntimeProcess {
-            child,
+            child: Some(child),
             process_id,
+            process_identity: process_identity.clone(),
             host: host.clone(),
             port,
             local_url: local_url.clone(),
         },
     )
     .await?;
-    let runtime_status = launched_publication_runtime_status(no_ingress);
+    let runtime_status =
+        launched_publication_runtime_status(no_ingress, launch_context.binding.is_some());
     let mut deployment = publication_runtime_deployment_metadata(
         runtime_status,
         &host,
@@ -1022,6 +1430,7 @@ pub async fn start_publication_runtime_claimed(
         local_url.as_deref(),
         &kernel_url,
         process_id,
+        process_identity.as_deref(),
         launch_context.binding.as_ref(),
     );
     if let Some(copy_session_id) = copy_session_id.as_deref() {
@@ -1045,11 +1454,9 @@ pub async fn start_publication_runtime_claimed(
         Some(local_url.clone()),
         Some(deployment),
     )?;
-    // A bound deployment (a bind or a recovery) survives a restart, with its
-    // copy's binding.
-    if launch_context.binding.is_some() {
-        persist_publication_deployment(runtime_state, &request.session_id)?;
-    }
+    // Persist the running deployment so both bound and local publications
+    // recover automatically after a kernel restart.
+    persist_publication_deployment(runtime_state, &request.session_id)?;
     Ok(LocalDaemonResponse::WorkflowPublicationRuntimeControlled {
         publication,
         action: request.action,
@@ -1264,16 +1671,19 @@ pub fn publication_runtime_deployment_metadata(
     local_url: Option<&str>,
     kernel_url: &str,
     process_id: Option<u32>,
+    process_identity: Option<&str>,
     binding: Option<&WorkflowPublicationDeploymentBinding>,
 ) -> serde_json::Value {
     let mut deployment = serde_json::json!({
         "kind": "local_runtime",
+        "desired_state": "running",
         "status": status,
         "host": host,
         "port": port,
         "local_url": local_url,
         "kernel_url": kernel_url,
         "process_id": process_id,
+        "process_identity": process_identity,
         "package_root": serde_json::Value::Null,
     });
     if let Some(binding) = binding {
@@ -1372,6 +1782,7 @@ pub async fn wait_for_publication_runtime_start(
     port: u16,
     no_ingress: bool,
     caller_claims_config: Option<&Path>,
+    auth_token_file: Option<&Path>,
 ) -> Result<(), String> {
     let deadline = Instant::now() + PUBLICATION_RUNTIME_START_TIMEOUT;
     loop {
@@ -1385,13 +1796,14 @@ pub async fn wait_for_publication_runtime_start(
                 stderr_suffix(&stderr),
             ));
         }
-        // A gateway with no ingress listens for nothing: it has started once it
-        // consumed its caller-claims config (a Cloud deployment's), which the
-        // kernel must not remove before.
+        // The child consumes one-shot startup files (local kernel auth token and, for Cloud
+        // deployments, caller-claims config) before becoming ready; the kernel must never delete
+        // them before the child has read and unlinked them.
+        let auth_consumed = auth_token_file.is_none_or(|path| !path.exists());
         let ready = if no_ingress {
-            caller_claims_config.is_none_or(|path| !path.exists())
+            caller_claims_config.is_none_or(|path| !path.exists()) && auth_consumed
         } else {
-            TcpStream::connect((host, port)).is_ok()
+            TcpStream::connect((host, port)).is_ok() && auth_consumed
         };
         if ready {
             return Ok(());
@@ -1400,7 +1812,7 @@ pub async fn wait_for_publication_runtime_start(
             let _ = child.kill().await;
             let stderr = publication_runtime_stderr(child).await;
             let waited_for = if no_ingress {
-                "read its deployment config".to_string()
+                "read its startup credentials and config".to_string()
             } else {
                 format!("listen on {host}:{port}")
             };
@@ -1435,7 +1847,7 @@ pub async fn stop_publication_runtime(
     runtime_state: &KernelRuntimeState,
     process_key: &str,
 ) -> Result<(), DaemonError> {
-    let Some(mut process) = runtime_state
+    let Some(process) = runtime_state
         .owned
         .workflow_publication_runtimes
         .remove(process_key)
@@ -1443,28 +1855,72 @@ pub async fn stop_publication_runtime(
     else {
         return Ok(());
     };
-    if process
-        .child
-        .try_wait()
-        .map_err(|error| {
-            let message = format!("failed to inspect publication gateway: {error}");
-            DaemonError::LocalTransport {
-                operation: "stop workflow publication runtime",
-                message,
-            }
-        })?
-        .is_none()
+    if let Some(mut child) = process.child {
+        if child
+            .try_wait()
+            .map_err(|error| {
+                let message = format!("failed to inspect publication gateway: {error}");
+                DaemonError::LocalTransport {
+                    operation: "stop workflow publication runtime",
+                    message,
+                }
+            })?
+            .is_none()
+        {
+            child.kill().await.map_err(|error| {
+                let message = format!("failed to stop publication gateway: {error}");
+                DaemonError::LocalTransport {
+                    operation: "stop workflow publication runtime",
+                    message,
+                }
+            })?;
+        }
+    } else if let (Some(pid), Some(identity)) =
+        (process.process_id, process.process_identity.as_deref())
     {
-        process.child.kill().await.map_err(|error| {
-            let message = format!("failed to stop publication gateway: {error}");
-            DaemonError::LocalTransport {
-                operation: "stop workflow publication runtime",
-                message,
-            }
-        })?;
+        stop_adopted_publication_pid(pid, identity).await;
+    } else if let Some(pid) = process.process_id {
+        tracing::warn!(
+            pid,
+            "refusing to stop adopted workflow publication gateway without verified kernel-persisted process identity"
+        );
     }
     Ok(())
 }
+
+#[cfg(unix)]
+pub async fn stop_adopted_publication_pid(pid: u32, expected_identity: &str) {
+    let Some(verified) = verified_adopted_process(Some(pid), Some(expected_identity)) else {
+        tracing::warn!(
+            pid,
+            "refusing to signal adopted workflow publication gateway whose process identity does not match"
+        );
+        return;
+    };
+    let Some(target) = crate::runtime::process_health::signal_pid(verified) else {
+        tracing::warn!(
+            pid = verified,
+            "refusing to signal invalid adopted workflow publication gateway pid"
+        );
+        return;
+    };
+    // SAFETY: `target` is the exact verified PID of an adopted publication gateway (> 1)
+    // whose process identity was just confirmed to match the kernel-persisted marker.
+    let _ = unsafe { libc::kill(target, libc::SIGTERM) };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while verified_adopted_process(Some(verified), Some(expected_identity)).is_some()
+        && Instant::now() < deadline
+    {
+        sleep(Duration::from_millis(25)).await;
+    }
+    if verified_adopted_process(Some(verified), Some(expected_identity)).is_some() {
+        // SAFETY: exact adopted gateway PID still matches its persisted identity after SIGTERM grace.
+        let _ = unsafe { libc::kill(target, libc::SIGKILL) };
+    }
+}
+
+#[cfg(not(unix))]
+pub async fn stop_adopted_publication_pid(_pid: u32, _expected_identity: &str) {}
 
 /// A deployment's binding (or its removal) survives a kernel restart, so
 /// recovery serves the deployment again.
@@ -1512,7 +1968,7 @@ pub fn mark_publication_runtime_status(
     open_url: Option<Option<String>>,
     deployment: Option<serde_json::Value>,
 ) -> Result<WorkflowPublicationDefinition, DaemonError> {
-    runtime_state
+    let updated = runtime_state
         .owned
         .session_store
         .write()
@@ -1522,7 +1978,47 @@ pub fn mark_publication_runtime_status(
             status,
             open_url,
             deployment,
-        )
+        )?;
+    let _ = runtime_state.owned.session_snapshot(session_id);
+    Ok(updated)
+}
+
+pub fn running_publication_runtime_metadata(
+    publication: &WorkflowPublicationDefinition,
+    process: &RunningPublicationRuntime,
+    force_running_intent: bool,
+) -> serde_json::Value {
+    let desired_state = if force_running_intent || !stop_intended(publication) {
+        "running"
+    } else {
+        "stopped"
+    };
+    let process_identity = process.process_identity.clone().or_else(|| {
+        publication
+            .deployment()
+            .and_then(|deployment| deployment.get("process_identity"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    });
+    let mut metadata = publication_runtime_metadata_preserving_binding(
+        publication,
+        serde_json::json!({
+            "kind": "local_runtime",
+            "status": "running",
+            "desired_state": desired_state,
+            "host": process.host,
+            "port": process.port,
+            "local_url": process.local_url,
+            "process_id": process.process_id,
+            "package_root": serde_json::Value::Null,
+        }),
+    );
+    if let Some(identity) = process_identity {
+        metadata["process_identity"] = serde_json::json!(identity);
+    }
+    metadata
 }
 
 pub fn publication_runtime_metadata_preserving_binding(
@@ -1759,7 +2255,18 @@ pub async fn register_launched_runtime(
         .map(|current| stop_intended(&current))
         .unwrap_or(false);
     if stopped_meanwhile {
-        let _ = process.child.kill().await;
+        if let Some(mut child) = process.child.take() {
+            let _ = child.kill().await;
+        } else if let (Some(pid), Some(identity)) =
+            (process.process_id, process.process_identity.as_deref())
+        {
+            stop_adopted_publication_pid(pid, identity).await;
+        } else if let Some(pid) = process.process_id {
+            tracing::warn!(
+                pid,
+                "refusing to stop adopted workflow publication gateway without verified kernel-persisted process identity"
+            );
+        }
         return Err(publication_runtime_error(
             "start workflow publication runtime",
             "the publication was stopped while its runtime was starting",
@@ -1827,17 +2334,26 @@ pub fn stopped_publication_runtime_metadata(
     metadata
 }
 
+fn publication_runtime_error_message(error: &DaemonError) -> String {
+    match error {
+        DaemonError::LocalTransport { message, .. } => message.clone(),
+        other => other.to_string(),
+    }
+}
+
 pub fn mark_publication_runtime_error(
     runtime_state: &KernelRuntimeState,
     session_id: &str,
     publication_ref: &str,
     message: &str,
 ) -> Result<WorkflowPublicationDefinition, DaemonError> {
-    runtime_state
+    let updated = runtime_state
         .owned
         .session_store
         .write()
-        .mark_workflow_publication_runtime_error(session_id, publication_ref, message)
+        .mark_workflow_publication_runtime_error(session_id, publication_ref, message)?;
+    let _ = runtime_state.owned.session_snapshot(session_id);
+    Ok(updated)
 }
 
 pub fn publication_runtime_kernel_url(
@@ -1850,11 +2366,12 @@ pub fn publication_runtime_kernel_url(
             (!trimmed.is_empty()).then_some(trimmed.to_string())
         })
         .unwrap_or_else(|| {
+            // Local auth credentials bind to the canonical loopback origin without `/kernel`.
             runtime_state
                 .owned
                 .config_projection
                 .snapshot()
-                .kernel_websocket_url()
+                .agent_cli_endpoint()
         })
 }
 
@@ -1948,8 +2465,9 @@ impl KernelRuntimeState {
             .insert(
                 publication_runtime_process_key(session_id, publication_id),
                 WorkflowPublicationRuntimeProcess {
-                    child,
+                    child: Some(child),
                     process_id,
+                    process_identity: process_id.and_then(publication_process_identity),
                     host: DEFAULT_PUBLICATION_RUNTIME_HOST.to_string(),
                     port: 0,
                     local_url: None,
@@ -2019,38 +2537,90 @@ pub fn is_package_digest_mismatch(error: &DaemonError) -> bool {
     )
 }
 
-pub fn resolve_chariox_cli_bin() -> Result<PathBuf, DaemonError> {
-    if let Some(value) = std::env::var_os("CHARIOX_CLI_BIN") {
-        return Ok(PathBuf::from(value));
+const WORKFLOW_PUBLICATION_GATEWAY_ENTRY_ENV: &str = "CHARIOX_WORKFLOW_PUBLICATION_GATEWAY_ENTRY";
+const WORKFLOW_PUBLICATION_GATEWAY_RELATIVE: &str =
+    "share/chariox/agent-trigger-gateway/workflow-publication-main.mjs";
+const SYSTEM_WORKFLOW_PUBLICATION_GATEWAY_ENTRY: &str =
+    "/usr/local/share/chariox/agent-trigger-gateway/workflow-publication-main.mjs";
+
+pub fn resolve_workflow_publication_gateway_entry_from(
+    explicit: Option<PathBuf>,
+    exe: Option<&Path>,
+    is_test_harness: bool,
+) -> Result<PathBuf, DaemonError> {
+    let missing = || {
+        publication_runtime_error(
+            "start workflow publication runtime",
+            "This machine's Chariox is incomplete. Update it.",
+        )
+    };
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path.canonicalize().unwrap_or(path));
+        }
+        tracing::warn!(
+            path = %path.display(),
+            "explicit workflow publication gateway entry does not exist"
+        );
+        return Err(missing());
     }
-    let current = std::env::current_exe().map_err(|error| DaemonError::LocalTransport {
-        operation: "start workflow publication runtime",
-        message: format!("failed to resolve current kernel executable: {error}"),
-    })?;
-    let dir = current
-        .parent()
-        .ok_or_else(|| DaemonError::LocalTransport {
-            operation: "start workflow publication runtime",
-            message: format!(
-                "failed to resolve executable directory for `{}`",
-                current.display()
-            ),
-        })?;
-    let candidate = dir.join(if cfg!(windows) {
-        "chariox-cli.exe"
+    if let Some(dir) = exe.and_then(Path::parent) {
+        for candidate in [
+            dir.join("..").join(WORKFLOW_PUBLICATION_GATEWAY_RELATIVE),
+            dir.join("agent-trigger-gateway/workflow-publication-main.mjs"),
+        ] {
+            if candidate.is_file() {
+                return Ok(candidate.canonicalize().unwrap_or(candidate));
+            }
+        }
+        if !is_test_harness {
+            if matches!(
+                dir.file_name().and_then(|name| name.to_str()),
+                Some("debug" | "release")
+            ) {
+                if let Some(repo_root) = dir.parent().and_then(Path::parent) {
+                    for candidate in [
+                        repo_root.join(
+                            "apps/server/dist/agent-trigger-gateway/workflow-publication-main.mjs",
+                        ),
+                        repo_root.join("apps/server/dist/index.js"),
+                    ] {
+                        if candidate.is_file() {
+                            return Ok(candidate.canonicalize().unwrap_or(candidate));
+                        }
+                    }
+                }
+            }
+            let system_entry = Path::new(SYSTEM_WORKFLOW_PUBLICATION_GATEWAY_ENTRY);
+            if system_entry.is_file() {
+                return Ok(system_entry.to_path_buf());
+            }
+        }
+    }
+    Err(missing())
+}
+
+pub fn resolve_workflow_publication_gateway_entry() -> Result<PathBuf, DaemonError> {
+    let explicit = std::env::var_os(WORKFLOW_PUBLICATION_GATEWAY_ENTRY_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    resolve_workflow_publication_gateway_entry_from(
+        explicit,
+        exe.as_deref(),
+        chariox_kernel_base::is_test_harness(),
+    )
+}
+
+pub fn plain_publication_start_failure(detail: &str, _port: u16) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("eaddrinuse") || lower.contains("address already in use") {
+        "That port is already in use on this machine.".to_string()
+    } else if lower.contains("did not listen") || lower.contains("did not read") {
+        "The trigger did not start in time.".to_string()
     } else {
-        "chariox-cli"
-    });
-    if candidate.exists() {
-        return Ok(candidate);
+        "The trigger could not start on this machine.".to_string()
     }
-    Err(DaemonError::LocalTransport {
-        operation: "start workflow publication runtime",
-        message: format!(
-            "chariox-cli was not found beside `{}`; set CHARIOX_CLI_BIN to enable publication runtime lifecycle",
-            current.display()
-        ),
-    })
 }
 
 pub fn publication_runtime_process_key(session_id: &str, publication_id: &str) -> String {
@@ -2087,6 +2657,29 @@ pub fn publication_runtime_port(
     }
 }
 
+pub fn publication_runtime_port_with_preferred(
+    host: &str,
+    requested_port: Option<u16>,
+    preferred_port: Option<u16>,
+    no_ingress: bool,
+) -> Result<u16, DaemonError> {
+    if no_ingress {
+        return Ok(0);
+    }
+    if let Some(port) = requested_port {
+        return Ok(port);
+    }
+    if let Some(preferred) = preferred_port.filter(|port| *port != 0) {
+        if TcpListener::bind((host, preferred)).is_ok() {
+            return Ok(preferred);
+        }
+        if let Ok(port) = first_free_runtime_port(host, preferred.saturating_add(1)) {
+            return Ok(port);
+        }
+    }
+    first_free_runtime_port(host, DEFAULT_PUBLICATION_RUNTIME_PORT)
+}
+
 pub fn first_free_runtime_port(host: &str, first: u16) -> Result<u16, DaemonError> {
     first_free_runtime_port_in(host, first, PUBLICATION_RUNTIME_PORT_SEARCH, &|port| {
         TcpListener::bind((host, port)).is_ok()
@@ -2094,7 +2687,7 @@ pub fn first_free_runtime_port(host: &str, first: u16) -> Result<u16, DaemonErro
 }
 
 pub fn first_free_runtime_port_in(
-    host: &str,
+    _host: &str,
     first: u16,
     span: u16,
     is_free: &dyn Fn(u16) -> bool,
@@ -2103,10 +2696,7 @@ pub fn first_free_runtime_port_in(
         .find(|port| *port != 0 && is_free(*port))
         .ok_or_else(|| DaemonError::LocalTransport {
             operation: "start workflow publication runtime",
-            message: format!(
-                "no free publication runtime port on {host} from {first} to {}; stop another trigger or request a port",
-                first.saturating_add(span)
-            ),
+            message: "No free port on this machine.".to_string(),
         })
 }
 
@@ -2121,19 +2711,19 @@ pub fn validate_publication_runtime_bind_address(
     if port == 0 {
         return Err(DaemonError::LocalTransport {
             operation: "start workflow publication runtime",
-            message: "ingress publication runtime port must be between 1 and 65535".to_string(),
+            message: "That port is not valid on this machine.".to_string(),
         });
     }
     TcpListener::bind((host, port))
         .map(drop)
-        .map_err(|error| DaemonError::LocalTransport {
+        .map_err(|_| DaemonError::LocalTransport {
             operation: "start workflow publication runtime",
-            message: format!("publication runtime port {port} is not available on {host}: {error}"),
+            message: "That port is already in use on this machine.".to_string(),
         })
 }
 
-pub fn launched_publication_runtime_status(no_ingress: bool) -> &'static str {
-    if no_ingress {
+pub fn launched_publication_runtime_status(no_ingress: bool, is_bound: bool) -> &'static str {
+    if no_ingress || !is_bound {
         "running"
     } else {
         "starting"
@@ -2151,6 +2741,7 @@ pub fn launched_publication_runtime_message(no_ingress: bool) -> &'static str {
 #[derive(Clone)]
 pub struct RunningPublicationRuntime {
     pub process_id: Option<u32>,
+    pub process_identity: Option<String>,
     pub host: String,
     pub port: u16,
     pub local_url: Option<String>,
@@ -2236,27 +2827,61 @@ impl WorkflowPublicationRuntimeProcessStore {
         &self,
         key: &str,
     ) -> Result<Option<RunningPublicationRuntime>, DaemonError> {
-        let mut guard = self.inner.lock().await;
-        let Some(process) = guard.get_mut(key) else {
-            return Ok(None);
+        let adopted_probe = {
+            let mut guard = self.inner.lock().await;
+            let Some(process) = guard.get_mut(key) else {
+                return Ok(None);
+            };
+            if let Some(child) = process.child.as_mut() {
+                let exited = child
+                    .try_wait()
+                    .map_err(|error| DaemonError::LocalTransport {
+                        operation: "inspect workflow publication runtime",
+                        message: format!("failed to inspect publication gateway: {error}"),
+                    })?
+                    .is_some();
+                if exited {
+                    guard.remove(key);
+                    return Ok(None);
+                }
+                return Ok(Some(RunningPublicationRuntime {
+                    process_id: process.process_id,
+                    process_identity: process.process_identity.clone(),
+                    host: process.host.clone(),
+                    port: process.port,
+                    local_url: process.local_url.clone(),
+                }));
+            }
+            (
+                process.process_id,
+                process.process_identity.clone(),
+                process.host.clone(),
+                process.port,
+                process.local_url.clone(),
+            )
         };
-        if process
-            .child
-            .try_wait()
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "inspect workflow publication runtime",
-                message: format!("failed to inspect publication gateway: {error}"),
-            })?
-            .is_some()
-        {
-            guard.remove(key);
+        let (process_id, process_identity, host, port, local_url) = adopted_probe;
+        let alive =
+            adopted_runtime_alive(process_id, process_identity.as_deref(), &host, port).await;
+        if !alive {
+            let mut guard = self.inner.lock().await;
+            let same_entry = guard.get(key).is_some_and(|entry| {
+                entry.child.is_none()
+                    && entry.process_id == process_id
+                    && entry.process_identity == process_identity
+                    && entry.port == port
+            });
+            if same_entry {
+                guard.remove(key);
+            }
             return Ok(None);
         }
         Ok(Some(RunningPublicationRuntime {
-            process_id: process.process_id,
-            host: process.host.clone(),
-            port: process.port,
-            local_url: process.local_url.clone(),
+            process_id,
+            process_identity,
+            host,
+            port,
+            local_url,
         }))
     }
 
@@ -2294,8 +2919,9 @@ impl KernelRuntimeState {
             publication_id,
             publication_runtime_process_key(session_id, publication_id),
             WorkflowPublicationRuntimeProcess {
-                child,
+                child: Some(child),
                 process_id: Some(process_id),
+                process_identity: publication_process_identity(process_id),
                 host: DEFAULT_PUBLICATION_RUNTIME_HOST.to_string(),
                 port: 0,
                 local_url: None,
@@ -2304,4 +2930,24 @@ impl KernelRuntimeState {
         .await;
         (outcome, process_id)
     }
+}
+
+async fn adopted_runtime_alive(
+    process_id: Option<u32>,
+    process_identity: Option<&str>,
+    host: &str,
+    port: u16,
+) -> bool {
+    if verified_adopted_process(process_id, process_identity).is_none() {
+        return false;
+    }
+    if port == 0 {
+        return true;
+    }
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok())
 }

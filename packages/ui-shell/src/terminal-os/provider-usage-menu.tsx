@@ -5,6 +5,7 @@ import { Fragment, memo, type RefObject } from "react"
 import { usageAge, type ProviderUsageReading } from "@chariox/terminal-domain"
 import { useHalfMinuteNow } from "./minute-tick.js"
 import { useMenuKeys } from "./use-choice-menu.js"
+import "./press-styles.js"
 
 export type ProviderUsageGroup = ProviderUsageReading["providers"][number]
 

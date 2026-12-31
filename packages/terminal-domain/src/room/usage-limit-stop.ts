@@ -29,8 +29,8 @@ const text = (value: unknown): string => typeof value === "string" ? value : ""
 
 /** Account name shown to the person: the account's label from Settings, Accounts, or the provider's name when unnamed or "default". */
 export function usageLimitAccountLabel(limit: Pick<RoomUsageLimit, "provider" | "accountLabel">): string {
-  const label = limit.accountLabel.trim()
-  const provider = limit.provider.trim()
+  const label = typeof limit.accountLabel === "string" ? limit.accountLabel.trim() : ""
+  const provider = typeof limit.provider === "string" ? limit.provider.trim() : ""
   if (label && label.toLowerCase() !== "default" && label.toLowerCase() !== provider.toLowerCase()) return label
   return provider ? providerName(provider) : "this provider"
 }
@@ -51,7 +51,7 @@ export function usageLimitWording(limit: RoomUsageLimit, time: (atMs: number) =>
   if (limit.decision.state === "armed" && limit.resumesAtMs !== limit.decision.atMs) return `Next try at ${time(limit.decision.atMs)}`
   if (limit.decision.state === "armed") return `Resets ${time(limit.decision.atMs)}`
   if (limit.decision.state === "declined") return limit.resumesAtMs === null || limit.resumesAtMs <= nowMs ? "Paused" : `Paused, resets ${time(limit.resumesAtMs)}`
-  return `Paused, ${limit.accountLabel} hit its usage limit${limit.resumesAtMs === null ? "" : `, resets ${time(limit.resumesAtMs)}`}`
+  return `Paused, ${usageLimitAccountLabel(limit)} hit its usage limit${limit.resumesAtMs === null ? "" : `, resets ${time(limit.resumesAtMs)}`}`
 }
 
 /** The other signed-in accounts of the stopped provider that have room, by the test the account picker applies before a run. */

@@ -173,3 +173,32 @@ test("Row 1636: a refused request of another button shows its reason after an em
   await act(async () => { dialog.querySelector<HTMLButtonElement>("button[type='submit']")!.click() })
   assert.equal(said(), "Enter a passphrase.", "a new empty submit speaks about the field again")
 })
+
+test("Row 3109: a 64 character machine name shortens inside its line and never widens the New Vault window", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  const machine = "kernel-hetzner-fsn1-dedicated-ccx33-build-machine-eu-central-007"
+  assert.equal(machine.length, 64)
+
+  await act(async () => {
+    root.render(
+      <VaultUnlockPopup
+        machine={machine}
+        options={unlockOptions}
+        submit={async () => ({ ok: true, current: true })}
+        onClose={() => {}}
+        creation={{ create: async () => ({ ok: true, current: true }), sources: [{ machine, use: async () => ({ ok: true, current: true }) }] }}
+      />,
+    )
+  })
+  const offer = document.querySelector<HTMLButtonElement>("button[data-vault-same-passphrase]")
+  assert.ok(offer)
+  assert.equal(offer.title, `Use the same passphrase as ${machine}`, "the whole name stays readable on hover")
+  assert.equal(offer.firstElementChild?.tagName, "SPAN", "the words sit in a box that can shorten")
+  assert.equal(offer.textContent, `Use the same passphrase as ${machine}`)
+  const css = document.head.querySelector("style[data-chariox-sheet='vault-unlock-popup']")?.textContent ?? ""
+  assert.match(css, /\[data-vault-same-passphrase\] > span \{[^}]*text-overflow: ellipsis;/)
+  assert.match(css, /\.vault-unlock-form > footer[^{]*\{[^}]*min-width: 0;/, "the form and its buttons take the window's width, not the name's")
+})

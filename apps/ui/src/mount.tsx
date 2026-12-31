@@ -9,7 +9,7 @@ import { closeOtherMachineWindows, loadShellState, lookKit, saveShellState, type
 import { startTerminalOs } from "@chariox/ui-shell"
 import { promptCaptureHost } from "@chariox/ui-shell/platform/prompt-capture"
 import { promptNotesHost } from "@chariox/ui-shell/platform/prompt-notes"
-import { createKernelSetup } from "@chariox/ui-shell/terminal-os/kernel-setup"
+import { createKernelSetup } from "@chariox/ui-shell/terminal-os/data/kernel-setup"
 import { openProgram } from "@chariox/ui-shell/terminal-os/programs/open-program"
 import { ownerViewTabIdentity } from "@chariox/ui-shell/terminal-os/owner-view-tab"
 import { CloudAccount } from "@chariox/ui-shell/terminal-os/settings-cloud-account"

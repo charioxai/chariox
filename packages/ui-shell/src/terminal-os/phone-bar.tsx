@@ -6,7 +6,7 @@ import { PhoneSheet, loadPhoneSheetControls } from "./phone-sheet.js"
 import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
-import { memo, useCallback, useEffect, Fragment, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { memo, useCallback, useContext, useEffect, Fragment, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { activeTabForFrame, tabsForFrame, visibleDeskWindows, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 import { PhoneRoomMenu, type RoomMenuVisit } from "./phone-room-menu.js"
 import { PhoneWindowSwitcher, type PhoneWindowSwitcherProps } from "./phone-window-switcher.js"
@@ -17,10 +17,13 @@ import { PhoneKeyboardHost } from "./lazy-surfaces.js"
 import { windowTitle } from "./window-title.js"
 import { Icon } from "./icon.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
-import { PhoneConnectivityPill, everyMachineAway } from "./kernel-status.js"
+import { everyMachineAway, phoneTopBarConnectivityState } from "./kernel-status.js"
 import { useSelectedMachine } from "./selected-machine.js"
+import { LocalDeviceKernelContext } from "./use-dictation.js"
+import type { UiPresence } from "./ui-actions/ui-presence.js"
 import type { OutlineKernel, PersonAgentTotals, RoomsState, Store } from "@chariox/terminal-domain"
 import { phoneShellStyles } from "./phone-shell-styles.js"
+export { phoneShellStyles }
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
 import { outOfReach } from "./out-of-reach.js"
 import { isFullscreenAvailable } from "./use-fullscreen.js"
@@ -30,8 +33,8 @@ warmHeadStyle("phone-shell", phoneShellStyles)
 const emptyRoomsState: RoomsState = {}
 const noopSubscribe = () => () => {}
 
-const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cameraIndicator, agentPresence, audioIndicator, totals, onDesk, onDesks, onChoose, onStart, onClose, onCloseTab, shortcuts, fullscreen, toggleFullscreen, outline, rooms, roomsStore, startOrigin, topBarRight, topBarSlotContext }: {
-  desk: Desk | null; name: string; frame?: WindowFrame; usage: ReactNode; /** The machine chip, the one place that picks the machine. */ machine: ReactNode; cameraIndicator?: ReactNode; agentPresence?: ReactNode; audioIndicator?: ReactNode; totals: PersonAgentTotals
+const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cameraIndicator, agentPresence, uiPresence, talkNotice, audioIndicator, totals, onDesk, onDesks, onChoose, onStart, onClose, onCloseTab, shortcuts, fullscreen, toggleFullscreen, outline, rooms, roomsStore, startOrigin, topBarRight, topBarSlotContext }: {
+  desk: Desk | null; name: string; frame?: WindowFrame; usage: ReactNode; /** The machine chip, the one place that picks the machine. */ machine: ReactNode; cameraIndicator?: ReactNode; agentPresence?: ReactNode; uiPresence?: Store<UiPresence>; talkNotice?: ReactNode; audioIndicator?: ReactNode; totals: PersonAgentTotals
   onDesk: () => void; onDesks: () => void; onChoose: (id: string, tab: string) => void; onStart: () => void
   onCloseTab: (id: string, tab: string) => void; onClose: (id: string) => void; shortcuts: () => void; fullscreen: boolean; toggleFullscreen: () => void
   startOrigin?: { kernel: string; room?: string; project?: string }
@@ -40,6 +43,18 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   topBarSlotContext?: TopBarSlotContext
 }) {
   const { kernel: selectedMachine } = useSelectedMachine()
+  const thisPhone = useContext(LocalDeviceKernelContext)
+  const connectivityStatus = phoneTopBarConnectivityState(selectedMachine, outline, thisPhone)
+  const agentUsing = useSyncExternalStore(
+    uiPresence ? uiPresence.subscribe : noopSubscribe,
+    () => (uiPresence ? uiPresence.get().using.length > 0 : false),
+  )
+  // Row 3065 priority inside the single 44 px phone top bar:
+  // 1. Connectivity/restart state (Offline / Reconnecting…) wins in the machine slot;
+  // 2. Talk refusal notice (direct answer to a Talk press);
+  // 3. Acting agent presence. Never stacked.
+  const topNoticeKind = connectivityStatus ? null : talkNotice ? "talk" : agentUsing ? "presence" : null
+  const topNoticeNode = topNoticeKind === "talk" ? talkNotice : topNoticeKind === "presence" ? agentPresence : null
   const allUnreachable = everyMachineAway(outline)
   const [menu, setMenu] = useState<"tabs" | "more" | "window" | null>(null)
   const [switcherPhase, setSwitcherPhase] = useState<"closed" | "prewarm" | "open">("closed")
@@ -69,8 +84,9 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   const trigger = useRef<HTMLButtonElement | null>(null), panel = useRef<HTMLDivElement>(null)
   const roomMenu = menu === "tabs" && navigation.choices.some(choice => choice.attribute === "data-room-panel")
   // A window that draws its own header (the Browser) hands the shell its actions; the bar then folds the machine, Start and
-  // More into one menu so the window's header keeps the width.
-  const folded = navigation.actions.length > 0
+  // More into one menu so the window's header keeps the width. Fold Browser tabs immediately on frame 1 so the title/machine
+  // row never flashes before PhoneBrowserPages portals the address bar.
+  const folded = navigation.actions.length > 0 || Boolean(tab && featureId(tab) === "browser")
   // The machine list and the audio list open outside the menu; the menu stays while one is open, so the control that owns it stays mounted.
   useChoiceMenu(menu && !roomMenu ? trigger.current : null, panel, () => { if (!panel.current?.querySelector("[aria-haspopup][aria-expanded=true]")) setMenu(null) }, null, "auto", true, false, null, () => setMenu(null))
   useFastTouchTap(panel, Boolean(menu && !roomMenu), "button.nav-row", ".phone-bar-menu")
@@ -126,22 +142,34 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   const allWindows = <ActionControl action="window.focus"><button ref={switcherButton} type="button" className="bar-button" disabled={!desk} data-action="window-switcher" aria-label="All windows and Desk" aria-haspopup="dialog" onClick={() => setSwitcher(true)}><Icon name="cascade" /></button></ActionControl>
   const statusGroupRef = useRef<HTMLDivElement>(null)
   const hasStatusGroup = Boolean(frame) && !folded
+  const rawTitle = frame ? windowTitle(frame) : ""
   const barTitle = frame
     ? tab && featureId(tab) === "notifications"
       ? "Inbox"
       : tab?.kind === "workflow" && !tab.workflowId
         ? "Workflow"
-        : windowTitle(frame)
+        : tab?.kind === "environment" && rawTitle.endsWith(" Environment")
+          ? `Environment · ${rawTitle.slice(0, -" Environment".length)}`
+          : rawTitle
     : ""
+  // Only built-in programs carry a fixed name; Rooms, workflows, projects and environments can retitle and stay steady.
+  const fixedProgramTitle = Boolean(tab && featureId(tab) !== null)
   useLayoutEffect(() => {
     if (!hasStatusGroup) return
     const group = statusGroupRef.current
     if (!group) return
     const sync = () => {
-      if (group.children.length >= 4 || group.querySelector(".machine-chip[data-connectivity-state]") !== null) {
-        if (group.dataset.shrink !== "true") group.dataset.shrink = "true"
-      } else if (group.dataset.shrink !== undefined) {
-        delete group.dataset.shrink
+      if (group.querySelector(".machine-chip[data-connectivity-state='offline']") !== null) {
+        if (group.dataset.offline !== "true") group.dataset.offline = "true"
+      } else if (group.dataset.offline !== undefined) {
+        delete group.dataset.offline
+      }
+      const tight = group.children.length >= 4 || group.querySelector(".machine-chip[data-connectivity-state]") !== null
+      // The title stands before the group, so the bar carries the mark for it.
+      for (const [element, mark] of [[group, "shrink"], [group.parentElement, "tight"]] as const) {
+        if (!element || (element.dataset[mark] === "true") === tight) continue
+        if (tight) element.dataset[mark] = "true"
+        else delete element.dataset[mark]
       }
     }
     sync()
@@ -151,17 +179,41 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     observer.observe(group, { childList: true, attributes: true, subtree: true, attributeFilter: ["data-connectivity-state"] })
     return () => observer.disconnect()
   }, [hasStatusGroup])
+  useLayoutEffect(() => {
+    const button = frame ? switcherButton.current : null
+    if (!button || !button.classList.contains("phone-window-title")) return
+    if (!fixedProgramTitle) {
+      button.style.removeProperty("--phone-title-need")
+      return
+    }
+    const label = button.querySelector<HTMLElement>("strong")
+    if (!label || label.scrollWidth <= 0) {
+      button.style.removeProperty("--phone-title-need")
+      return
+    }
+    let textWidth = label.scrollWidth
+    if (typeof button.ownerDocument.createRange === "function") {
+      const range = button.ownerDocument.createRange()
+      range.selectNodeContents(label)
+      textWidth = Math.max(textWidth, range.getBoundingClientRect().width)
+    }
+    const style = button.ownerDocument.defaultView?.getComputedStyle(button)
+    const chrome = style
+      ? (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0)
+        + (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.borderRightWidth) || 0)
+      : 0
+    button.style.setProperty("--phone-title-need", `${Math.ceil(textWidth + chrome) + 1}px`)
+  }, [frame, barTitle, folded, windowMenu, earlyMenu, fixedProgramTitle])
   return <>
-    {agentPresence ? <div className="phone-agent-presence">{agentPresence}</div> : null}
-    <PhoneConnectivityPill selected={selectedMachine} outline={outline} chipVisible={!(frame && folded)} />
     {localBack && <WindowPageHistory button={localBack} />}
     <div className="phone-bar-host" style={{ display: "contents" }}>
-    {frame ? <div ref={controlsRef} className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu || earlyMenu ? "true" : undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
+    {frame ? <div ref={controlsRef} className="phone-controls" data-folded={folded || undefined} data-fixed-title={fixedProgramTitle ? "true" : undefined} data-has-menu-trigger={windowMenu || earlyMenu ? "true" : undefined} data-phone-top-notice={topNoticeKind ?? undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
       {(windowMenu || earlyMenu) && <PhoneLocalButton data-phone-local="window-menu" className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === (earlyMenu ? "window" : "tabs")} onClick={e => { if (earlyMenu) toggle("window", e.currentTarget); else if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></PhoneLocalButton>}
       {folded && more(windowMenu ? "more-vertical" : "menu")}
       <ActionControl action="window.focus"><button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${barTitle}, all windows and Desk`} onClick={() => setSwitcher(true)}>
         <strong>{barTitle}</strong>
       </button></ActionControl>
+      {topNoticeNode ? <ActionControl action="window.focus"><button type="button" className="phone-top-notice" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${barTitle}, all windows and Desk`} onClick={() => setSwitcher(true)}>{topNoticeNode}</button></ActionControl> : null}
       {!folded && <div ref={statusGroupRef} className="phone-status-group">
         {cameraIndicator}
         {audioIndicator}
@@ -173,9 +225,11 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
         onPointerDown={e => { gesture.current = e.clientX; e.currentTarget.setPointerCapture(e.pointerId) }}
         onPointerUp={e => { if (gesture.current !== null && gesture.current - e.clientX > 35) setSwitcher(true); gesture.current = null }}
         onPointerCancel={() => { gesture.current = null }} />
-    </div> : <header ref={barRef} className="phone-bar" inert={switcher && !!desk} aria-label="System bar">
+    </div> : <header ref={barRef} className="phone-bar" data-phone-top-notice={topNoticeKind ?? undefined} data-has-right-ext={topBarRight && topBarRight.length > 0 && topBarSlotContext ? "true" : undefined} inert={switcher && !!desk} aria-label="System bar">
       <ActionControl action="desk.overview"><button className="bar-button" data-action="desk-overview" aria-label={`Desks, ${name}`} onClick={onDesks}><Icon name="desks" /><span>{name}</span></button></ActionControl>
-      {allWindows}{cameraIndicator}{audioIndicator}{machine}{usage}
+      {cameraIndicator}{audioIndicator}{machine}{usage}
+      {topNoticeNode ? <ActionControl action="desk.overview"><button type="button" className="phone-top-notice" data-action="desk-overview" aria-label={`Desks, ${name}`} onClick={onDesks}>{topNoticeNode}</button></ActionControl> : null}
+      {allWindows}
       <PhoneLocalButton data-phone-local="desk-more" className="bar-button" aria-label="More" aria-haspopup="menu" aria-expanded={menu === "more"} onClick={e => toggle("more", e.currentTarget)}><Icon name="more-vertical" /></PhoneLocalButton>
       {topBarRight && topBarRight.length > 0 && topBarSlotContext
         ? topBarRight.map(item => <Fragment key={item.id}>{item.render(topBarSlotContext)}</Fragment>)

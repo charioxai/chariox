@@ -3,7 +3,8 @@
 // The agents panel's content as the shell's slot mounts it: the person's agents, the search, the remembered filters and grouping,
 // and what opening an agent or changing a Room does. Where the panel sits (open, pinned, width) is the slot's. The panel itself is its
 // own chunk: a cold page draws its first paint from the remembered agents at once and loads the panel beside it.
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react"
+import { RoomViewRegistryContext } from "../room-view-registry-context.js"
 import {
   agentsPanelChoicesOf, agentsPanelCollapsedStatusesOf, noAgentsPanelFilters, personAgentKey,
   type AccountUsageSummary, type AgentsPanelChoices, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type KernelId, type Navigator, type PersonAgentRow, type PersonAgentStatus, type PersonAssistantRow, type RoomChange,
@@ -35,7 +36,7 @@ function useChoices({ device, section, change }: PersonLayout) {
   return [choices, setChoices] as const
 }
 
-export const AgentsPanelHost = memo(function AgentsPanelHost({ place, focusedAgent = null, navigator, layout, openRoom, openArchive, assistants = [], assistantMachines = [], selectedAssistant = null, onOpenAssistant, onCreateAssistant, onSetDefaultAssistant, onRenameAssistant, onDeleteAssistant, onNewRoom, startButton, favoriteRooms, toggleFavorite, openProject, pinnedProjects, toggleProjectPin, choice, choiceApplied, shows, usageSummaries, onUsageVisible }: {
+export const AgentsPanelHost = memo(function AgentsPanelHost({ place, focusedAgent = null, navigator, layout, openRoom, openArchive, assistants = [], assistantsLoading = false, assistantMachines = [], selectedAssistant = null, onOpenAssistant, onCreateAssistant, onSetDefaultAssistant, onClearDefaultAssistant, onRenameAssistant, onDeleteAssistant, onNewRoom, startButton, favoriteRooms, toggleFavorite, openProject, pinnedProjects, toggleProjectPin, choice, choiceApplied, shows, usageSummaries, onUsageVisible }: {
   readonly place: AgentsPanelPlace
   /** The currently focused agent across the shell, so the sidebar highlight matches the active Room pane and composer. */
   readonly focusedAgent?: string | null
@@ -51,11 +52,13 @@ export const AgentsPanelHost = memo(function AgentsPanelHost({ place, focusedAge
   readonly layout: PersonLayout
   readonly openRoom: (room: RoomLaunch) => Promise<void>
   readonly assistants?: readonly PersonAssistantRow[]
+  readonly assistantsLoading?: boolean
   readonly assistantMachines?: readonly { readonly id: KernelId; readonly name: string }[]
   readonly selectedAssistant?: string | null
   readonly onOpenAssistant?: (row: PersonAssistantRow) => void
   readonly onCreateAssistant?: (machineId: KernelId | null) => void
   readonly onSetDefaultAssistant?: (key: string) => void
+  readonly onClearDefaultAssistant?: (key: string) => void
   readonly onRenameAssistant?: (key: string, name: string) => void
   readonly onDeleteAssistant?: (key: string) => void
   readonly onNewRoom?: () => void
@@ -118,6 +121,10 @@ export const AgentsPanelHost = memo(function AgentsPanelHost({ place, focusedAge
     if (!place.pinned) place.close()
     else if (place.width === "expanded") place.setWidth("compact")
   }
+  const roomViews = useContext(RoomViewRegistryContext)
+  const onWarmRoom = useCallback((kernelId: KernelId, roomId: string, agentId?: string) => {
+    roomViews?.warm(navigator, kernelId, roomId, agentId)
+  }, [roomViews, navigator])
   const onOpen = (row: PersonAgentRow, revealHit: RevealHit | null) => {
     if (place.phone) place.phone.opened = { kernel: row.kernel_id, room: row.room_id }
     leave()
@@ -163,11 +170,11 @@ export const AgentsPanelHost = memo(function AgentsPanelHost({ place, focusedAge
     <PanelTop width={place.width} pinned={place.pinned} search="" onPin={() => place.setPinned(!place.pinned)} onWidth={() => place.setWidth(place.width === "compact" ? "expanded" : "compact")} onBack={onBack} />
     <LoadingMark />
   </div>
-  if (typeof panel !== "object" || !("AgentsPanel" in panel)) return <AgentsPanelFirstPaint agents={agents} assistants={assistants} selectedAssistant={selectedAssistant} choices={choices} collapsedStatuses={collapsedStatuses} onToggleStatus={toggleStatusGroup} place={place} selected={selected} failed={panel === "failed"}
+  if (typeof panel !== "object" || !("AgentsPanel" in panel)) return <AgentsPanelFirstPaint agents={agents} assistants={assistants} assistantsLoading={assistantsLoading} selectedAssistant={selectedAssistant} choices={choices} collapsedStatuses={collapsedStatuses} onToggleStatus={toggleStatusGroup} place={place} selected={selected} failed={panel === "failed"}
     showAll={clearFilters} onBack={onBack}
-    open={{ agent: row => onOpen(row, null), room: openRoomHeader, project: openProjectHeader, assistant: openAssistantRow, newAssistant: () => createAssistant(null), newRoom: startNewRoom }} />
-  return <panel.AgentsPanel navigator={navigator} agents={agents} assistants={assistants} assistantMachines={assistantMachines} selectedAssistant={selectedAssistant} onOpenAssistant={openAssistantRow} onCreateAssistant={createAssistant} onSetDefaultAssistant={onSetDefaultAssistant} onRenameAssistant={onRenameAssistant} onDeleteAssistant={onDeleteAssistant} onNewRoom={startNewRoom} place={place} choices={choices} change={setChoices} collapsedStatuses={collapsedStatuses} onToggleStatus={toggleStatusGroup} search={search} onSearch={setSearch}
-    selected={selected} takeFocus={takeFocus} startButton={startButton} onOpen={onOpen} changeRoom={changeRoom} favoriteRooms={favoriteRooms} toggleFavorite={toggleFavorite}
+    open={{ agent: row => onOpen(row, null), room: openRoomHeader, project: openProjectHeader, assistant: openAssistantRow, newAssistant: () => createAssistant(null), newRoom: startNewRoom, warm: onWarmRoom }} />
+  return <panel.AgentsPanel navigator={navigator} agents={agents} assistants={assistants} assistantsLoading={assistantsLoading} assistantMachines={assistantMachines} selectedAssistant={selectedAssistant} onOpenAssistant={openAssistantRow} onCreateAssistant={createAssistant} onSetDefaultAssistant={onSetDefaultAssistant} onClearDefaultAssistant={onClearDefaultAssistant} onRenameAssistant={onRenameAssistant} onDeleteAssistant={onDeleteAssistant} onNewRoom={startNewRoom} place={place} choices={choices} change={setChoices} collapsedStatuses={collapsedStatuses} onToggleStatus={toggleStatusGroup} search={search} onSearch={setSearch}
+    selected={selected} takeFocus={takeFocus} startButton={startButton} onOpen={onOpen} onWarmRoom={onWarmRoom} changeRoom={changeRoom} favoriteRooms={favoriteRooms} toggleFavorite={toggleFavorite}
     hiddenOpen={hiddenOpen} onToggleHidden={() => setHiddenOpen(value => !value)}
     openRoom={openRoomHeader} openProject={openProjectHeader} pinnedProjects={pinnedProjects} toggleProjectPin={toggleProjectPin} onSeeArchive={() => { leave(); openArchive() }} usageSummaries={usageSummaries} onUsageVisible={onUsageVisible} onBack={onBack} />
 })

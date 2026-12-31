@@ -9,12 +9,8 @@ import type { Collaboration } from "../control-plane/control-plane.js"
 import { inviteRoomCollaborators } from "./new-room-collaborations.js"
 import { kernelSupportsServiceTier } from "@chariox/kernel-transport/agent-configuration"
 
-/** Preparation succeeded, so correcting a refused Room need not create another slice or worktree. */
-export class PreparedRoomCreationError extends Error {
-  constructor(readonly prepared: NewRoomOptions, cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause), { cause })
-  }
-}
+import { PreparedRoomCreationError } from "./create-room-error.js"
+export { PreparedRoomCreationError } from "./create-room-error.js"
 
 export async function createRoom(link: KernelLink, options: NewRoomOptions, progress?: (message: string | null) => void, collaboration?: Collaboration) {
   const issues: string[] = []

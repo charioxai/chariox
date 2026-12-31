@@ -647,6 +647,38 @@ pub(super) fn has_schedule_state(
     Ok(has_outbox)
 }
 
+pub(super) fn has_due_or_pending_work(
+    conn: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    let has_due_schedule: bool = conn
+        .query_row(
+            "SELECT 1 FROM app_event_schedules
+             WHERE owner_id = ?1 AND installation_id = ?2 AND enabled = 1 AND next_fire_at_ms <= ?3
+             LIMIT 1",
+            params![owner_id, installation_id, now_ms],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if has_due_schedule {
+        return Ok(true);
+    }
+    let has_pending_outbox: bool = conn
+        .query_row(
+            "SELECT 1 FROM app_event_schedule_outbox
+             WHERE owner_id = ?1 AND installation_id = ?2 AND acked_at_ms IS NULL
+             LIMIT 1",
+            params![owner_id, installation_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(has_pending_outbox)
+}
+
 /// Reconciles an installation's durable schedules and unacknowledged outbox rows against its
 /// active signed release's `capabilities.schedules` grant (`allowed_events` + `max_schedules`):
 /// - When `allowed_events` is `None` or `max_schedules == 0`, disables every enabled schedule and

@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
+import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { decisionAsRequest, readRoomSnapshot } from "./room-state.js"
 
-const state = (interactions: unknown[]) => ({ SessionState: { session: { id: "r", agents: [], active_interactions: interactions }, agent_activity: {} } })
+const state = (interactions: unknown[]) => recordedSessionStateReply({ session: { id: "r", agents: [], active_interactions: interactions }, agent_activity: {} })
 const card = (extra: object = {}) => ({ surface: "card", card_type: "provider_native_permission", id: "i", kernel_operation_id: "handoff:op", title: "Agent hand-off", message: "Click Allow", choices: [{ id: "done", label: "Done", style: "primary" }], requested_at_ms: 1, ...extra })
 
 test("a hand-off card carries the browser tab it asks the person to act in; other cards carry none", () => {

@@ -76,6 +76,8 @@ impl DurableKernelStateStore {
         mutation: AppVerifiedInstallationMutation,
     ) -> Result<AppRegistryOutcome, AppVerifiedInstallationError> {
         validate_owner(trusted_owner)?;
+        let notifies_installations =
+            matches!(&mutation, AppVerifiedInstallationMutation::Commit { .. });
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::VerifiedApp(Box::new(
@@ -91,7 +93,11 @@ impl DurableKernelStateStore {
                 message: error.to_string(),
             }
         })?;
-        Ok(result?)
+        let outcome = result?;
+        if notifies_installations {
+            self.kernel_resource_changes.notify();
+        }
+        Ok(outcome)
     }
 }
 

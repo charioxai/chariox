@@ -12,8 +12,10 @@ import { chmod, copyFile, lstat, mkdir, readdir, readFile, rm } from 'node:fs/pr
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gzipSync } from 'node:zlib';
 
 export const GATEWAY_ENTRY = 'agent-trigger-main.mjs';
+export const WORKFLOW_PUBLICATION_GATEWAY_ENTRY = 'workflow-publication-main.mjs';
 export const GATEWAY_ASSETS_DIR = 'agent-trigger-assets';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -79,9 +81,13 @@ export async function buildAgentTriggerGateway({ output, repoRoot = REPO_ROOT, s
     });
   }
   const entrySource = join(root, 'apps/server/dist/agent-trigger-main.js');
+  const publicationSource = join(root, 'apps/server/dist/index.js');
   const assetsSource = join(root, 'packages/agent-trigger-gateway/dist/agent-trigger-assets');
   if (!(await lstat(entrySource).then((info) => info.isFile(), () => false))) {
     fail(`missing compiled server entrypoint ${entrySource}; run pnpm --filter @chariox/server run build first`);
+  }
+  if (!(await lstat(publicationSource).then((info) => info.isFile(), () => false))) {
+    fail(`missing compiled workflow publication entrypoint ${publicationSource}; run pnpm --filter @chariox/server run build first`);
   }
   if (!(await lstat(join(assetsSource, 'viewer.js')).then((info) => info.isFile(), () => false))) {
     fail(`missing compiled gateway viewer assets at ${assetsSource}; run pnpm --filter @chariox/agent-trigger-gateway run build first`);
@@ -89,32 +95,60 @@ export async function buildAgentTriggerGateway({ output, repoRoot = REPO_ROOT, s
 
   await rm(outDir, { recursive: true, force: true });
   await mkdir(outDir, { recursive: true, mode: 0o755 });
+  const assetsDest = join(outDir, GATEWAY_ASSETS_DIR);
+  const assets = await copyRegularTree(assetsSource, assetsDest);
+  if (!assets.includes('viewer.js')) {
+    fail('bundled gateway assets are missing viewer.js');
+  }
+  // Embed the viewer asset tree inside `agent-trigger-main.mjs` so single-file
+  // managed machine releases boot without a separate 100+ file directory.
+  const embeddedAssets = {};
+  for (const rel of assets) {
+    embeddedAssets[rel] = (await readFile(join(assetsDest, rel))).toString('base64');
+  }
+  const embeddedAssetsGzBase64 = gzipSync(Buffer.from(JSON.stringify(embeddedAssets), 'utf8'), {
+    level: 9,
+  }).toString('base64');
   const esbuild = await loadEsbuild(root);
-  const entryDest = join(outDir, GATEWAY_ENTRY);
-  await esbuild.build({
-    entryPoints: [entrySource],
-    outfile: entryDest,
+  const sharedBuild = {
     bundle: true,
     platform: 'node',
     format: 'esm',
     target: 'node22',
     minify: true,
     banner: {
+      js:
+        'import { createRequire as __charioxCreateRequire } from "node:module"; const require = __charioxCreateRequire(import.meta.url);' +
+        ` globalThis.__charioxEmbeddedAgentTriggerAssetsGzBase64 = ${JSON.stringify(embeddedAssetsGzBase64)};`,
+    },
+  };
+  const entryDest = join(outDir, GATEWAY_ENTRY);
+  await esbuild.build({
+    entryPoints: [entrySource],
+    outfile: entryDest,
+    ...sharedBuild,
+  });
+  await chmod(entryDest, 0o644);
+  const publicationDest = join(outDir, WORKFLOW_PUBLICATION_GATEWAY_ENTRY);
+  await esbuild.build({
+    entryPoints: [publicationSource],
+    outfile: publicationDest,
+    ...sharedBuild,
+    banner: {
       js: 'import { createRequire as __charioxCreateRequire } from "node:module"; const require = __charioxCreateRequire(import.meta.url);',
     },
   });
-  await chmod(entryDest, 0o644);
-  const assets = await copyRegularTree(assetsSource, join(outDir, GATEWAY_ASSETS_DIR));
-  if (!assets.includes('viewer.js')) {
-    fail('bundled gateway assets are missing viewer.js');
-  }
+  await chmod(publicationDest, 0o644);
   const entryBytes = await readFile(entryDest);
+  const publicationBytes = await readFile(publicationDest);
   return {
     output: outDir,
     entry: GATEWAY_ENTRY,
+    publicationEntry: WORKFLOW_PUBLICATION_GATEWAY_ENTRY,
     assetsDir: GATEWAY_ASSETS_DIR,
-    files: [GATEWAY_ENTRY, ...assets.map((asset) => `${GATEWAY_ASSETS_DIR}/${asset}`)],
+    files: [GATEWAY_ENTRY, WORKFLOW_PUBLICATION_GATEWAY_ENTRY, ...assets.map((asset) => `${GATEWAY_ASSETS_DIR}/${asset}`)],
     entrySha256: createHash('sha256').update(entryBytes).digest('hex'),
+    publicationEntrySha256: createHash('sha256').update(publicationBytes).digest('hex'),
   };
 }
 

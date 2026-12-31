@@ -55,6 +55,7 @@ fn tap(rig: &Rig, card: &(String, RuntimeInteraction), choice: &str) {
                 interaction_id: card.1.id().into(),
                 choice_id: choice.into(),
                 custom_reply: None,
+                username: None,
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,

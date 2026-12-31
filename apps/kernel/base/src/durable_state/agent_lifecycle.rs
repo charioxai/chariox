@@ -3,6 +3,10 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: home-owned task/inbox transactions.
 //! No provider I/O occurs here. Intent commits precede every dispatch.
 pub const ROOM_ENDED_OR_AGENT_REMOVED_REASON: &str = "Room ended or agent removed";
+/// The inbox kind a sender gets when an urgent message that had to wait finally arrives.
+pub const MESSAGE_DELIVERED: &str = "message_delivered";
+/// Internal payload flag on a delayed urgent message requesting a `MESSAGE_DELIVERED` notice.
+pub const NOTIFY_SENDER_ON_DELIVERY: &str = "notify_sender_on_delivery";
 
 pub mod answer_excerpt;
 #[cfg(test)]
@@ -103,7 +107,7 @@ mod wait_takeovers;
 mod wake_tests;
 mod wakeable;
 mod wakes;
-pub use wakes::owner_wait_closed;
+pub use wakes::{owner_wait_closed, WAIT_ALREADY_ENDED_CODE, WAIT_HAS_OTHER_OPEN_WORK_CODE};
 mod watch_adoption;
 mod workflow_tasks;
 mod working_questions;
@@ -126,9 +130,9 @@ use types::{REQUEST_GATE_CANCELLED, REQUEST_GATE_RUNNING, REQUEST_GATE_WAITING};
 mod wake_receipts;
 pub use types::{
     unresolved_source_outcome, work_obligation, work_one, work_payload, work_row, work_rows,
-    work_state, work_state_wire, CancelInitiator, CutBatch, InboxEvent, InboxReader, Operation,
-    Outcome, PublicationDelivery, Registration, ReturnedWorkerTask, UndeliveredDelegateEnd,
-    WakeEnd,
+    work_state, work_state_wire, AttemptOutcome, CancelInitiator, CutBatch, InboxEvent,
+    InboxReader, Operation, Outcome, PublicationDelivery, Registration, ReturnedWorkerTask,
+    UndeliveredDelegateEnd, WakeEnd,
 };
 pub const SWEEP_MS: u64 = 30_000;
 pub const DELIVERY_TIMEOUT_MS: u64 = 120_000;
@@ -187,6 +191,7 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE TABLE IF NOT EXISTS agent_reply_turn_outcomes(sequence INTEGER PRIMARY KEY,success INTEGER NOT NULL,public_answer TEXT NOT NULL,seen INTEGER NOT NULL,reread INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_held_turn_ends(task_id TEXT PRIMARY KEY,prompt_id TEXT NOT NULL,through_sequence INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_registrations(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,payload TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_registration_labels(registration_id TEXT PRIMARY KEY,label TEXT NOT NULL) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS agent_wait_takeovers(task_id TEXT NOT NULL,registration_id TEXT NOT NULL,PRIMARY KEY(task_id,registration_id)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS agent_wait_takeovers_registration ON agent_wait_takeovers(registration_id);
     CREATE TABLE IF NOT EXISTS agent_wait_takeover_ends(registration_id TEXT PRIMARY KEY,task_id TEXT NOT NULL) WITHOUT ROWID;
@@ -269,6 +274,7 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     backfill_inbox_indexes(db)?;
     leased_processes::initialize(db)?;
     worker_stops::initialize(db)?;
+    settled_waits::repair_quarantined_expired_waits(db)?;
     workflow_tasks::initialize(db)
 }
 
@@ -485,6 +491,7 @@ fn backfill_inbox_indexes(db: &mut Connection) -> Result<(), DaemonError> {
 }
 impl DurableKernelStateStore {
     pub fn agent_lifecycle(&self, operation: Operation) -> Result<Outcome, DaemonError> {
+        let wakes_scheduler = !matches!(operation, Operation::Outside(_));
         let step = transition_log::followed_step(&operation);
         let outcome = self.enqueue_agent_lifecycle(operation)?.wait()?;
         if let Some(step) = step {
@@ -492,7 +499,11 @@ impl DurableKernelStateStore {
         }
         // Any commit can end the last wait of a finished task: its publisher reads what is due.
         self.agent_lifecycle_committed.notify_one();
-        self.wake_scheduler_notify.notify_one();
+        // Outside-event writes never arm wakes or deadlines; notifying the scheduler here would
+        // make `publish_changed_agent_trees` wake its own loop immediately.
+        if wakes_scheduler {
+            self.wake_scheduler_notify.notify_one();
+        }
         Ok(outcome)
     }
 
@@ -507,6 +518,7 @@ impl DurableKernelStateStore {
             atomic::{AtomicU8, Ordering},
             Arc,
         };
+        let wakes_scheduler = !matches!(operation, Operation::Outside(_));
         let step = transition_log::followed_step(&operation);
         let gate = Arc::new(AtomicU8::new(REQUEST_GATE_WAITING));
         let (response, receive) = mpsc::channel();
@@ -549,7 +561,9 @@ impl DurableKernelStateStore {
             transition_log::log_step(step, &outcome);
         }
         self.agent_lifecycle_committed.notify_one();
-        self.wake_scheduler_notify.notify_one();
+        if wakes_scheduler {
+            self.wake_scheduler_notify.notify_one();
+        }
         Ok(outcome)
     }
 
@@ -930,8 +944,12 @@ impl DurableKernelStateStore {
     ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.unpublished_done",
-            "rowid IN (SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_done_pending \
-             WHERE state='done' AND terminal_outcome_recorded=0 AND room_id=?1 AND agent_id=?2)",
+            "rowid IN (\
+             SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_done_pending \
+              WHERE state='done' AND terminal_outcome_recorded=0 AND room_id=?1 AND agent_id=?2 \
+             UNION \
+             SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_cancelled_pending \
+              WHERE state='cancelled' AND terminal_outcome_recorded=0 AND room_id=?1 AND agent_id=?2)",
             params![room, agent],
         )
     }
@@ -1257,6 +1275,62 @@ impl DurableKernelStateStore {
         let db = self.lock_connection("agent.lifecycle.subscriptions")?;
         registrations(&db, task)
     }
+    pub fn set_agent_registration_label(
+        &self,
+        registration_id: &str,
+        label: &str,
+    ) -> Result<(), DaemonError> {
+        let trimmed = label.trim();
+        if registration_id.trim().is_empty() || trimmed.is_empty() {
+            return Ok(());
+        }
+        self.agent_lifecycle(Operation::SetRegistrationLabel {
+            registration_id: registration_id.into(),
+            label: trimmed.into(),
+        })
+        .map(|_| ())
+    }
+    pub fn agent_registration_labels(
+        &self,
+        registration_ids: &[String],
+    ) -> Result<std::collections::BTreeMap<String, String>, DaemonError> {
+        let mut labels = std::collections::BTreeMap::new();
+        if registration_ids.is_empty() {
+            return Ok(labels);
+        }
+        let db = self.lock_connection("agent.lifecycle.registration_labels")?;
+        let mut query = db
+            .prepare_cached("SELECT label FROM agent_registration_labels WHERE registration_id=?1")
+            .map_err(sql)?;
+        for id in registration_ids {
+            if let Some(label) = query
+                .query_row([id.as_str()], |row| row.get::<_, String>(0))
+                .optional()
+                .map_err(sql)?
+            {
+                labels.insert(id.clone(), label);
+            }
+        }
+        Ok(labels)
+    }
+    pub fn agent_registration_label_for_source(
+        &self,
+        task_id: &str,
+        source_id: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.registration_label_for_source")?;
+        let mut query = db
+            .prepare_cached(
+                "SELECT l.label FROM agent_registrations r \
+                 JOIN agent_registration_labels l ON l.registration_id=r.id \
+                 WHERE r.task_id=?1 AND r.source_id=?2 ORDER BY r.rowid DESC LIMIT 1",
+            )
+            .map_err(sql)?;
+        query
+            .query_row(params![task_id, source_id], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(sql)
+    }
     pub fn agent_registration_page(
         &self,
         recipient: (&str, &str),
@@ -1569,6 +1643,83 @@ impl DurableKernelStateStore {
             decode_inbox(seq, room, agent, &source, &id, &payload)
         })
         .collect()
+    }
+    /// Unsettled `reply_requested` messages owed by `task_id` (either started by the request
+    /// directly as `agent-event-<agent>-<seq>` or bound in `agent_reply_turns`).
+    pub fn agent_unsettled_reply_events_for_task(
+        &self,
+        room: &str,
+        agent: &str,
+        task_id: &str,
+    ) -> Result<Vec<InboxEvent>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.task_replies")?;
+        let mut q = db
+            .prepare(
+                "SELECT i.sequence,i.source_id,i.occurrence_id,i.payload
+                 FROM agent_inbox i
+                 WHERE i.room_id=?1
+                   AND i.agent_id=?2
+                   AND json_valid(i.payload)
+                   AND json_extract(i.payload,'$.reply_requested')=1
+                   AND (
+                       EXISTS(
+                           SELECT 1 FROM agent_reply_turns l
+                           WHERE l.sequence=i.sequence AND l.task_id=?3
+                       )
+                       OR (
+                           'agent-event-' || i.agent_id || '-' || i.sequence = ?3
+                           AND NOT EXISTS(
+                               SELECT 1 FROM agent_reply_turns l
+                               WHERE l.sequence=i.sequence
+                           )
+                       )
+                   )
+                   AND NOT EXISTS(
+                       SELECT 1 FROM agent_source_occurrences o
+                       WHERE o.room_id=i.room_id
+                         AND o.source_id='agent-event-' || i.agent_id || '-' || i.sequence
+                   )
+                 ORDER BY i.sequence",
+            )
+            .map_err(sql)?;
+        let rows = q
+            .query_map(params![room, agent, task_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sql)?;
+        rows.map(|row| {
+            let (seq, source, id, payload) = row.map_err(sql)?;
+            decode_inbox(seq, room, agent, &source, &id, &payload)
+        })
+        .collect()
+    }
+    /// Whether `task` still owes an unsettled `reply_requested` answer to another agent.
+    pub fn agent_task_owes_reply(&self, task: &AgentTaskExecution) -> Result<bool, DaemonError> {
+        Ok(!self
+            .agent_unsettled_reply_events_for_task(&task.room_id, &task.agent_id, &task.task_id)?
+            .is_empty())
+    }
+    /// Binds any unsettled reply requests of `original_task_id` to an automatic repeat task so
+    /// the repeat delivers the answer once when it finishes.
+    pub fn agent_bind_reply_repeat(
+        &self,
+        room: &str,
+        agent: &str,
+        original_task_id: &str,
+        repeat_task_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::BindReplyRepeat {
+            room: room.to_owned(),
+            agent: agent.to_owned(),
+            original_task: original_task_id.to_owned(),
+            repeat_task: repeat_task_id.to_owned(),
+        })
+        .map(|_| ())
     }
     /// The send boundary's cut of this prompt's batch (row 619), rebuilt from the rows it wrote:
     /// the rows the batch was admitted with (those it still carries and the cut ones) and the
@@ -3318,8 +3469,35 @@ pub fn is_plain(tx: &Transaction<'_>, task: &AgentTaskExecution) -> Result<bool,
     }
     let owes_reply: bool = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_reply_turns WHERE task_id=?1 AND started_by_request=1)",
-            [&task.task_id],
+            "SELECT EXISTS(
+                 SELECT 1 FROM agent_reply_turns l
+                 JOIN agent_inbox i ON i.sequence=l.sequence
+                 WHERE l.task_id=?1
+                   AND i.room_id=?2
+                   AND l.started_by_request=1
+                   AND NOT EXISTS(
+                       SELECT 1 FROM agent_source_occurrences o
+                       WHERE o.room_id=i.room_id
+                         AND o.source_id='agent-event-' || i.agent_id || '-' || i.sequence
+                   )
+             ) OR EXISTS(
+                 SELECT 1 FROM agent_inbox i
+                 WHERE i.room_id=?2
+                   AND i.agent_id=?3
+                   AND json_valid(i.payload)
+                   AND json_extract(i.payload,'$.reply_requested')=1
+                   AND 'agent-event-' || i.agent_id || '-' || i.sequence = ?1
+                   AND NOT EXISTS(
+                       SELECT 1 FROM agent_reply_turns l
+                       WHERE l.sequence=i.sequence
+                   )
+                   AND NOT EXISTS(
+                       SELECT 1 FROM agent_source_occurrences o
+                       WHERE o.room_id=i.room_id
+                         AND o.source_id='agent-event-' || i.agent_id || '-' || i.sequence
+                   )
+             )",
+            params![task.task_id, task.room_id, task.agent_id],
             |r| r.get(0),
         )
         .map_err(sql)?;

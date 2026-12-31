@@ -4,9 +4,10 @@ import { memo, type ComponentProps } from "react"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import type { NewRoom } from "./new-room.js"
-import { Overlay } from "./overlay.js"
+import { DeferredOverlay as Overlay } from "./deferred-overlay.js"
+import { withPressStyles } from "./press-ready.js"
 
-const dialog = deferredChunk("new-room", () => import("./new-room.js"))
+const dialog = deferredChunk("new-room", withPressStyles(() => import("./new-room.js")))
 export const loadNewRoomDialog = dialog.load
 
 /** Starts loading the New Room chunk ahead of a click so the popup opens without a blank pause. */

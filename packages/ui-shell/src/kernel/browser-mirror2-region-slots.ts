@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { openMirror2RegionSurface, releasePatch } from './browser-mirror2-region-surface.js'
+import { openMirror2RegionSurface, releasePatch, syncRegionLayers } from './browser-mirror2-region-surface.js'
 import { compositedSize } from './browser-mirror2-region-composite.js'
 import type { Mirror2RegionSlot } from './browser-mirror2-regions.js'
 import type { Mirror2Op, Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
@@ -167,7 +167,7 @@ export class Mirror2RegionSlots {
   private opAffectsStyle(op: Mirror2Op): boolean {
     if (op.op === 'css' || op.op === 'adopted' || op.op === 'children' || op.op === 'size' || op.op === 'state') return true
     if (op.op !== 'attr') return false
-    if (op.name === 'style' || op.name === 'class' || this.ids.has(op.id)) return true
+    if (op.name === 'style' || op.name === 'class' || op.name === 'hidden' || op.name === 'open' || this.ids.has(op.id)) return true
     const target = this.context.node(op.id)
     if (!target || target.nodeType !== 1) return false
     const doc = target.ownerDocument
@@ -235,11 +235,13 @@ export class Mirror2RegionSlots {
     for (let i = 0; !mayAffectStyle && i < ops.length; i++) {
       mayAffectStyle = this.opAffectsStyle(ops[i]!)
     }
+    const layerDocs = mayAffectStyle ? new Set<Document>() : null
     // Track only opaque records, never scan a large mirrored document on each
     // heartbeat/key echo. IntersectionObserver avoids synchronous layout reads.
     for (const id of this.ids) {
       const record = this.context.record(id), element = this.context.node(id) as HTMLElement | undefined
       if (!record?.size || !element?.isConnected) continue
+      if (layerDocs && element.ownerDocument) layerDocs.add(element.ownerDocument)
       if (checkCanvasLayout && element.localName === 'canvas' && !this.canvasLayouts.has(element) && element.ownerDocument.defaultView?.getComputedStyle(element).display === 'inline') {
         this.canvasLayouts.set(element,{value:element.style.getPropertyValue('display'),priority:element.style.getPropertyPriority('display')})
         element.style.setProperty('display','inline-block','important')
@@ -254,6 +256,7 @@ export class Mirror2RegionSlots {
     }
     this.canvasLayoutDirty = false
     this.publish()
+    if (layerDocs) for (const doc of layerDocs) syncRegionLayers(doc)
   }
   private publish(): void {
     if (!this.hasPacket) return

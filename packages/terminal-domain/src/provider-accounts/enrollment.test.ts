@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
+import { startProviderLoginRequest } from "@chariox/kernel-transport/provider-account-requests"
 import {
   enrollProviderAccount,
   providerLoginAuthorizationUrl,
@@ -10,6 +11,12 @@ import {
   providerLoginVaultEntries,
   providerLoginVaultOrigin,
 } from "./enrollment.js"
+import {
+  clearProviderRegistry,
+  readProviderRegistry,
+  setProviderRegistry,
+} from "../launch/provider-catalog.js"
+import { registerRecordedKernelProviders } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { providerAccountFailure } from "./failure.js"
 import type { VaultEntry } from "../vault/entries.js"
 
@@ -51,13 +58,63 @@ test("enrollment never sends a created profile id to a replacement machine", asy
   assert.equal(sends, 1)
 })
 
-test("Claude has one sign-in: the account's own login runs all of its agents", () => {
+test("Claude has one sign-in: the account's own login runs all of its agents", (t) => {
+  registerRecordedKernelProviders()
+  t.after(registerRecordedKernelProviders)
   assert.deepEqual(providerLoginMethodOptions("claude").map((option) => option.value), ["terminal"])
   assert.deepEqual(providerLoginMethodOptions("claude", "setup_token").map((option) => option.value), ["setup_token", "terminal"])
   assert.deepEqual(providerLoginMethodOptions("claude", "terminal").map((option) => option.value), ["terminal", "setup_token"])
   assert.deepEqual(providerLoginMethodOptions("codex").map((option) => option.value), ["device_code"])
   assert.equal(providerLoginMethodOptions("opencode")[0]?.value, "opencode_go_api_key")
-  assert.deepEqual(providerLoginMethodOptions("acme"), [{ value: "terminal", label: "Provider sign-in" }])
+  assert.deepEqual(providerLoginMethodOptions("acme"), [{ value: "", label: "Provider sign-in" }])
+})
+
+test("protocol 1137: older kernels without login_methods fall back cleanly and invented providers work with zero page edits", (t) => {
+  t.after(registerRecordedKernelProviders)
+  clearProviderRegistry()
+  // Older kernel omits login_methods: simple default button, omits `method` on the wire so the kernel picks its own default, and exposes no wrong Vault origin.
+  setProviderRegistry(readProviderRegistry({
+    codex: { provider: "codex", display_name: "Codex", backends: [{ id: "codex", label: "Codex" }], hosts_third_party_models: false },
+  })!)
+  assert.deepEqual(providerLoginMethodOptions("codex"), [{ value: "", label: "Provider sign-in" }])
+  assert.deepEqual(
+    startProviderLoginRequest("codex", "default", providerLoginMethodOptions("codex")[0]!.value, 1124),
+    { StartProviderLogin: { provider: "codex", account_profile: "default" } },
+  )
+  assert.equal(providerLoginVaultOrigin("codex", "device_code"), null)
+
+  // Invented provider advertised by a 1137+ kernel appears with its own methods, preference order and Vault origin.
+  setProviderRegistry(readProviderRegistry({
+    acme: {
+      provider: "acme",
+      display_name: "Acme",
+      backends: [{ id: "acme", label: "Acme" }],
+      hosts_third_party_models: false,
+      login_methods: [
+        { value: "acme_key", label: "Acme API key", vault_origin: "https://acme.example" },
+        { value: "acme_token", label: "Acme one-year token", only_when_preferred: true },
+        { value: "terminal", label: "Acme CLI login" },
+      ],
+      reports_usage_meters: false,
+    },
+  })!)
+  assert.deepEqual(providerLoginMethodOptions("acme"), [
+    { value: "acme_key", label: "Acme API key" },
+    { value: "terminal", label: "Acme CLI login" },
+  ])
+  assert.deepEqual(providerLoginMethodOptions("acme", "acme_token").map((option) => option.value), ["acme_token", "acme_key", "terminal"])
+  assert.equal(providerLoginVaultOrigin("acme", "acme_key"), "https://acme.example")
+  assert.equal(providerLoginVaultOrigin("acme", "terminal"), null)
+
+  // A second older kernel joining the same session does not erase a 1137 kernel's login_methods.
+  setProviderRegistry(readProviderRegistry({
+    acme: { provider: "acme", display_name: "Acme", backends: [{ id: "acme", label: "Acme" }], hosts_third_party_models: false },
+  })!)
+  assert.deepEqual(providerLoginMethodOptions("acme"), [
+    { value: "acme_key", label: "Acme API key" },
+    { value: "terminal", label: "Acme CLI login" },
+  ])
+  assert.equal(providerLoginVaultOrigin("acme", "acme_key"), "https://acme.example")
 })
 
 test("terminal login output is shown without control sequences and exposes its authorization URL", () => {
@@ -81,7 +138,9 @@ test("MP-08 / MP-11 enrollment rejects a login returned for a different profile"
   await assert.rejects(enrollProviderAccount({ kernelRef: "a", currentKernelRef: () => "a", protocolVersion: 567, send: async () => ++sends === 1 ? { ProviderAccountProfile: { profile: { provider: "codex", profile_id: "new" } } } : { ProviderLoginStarted: { login: { provider: "codex", account_profile: "other", login_kind: "chatgptDeviceCode" } } } }, { provider: "codex", label: "New", method: "device_code" }), /provider login response/)
 })
 
-test("only the OpenCode API-key sign-ins take a Vault entry, bound to opencode.ai", () => {
+test("only the OpenCode API-key sign-ins take a Vault entry, bound to opencode.ai", (t) => {
+  registerRecordedKernelProviders()
+  t.after(registerRecordedKernelProviders)
   assert.equal(providerLoginVaultOrigin("opencode", "opencode_go_api_key"), "https://opencode.ai")
   assert.equal(providerLoginVaultOrigin("opencode", "opencode_zen_api_key"), "https://opencode.ai")
   assert.equal(providerLoginVaultOrigin("opencode", "terminal"), null)

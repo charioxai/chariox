@@ -239,15 +239,51 @@ fn ensure_configured_mcp_servers_connected(
     Ok(())
 }
 
-/// The run's own rules, then what the person allowed for this conversation: the last match counts.
+/// The run's own rules, then read access to this agent's prompt-attachment roots, then what the
+/// person allowed for this conversation: the last match counts.
 pub fn session_rules(run: &RuntimeProviderRun, allowed: &[serde_json::Value]) -> serde_json::Value {
     let mut rules = opencode_session_permission_rules(run);
     if !run.read_only_discovery() {
         if let Some(rules) = rules.as_array_mut() {
+            if !super::is_structured_fixture(run.adapter_key(), run.model()) {
+                rules.extend(opencode_prompt_attachment_external_directory_rules(run));
+            }
             rules.extend_from_slice(allowed);
         }
     }
     rules
+}
+
+fn opencode_prompt_attachment_external_directory_rules(
+    run: &RuntimeProviderRun,
+) -> Vec<serde_json::Value> {
+    if run.session_id() == "provider-account" {
+        return Vec::new();
+    }
+    let Some(agent_id) = run.agent_instance_id() else {
+        return Vec::new();
+    };
+    let Ok(root) =
+        crate::boundary_helpers::prompt_attachment_materialization::ensure_inline_prompt_attachment_root(
+            run.session_id(),
+            agent_id,
+        )
+    else {
+        return Vec::new();
+    };
+    let dir = root.display().to_string();
+    vec![
+        serde_json::json!({
+            "permission": "external_directory",
+            "pattern": dir,
+            "action": "allow"
+        }),
+        serde_json::json!({
+            "permission": "external_directory",
+            "pattern": format!("{}/*", root.display()),
+            "action": "allow"
+        }),
+    ]
 }
 
 fn opencode_session_permission_rules(run: &RuntimeProviderRun) -> serde_json::Value {
@@ -607,6 +643,7 @@ fn send_opencode_prompt(
         }
     }
     let message_id = next_opencode_message_id();
+    let attachment_root = crate::provider::prompt_attachments::agent_attachment_root_for_run(run);
     client.submit_prompt(
         state.session_id(),
         &message_id,
@@ -617,6 +654,7 @@ fn send_opencode_prompt(
         run.variant(),
         run.execution_mode(),
         envelope.steering,
+        attachment_root.as_deref(),
     )?;
     if envelope.steering {
         state.note_steer_submitted(message_id);

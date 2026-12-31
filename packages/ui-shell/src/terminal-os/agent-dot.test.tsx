@@ -33,3 +33,22 @@ test("row 2161: error mark never draws a lone letter E, shows a plain dot in tig
   const subAgentSource = readFileSync(new URL("../../src/terminal-os/sub-agent-ui.tsx", import.meta.url), "utf8")
   assert.doesNotMatch(subAgentSource, /===\s*"error"\s*\?\s*"E"/, "sub-agent error marks never render a lone letter E")
 })
+
+test("row 2979: AgentDot supports custom 'Usage over' label when error status is a usage-limit choice, and hides it when idle", async t => {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  await act(async () => root.render(<>
+    <AgentDot status="error" label="Usage over" data-testid="usage-over" />
+    <AgentDot status="idle" label="Usage over" data-testid="idle-armed" />
+  </>))
+
+  const usageOver = host.querySelector('[data-testid="usage-over"]')!
+  const idleArmed = host.querySelector('[data-testid="idle-armed"]')!
+  assert.equal(usageOver.textContent, "Usage over")
+  assert.match(usageOver.className, /\bagent-dot-labeled\b/)
+  assert.equal(idleArmed.textContent, "")
+  assert.doesNotMatch(idleArmed.className, /\bagent-dot-labeled\b/)
+})

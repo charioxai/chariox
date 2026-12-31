@@ -606,6 +606,7 @@ impl KernelRuntimeOwnedState {
                     reply: None,
                     withdrawn: false,
                     files: Vec::new(),
+                    site_login: false,
                 });
             }
             return Ok(());

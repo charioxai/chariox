@@ -162,6 +162,20 @@ pub struct LeasedWorkflowTurnBinding {
     pub context: RemoteWorkflowTurnContext,
 }
 
+/// A home steer attached to a queued backing prompt while its worker provider
+/// run is still `Starting`. Kept in worker-local state (and hot-reload
+/// handover) so its durable receipt stays `Dispatching` until the promoted turn
+/// is actually dispatched (`Accepted`) or dropped/stopped (`Rejected`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedLeasedPromptSteer {
+    pub leased_agent_id: String,
+    pub backing_prompt_id: String,
+    pub backing_prompt_created_at_ms: u64,
+    pub steer_id: String,
+    pub target_home_prompt_id: String,
+    pub worker_provider_run_id: String,
+}
+
 impl LeasedAgent {
     #[allow(clippy::too_many_arguments)]
     #[allow(

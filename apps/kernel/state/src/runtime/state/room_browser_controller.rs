@@ -227,9 +227,7 @@ impl KernelRuntimeState {
         };
         protection.register_command(session_id, &command)?;
         let response = if let Some(slice) = self.owned.slice_store.environment_slice(session_id) {
-            // Keep the relay client's large future off callers' async stacks. Local
-            // controller operations stay allocation-free; only the remote boundary
-            // owns this boxed transport future.
+            // Keep the relay client's large future off callers' async stacks.
             Box::pin(self.route_room_browser_controller_command(
                 session_id,
                 slice,
@@ -251,14 +249,17 @@ impl KernelRuntimeState {
                 ));
             }
             // Cancellation signals the active execution without taking its supervisor
-            // lock or waiting behind a secret insertion's observation barrier.
-            execute_local(
+            // lock or waiting behind a secret insertion's observation barrier. Keep
+            // `execute_local`'s multi-branch async state and `KernelRuntimeState`
+            // captures off callers' stacks so `room_browser_controller_command`
+            // stays bounded as runtime state grows.
+            Box::pin(execute_local(
                 self.clone(),
                 self.owned.browser_controller_processes.clone(),
                 self.owned.computer_input_executions.clone(),
                 session_id,
                 command,
-            )
+            ))
             .await?
         };
         let response = protection.scrub_response(session_id, response)?;
@@ -485,13 +486,13 @@ impl KernelRuntimeState {
                 "browser_controller_unavailable: slice has no configured controller",
             ));
         }
-        let response = execute_local(
+        let response = Box::pin(execute_local(
             self.clone(),
             self.owned.browser_controller_processes.clone(),
             self.owned.computer_input_executions.clone(),
             session_id,
             command,
-        )
+        ))
         .await
         .map_err(|error| protection.scrub_error(session_id, error))?;
         protection.scrub_response(session_id, response)

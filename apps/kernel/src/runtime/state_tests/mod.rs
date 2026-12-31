@@ -1722,6 +1722,9 @@ pub(crate) mod agent_delivery_recovery_tests;
 pub(crate) mod agent_inbox_brief_tests;
 #[cfg(feature = "test-group-state")]
 #[cfg(test)]
+pub(crate) mod agent_inbox_delivery_race_tests;
+#[cfg(feature = "test-group-state")]
+#[cfg(test)]
 pub(crate) mod agent_membership_read_tests;
 #[cfg(feature = "test-group-state")]
 #[cfg(test)]

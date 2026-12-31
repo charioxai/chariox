@@ -21,6 +21,7 @@ import { installOverviewStyles } from "./shell-sheets.js"
 import { WindowIcon } from "./window-icon.js"
 import { windowTitle } from "./window-title.js"
 import { useMenuKeys } from "./use-choice-menu.js"
+import "./press-styles.js"
 
 installOverviewStyles(overviewStyles)
 

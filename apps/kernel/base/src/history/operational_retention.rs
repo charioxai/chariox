@@ -13,6 +13,22 @@ use super::OperationalHistoryStore;
 
 const OPERATIONAL_HISTORY_WAL_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static REFUSE_NEXT_CHECKPOINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn start_checkpoint_thread(run: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    #[cfg(test)]
+    if REFUSE_NEXT_CHECKPOINT.replace(false) {
+        return Err(std::io::Error::other("no thread available for checkpoint"));
+    }
+    std::thread::Builder::new()
+        .name("chariox-history-checkpoint".to_string())
+        .spawn(run)
+        .map(|_| ())
+}
+
 impl OperationalHistoryStore {
     pub(super) fn checkpoint_large_wal(&self) -> Result<(), DaemonError> {
         self.appended_bytes_since_wal_check
@@ -143,7 +159,13 @@ impl OperationalHistoryStore {
     fn checkpoint_without_blocking_appends(&self) -> Result<(), DaemonError> {
         #[cfg(any(test, feature = "test-support"))]
         if crate::is_test_harness() {
-            return self.checkpoint_wal();
+            #[cfg(test)]
+            let injecting = REFUSE_NEXT_CHECKPOINT.get();
+            #[cfg(not(test))]
+            let injecting = false;
+            if !injecting {
+                return self.checkpoint_wal();
+            }
         }
         if self
             .checkpoint_in_progress
@@ -153,29 +175,33 @@ impl OperationalHistoryStore {
             return Ok(());
         }
         let store = self.clone();
-        match std::thread::Builder::new()
-            .name("chariox-history-checkpoint".to_string())
-            .spawn(move || {
-                if let Err(error) = store.checkpoint_wal() {
-                    crate::logging::warn_with_fields(
-                        "daemon.history",
-                        "failed to checkpoint operational history",
-                        serde_json::json!({
-                            "path": store.path().display().to_string(),
-                            "error": error.to_string(),
-                        }),
-                    );
-                }
-                store.checkpoint_in_progress.store(false, Ordering::Release);
-            }) {
-            Ok(_) => Ok(()),
+        match start_checkpoint_thread(move || {
+            if let Err(error) = store.checkpoint_wal() {
+                crate::logging::warn_with_fields(
+                    "daemon.history",
+                    "failed to checkpoint operational history",
+                    serde_json::json!({
+                        "path": store.path().display().to_string(),
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+            store.checkpoint_in_progress.store(false, Ordering::Release);
+        }) {
+            Ok(()) => Ok(()),
             Err(error) => {
                 self.checkpoint_in_progress.store(false, Ordering::Release);
-                Err(DaemonError::SessionHistoryFailed {
-                    session_id: None,
-                    operation: "spawn operational history checkpoint",
-                    message: error.to_string(),
-                })
+                // The required writer is already running. A failed launch
+                // leaves the WAL intact for the next size check or reopen.
+                crate::logging::warn_with_fields(
+                    "daemon.history",
+                    "History maintenance could not start and will retry at the next size check.",
+                    serde_json::json!({
+                        "path": self.path().display().to_string(),
+                        "error": error.to_string(),
+                    }),
+                );
+                Ok(())
             }
         }
     }
@@ -231,5 +257,68 @@ fn history_retention_error(operation: &'static str, error: rusqlite::Error) -> D
         session_id: None,
         operation,
         message: error.to_string(),
+    }
+}
+
+#[test]
+fn row2910_checkpoint_thread_refusal_preserves_history_and_allows_retry() {
+    use super::{HistoryEvent, HistoryEventTurnContext, SessionHistoryEntry};
+    let root = crate::test_support::TestTempDir::new("history-checkpoint-refusal");
+    let path = root.join("history.db");
+    let event = |sequence, session| {
+        let entry = SessionHistoryEntry::provider_output(
+            session,
+            "run",
+            Some("agent"),
+            crate::terminal::TerminalOutputKind::ProviderOutput,
+            Some(format!("chunk-{sequence}")),
+            "kept",
+        );
+        HistoryEvent::transcript(sequence, &entry, HistoryEventTurnContext::default())
+    };
+    let store = OperationalHistoryStore::open(path.clone()).unwrap();
+    store.append(&event(1, "before")).unwrap();
+    drop(store);
+    // Keep an idle connection so SQLite cannot retire the WAL at last close.
+    let keeper = rusqlite::Connection::open(&path).unwrap();
+    keeper
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE checkpoint_fixture(value BLOB);
+         INSERT INTO checkpoint_fixture VALUES (zeroblob(17825792));",
+        )
+        .unwrap();
+    assert!(
+        database_file_size(&path.with_extension("db-wal"))
+            > OPERATIONAL_HISTORY_WAL_CHECKPOINT_BYTES
+    );
+    REFUSE_NEXT_CHECKPOINT.set(true);
+    let reopened = OperationalHistoryStore::open(path.clone());
+    assert!(
+        !REFUSE_NEXT_CHECKPOINT.replace(false),
+        "did not reach thread creation"
+    );
+    let store = reopened.expect("optional maintenance must not stop startup");
+    assert!(!store.checkpoint_in_progress.load(Ordering::Acquire));
+    assert!(store.has_session_events("before").unwrap());
+    // An acknowledged append must not turn into a failure for the same reason.
+    store.appended_bytes_since_wal_check.store(
+        super::OPERATIONAL_HISTORY_WAL_CHECK_INTERVAL_BYTES,
+        Ordering::Release,
+    );
+    REFUSE_NEXT_CHECKPOINT.set(true);
+    let appended = store.append(&event(2, "after"));
+    assert!(!REFUSE_NEXT_CHECKPOINT.replace(false));
+    appended.unwrap();
+    assert!(!store.checkpoint_in_progress.load(Ordering::Acquire));
+    store
+        .checkpoint_after_append(super::OPERATIONAL_HISTORY_WAL_CHECK_INTERVAL_BYTES)
+        .unwrap();
+    assert_eq!(store.wal_size_bytes(), 0);
+    drop(store);
+    drop(keeper);
+    let final_store = OperationalHistoryStore::open(path).unwrap();
+    for session in ["before", "after"] {
+        assert!(final_store.has_session_events(session).unwrap());
     }
 }

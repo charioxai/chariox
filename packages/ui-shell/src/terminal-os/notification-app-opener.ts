@@ -6,7 +6,7 @@ import type { AppWindowMode, KernelId, Navigator, OutlineKernel } from "@chariox
 import type { InstalledAppAnswer } from "./installed-app-check.js"
 import { machineOutOfReach } from "./kernel-status.js"
 import type { MachineAppEntry } from "./machine-apps.js"
-import { resolveNotificationAppEntry } from "./notification-center/open-inbox-target.js"
+import { resolveNotificationAppEntry } from "./notification-center/resolve-notification-app.js"
 import type { OpenAppItem } from "./pane-turn-info.js"
 
 type OpenAppView = (kernelId: KernelId, installationId: string, name: string, windowMode?: AppWindowMode, navigation?: { readonly route: string; readonly params: Record<string, string>; readonly nonce: number }) => void

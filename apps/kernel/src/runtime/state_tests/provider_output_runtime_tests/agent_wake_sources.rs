@@ -28,6 +28,8 @@ mod peer_task_follow;
 mod recurring_after_turn;
 mod row1035_earlier_wakes;
 mod row1892_taken_over;
+mod row3045_detached_timer_wait_rows;
+mod row777_late_finish;
 mod row868_waits;
 mod stale_waits;
 mod timer_ack_through;
@@ -5353,11 +5355,11 @@ async fn a_cancel_that_could_not_stop_the_command_tells_the_agent_it_still_runs(
     let _ = command.wait();
 }
 
-/// Row 868: whether the agent hears a person's cancel by its yield's receipt or by a notice is
-/// decided in the cancel's own transaction. A turn the receipt starts before the kernel tells the
-/// agent does not make it hear the cancel a second time.
+/// Row 3029: stopping one of several waits on a waiting task never starts a turn by itself; the
+/// cancel receipt is handled immediately and the agent learns via a single passive `work_cancelled`
+/// notice at its next turn while the remaining source stays live.
 #[tokio::test]
-async fn a_cancel_the_waiting_yield_hears_is_not_told_again_once_its_turn_starts() {
+async fn a_cancel_of_one_wait_source_leaves_no_wake_receipt_and_records_one_next_turn_notice() {
     let f = fixture("owner-cancel-yield-hears", false).await;
     let task = f.begin("turn-1");
     let wake = f.arm(&task, "wake-a").unwrap();
@@ -5399,31 +5401,22 @@ async fn a_cancel_the_waiting_yield_hears_is_not_told_again_once_its_turn_starts
     else {
         panic!("the owner's cancel answers with how the agent hears it");
     };
-    assert!(!notice, "the waiting yield hears the cancel by its receipt");
-    let receipt = f
-        .store()
-        .agent_inbox(&f.room, &f.agent, 0)
-        .unwrap()
-        .into_iter()
-        .find(|event| event.source_id == wake.id && event.state == "pending")
-        .expect("the receipt waits to wake the yield");
-    f.store()
-        .agent_lifecycle(Operation::Attempt {
-            room: f.room.clone(),
-            agent: f.agent.clone(),
-            sequence: receipt.sequence,
-            prompt: format!("agent-event-{}-{}", f.agent, receipt.sequence),
-            target: None,
-            run: None,
-            work: None,
-            now: crate::session::unix_epoch_ms(),
-            through: 0,
-        })
-        .unwrap();
-    assert_eq!(
-        f.task(&task.task_id).state,
-        ExecutionState::Working,
-        "the receipt's turn started before the kernel told the agent"
+    assert!(
+        notice,
+        "row 3029: stopping one of several waits records a next-turn notice instead of waking"
+    );
+    assert_eq!(f.task(&task.task_id).state, ExecutionState::Waiting);
+    assert!(
+        f.store()
+            .agent_inbox(&f.room, &f.agent, 0)
+            .unwrap()
+            .iter()
+            .all(|event| !(event.source_id == wake.id && event.state == "pending")),
+        "row 3029: no pending source_lost may remain to wake the agent"
+    );
+    assert!(
+        !f.store().agent_has_unread_work(&f.room, &f.agent).unwrap(),
+        "row 3029: stopping one of several waits must not start a turn"
     );
 
     f.runtime
@@ -5431,11 +5424,18 @@ async fn a_cancel_the_waiting_yield_hears_is_not_told_again_once_its_turn_starts
         .await;
 
     let inbox = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
-    assert!(
-        !inbox
+    assert_eq!(
+        inbox
             .iter()
-            .any(|event| event.source_id == wake.id && event.kind == "work_cancelled"),
-        "the agent heard the cancel by its receipt and gets no second notice: {inbox:?}"
+            .filter(|event| event.source_id == wake.id && event.kind == "work_cancelled")
+            .count(),
+        1,
+        "the agent gets one passive work_cancelled notice for its next turn: {inbox:?}"
+    );
+    assert_eq!(
+        f.store().agent_wake(&sibling.id).unwrap().unwrap().state,
+        "running",
+        "the sibling source stays untouched"
     );
 }
 

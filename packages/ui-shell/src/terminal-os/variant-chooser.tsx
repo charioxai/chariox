@@ -11,6 +11,7 @@ import { PhoneSheet } from "./phone-sheet.js"
 import { submenuParents, useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import "./press-styles.js"
 
 export const VariantChooser = memo(function VariantChooser({
   anchor,

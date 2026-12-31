@@ -19,6 +19,7 @@ import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import "./press-styles.js"
 
 const MAX_PERCENT_PER_HOUR = 10_000
 const MAX_USD_PER_HOUR = 1_000_000

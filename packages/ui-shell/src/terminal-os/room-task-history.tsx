@@ -5,6 +5,8 @@ import { memo, useMemo } from "react"
 import type { Navigator } from "@chariox/terminal-domain"
 import { useRoomTaskHistory, type TaskHistoryRoom } from "./data/use-room-task-history.js"
 import { formatLocaleDateTime } from "./locale-format.js"
+import "./press-styles.js"
+import { useDelayedReveal } from "./programs/files/delayed-loading-mark.js"
 
 export const RoomTaskHistory = memo(function RoomTaskHistory({ navigator, room, agents }: {
   readonly navigator: Navigator
@@ -12,6 +14,7 @@ export const RoomTaskHistory = memo(function RoomTaskHistory({ navigator, room, 
   readonly agents: readonly { readonly id: string; readonly name: string }[]
 }) {
   const { tasks, loading, failed, loadOlder, retry } = useRoomTaskHistory(navigator, room)
+  const showLoading = useDelayedReveal(loading)
   const agentNames = useMemo(() => {
     const names = new Map<string, string>()
     for (const { id, name } of agents) if (!names.has(id)) names.set(id, name)
@@ -32,7 +35,7 @@ export const RoomTaskHistory = memo(function RoomTaskHistory({ navigator, room, 
         {task.reason ? <p>{task.reason}</p> : null}
       </article>)}
       {failed ? <ActionButton kind="secondary" onClick={retry}>Retry loading history</ActionButton>
-        : loading ? <p role="status">Loading history…</p>
+        : loading ? (showLoading ? <p role="status">Loading history…</p> : null)
         : tasks.length === 0 ? <p>No finished work</p> : null}
     </div>
   </section>

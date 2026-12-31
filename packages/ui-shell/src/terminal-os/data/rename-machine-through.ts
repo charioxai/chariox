@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { applyKernelRenamed, machineNameSet, setMachineNameRequest, type KernelId, type Navigator } from "@chariox/terminal-domain"
+import { applyKernelRenamed, type KernelId, type Navigator } from "@chariox/terminal-domain"
+import { machineNameSet, setMachineNameRequest } from "@chariox/terminal-domain/settings-actions"
 
 /** Row 1032: names one machine over the page's link to it. The kernel keeps the name; every list here shows it at once, ahead of Cloud's next check-in. */
 export const renameMachineThrough = (navigator: Pick<Navigator, "requestKernel" | "kernels">) => async (id: KernelId, name: string): Promise<void> => {

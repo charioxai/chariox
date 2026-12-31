@@ -746,7 +746,14 @@
           "discovery": "none",
           "display_name": "Antigravity",
           "hosts_third_party_models": false,
+          "login_methods": [
+            {
+              "label": "Google Antigravity sign-in",
+              "value": "terminal"
+            }
+          ],
           "provider": "antigravity",
+          "reports_usage_meters": false,
           "source": "shipped"
         },
         "claude": {
@@ -764,7 +771,19 @@
           "discovery": "none",
           "display_name": "Claude",
           "hosts_third_party_models": false,
+          "login_methods": [
+            {
+              "label": "Claude subscription",
+              "value": "terminal"
+            },
+            {
+              "label": "Claude setup token (1 year)",
+              "only_when_preferred": true,
+              "value": "setup_token"
+            }
+          ],
           "provider": "claude",
+          "reports_usage_meters": true,
           "source": "shipped"
         },
         "codex": {
@@ -778,7 +797,14 @@
           "discovery": "none",
           "display_name": "Codex",
           "hosts_third_party_models": false,
+          "login_methods": [
+            {
+              "label": "ChatGPT subscription",
+              "value": "device_code"
+            }
+          ],
           "provider": "codex",
+          "reports_usage_meters": true,
           "source": "shipped"
         },
         "opencode": {
@@ -792,14 +818,31 @@
           "discovery": "none",
           "display_name": "OpenCode",
           "hosts_third_party_models": true,
+          "login_methods": [
+            {
+              "label": "OpenCode Go",
+              "value": "opencode_go_api_key",
+              "vault_origin": "https://opencode.ai"
+            },
+            {
+              "label": "OpenCode Zen",
+              "value": "opencode_zen_api_key",
+              "vault_origin": "https://opencode.ai"
+            },
+            {
+              "label": "Other OpenCode provider",
+              "value": "terminal"
+            }
+          ],
           "provider": "opencode",
+          "reports_usage_meters": false,
           "source": "shipped"
         }
       },
       "revisions": {
         "provider_accounts": "<provider-accounts-revision>",
         "provider_catalog": "47193af00cbe29e14ad65de5cead3b0f60501beb86f4d034a70df2578112fe2e",
-        "provider_commands": "5c6e99bf7485e323f7c84249278fc7a42a89b228b37ea07e0947ec6a5141b48e",
+        "provider_commands": "f96c215175a067d840dbb0e56db6b364db82dadc85b2cc640a0f9d2e6be07373",
         "terminal_commands": "sha256:2e86ae892fc2ae956e54a906cb2441a9163a85d179a6d8e6bf46497e33e3e059"
       },
       "terminal_commands": {

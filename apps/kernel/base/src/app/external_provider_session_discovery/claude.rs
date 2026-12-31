@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::provider::{ClaudeCompaction, ContextCompaction};
 
@@ -201,6 +203,7 @@ pub fn claude_observed_turns_from_value(value: &Value) -> Vec<ObservedExternalPr
                 text: ContextCompaction::Done { summary }.to_text(),
                 provider_turn_id: Some(row_id),
                 observed_at_ms,
+                user_origin: Default::default(),
             }];
         }
         // The status events are stream-only. A boundary still marks where the context owner's
@@ -220,9 +223,10 @@ pub fn claude_observed_turns_from_value(value: &Value) -> Vec<ObservedExternalPr
                 text: String::new(),
                 provider_turn_id: claude_compaction_turn_id(value, observed_at_ms),
                 observed_at_ms,
+                user_origin: Default::default(),
             }]
         }
-        Some("mode" | "permission-mode" | "queue-operation" | "ai-title" | "last-prompt") => {
+        Some("mode" | "permission-mode" | "ai-title" | "last-prompt") => {
             vec![ObservedExternalProviderTurn {
                 role: ObservedExternalProviderTurnRole::Status,
                 text: claude_metadata_text(&format!("claude {}", record_type.unwrap()), value),
@@ -232,6 +236,7 @@ pub fn claude_observed_turns_from_value(value: &Value) -> Vec<ObservedExternalPr
                     observed_at_ms,
                 ),
                 observed_at_ms,
+                user_origin: Default::default(),
             }]
         }
         _ => Vec::new(),
@@ -279,6 +284,7 @@ pub fn claude_user_observed_turns(
                                     observed_at_ms,
                                 ),
                                 observed_at_ms,
+                                user_origin: Default::default(),
                             });
                         }
                     }
@@ -304,11 +310,18 @@ pub fn claude_user_observed_turns(
         _ => {}
     }
     let prompt = prompt_parts.join("\n");
-    let policy = crate::provider::ExternalProviderObservationPolicy::for_provider("claude");
-    if policy.user_prompt_is_interrupt_marker(&prompt)
-        || policy.user_prompt_is_compaction_control(&prompt)
-    {
-        return turns;
+    let user_origin = crate::provider::claude_user_turn_origin(value);
+    match user_origin {
+        crate::provider::ClaudeUserTurnOrigin::TaskNotification => return turns,
+        crate::provider::ClaudeUserTurnOrigin::Person => {}
+        crate::provider::ClaudeUserTurnOrigin::Unknown => {
+            let policy = crate::provider::ExternalProviderObservationPolicy::for_provider("claude");
+            if policy.user_prompt_is_interrupt_marker(&prompt)
+                || policy.user_prompt_is_compaction_control(&prompt)
+            {
+                return turns;
+            }
+        }
     }
     if let Some(text) = clean_observed_turn_text(Some("user"), prompt) {
         turns.insert(
@@ -319,6 +332,7 @@ pub fn claude_user_observed_turns(
                 provider_turn_id: string_field(value, &["uuid", "id", "message_id"])
                     .or_else(|| string_field(message, &["id"])),
                 observed_at_ms,
+                user_origin,
             },
         );
     }
@@ -365,6 +379,7 @@ pub fn claude_assistant_observed_turns(
                                 )
                             },
                             observed_at_ms,
+                            user_origin: Default::default(),
                         }),
                     "thinking" => item
                         .get("thinking")
@@ -386,6 +401,7 @@ pub fn claude_assistant_observed_turns(
                                 observed_at_ms,
                             ),
                             observed_at_ms,
+                            user_origin: Default::default(),
                         }),
                     "tool_use" => Some(ObservedExternalProviderTurn {
                         role: ObservedExternalProviderTurnRole::Tool,
@@ -399,6 +415,7 @@ pub fn claude_assistant_observed_turns(
                             observed_at_ms,
                         ),
                         observed_at_ms,
+                        user_origin: Default::default(),
                     }),
                     "tool_result" => {
                         claude_tool_result_text(item).map(|text| ObservedExternalProviderTurn {
@@ -413,6 +430,7 @@ pub fn claude_assistant_observed_turns(
                                 observed_at_ms,
                             ),
                             observed_at_ms,
+                            user_origin: Default::default(),
                         })
                     }
                     _ => Some(ObservedExternalProviderTurn {
@@ -427,6 +445,7 @@ pub fn claude_assistant_observed_turns(
                             observed_at_ms,
                         ),
                         observed_at_ms,
+                        user_origin: Default::default(),
                     }),
                 }
             })
@@ -439,6 +458,7 @@ pub fn claude_assistant_observed_turns(
                     provider_turn_id: string_field(value, &["uuid", "id", "message_id"])
                         .or_else(|| string_field(message, &["id"])),
                     observed_at_ms,
+                    user_origin: Default::default(),
                 }]
             })
             .unwrap_or_default(),
@@ -451,6 +471,7 @@ pub fn claude_assistant_observed_turns(
                     provider_turn_id: string_field(value, &["uuid", "id", "message_id"])
                         .or_else(|| string_field(message, &["id"])),
                     observed_at_ms,
+                    user_origin: Default::default(),
                 }]
             })
             .unwrap_or_default(),
@@ -491,6 +512,7 @@ pub fn claude_assistant_completion_status(
         text: format!("claude message completed\n{details}"),
         provider_turn_id,
         observed_at_ms,
+        user_origin: Default::default(),
     })
 }
 

@@ -1557,3 +1557,263 @@ fn row_1609_repro_30x_under_load() {
         "ROW1609_GREEN SUMMARY: started={started_count} queued={queued_count} other={other_count}"
     );
 }
+
+#[test]
+fn row2987_unsteerable_urgent_message_gives_way_out_honest_resend_and_arrival_notice() {
+    run_peer_test("row2987-unsteerable-urgent-wayout", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        // Make peer's running turn unable to accept a mid-turn steer (provider run not running).
+        {
+            let app = rooms.app.lock().await;
+            let old = app
+                .providers()
+                .get_run_for_agent(&rooms.peer_room, rooms.peer.id())
+                .unwrap();
+            let request = crate::provider::LaunchProviderRequest::new(
+                &rooms.peer_room,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "model",
+            )
+            .with_agent_id(rooms.peer.id());
+            let run = crate::provider::RuntimeProviderRun::new(
+                old.id(),
+                &request,
+                crate::provider::ProviderLaunchResult {
+                    endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                    process_label: "unsteerable-turn".into(),
+                    pty_target: None,
+                    pty_program: None,
+                    pty_args: Vec::new(),
+                    pty_env: std::collections::BTreeMap::new(),
+                    pty_env_remove: Vec::new(),
+                    working_directory: None,
+                    structured_endpoint: None,
+                },
+            );
+            app.providers_mut().insert_run_for_test(run.clone());
+            app.update_provider_run_projection(run);
+        }
+
+        let key = serde_json::json!({"urgent": true, "idempotency_key": "r2987-wayout"});
+        let sent = send_to(&rooms, "peer", key.clone()).await;
+        assert_eq!(sent["status"], "undelivered", "{sent}");
+        let note = sent["note"].as_str().unwrap_or("");
+        assert!(
+            note.contains("could not accept a steer")
+                && note.contains("Stop peer's running turn")
+                && note.contains("start its next turn")
+                && note.contains("notice when it arrives"),
+            "plain-word way out and arrival promise missing: {sent}"
+        );
+        let seq = sent["sequence"].as_u64().unwrap();
+
+        // Resending with the same idempotency key and urgent:true must stay honestly undelivered
+        // with the same way-out note, not flip to "Delivery has not been confirmed".
+        let resent = send_to(&rooms, "peer", key).await;
+        assert_eq!(resent["sequence"], seq);
+        assert_eq!(resent["status"], "undelivered", "{resent}");
+        assert!(
+            resent["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Stop peer's running turn")),
+            "resend must keep the plain-word way out: {resent}"
+        );
+
+        // Once the recipient reads or starts its next turn for the delayed urgent message, the
+        // sender receives one `message_delivered` arrival line in its inbox (and reading again
+        // does not duplicate it).
+        rooms
+            .router
+            .runtime_state
+            .read_agent_inbox(
+                &rooms.peer_room,
+                rooms.peer.id(),
+                None,
+                &serde_json::json!({"sequence": seq}),
+            )
+            .expect("peer reads the delayed urgent message");
+        rooms
+            .router
+            .runtime_state
+            .read_agent_inbox(
+                &rooms.peer_room,
+                rooms.peer.id(),
+                None,
+                &serde_json::json!({"sequence": seq}),
+            )
+            .expect("second inbox read is idempotent");
+        let sender_inbox = rooms
+            .app
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_inbox(&rooms.home, rooms.sender.id(), 0)
+            .unwrap();
+        let delivered_rows: Vec<_> = sender_inbox
+            .iter()
+            .filter(|event| {
+                event.kind == crate::durable_state::agent_lifecycle::MESSAGE_DELIVERED
+                    && event.payload["message_sequence"] == seq
+            })
+            .collect();
+        assert_eq!(
+            delivered_rows.len(),
+            1,
+            "sender must receive exactly one message_delivered line: {sender_inbox:?}"
+        );
+        let delivered = delivered_rows[0];
+        assert_eq!(delivered.source_id, rooms.peer.id());
+        assert!(
+            delivered.payload["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains(&seq.to_string()) && s.contains("arrived")),
+            "arrival notice summary must be plain words naming sequence {seq}: {delivered:?}"
+        );
+        let read_view = rooms
+            .router
+            .runtime_state
+            .read_agent_inbox(
+                &rooms.home,
+                rooms.sender.id(),
+                None,
+                &serde_json::json!({"sequence": delivered.sequence}),
+            )
+            .expect("sender reads arrival notice through chariox.events.inbox");
+        let notice = &read_view["events"][0];
+        assert_eq!(notice["kind"], "message_delivered", "{read_view}");
+        assert_eq!(
+            notice["payload"]["delivery"], "read_in_inbox",
+            "{read_view}"
+        );
+        assert!(
+            notice["payload"]["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains(&seq.to_string()) && s.contains("arrived")),
+            "inbox view must carry plain-word arrival summary: {read_view}"
+        );
+    });
+}
+
+#[test]
+fn row2987_promoted_nonurgent_message_emits_arrival_notice_once_delivered() {
+    run_peer_test("row2987-promoted-nonurgent-arrival", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        // Make peer's running turn unable to accept a mid-turn steer (provider run not running).
+        {
+            let app = rooms.app.lock().await;
+            let old = app
+                .providers()
+                .get_run_for_agent(&rooms.peer_room, rooms.peer.id())
+                .unwrap();
+            let request = crate::provider::LaunchProviderRequest::new(
+                &rooms.peer_room,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "model",
+            )
+            .with_agent_id(rooms.peer.id());
+            let run = crate::provider::RuntimeProviderRun::new(
+                old.id(),
+                &request,
+                crate::provider::ProviderLaunchResult {
+                    endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                    process_label: "unsteerable-turn".into(),
+                    pty_target: None,
+                    pty_program: None,
+                    pty_args: Vec::new(),
+                    pty_env: std::collections::BTreeMap::new(),
+                    pty_env_remove: Vec::new(),
+                    working_directory: None,
+                    structured_endpoint: None,
+                },
+            );
+            app.providers_mut().insert_run_for_test(run.clone());
+            app.update_provider_run_projection(run);
+        }
+
+        // Case 1: non-urgent send promoted via chariox.promote_agent_message.
+        let queued = send_to(&rooms, "peer", serde_json::json!({})).await;
+        assert_eq!(queued["status"], "queued", "{queued}");
+        let seq1 = queued["sequence"].as_u64().unwrap();
+        let promoted = rooms.promote(queued["message_id"].as_str().unwrap()).await;
+        assert_eq!(promoted["status"], "undelivered", "{promoted}");
+        assert!(
+            promoted["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("notice when it arrives")),
+            "promoted refusal must promise arrival notice: {promoted}"
+        );
+
+        // Case 2: non-urgent send promoted via urgent resend with same idempotency key.
+        let queued2 = send_to(
+            &rooms,
+            "peer",
+            serde_json::json!({"idempotency_key": "r2987-promote-resend"}),
+        )
+        .await;
+        assert_eq!(queued2["status"], "queued", "{queued2}");
+        let seq2 = queued2["sequence"].as_u64().unwrap();
+        let resent = send_to(
+            &rooms,
+            "peer",
+            serde_json::json!({"urgent": true, "idempotency_key": "r2987-promote-resend"}),
+        )
+        .await;
+        assert_eq!(resent["sequence"], seq2);
+        assert_eq!(resent["status"], "undelivered", "{resent}");
+        assert!(
+            resent["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("notice when it arrives")),
+            "urgent resend promotion must promise arrival notice: {resent}"
+        );
+
+        // Recipient reads both delayed promoted messages -> sender gets exactly one notice for each.
+        for seq in [seq1, seq2] {
+            rooms
+                .router
+                .runtime_state
+                .read_agent_inbox(
+                    &rooms.peer_room,
+                    rooms.peer.id(),
+                    None,
+                    &serde_json::json!({"sequence": seq}),
+                )
+                .expect("peer reads promoted message");
+            rooms
+                .router
+                .runtime_state
+                .read_agent_inbox(
+                    &rooms.peer_room,
+                    rooms.peer.id(),
+                    None,
+                    &serde_json::json!({"sequence": seq}),
+                )
+                .expect("repeat read stays idempotent");
+        }
+        let sender_inbox = rooms
+            .app
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_inbox(&rooms.home, rooms.sender.id(), 0)
+            .unwrap();
+        for seq in [seq1, seq2] {
+            let notices: Vec<_> = sender_inbox
+                .iter()
+                .filter(|event| {
+                    event.kind == crate::durable_state::agent_lifecycle::MESSAGE_DELIVERED
+                        && event.payload["message_sequence"] == seq
+                })
+                .collect();
+            assert_eq!(
+                notices.len(),
+                1,
+                "sender must receive exactly one message_delivered for promoted seq {seq}: {sender_inbox:?}"
+            );
+        }
+    });
+}

@@ -67,6 +67,7 @@ fn answered_decision(settled_ago: u64) -> ForwardedDecision {
             reply: None,
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         })));
     ForwardedDecision {
         interaction: interaction(Some(300)),

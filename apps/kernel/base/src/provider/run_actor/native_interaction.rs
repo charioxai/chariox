@@ -88,6 +88,10 @@ pub struct ProviderNativeInteractionResolution {
     /// peer link so a worker kernel materializes private copies for its leased agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<crate::local::InteractionFileReply>,
+    /// Protocol 1128 / peer 488 (row 2989): true only when the person submitted an explicit
+    /// username on a sign-in card (distinguishing it from an older client or older peer omitting it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub site_login: bool,
     /// Internal kernel flag: true only when an admitted card was withdrawn (stop/end/shutdown),
     /// never serialized on the relay peer wire.
     #[serde(skip)]

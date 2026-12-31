@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-10/MP-11: keep kernel dispatch diagnostics out of agent transcripts.
 
 use crate::error::DaemonError;
@@ -106,6 +108,9 @@ pub fn public_task_failure_reason(reason: &str) -> String {
     }
     if lower.contains("repeated invalid turn end") {
         return "Its turn ended before its work was done. Resume to continue, or Cancel.".into();
+    }
+    if lower.contains("agent_lifecycle_quarantine") || lower.contains("is quarantined") {
+        return "This agent's saved work state could not be read safely and cannot be resumed. Cancel this work or stop the agent to clear it.".into();
     }
     if reason.contains("Provider prompt dispatch failed: provider protocol `") {
         if let Some((_, operation)) = reason.split_once("provider protocol `") {
@@ -223,5 +228,21 @@ mod tests {
         assert!(protocol_notice.contains("session permissions"));
         assert!(!protocol_notice.contains("private-run-id"));
         assert!(!protocol_notice.contains("os error 11"));
+    }
+
+    #[test]
+    fn row2986_quarantined_task_reason_reads_in_plain_words_and_names_cancel() {
+        let raw = "This agent's state row agent_tasks/prompt-1 is quarantined in agent_lifecycle_quarantine. Restore authoritative state or cancel the agent's work. Obligation coverage is unknown";
+        let public = public_task_failure_reason(raw);
+        assert!(
+            !public.contains("agent_tasks")
+                && !public.contains("agent_lifecycle_quarantine")
+                && !public.contains("quarantined"),
+            "internal quarantine terms must not leak to user views: {public}"
+        );
+        assert!(
+            public.contains("Cancel") || public.contains("stop"),
+            "plain reason must name the recovery action: {public}"
+        );
     }
 }

@@ -3,7 +3,7 @@
 // MP-08/MP-11: authority-sensitive native dispatch, without page values.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { inputHostTab } from "./kernel-browser-input.mjs";
+import { inputHostTab, settleTabScroll } from "./kernel-browser-input.mjs";
 
 function fixture(protectedTarget = false) {
   const sent = [];
@@ -1221,4 +1221,140 @@ test('row 2488: direct agent pointer move dispatches mouseMoved without pressing
     }),
     /stale_document_reference/,
   );
+});
+
+test('row 2990: settleScroll awaits frame-quiet scroll settlement after wheel and target scroll, skips on display path, and tolerates transient context loss', async () => {
+  const { browser, sent } = fixture();
+  await inputHostTab(browser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 80 }, { settleScroll: true });
+  const wheelEval = sent.filter(c => c.method === 'Runtime.evaluate');
+  assert.equal(wheelEval.length, 1, 'wheel scroll with settleScroll awaits one settle evaluation');
+  assert.equal(wheelEval[0].params.awaitPromise, true);
+  assert.match(wheelEval[0].params.expression, /requestAnimationFrame/);
+  assert.match(wheelEval[0].params.expression, /addEventListener\("scroll"/);
+
+  sent.length = 0;
+  let targetDispatchedBeforeSettle = false;
+  let targetDispatched = 0;
+  const orderConn = {
+    send: async (method, params) => {
+      sent.push({ method, params });
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f', loaderId: 'doc' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'Runtime.evaluate') {
+        targetDispatchedBeforeSettle = targetDispatched === 1;
+        return { result: { value: { x: 0, y: 0 } } };
+      }
+      return {};
+    },
+  };
+  const orderBrowser = { resolvePageTarget: async () => ({ connection: orderConn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
+  await inputHostTab(orderBrowser, tab, { kind: 'scroll', target: 'backend:42' }, {
+    settleScroll: true,
+    onDispatch: () => { targetDispatched += 1; },
+  });
+  assert.equal(sent.filter(c => c.method === 'DOM.scrollIntoViewIfNeeded').length, 1);
+  assert.equal(sent.filter(c => c.method === 'Runtime.evaluate').length, 1, 'scroll target with settleScroll awaits settle evaluation');
+  assert.equal(sent.find(c => c.method === 'Runtime.evaluate').params.contextId, 7, 'scroll target settle runs in the isolated world');
+  assert.equal(targetDispatchedBeforeSettle, true, 'scroll target marks dispatched before waiting for settle');
+
+  // settleTabScroll creates and uses the isolated world even with an empty cache, and never falls back to the main world on failure.
+  const fresh = fixture();
+  await settleTabScroll(fresh.browser, tab);
+  const tabEval = fresh.sent.find(c => c.method === 'Runtime.evaluate');
+  assert.equal(tabEval?.params?.contextId, 7, 'settleTabScroll runs in the isolated world');
+
+  const noWorldSent = [];
+  const noWorldConn = {
+    send: async (method, params) => {
+      noWorldSent.push({ method, params });
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f', loaderId: 'doc' } } };
+      if (method === 'Page.createIsolatedWorld') throw new Error('isolated world unavailable');
+      return {};
+    },
+  };
+  const noWorldBrowser = { resolvePageTarget: async () => ({ connection: noWorldConn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
+  await settleTabScroll(noWorldBrowser, tab);
+  await inputHostTab(noWorldBrowser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 80 }, { settleScroll: true });
+  assert.equal(noWorldSent.filter(c => c.method === 'Runtime.evaluate').length, 0, 'never falls back to main-world Runtime.evaluate if isolated world creation fails');
+
+  // Background/hidden tab: initial evaluate reports hidden=true, then host polls until two consecutive reads match without hitting the 500ms cap.
+  let hiddenPollCount = 0;
+  const hiddenSnapshots = [
+    { hidden: true, snapshot: [0, 0, 0, 0, 0] },
+    [1, 0, 40, 0, 40],
+    [1, 0, 40, 0, 40],
+    [1, 0, 40, 0, 40],
+  ];
+  const hiddenConn = {
+    send: async method => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f', loaderId: 'doc' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'Runtime.evaluate') {
+        const value = hiddenSnapshots[Math.min(hiddenPollCount, hiddenSnapshots.length - 1)];
+        hiddenPollCount += 1;
+        return { result: { value } };
+      }
+      return {};
+    },
+  };
+  const hiddenBrowser = { resolvePageTarget: async () => ({ connection: hiddenConn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
+  const tHidden = performance.now();
+  await inputHostTab(hiddenBrowser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 40 }, { settleScroll: true });
+  const hiddenMs = performance.now() - tHidden;
+  assert.equal(hiddenPollCount, 4, 'hidden tab polls until offsets stop changing for two consecutive reads');
+  assert.ok(hiddenMs < 300, `hidden tab settle must finish fast via host polling, took ${Math.round(hiddenMs)}ms`);
+
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 80 }, { settleScroll: false });
+  assert.equal(sent.filter(c => c.method === 'Runtime.evaluate').length, 0, 'display scroll path (settleScroll=false) does not run settle evaluation');
+
+  // Non-cancellation Runtime.evaluate error (e.g. navigation during scroll) degrades cleanly without failing the already-dispatched scroll.
+  const failingConn = {
+    send: async method => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f', loaderId: 'doc' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'Runtime.evaluate') throw new Error('Execution context was destroyed');
+      return {};
+    },
+  };
+  const failingBrowser = { resolvePageTarget: async () => ({ connection: failingConn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
+  await inputHostTab(failingBrowser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 80 }, { settleScroll: true });
+
+  // Cancellation during settle still propagates.
+  const ac = new AbortController();
+  const cancellingConn = {
+    send: async method => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f', loaderId: 'doc' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'Runtime.evaluate') {
+        ac.abort();
+        return new Promise(() => {});
+      }
+      return {};
+    },
+  };
+  const cancellingBrowser = { resolvePageTarget: async () => ({ connection: cancellingConn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
+  await assert.rejects(
+    inputHostTab(cancellingBrowser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 80 }, { settleScroll: true, signal: ac.signal }),
+    error => error?.code === 'browser_action_cancelled',
+  );
+});
+
+test('row 2990: mirror-resolved human wheel scroll never awaits settle even if settleScroll is true, while direct agent scroll still settles', async () => {
+  const { browser, sent } = fixture();
+  await inputHostTab(
+    browser,
+    tab,
+    { kind: 'mirror', subscription_id: 'sub-1', sequence: 1, action: { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 120 } },
+    {
+      settleScroll: true,
+      resolveMirror: async () => ({ input: { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 120 } }),
+    },
+  );
+  assert.equal(sent.filter(c => c.method === 'Input.dispatchMouseEvent' && c.params?.type === 'mouseWheel').length, 1, 'mirror wheel still dispatches mouseWheel');
+  assert.equal(sent.filter(c => c.method === 'Runtime.evaluate').length, 0, 'mirror-resolved wheel must never wait on settleCurrentScroll');
+
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 120 }, { settleScroll: true });
+  assert.equal(sent.filter(c => c.method === 'Runtime.evaluate').length, 1, 'direct agent scroll still awaits settleCurrentScroll');
 });

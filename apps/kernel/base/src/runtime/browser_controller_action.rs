@@ -16,6 +16,8 @@ pub enum BrowserLocatorAction {
         submit: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_document_url: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        username_target: bool,
     },
     Submit,
 }
@@ -25,11 +27,17 @@ impl std::fmt::Debug for BrowserLocatorAction {
         match self {
             Self::Click => formatter.write_str("Click"),
             Self::Submit => formatter.write_str("Submit"),
-            Self::Fill { append, submit, .. } => formatter
+            Self::Fill {
+                append,
+                submit,
+                username_target,
+                ..
+            } => formatter
                 .debug_struct("Fill")
                 .field("text", &"[redacted]")
                 .field("append", append)
                 .field("submit", submit)
+                .field("username_target", username_target)
                 .finish(),
         }
     }
@@ -42,12 +50,18 @@ impl BrowserLocatorAction {
             Self::Fill {
                 text,
                 expected_document_url,
+                username_target,
                 ..
             } => {
                 if text.len() > MAX_FILL_TEXT_BYTES {
                     return Err(format!(
                         "browser fill text exceeds {MAX_FILL_TEXT_BYTES} UTF-8 bytes"
                     ));
+                }
+                if *username_target && expected_document_url.is_none() {
+                    return Err(
+                        "browser username fill requires an expected document URL".to_string()
+                    );
                 }
                 if let Some(expected_document_url) = expected_document_url {
                     if expected_document_url.is_empty()
@@ -78,13 +92,20 @@ impl BrowserLocatorAction {
                 append,
                 submit,
                 expected_document_url,
-            } => serde_json::json!({
-                "kind": "fill",
-                "text": text,
-                "append": append,
-                "submit": submit,
-                "expected_document_url": expected_document_url,
-            }),
+                username_target,
+            } => {
+                let mut value = serde_json::json!({
+                    "kind": "fill",
+                    "text": text,
+                    "append": append,
+                    "submit": submit,
+                    "expected_document_url": expected_document_url,
+                });
+                if *username_target {
+                    value["username_target"] = serde_json::json!(true);
+                }
+                value
+            }
             Self::Submit => serde_json::json!({ "kind": "submit" }),
         }
     }
@@ -288,6 +309,7 @@ mod tests {
             append: false,
             submit: false,
             expected_document_url: None,
+            username_target: false,
         }
         .validate()
         .is_err());
@@ -296,9 +318,28 @@ mod tests {
             append: false,
             submit: false,
             expected_document_url: Some("not a URL".to_string()),
+            username_target: false,
         }
         .validate()
         .is_err());
+        assert!(BrowserLocatorAction::Fill {
+            text: "demo-user".to_string(),
+            append: false,
+            submit: false,
+            expected_document_url: None,
+            username_target: true,
+        }
+        .validate()
+        .is_err());
+        assert!(BrowserLocatorAction::Fill {
+            text: "demo-user".to_string(),
+            append: false,
+            submit: false,
+            expected_document_url: Some("https://github.com/login".to_string()),
+            username_target: true,
+        }
+        .validate()
+        .is_ok());
         assert!(validate_browser_action_timeout(99).is_err());
         assert!(validate_browser_action_timeout(5_001).is_err());
         assert!(BrowserDialogAction::Accept {

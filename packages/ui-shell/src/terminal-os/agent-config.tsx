@@ -10,13 +10,14 @@ import { DismissWhileLoading, openedSurface } from "./lazy-surfaces.js"
 import { ActionControl } from "./action-control.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { useRoomState, type RoomState } from "./use-room-state.js"
+import { withPressStyles } from "./press-ready.js"
 
 type DeleteAgent = Pick<RoomAgent, "name" | "provider"> & Partial<RoomAgent>
 type AgentTranscripts = Readonly<Record<string, RoomTranscript>>
 type AgentOptionsMenuProps = { readonly ready?: boolean; readonly navigator: Navigator; readonly target: AgentRef; readonly agent: DeleteAgent; readonly transcripts?: AgentTranscripts; readonly trigger: HTMLElement; readonly onClose: () => void }
 type SubAgentOptionsMenuProps = { readonly name: string; readonly settings: ReportedSettings; readonly trigger: HTMLElement; readonly onClose: () => void }
-const agentOptionsMenuSurface = openedSurface("agent-options-menu.load", () => import("./agent-options-menu.js"), (module, props: AgentOptionsMenuProps) => <module.AgentOptionsMenuBody {...props} />, () => null, props => <DismissWhileLoading anchor={props.trigger} onClose={props.onClose} />)
-const subAgentOptionsMenuSurface = openedSurface("sub-agent-options-menu.load", () => import("./agent-options-menu.js"), (module, props: SubAgentOptionsMenuProps) => <module.SubAgentOptionsMenuBody {...props} />, () => null, props => <DismissWhileLoading anchor={props.trigger} onClose={props.onClose} />)
+const agentOptionsMenuSurface = openedSurface("agent-options-menu.load", withPressStyles(() => import("./agent-options-menu.js")), (module, props: AgentOptionsMenuProps) => <module.AgentOptionsMenuBody {...props} />, () => null, props => <DismissWhileLoading anchor={props.trigger} onClose={props.onClose} />)
+const subAgentOptionsMenuSurface = openedSurface("sub-agent-options-menu.load", withPressStyles(() => import("./agent-options-menu.js")), (module, props: SubAgentOptionsMenuProps) => <module.SubAgentOptionsMenuBody {...props} />, () => null, props => <DismissWhileLoading anchor={props.trigger} onClose={props.onClose} />)
 
 const transcriptsOf = (state: RoomState) => state.transcripts
 /** The open menu says what a delete would stop, so it follows the Room's conversations; the pane it belongs to need not. */

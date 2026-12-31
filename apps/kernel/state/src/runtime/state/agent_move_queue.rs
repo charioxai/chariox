@@ -37,7 +37,8 @@ impl KernelRuntimeState {
                         .attachment_store
                         .list_session_attachment_ids(&session_id),
                     format!(
-                        "Your waiting message could not start after moving this agent: {error}"
+                        "Your waiting message could not start after moving this agent: {}",
+                        crate::error::person_error_message(&error),
                     ),
                 );
             }

@@ -206,6 +206,7 @@ fn actions(card: &PersonInboxCard, person_only: &PersonOnly<'_>) -> Vec<InboxCar
                                     interaction_id: card.card_id.clone(),
                                     choice_id: id.into(),
                                     custom_reply: None,
+                                    username: None,
                                     passkey: None,
                                     passkey_remember_minutes: None,
                                     files: None,

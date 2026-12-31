@@ -1526,10 +1526,24 @@ esac
         .expect("unknown-home roaming dial succeeds");
     assert_eq!(placed_unknown.number.as_deref(), Some("600555019"));
 
+    // International 00-prefixed calls convert 00 -> + via the shared call/text rule (row 3135).
+    let placed_00 = service
+        .place_with_source(
+            "0034 600 555 019",
+            super::dial_country::DialSource::Direct,
+            owner(),
+        )
+        .await
+        .expect("00-prefixed dial converts 00 to +");
+    assert_eq!(placed_00.number.as_deref(), Some("+34600555019"));
+
     let dialled: Vec<String> = std::fs::read_to_string(&log)
         .unwrap()
         .lines()
         .map(str::to_owned)
         .collect();
-    assert_eq!(dialled, vec!["+358405550101", "0305550123", "600555019"]);
+    assert_eq!(
+        dialled,
+        vec!["+358405550101", "0305550123", "600555019", "+34600555019"]
+    );
 }

@@ -259,6 +259,7 @@ async fn human_review(source_project: bool, legacy_local: bool) {
                 interaction_id: id,
                 choice_id: choice.into(),
                 custom_reply: None,
+                username: None,
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,

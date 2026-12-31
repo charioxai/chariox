@@ -5,8 +5,9 @@ import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { LoadingMark } from "./loading-mark.js"
 import type { RoomTaskHistory } from "./room-task-history.js"
+import { withPressStyles } from "./press-ready.js"
 
-const history = deferredChunk("room.history.load", () => import("./room-task-history.js"))
+const history = deferredChunk("room.history.load", withPressStyles(() => import("./room-task-history.js")))
 
 export const RoomTaskHistoryChunk = memo(function RoomTaskHistoryChunk(props: ComponentProps<typeof RoomTaskHistory>) {
   const state = useDeferredChunk(history)

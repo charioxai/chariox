@@ -3,6 +3,8 @@
 // A link to one card, `/s/<kernel>/<interaction>`, names no Room: the card is found in the Rooms of that kernel that ask
 // for the person, and then followed in the Room that holds it, as that Room shows it. The Room's own session follows every
 // change of its cards (a retry under the same id, a card answered elsewhere) and reads again after the connection returns.
+// A card an agent holds does not make its Room ask for the person: when no asking Room has it, the kernel is asked once
+// which Room does.
 import type { KernelId } from "../platform/kernel-link.js"
 import type { Navigator } from "../navigator/navigator.js"
 import { roomsOf } from "../navigator/rooms-store.js"
@@ -27,21 +29,50 @@ function cardIn(state: RoomState, interactionId: string): Omit<LinkedRoomCard, "
   return null
 }
 
+/** The Room whose open cards include `interactionId`, in the kernel's list of its Rooms. */
+function roomHolding(reply: Record<string, unknown>, interactionId: string): string | null {
+  const listed = reply.SessionsListed as { readonly sessions?: readonly { readonly id: string; readonly active_interactions?: readonly { readonly id?: string }[] }[] } | undefined
+  if (!listed?.sessions) throw new Error("The machine did not return its Rooms.")
+  for (const session of listed.sessions) {
+    for (const asked of session.active_interactions ?? []) if (asked.id === interactionId) return session.id
+  }
+  return null
+}
+
 /**
  * Follows the card `interactionId` names: `show` gets it as its Room shows it, every time it changes, or "absent" once
- * every Room that asks for the person has been read and none holds it. A Room that could not be read yet is waited for.
+ * every Room that asks for the person has been read and none holds it, nor does any other. A Room that could not be read
+ * yet is waited for.
  */
 export function followLinkedRoomCard(navigator: Navigator, kernelId: KernelId, interactionId: string, show: (linked: LinkedRoomCard | "absent") => void): () => void {
   const rooms = new Map<string, { readonly session: RoomSession; readonly stop: () => void }>()
   let holder: string | null = null
   let shown: LinkedRoomCard | "absent" | null = null
   let stopped = false
+  let lookup: "unasked" | "asking" | "asked" = "unasked"
+  let elsewhere: string | null = null
   const close = (roomId: string) => { const room = rooms.get(roomId); if (!room) return; rooms.delete(roomId); room.stop(); void room.session.close() }
   const present = (next: LinkedRoomCard | "absent") => {
     const same = next === "absent" ? shown === "absent" : shown !== null && shown !== "absent" && next.room === shown.room && next.card === shown.card
     if (same) return
     shown = next
     show(next)
+  }
+  const open = (roomId: string) => {
+    if (rooms.has(roomId)) return
+    const session = navigator.openRoom(kernelId, roomId)
+    rooms.set(roomId, { session, stop: session.state.subscribe(update) })
+  }
+  const lookUp = async () => {
+    lookup = "asking"
+    try {
+      elsewhere = roomHolding(await navigator.requestKernel(kernelId, { ListSessions: null }), interactionId)
+    } catch {
+      lookup = "unasked" // asked again when the Room list next changes
+      return
+    }
+    lookup = "asked"
+    update()
   }
   const update = () => {
     if (stopped) return
@@ -52,12 +83,10 @@ export function followLinkedRoomCard(navigator: Navigator, kernelId: KernelId, i
         const room = listing.rooms[i]!
         if (room.status !== "needs-input") continue
         asking.add(room.id)
-        if (!rooms.has(room.id)) {
-          const session = navigator.openRoom(kernelId, room.id)
-          rooms.set(room.id, { session, stop: session.state.subscribe(update) })
-        }
+        open(room.id)
       }
     }
+    if (elsewhere) { asking.add(elsewhere); open(elsewhere) }
     if (holder) {
       const session = rooms.get(holder)!.session
       const found = cardIn(session.state.get(), interactionId)
@@ -78,7 +107,12 @@ export function followLinkedRoomCard(navigator: Navigator, kernelId: KernelId, i
     for (const { session } of rooms.values()) {
       if (cardIn(session.state.get(), interactionId) === undefined) { unread = true; break }
     }
-    if (listing.phase.state === "ready" && !unread) present("absent")
+    if (listing.phase.state !== "ready" || unread) return
+    if (shown === null && lookup !== "asked") {
+      if (lookup === "unasked") void lookUp()
+      return
+    }
+    present("absent")
   }
   const stopRooms = navigator.rooms.subscribe(update)
   update()
@@ -86,11 +120,11 @@ export function followLinkedRoomCard(navigator: Navigator, kernelId: KernelId, i
 }
 
 /** Answers the card in its Room as any client of that Room does; whether it closed is what the Room shows next. */
-export async function answerLinkedRoomCard(linked: LinkedRoomCard, choiceId: string, reply?: string): Promise<void> {
+export async function answerLinkedRoomCard(linked: LinkedRoomCard, choiceId: string, reply?: string, username?: string): Promise<void> {
   if (linked.decision) {
-    await linked.room.respondToInteraction(linked.card.id, linked.card.customChoice?.id === choiceId ? { choiceId, reply: reply ?? "" } : { choiceId })
+    await linked.room.respondToInteraction(linked.card.id, linked.card.customChoice?.id === choiceId ? { choiceId, reply: reply ?? "", ...(username ? { username } : {}) } : { choiceId })
     return
   }
-  const result = await linked.room.answerInteraction(linked.card.id, choiceId, reply)
+  const result = await linked.room.answerInteraction(linked.card.id, choiceId, reply, undefined, username)
   if (!result.answered && !result.closed) throw new Error(result.reason)
 }

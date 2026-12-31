@@ -1,21 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useEffect, useRef, useState } from "react"
-import {
-  deleteSliceRequest,
-  getSliceLogsRequest,
-  getSliceRequest,
-  isKernelAwayMessage,
-  listSlicesRequest,
-  slicesResource,
-  startSliceRequest,
-  stopSliceRequest,
-  type KernelId,
-  type Navigator,
-  type SliceLogEntry,
-  type SliceProviderAuthSummary,
-  type SliceRecord,
-} from "@chariox/terminal-domain"
+import { isKernelAwayMessage, slicesResource, type KernelId, type Navigator, type SliceLogEntry, type SliceProviderAuthSummary, type SliceRecord } from "@chariox/terminal-domain"
+import { deleteSliceRequest, getSliceLogsRequest, getSliceRequest, listSlicesRequest, startSliceRequest, stopSliceRequest } from "@chariox/terminal-domain/slices"
 import { reportBackgroundReadError, reportUiError } from "../ui-error.js"
 import { useDataStore } from "./data-context.js"
 import { useAction, useKeyedAction } from "./use-action.js"

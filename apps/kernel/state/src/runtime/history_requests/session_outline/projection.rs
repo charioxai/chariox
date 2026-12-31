@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::{BTreeSet, HashMap};
 
 use crate::error::DaemonError;
@@ -171,22 +173,59 @@ fn outline_blob_tool_call_id(
     }
 }
 
-/// A blob's events: a tool call's blob may span rows of other entries
-/// (see `outline_blob_event_groups`), which belong to those entries.
+/// A blob or merged inline entry's events: a sequence range may span rows of
+/// other entries or hidden/suppressed provider status records (such as Claude
+/// `queue-operation` lines) that landed between fragments of one tool call,
+/// thought, or assistant answer.
 pub fn outline_blob_content_events(events: Vec<HistoryEvent>) -> Vec<HistoryEvent> {
-    let call_id = events
-        .first()
-        .map(outline_blob_identity)
-        .and_then(|identity| outline_blob_tool_call_id(&identity).map(str::to_string));
-    match call_id {
-        Some(call_id) => events
+    let Some(first) = events.first() else {
+        return events;
+    };
+    let call_id = outline_blob_tool_call_id(&outline_blob_identity(first)).map(str::to_string);
+    if let Some(call_id) = call_id {
+        return events
             .into_iter()
             .filter(|event| {
                 outline_blob_tool_call_id(&outline_blob_identity(event)) == Some(call_id.as_str())
             })
-            .collect(),
-        None => events,
+            .collect();
     }
+    if matches!(
+        first.kind,
+        HistoryEventKind::ProviderOutput | HistoryEventKind::ProviderReasoning
+    ) {
+        let kind = first.kind;
+        let external = first.is_external_provider_observed();
+        let reasoning_scope = (kind == HistoryEventKind::ProviderReasoning).then(|| {
+            (
+                first.provider_run_id.clone(),
+                event_merge_key(first).map(str::to_string),
+            )
+        });
+        return events
+            .into_iter()
+            .filter(|event| {
+                event.kind == kind
+                    && !event.is_internal_dispatch_diagnostic()
+                    && event.is_external_provider_observed() == external
+                    && match &reasoning_scope {
+                        Some((run_id, Some(merge_key))) => {
+                            event.provider_run_id == *run_id
+                                && event_merge_key(event) == Some(merge_key.as_str())
+                        }
+                        _ => true,
+                    }
+            })
+            .collect();
+    }
+    events
+}
+
+fn event_merge_key(event: &HistoryEvent) -> Option<&str> {
+    event
+        .metadata
+        .get("merge_key")
+        .and_then(serde_json::Value::as_str)
 }
 
 fn outline_blob_identity(

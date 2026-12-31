@@ -229,13 +229,6 @@ impl Target {
                 false,
             ),
             (
-                "debug bundle",
-                json!({"ExportDebugBundle":{
-                    "session_id":self.session,"bundle_label":null,"limit":1
-                }}),
-                true,
-            ),
-            (
                 "text rules",
                 json!({"Messages":{"command":{"op":"set_rules","rules":{
                     "contact_rules":[],
@@ -379,4 +372,40 @@ async fn a_silent_cloud_holds_only_the_refused_request_and_at_most_three_seconds
         waited >= Duration::from_secs(3) && waited < Duration::from_secs(5),
         "{waited:?}"
     );
+}
+
+/// Row 2782: forwarded debug bundle export is open to any owner's agent from a kernel that checks
+/// for a guest's words, and stays refused from older or unknown kernels (both ordinary agent and
+/// Assistant).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2782_forwarded_debug_bundle_allows_owners_agent_only_from_guest_checking_kernel() {
+    crate::test_support::isolated_env_test!();
+    let target = Target::new(Renewal::Same);
+    let request = json!({"ExportDebugBundle":{
+        "session_id": target.session, "bundle_label": null, "limit": 1
+    }});
+    for origin in ["first", "current"] {
+        for assistant in [false, true] {
+            let got = target.forwarded(origin, assistant, &request).await;
+            assert!(
+                got.is_ok(),
+                "debug bundle from {origin} (assistant={assistant}) must succeed: {got:?}"
+            );
+        }
+    }
+    for (origin, reason, again) in [
+        ("v0.1.2", OLDER, false),
+        ("one-below", OLDER, false),
+        ("silent", UNKNOWN, true),
+        ("not-in-the-list", UNKNOWN, true),
+    ] {
+        for assistant in [false, true] {
+            let got = target.forwarded(origin, assistant, &request).await;
+            assert_eq!(
+                got,
+                Err((REFUSED.into(), reason.into(), again)),
+                "debug bundle from older/unknown {origin} (assistant={assistant}) must stay refused"
+            );
+        }
+    }
 }

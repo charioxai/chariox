@@ -37,6 +37,6 @@ export const phoneTypeStyles = `
 
 // The passcode and emergency pads share the lock display scale wherever the pad opens.
 export const pinKeypadTypeStyles = `
-.terminal-os :is(.shell, .device-lock-screen) .device-lock-keypad .device-lock-key-digit { font-size: calc(var(--px) * 28) !important; }
+.terminal-os :is(.shell, .device-lock-screen) .device-lock-keypad .device-lock-key-digit { font-size: var(--display-md) !important; }
 .terminal-os :is(.shell, .device-lock-screen) .device-lock-keypad .device-lock-key-letters { font-size: var(--ui-text-small) !important; }
 `

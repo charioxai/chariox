@@ -3,7 +3,7 @@
 export const viewSurfaceStyles = `
 .device-consent { max-width: 42rem; margin: 3rem auto; padding: 1.5rem; }
 .device-consent-code { display: grid; gap: .5rem; margin-bottom: 1.5rem; }
-.device-consent-code strong { font-family: var(--font-mono); font-size: 1.75rem; letter-spacing: .08em; }
+.device-consent-code strong { font-family: var(--font-mono); font-size: var(--display-md); letter-spacing: .08em; }
 .device-consent-details { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .5rem 1rem; }
 .device-consent-details dt { color: var(--muted); }
 .device-consent-details dd { margin: 0; overflow-wrap: anywhere; }

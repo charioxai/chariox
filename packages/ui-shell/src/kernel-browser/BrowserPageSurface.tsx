@@ -26,7 +26,8 @@ import { AgentPointer, type AgentPointerShown } from "./AgentPointer.js"
 import { pageHoldsScreen, useScreenWake } from "./screen-wake.js"
 import { watchElement } from "./watched.js"
 import { createMirrorScrollThumbs } from "./mirror-scroll-thumbs.js"
-import { lastBrowserPicture } from "./last-picture.js"
+import { areBrowserPicturesSuspended, bestBrowserPicture, rememberBrowserPicture, type PictureSize } from "./last-picture.js"
+import { useScreenLocked } from "../terminal-os/screen-lock-context.js"
 import { shownPageOfTab } from "../kernel/mirror-input-page.js"
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
 import "./browser-styles.js"
@@ -57,7 +58,10 @@ export const BrowserPagePlaceholder = memo(function BrowserPagePlaceholder({ cla
 })
 
 // The native window takes even sizes (video needs them), so the mirror is laid out at that same even size.
-const even=(value:number,min:number,max:number)=>Math.floor(Math.min(max,Math.max(min,Math.round(value)))/2)*2
+// Row 2778: round up to the next even CSS pixel inside the kernel bound so an odd-sized pane (e.g. 1306x635 or
+// 391x715) stays completely covered inside overflow:hidden instead of exposing a 1 px --paper strip at the edge.
+const evenFloor=(value:number,min:number,max:number)=>Math.floor(Math.min(max,Math.max(min,Math.round(value)))/2)*2
+const evenCeil=(value:number,min:number,max:number)=>Math.min(max,Math.ceil(Math.max(min,Math.round(value))/2)*2)
 // BH: the page fills the pane. The largest page a kernel lays out is 3840 per side and 3840x2400 in area (a headless browser;
 // a headed Linux one stops at 2560 per side and 2560x1600). A larger pane asks for a page of its shape inside that bound,
 // and the kernel answers the size it applied (of the same shape, smaller when its own bound is smaller): the frame is
@@ -65,7 +69,9 @@ const even=(value:number,min:number,max:number)=>Math.floor(Math.min(max,Math.ma
 const PAGE_SIDE=3840,PAGE_AREA=3840*2400
 export const browserPageWantedSize=(b:{width:number;height:number})=>{
   const k=Math.min(1,PAGE_SIDE/b.width,PAGE_SIDE/b.height,Math.sqrt(PAGE_AREA/(b.width*b.height)))
-  return {width:even(b.width*k,320,PAGE_SIDE),height:even(b.height*k,200,PAGE_SIDE)}
+  if(k<1)return {width:evenFloor(b.width*k,320,PAGE_SIDE),height:evenFloor(b.height*k,200,PAGE_SIDE)}
+  const width=evenCeil(b.width,320,PAGE_SIDE),height=evenCeil(b.height,200,PAGE_SIDE)
+  return width*height<=PAGE_AREA?{width,height}:{width:evenFloor(b.width,320,PAGE_SIDE),height:evenFloor(b.height,200,PAGE_SIDE)}
 }
 /** How much a page laid out at `page` is scaled to fit `panel`: 1 unless it exceeds `panel` on either side (narrow/short pane or refused shrink) or is smaller on both sides (bounded large pane). */
 export const browserPageFill=(panel:{width:number;height:number},page:{width:number;height:number})=>panel.width>0&&panel.height>0&&page.width>0&&page.height>0&&(page.width>panel.width+2||page.height>panel.height+2||page.width<panel.width-2&&page.height<panel.height-2)?Math.min(panel.width/page.width,panel.height/page.height):1
@@ -86,9 +92,9 @@ export class SurfacePlayback {
 }
 
 const LOST_TYPING_NOTICE_MS=12_000
-export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,suspended=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
+export const BrowserPageSurface = memo(function BrowserPageSurface({view,kernelId,roomId=null,paneSize=null,anchor="center",current=true,covered=false,suspended=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
   /** "top": the page hangs from the Chrome band above it instead of floating centred in a taller panel. */
-  view: BrowserView; anchor?: "center"|"top"
+  view: BrowserView; kernelId?: string; roomId?: string | null; paneSize?: PictureSize | null; anchor?: "center"|"top"
   /** The shown, interactive Tab: it takes the person's input and sizes the shared browser window; a retained Tab follows when it becomes current. */
   current?: boolean
   /** True while Chrome's native window layer temporarily covers this Tab layer with `inert`. */
@@ -158,6 +164,10 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   const deactivateSize=useRef<(()=>void)|null>(null)
   // MIRROR-ROBUST-STUCK: the newest view, and a counter that re-attaches the page runtime when it stops following the native document.
   const latest=useRef(view);latest.current=view
+  const screenLocked=useScreenLocked()
+  const screenLockedRef=useRef(screenLocked);screenLockedRef.current=screenLocked
+  const identityProps=useRef({kernelId,roomId,paneSize});identityProps.current={kernelId,roomId,paneSize}
+  const drawnRef=useRef<{ readonly kernel: string; readonly roomId: string | null; readonly tabId: string; readonly generation: number; readonly documentId: string; readonly url: string; readonly size: PictureSize } | null>(null)
   const activity=useRef(onActivity);activity.current=onActivity
   const grace=useRef({ms:FOLLOW_GRACE_MS})
   const [followEpoch,setFollowEpoch]=useState(0)
@@ -227,7 +237,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     const bounds=()=>{
       if (!active || !painted) return null
       const g=geometry(root.getBoundingClientRect())
-      return g ? fixedViewport ? {x:g.b.x,y:g.b.y,width:g.b.width,height:g.b.height} : {x:g.b.x+g.left,y:g.b.y+g.top,width:g.width,height:g.height} : null
+      return g ? fixedViewport ? {x:g.b.x,y:g.b.y,width:g.b.width,height:g.b.height} : {x:g.b.x+g.left,y:g.b.y+g.top,width:Math.min(g.width,Math.max(0,g.b.width-g.left)),height:Math.min(g.height,Math.max(0,g.b.height-g.top))} : null
     }
     // The window takes the area's size as soon as the area is known, before the first frame: a resize
     // after the page painted retires the band and page streams the person is about to click.
@@ -272,7 +282,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
         element.style.width=`${projection.width}px`;element.style.height=`${projection.height}px`;element.style.overflow="hidden"
         element.style.transform=projection.transform;element.style.transformOrigin="top left"
         element.style.left=`${g.left}px`;element.style.top=`${g.top}px`
-        thumbs.place({left:g.left,top:g.top,width:g.width,height:g.height})
+        thumbs.place({left:g.left,top:g.top,width:Math.min(g.width,Math.max(0,b.width-g.left)),height:Math.min(g.height,Math.max(0,b.height-g.top))})
       }
     }
     reconcileSize.current=()=>{const b=area();if(active&&b.width>0&&b.height>0)resizer?.reconcile(browserPageWantedSize(b))}
@@ -308,18 +318,32 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     // initial snapshots and hidden handover frames never lay out at the 1280x800 fallback.
     seedMirrorFrameSize(area())
     setVideoMoving(false)
+    const boundTabId=view.tab.tab_id,boundGeneration=view.generation
+    const resolveKernel=()=>identityProps.current.kernelId||root.closest<HTMLElement>("[data-room-window]")?.dataset.roomKernelId||root.closest<HTMLElement>("[data-browser-window]")?.dataset.browserKernel||""
+    const resolveRoom=()=>identityProps.current.roomId??root.closest<HTMLElement>("[data-room-window]")?.dataset.roomId??null
+    const recordDrawnIdentity=()=>{
+      if(!active||paintMode!=="video"||screen.hidden||screen.width<=0||screen.height<=0||screenLockedRef.current||areBrowserPicturesSuspended())return
+      if(latest.current.tab.tab_id!==boundTabId||latest.current.generation!==boundGeneration)return
+      const kernel=resolveKernel(),docId=runtime.current?.documentId??latest.current.tab.document_id
+      const pane=identityProps.current.paneSize
+      const width=pane&&pane.width>0?pane.width:(root.offsetWidth||screen.clientWidth||screen.width)
+      const height=pane&&pane.height>0?pane.height:(root.offsetHeight||screen.clientHeight||screen.height)
+      if(!kernel||!docId||width<=0||height<=0){drawnRef.current=null;return}
+      drawnRef.current={kernel,roomId:resolveRoom(),tabId:boundTabId,generation:boundGeneration,documentId:docId,url:latest.current.tab.url,size:{width,height}}
+    }
+    drawnRef.current=null
     runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,shownPage:shownPageOfTab(view.tab.tab_id),displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,hideGraceMs:()=>suspendedRef.current?0:60_000,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onVideoMoving:moving=>{if(active)setVideoMoving(moving)},onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
       // Protocol 482 renderers own wheel/selection handling inside the sandbox.
       onMirror:mirror=>{if(!active)return;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active){notifyEmbeddedUserActivity(root.ownerDocument);activity.current?.(latest.current)}};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{runtime.current?.pressed();zoom?.attach();unlockRemoteBrowserAudio();noteActivity()};frame.title="Browser page";lastPlacedViewport="";resize()},
       // A navigation is page activity: the cached view (os-view-cache-page) never copies a page mid-navigation.
-      onNavigation:(phase,document)=>{if(active){setContextMenu(null);if(phase==="committed")zoom?.reset();root.dispatchEvent(new Event("chariox:browser-navigated",{bubbles:true}));onNavigation?.(phase,view,document)}},
-      onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";if(!suspendedRef.current&&((value==="mirror"&&!runtime.current?.isParked)||value==="video"))suspendedOriginRef.current=null;setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
-        const next=runtime.current?.hasSelection;if(next!==selected){selected=next;notifyNoteSelectionChanged()}
+      onNavigation:(phase,document)=>{if(active){if(phase==="committed")drawnRef.current=null;setContextMenu(null);if(phase==="committed")zoom?.reset();root.dispatchEvent(new Event("chariox:browser-navigated",{bubbles:true}));onNavigation?.(phase,view,document)}},
+      onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport;paintMode=value;screen.hidden=value!=="video";if(value!=="video")drawnRef.current=null;if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";if(!suspendedRef.current&&((value==="mirror"&&!runtime.current?.isParked)||value==="video"))suspendedOriginRef.current=null;setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}if(value==="video")recordDrawnIdentity();onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
+        const next=runtime.current?.hasSelection;if(next!==selected){selected=next;notifyNoteSelectionChanged(next===true)}
       }},onError:message=>{if(active){setFailure(message);onError(message,view)}},onTypingLost:message=>{if(active)setLostTyping(message)},
       onInputLost:message=>{if(active)onInputLost?.(message,view)},
-      onChanged:()=>{if(active)root.dispatchEvent(new Event("chariox:browser-painted",{bubbles:true}))},
+      onChanged:()=>{if(active){recordDrawnIdentity();root.dispatchEvent(new Event("chariox:browser-painted",{bubbles:true}))}},
       // Row 487: a video frame at a new page size is placed when it is drawn, not at the next read (never shown squeezed).
-      onPresentedSize:()=>{if(active&&paintMode==="video")resize()},
+      onPresentedSize:()=>{if(active&&paintMode==="video"){resize();recordDrawnIdentity()}},
       onGeneration:generation=>{if(active)onGeneration?.(view.tab.tab_id,view.generation,generation)},
     })
     const closePage=track?.(runtime.current)
@@ -332,7 +356,16 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     syncFollowRef.current=onFollowVisibility
     if(typeof document!=="undefined")document.addEventListener("visibilitychange",onFollowVisibility)
     startFollow()
-    return ()=>{active=false;suspendedOriginRef.current=null;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();zoom?.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;syncFollowRef.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
+    const rememberCanvasPicture=()=>{
+      const drawn=drawnRef.current
+      drawnRef.current=null
+      if(!drawn||screenLockedRef.current||areBrowserPicturesSuspended()||paintMode!=="video"||screen.hidden||screen.width<=0||screen.height<=0)return
+      try{
+        const image=screen.toDataURL("image/jpeg",0.8)
+        if(image&&image.length>64)rememberBrowserPicture({tab_id:drawn.tabId,generation:drawn.generation,document_id:drawn.documentId,url:drawn.url},image,drawn.kernel,drawn.size,drawn.roomId)
+      }catch{/* Tainted or detached canvas skips preview caching; the live stream still paints. */}
+    }
+    return ()=>{rememberCanvasPicture();active=false;suspendedOriginRef.current=null;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();zoom?.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;syncFollowRef.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
   },[view.client,view.tab.tab_id,view.generation,view.attachmentRevision,view.deviceScaleFactor,fixedViewport?.width,fixedViewport?.height,displayReady,retention,resizeCache,followEpoch,registerHistoryPreview,onMode,onError,onInputLost,onPainted,onViewport,onNavigation])
   useLayoutEffect(()=>{
     if(suspended&&!suspendedOriginRef.current){
@@ -359,8 +392,14 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   // A selected cached page must own its keyboard before its first visible frame.
   useLayoutEffect(()=>{syncFollowRef.current?.();refreshWatch.current?.();if(suspended)runtime.current?.syncHideGrace?.();const interactive=current&&!covered&&!suspended;const activated=interactive&&!wasInteractive.current;wasInteractive.current=interactive;if(interactive)runtime.current?.restoreFocus(activated)},[current,covered,suspended,layoutSettled])
   useEffect(()=>{refreshWatch.current?.();if(current&&!suspended&&layoutSettled)reconcileSize.current?.()},[current,suspended,layoutSettled])
+  useLayoutEffect(()=>{
+    const drawn=drawnRef.current
+    if(drawn&&drawn.tabId===view.tab.tab_id&&drawn.generation===view.generation&&(drawn.url!==view.tab.url||(view.tab.document_id&&drawn.documentId!==view.tab.document_id)))drawnRef.current=null
+  },[view.tab.tab_id,view.generation,view.tab.url,view.tab.document_id])
   // BROWSER-UX-COLD-OPEN: a view that opens on a page it showed paints that page's last picture until the live page takes over.
-  const picture=mode===null&&view.tab.document_id?lastBrowserPicture({tab_id:view.tab.tab_id,generation:view.generation,document_id:view.tab.document_id,url:view.tab.url}):null
+  const lookupKernel=kernelId||host.current?.closest<HTMLElement>("[data-room-window]")?.dataset.roomKernelId||host.current?.closest<HTMLElement>("[data-browser-window]")?.dataset.browserKernel||""
+  const lookupSize=paneSize??(host.current&&host.current.offsetWidth>0&&host.current.offsetHeight>0?{width:host.current.offsetWidth,height:host.current.offsetHeight}:null)
+  const picture=mode===null&&!screenLocked&&!areBrowserPicturesSuspended()&&view.tab.document_id&&lookupKernel?bestBrowserPicture({tab_id:view.tab.tab_id,generation:view.generation,document_id:view.tab.document_id,url:view.tab.url},lookupKernel,lookupSize):null
   const mirrorDocs = contextMenu && current
     ? Array.from(host.current?.querySelectorAll("iframe") ?? []).map(iframe => {
       try { return iframe.contentDocument } catch { return null }

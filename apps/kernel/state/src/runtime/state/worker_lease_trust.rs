@@ -71,7 +71,8 @@ impl KernelRuntimeState {
                         .attachment_store
                         .list_session_attachment_ids(agent.session_id()),
                     format!(
-                        "This agent's machine was forgotten, and its connection could not be ended cleanly: {error}. Later requests to that machine are refused."
+                        "This agent's machine was forgotten, and its connection could not be ended cleanly: {}. Later requests to that machine are refused.",
+                        crate::error::person_error_message(&error)
                     ),
                 );
             }

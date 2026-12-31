@@ -13,7 +13,17 @@ const settle = () => act(async () => { await new Promise(resolve => setTimeout(r
 const kernel = { id: "k1", name: "Machine", connectivity: { state: "connected", protocol: 1080 } } as unknown as OutlineKernel
 
 async function show(t: { after: (fn: () => Promise<void>) => void }, preferred: string | undefined, authState = "not_configured") {
-  setProviderRegistry([{ id: "claude", display_name: "Claude", backends: [], hosts_third_party_models: false }])
+  setProviderRegistry([{
+    id: "claude",
+    display_name: "Claude",
+    backends: [],
+    hosts_third_party_models: false,
+    login_methods: [
+      { value: "terminal", label: "Claude subscription" },
+      { value: "setup_token", label: "Claude setup token (1 year)", only_when_preferred: true },
+    ],
+    reports_usage_meters: true,
+  }])
   const profile = { owner_user_id: "owner", provider: "claude", profile_id: "default", label: "Studio login", origin: "default", is_default: true, auth_state: authState, ...(preferred ? { preferred_login_method: preferred } : {}) }
   const sent: Record<string, unknown>[] = []
   const registry = new ProviderAccountsRegistry({

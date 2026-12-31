@@ -31,6 +31,7 @@ import { PickFromScreen } from "./pick-from-screen.js"
 
 warmHeadStyle("appearance-customize", customizeStyles)
 import { customizeNodes, nodeOf, type CustomizeNode } from "./token-rows.js"
+import "../press-styles.js"
 
 const nodeByIdMap = new Map<string, CustomizeNode>(customizeNodes.map(node => [node.id, node]))
 const tokenNamesByNode = new Map<string, ReadonlySet<string>>(

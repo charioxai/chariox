@@ -7,7 +7,7 @@ import test from "node:test"
 import { act, createElement, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { DictationRecorderError, type DictationRecorder, type KernelId } from "@chariox/terminal-domain"
-import { mount } from "./shell-test-support.js"
+import { FakeKernel, mount } from "./shell-test-support.js"
 
 const speech = new Uint8Array(16_000 * 2).fill(7)
 
@@ -1380,4 +1380,82 @@ test("prompt history during microphone startup keeps recording and appends speec
   assert.equal(pressed(shell), "true")
   await shell.click(mic)
   assert.equal(field.value, "previous prompt keep this recording")
+})
+
+test("row 3142: person on machine A dictating into an agent on machine B transcribes on machine A, while a web page without a local machine keeps machine B", async t => {
+  let push: ((pcm: Uint8Array) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin(_onPcm, _onLevel, events) { events?.onAudioPiece?.(); return { stop: async () => speech, abort() {} } },
+    async beginLive(onPcm, _onLevel, events) {
+      push = onPcm
+      events?.onAudioPiece?.()
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+
+  // Case 1: Person sits at machine A (localKernelId = machineA) with a Room/agent on machine B.
+  const machineA = new FakeKernel("k-machine-a" as KernelId)
+  const machineB = new FakeKernel("k1" as KernelId)
+  machineA.dictation.text = "transcribed on machine A"
+  machineB.dictation.text = "wrongly transcribed on machine B"
+  const dictationCalls: Array<{ readonly kernel: string; readonly op: string }> = []
+  for (const [label, kernel] of [["A", machineA], ["B", machineB]] as const) {
+    const orig = kernel.send.bind(kernel)
+    kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+      if ("Dictation" in request) {
+        const op = String((request.Dictation as { command?: { op?: string } }).command?.op ?? "")
+        dictationCalls.push({ kernel: label, op })
+      }
+      return orig(request as never) as Promise<T>
+    }) as typeof kernel.send
+  }
+  const shellLocal = await mount(t, {
+    compact: false,
+    kernels: [machineB, machineA],
+    localKernelId: machineA.kernelId,
+    dictation: recorder,
+  })
+  await act(async () => {
+    machineA.setStatus({ state: "ready", protocol: 1051 })
+    machineB.setStatus({ state: "ready", protocol: 1051 })
+  })
+  // Default openRoom opens a Room on kernels[0] = machineB!
+  await shellLocal.openRoom()
+  await shellLocal.click(mic)
+  assert.ok(push, "live recorder must start")
+  await act(async () => { push!(speech) })
+  await shellLocal.click(mic)
+  const localField = shellLocal.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(localField.value, "transcribed on machine A")
+  assert.ok(dictationCalls.some(call => call.kernel === "A" && call.op === "transcribe"), "dictation must run on local machine A")
+  assert.equal(dictationCalls.filter(call => call.kernel === "B").length, 0, "no dictation audio or status may be sent to remote machine B")
+
+  // Case 2: Thin web page without a local machine (localKernelId = null) keeps machine B.
+  dictationCalls.length = 0
+  push = null
+  const remoteOnly = new FakeKernel("k1" as KernelId)
+  remoteOnly.dictation.text = "transcribed on remote B"
+  const origRemote = remoteOnly.send.bind(remoteOnly)
+  remoteOnly.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+    if ("Dictation" in request) {
+      const op = String((request.Dictation as { command?: { op?: string } }).command?.op ?? "")
+      dictationCalls.push({ kernel: "B", op })
+    }
+    return origRemote(request as never) as Promise<T>
+  }) as typeof remoteOnly.send
+  const shellWeb = await mount(t, {
+    compact: false,
+    kernels: [remoteOnly],
+    localKernelId: null,
+    dictation: recorder,
+  })
+  await act(async () => { remoteOnly.setStatus({ state: "ready", protocol: 1051 }) })
+  await shellWeb.openRoom()
+  await shellWeb.click(mic)
+  assert.ok(push)
+  await act(async () => { push!(speech) })
+  await shellWeb.click(mic)
+  const webField = shellWeb.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(webField.value, "transcribed on remote B")
+  assert.ok(dictationCalls.some(call => call.kernel === "B" && call.op === "transcribe"))
 })

@@ -175,7 +175,7 @@ async fn ask_me_shows_no_card_at_the_stop_and_one_at_the_reset() {
     let cards = team.cards(0);
     assert_eq!(cards.len(), 1, "{cards:?}");
     assert!(cards[0].ends_with("-back"), "{cards:?}");
-    assert_eq!(card_titles(&team, 0), ["Usage is back"]);
+    assert_eq!(card_titles(&team, 0), ["Ready to try again"]);
     // Asking again does not raise a second card.
     tick(team.rt(), late + 1_000).await;
     assert_eq!(team.cards(0).len(), 1);
@@ -229,7 +229,7 @@ async fn ask_me_keeps_the_stop_and_its_one_decision_through_the_reset_until_answ
         let cards = team.cards(0);
         assert_eq!(cards.len(), 1, "exactly one decision is up: {cards:?}");
         assert!(cards[0].ends_with("-back"), "{cards:?}");
-        assert_eq!(card_titles(&team, 0), ["Usage is back"]);
+        assert_eq!(card_titles(&team, 0), ["Ready to try again"]);
         assert!(!team.has_turn(0), "Ask me never resumes without the person");
     }
     assert!(
@@ -294,7 +294,7 @@ async fn ask_me_with_a_spare_account_still_shows_no_card_at_the_stop_and_one_at_
     let cards = team.cards(0);
     assert_eq!(cards.len(), 1, "{cards:?}");
     assert!(cards[0].ends_with("-back"), "{cards:?}");
-    assert_eq!(card_titles(&team, 0), ["Usage is back"]);
+    assert_eq!(card_titles(&team, 0), ["Ready to try again"]);
 }
 
 async fn put_under(team: &Team, worker: &str, parent: &str) {

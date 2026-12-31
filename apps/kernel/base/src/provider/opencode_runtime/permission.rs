@@ -444,6 +444,7 @@ mod tests {
             reply: None,
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         };
         assert_eq!(
             super::map_permission_resolution_to_opencode_response(&resolution),
@@ -479,6 +480,7 @@ mod tests {
                 reply: Some("allow".into()),
                 withdrawn: false,
                 files: Vec::new(),
+                site_login: false,
             })
         }
     }

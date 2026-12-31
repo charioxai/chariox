@@ -1,11 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import {
-  publicationOpenUrl,
-  publicationRuntimeError,
-  publicationStatus,
-  publicationViewerUrl,
-} from "@chariox/terminal-domain"
+import { publicationOpenUrl, publicationRuntimeError, publicationStatus, publicationViewerUrl } from "@chariox/terminal-domain/workflows"
 import type {
   RuntimeSessionSummary,
   RuntimeWorkflowEndpointSummary,

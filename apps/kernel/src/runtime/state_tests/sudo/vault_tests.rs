@@ -4306,3 +4306,292 @@ done
         "refused captures must not store any Vault credential"
     );
 }
+
+#[tokio::test]
+async fn row_388_paste_secret_and_fill_field_resolve_saved_vault_entry_by_unique_name_on_open_vault(
+) {
+    crate::test_support::isolated_env_test!();
+    let login = login_room().await;
+    let f = &login.f;
+    unlock(f);
+    let owner = |request| {
+        let request = LocalDaemonRequest::OwnerVault(request);
+        let mut command = crate::runtime::command::KernelCommand::from_local_request(
+            "row388-owner-vault",
+            None,
+            None,
+            &request,
+        );
+        command.caller.connection_class = Some(KernelConnectionClass::Terminal);
+        f.router.dispatch(command, request)
+    };
+    let secret_value = "row388-open-vault-secret-value";
+    let created = owner(crate::local::OwnerVaultRequest::Create {
+        name: "r388 test portal".into(),
+        kind: "Password".into(),
+        use_binding: crate::config::VaultUseBinding {
+            target: crate::config::VaultUseTarget::site(SITE).unwrap(),
+            extra_targets: Vec::new(),
+            value_kind: Default::default(),
+        },
+        value: crate::local::VaultPassphrase::new(secret_value),
+    })
+    .await
+    .unwrap();
+    let crate::local::LocalDaemonResponse::OwnerVault {
+        result: crate::local::OwnerVaultResult::Saved { id },
+    } = created
+    else {
+        panic!("owner vault create failed")
+    };
+
+    // 1. chariox.list_credential_handles exposes owner-created entries by id + description, never value.
+    let listed = call(
+        f,
+        crate::transport::runtime_tools::LIST_CREDENTIAL_HANDLES_TOOL,
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let listed_str = listed.to_string();
+    assert!(
+        !listed_str.contains(secret_value),
+        "list_credential_handles must never expose secret values"
+    );
+    assert!(
+        listed["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == id && item["description"] == "r388 test portal"),
+        "list_credential_handles must list owner-created entry by id and description: {listed}"
+    );
+
+    // 2. chariox.kernel_browser_paste_secret resolves by unique name (exact & trimmed case-insensitive) with 0 boxes.
+    assert!(f.state.owned.sudo_turns.lock().unwrap().is_empty());
+    let pasted = call(f, PASTE, paste_args("  R388 Test Portal  "))
+        .await
+        .unwrap();
+    assert_eq!(pasted, json!({"inserted": true}));
+    assert!(!pasted.to_string().contains(secret_value));
+    assert_eq!(inserted(&login).as_deref(), Some(secret_value));
+    assert!(
+        f.state
+            .owned
+            .session_snapshot(&f.request.session_id)
+            .unwrap()
+            .active_interactions()
+            .is_empty(),
+        "open Vault fill by name must not raise an owner box"
+    );
+
+    // 3. chariox.vault.fill_field shares the same name resolution.
+    let _ = std::fs::remove_file(login.root.path().join("echo"));
+    let filled = call(f, FILL, paste_args("r388 test portal")).await.unwrap();
+    assert_eq!(filled, json!({"inserted": true}));
+    assert_eq!(inserted(&login).as_deref(), Some(secret_value));
+
+    // 4. An entry bound to another origin is still refused by name and audited against its id.
+    let _ = std::fs::remove_file(login.root.path().join("echo"));
+    let other_created = owner(crate::local::OwnerVaultRequest::Create {
+        name: "r388 other site".into(),
+        kind: "Password".into(),
+        use_binding: crate::config::VaultUseBinding {
+            target: crate::config::VaultUseTarget::site("https://other.example").unwrap(),
+            extra_targets: Vec::new(),
+            value_kind: Default::default(),
+        },
+        value: crate::local::VaultPassphrase::new("row388-other-origin-secret"),
+    })
+    .await
+    .unwrap();
+    let crate::local::LocalDaemonResponse::OwnerVault {
+        result: crate::local::OwnerVaultResult::Saved { id: other_id },
+    } = other_created
+    else {
+        panic!("other owner vault create failed")
+    };
+    let wrong_origin_err = call(f, PASTE, paste_args("r388 other site"))
+        .await
+        .unwrap_err();
+    assert!(
+        !wrong_origin_err
+            .to_string()
+            .contains("row388-other-origin-secret"),
+        "origin refusal must never leak secret"
+    );
+    assert!(inserted(&login).is_none());
+    let refused_events = f
+        .state
+        .home_runtime_secret_service()
+        .unwrap()
+        .vault_activity(&other_id)
+        .unwrap();
+    assert!(
+        refused_events
+            .iter()
+            .any(|event| event.event.contains("Use refused for")),
+        "wrong-origin use by name must still record refusal activity: {refused_events:?}"
+    );
+
+    // 5. Unknown name gives a clear next step naming chariox.list_credential_handles.
+    let missing_err = call(f, PASTE, paste_args("r388 missing entry"))
+        .await
+        .unwrap_err();
+    let missing_msg = missing_err.to_string();
+    assert!(
+        missing_msg.contains("chariox.list_credential_handles"),
+        "unknown Vault entry error must tell the agent to call chariox.list_credential_handles: {missing_msg}"
+    );
+}
+
+#[tokio::test]
+async fn row_388_paste_secret_ambiguous_name_cards_and_locked_vault_behave_safely() {
+    crate::test_support::isolated_env_test!();
+    let login = card_room(SITE).await;
+    let f = &login.f;
+    unlock(f);
+    let _turn = running(f);
+    let owner = |request| {
+        let request = LocalDaemonRequest::OwnerVault(request);
+        let mut command = crate::runtime::command::KernelCommand::from_local_request(
+            "row388-ambiguous-owner",
+            None,
+            None,
+            &request,
+        );
+        command.caller.connection_class = Some(KernelConnectionClass::Terminal);
+        f.router.dispatch(command, request)
+    };
+    let secret_a = "row388-dup-secret-alpha";
+    let secret_b = "row388-dup-secret-beta";
+    let mut ids = Vec::new();
+    for val in [secret_a, secret_b] {
+        let created = owner(crate::local::OwnerVaultRequest::Create {
+            name: "Shared Portal".into(),
+            kind: "Password".into(),
+            use_binding: crate::config::VaultUseBinding {
+                target: crate::config::VaultUseTarget::site(SITE).unwrap(),
+                extra_targets: Vec::new(),
+                value_kind: Default::default(),
+            },
+            value: crate::local::VaultPassphrase::new(val),
+        })
+        .await
+        .unwrap();
+        let crate::local::LocalDaemonResponse::OwnerVault {
+            result: crate::local::OwnerVaultResult::Saved { id },
+        } = created
+        else {
+            panic!("owner create failed")
+        };
+        ids.push(id);
+    }
+
+    // 1. Two entries with the same name -> refuses, names both ids, never leaks either value.
+    let dup_err = call(f, PASTE, paste_args("Shared Portal"))
+        .await
+        .unwrap_err();
+    let dup_msg = dup_err.to_string();
+    assert!(
+        dup_msg.contains(&ids[0]) && dup_msg.contains(&ids[1]),
+        "ambiguous Vault name must list both candidate ids: {dup_msg}"
+    );
+    assert!(
+        !dup_msg.contains(secret_a) && !dup_msg.contains(secret_b),
+        "ambiguous Vault name must never leak values: {dup_msg}"
+    );
+    assert!(inserted(&login).is_none());
+
+    // 2. Payment card referenced by name ("Travel card") still requires one owner payment decision.
+    saved_card(f);
+    asking_task(f);
+    let mut by_name_card = card_fill("number", Some(&payment()));
+    by_name_card["credential_id"] = json!("Travel card");
+    let card_err = call(f, PASTE, by_name_card).await.unwrap_err();
+    assert!(
+        card_err.to_string().contains("approve this payment"),
+        "payment card resolved by name must still ask the owner to approve: {card_err}"
+    );
+    assert!(
+        card_pending(f),
+        "payment card resolved by name must open the owner payment decision card"
+    );
+    assert!(inserted(&login).is_none());
+
+    // 3. Locked Vault still asks the person to unlock when filling by unique entry name.
+    let unique_created = owner(crate::local::OwnerVaultRequest::Create {
+        name: "Locked Check Portal".into(),
+        kind: "Password".into(),
+        use_binding: crate::config::VaultUseBinding {
+            target: crate::config::VaultUseTarget::site(SITE).unwrap(),
+            extra_targets: Vec::new(),
+            value_kind: Default::default(),
+        },
+        value: crate::local::VaultPassphrase::new("row388-locked-only-secret"),
+    })
+    .await
+    .unwrap();
+    let crate::local::LocalDaemonResponse::OwnerVault {
+        result: crate::local::OwnerVaultResult::Saved { .. },
+    } = unique_created
+    else {
+        panic!("unique create failed")
+    };
+    crate::secret::lock_chariox_encrypted_vault(vault_path(f)).unwrap();
+    let paste_fut = call(f, PASTE, paste_args("Locked Check Portal"));
+    tokio::pin!(paste_fut);
+    let unlocked_by_owner = tokio::select! {
+        res = &mut paste_fut => panic!("locked Vault must wait for owner unlock, got {res:?}"),
+        () = async {
+            owner_unlocks(f, &f.request.session_id, || {}).await;
+        } => true,
+    };
+    assert!(unlocked_by_owner);
+    assert_eq!(paste_fut.await.unwrap(), json!({"inserted": true}));
+    assert_eq!(
+        inserted(&login).as_deref(),
+        Some("row388-locked-only-secret")
+    );
+}
+
+#[tokio::test]
+async fn row_388_tool_descriptions_name_saved_vault_fill_and_cross_agent_extension_grant() {
+    crate::test_support::isolated_env_test!();
+    let login = card_room(SITE).await;
+    let specs = login.f.router.runtime_tool_specs_for_auth_token(TOKEN);
+    let desc = |tool: &str| {
+        specs
+            .iter()
+            .find(|s| s.name == tool)
+            .unwrap_or_else(|| panic!("missing tool spec `{tool}`"))
+            .description
+            .clone()
+    };
+    assert!(
+        desc(PASTE).contains("chariox.list_credential_handles"),
+        "paste_spec must guide agent to list_credential_handles"
+    );
+    assert!(
+        desc(FILL).contains("chariox.list_credential_handles"),
+        "fill_spec must guide agent to list_credential_handles"
+    );
+    assert!(
+        desc(crate::transport::runtime_tools::LIST_CREDENTIAL_HANDLES_TOOL)
+            .contains("chariox.kernel_browser_paste_secret"),
+        "list_credential_handles must mention browser password fill"
+    );
+    assert!(
+        desc("chariox.handoff.request").contains("chariox.kernel_browser_paste_secret"),
+        "handoff_spec must tell agent not to hand off saved Vault entries"
+    );
+    assert!(
+        desc("chariox_kernel_request").contains("GrantAgentExtension"),
+        "chariox_kernel_request must mention GrantAgentExtension for granting another agent"
+    );
+    assert!(
+        desc(crate::transport::runtime_tools::REQUEST_EXTENSION_TOOL)
+            .contains("GrantAgentExtension"),
+        "chariox.request_extension must point to GrantAgentExtension for another agent"
+    );
+}

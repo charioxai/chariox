@@ -1,7 +1,7 @@
 //! MP-09 A03: close wake ownership before removing an agent or Room.
 use super::wake_driver::Cancel;
 use super::*;
-use crate::durable_state::agent_lifecycle::{AgentWake, Operation, Outcome};
+use crate::durable_state::agent_lifecycle::{AgentWake, ExecutionState, Operation, Outcome};
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -128,6 +128,18 @@ impl KernelRuntimeState {
     ) -> Result<bool, DaemonError> {
         if wake.kind != "process" {
             self.cancel_wake_source(wake, task, prompt)?;
+            if wake.kind == "timer" && wake.task_id != task {
+                if let Ok(Some(owner_task)) =
+                    self.owned.durable_state_store.agent_task(&wake.task_id)
+                {
+                    if owner_task.state == ExecutionState::Done
+                        && owner_task.wait.is_none()
+                        && !self.owned.has_live_detached_timers(&owner_task)
+                    {
+                        self.owned.record_wait_cancelled(&owner_task);
+                    }
+                }
+            }
             // Row 868: the task's own cancellation (Stop) ends a command it adopted too; an agent
             // that cancels the wake from a turn only stops the kernel's watch.
             let stopped = prompt.is_none()

@@ -812,14 +812,16 @@ pub struct ProviderAccountService {
 /// Enrollment methods a provider adapter can run through its own native CLI /
 /// app-server flow. Empty for providers without reliable programmatic
 /// enrollment; callers must reject selections clearly instead of guessing.
-pub fn supported_provider_enrollment_methods(provider: &str) -> &'static [&'static str] {
-    match crate::provider::canonical_provider_family(provider) {
-        Some("codex") => &["device_code"],
-        Some("claude") => &["setup_token", "terminal"],
-        Some("opencode") => &["opencode_go_api_key", "opencode_zen_api_key", "terminal"],
-        Some("antigravity") => &["terminal"],
-        _ => &[],
-    }
+pub fn supported_provider_enrollment_methods(provider: &str) -> Vec<&'static str> {
+    crate::provider::provider_descriptor_for_launch_id(provider)
+        .map(|descriptor| {
+            descriptor
+                .login_methods
+                .iter()
+                .map(|method| method.value)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The one origin a Vault entry must be bound to for the kernel to type it into
@@ -828,13 +830,12 @@ pub fn provider_enrollment_vault_origin(
     provider: &str,
     method: Option<&str>,
 ) -> Option<&'static str> {
-    match (
-        crate::provider::canonical_provider_family(provider)?,
-        method?,
-    ) {
-        ("opencode", "opencode_go_api_key" | "opencode_zen_api_key") => Some("https://opencode.ai"),
-        _ => None,
-    }
+    let method = method?;
+    crate::provider::provider_descriptor_for_launch_id(provider)?
+        .login_methods
+        .iter()
+        .find(|entry| entry.value == method)
+        .and_then(|entry| entry.vault_origin)
 }
 
 /// Validates a client-selected enrollment method against what the provider
@@ -8777,7 +8778,7 @@ mod tests {
         );
         assert_eq!(
             supported_provider_enrollment_methods("claude-p"),
-            &["setup_token", "terminal"]
+            &["terminal", "setup_token"]
         );
         assert_eq!(
             supported_provider_enrollment_methods("opencode"),

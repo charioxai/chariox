@@ -29,7 +29,7 @@ export class FilesRegistry implements FilesRegistryApi {
       if (!feed) {
         if (!this.source.openFileWatchLink) throw Error("The navigator has no Files event link.")
         const open = this.source.openFileWatchLink
-        const created = feed = new FileChanges(() => open(kernelId))
+        const created = feed = new FileChanges(() => open(kernelId), this.options.visible ? { visible: this.options.visible } : undefined)
         // The kernel ended this watch when the device locked, and the dedicated link does not hear of the unlock.
         const stop = this.source.onMissedEvents?.(kernelId, event => { if (announcesUnlock(event)) created.renew() })
         if (stop) this.resourceWatches.push(stop)
@@ -37,7 +37,25 @@ export class FilesRegistry implements FilesRegistryApi {
       }
       return feed.watch(path, changed)
     })
-    const model = new KernelFilesModel(kernelId, async request => { await this.reached(kernelId); return this.source.requestKernel(kernelId, request as KernelRequest) }, { ...this.options, watch, away: () => this.awayReason(kernelId) })
+    const ownChange = (kernels: readonly KernelId[]): { readonly flush: () => void; readonly end: () => void } => {
+      const started = new Map<KernelId, () => void>()
+      for (const id of kernels) {
+        const feed = this.changes.get(id)
+        if (feed && !started.has(id)) started.set(id, feed.beginOwnChange())
+      }
+      return {
+        flush: () => {
+          for (const id of kernels) this.changes.get(id)?.flushPending()
+        },
+        end: () => {
+          for (const end of started.values()) end()
+          for (const id of kernels) {
+            if (!started.has(id)) this.changes.get(id)?.beginOwnChange()()
+          }
+        },
+      }
+    }
+    const model = new KernelFilesModel(kernelId, async request => { await this.reached(kernelId); return this.source.requestKernel(kernelId, request as KernelRequest) }, { ...this.options, watch, ownChange, away: () => this.awayReason(kernelId) })
     if (this.source.watchKernelResource) {
       this.resourceWatches.push(this.source.watchKernelResource(kernelId, filesFolderSyncsResource, undefined, {}, syncs => model.showFolderSyncs(syncs)))
     }

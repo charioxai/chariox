@@ -141,6 +141,30 @@ pub fn failed_provider_resume_state_replacement(
         .replacement_after_provider_resume_failure(run.adapter_key(), operation)
 }
 
+/// OpenCode's error text when its internal compaction loop cannot produce a valid summary
+/// (for example after an earlier turn poisoned the session history).
+pub const OPENCODE_COMPACTION_TEMPLATE_FAILURE_PHRASE: &str =
+    "compaction summary did not match the required template";
+
+/// Recognises an OpenCode session poisoned by a failing compaction template.
+/// Uses OpenCode's structured `compaction_failed` error kind when OpenCode supplies one,
+/// falling back to the exact compaction template sentence when OpenCode emits `UnknownError`.
+/// Healthy context overflows (`context_window_exceeded` / `ContextOverflowError`) are explicitly
+/// excluded so they keep their existing behaviour.
+pub fn is_opencode_compaction_poison_failure(run: &RuntimeProviderRun, message: &str) -> bool {
+    if !run.adapter_key().eq_ignore_ascii_case("opencode")
+        || run.resume_state().opencode_session_id().is_none()
+    {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("context_window_exceeded") || lower.contains("contextoverflowerror") {
+        return false;
+    }
+    lower.contains("opencode error [compaction_failed]:")
+        || lower.contains(OPENCODE_COMPACTION_TEMPLATE_FAILURE_PHRASE)
+}
+
 pub fn failed_provider_resume_state_replacement_from_message(
     run: &RuntimeProviderRun,
     message: &str,
@@ -168,6 +192,8 @@ pub fn failed_provider_resume_state_replacement_from_message(
         && provider_message.starts_with(crate::provider::OPENCODE_EMPTY_IDLE_ASSISTANT_FAILURE)
     {
         "provider_stream/empty_idle_assistant"
+    } else if is_opencode_compaction_poison_failure(run, provider_message) {
+        "provider_stream/compaction_failed"
     } else {
         return None;
     };

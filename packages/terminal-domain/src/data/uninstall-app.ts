@@ -3,19 +3,8 @@
 // Domain action for uninstalling a non-system Chariox App via the existing UninstallApp kernel request.
 import type { Navigator } from "../navigator/navigator.js"
 import type { KernelId } from "../platform/kernel-link.js"
-
-/** System Apps shipped by Chariox that cannot be uninstalled and show no Delete/Uninstall action. */
-export const SYSTEM_APP_IDS: ReadonlySet<string> = new Set([
-  "com.chariox.mail",
-  "com.chariox.calendar",
-  "com.chariox.contacts",
-  "com.chariox.phone",
-  "com.chariox.camera",
-  "com.chariox.files",
-  "com.chariox.music",
-])
-
-export const isSystemAppId = (appId: string): boolean => SYSTEM_APP_IDS.has(appId)
+import { isSystemAppId } from "./system-app-ids.js"
+export { SYSTEM_APP_IDS, isSystemAppId } from "./system-app-ids.js"
 
 export interface UninstallAppInput {
   readonly kernelId: KernelId

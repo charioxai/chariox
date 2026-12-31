@@ -6,6 +6,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11"
 import { Terminal } from "@xterm/xterm"
 import xtermStyles from "@xterm/xterm/css/xterm.css"
 import type { CreateRoomTerminalEmulator } from "./room-terminal-emulator.js"
+import { createSerializedTerminalScreen } from "./room-terminal-replay-guard.js"
 import { terminalFontSize, terminalTheme } from "./room-terminal-theme.js"
 
 function ensureStyles(): void {
@@ -21,6 +22,7 @@ export const createRoomTerminalEmulator: CreateRoomTerminalEmulator = (host, han
   const styles = getComputedStyle(host)
   const terminal = new Terminal({
     cursorBlink: true,
+    ...(handlers.initialSize ? { cols: handlers.initialSize.cols, rows: handlers.initialSize.rows } : {}),
     fontFamily: styles.getPropertyValue("--font-mono").trim() || structure["font-mono"],
     fontSize: terminalFontSize(styles),
     scrollback: 5000,
@@ -36,11 +38,13 @@ export const createRoomTerminalEmulator: CreateRoomTerminalEmulator = (host, han
   // Unpainted until the session has drawn the terminal (`ready`): an empty screen that fills line by line is not shown either.
   host.style.visibility = "hidden"
   const encoder = new TextEncoder()
-  // Output replayed from the past asks questions nobody is waiting for any more; xterm's answers to them must not reach the shell as typing.
-  let replaying = false
-  terminal.onData(data => { if (!replaying) handlers.onInput(encoder.encode(data)) })
-  terminal.onBinary(data => handlers.onInput(Uint8Array.from(data, character => character.charCodeAt(0))))
-  terminal.onResize(({ cols, rows }) => handlers.onResize(cols, rows))
+  let disposed = false
+  // Output replayed from the past asks questions nobody is waiting for any more; suppress those queries in the parser
+  // while keeping terminal.onData always live so keystrokes typed during replay are never lost.
+  const screen = createSerializedTerminalScreen(terminal, host, () => disposed)
+  terminal.onData(data => { if (!disposed) handlers.onInput(encoder.encode(data)) })
+  terminal.onBinary(data => { if (!disposed) handlers.onInput(Uint8Array.from(data, character => character.charCodeAt(0))) })
+  terminal.onResize(({ cols, rows }) => { if (!disposed) handlers.onResize(cols, rows) })
   const syncTypography = (next: CSSStyleDeclaration = getComputedStyle(host)): boolean => {
     const nextFontFamily = next.getPropertyValue("--font-mono").trim() || structure["font-mono"]
     const nextFontSize = terminalFontSize(next)
@@ -50,15 +54,7 @@ export const createRoomTerminalEmulator: CreateRoomTerminalEmulator = (host, han
     return changed
   }
   return {
-    screen: {
-      // Rebuilding draws many lines in a row: the surface stays unpainted (its box and size stay) until `ready`, then the finished screen appears at once. Not set to "visible": a tab hidden behind another keeps hiding it.
-      reset: () => { terminal.reset(); host.style.visibility = "hidden" },
-      ready: () => { host.style.visibility = "" },
-      write: (data, replayed = false) => new Promise<void>(resolve => {
-        replaying = replayed
-        terminal.write(data, () => { replaying = false; resolve() })
-      }),
-    },
+    screen,
     fit: () => {
       if (host.clientWidth === 0 || host.clientHeight === 0) return null
       // Crossing the phone/desktop media breakpoint (for example rotating 390x844 <-> 844x390) changes --ui-text without a DOM attribute mutation.
@@ -72,6 +68,20 @@ export const createRoomTerminalEmulator: CreateRoomTerminalEmulator = (host, han
       terminal.options.theme = terminalTheme(next)
       if (syncTypography(next) && host.clientWidth > 0 && host.clientHeight > 0) fitAddon.fit()
     },
-    dispose: () => terminal.dispose(),
+    scrollState: () => {
+      const active = terminal.buffer.active
+      return {
+        cols: terminal.cols,
+        rows: terminal.rows,
+        viewportY: active.viewportY,
+        atBottom: active.viewportY >= active.baseY,
+      }
+    },
+    restoreScroll: state => {
+      if (disposed) return
+      if (state.atBottom) terminal.scrollToBottom()
+      else terminal.scrollToLine(state.viewportY)
+    },
+    dispose: () => { disposed = true; terminal.dispose() },
   }
 }

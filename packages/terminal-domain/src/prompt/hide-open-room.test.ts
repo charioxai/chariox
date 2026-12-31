@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
+import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { FakeLink, kernelId, settle } from "../navigator/test-support.js"
 import { shareKernelLinks } from "../platform/shared-kernel-links.js"
 import { startRoomSession } from "../room/room-session.js"
@@ -11,7 +12,7 @@ function openRoom(t: TestContext) {
   const link = new FakeLink(kernelId("k"))
   link.statusValue = { state: "ready", protocol: 1016 }
   const agent = { kernelId: link.kernelId, sessionId: "r1", agentId: "a" }
-  const state = () => ({ SessionState: { session: { id: "r1", agents: [{ id: "a", provider: "codex", model: "m", hidden: false }] }, agent_activity: {} } })
+  const state = () => recordedSessionStateReply({ session: { id: "r1", agents: [{ id: "a", provider: "codex", model: "m", hidden: false }] }, agent_activity: {} })
   const history = () => ({ SessionHistoryOutline: { agents: [] } })
   const hides: (() => void)[] = []
   let readGate: Promise<void> | null = null

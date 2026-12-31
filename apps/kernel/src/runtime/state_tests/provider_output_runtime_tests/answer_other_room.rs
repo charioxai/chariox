@@ -1,9 +1,12 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 2054: an agent reads the answer of an agent it started or asked in another Room of the
 //! same owner. It names the exact turn and gets the answer, or why the turn failed; a guest reads none.
 use super::*;
 use crate::durable_state::agent_lifecycle::{occurrence, Operation, Outcome};
 use crate::history::HistoryEventKind;
 use crate::session::{PromptQueueItem, PromptStatus};
+use crate::transport::runtime_tools::RuntimeToolResult;
 
 struct Rooms {
     runtime: KernelRuntimeState,
@@ -453,5 +456,584 @@ async fn row2054_a_guests_turn_reads_no_other_room() {
                 .await,
             None
         );
+    }
+}
+
+impl Rooms {
+    async fn lead_history_read(&self, arguments: serde_json::Value) -> RuntimeToolResult {
+        self.runtime
+            .dispatch_meta_runtime_tool_call_for_agent(
+                &self.home,
+                &self.lead,
+                "chariox.history.read",
+                arguments,
+            )
+            .await
+            .unwrap()
+    }
+
+    fn event_id_of(&self, agent: &str, turn: &str, kind: HistoryEventKind) -> String {
+        self.runtime
+            .owned
+            .operational_history_store
+            .load_session_events(&self.other, Some(agent))
+            .unwrap()
+            .into_iter()
+            .find(|event| {
+                event.kind == kind
+                    && event.prompt_id.as_deref().or(event.turn_id.as_deref()) == Some(turn)
+            })
+            .unwrap()
+            .event_id
+    }
+}
+
+#[tokio::test]
+async fn row2054_a_200_kib_answer_in_another_room_is_read_whole_across_turn_and_read() {
+    let rooms = rooms("row2054-long-answer").await;
+    // >200 KiB UTF-8 (< 64K chars so public_history stores it whole), using 4-byte
+    // characters plus mixed multi-byte/escaped text so page cuts land across multi-byte
+    // and escaped boundaries.
+    let long_answer = format!(
+        "{}{}END-MARKER-界é—🚀",
+        "🚀".repeat(54_000),
+        "é—界🚀\"\\\n".repeat(1_500),
+    );
+    assert!(
+        long_answer.len() > 200 * 1024,
+        "test answer must exceed 200 KiB: {} bytes",
+        long_answer.len()
+    );
+    assert!(
+        long_answer.chars().count() < 64 * 1024,
+        "test answer fits in one stored public_history page: {} chars",
+        long_answer.chars().count()
+    );
+
+    for (agent, turn) in [(&rooms.helper, "helper-long"), (&rooms.lane, "lane-long")] {
+        rooms.record(agent, turn, HistoryEventKind::UserPrompt, "long prompt");
+        rooms.record(agent, turn, HistoryEventKind::ProviderOutput, &long_answer);
+        rooms.apply(Operation::Begin {
+            owner: "local".into(),
+            room: rooms.other.clone(),
+            agent: agent.clone(),
+            prompt: turn.into(),
+            run: None,
+            now: 10,
+        });
+    }
+    rooms.tell_lead(&rooms.lane, "lane-long");
+
+    for (agent, turn) in [(&rooms.helper, "helper-long"), (&rooms.lane, "lane-long")] {
+        let turn_result = rooms
+            .lead_result(serde_json::json!({"agent_ref": agent, "turn_ref": turn}))
+            .await
+            .expect("history.turn succeeds for authorized long answer");
+        let (turn_content, turn_payload) =
+            crate::runtime::state::mcp_tool_content::runtime_tool_content_ordered(turn_result, &[]);
+        assert_ne!(
+            turn_payload["chariox_truncated"], true,
+            "history.turn must fit within the 64 KiB MCP limit without preview fallback"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(turn_content[0]["text"].as_str().unwrap())
+                .unwrap(),
+            turn_payload
+        );
+        let events = turn_payload["events"].as_array().unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "only the public answer from the other Room"
+        );
+        let first = &events[0];
+        let event_ref = first["event_ref"].as_str().unwrap().to_owned();
+        let first_text = first["text"].as_str().unwrap();
+        assert!(!first_text.is_empty());
+        assert_eq!(first["truncated"], true);
+        let mut offset = first["next_offset"]
+            .as_u64()
+            .expect("truncated history.turn event must report next_offset");
+        assert_eq!(
+            offset as usize,
+            first_text.chars().count(),
+            "next_offset must match exact char boundary where history.turn cut"
+        );
+
+        let mut assembled = first_text.to_owned();
+        let mut pages = 0usize;
+        for _ in 0..32 {
+            let read = rooms
+                .lead_history_read(serde_json::json!({"event_ref": event_ref, "offset": offset}))
+                .await;
+            assert!(
+                read.ok,
+                "page {pages} at offset {offset} must succeed: {read:?}"
+            );
+            let (content, payload) =
+                crate::runtime::state::mcp_tool_content::runtime_tool_content_ordered(
+                    read.payload,
+                    &[],
+                );
+            assert_ne!(
+                payload["chariox_truncated"], true,
+                "history.read page must fit within the 64 KiB MCP limit"
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(content[0]["text"].as_str().unwrap())
+                    .unwrap(),
+                payload
+            );
+            let part = payload["event"]["text"].as_str().unwrap();
+            assert!(!part.is_empty());
+            assembled.push_str(part);
+            pages += 1;
+            if let Some(next) = payload["next_offset"].as_u64() {
+                assert_eq!(next as usize, assembled.chars().count());
+                offset = next;
+            } else {
+                assert_eq!(payload["event"]["truncated"], false);
+                break;
+            }
+        }
+        assert!(
+            pages >= 3,
+            "238 KiB answer must require multiple history.read pages: {pages}"
+        );
+        assert_eq!(assembled.len(), long_answer.len());
+        assert_eq!(assembled, long_answer);
+
+        // UserPrompt ("long prompt") in the other Room stays unreadable via history.read.
+        let prompt_ref = rooms.event_id_of(agent, turn, HistoryEventKind::UserPrompt);
+        let prompt_read = rooms
+            .lead_history_read(serde_json::json!({"event_ref": prompt_ref}))
+            .await;
+        assert!(!prompt_read.ok, "prompt in another Room must not be read");
+    }
+
+    // Row 2763: ASCII answer > 65,536 chars is stored whole in public_history (truncated=false);
+    // history.turn cuts within 64 KiB JSON and history.read pages through all 70,000 chars.
+    let long_ascii = "a".repeat(70_000);
+    rooms.record(
+        &rooms.helper,
+        "helper-ascii-over-64k",
+        HistoryEventKind::ProviderOutput,
+        &long_ascii,
+    );
+    rooms.apply(Operation::Begin {
+        owner: "local".into(),
+        room: rooms.other.clone(),
+        agent: rooms.helper.clone(),
+        prompt: "helper-ascii-over-64k".into(),
+        run: None,
+        now: 11,
+    });
+    let ascii_turn = rooms
+        .lead_result(
+            serde_json::json!({"agent_ref": rooms.helper, "turn_ref": "helper-ascii-over-64k"}),
+        )
+        .await
+        .expect("history.turn succeeds for >64K ASCII answer");
+    let (_, ascii_turn_payload) =
+        crate::runtime::state::mcp_tool_content::runtime_tool_content_ordered(ascii_turn, &[]);
+    assert_ne!(ascii_turn_payload["chariox_truncated"], true);
+    let ascii_first = &ascii_turn_payload["events"][0];
+    let ascii_ref = ascii_first["event_ref"].as_str().unwrap();
+    let mut ascii_assembled = ascii_first["text"].as_str().unwrap().to_owned();
+    let mut ascii_offset = ascii_first["next_offset"].as_u64().unwrap();
+    for _ in 0..8 {
+        let page = rooms
+            .lead_history_read(serde_json::json!({"event_ref": ascii_ref, "offset": ascii_offset}))
+            .await;
+        assert!(page.ok);
+        let (_, payload) = crate::runtime::state::mcp_tool_content::runtime_tool_content_ordered(
+            page.payload,
+            &[],
+        );
+        assert_ne!(payload["chariox_truncated"], true);
+        ascii_assembled.push_str(payload["event"]["text"].as_str().unwrap());
+        if let Some(next) = payload["next_offset"].as_u64() {
+            ascii_offset = next;
+        } else {
+            assert_eq!(payload["event"]["truncated"], false);
+            break;
+        }
+    }
+    assert_eq!(ascii_assembled.chars().count(), 70_000);
+    assert_eq!(ascii_assembled, long_ascii);
+}
+
+#[tokio::test]
+async fn row2054_history_read_matches_same_owner_enrollment_and_denies_other_owner() {
+    let worktrees = [
+        crate::test_support::TestWorktree::new("row2054-owner-local"),
+        crate::test_support::TestWorktree::new("row2054-owner-enrolled"),
+        crate::test_support::TestWorktree::new("row2054-owner-foreign"),
+    ];
+    let enrolled_owner = "owner-enrolled";
+    let foreign_owner = "owner-foreign";
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    config.relay_url = Some("wss://relay.example.test".into());
+    config.relay_token = Some("first".into());
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        relay_url: "wss://relay.example.test".into(),
+        kernel_id: Some(config.daemon_id.clone()),
+        kernel_credential: Some("enrollment".into()),
+        user_id: enrolled_owner.into(),
+        token_expires_at_ms: Some(1_000),
+        ..Default::default()
+    });
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let mut service = crate::app::KernelSessionService::new(&mut app);
+    let (local_room, local_agent) = service
+        .create_session(worktrees[0].session_request())
+        .unwrap();
+    let (enrolled_room, enrolled_agent) = service
+        .create_session(
+            worktrees[1]
+                .session_request()
+                .with_owner_user_id(enrolled_owner),
+        )
+        .unwrap();
+    let (foreign_room, foreign_agent) = service
+        .create_session(
+            worktrees[2]
+                .session_request()
+                .with_owner_user_id(foreign_owner),
+        )
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    // Link enrolled_agent and foreign_agent to local_agent to test local <-> enrolled
+    // same_owner equivalence while ensuring distinct owners stay denied even with ancestry.
+    runtime
+        .owned
+        .agent_store
+        .set_parent_agent(
+            enrolled_agent.id(),
+            Some(crate::agent::AgentRef::for_child(
+                &local_agent,
+                enrolled_room.id(),
+            )),
+        )
+        .unwrap();
+    runtime
+        .owned
+        .agent_store
+        .set_parent_agent(
+            foreign_agent.id(),
+            Some(crate::agent::AgentRef::for_child(
+                &local_agent,
+                foreign_room.id(),
+            )),
+        )
+        .unwrap();
+
+    let append_answer = |room: &crate::session::RuntimeSession,
+                         agent: &crate::agent::AgentInstance,
+                         turn: &str,
+                         text: &str| {
+        let ev = runtime
+            .owned
+            .operational_history_store
+            .append_operational_event(
+                HistoryEventKind::ProviderOutput,
+                Some(crate::history::HistoryEventRole::Assistant),
+                Some(text.into()),
+                Default::default(),
+                crate::history::HistoryEventTurnContext {
+                    session_id: Some(room.id().into()),
+                    agent_id: Some(agent.id().into()),
+                    turn_id: Some(turn.into()),
+                    prompt_id: Some(turn.into()),
+                    public_history_owner_user_id: Some(room.owner_user_id().into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Begin {
+                owner: room.owner_user_id().into(),
+                room: room.id().into(),
+                agent: agent.id().into(),
+                prompt: turn.into(),
+                run: None,
+                now: 1,
+            })
+            .unwrap();
+        ev.event_id
+    };
+
+    let enrolled_ref = append_answer(
+        &enrolled_room,
+        &enrolled_agent,
+        "enrolled-turn",
+        "from enrolled",
+    );
+    let local_ref = append_answer(&local_room, &local_agent, "local-turn", "from local");
+    let foreign_ref = append_answer(
+        &foreign_room,
+        &foreign_agent,
+        "foreign-turn",
+        "from foreign",
+    );
+
+    // Direction 1: local room reads enrolled-owner room (helper).
+    let read_enrolled = runtime
+        .dispatch_meta_runtime_tool_call_for_agent(
+            local_room.id(),
+            local_agent.id(),
+            "chariox.history.read",
+            serde_json::json!({"event_ref": enrolled_ref}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        read_enrolled.ok,
+        "local -> enrolled same_owner read must succeed: {read_enrolled:?}"
+    );
+    assert_eq!(read_enrolled.payload["event"]["text"], "from enrolled");
+
+    // Direction 2: enrolled-owner room reads local room (told answer).
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Occur(occurrence(
+            enrolled_room.id(),
+            enrolled_agent.id(),
+            local_agent.id(),
+            "told-local-turn",
+            "source_completed",
+            serde_json::json!({"public_answer": {
+                "agent_id": local_agent.id(),
+                "prompt_id": "local-turn",
+                "excerpt": "from local",
+            }}),
+        )))
+        .unwrap();
+    let read_local = runtime
+        .dispatch_meta_runtime_tool_call_for_agent(
+            enrolled_room.id(),
+            enrolled_agent.id(),
+            "chariox.history.read",
+            serde_json::json!({"event_ref": local_ref}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        read_local.ok,
+        "enrolled -> local same_owner read must succeed: {read_local:?}"
+    );
+    assert_eq!(read_local.payload["event"]["text"], "from local");
+
+    // Distinct owner stays denied even when parent_agent_id is set.
+    let read_foreign = runtime
+        .dispatch_meta_runtime_tool_call_for_agent(
+            local_room.id(),
+            local_agent.id(),
+            "chariox.history.read",
+            serde_json::json!({"event_ref": foreign_ref}),
+        )
+        .await
+        .unwrap();
+    assert!(!read_foreign.ok, "distinct owner must be denied");
+    let guessed = runtime
+        .dispatch_meta_runtime_tool_call_for_agent(
+            local_room.id(),
+            local_agent.id(),
+            "chariox.history.read",
+            serde_json::json!({"event_ref": "evt_guessed"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_foreign.payload, guessed.payload);
+}
+
+#[tokio::test]
+async fn row2054_history_turn_handles_many_events_and_oversized_metadata() {
+    let rooms = rooms("row2054-many-events").await;
+    // 1. 40 events in one turn with large text: budgeted in one pass within 64 KiB MCP limit,
+    //    each trimmed event has next_offset and continues cleanly via chariox.history.read.
+    let chunk = "界🚀text ".repeat(400);
+    for i in 0..40 {
+        rooms.record(
+            &rooms.helper,
+            "many-text-turn",
+            HistoryEventKind::ProviderOutput,
+            &format!("item-{i:02}:{chunk}"),
+        );
+    }
+    let many_turn = rooms
+        .lead_result(serde_json::json!({"agent_ref": rooms.helper, "turn_ref": "many-text-turn"}))
+        .await
+        .expect("many-event turn fits within 64 KiB MCP limit");
+    let (_, many_payload) =
+        crate::runtime::state::mcp_tool_content::runtime_tool_content_ordered(many_turn, &[]);
+    assert_ne!(many_payload["chariox_truncated"], true);
+    let many_events = many_payload["events"].as_array().unwrap();
+    assert_eq!(many_events.len(), 40);
+    let trimmed = many_events
+        .iter()
+        .find(|ev| ev["next_offset"].is_u64())
+        .expect("at least one event is trimmed to fit 64 KiB");
+    let mut joined = trimmed["text"].as_str().unwrap().to_owned();
+    let rest = rooms
+        .lead_history_read(serde_json::json!({
+            "event_ref": trimmed["event_ref"].as_str().unwrap(),
+            "offset": trimmed["next_offset"].as_u64().unwrap(),
+        }))
+        .await;
+    assert!(rest.ok);
+    joined.push_str(rest.payload["event"]["text"].as_str().unwrap());
+    assert!(joined.ends_with(&chunk));
+
+    // 2. 200 events with long turn_id so metadata alone exceeds 64 KiB: returns explicit
+    //    smaller-limit error rather than letting MCP replace it with a preview.
+    let long_turn = "t".repeat(220);
+    for i in 0..200 {
+        rooms.record(
+            &rooms.helper,
+            &long_turn,
+            HistoryEventKind::ProviderOutput,
+            &format!("m{i}"),
+        );
+    }
+    let oversized = rooms
+        .runtime
+        .dispatch_meta_runtime_tool_call_for_agent(
+            &rooms.home,
+            &rooms.lead,
+            "chariox.history.turn",
+            serde_json::json!({"agent_ref": rooms.helper, "turn_ref": long_turn, "limit": 200}),
+        )
+        .await
+        .unwrap();
+    assert!(!oversized.ok);
+    let (_, oversized_payload) =
+        crate::runtime::state::mcp_tool_content::runtime_tool_content_ordered(
+            oversized.payload,
+            &[],
+        );
+    assert_ne!(oversized_payload["chariox_truncated"], true);
+    assert!(
+        oversized_payload["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("smaller limit")),
+        "expected smaller-limit guidance: {oversized_payload}"
+    );
+}
+
+#[tokio::test]
+async fn row2054_history_read_refuses_other_turn_other_agent_and_guest() {
+    let rooms = rooms("row2054-read-refusals").await;
+    let guessed = rooms
+        .lead_history_read(serde_json::json!({"event_ref": "evt_guessed"}))
+        .await;
+    assert!(!guessed.ok);
+
+    // 1. Other agent: lane is neither started by nor has answered lead yet.
+    let lane_turn_ref =
+        rooms.event_id_of(&rooms.lane, "lane-turn", HistoryEventKind::ProviderOutput);
+    let other_agent = rooms
+        .lead_history_read(serde_json::json!({"event_ref": lane_turn_ref}))
+        .await;
+    assert!(
+        !other_agent.ok,
+        "unrelated agent in another Room must be refused"
+    );
+    assert_eq!(other_agent.payload, guessed.payload);
+
+    // 2. Other turn: after lead is told lane-turn, lane-turn is readable, later-turn is not.
+    rooms.tell_lead(&rooms.lane, "lane-turn");
+    rooms.record(
+        &rooms.lane,
+        "later-turn",
+        HistoryEventKind::ProviderOutput,
+        "not for the lead",
+    );
+    rooms.apply(Operation::Begin {
+        owner: "local".into(),
+        room: rooms.other.clone(),
+        agent: rooms.lane.clone(),
+        prompt: "later-turn".into(),
+        run: None,
+        now: 2,
+    });
+    let told_ok = rooms
+        .lead_history_read(serde_json::json!({"event_ref": lane_turn_ref}))
+        .await;
+    assert!(told_ok.ok);
+    assert_eq!(told_ok.payload["event"]["text"], "the whole answer");
+
+    let later_turn_ref =
+        rooms.event_id_of(&rooms.lane, "later-turn", HistoryEventKind::ProviderOutput);
+    let other_turn = rooms
+        .lead_history_read(serde_json::json!({"event_ref": later_turn_ref}))
+        .await;
+    assert!(!other_turn.ok, "untold turn of asked agent must be refused");
+    assert_eq!(other_turn.payload, guessed.payload);
+
+    // Explicit foreign session_id remains denied (caller-room limit).
+    let explicit_room = rooms
+        .runtime
+        .dispatch_meta_runtime_tool_call_for_agent(
+            &rooms.home,
+            &rooms.lead,
+            "chariox.history.read",
+            serde_json::json!({"event_ref": lane_turn_ref, "session_id": rooms.other}),
+        )
+        .await;
+    assert!(
+        explicit_room.is_err(),
+        "explicit cross-room session_id must stay denied: {explicit_room:?}"
+    );
+
+    // 3. Guest: running a guest turn on lead denies reading both helper and told lane answers.
+    let helper_turn_ref = rooms.event_id_of(
+        &rooms.helper,
+        "helper-turn",
+        HistoryEventKind::ProviderOutput,
+    );
+    assert!(
+        rooms
+            .lead_history_read(serde_json::json!({"event_ref": helper_turn_ref}))
+            .await
+            .ok
+    );
+    let session = rooms
+        .runtime
+        .owned
+        .session_store
+        .get_session(&rooms.home)
+        .unwrap();
+    rooms
+        .runtime
+        .owned
+        .prompt_state_owner
+        .submit_prepared_prompt(
+            &session,
+            PromptQueueItem::new(
+                "guest-turn",
+                "guest-attachment",
+                &rooms.lead,
+                "read it",
+                PromptStatus::Running,
+            )
+            .with_source_attribution("guest-client", "guest-user"),
+            false,
+        )
+        .unwrap();
+    for event_ref in [&helper_turn_ref, &lane_turn_ref] {
+        let guest_read = rooms
+            .lead_history_read(serde_json::json!({"event_ref": event_ref}))
+            .await;
+        assert!(
+            !guest_read.ok,
+            "guest turn must read no other Room: {event_ref}"
+        );
+        assert_eq!(guest_read.payload, guessed.payload);
     }
 }

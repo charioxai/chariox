@@ -43,3 +43,16 @@ test("the sheets keep the prototype's widths at the default tokens", () => {
   assert.equal(widthPx(declared(".terminal-os .desk-overview-sheet", "width")), 960)
   assert.equal(widthPx(declared(".terminal-os .shortcut-sheet", "width")), 620)
 })
+
+test("window cards clamp their column and wrap narrow title + status badge so phone cards never clip text or badges", () => {
+  assert.equal(declared(".terminal-os .window-card", "grid-template-columns"), "minmax(0, 1fr)")
+  assert.equal(declared(".terminal-os .window-card", "overflow"), "hidden")
+  assert.equal(declared(".terminal-os .window-card-title", "min-width"), "0")
+  assert.equal(declared(".terminal-os .window-status", "flex"), "0 0 auto")
+  assert.equal(declared(".terminal-os .window-status", "white-space"), "nowrap")
+  const mediaIdx = overviewStyles.indexOf("@media (max-width: 700px)")
+  assert.notEqual(mediaIdx, -1, "overviewStyles includes a phone <= 700px media rule")
+  const phoneBlock = overviewStyles.slice(mediaIdx)
+  assert.match(phoneBlock, /\.window-card-title\s*\{[^}]*flex-wrap:\s*wrap/, "phone window cards wrap title + status badge onto separate lines")
+  assert.match(phoneBlock, /\.window-status\s*\{[^}]*margin-left:\s*0/, "phone status badge aligns cleanly at the start of its wrapped row")
+})

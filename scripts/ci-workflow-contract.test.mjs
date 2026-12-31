@@ -324,6 +324,32 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
     /run-rust-tests\.py\s+workspace[\s\S]*--base-shards\s+16[\s\S]*--workspace-command/.test(rustJob),
     "rust workspace job must shard chariox-kernel-base into 16 parts via --base-shards 16",
   )
+  const maxWorkersMatch = rustJob.match(
+    /run-rust-tests\.py\s+workspace[\s\S]*--max-workers\s+([1-9]\d*)[\s\S]*--workspace-command/,
+  )
+  assert.ok(
+    maxWorkersMatch && Number(maxWorkersMatch[1]) === 4,
+    "rust workspace job must pin parallel test workers with --max-workers 4 instead of taking concurrency from the machine",
+  )
+  const rustSteps = rustJob.split(/\n      - name: /).slice(1)
+  for (const step of rustSteps) {
+    const stepName = step.split("\n", 1)[0]
+    if (/\bcargo test\b/.test(step) && !step.includes("run-rust-tests.py")) {
+      const hasFixedThreads =
+        /RUST_TEST_THREADS:\s*['"]?[1-9]\d*['"]?/.test(step) ||
+        /--test-threads(?:=|\s+)[1-9]\d*\b/.test(step)
+      assert.ok(
+        hasFixedThreads,
+        `rust step "${stepName}" invokes cargo test without a fixed RUST_TEST_THREADS or --test-threads count`,
+      )
+    }
+    if (stepName === "Native display worker") {
+      assert.ok(
+        /node --test\s+--test-concurrency=[1-9]\d*\b/.test(step),
+        "Native display worker node --test step must set a fixed --test-concurrency",
+      )
+    }
+  }
   const excluded = [...wsMatch[1].matchAll(/--exclude\s+([a-z0-9_-]+)/g)].map(m => m[1])
   assert.ok(
     excluded.includes("chariox-kernel"),
@@ -474,6 +500,22 @@ test("Cut 2 CI contract fails when any test group or kernel crate is forgotten o
     [
       "base-shards 16 dropped from ci.yml workspace job",
       { ...base, ciYml: workflow.replace("--base-shards 16", "") },
+    ],
+    [
+      "max-workers 4 dropped from ci.yml workspace job (falls back to machine CPUs)",
+      { ...base, ciYml: workflow.replace("          --max-workers 4\n", "") },
+    ],
+    [
+      "fixed RUST_TEST_THREADS dropped from Native display worker step",
+      { ...base, ciYml: workflow.replace("          RUST_TEST_THREADS: '4'\n", "") },
+    ],
+    [
+      "fixed RUST_TEST_THREADS dropped from Client protocol conformance gate step",
+      { ...base, ciYml: workflow.replace("        env:\n          RUST_TEST_THREADS: '1'\n", "") },
+    ],
+    [
+      "fixed --test-concurrency dropped from Native display worker node --test step",
+      { ...base, ciYml: workflow.replace("node --test --test-concurrency=4 apps/browser-display/", "node --test apps/browser-display/") },
     ],
   ]
 
