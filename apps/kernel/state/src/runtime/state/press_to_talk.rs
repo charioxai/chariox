@@ -407,6 +407,9 @@ fn is_fresh(pressed_ms: u64) -> bool {
 static TEST_TRANSCRIBER_OVERRIDE: std::sync::Mutex<Option<Arc<dyn crate::calls::CallTranscriber>>> =
     std::sync::Mutex::new(None);
 
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
+static TEST_TRANSCRIBER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(super) type TalkFinishSender = tokio::sync::mpsc::UnboundedSender<FinishJob>;
 
@@ -3198,78 +3201,222 @@ mod row_2557_finishable_audio_tests {
         );
     }
 
-    /// cal1 1022357 #3 & orch21 1022389 #3: begun locked, unlocked while listening
-    /// (`deliver_locked = false`), answer shown on open screen, then phone re-locks -> answer card
-    /// MUST be cleared immediately and NEVER remain readable on the locked screen.
+    /// cal1 1022357 #3 & 1022743 & orch21 1022389 #3: runs the REAL `talk_on_lock_screen` +
+    /// `run_finish_worker` path — begun locked, unlocked while listening (`deliver_locked = false`),
+    /// answer shown on open screen (`Answered`), then phone re-locks (`LockCommand::Lock`) ->
+    /// `talk_on_lock_screen` MUST clear the card immediately and exit so the answer is NEVER
+    /// readable on the locked screen.
     #[tokio::test]
     async fn r3150_cal1_p3_started_locked_unlocked_during_listen_then_relocked_clears_answer() {
-        use crate::local::{DeviceCommand, DevicePin, LockCommand, LockTalk, LockTalkState};
+        use crate::local::{DeviceCommand, DevicePin, LockCommand, LockTalkAgent, LockTalkState};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Arc;
         use std::time::Duration;
 
-        let f = TalkStateFixture::new("r3150-cal1-p3-relock");
-        let device = f.state.device_services_arc();
+        struct TestTranscriberGuard;
+        impl Drop for TestTranscriberGuard {
+            fn drop(&mut self) {
+                *super::TEST_TRANSCRIBER_OVERRIDE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+
+        let _serial = super::TEST_TRANSCRIBER_LOCK.lock().await;
+        let mut f = TalkStateFixture::new("r3150-cal1-p3-real-relock");
+        let run_dir = f._dir.path().join("run");
+        let bin_dir = f._dir.path().join("bin");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let pw_path = bin_dir.join("pw-record");
+        let script = "#!/usr/bin/env python3\n\
+             import math, struct, sys, time\n\
+             quiet = b''.join(struct.pack('<h', int(math.sin(i * 0.13) * 40)) for i in range(320))\n\
+             voiced = b''.join(struct.pack('<h', int(math.sin(i * 0.25) * 5500)) for i in range(320))\n\
+             out = sys.stdout.buffer\n\
+             try:\n\
+                 for _ in range(10):\n\
+                     out.write(quiet); out.flush(); time.sleep(0.015)\n\
+                 while True:\n\
+                     out.write(voiced); out.flush(); time.sleep(0.015)\n\
+             except BrokenPipeError:\n\
+                 pass\n";
+        std::fs::write(&pw_path, script).unwrap();
+        std::fs::set_permissions(&pw_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = crate::device::DeviceEnvironment::without_buses(f._dir.path());
+        env.runtime_dir = Some(run_dir);
+        env.tool_path = Some(bin_dir.into_os_string());
+        let device = Arc::new(crate::device::DeviceServices::new(env));
+        device.set_own_screen_for_test();
+        let state = Arc::get_mut(&mut f.state).expect("unique state");
+        Arc::get_mut(&mut state.owned).expect("unique owned").device = Arc::clone(&device);
+
+        // Enable Talk while locked (no PIN needed to verify locked -> unlock during listen -> relock).
         device
-            .handle(DeviceCommand::Lock(LockCommand::SetPin {
-                current_pin: None,
-                new_pin: DevicePin::new("1234"),
+            .handle(DeviceCommand::Lock(LockCommand::SetTalkWhileLocked {
+                on: true,
             }))
             .await
             .unwrap();
-        // Start locked, unlock during listening -> deliver_locked = false, Answered card shown.
+        device
+            .handle(DeviceCommand::Lock(LockCommand::TalkTo {
+                agent: Some(LockTalkAgent {
+                    kernel_id: None,
+                    session_id: f.agent.session_id.clone(),
+                    agent_id: f.agent.agent_id.clone(),
+                    name: Some(f.agent.name.clone()),
+                    follows_default: Some(false),
+                }),
+            }))
+            .await
+            .unwrap();
         device
             .handle(DeviceCommand::Lock(LockCommand::Lock))
             .await
             .unwrap();
-        let talk_owner = device.claim_talk_display();
-        device
-            .handle(DeviceCommand::Lock(LockCommand::Unlock {
-                pin: DevicePin::new("1234"),
-            }))
-            .await
-            .unwrap();
-        device.show_talk_for(
-            talk_owner,
-            Some(LockTalk {
-                words: "private question".into(),
-                agent: "Assistant".into(),
-                answer: "private answer".into(),
-                ..LockTalk::new(LockTalkState::Answered)
-            }),
-        );
-        assert!(device.talk().is_some());
+        assert!(device.is_locked());
 
-        // Simulate `talk_on_lock_screen`'s `dismiss_or_unlock` branch with `deliver_locked = false`.
-        let mut dismiss_relock = device.subscribe_lock_changes();
-        let _ = *dismiss_relock.borrow_and_update();
-        let mut dismiss_stops = device.subscribe_talk_stop_event();
-        let _ = *dismiss_stops.borrow_and_update();
-        let dev_task = std::sync::Arc::clone(&device);
-        let watcher = tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = dismiss_relock.wait_for(|locked| *locked) => {
-                    dev_task.clear_talk_for(talk_owner);
-                }
-                _ = dismiss_stops.changed() => {
-                    dev_task.clear_talk_for(talk_owner);
-                }
-            }
+        let _guard = TestTranscriberGuard;
+        *super::TEST_TRANSCRIBER_OVERRIDE.lock().unwrap() =
+            Some(Arc::new(DelayedWordTranscriber {
+                words: "private question",
+                delay: Duration::from_millis(20),
+            }));
+
+        let (finish_tx, finish_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_state = Arc::clone(&f.state);
+        let worker = tokio::spawn(async move {
+            worker_state.run_finish_worker(finish_rx).await;
         });
 
-        tokio::task::yield_now().await;
+        let mic_owner = Arc::new(tokio::sync::Mutex::new(()));
+        let talk_owner = device.claim_talk_display();
+        let turn_state = Arc::clone(&f.state);
+        let turn_mic = Arc::clone(&mic_owner);
+        let turn_tx = finish_tx.clone();
+        let turn_owner_id = f.owner.clone();
+        let turn = tokio::spawn(async move {
+            let pause = turn_state
+                .voice_conversations()
+                .suspend_read_aloud(&turn_owner_id);
+            turn_state
+                .talk_on_lock_screen(pause, &turn_mic, &turn_tx, talk_owner, 1_000)
+                .await;
+        });
+
+        // 1. Wait until real `talk_on_lock_screen` reaches `Listening` while locked.
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            if device
+                .talk()
+                .is_some_and(|t| t.state == LockTalkState::Listening)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            device.talk().map(|t| t.state),
+            Some(LockTalkState::Listening),
+            "talk_on_lock_screen must enter Listening while locked"
+        );
+
+        // 2. Unlock while listening -> `unlocked_during_listen = true`, `deliver_locked = false`.
+        device
+            .handle(DeviceCommand::Lock(LockCommand::Unlock {
+                pin: DevicePin::new(""),
+            }))
+            .await
+            .unwrap();
+        assert!(!device.is_locked());
+
+        // 3. Past Power debounce, stop listening via Power -> prompt delivered & Thinking shown.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        device.stop_talk_from_power();
+
+        let think_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < think_deadline {
+            if device
+                .talk()
+                .is_some_and(|t| t.state == LockTalkState::Thinking)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            device.talk().map(|t| t.state),
+            Some(LockTalkState::Thinking),
+            "talk_on_lock_screen must reach Thinking on open screen"
+        );
+
+        // 4. Complete the agent's answer so `Answered` is displayed on the open screen.
+        let active_pid = f
+            .state
+            .owned
+            .session_store
+            .get_session(&f.agent.session_id)
+            .unwrap()
+            .active_prompt_for_agent(&f.agent.agent_id)
+            .expect("active prompt exists")
+            .id()
+            .to_owned();
+        f.state.owned.voice.replies().publish_for_prompt(
+            &f.agent.session_id,
+            &f.agent.agent_id,
+            Some(&active_pid),
+            None,
+            b"Private open answer.",
+            false,
+        );
+        f.state
+            .owned
+            .voice
+            .replies()
+            .publish_turn_complete_for_prompt(
+                &f.agent.session_id,
+                &f.agent.agent_id,
+                Some(&active_pid),
+            );
+        let _ = f.state.complete_local_prompt_without_advance(
+            &f.agent.session_id,
+            &f.agent.agent_id,
+            None,
+        );
+        let ans_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < ans_deadline {
+            if device
+                .talk()
+                .is_some_and(|t| t.state == LockTalkState::Answered)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            device.talk().map(|t| t.state),
+            Some(LockTalkState::Answered),
+            "Answered card must be visible on open screen before re-lock"
+        );
+
+        // 5. Re-lock phone -> REAL `talk_on_lock_screen` must clear the answer card and exit!
         device
             .handle(DeviceCommand::Lock(LockCommand::Lock))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), watcher)
+        tokio::time::timeout(Duration::from_secs(3), turn)
             .await
-            .expect("re-lock must wake dismiss_or_unlock immediately")
+            .expect("real talk_on_lock_screen must exit on re-lock")
             .unwrap();
         assert!(device.is_locked());
         assert!(
             device.talk().is_none(),
             "answer from unlocked-during-listen talk must NOT remain readable on locked screen"
         );
+
+        drop(finish_tx);
+        let _ = worker.await;
     }
 
     /// cal1 1022357 & orch21 1022389 #5: end-to-end test through the REAL `run_press_to_talk` +
@@ -3342,6 +3489,7 @@ mod row_2557_finishable_audio_tests {
             }
         }
 
+        let _serial = super::TEST_TRANSCRIBER_LOCK.lock().await;
         for gap_ms in [100_u64, 350] {
             let mut f = TalkStateFixture::new(&format!("r3150-real-key-{gap_ms}"));
             let run_dir = f._dir.path().join("run");
@@ -3513,9 +3661,37 @@ mod row_2557_finishable_audio_tests {
                 "gap={gap_ms}ms: Talk 1 must arrive once BEFORE Talk 2 via real run_press_to_talk"
             );
 
-            // Verify `chariox-kiosk-talk-state` exists and settles cleanly once Talk 2 ends.
-            let _ = std::fs::read_to_string(&talk_state_file)
-                .expect("chariox-kiosk-talk-state must be written by real run_press_to_talk");
+            // 5. Dismiss Talk 2's Thinking card via Power stop and assert BOTH promises
+            //    (`cal1` 1022743): `chariox-kiosk-talk-state` reports `active: false` AND
+            //    `device.talk_in_progress() == false`.
+            let s3 = crate::device_interface::since_boot_ms()
+                .unwrap()
+                .max(s2 + 1);
+            write_kiosk(None, Some(s3));
+            let settle_deadline = std::time::Instant::now() + Duration::from_secs(4);
+            let mut active_false_seen = false;
+            while std::time::Instant::now() < settle_deadline {
+                if let Ok(raw) = std::fs::read_to_string(&talk_state_file) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if v.get("active") == Some(&serde_json::Value::Bool(false))
+                            && !device.talk_in_progress()
+                        {
+                            active_false_seen = true;
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                active_false_seen,
+                "gap={gap_ms}ms: chariox-kiosk-talk-state must report active=false (file={:?})",
+                std::fs::read_to_string(&talk_state_file)
+            );
+            assert!(
+                !device.talk_in_progress(),
+                "gap={gap_ms}ms: device.talk_in_progress() must be false after Talk 2 ends"
+            );
 
             ptt_task.abort();
             watch_task.abort();

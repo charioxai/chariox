@@ -3987,8 +3987,8 @@ async fn r3150_shape_f_retry_empty_or_failed_keeps_prior_and_shown_words() {
         .await;
         assert_eq!(last.state, LockTalkState::Heard, "{label}: {last:?}");
         assert_eq!(
-            last.words, "one two three w002",
-            "{label}: first text + second piece must be kept: {last:?}"
+            last.words, "one two three four five w002",
+            "{label}: shown/first text + second piece must be kept: {last:?}"
         );
     }
 
@@ -4282,8 +4282,8 @@ async fn r3150_cal1_p2a_piece1_good_tail_shown_then_fails_or_empty_twice_keeps_b
     struct AllStrangerFilter;
     impl CallerVoiceCheck for AllStrangerFilter {
         fn prepare(&self) {}
-        fn compare_16khz_pcm<'a>(&'a self, _pcm: &'a [u8]) -> CallFuture<'a, VoiceMatch> {
-            Box::pin(async { Ok(VoiceMatch::OtherVoice) })
+        fn compare(&self, _speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            Box::pin(async { Ok(VoiceMatch::AnotherVoice) })
         }
     }
     let stranger_only = listen_manual_with_owner_filter(
@@ -4375,5 +4375,70 @@ async fn r3150_cal1_p2b_timeout_with_two_pieces_keeps_piece1_and_shown_tail() {
     assert_eq!(
         last.words, "Hello Alex call the plumber",
         "timeout fallback must keep Piece 1 AND the shown tail preview"
+    );
+}
+
+/// cal1 1022743 #1: short first phrase (~1.2 s) followed by a long pause (1.5 s) so paused
+/// preview fires at `last_voiced_end + 240 ms` before KEPT (2 s) is reached, then the clean-breath
+/// cut splits at `last_voiced_end + 120 ms` (`split_at < active_preview_end`). If the first final
+/// recognition returns shorter text (`"one"`), `min_words` MUST still guard against losing shown
+/// words (`"one two three"`) and retry/keep all three words.
+#[tokio::test(start_paused = true)]
+async fn r3150_cal1_1022743_p1_short_first_phrase_pause_cut_never_drops_shown_words() {
+    struct ShortPauseCutStt {
+        p1_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CallTranscriber for ShortPauseCutStt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn decodes_slowly(&self) -> bool {
+            true
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            let words = decode_numbered_words(sound);
+            let out = if words.iter().any(|w| w == "w001") {
+                let n = self.p1_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                match n {
+                    // 1 = paused preview at last_voiced_end + 240 ms (shown on screen)
+                    1 => "one two three".to_owned(),
+                    // 2 = first commit at last_voiced_end + 120 ms (shorter!)
+                    2 => "one".to_owned(),
+                    // 3 = end retry recovers all three words
+                    _ => "one two three".to_owned(),
+                }
+            } else if words.iter().any(|w| w == "w002") {
+                "four five".to_owned()
+            } else {
+                String::new()
+            };
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                Ok(out)
+            })
+        }
+    }
+
+    let parts = [
+        (ROOM, 200_u64),
+        (level_for_word(1), 1_200),
+        (ROOM, 1_500),
+        (level_for_word(2), 1_500),
+        (ROOM, 200),
+    ];
+    let last = listen_manual(
+        finite_microphone(&parts, Duration::ZERO),
+        Arc::new(ShortPauseCutStt {
+            p1_calls: std::sync::atomic::AtomicUsize::new(0),
+        }),
+        None,
+        |_| {},
+    )
+    .await;
+    assert_eq!(last.state, LockTalkState::Heard, "{last:?}");
+    assert_eq!(
+        last.words, "one two three four five",
+        "short first phrase cut at +120 ms after +240 ms preview must never lose shown words"
     );
 }

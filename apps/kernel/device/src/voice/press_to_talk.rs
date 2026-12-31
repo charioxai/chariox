@@ -1617,9 +1617,12 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                 } else {
                     String::new()
                 };
-                let min_words = if same_tail && split_at >= active_preview_end {
+                let min_words = if same_tail && split_at >= active_preview_end.min(last_voiced_end)
+                {
                     let prev_words = active_preview.split_whitespace().count();
-                    if saw_breath_since_preview && last_voiced_end > active_preview_end {
+                    if saw_breath_since_preview
+                        && last_voiced_end > active_preview_end + 5 * VAD_FRAME_BYTES
+                    {
                         prev_words + 1
                     } else {
                         prev_words
@@ -1663,7 +1666,9 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                 };
                 let min_words = if same_tail && cut_at >= active_preview_end {
                     let prev_words = active_preview.split_whitespace().count();
-                    if saw_breath_since_preview && last_voiced_end > active_preview_end {
+                    if saw_breath_since_preview
+                        && last_voiced_end > active_preview_end + 5 * VAD_FRAME_BYTES
+                    {
                         prev_words + 1
                     } else {
                         prev_words
@@ -1847,7 +1852,9 @@ pub async fn finish_manual_stop(
             };
             let min_words = if same_tail && heard_ref.len() >= active_preview_end {
                 let prev_words = active_preview.split_whitespace().count();
-                if saw_breath_since_preview && last_voiced_end > active_preview_end {
+                if saw_breath_since_preview
+                    && last_voiced_end > active_preview_end + 5 * VAD_FRAME_BYTES
+                {
                     prev_words + 1
                 } else {
                     prev_words

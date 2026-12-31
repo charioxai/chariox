@@ -562,7 +562,9 @@ impl KernelRuntimeState {
                     }
                     let reading_started = Instant::now();
                     let mut clear_on_unlock = device.subscribe_lock_changes();
-                    match run_post_wake(
+                    let mut answer_relock = device.subscribe_lock_changes();
+                    let _ = *answer_relock.borrow_and_update();
+                    let answer_or_relock = run_answer_with_relock_guard(
                         self.finish_and_answer_ready(
                             finish_tx,
                             &owner,
@@ -572,6 +574,11 @@ impl KernelRuntimeState {
                             deliver_locked,
                             talk_owner,
                         ),
+                        &mut answer_relock,
+                        deliver_locked,
+                    );
+                    match run_post_wake(
+                        answer_or_relock,
                         self.call_opens(),
                         &mut presses,
                         &mut talk_stops,
@@ -583,14 +590,16 @@ impl KernelRuntimeState {
                     )
                     .await
                     {
-                        PostWakeOutcome::Finished(()) => {
+                        PostWakeOutcome::Finished(relocked) => {
                             log_talk_end(
                                 "reading",
                                 "hey_phone",
-                                "finished",
+                                if relocked { "lock" } else { "finished" },
                                 reading_started.elapsed(),
                             );
-                            if !device.is_locked() {
+                            // cal1 1022743 #2: if unlocked during listening (`!deliver_locked`) and
+                            // re-locked during/after answer, always clear card and stop playback.
+                            if relocked || !deliver_locked || !device.is_locked() {
                                 device.clear_talk_for(talk_owner);
                             }
                             device.report_kiosk_talk_state_for(talk_owner, false, None);
@@ -707,6 +716,26 @@ impl KernelRuntimeState {
                 }
             }
         }
+    }
+}
+
+/// Runs a `"Hey phone"` answer future while watching for re-lock when the phone was unlocked
+/// during listening (`!deliver_locked`, `cal1` 1022743 #2). Returns `true` if re-lock interrupted
+/// and dropped the answer/playback future, `false` if the answer finished normally.
+async fn run_answer_with_relock_guard<F>(
+    answer: F,
+    relock: &mut tokio::sync::watch::Receiver<bool>,
+    deliver_locked: bool,
+) -> bool
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        changed = relock.wait_for(|locked| *locked), if !deliver_locked => {
+            changed.is_ok()
+        }
+        () = answer => false,
     }
 }
 
@@ -1269,5 +1298,104 @@ mod tests {
                 "unlocked {terminal:?} must clear talk_in_progress so auto-lock works"
             );
         }
+    }
+
+    /// cal1 1022743 #2: "Hey phone" wakes locked, phone unlocks while listening
+    /// (`deliver_locked = false`), answer begins on open phone, then phone re-locks during answer
+    /// -> answer & voice future MUST cancel immediately and clear the card from the locked screen.
+    #[tokio::test]
+    async fn r3150_cal1_1022743_p2_hey_phone_unlock_then_relock_during_answer_cancels_and_clears() {
+        use crate::local::{DeviceCommand, DevicePin, LockCommand, LockTalk, LockTalkState};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r3150-hey-phone-relock");
+        let device = Arc::new(crate::device::DeviceServices::new(
+            crate::device::DeviceEnvironment::without_buses(dir.path()),
+        ));
+        device
+            .handle(DeviceCommand::Lock(LockCommand::SetPin {
+                current_pin: None,
+                new_pin: DevicePin::new("1234"),
+            }))
+            .await
+            .unwrap();
+        let talk_owner = device.claim_talk_display();
+        device.show_talk_for(
+            talk_owner,
+            Some(LockTalk {
+                words: "open hey phone question".into(),
+                agent: "Assistant".into(),
+                answer: "open answer".into(),
+                ..LockTalk::new(LockTalkState::Answering)
+            }),
+        );
+
+        let (_press_tx, mut presses) = watch::channel(None);
+        let (_stop_tx, mut stops) = watch::channel((0_u64, TalkStopSource::Button));
+        let mut clear_on_unlock = device.subscribe_lock_changes();
+        let mut answer_relock = device.subscribe_lock_changes();
+        let _ = *answer_relock.borrow_and_update();
+
+        let playback_dropped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&playback_dropped);
+        let dev_for_task = Arc::clone(&device);
+        let task = tokio::spawn(async move {
+            let outcome = run_post_wake(
+                super::run_answer_with_relock_guard(
+                    async move {
+                        let _drop_guard = DropFlag(flag);
+                        std::future::pending::<()>().await;
+                    },
+                    &mut answer_relock,
+                    false,
+                ),
+                std::future::pending::<()>(),
+                &mut presses,
+                &mut stops,
+                &mut clear_on_unlock,
+                false,
+                || {
+                    dev_for_task.clear_talk_for(talk_owner);
+                },
+            )
+            .await;
+            if let PostWakeOutcome::Finished(relocked) = outcome {
+                if relocked || !dev_for_task.is_locked() {
+                    dev_for_task.clear_talk_for(talk_owner);
+                }
+                return relocked;
+            }
+            false
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        device
+            .handle(DeviceCommand::Lock(LockCommand::Lock))
+            .await
+            .unwrap();
+        let relocked = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("re-lock must interrupt Hey phone answer immediately")
+            .unwrap();
+        assert!(
+            relocked,
+            "re-lock branch must fire when deliver_locked=false"
+        );
+        assert!(
+            playback_dropped.load(Ordering::SeqCst),
+            "answer & voice playback future must be dropped immediately on re-lock"
+        );
+        assert!(
+            device.talk().is_none(),
+            "Hey phone answer must NOT remain readable on locked screen after re-lock"
+        );
     }
 }
