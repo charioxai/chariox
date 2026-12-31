@@ -20,6 +20,7 @@ import { useMinuteNow } from "../minute-tick.js"
 import { OptionChooser } from "../option-chooser.js"
 import { ProviderIcon } from "../provider-icon.js"
 import { panelResizeKey, usePanelResize } from "../use-panel-resize.js"
+import { useCompact } from "../use-compact.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { assistantKeyKernelId, pendingAssistantStateFromParts } from "../composer-recipient.js"
 import { AssistantThread } from "./assistant-thread.js"
@@ -58,10 +59,15 @@ export const AssistantsWindow = memo(function AssistantsWindow({
 }: AssistantsWindowProps) {
   const shellRef = useRef<HTMLElement | null>(null)
   const filterTrigger = useRef<HTMLButtonElement | null>(null)
+  const compact = useCompact()
   const [panelWidth, setPanelWidth] = useState(defaultPanelWidth)
-  const [panelOverride, setPanelOverride] = useState<{ readonly forSidePanel: boolean; readonly open: boolean } | null>(null)
-  const panelVisible = panelOverride && panelOverride.forSidePanel === sidePanelOpen ? panelOverride.open : !sidePanelOpen
-  const togglePanel = () => setPanelOverride({ forSidePanel: sidePanelOpen, open: !panelVisible })
+  const defaultPanelVisible = !compact && !sidePanelOpen
+  const [panelOverride, setPanelOverride] = useState<{ readonly forSidePanel: boolean; readonly forCompact: boolean; readonly open: boolean } | null>(null)
+  const panelVisible = panelOverride && panelOverride.forSidePanel === sidePanelOpen && panelOverride.forCompact === compact
+    ? panelOverride.open
+    : defaultPanelVisible
+  const togglePanel = () => setPanelOverride({ forSidePanel: sidePanelOpen, forCompact: compact, open: !panelVisible })
+  const closePhonePanel = () => { if (compact) setPanelOverride({ forSidePanel: sidePanelOpen, forCompact: compact, open: false }) }
   const [machineFilter, setMachineFilter] = useState<string | null>(null)
   const [filterOpen, setFilterOpen] = useState(false)
   const [renamingKey, setRenamingKey] = useState<string | null>(null)
@@ -136,11 +142,13 @@ export const AssistantsWindow = memo(function AssistantsWindow({
     ? kernels.find(kernel => kernel.id === selectedAssistant.kernel_id) ?? null
     : null
 
+  const showWorkspace = !compact || !panelVisible
+
   return (
     <section
       ref={shellRef}
       className={`room-shell assistants-window${panelVisible ? "" : " assistants-panel-hidden"}`}
-      style={panelVisible ? {
+      style={panelVisible && !compact ? {
         gridTemplateColumns: `min(${panelWidth}px, calc(100% - 180px)) minmax(0, 1fr)`,
         "--inner-panel-width": `${panelWidth}px`,
       } as CSSProperties : undefined}
@@ -151,24 +159,26 @@ export const AssistantsWindow = memo(function AssistantsWindow({
     >
       {panelVisible ? (
         <>
-          <div
-            className="inner-panel-width-splitter"
-            role="separator"
-            tabIndex={0}
-            aria-label="Resize Assistants panel width"
-            aria-orientation="vertical"
-            aria-valuemin={minPanelWidth}
-            aria-valuenow={Math.round(panelWidth)}
-            onPointerDown={event => {
-              const startPointer = event.clientX
-              const maximum = Math.max(minPanelWidth, (shellRef.current?.getBoundingClientRect().width ?? 640) - 220)
-              resizePanel(event, moved => setPanelWidth(widthFromDrag({ startWidth: panelWidth, startPointer, currentPointer: moved.clientX, minimum: minPanelWidth, maximum })))
-            }}
-            onKeyDown={event => {
-              const maximum = Math.max(minPanelWidth, (shellRef.current?.getBoundingClientRect().width ?? 640) - 220)
-              setPanelWidth(panelResizeKey(event, panelWidth, minPanelWidth, maximum, 10))
-            }}
-          />
+          {!compact ? (
+            <div
+              className="inner-panel-width-splitter"
+              role="separator"
+              tabIndex={0}
+              aria-label="Resize Assistants panel width"
+              aria-orientation="vertical"
+              aria-valuemin={minPanelWidth}
+              aria-valuenow={Math.round(panelWidth)}
+              onPointerDown={event => {
+                const startPointer = event.clientX
+                const maximum = Math.max(minPanelWidth, (shellRef.current?.getBoundingClientRect().width ?? 640) - 220)
+                resizePanel(event, moved => setPanelWidth(widthFromDrag({ startWidth: panelWidth, startPointer, currentPointer: moved.clientX, minimum: minPanelWidth, maximum })))
+              }}
+              onKeyDown={event => {
+                const maximum = Math.max(minPanelWidth, (shellRef.current?.getBoundingClientRect().width ?? 640) - 220)
+                setPanelWidth(panelResizeKey(event, panelWidth, minPanelWidth, maximum, 10))
+              }}
+            />
+          ) : null}
 
           <aside className="inner-panel assistants-panel" aria-label="Assistants list">
             <div className="inner-panel-head assistants-panel-head">
@@ -204,7 +214,10 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                   data-action="create-assistant"
                   label="New assistant"
                   data-tooltip="New assistant"
-                  onClick={() => onCreate((activeMachineFilter as KernelId | null) ?? selectedAssistant?.kernel_id ?? kernels[0]?.id ?? null)}
+                  onClick={() => {
+                    onCreate((activeMachineFilter as KernelId | null) ?? selectedAssistant?.kernel_id ?? kernels[0]?.id ?? null)
+                    closePhonePanel()
+                  }}
                 >
                   <Icon name="plus" />
                 </ToolbarButton>
@@ -239,7 +252,10 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                       data-assistant-item={key}
                       aria-current={active ? "true" : undefined}
                       aria-label={`${row.name}, ${row.machine}${isDefault ? ", default" : ""}`}
-                      onClick={() => onSelect(key)}
+                      onClick={() => {
+                        onSelect(key)
+                        closePhonePanel()
+                      }}
                     >
                       <span className="assistant-window-row-body">
                         <span className="assistant-window-row-top">
@@ -269,7 +285,9 @@ export const AssistantsWindow = memo(function AssistantsWindow({
         </>
       ) : null}
 
-      <div className="room-workspace assistants-workspace">
+      {showWorkspace ? (
+        <>
+          <div className="room-workspace assistants-workspace">
         {selectedAssistant ? (
           <AssistantThread
             key={assistantKey(selectedAssistant)}
@@ -306,6 +324,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                 <ToolbarButton
                   className="assistants-footer-icon-button"
                   data-action="toggle-assistants-panel"
+                  data-phone-page-back={compact ? "" : undefined}
                   label="Show assistants list"
                   aria-pressed="false"
                   data-tooltip="Show assistants list"
@@ -341,7 +360,10 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                       />
                     </form>
                   ) : (
-                    <span className="room-footer-value">{selectedAssistant.name}</span>
+                    <>
+                      <span className="room-footer-value">{selectedAssistant.name}</span>
+                      {compact ? <AgentDot status={assistantStatusDot(selectedAssistant)} /> : null}
+                    </>
                   )}
                 </span>
                 <span className="room-footer-field" data-assistant-footer-machine={selectedAssistant.kernel_id}>
@@ -410,6 +432,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
               <ToolbarButton
                 className="assistants-footer-icon-button"
                 data-action="toggle-assistants-panel"
+                data-phone-page-back={compact ? "" : undefined}
                 label="Show assistants list"
                 aria-pressed="false"
                 data-tooltip="Show assistants list"
@@ -425,6 +448,8 @@ export const AssistantsWindow = memo(function AssistantsWindow({
           </div>
         )}
       </footer>
+        </>
+      ) : null}
     </section>
   )
 })

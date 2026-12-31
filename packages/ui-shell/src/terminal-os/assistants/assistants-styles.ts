@@ -40,7 +40,24 @@ export const assistantsStyles = `
 .terminal-os .assistants-footer-icon-button:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .assistants-rename-form { display: inline-flex; min-width: 0; }
 .terminal-os .assistants-rename-input { width: calc(var(--density-row) * 5); max-width: 100%; min-width: 0; padding: 0 var(--density-pad-block); border: var(--rule); border-color: var(--accent); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); font: inherit; }
-@media (max-width: 700px) { .terminal-os .shell .window-frame .assistants-window { padding-bottom: var(--phone-prompt-reserve, 4rem); } }
+@media (max-width: 700px) {
+  .terminal-os .shell .window-frame .assistants-window { padding-bottom: var(--phone-prompt-reserve, 4rem); grid-template-columns: minmax(0, 1fr); }
+  .terminal-os .assistants-window > .assistants-panel { grid-column: 1 / -1; grid-row: 1; width: 100%; border-right: 0; }
+  .terminal-os .assistants-window > .assistants-workspace { grid-column: 1 / -1; grid-row: 1; }
+  .terminal-os .assistants-panel-head { min-height: var(--touch-target); padding: var(--density-pad-block) var(--density-gap); }
+  .terminal-os .assistants-panel-head > button.assistants-machine-chip { height: auto; min-height: var(--touch-target); max-width: calc(100% - var(--touch-target) * 2 - var(--density-gap) * 2); }
+  .terminal-os .assistants-panel-head .inner-panel-head-actions button { min-width: var(--touch-target); min-height: var(--touch-target); }
+  .terminal-os .assistant-window-row { min-height: var(--touch-target); padding: var(--density-pad-block) var(--density-pad-inline); }
+  .terminal-os .assistants-thread-host { padding: 0; }
+  .terminal-os .assistants-thread-host > .agent-pane,
+  .terminal-os .assistants-thread-host > .agent-pane.pane-active { border: 0; border-radius: 0; }
+  .terminal-os .assistants-window > [data-assistants-footer] { flex-wrap: wrap; align-items: center; padding-block: var(--density-pad-block); gap: var(--density-pad-block) var(--density-gap); }
+  .terminal-os .assistants-window > [data-assistants-footer] > .room-footer-context { flex: 1 1 auto; min-width: 0; }
+  .terminal-os .assistants-window > [data-assistants-footer] > .assistants-footer-meta { flex: 0 1 auto; flex-wrap: wrap; margin-left: auto; gap: var(--density-pad-block); }
+  .terminal-os .assistants-window > [data-assistants-footer] :is(button, .assistants-footer-icon-button, .button-compact.button-compact) { min-width: var(--touch-target); min-height: var(--touch-target); height: auto; }
+  .terminal-os .assistants-window > [data-assistants-footer] .assistants-footer-icon-button { width: var(--touch-target); }
+  .terminal-os .assistants-window .assistants-empty-canvas button { min-height: var(--touch-target); }
+}
 `
 
 export function ensureAssistantsStyles(doc: Document | null | undefined = typeof document !== "undefined" ? document : null): void {
