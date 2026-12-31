@@ -59,6 +59,19 @@ export function keepTileInkLayout(element: HTMLElement): void {
   }
 }
 
+const splitDevicePixels = (cssPx: number, scale: number): readonly [number, number] => {
+  const whole = (Math.trunc(cssPx * scale) / scale) || 0
+  return [whole, (cssPx - whole) || 0]
+}
+
+const devicePixelScale = (element: HTMLElement): number => {
+  const view = element.ownerDocument.defaultView
+  const dpr = typeof view?.devicePixelRatio === 'number' && Number.isFinite(view.devicePixelRatio) && view.devicePixelRatio > 0 ? view.devicePixelRatio : 1
+  const rawZoom = (element as HTMLElement & { currentCSSZoom?: number }).currentCSSZoom
+  const zoom = typeof rawZoom === 'number' && Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1
+  return dpr * zoom
+}
+
 /** Draws the still at its place relative to the element, or removes the drawing (no url). */
 /** `under`: the still this one replaces, kept beneath it until it has painted (row 488). */
 export function paintTileInk(element: HTMLElement, tile: TileBox, url: string | null, under?: string): void {
@@ -76,8 +89,11 @@ export function paintTileInk(element: HTMLElement, tile: TileBox, url: string | 
   element.style.removeProperty('background-image')
   keepTileInkLayout(element)
   const style = ink.style, [left, top] = paddingOrigin(element)
-  // Keep layout origin at (0, 0) and place the overlay with transform so resizing or sliding
-  // closed-shadow tiles (e.g. expanding chat widgets) never emit synthetic Chrome layout shifts.
-  for (const [name, value] of Object.entries({ all: 'initial', position: 'absolute', display: 'block', left: '0px', top: '0px', transform: `translate(${tile.x - left}px, ${tile.y - top}px)`, width: `${tile.width}px`, height: `${tile.height}px`,
+  // Translate by whole device pixels and keep the < 1 device-px remainder in left/top so Chrome
+  // snaps to whole screen pixels (matching main's crispness) without emitting layout shifts (< 3 px).
+  const scale = devicePixelScale(element)
+  const [tx, remX] = splitDevicePixels(tile.x - left, scale)
+  const [ty, remY] = splitDevicePixels(tile.y - top, scale)
+  for (const [name, value] of Object.entries({ all: 'initial', position: 'absolute', display: 'block', left: `${remX}px`, top: `${remY}px`, transform: `translate(${tx}px, ${ty}px)`, width: `${tile.width}px`, height: `${tile.height}px`,
     'background-image': under ? `url("${url}"), url("${under}")` : `url("${url}")`, 'background-repeat': 'no-repeat', 'background-size': '100% 100%' })) style.setProperty(name, value, 'important')
 }
