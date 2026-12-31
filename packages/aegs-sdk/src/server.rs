@@ -2016,6 +2016,9 @@ mod mp11_delivery_http_tests {
             Self::with_blocked_publication(false)
         }
         fn with_blocked_publication(blocked: bool) -> Self {
+            Self::with_refusal(blocked, "503 Service Unavailable")
+        }
+        fn with_refusal(blocked: bool, refusal: &'static str) -> Self {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/events", listener.local_addr().unwrap());
             listener.set_nonblocking(true).unwrap();
@@ -2078,7 +2081,7 @@ mod mp11_delivery_http_tests {
                                 })
                                 .is_ok()
                             {
-                                write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                                write!(stream, "HTTP/1.1 {refusal}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                                 continue;
                             }
                             accepts.fetch_add(1, Ordering::SeqCst);
@@ -2818,6 +2821,32 @@ mod mp11_delivery_http_tests {
         .unwrap();
         serving.await.unwrap();
         response
+    }
+
+    #[tokio::test]
+    async fn owner_sees_why_delivery_was_refused() {
+        let publisher = PublisherFixture::with_refusal(false, "401 Unauthorized");
+        publisher.refusals.store(1, Ordering::SeqCst);
+        let (server, _) = subscribed_server(&publisher);
+        let server = Arc::new(AegsServer {
+            management_auth: ManagementAuth::open_for_tests(),
+            ..(*server).clone()
+        });
+        post_signed_webhook(server.clone(), Some("refused")).await;
+        let (status, page) = management_post(
+            &server,
+            "/v1/events/query",
+            "owner",
+            serde_json::json!({"generator_id":"dev.chariox.github", "owner_id":"owner", "limit":10}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let event = &page["events"][0];
+        assert_eq!(event["status"], "pending");
+        assert_eq!(
+            event["last_error"],
+            "Delivery refused (HTTP 401). Ask the service operator to check access and the allowed event types."
+        );
     }
 
     #[tokio::test]
