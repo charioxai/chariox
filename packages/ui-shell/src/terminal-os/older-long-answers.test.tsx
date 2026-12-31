@@ -23,7 +23,7 @@ const longRow = (sequence: number, kind: string, whole: string) => ({
 })
 
 /** Five settled turns with long answers; the page brought the whole text of the fourth along, as the kernel's 1 MB of prefetched text does. */
-async function openConversation(t: TestContext, longPromptOf?: number, missing: ReadonlySet<string> = new Set(), pass = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))) {
+async function openConversation(t: TestContext, longPromptOf?: number, missing: ReadonlySet<string> = new Set(), pass = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)), waitForOlder?: Promise<void>) {
   const contents = new Map<string, unknown>()
   const turns = [1, 2, 3, 4, 5].map(turn => {
     const reply = longRow(turn * 10 + 1, "provider_output", answer(turn))
@@ -48,12 +48,14 @@ async function openConversation(t: TestContext, longPromptOf?: number, missing: 
         if ("GetSessionHistoryBlobContent" in request) {
           const { blob_id } = request.GetSessionHistoryBlobContent as { blob_id: string }
           asked.push(blob_id)
+          if (blob_id !== blobOf(51)) await waitForOlder
           if (missing.has(blob_id)) throw new Error("This output is no longer stored.")
           return { SessionHistoryBlobContent: contents.get(blob_id) } as R
         }
         if ("GetSessionHistoryBlobContents" in request) {
           const { blob_ids } = request.GetSessionHistoryBlobContents as { blob_ids: string[] }
           asked.push(...blob_ids)
+          if (blob_ids.some(id => id !== blobOf(51))) await waitForOlder
           return { SessionHistoryBlobContents: { blobs: blob_ids.map(blob => contents.get(blob)) } } as R
         }
         const reply = await send<Record<string, unknown>>(request)
@@ -213,4 +215,24 @@ for (const meta of [false, true]) test(`row 2815: ${meta ? "Cmd" : "Ctrl"}+A sel
     doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"))
   })
   assert.deepEqual(view.whole(), [5])
+})
+
+test("row 2815: Copy during Select All waits for the full text", async t => {
+  let release!: () => void
+  const view = await openConversation(t, undefined, undefined, undefined, new Promise<void>(resolve => { release = resolve }))
+  const nav = view.page.doc.defaultView!.navigator
+  const copied: string[] = []
+  const original = Object.getOwnPropertyDescriptor(nav, "clipboard")
+  Object.defineProperty(nav, "clipboard", { configurable: true, value: { writeText: async (value: string) => { copied.push(value) } } })
+  t.after(() => {
+    if (original) Object.defineProperty(nav, "clipboard", original)
+    else Reflect.deleteProperty(nav, "clipboard")
+  })
+  await view.press("a")
+  await view.press("c")
+  assert.equal(copied.length, 0)
+  await act(async () => { release(); await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(copied.length, 1)
+  assert.ok(copied[0]!.includes("Answer 1 ends"))
+  assert.doesNotMatch(copied[0]!, /Loading the rest/)
 })

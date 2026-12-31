@@ -644,8 +644,9 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
   })
   const VIEW = 600, CODE = 3000, REST = 20_000
   // The answer's beginning is one code block taller than the pane; its rest is still to come at the mark, and the next prompt follows.
-  for (const { name, at, moves, delta = 0, touch = false } of [
+  for (const { name, at, moves, delta = 0, touch = false, above = 0 } of [
     { name: "inside a tall code block", at: 1500, moves: 0 },
+    { name: "markdown replaced as an earlier turn grows", at: 1500, moves: 75, above: 75 },
     { name: "at the end of the block, with the mark and the next prompt in view", at: CODE - 200, moves: 0 },
     { name: "below the mark", at: CODE + 60, moves: REST },
     { name: "slow wheel while expanding", at: CODE + 60, moves: REST, delta: -4 },
@@ -657,8 +658,8 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
     const root = createRoot(container)
     t.after(async () => { await act(async () => root.unmount()); container.remove() })
     const frames = installFrameStub(t)
-    let scrollTop = at, rest = 0
-    const place = (top: () => number, height: () => number) => (el: HTMLElement | null) => { if (el) el.getBoundingClientRect = () => box(top() - scrollTop, 390, height()) }
+    let scrollTop = at, rest = 0, shift = 0
+    const place = (top: () => number, height: () => number) => (el: HTMLElement | null) => { if (el) el.getBoundingClientRect = () => box(top() + shift - scrollTop, 390, height()) }
     function Harness({ whole }: { readonly whole: boolean }) {
       const area = useRef<HTMLDivElement | null>(null)
       const follow = usePaneScroll(area, whole ? `whole-${rest}` : "cut", "t-1", false)
@@ -673,7 +674,7 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
       }}>
         <article className="ap-turn" ref={place(() => 0, () => CODE + 20 + rest)}>
           <div data-entry-key="answer" ref={place(() => 0, () => CODE + rest)}><div className="ap-md">
-            <pre ref={place(() => 0, () => CODE)}>code</pre>
+            <pre key={whole ? "full" : "preview"} ref={place(() => 0, () => CODE)}>code</pre>
             {whole ? <p ref={place(() => CODE, () => REST)}>rest</p> : null}
           </div></div>
           {whole ? null : <span data-answer-rest ref={place(() => CODE, () => 20)}>Loading</span>}
@@ -697,9 +698,10 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
       scrollTop += delta
     }
     rest = REST
+    shift = above
     await act(async () => { root.render(<Harness whole />); frames.flush() })
     assert.equal(scrollTop - (at + moves + delta), 0, "loading must not undo the gesture")
-    if (moves) {
+    if (moves === REST) {
       // A prepended turn above the reader gets its actual height after the first scroll adjustment.
       // Chrome delivers the adjustment's scroll events before ResizeObserver sees this second layout.
       rest += 6000
