@@ -57,10 +57,10 @@ export class ProviderAccountsModel {
   }
 
   /** The new name shows at once, like `choose`. */
-  rename(account: ProviderAccountIdentity, label: string): Promise<void> {
+  rename(account: ProviderAccountIdentity, label: string, everywhere = true): Promise<void> {
     const name = label.trim()
     if (!name) return Promise.reject(new ProviderAccountActionError("Name the account."))
-    return this.change("rename", "Account renamed", providers => renameLocally(providers, account, name), () => renameProviderAccount(this.port, account, name))
+    return this.change("rename", "Account renamed", providers => renameLocally(providers, account, name), () => renameProviderAccount(this.port, account, name, everywhere))
   }
 
   remove(account: ProviderAccountIdentity): Promise<void> {

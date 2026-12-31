@@ -27,6 +27,9 @@ export function providerAccountGroups(kernelId: KernelId, profiles: readonly Pro
       plan: providerAccountPlan(profile),
       managementUrl: openCodeManagementUrl(profile),
       preferredLoginMethod: profile.preferred_login_method ?? null,
+      pendingRenamePeers: Array.isArray(profile.pending_rename_peers)
+        ? profile.pending_rename_peers.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+        : [],
     })
     groups.set(profile.provider, accounts)
   }
@@ -85,8 +88,8 @@ export async function chooseProviderAccount(port: ProviderAccountRequestPort, ac
   accountResponse(response, "ProviderAccountProfile", account)
 }
 
-export async function renameProviderAccount(port: ProviderAccountRequestPort, account: ProviderAccountIdentity, label: string): Promise<void> {
-  const response = await port.send(renameProviderAccountProfileRequest(account.provider, account.profile_id, label))
+export async function renameProviderAccount(port: ProviderAccountRequestPort, account: ProviderAccountIdentity, label: string, everywhere = true): Promise<void> {
+  const response = await port.send(renameProviderAccountProfileRequest(account.provider, account.profile_id, label, everywhere))
   accountResponse(response, "ProviderAccountProfile", account)
 }
 

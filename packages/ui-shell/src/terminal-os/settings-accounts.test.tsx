@@ -295,3 +295,119 @@ test("row 2585: expired and error rows keep inline Sign in while authenticated o
     )
   }
 })
+
+test("row 3288: optional AddDialog name, push-only Use on another machine menu, Change it everywhere switch ticked on, no bottom copy section, deduplicated email & pending peers", async t => {
+  setProviderRegistry([{ id: "claude", display_name: "Claude", backends: [], hosts_third_party_models: false }])
+  const secondKernel = { id: "k2", name: "Studio Mac", connectivity: { state: "connected", protocol: 1159 } } as unknown as OutlineKernel
+  const profiles = [{
+    owner_user_id: "owner",
+    provider: "claude",
+    profile_id: "claude-alice",
+    label: "alice@one.example",
+    origin: "default",
+    is_default: true,
+    auth_state: "authenticated",
+    identity_summary: "alice@one.example",
+    plan: "Max",
+    pending_rename_peers: ["Studio Mac"],
+  }]
+  const sent: Record<string, unknown>[] = []
+  const registry = new ProviderAccountsRegistry({
+    kernels: createStore({ byId: { k1: { link: { state: "ready", protocol: 1159 } }, k2: { link: { state: "ready", protocol: 1159 } } } }) as never,
+    relayPublicKey: async () => "key",
+    watchKernelResource: ((_kernel: unknown, resource: { readonly name: string; readonly sanitize: (value: unknown) => unknown }, _params: unknown, _options: unknown, onValue: (value: unknown) => void) => {
+      if (resource.name === providerAccountsResource.name) onValue(resource.sanitize({ profiles }))
+      return () => {}
+    }) as never,
+    requestKernel: (async (_kernel: unknown, request: Record<string, unknown>) => {
+      sent.push(request)
+      if ("CreateProviderAccountProfile" in request) {
+        return { ProviderAccountProfile: { profile: { ...profiles[0], profile_id: "claude-2", label: "claude2", origin: "chariox_created", is_default: false, pending_rename_peers: [] } } }
+      }
+      if ("StartProviderLogin" in request) {
+        return { ProviderLoginStarted: { login: { provider: "claude", account_profile: "claude-2", login_id: "login-2", login_kind: "terminal" } } }
+      }
+      if ("RenameProviderAccountProfile" in request) {
+        const req = request.RenameProviderAccountProfile as { label: string }
+        return { ProviderAccountProfile: { profile: { ...profiles[0], label: req.label } } }
+      }
+      if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfilesListed: { profiles } }
+      return {}
+    }) as never,
+  })
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); registry.close(); host.remove() })
+  await act(async () => { root.render(<Accounts services={{ registry, openVault: () => {}, notify: () => {} }} kernels={[kernel, secondKernel]} kernel={kernel} />) })
+  await settle()
+
+  // 1. No bottom "Copy login from another machine" section.
+  assert.doesNotMatch(host.textContent!, /Copy login from another machine/)
+  // 2. Identical email omitted from subtitle, pending rename peer shown.
+  const rowText = host.querySelector('[data-settings-account="claude-alice"]')?.textContent ?? ""
+  assert.equal((rowText.match(/alice@one\.example/g) ?? []).length, 1, "email identical to label must not repeat in subtitle")
+  assert.match(rowText, /Studio Mac/, "pending rename peer must be visible on the row")
+
+  // 3. AddDialog allows blank Name.
+  await act(async () => { host.querySelector<HTMLElement>('[data-account-provider="claude"] [data-action="add-account"]')!.click() })
+  await settle()
+  const form = document.querySelector<HTMLFormElement>("form[data-add-account]")!
+  const nameInput = form.querySelector<HTMLInputElement>('input[aria-label="Name"]')!
+  assert.equal(nameInput.required, false, "AddDialog Name must be optional")
+  const submitBtn = form.querySelector<HTMLButtonElement>('button[type="submit"]')!
+  assert.equal(submitBtn.disabled, false, "Add & sign in must be enabled with blank Name")
+  await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  await settle()
+  assert.deepEqual(sent.find(r => "CreateProviderAccountProfile" in r), { CreateProviderAccountProfile: { provider: "claude", label: "" } })
+  // Close login dialog
+  await act(async () => { document.querySelector<HTMLButtonElement>("[data-account-login] button")?.click() })
+  await settle()
+
+  // 4. AccountMenu keeps Sign in, uses "Use on another machine", and Rename has "Change it everywhere" ticked ON.
+  await act(async () => { host.querySelector<HTMLElement>('[data-action="account-options"]')!.click() })
+  await settle()
+  const menuEl = document.querySelector("[data-account-menu]")!
+  assert.ok(menuEl.querySelector('[data-account-action="sign-in"]'), "Sign in stays in menu")
+  const copyBtn = menuEl.querySelector<HTMLButtonElement>('[data-account-action="copy"]')!
+  assert.equal(copyBtn.textContent, "Use on another machine")
+  await act(async () => { menuEl.querySelector<HTMLElement>('[data-account-action="rename"]')!.click() })
+  await settle()
+  const renameForm = document.querySelector<HTMLFormElement>("[data-account-menu] form")!
+  assert.match(renameForm.textContent!, /Change it everywhere/)
+  assert.doesNotMatch(renameForm.textContent!, /confirmation modal|connected machines/i)
+  const sw = renameForm.querySelector<HTMLInputElement>('input[role="switch"][data-account-rename-everywhere]')!
+  assert.equal(sw.checked, true, "Change it everywhere must be ticked ON from the start")
+  const renameInput = renameForm.querySelector<HTMLInputElement>('input[name="label"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(renameInput), "value")!.set!.call(renameInput, "Work Claude")
+    renameInput.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await act(async () => { renameForm.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  await settle()
+  assert.deepEqual(
+    sent.find(r => "RenameProviderAccountProfile" in r),
+    { RenameProviderAccountProfile: { provider: "claude", account_profile: "claude-alice", label: "Work Claude", everywhere: true } },
+  )
+
+  // 5. Toggling "Change it everywhere" OFF sends everywhere: false.
+  await act(async () => { host.querySelector<HTMLElement>('[data-action="account-options"]')!.click() })
+  await settle()
+  await act(async () => { document.querySelector<HTMLElement>('[data-account-action="rename"]')!.click() })
+  await settle()
+  const renameForm2 = document.querySelector<HTMLFormElement>("[data-account-menu] form")!
+  const sw2 = renameForm2.querySelector<HTMLInputElement>('input[role="switch"][data-account-rename-everywhere]')!
+  assert.equal(sw2.checked, true, "reopening Rename starts ticked ON again")
+  await act(async () => { sw2.click() })
+  assert.equal(sw2.checked, false)
+  const renameInput2 = renameForm2.querySelector<HTMLInputElement>('input[name="label"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(renameInput2), "value")!.set!.call(renameInput2, "Local Claude")
+    renameInput2.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await act(async () => { renameForm2.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  await settle()
+  assert.deepEqual(
+    sent.filter(r => "RenameProviderAccountProfile" in r).at(-1),
+    { RenameProviderAccountProfile: { provider: "claude", account_profile: "claude-alice", label: "Local Claude", everywhere: false } },
+  )
+})

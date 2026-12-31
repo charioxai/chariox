@@ -48,6 +48,7 @@ export interface AccountAgentUsageShare {
   readonly session_alias?: string
   readonly agent_id: string
   readonly agent_label?: string
+  readonly is_assistant?: boolean
   readonly share_percent: number
   readonly window_percent?: number
   readonly spend_nanodollars?: string
@@ -192,6 +193,7 @@ function validAccountAgentShare(value: unknown): boolean {
   const item = record(value)
   return item !== null && typeof item.session_id === "string" && typeof item.agent_id === "string"
     && strOpt(item.session_alias) && strOpt(item.agent_label)
+    && (item.is_assistant === undefined || typeof item.is_assistant === "boolean")
     && typeof item.share_percent === "number" && Number.isFinite(item.share_percent) && item.share_percent >= 0
     && finiteOpt(item.window_percent) && nanoOpt(item.spend_nanodollars)
     && count(item.total_tokens) && count(item.tokens_per_hour)

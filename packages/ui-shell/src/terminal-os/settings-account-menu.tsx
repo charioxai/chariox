@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// The options of one account, opened from its ⋮ and placed beside it: Use by default, Sign in, Usage alert, Copy to another machine, Rename and Remove.
-// Renaming, Usage alert and Copy to another machine turn the menu in place, as the Room's "Edit name" does.
+// The options of one account, opened from its ⋮ and placed beside it: Use by default, Sign in, Usage alert, Use on another machine, Rename and Remove.
+// Renaming, Usage alert and Use on another machine turn the menu in place, as the Room's "Edit name" does.
 import { NavRowButton } from "../design-system/NavRowButton.js"
+import { Switch } from "../design-system/Switch.js"
 import { memo, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { UsageAlertRule, UsageAlertUnit } from "@chariox/terminal-domain"
@@ -32,7 +33,7 @@ export const AccountMenu = memo(function AccountMenu({ trigger, name, chosen, us
   readonly copyTargets?: readonly AccountCopyTarget[]
   readonly onChoose: (choice: AccountMenuChoice) => void
   readonly onCopyTo?: (targetKernelId: string) => void
-  readonly onRename: (label: string) => void
+  readonly onRename: (label: string, everywhere: boolean) => void
   readonly onSetAlert?: (unit: UsageAlertUnit, threshold: number | null) => Promise<void>
   readonly onClose: () => void
 }) {
@@ -45,6 +46,7 @@ export const AccountMenu = memo(function AccountMenu({ trigger, name, chosen, us
   const subviewRef = useRef(shown)
   subviewRef.current = shown
   const [draft, setDraft] = useState(alert ? String(alert.threshold) : "")
+  const [everywhere, setEverywhere] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   // UI Rule 5: Esc inside an inline field or copy target picker cancels only that step, leaving the menu open.
@@ -63,7 +65,7 @@ export const AccountMenu = memo(function AccountMenu({ trigger, name, chosen, us
     return () => doc.removeEventListener("keydown", onKeyDown, true)
   }, [trigger, alert])
   useChoiceMenu(trigger, menu, onClose, shown)
-  useFastTouchTap(menu, compact, ".nav-row, .account-alert-btn", ".room-window-settings-menu")
+  useFastTouchTap(menu, compact, ".nav-row, .account-alert-btn, .device-switch, .device-switch-row > label", ".room-window-settings-menu")
   useEffect(() => { ensureSettingsAccountsStyles() }, [])
   const unit: UsageAlertUnit = alert?.unit ?? alertUnit
   const unitSuffix = unit === "spend_usd" ? "$" : "%"
@@ -72,8 +74,17 @@ export const AccountMenu = memo(function AccountMenu({ trigger, name, chosen, us
     <div ref={menu} className="session-flyout-panel room-window-settings-menu" role="menu" aria-label={`${name} options`} data-account-menu>
       <PhoneSheet back={shown !== "main" ? () => setSubview("main") : onClose} onHome={onClose} opener={trigger} deferFocus={compact} />
       {shown === "rename" ? (
-        <form className="room-name-form" onSubmit={event => { event.preventDefault(); const label = (event.currentTarget.elements.namedItem("label") as HTMLInputElement).value.trim(); if (label) onRename(label) }}>
+        <form className="room-name-form account-rename-form" onSubmit={event => { event.preventDefault(); const label = (event.currentTarget.elements.namedItem("label") as HTMLInputElement).value.trim(); if (label) onRename(label, everywhere) }}>
           <input onKeyDown={event => cancelPhoneField(event, () => setSubview("main"))} name="label" defaultValue={name} aria-label="Account name" data-cancel-field-on-escape maxLength={80} autoComplete="off" autoFocus />
+          <div className="device-switch-row">
+            <label>
+              <span>Change it everywhere</span>
+              <Switch className="device-switch" data-account-rename-everywhere checked={everywhere} onChange={event => setEverywhere(event.currentTarget.checked)} />
+            </label>
+          </div>
+          <div className="account-rename-actions">
+            <button type="submit" className="account-alert-btn" data-action="save-account-rename">Save</button>
+          </div>
         </form>
       ) : shown === "alert" && onSetAlert ? (
         <form className="account-alert-form" data-account-alert-form noValidate onSubmit={event => {
@@ -158,8 +169,8 @@ export const AccountMenu = memo(function AccountMenu({ trigger, name, chosen, us
           <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="default" disabled={chosen || !usable} data-tooltip={!usable ? "Sign in before using this account by default" : undefined} onClick={() => onChoose("default")}><Icon name="star" /><span>Use by default</span></NavRowButton>
           <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="sign-in" onClick={() => onChoose("sign-in")}><Icon name="popout" /><span>Sign in</span></NavRowButton>
           {onSetAlert ? <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="usage-alert" onClick={() => { setDraft(alert ? String(alert.threshold) : ""); setError(null); setSubview("alert") }}><Icon name="bell" /><span>{alert ? "Edit usage alert" : "Usage alert"}</span></NavRowButton> : null}
-          {onCopyTo && copyTargets.length > 0 ? <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="copy" disabled={!canCopy} data-tooltip={!usable ? "Sign in before copying this account" : undefined} onClick={() => setSubview("copy")}><Icon name="copy" /><span>Copy to another machine</span></NavRowButton> : null}
-          <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="rename" onClick={() => setSubview("rename")}><Icon name="edit" /><span>Rename</span></NavRowButton>
+          {onCopyTo && copyTargets.length > 0 ? <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="copy" disabled={!canCopy} data-tooltip={!usable ? "Sign in before using this account on another machine" : undefined} onClick={() => setSubview("copy")}><Icon name="copy" /><span>Use on another machine</span></NavRowButton> : null}
+          <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="rename" onClick={() => { setEverywhere(true); setSubview("rename") }}><Icon name="edit" /><span>Rename</span></NavRowButton>
           <NavRowButton className="nav-row-primary danger" role="menuitem" data-account-action="remove" onClick={() => onChoose("remove")}><Icon name="trash" /><span>Remove account</span></NavRowButton>
         </>
       )}

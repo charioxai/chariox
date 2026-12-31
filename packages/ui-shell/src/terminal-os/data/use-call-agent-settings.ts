@@ -163,11 +163,10 @@ export function useCallAgentSettings(
   const accountsFor = useMemo(() => {
     return (provider: string): readonly CallAgentOption[] => {
       if (!provider || !accounts) return []
-      return providerAccountProfilesForProvider(provider, accounts).map((profile, index) => {
-        const generated = /^(Copied|Linked) account [a-f0-9]{8}$/i.test(profile.label)
-        const label = generated ? profile.identity_summary?.trim() || `${providerFamilyName(provider)} account ${index + 1}` : profile.label
-        return { id: profile.profile_id, label: providerAccountOptionLabel({ ...profile, label }) }
-      })
+      return providerAccountProfilesForProvider(provider, accounts).map(profile => ({
+        id: profile.profile_id,
+        label: providerAccountOptionLabel(profile),
+      }))
     }
   }, [accounts])
 

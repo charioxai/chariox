@@ -14,7 +14,7 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-account { border-bottom: var(--rule); container-type: inline-size; min-width: 0; }
 .terminal-os .settings-account-head { position: relative; min-width: 0; }
 .terminal-os .settings-account .status-row.settings-account-body { box-sizing: border-box; max-width: 100%; border-bottom: 0; }
-.terminal-os .room-window-settings-menu[data-account-menu] { background: var(--paper); }
+.terminal-os .room-window-settings-menu[data-account-menu] { width: var(--panel-compact); background: var(--paper); }
 .terminal-os .settings-account-body { align-items: flex-start; padding-block: var(--density-gap); }
 .terminal-os .settings-account-body .provider-icon { width: calc(var(--density-gap) * 2); height: calc(var(--density-gap) * 2); flex: 0 0 auto; margin-top: calc(var(--density-pad-block) / 2); }
 .terminal-os .settings-account-main { display: flex; flex: 1 1 0; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: var(--density-gap); row-gap: calc(var(--density-pad-block) * 1.5); }
@@ -71,6 +71,10 @@ export const settingsAccountsStyles = `
 .terminal-os .account-alert-btn { padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); }
 .terminal-os .account-alert-btn:hover:not(:disabled) { background: var(--surface-hover); }
 .terminal-os .account-alert-error { color: var(--danger); margin: 0; }
+.terminal-os .account-rename-form { display: grid; gap: var(--density-pad-block); padding: var(--density-pad-block); }
+.terminal-os .account-rename-form .device-switch-row { padding-inline: 0; }
+.terminal-os .account-rename-form .device-switch-row label { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: var(--density-row-compact); cursor: var(--cursor-pointer); }
+.terminal-os .account-rename-actions { display: flex; justify-content: flex-end; }
 .terminal-os .settings-account-send { display: inline-flex; align-items: center; gap: var(--density-pad-block); }
 `
 
