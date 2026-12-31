@@ -9,12 +9,12 @@ import { unlockRemoteBrowserAudio } from "./remote-browser-audio.js"
  */
 const TYPES = ["pointerdown", "keydown", "wheel"] as const
 
-export function watchMirrorActivity(frame: HTMLIFrameElement, note: () => void): () => void {
+export function watchMirrorActivity(frame: HTMLIFrameElement, note: (activation: boolean) => void): () => void {
   let win: Window | null = null
   const seen = (event: Event) => {
     if (!event.isTrusted) return
     if (event.type === "pointerdown" || event.type === "keydown") unlockRemoteBrowserAudio()
-    note()
+    note(event.type !== "wheel")
   }
   const unbind = () => { for (const type of TYPES) win?.removeEventListener(type, seen, true); win = null }
   const bind = () => {

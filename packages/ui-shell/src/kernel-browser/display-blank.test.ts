@@ -4,18 +4,27 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { canvasIsBlank } from "./display.js"
 
-function makeFakeCanvas(fill: (rgba: Uint8ClampedArray, w: number, h: number) => void): HTMLCanvasElement {
+function makeFakeCanvas(width: number, height: number, fill: (x: number, y: number) => readonly [number, number, number, number]) {
   const probePixels = new Uint8ClampedArray(64 * 40 * 4)
-  const probeCtx = {
+  const fakeContext = {
     setTransform() {},
     clearRect() { probePixels.fill(0) },
     scale() {},
+    paint() {
+      for (let y = 0; y < 40; y++) {
+        for (let x = 0; x < 64; x++) {
+          const [r, g, b, a] = fill(x, y)
+          const i = (y * 64 + x) * 4
+          probePixels[i] = r; probePixels[i + 1] = g; probePixels[i + 2] = b; probePixels[i + 3] = a
+        }
+      }
+    },
     getImageData(sx: number, sy: number, sw: number, sh: number) {
       const data = new Uint8ClampedArray(sw * sh * 4)
-      for (let y = 0; y < sh; y++) {
-        for (let x = 0; x < sw; x++) {
-          const src = ((sy + y) * 64 + (sx + x)) * 4
-          const dst = (y * sw + x) * 4
+      for (let row = 0; row < sh; row++) {
+        for (let col = 0; col < sw; col++) {
+          const src = ((sy + row) * 64 + (sx + col)) * 4
+          const dst = (row * sw + col) * 4
           data[dst] = probePixels[src]!
           data[dst + 1] = probePixels[src + 1]!
           data[dst + 2] = probePixels[src + 2]!
@@ -25,64 +34,34 @@ function makeFakeCanvas(fill: (rgba: Uint8ClampedArray, w: number, h: number) =>
       return { data }
     },
   }
-  const ownerDocument = {
-    createElement() {
-      return {
-        width: 0,
-        height: 0,
-        getContext() { return probeCtx },
-      }
+  const fakeDoc = {
+    createElement(tag: string) {
+      assert.equal(tag, "canvas")
+      return { width: 0, height: 0, getContext: () => fakeContext }
     },
   }
-  const canvas = { width: 1280, height: 800, ownerDocument } as unknown as HTMLCanvasElement
-  return Object.assign(canvas, {
-    __draw: () => fill(probePixels, 64, 40),
-  })
+  const canvas = { width, height, ownerDocument: fakeDoc } as unknown as HTMLCanvasElement
+  return { canvas, draw: () => fakeContext.paint() }
 }
 
-function fillSolid(rgba: Uint8ClampedArray, r: number, g: number, b: number, a = 255) {
-  for (let i = 0; i < rgba.length; i += 4) {
-    rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = a
-  }
-}
+test("Row 3123: canvasIsBlank holds only transparent or near-white centre frames, never flat dark frames or dark navbars", () => {
+  const transparent = makeFakeCanvas(1280, 800, () => [0, 0, 0, 0])
+  assert.equal(canvasIsBlank(transparent.canvas, transparent.draw), true, "transparent frame is blank")
 
-test("Row 3123: canvasIsBlank detects transparent, flat white, and flat dark pre-paint screens without hiding content or colored frames", () => {
-  // 1. Transparent (undrawn) -> blank
-  const empty = makeFakeCanvas(() => {}) as HTMLCanvasElement & { __draw: () => void }
-  assert.equal(canvasIsBlank(empty, () => empty.__draw()), true)
+  const white = makeFakeCanvas(1280, 800, () => [255, 255, 255, 255])
+  assert.equal(canvasIsBlank(white.canvas, white.draw), true, "flat white pre-paint frame is blank")
 
-  // 2. Flat white (#ffffff) -> blank
-  const white = makeFakeCanvas(px => fillSolid(px, 255, 255, 255)) as HTMLCanvasElement & { __draw: () => void }
-  assert.equal(canvasIsBlank(white, () => white.__draw()), true)
+  // White page whose only painted chrome is a sparse top/bottom bar in y=10..25% stays blank in the centre 50%.
+  const sparseWhiteTopBar = makeFakeCanvas(1280, 800, (_x, y) => (y >= 4 && y <= 8 ? [30, 30, 30, 255] : [255, 255, 255, 255]))
+  assert.equal(canvasIsBlank(sparseWhiteTopBar.canvas, sparseWhiteTopBar.draw), true, "white page with only an upper y=10..25% bar stays held as blank")
 
-  // 3. Flat dark pre-paint frames (Twitch #0e0e10, Spotify/IMDb #121212, Chrome dark #202124) -> blank
-  for (const [label, r, g, b] of [
-    ["black", 0, 0, 0],
-    ["twitch #0e0e10", 14, 14, 16],
-    ["spotify #121212", 18, 18, 18],
-    ["chrome dark #202124", 32, 33, 36],
-  ] as const) {
-    const dark = makeFakeCanvas(px => fillSolid(px, r, g, b)) as HTMLCanvasElement & { __draw: () => void }
-    assert.equal(canvasIsBlank(dark, () => dark.__draw()), true, `${label} flat pre-paint frame must be detected as blank`)
-  }
+  // Flat dark frames (black video intro, dark canvas/WebGL, or dark page with a 56-64 px top bar) must never be held for 10 s.
+  const blackIntro = makeFakeCanvas(1280, 800, () => [0, 0, 0, 255])
+  assert.equal(canvasIsBlank(blackIntro.canvas, blackIntro.draw), false, "black video intro must not be held as blank")
 
-  // 4. Dark background with a visible top navbar inside y=10%..90% (row 5 in 64x40) -> NOT blank
-  const darkWithHeader = makeFakeCanvas((px, w) => {
-    fillSolid(px, 18, 18, 18)
-    for (let x = 10; x < 50; x++) {
-      const idx = (5 * w + x) * 4
-      px[idx] = 240; px[idx + 1] = 240; px[idx + 2] = 240; px[idx + 3] = 255
-    }
-  }) as HTMLCanvasElement & { __draw: () => void }
-  assert.equal(canvasIsBlank(darkWithHeader, () => darkWithHeader.__draw()), false, "dark page with top header bar is painted")
+  const darkShell = makeFakeCanvas(1280, 800, () => [14, 14, 16, 255])
+  assert.equal(canvasIsBlank(darkShell.canvas, darkShell.draw), false, "dark page (#0e0e10) must not be held as blank")
 
-  // 5. Colored frames (blue/green/grey) -> NOT blank
-  for (const [label, r, g, b] of [
-    ["blue", 37, 99, 235],
-    ["green", 22, 163, 74],
-    ["mid-grey", 128, 128, 128],
-  ] as const) {
-    const colored = makeFakeCanvas(px => fillSolid(px, r, g, b)) as HTMLCanvasElement & { __draw: () => void }
-    assert.equal(canvasIsBlank(colored, () => colored.__draw()), false, `${label} solid frame is not blank`)
-  }
+  const darkNavbar = makeFakeCanvas(1280, 800, (_x, y) => (y < 3 ? [40, 40, 44, 255] : [18, 18, 18, 255]))
+  assert.equal(canvasIsBlank(darkNavbar.canvas, darkNavbar.draw), false, "dark page with 56-64 px navbar must not be held as blank")
 })

@@ -72,6 +72,10 @@ const stoppedPollMs = 3000
 const idleStateWaitMs = 10_000
 /** Row 1449: pause proactive background tab prewarming until foreground pointer/key/wheel input has been quiet this long. */
 const backgroundPrewarmQuietMs = 1_500
+/** How long a click-opened popup prewarms behind its opener before switching anyway. */
+const popupPrewarmMs = 1_500
+/** A popup arriving within this window after a pointer/key activation in its opener prewarms before switching. */
+const popupClickWindowMs = 2_500
 
 /** Temporary presentation of the shared sessionless kernel browser contract. */
 export class KernelBrowserController {
@@ -132,7 +136,46 @@ export class KernelBrowserController {
     return retained?.attachmentRevision !== undefined && this.paintedRevisions.has(retained.attachmentRevision)
   }
   private foregroundQuietUntil = 0
+  private lastPageActivation: { readonly tabId: string; readonly at: number } | null = null
+  private pendingPopup: { readonly tabId: string; readonly openerTabId: string; readonly generation: number; readonly revision: number; readonly timer: ReturnType<typeof setTimeout> } | null = null
   private warmRetryTimer: ReturnType<typeof setTimeout> | undefined
+  /** Brand-new popup currently prewarming behind its opener before the atomic switch. */
+  get openingPopup(): Tab | null {
+    const pending = this.pendingPopup
+    if (!pending || pending.generation !== this.generation || this.current?.tab.tab_id !== pending.openerTabId) return null
+    return this.tabs.find(tab => tab.tab_id === pending.tabId) ?? null
+  }
+  private clearPendingPopup(): void { if (!this.pendingPopup) return; clearTimeout(this.pendingPopup.timer); this.pendingPopup = null }
+  private holdPopup(tab: Tab, generation: number, client: UserAppKernelClient): boolean {
+    const opener = this.current
+    if (!opener || opener.generation !== generation || !supportsBrowserMirror2(client.localDaemonProtocolVersion)) return false
+    this.clearPendingPopup(); this.lastPageActivation = null
+    let view = this.retained.find(v => v.tab.tab_id === tab.tab_id && v.generation === generation)
+    if (!view) {
+      this.clearWarmRetryTimer()
+      view = { tab, generation, client: this.guarded(client, this.binding), warming: true, deviceScaleFactor: browserDeviceScaleFactor(), attachmentRevision: ++this.revision }
+      this.recent = this.warm([view, ...this.retained.filter(other => other.tab.tab_id !== tab.tab_id)], opener.deviceScaleFactor)
+    }
+    const revision = view.attachmentRevision
+    if (revision === undefined || !this.retained.some(v => v.attachmentRevision === revision)) return false
+    const timer = setTimeout(() => { this.commitPendingPopup(tab.tab_id, generation) }, popupPrewarmMs)
+    this.pendingPopup = { tabId: tab.tab_id, openerTabId: opener.tab.tab_id, generation, revision, timer }
+    return true
+  }
+  private commitPendingPopup(tabId: string, generation: number): void {
+    if (this.disposed) return; this.sync()
+    const pending = this.pendingPopup
+    if (!pending || pending.tabId !== tabId || pending.generation !== generation) return
+    this.clearPendingPopup()
+    if (this.busy || this.generation !== generation || this.current?.tab.tab_id !== pending.openerTabId) { this.publish(); return }
+    const tab = this.tabs.find(t => t.tab_id === tabId), client = this.deps.client()
+    if (!tab || !client) { this.publish(); return }
+    this.openFocusFence = null; this.attach(tab, generation, this.guarded(client, this.binding)); this.publish()
+  }
+  /** End popup prewarm immediately if the background popup surface reports unavailable/recovering/error. */
+  popupUnavailable(revision: number | undefined): void {
+    if (revision !== undefined && this.pendingPopup?.revision === revision) this.commitPendingPopup(this.pendingPopup.tabId, this.pendingPopup.generation)
+  }
   private clearWarmRetryTimer(): void {
     if (this.warmRetryTimer !== undefined) { clearTimeout(this.warmRetryTimer); this.warmRetryTimer = undefined }
   }
@@ -573,6 +616,7 @@ export class KernelBrowserController {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.clearPendingPopup()
     this.accessWait?.abort()
     for (const wake of this.disposeWaiters) wake()
     this.disposeWaiters.clear()
@@ -611,7 +655,7 @@ export class KernelBrowserController {
     if (this.binding && (this.binding !== this.deps.bindingKey() || this.client !== this.deps.client())) {
       this.accessWait?.abort(); this.tabsCleared(this.binding !== this.deps.bindingKey() ? "machine binding changed" : "link replaced"); this.stateRevision = ""; this.lastState = null
       this.activeDisplays.clear()
-      this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null
+      this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null; this.lastPageActivation = null; this.clearPendingPopup()
       this.releaseUnusedSubscription(this.current)
       this.clearPageCaches()
       ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
@@ -635,18 +679,19 @@ export class KernelBrowserController {
   }
   /** Rows 497/489: the person picked (`deliberate`) or points at a Tab of this Browser: Chrome's one window shows it, so its
    * canvas, video and PDF viewer reach this view as video (foreground-claim.ts). Never called for an agent's action. */
-  claimTab(tabId: string, deliberate = false): void {
+  claimTab(tabId: string, deliberate = false, pageInput = !deliberate): void {
     // Passive mirror/pointer activity from an outgoing or retained surface must not reclaim foreground during open/close or for a non-current tab.
     if (!deliberate && (this.busy || this.current?.tab.tab_id !== tabId)) return
     if (!this.tabs.some(tab => tab.tab_id === tabId)) return
     if (!deliberate) this.noteForegroundInput()
+    if (pageInput) this.lastPageActivation = { tabId, at: this.deps.now?.() ?? Date.now() }
     // A single-tab browser whose only tab is already active never needs a passive pointerdown show_tab refresh
     // that races ahead of the user's click on the same kernel link.
     if (!deliberate && this.activeTabId === tabId && this.tabs.length <= 1) return
     void claimForeground(this.bandClient(), tabId, this.generation, deliberate)
   }
   /** The Tab this Browser shows now, as claimTab. Ignored while an open/close is in flight so the outgoing tab cannot reclaim foreground. */
-  claimShown(): void { if (this.current && !this.busy) this.claimTab(this.current.tab.tab_id) }
+  claimShown(): void { if (this.current && !this.busy) this.claimTab(this.current.tab.tab_id, false, false) }
   /** Chrome itself shows the Tab, so its strip, its keys and the page all name the same one. A refusal is left to the next state read. */
   private async nativeShow(tab: Tab): Promise<void> {
     const client = this.bandClient()
@@ -666,6 +711,7 @@ export class KernelBrowserController {
     const tab = this.tabs.find(tab => tab.tab_id === tabId)
     const client = this.deps.client()
     if (!tab || !client || this.busy) return
+    this.clearPendingPopup(); this.lastPageActivation = null
     ++this.mutations; this.accessWait?.abort()
     const forceReattach = this.restarting || !!this.reconnectView?.restarted
     this.reconnectView = null; this.nativeSelection = null; this.openFocusFence = null; this.restarting = false; this.restartReason = null; this.targetDisconnected = false; this.stoppedNotice = false
@@ -685,7 +731,7 @@ export class KernelBrowserController {
     const retained = retain ? this.retained : []
     const kept = retain && !force ? retained.find(view => view.tab.tab_id === tab.tab_id && view.generation === generation && view.deviceScaleFactor === deviceScaleFactor) : undefined
     this.recent = retain ? this.warm([...(previous && !force ? [previous] : []), ...retained].filter(view => view !== kept && view.tab.tab_id !== tab.tab_id), kept?.deviceScaleFactor ?? deviceScaleFactor) : []
-    this.current = kept ? {...kept, tab} : {tab, generation, client, deviceScaleFactor, attachmentRevision: ++this.revision}
+    this.current = kept ? (({ warming: _warming, ...rest }) => ({ ...rest, tab }))(kept) : {tab, generation, client, deviceScaleFactor, attachmentRevision: ++this.revision}
   }
   /** Row 924 (M6e): when the display's DPR changes (Retina <-> 1x), re-attach the shown Tab at the new scale
    * (double-buffered by attachmentRevision so the current picture stays until painted) and evict stale-DPR retained Tabs. */
@@ -949,7 +995,20 @@ export class KernelBrowserController {
       this.lockdownUnavailable = result.browser_lockdown === "unavailable"
       const backToOpener = closedOpener ? this.tabs.find(tab => tab.tab_id === closedOpener) : undefined
       if (backToOpener && !this.reconnectView) switched = backToOpener
-      if (switched && !this.reconnectView && switched.tab_id !== this.current?.tab.tab_id) { this.openFocusFence = null; this.attach(switched, result.generation, this.guarded(client, binding)) }
+      if (this.pendingPopup) {
+        if (changedGeneration || this.reconnectView || !this.tabs.some(tab => tab.tab_id === this.pendingPopup!.tabId) || this.current?.tab.tab_id !== this.pendingPopup.openerTabId) {
+          this.clearPendingPopup()
+        } else if (native) {
+          this.commitPendingPopup(this.pendingPopup.tabId, this.pendingPopup.generation)
+        }
+      }
+      if (switched && !this.reconnectView && switched.tab_id !== this.current?.tab.tab_id) {
+        const isNewTab = !listed.some(tab => tab.tab_id === switched!.tab_id)
+        const recentClick = Boolean(shownTab && this.lastPageActivation?.tabId === shownTab && now - this.lastPageActivation.at <= popupClickWindowMs)
+        const prewarmed = !native && isNewTab && recentClick && this.isTabWarm(shownTab!) && !this.isTabWarm(switched.tab_id)
+          && this.holdPopup(switched, result.generation, client)
+        if (!prewarmed) { this.clearPendingPopup(); this.openFocusFence = null; this.attach(switched, result.generation, this.guarded(client, binding)) }
+      }
       if (!this.reconnectView && !this.current && !(retired && changedGeneration) && this.tabs.length) {
         const tab = (personActive ? this.tabs.find(tab => tab.tab_id === personActive) : undefined) ?? this.tabs[0]!
         this.attach(tab, result.generation, this.guarded(client, binding))
@@ -1051,6 +1110,7 @@ export class KernelBrowserController {
     this.paintedRevisions.add(revision)
     if (this.paintedRevisions.size > 128) this.paintedRevisions.delete(this.paintedRevisions.values().next().value!)
     this.painted.get(revision)?.(); this.painted.delete(revision)
+    if (this.pendingPopup?.revision === revision) this.commitPendingPopup(this.pendingPopup.tabId, this.pendingPopup.generation)
     this.warmUnvisitedBackgroundTabs()
   }
   private waitPainted(revision: number | undefined, timeoutMs: number): Promise<void> {
@@ -1246,6 +1306,7 @@ export class KernelBrowserController {
     this.sync()
     const view = this.current
     if (!view || this.busy) return
+    this.clearPendingPopup(); this.lastPageActivation = null
     if ((view.client.localDaemonProtocolVersion ?? 0) < browserHeaderMinimumProtocol) {
       this.error = "Update the connected machine to use browser history (protocol 577)."; this.publish(); return
     }
@@ -1294,6 +1355,7 @@ export class KernelBrowserController {
     } finally { this.closing.delete(tabId); this.publish() }
   }
   private async run(op: "open" | "navigate" | "close", url?: string, tabId?: string, activate = false): Promise<void> {
+    this.clearPendingPopup(); this.lastPageActivation = null
     this.historyAttempt++
     this.sync()
     // Navigations and closes may wait for a pending open/close instead of dropping silently.

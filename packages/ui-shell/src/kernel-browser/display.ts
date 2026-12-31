@@ -323,8 +323,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
  }
 }
 
-// A blank native frame: undrawn (transparent), or a flat near-white or flat near-black interior in a 64x40 downscale
-// (outer window-colour bands are ignored; top/bottom bars inside y=10%..90% still mark the frame painted).
+// A blank native frame: undrawn (transparent), or a flat near-white centre in a 64x40 downscale (the capture's window-colour bands are ignored).
 // `draw` paints the presented picture at the canvas's size: video frames live in the display sink, not on `canvas`, which
 // carries only repair overlays (judging the canvas held every preview until its first exact repair).
 export function canvasIsBlank(canvas: HTMLCanvasElement, draw: (context: CanvasRenderingContext2D) => void): boolean {
@@ -341,8 +340,8 @@ export function canvasIsBlank(canvas: HTMLCanvasElement, draw: (context: CanvasR
  context.setTransform(1,0,0,1,0,0)
  context.clearRect(0,0,64,40)
  context.scale(64/canvas.width,40/canvas.height);draw(context)
- const data=context.getImageData(8,4,48,32).data
+ const data=context.getImageData(8,10,48,20).data
  let low=255,high=0,alpha=0
  for(let i=0;i<data.length;i+=4){alpha=Math.max(alpha,data[i+3]!);for(let c=0;c<3;c++){const v=data[i+c]!;if(v<low)low=v;if(v>high)high=v}}
- return alpha===0||(high-low<=12&&(low>=240||high<=36))
+ return alpha===0||low>=240&&high-low<=12
 }
