@@ -3,11 +3,11 @@
 import { useEffect, useRef, useState } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import { reportUiError } from "../ui-error.js"
+import { usePanelVisibility } from "../panel-visibility.js"
 import { pollDone, pollWhileVisible } from "../visible-poll.js"
 
 const DOWNLOADING_POLL_MS = 500
-const RETRY_FLOOR_MS = 5_000
-const IDLE_POLL_MS = 60_000
+const IDLE_POLL_MS = 1_000
 
 type SpeechStatusShape = {
   readonly model?: { readonly state: string }
@@ -17,9 +17,9 @@ type SpeechStatusShape = {
 const isDownloading = (status: SpeechStatusShape): boolean =>
   status.model?.state === "downloading" || status.better?.model?.state === "downloading"
 
-// Neither speech service has a settings feed. Keep fast 500 ms polling only while a speech model
-// is downloading; otherwise calm idle checks to 60 s (matching other Settings rows) while user
-// changes refresh immediately via `refresh()`.
+// Neither speech service has a settings feed. Keep the selected machine current at main's
+// cadence (500 ms while a speech model downloads, 1 s otherwise) while the panel is visible,
+// and stop polling whenever the panel or page is not seen.
 export function useSpeechStatus<T extends SpeechStatusShape>(
   source: { status(kernelId: KernelId): Promise<T> },
   kernelId: KernelId,
@@ -29,10 +29,11 @@ export function useSpeechStatus<T extends SpeechStatusShape>(
   const [unreadable, setUnreadable] = useState(false)
   const [revision, setRevision] = useState(0)
   const generation = useRef(0)
+  const visibility = usePanelVisibility()
 
   useEffect(() => {
     const current = ++generation.current
-    let intervalMs = RETRY_FLOOR_MS
+    let intervalMs = IDLE_POLL_MS
     const stop = pollWhileVisible(async () => {
       if (current !== generation.current) return pollDone
       try {
@@ -43,14 +44,14 @@ export function useSpeechStatus<T extends SpeechStatusShape>(
         setUnreadable(false)
       } catch (error) {
         if (current !== generation.current) return pollDone
-        intervalMs = RETRY_FLOOR_MS
+        intervalMs = IDLE_POLL_MS
         reportUiError(operation, error)
         setUnreadable(true)
         throw error
       }
-    }, { get intervalMs() { return intervalMs } })
+    }, { get intervalMs() { return intervalMs }, visibility })
     return () => { ++generation.current; stop() }
-  }, [source, kernelId, operation, revision])
+  }, [source, kernelId, operation, revision, visibility])
 
   // Invalidate outstanding reads synchronously, before React paints a choice.
   const pause = () => { ++generation.current }
