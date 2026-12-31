@@ -100,6 +100,7 @@ const VaultKernelView = memo(function VaultKernelView({ vaults, kernel, kernels,
       <button type="button" className="button-secondary" onClick={() => { void model.cancelCopyUnlock(request.interactionId).then(result => { if (!result.ok) setNotice(result.message) }) }}>Cancel</button>
     </div>)}
     {locked === null || (locked === false && !inventory.received) ? <LoadingMark data-vault-window />
+      : locked && popup ? <div className="vault-placeholder" data-vault-window />
       : locked && awaitingPassphrase ? <PlaceholderView icon="vault" title={title} line="No Vault yet" className="vault-placeholder" data-vault-window onClick={ask}><button type="button" className="button-inverted vault-unlock-button" onClick={ask}>Create Vault</button></PlaceholderView>
       : locked ? <PlaceholderView icon="vault" title={title} line="Locked" className="vault-placeholder" data-vault-window onClick={ask}><p className="vault-locked-line">Unlocking lets your agents use your saved secrets for as long as you choose.</p><button type="button" className="button-inverted vault-unlock-button" onClick={ask}>Unlock</button></PlaceholderView>
       : <div className="vault-design" data-vault-window aria-label={title}>
