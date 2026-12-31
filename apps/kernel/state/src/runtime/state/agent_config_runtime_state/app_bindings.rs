@@ -349,23 +349,7 @@ impl KernelRuntimeState {
     /// the provider's catalog, which lists under the usual admission rules.
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     pub fn refresh_started_app_catalogs(&self) {
-        let mut agent_ids: std::collections::BTreeSet<String> = self
-            .app_control()
-            .take_started_app_refreshes()
-            .into_iter()
-            .collect();
-        let owners = self.app_control().take_started_app_owners();
-        if !owners.is_empty() {
-            for agent in self.owned.agent_store.list_agents() {
-                if owners.iter().any(|owner| {
-                    self.acts_for_owner(agent.session_id(), owner, agent.owner_user_id())
-                }) && self.assistant_uses_person_apps(&agent)
-                {
-                    agent_ids.insert(agent.id().to_owned());
-                }
-            }
-        }
-        for agent_id in agent_ids {
+        for agent_id in self.app_control().take_started_app_refreshes() {
             let Ok(agent) = self.owned.agent_store.get_agent(&agent_id) else {
                 continue;
             };
@@ -418,8 +402,7 @@ impl KernelRuntimeState {
             .forget_installation(owner, installation);
         for agent in self.owned.agent_store.list_agents() {
             if !self.acts_for_owner(agent.session_id(), owner, agent.owner_user_id())
-                || !(agent.has_extension_grant(ExtensionKind::App, installation)
-                    || self.assistant_uses_person_apps(&agent))
+                || !agent.has_extension_grant(ExtensionKind::App, installation)
             {
                 continue;
             }

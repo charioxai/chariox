@@ -152,7 +152,7 @@ impl AppControlService {
             if self.has_active_apps_for_agent_with_installed(agent, include_installed) {
                 return Err(crate::runtime::app_worker::AppWorkerError::Busy.into());
             }
-            self.note_listing_with_installed(agent, &BTreeSet::new(), include_installed);
+            self.note_listing(agent, &BTreeSet::new());
             return Ok(Vec::new());
         };
         self.app_extension_listing_admitted_with_installed(
@@ -184,7 +184,7 @@ impl AppControlService {
     ) -> Result<Vec<RemoteExtensionTool>, AppToolsError> {
         let apps = self.accessible_installations(agent, include_installed)?;
         let (mut tools, listed) = self.project_for_agent(agent, &apps, occupied)?;
-        self.note_listing_for_apps(agent, &apps, &listed);
+        self.note_listing(agent, &listed);
         let off = self.turned_off(agent, &listed);
         tools.retain(|tool| !off.iter().any(|app| app.tools.contains(&tool.tool_name)));
         Ok(tools)
@@ -389,34 +389,20 @@ impl AppControlService {
 
     /// A listing showed the agent the bound Apps in `listed`: the others are
     /// remembered, so the agent's catalog is refreshed once one starts; a
-    /// listed App needs no refresh.
+    /// listed App needs no refresh. Only explicit `ExtensionKind::App` grants
+    /// participate; local Assistants discover installed Apps live via
+    /// `chariox.tools.find` without provider restarts.
     pub fn note_listing(&self, agent: &AgentInstance, listed: &BTreeSet<String>) {
-        self.note_listing_with_installed(agent, listed, false);
-    }
-
-    pub fn note_listing_with_installed(
-        &self,
-        agent: &AgentInstance,
-        listed: &BTreeSet<String>,
-        include_installed: bool,
-    ) {
-        let apps = self.accessible_installations_or_grants(agent, include_installed);
-        self.note_listing_for_apps(agent, &apps, listed);
-    }
-
-    fn note_listing_for_apps(
-        &self,
-        agent: &AgentInstance,
-        apps: &BTreeSet<String>,
-        listed: &BTreeSet<String>,
-    ) {
-        for installation in apps {
-            if listed.contains(installation) {
+        for grant in agent.extension_grants() {
+            if grant.kind != ExtensionKind::App {
+                continue;
+            }
+            if listed.contains(&grant.name) {
                 self.workers
-                    .forget_unlisted(agent.owner_user_id(), installation, agent.id());
+                    .forget_unlisted(agent.owner_user_id(), &grant.name, agent.id());
             } else {
                 self.workers
-                    .note_unlisted(agent.owner_user_id(), installation, agent.id());
+                    .note_unlisted(agent.owner_user_id(), &grant.name, agent.id());
             }
         }
     }
@@ -449,11 +435,6 @@ impl AppControlService {
         self.workers.take_due()
     }
 
-    /// Owners for whom a non-dormant App started (so only their eligible assistants refresh).
-    pub fn take_started_app_owners(&self) -> Vec<String> {
-        self.workers.take_due_owners()
-    }
-
     /// Notified when an App starts that an agent's listing left out.
     pub fn started_app_refreshes_signal(&self) -> std::sync::Arc<tokio::sync::Notify> {
         self.workers.due_signal()
@@ -465,15 +446,7 @@ impl AppControlService {
     /// user stop, a failed generation or a revoked publisher keeps it unlisted.
     /// The caller holds an App admission slot.
     pub fn seed_bound_dormant(&self, agent: &AgentInstance) {
-        self.seed_bound_dormant_with_installed(agent, false);
-    }
-
-    pub fn seed_bound_dormant_with_installed(
-        &self,
-        agent: &AgentInstance,
-        include_installed: bool,
-    ) {
-        let apps = self.accessible_installations_or_grants(agent, include_installed);
+        let apps = Self::explicit_app_grants(agent);
         self.seed_dormant_for_apps(agent.owner_user_id(), &apps);
     }
 

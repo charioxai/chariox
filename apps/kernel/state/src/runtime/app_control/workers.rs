@@ -41,7 +41,6 @@ struct Unlisted {
     by_app: BTreeMap<Key, BTreeSet<String>>,
     len: usize,
     due: BTreeSet<String>,
-    due_owners: BTreeSet<String>,
 }
 
 impl ActiveWorkers {
@@ -87,26 +86,18 @@ impl ActiveWorkers {
             unlisted.len -= 1;
         }
     }
-    /// The App runs now: agents whose listing left it out are due a refresh; if it was not
-    /// already listed via a dormant catalog, the owner's eligible assistants are due one too.
-    fn started(&self, key: &Key, was_dormant: bool) {
+    /// The App runs now: agents whose listing left it out are due a refresh.
+    fn started(&self, key: &Key) {
         let Ok(mut unlisted) = self.2.lock() else {
             return;
         };
-        let mut notify = false;
-        if let Some(agents) = unlisted.by_app.remove(key) {
-            unlisted.len -= agents.len();
-            unlisted.due.extend(agents);
-            notify = true;
-        }
-        if !was_dormant {
-            unlisted.due_owners.insert(key.0.clone());
-            notify = true;
-        }
+        let Some(agents) = unlisted.by_app.remove(key) else {
+            return;
+        };
+        unlisted.len -= agents.len();
+        unlisted.due.extend(agents);
         drop(unlisted);
-        if notify {
-            self.3.notify_one();
-        }
+        self.3.notify_one();
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_unlisted(&self, owner: &str, installation: &str, agent: &str) -> bool {
@@ -121,16 +112,6 @@ impl ActiveWorkers {
         self.2.lock().map_or_else(
             |_| Vec::new(),
             |mut unlisted| std::mem::take(&mut unlisted.due).into_iter().collect(),
-        )
-    }
-    pub fn take_due_owners(&self) -> Vec<String> {
-        self.2.lock().map_or_else(
-            |_| Vec::new(),
-            |mut unlisted| {
-                std::mem::take(&mut unlisted.due_owners)
-                    .into_iter()
-                    .collect()
-            },
         )
     }
     pub fn due_signal(&self) -> Arc<tokio::sync::Notify> {
@@ -362,13 +343,10 @@ impl AppWorkerPublisher {
         }
         workers.insert(key.clone(), worker);
         drop(workers);
-        let was_dormant = self
-            .workers
-            .1
-            .lock()
-            .ok()
-            .is_some_and(|mut dormant| dormant.remove(&key).is_some());
-        self.workers.started(&key, was_dormant);
+        if let Ok(mut dormant) = self.workers.1.lock() {
+            dormant.remove(&key);
+        }
+        self.workers.started(&key);
         self.event_pump.wake();
         Ok(())
     }

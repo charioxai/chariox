@@ -82,10 +82,10 @@ impl KernelRuntimeState {
             return;
         };
         let control = self.app_control().clone();
-        let include_installed = self.assistant_uses_person_apps(&agent);
         // Listed without any App: one that cannot start yet is refreshed
-        // when it starts.
-        control.note_listing_with_installed(&agent, &BTreeSet::new(), include_installed);
+        // when it starts (explicit grants only; local Assistants discover
+        // installed Apps live on demand without restarting their provider).
+        control.note_listing(&agent, &BTreeSet::new());
         if !control.begin_catalog_refresh(agent.id()) {
             return;
         }
@@ -102,13 +102,8 @@ impl KernelRuntimeState {
                             .agent_store
                             .get_agent(&agent)
                             .is_ok_and(|agent| {
-                                let include_installed = state.assistant_uses_person_apps(&agent);
-                                control
-                                    .seed_bound_dormant_with_installed(&agent, include_installed);
-                                control.has_active_apps_for_agent_with_installed(
-                                    &agent,
-                                    include_installed,
-                                )
+                                control.seed_bound_dormant(&agent);
+                                control.has_active_apps_for_agent(&agent)
                             })
                     })
                     .await

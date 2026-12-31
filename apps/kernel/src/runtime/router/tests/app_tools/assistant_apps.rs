@@ -1151,3 +1151,557 @@ fn row_3147_concurrent_assistant_app_tool_and_room_focus_does_not_deadlock() {
         .unwrap()
         .expect("concurrent focus_agent loop must succeed");
 }
+
+fn stub_opencode_run(
+    run_id: &str,
+    session_id: &str,
+    agent_id: &str,
+    runtime_mcp_url: String,
+    token: &str,
+) -> crate::provider::RuntimeProviderRun {
+    let launch_req = LaunchProviderRequest::new(
+        session_id,
+        "opencode",
+        "opencode",
+        "default",
+        "standin-model",
+    )
+    .with_agent_id(agent_id)
+    .with_owner_user_id(OWNER)
+    .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+        runtime_mcp_url,
+        token.to_owned(),
+    ));
+    crate::provider::RuntimeProviderRun::new(
+        run_id,
+        &launch_req,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: format!("opencode-{run_id}"),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: Default::default(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    )
+}
+
+fn start_fixture_tool_app(
+    runtime: &tokio::runtime::Runtime,
+    router: &CommandRouter,
+    store: &crate::durable_state::DurableKernelStateStore,
+) -> (
+    crate::runtime::app_worker::AppWorkerOwner,
+    tokio::sync::mpsc::Receiver<chariox_app_runtime::worker_peer::ControlEvent>,
+    Fixture,
+    chariox_app_runtime::worker_process::test_fixture::Observation,
+    String,
+) {
+    let catalog = crate::durable_state::app_state::fixture_tool_catalog(store);
+    let tool_name = catalog.app_catalog().tools().next().unwrap().name.clone();
+    let fixture = Fixture::compile().unwrap();
+    let (bytes, publisher) = crate::durable_state::app_state::fixture_tool_package();
+    let package = verify(
+        &bytes,
+        &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
+    )
+    .unwrap();
+    chariox_app_runtime::release_store::ReleaseStore::open_or_create(store.path())
+        .unwrap()
+        .stage(
+            &package,
+            &bytes,
+            chariox_app_runtime::release_store::StageBudget {
+                max_stage_bytes: 1024 * 1024,
+                reserved_bytes: 1024 * 1024,
+                host_reserve_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap();
+    let (process, observed) = fixture.spawn_blocking(Mode::ToolEcho, &package).unwrap();
+    let (starting, control) = crate::runtime::app_worker::AppWorkerOwner::start_blocking(
+        process,
+        &package,
+        catalog,
+        Arc::new(RejectBroker),
+        PeerLimits::default(),
+        runtime.handle().clone(),
+    )
+    .unwrap();
+    let mut registered = starting
+        .await_registered_blocking(std::time::Duration::from_secs(3))
+        .unwrap();
+    let proof = store
+        .confirm_app_activation(
+            OWNER,
+            registered.catalog().clone(),
+            registered.take_activation_budget().unwrap(),
+        )
+        .unwrap();
+    let (owner, handle) = registered.activate_blocking(proof).unwrap();
+    router
+        .runtime_state
+        .app_control()
+        .publish_app_worker(OWNER, handle)
+        .unwrap();
+    (owner, control, fixture, observed, tool_name)
+}
+
+async fn mcp_rpc(
+    router: Arc<CommandRouter>,
+    auth_token: &str,
+    payload: serde_json::Value,
+) -> serde_json::Value {
+    use http_body_util::BodyExt;
+    let response = crate::transport::mcp_server::handle_json_rpc_value(router, auth_token, payload)
+        .await
+        .expect("MCP JSON-RPC call should succeed");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).expect("MCP JSON-RPC response must be JSON")
+}
+
+/// Row 3147 Case 5 (1): a question whose Assistant provider run is just starting while an App is
+/// installed and started must NOT terminate/reload the starting run, and the question completes once.
+#[test]
+fn row_3147_case5_starting_question_survives_app_install_and_answers_once() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "chariox-r3147-case5-start-{:016x}",
+        rand::random::<u64>()
+    )));
+    std::fs::create_dir(&scratch.0).unwrap();
+    let (router, app_state, store, session_id, assistant_id, attachment_id, run_id) = {
+        let _entered = runtime.enter();
+        let root = scratch.0.canonicalize().unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.signed_out_owner_user_id = Some(OWNER.into());
+        config.user_config.state.path = Some(root.join("state.db").to_string_lossy().into());
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let store = app.durable_state_store();
+        let mut session_req =
+            CreateSessionRequest::new(root.to_string_lossy(), root.to_string_lossy())
+                .with_hidden(true)
+                .with_owner_user_id(OWNER);
+        session_req.assistant = Some(SessionAssistant::new("Assistant".into()));
+        let session = app.sessions_mut().create_session(session_req).unwrap();
+        let assistant = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "opencode")
+                    .with_owner_user_id(OWNER)
+                    .with_permission_level_override(crate::provider::AgentPermissionLevel::Yolo),
+            )
+            .unwrap();
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "owner-client",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        let token = format!("r3147-case5-start-{:016x}", rand::random::<u64>());
+        let run = stub_opencode_run(
+            "run-r3147-case5-starting",
+            session.id(),
+            assistant.id(),
+            app.config().runtime_mcp_url(),
+            &token,
+        );
+        assert_eq!(run.state(), crate::provider::ProviderRunState::Starting);
+        let run_id = run.id().to_owned();
+        app.providers_mut().insert_run_for_test(run.clone());
+        app.update_provider_run_projection(run);
+        app.sessions_mut()
+            .set_active_provider_run(session.id(), Some(run_id.clone()))
+            .unwrap();
+        let session_id = session.id().to_owned();
+        let assistant_id = assistant.id().to_owned();
+        let attachment_id = attachment.id().to_owned();
+        let app_state = Arc::new(Mutex::new(app));
+        let router = Arc::new(CommandRouter::with_interactive_capacity(
+            app_state.clone(),
+            4,
+        ));
+        (
+            router,
+            app_state,
+            store,
+            session_id,
+            assistant_id,
+            attachment_id,
+            run_id,
+        )
+    };
+
+    let changes = router.runtime_mcp_catalog_changes();
+    let watch = changes.subscribe(&run_id).unwrap();
+    let before = watch.current().desired;
+
+    // Install and start an App while the Assistant's provider run is still Starting.
+    let (owner, _control, _fixture, _observed, _tool_name) =
+        start_fixture_tool_app(&runtime, &router, &store);
+    runtime.block_on(async {
+        router.runtime_state.refresh_started_app_catalogs();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    });
+
+    let after_run = router
+        .runtime_state
+        .owned
+        .provider_store
+        .get_run(&run_id)
+        .expect("starting Assistant run must remain present");
+    assert_eq!(
+        after_run.state(),
+        crate::provider::ProviderRunState::Starting,
+        "App install/start must NOT terminate or reload a Starting Assistant provider run"
+    );
+    assert_eq!(
+        watch.current().desired,
+        before,
+        "implicit installed App must not trigger Assistant provider catalog reload"
+    );
+
+    // The starting run finishes startup, accepts the prompt, and answers once cleanly.
+    {
+        let mut app = runtime.block_on(app_state.lock());
+        let mut running = app.providers().get_run(&run_id).unwrap();
+        running.mark_running();
+        app.providers_mut().insert_run_for_test(running.clone());
+        app.update_provider_run_projection(running);
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+            .submit_prompt(
+                &session_id,
+                &attachment_id,
+                Some(&assistant_id),
+                "answer once while app installs",
+                Vec::new(),
+            )
+            .unwrap()
+        else {
+            panic!("question must start cleanly on the surviving provider run");
+        };
+        app.mark_active_prompt_delivery(
+            &session_id,
+            &assistant_id,
+            prompt.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(run_id.clone()),
+            None,
+        )
+        .unwrap();
+        let completed = app
+            .complete_active_prompt(&session_id, &assistant_id, Some(&run_id))
+            .expect("question must complete once on the original run");
+        assert_eq!(completed.completed.id(), prompt.id());
+        assert!(
+            completed.started_next.is_none(),
+            "question must be answered once with no duplicate follow-up prompt"
+        );
+    }
+
+    owner.shutdown_blocking();
+}
+
+/// Row 3147 Case 5 (2 & 3): an App installed while the Assistant is at rest is found at the next
+/// question via `chariox.tools.find` without restarting the Assistant, and a removed App is gone
+/// at the next question without restarting the Assistant; agents with an explicit App grant keep
+/// main's catalog refresh behavior.
+#[test]
+fn row_3147_case5_installed_at_rest_found_and_removed_gone_without_restart() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "chariox-r3147-case5-rest-{:016x}",
+        rand::random::<u64>()
+    )));
+    std::fs::create_dir(&scratch.0).unwrap();
+    let (
+        router,
+        store,
+        assistant_session_id,
+        assistant_id,
+        assistant_run_id,
+        assistant_token,
+        explicit_run_id,
+    ) = {
+        let _entered = runtime.enter();
+        let root = scratch.0.canonicalize().unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.signed_out_owner_user_id = Some(OWNER.into());
+        config.user_config.state.path = Some(root.join("state.db").to_string_lossy().into());
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let store = app.durable_state_store();
+
+        // 1. Assistant at rest (`ProviderRunState::Running`, no active prompt) with no App installed yet.
+        let mut session_req =
+            CreateSessionRequest::new(root.to_string_lossy(), root.to_string_lossy())
+                .with_hidden(true)
+                .with_owner_user_id(OWNER);
+        session_req.assistant = Some(SessionAssistant::new("Assistant".into()));
+        let assistant_session = app.sessions_mut().create_session(session_req).unwrap();
+        let assistant = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(assistant_session.id(), "opencode")
+                    .with_owner_user_id(OWNER)
+                    .with_permission_level_override(crate::provider::AgentPermissionLevel::Yolo),
+            )
+            .unwrap();
+        let assistant_token = format!("r3147-case5-rest-{:016x}", rand::random::<u64>());
+        let mut assistant_run = stub_opencode_run(
+            "run-r3147-case5-rest",
+            assistant_session.id(),
+            assistant.id(),
+            app.config().runtime_mcp_url(),
+            &assistant_token,
+        );
+        assistant_run.mark_running();
+        let assistant_run_id = assistant_run.id().to_owned();
+        app.providers_mut()
+            .insert_run_for_test(assistant_run.clone());
+        app.update_provider_run_projection(assistant_run);
+        app.sessions_mut()
+            .set_active_provider_run(assistant_session.id(), Some(assistant_run_id.clone()))
+            .unwrap();
+
+        // 2. Ordinary Room agent WITH an explicit App grant (`installed`), to prove main behavior holds.
+        let room = app
+            .sessions_mut()
+            .create_session(
+                CreateSessionRequest::new(root.to_string_lossy(), root.to_string_lossy())
+                    .with_owner_user_id(OWNER),
+            )
+            .unwrap();
+        let explicit_agent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(room.id(), "dev-stub")
+                    .with_owner_user_id(OWNER)
+                    .with_permission_level_override(crate::provider::AgentPermissionLevel::Yolo),
+            )
+            .unwrap();
+        app.agents()
+            .grant_extension(
+                explicit_agent.id(),
+                crate::extension::ExtensionGrant::app("installed"),
+            )
+            .unwrap();
+        let explicit_run = launch_test_provider(
+            &mut app,
+            room.id(),
+            explicit_agent.id(),
+            "dev-stub",
+            "dev-stub",
+            "explicit-grant-agent",
+        );
+        let explicit_run_id = explicit_run.id().to_owned();
+        let assistant_session_id = assistant_session.id().to_owned();
+        let assistant_id = assistant.id().to_owned();
+        let app_state = Arc::new(Mutex::new(app));
+        let router = Arc::new(CommandRouter::with_interactive_capacity(app_state, 4));
+        // Mark the explicit-grant agent as having listed before `installed` started (as on main).
+        let granted_agent = router
+            .runtime_state
+            .owned
+            .agent_store
+            .get_agent(explicit_agent.id())
+            .unwrap();
+        router
+            .runtime_state
+            .app_control()
+            .note_unlisted_binding(&granted_agent, "installed");
+        (
+            router,
+            store,
+            assistant_session_id,
+            assistant_id,
+            assistant_run_id,
+            assistant_token,
+            explicit_run_id,
+        )
+    };
+
+    let changes = router.runtime_mcp_catalog_changes();
+    let assistant_watch = changes.subscribe(&assistant_run_id).unwrap();
+    let explicit_watch = changes.subscribe(&explicit_run_id).unwrap();
+    let assistant_before = assistant_watch.current().desired;
+    let explicit_before = explicit_watch.current().desired;
+
+    // Before install: `chariox.tools.find` finds no App echo tool.
+    let find_before = runtime.block_on(mcp_rpc(
+        router.clone(),
+        &assistant_token,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "chariox.tools.find",
+                "arguments": { "query": "echo" }
+            }
+        }),
+    ));
+    assert!(
+        !find_before.to_string().contains("echo"),
+        "before install, no App echo tool should appear: {find_before}"
+    );
+
+    // Install and start the App while the Assistant is at rest.
+    let (owner, _control, _fixture, _observed, tool_name) =
+        start_fixture_tool_app(&runtime, &router, &store);
+    runtime.block_on(async {
+        router.runtime_state.refresh_started_app_catalogs();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while explicit_watch.current().desired == explicit_before {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("explicit-grant Room agent must still refresh on App start as on main");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    });
+
+    // Assistant must NOT have restarted or bumped its provider reload watch.
+    let run_after_install = router
+        .runtime_state
+        .owned
+        .provider_store
+        .get_run_for_agent(&assistant_session_id, &assistant_id)
+        .expect("Assistant run must stay active without restart");
+    assert_eq!(
+        run_after_install.id(),
+        assistant_run_id,
+        "App install at rest must NOT restart the Assistant provider run"
+    );
+    assert_eq!(
+        run_after_install.state(),
+        crate::provider::ProviderRunState::Running,
+        "Assistant run must remain Running after App install at rest"
+    );
+    assert_eq!(
+        assistant_watch.current().desired,
+        assistant_before,
+        "App install at rest must not trigger Assistant provider catalog reload"
+    );
+
+    // Next question on the SAME run finds the newly installed App live via `chariox.tools.find`
+    // and can invoke it immediately.
+    let find_after_install = runtime.block_on(mcp_rpc(
+        router.clone(),
+        &assistant_token,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "chariox.tools.find",
+                "arguments": { "query": "echo" }
+            }
+        }),
+    ));
+    assert!(
+        find_after_install.to_string().contains(&tool_name),
+        "App installed at rest must be found live via chariox.tools.find without restart: {find_after_install}"
+    );
+    let call_ok = runtime
+        .block_on(router.dispatch_authenticated_runtime_tool_call(
+            &assistant_token,
+            &tool_name,
+            serde_json::json!({"text": "found-at-rest"}),
+        ))
+        .expect("Assistant must invoke App installed at rest without restart");
+    assert!(call_ok.ok);
+
+    // Now remove the App while the Assistant is at rest.
+    owner.shutdown_blocking();
+    let current = store.get_app_installation(OWNER, "installed").unwrap();
+    store
+        .mutate_app_installation(
+            OWNER,
+            crate::durable_state::apps::AppRegistryMutation::Uninstall {
+                installation_id: "installed".into(),
+                expected_generation: current.generation,
+                now_ms: 1,
+            },
+        )
+        .unwrap();
+    runtime.block_on(
+        router
+            .runtime_state
+            .refresh_uninstalled_app_bindings(OWNER, "installed"),
+    );
+
+    // Assistant must STILL be the exact same Running provider run (no restart on uninstall).
+    let run_after_remove = router
+        .runtime_state
+        .owned
+        .provider_store
+        .get_run_for_agent(&assistant_session_id, &assistant_id)
+        .expect("Assistant run must stay active after App removal");
+    assert_eq!(
+        run_after_remove.id(),
+        assistant_run_id,
+        "App removal at rest must NOT restart the Assistant provider run"
+    );
+    assert_eq!(
+        run_after_remove.state(),
+        crate::provider::ProviderRunState::Running,
+        "Assistant run must remain Running after App removal"
+    );
+    assert_eq!(
+        assistant_watch.current().desired,
+        assistant_before,
+        "App removal at rest must not trigger Assistant provider catalog reload"
+    );
+
+    // Next question on the SAME run sees the removed App is gone from tools/list, tools.find, and dispatch.
+    let tools_after_remove = runtime.block_on(mcp_rpc(
+        router.clone(),
+        &assistant_token,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list",
+            "params": {}
+        }),
+    ));
+    assert!(
+        !tools_after_remove.to_string().contains(&tool_name),
+        "removed App tool must disappear from tools/list without restart: {tools_after_remove}"
+    );
+    let find_after_remove = runtime.block_on(mcp_rpc(
+        router.clone(),
+        &assistant_token,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "chariox.tools.find",
+                "arguments": { "query": "echo" }
+            }
+        }),
+    ));
+    assert!(
+        !find_after_remove.to_string().contains(&tool_name),
+        "removed App tool must disappear from chariox.tools.find without restart: {find_after_remove}"
+    );
+    assert!(
+        runtime
+            .block_on(router.dispatch_authenticated_runtime_tool_call(
+                &assistant_token,
+                &tool_name,
+                serde_json::json!({"text": "after-remove"}),
+            ))
+            .is_err(),
+        "removed App tool call must be refused"
+    );
+}
