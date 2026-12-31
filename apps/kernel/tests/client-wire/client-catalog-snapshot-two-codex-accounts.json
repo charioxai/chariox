@@ -777,7 +777,7 @@
               "value": "terminal"
             },
             {
-              "label": "Claude sign-in for other machines (setup token)",
+              "label": "Sign in for other machines",
               "only_when_preferred": true,
               "value": "setup_token"
             }
