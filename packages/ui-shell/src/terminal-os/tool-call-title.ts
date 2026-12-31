@@ -20,17 +20,30 @@ const clip = (value: string, max = 80) => { const line = value.replace(WHITESPAC
  * What the call did, in words. A shell call the provider gave no description is titled by its command line (the stored text the
  * opened call shows), as "Ran npm test".
  */
-export function toolCallTitle(display: ToolDisplay, raw: Record<string, unknown>): string {
-  return raw.tool === "chariox.wait" ? waitTitle(raw) : shellCallTitle(display, raw, commandTitle(raw))
+export function toolCallTitle(display: ToolDisplay, raw: Record<string, unknown>, wait: WaitEnding = waitEnding(raw, "running")): string {
+  return raw.tool === "chariox.wait" ? waitTitle(raw, wait) : shellCallTitle(display, raw, commandTitle(raw))
+}
+
+/** How an agent's wait ended: `null` while it lasts, `broken` when nothing it waited for came (it was stopped, or what it waited on was lost). */
+export type WaitEnding = "normal" | "broken" | null
+
+const BROKEN_WAIT = new Set(["cancelled", "source_lost", "connection_lost", "machine_removed"])
+
+/** The kernel stores every ended wait as completed and names its ending in `woken_by`; a record without one tells it by its status alone. */
+export function waitEnding(raw: Record<string, unknown>, status: "running" | "failed" | "stopped" | "done"): WaitEnding {
+  const by = text(record(raw.woken_by)?.kind)
+  if (by) return BROKEN_WAIT.has(by) ? "broken" : "normal"
+  if (status === "failed" || status === "stopped") return "broken"
+  return status === "done" || typeof raw.finished_at_ms === "number" ? "normal" : null
 }
 
 /** The kernel's row for an agent's wait: what would wake it while it lasts (the row words that from the kernel's list of its events); how long it lasted and what ended it once the agent woke. The agent's own words about it are not shown. */
-function waitTitle(raw: Record<string, unknown>): string {
-  if (typeof raw.finished_at_ms !== "number") return "Waiting"
-  const seconds = typeof raw.started_at_ms === "number" ? Math.max(0, Math.round((raw.finished_at_ms - raw.started_at_ms) / 1000)) : undefined
+function waitTitle(raw: Record<string, unknown>, ending: WaitEnding): string {
+  if (ending === null) return "Waiting"
+  const seconds = typeof raw.started_at_ms === "number" && typeof raw.finished_at_ms === "number" ? Math.max(0, Math.round((raw.finished_at_ms - raw.started_at_ms) / 1000)) : undefined
   const waited = seconds === undefined ? "" : seconds < 60 ? ` ${seconds} s` : ` ${Math.floor(seconds / 60)} min ${seconds % 60} s`
   const woken = record(raw.woken_by)
-  const by = text(woken?.kind)
+  const by = text(woken?.kind) ?? (raw.status === "cancelled" || raw.status === "canceled" ? "cancelled" : undefined)
   const label = text(woken?.label)
   // Its deadline ended it: its own, or the kernel's default wait timeout.
   if (by === "deadline_reached") return `Timed out after${waited}`

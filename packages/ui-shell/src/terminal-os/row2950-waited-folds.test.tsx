@@ -109,29 +109,28 @@ test("row 2950: finished wait ('Waited 14 min 58 s · woken by its source event'
   assert.equal(doc.querySelector('[data-action="cancel-wait"]'), null, "finished wait inside opened group has no remove button")
 })
 
-test("row 2950: every finished wait ending (timer, message, sub-agent, timed out, cancelled, machine removed, connection lost, source ended) folds cleanly without error styling", async t => {
+const waitTurn = (turnId: string, texts: readonly string[], lifecycle = "completed") => ({
+  turn_id: turnId,
+  lifecycle,
+  started_at_ms: 1_000_000,
+  ...lifecycle === "completed" ? { completed_at_ms: 1_900_000 } : {},
+  user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Watch the build" } },
+  entries: texts.map((text, index) => toolEntry(index + 2, text)),
+} as unknown as SessionHistoryOutlineTurn)
+
+test("row 2950: every wait that ended normally (its source, a message, a sub-agent, timed out) folds cleanly without error styling", async t => {
   const { doc, root } = setupDom(t)
   const session = makeSession()
   const endings: readonly { readonly kind: string; readonly status: string; readonly expectedTitle: RegExp }[] = [
     { kind: "source_completed", status: "completed", expectedTitle: /Waited 14 min 58 s · woken by its source ending/ },
     { kind: "message", status: "completed", expectedTitle: /Waited 14 min 58 s · woken by a message/ },
     { kind: "child_finished", status: "completed", expectedTitle: /Waited 14 min 58 s · woken by a sub-agent finishing/ },
+    { kind: "deadline_reached", status: "completed", expectedTitle: /Timed out after 14 min 58 s/ },
     { kind: "deadline_reached", status: "failed", expectedTitle: /Timed out after 14 min 58 s/ },
-    { kind: "cancelled", status: "cancelled", expectedTitle: /Waited 14 min 58 s · cancelled/ },
-    { kind: "machine_removed", status: "error", expectedTitle: /Waited 14 min 58 s · machine removed/ },
-    { kind: "connection_lost", status: "failed", expectedTitle: /Waited 14 min 58 s · connection lost/ },
-    { kind: "source_lost", status: "error", expectedTitle: /Waited 14 min 58 s · wait ended/ },
   ]
 
   for (const [idx, ending] of endings.entries()) {
-    const transcript = makeTranscript([{
-      turn_id: `turn-end-${idx}`,
-      lifecycle: "completed",
-      started_at_ms: 1_000_000,
-      completed_at_ms: 1_900_000,
-      user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: `Run ${ending.kind}` } },
-      entries: [toolEntry(2, waitRecord({ id: `wait:w-${idx}:1000000`, status: ending.status, woken_by: { kind: ending.kind, source_id: `s-${idx}` } }))],
-    } as unknown as SessionHistoryOutlineTurn])
+    const transcript = makeTranscript([waitTurn(`turn-end-${idx}`, [waitRecord({ id: `wait:w-${idx}:1000000`, status: ending.status, woken_by: { kind: ending.kind, source_id: `s-${idx}` } })])])
 
     await act(async () => root.render(<RoomTranscript agentId="a1" transcript={transcript} session={session} suppressLiveWait />))
     const collapsed = doc.body.textContent ?? ""
@@ -143,6 +142,53 @@ test("row 2950: every finished wait ending (timer, message, sub-agent, timed out
     await act(async () => { toggle.click() })
     assert.match(doc.body.textContent ?? "", ending.expectedTitle, `opening ${ending.kind} shows its wait title`)
     await act(async () => { toggle.click() })
+  }
+})
+
+// The kernel stores every ended wait as "completed" and names the ending in `woken_by.kind`; an older or outside record may carry it in its status.
+for (const ending of [
+  { name: "was stopped", kind: "cancelled", status: "cancelled", state: "stopped", title: "Waited 14 min 58 s · cancelled" },
+  { name: "lost its source", kind: "source_lost", status: "error", state: "failed", title: "Waited 14 min 58 s · wait ended" },
+  { name: "lost its connection", kind: "connection_lost", status: "failed", state: "failed", title: "Waited 14 min 58 s · connection lost" },
+  { name: "lost its machine", kind: "machine_removed", status: "error", state: "failed", title: "Waited 14 min 58 s · machine removed" },
+]) test(`row 2950: a wait that ${ending.name} stays a visible row of its own`, async t => {
+  const { doc, root } = setupDom(t)
+  const session = makeSession()
+  const rows = () => [...doc.querySelectorAll<HTMLElement>(".ap-steps > .ap-step")]
+  for (const status of ["completed", ending.status]) {
+    const text = waitRecord({ status, woken_by: { kind: ending.kind, source_id: "s-1" } })
+    const draw = async (transcript: Transcript, readOnly: boolean) => { await act(async () => root.render(<RoomTranscript key={`${status}:${transcript.revision}:${readOnly}`} agentId="a1" transcript={transcript} session={session} readOnly={readOnly} suppressLiveWait />)) }
+    const stands = (where: string) => {
+      const row = rows().find(candidate => candidate.querySelector(".ap-what")?.textContent?.startsWith(ending.title))
+      assert.ok(row, `${where}, stored ${status}: the wait stands as its own row (got: ${doc.body.textContent})`)
+      assert.equal(row.querySelector(".ap-step-body"), null, `${where}, stored ${status}: the row is its title, without the stored record`)
+      const state = status === "completed" ? null : ending.state
+      assert.equal(row.classList.contains("failed"), state === "failed", `${where}, stored ${status}: red only when the record says it failed`)
+      assert.equal(row.classList.contains("live"), false, `${where}, stored ${status}: never looks like it is still running`)
+      assert.equal(row.querySelector(".sr-only")?.textContent ?? null, state && ` (${state})`, `${where}, stored ${status}: spoken state`)
+    }
+
+    await draw(makeTranscript([waitTurn("turn-alone", [text])]), false)
+    stands("alone")
+    assert.doesNotMatch(doc.body.textContent ?? "", /Called/)
+
+    // Between two calls on each side: both groups fold around it and neither counts it or turns red.
+    const call = (id: string) => JSON.stringify({ id, tool: "bash", status: "completed", title: `Ran step ${id}`, input: { command: `echo ${id}` } })
+    await draw(makeTranscript([waitTurn("turn-between", [call("a"), call("b"), text, call("c"), call("d")])]), false)
+    stands("between calls")
+    assert.equal(doc.querySelectorAll(".ap-steps > .ap-run").length, 2)
+    assert.equal(doc.querySelector(".ap-run.failed"), null)
+
+    // The last thing so far in a turn that goes on: the wait has ended all the same.
+    await draw(makeTranscript([waitTurn("turn-open", [text], "open")]), false)
+    stands("last in an open turn")
+    await draw(makeTranscript([waitTurn("turn-open-after-calls", [call("a"), call("b"), text], "open")]), false)
+    stands("last in an open turn, after calls")
+
+    // The preview of a stored call that is not loaded yet, in a sub-agent's conversation.
+    const blobTurn = { ...waitTurn("turn-blob", []), blobs: [{ blob_id: "blob-1", kind: "provider_tool", sequence_start: 2, sequence_end: 2, entry_count: 1, total_chars: text.length, timestamp_ms: 1_900_000, preview: text }] } as unknown as SessionHistoryOutlineTurn
+    await draw(makeTranscript([blobTurn]), true)
+    stands("stored preview")
   }
 })
 
@@ -284,7 +330,9 @@ test("row 2950: two waits in a row, sub-agent readOnly pane, reload mid-wait & p
 
   await act(async () => root.render(<RoomTranscript agentId="a1" transcript={mixedTranscript} session={session} readOnly suppressLiveWait />))
   const text = doc.body.textContent ?? ""
-  assert.doesNotMatch(text, /Waited /, "reloaded blob preview and legacy finished wait stay folded in sub-agent/old conversations")
+  assert.doesNotMatch(text, /Waited 12 s/, "reloaded blob preview of a finished wait stays folded in sub-agent conversations")
+  assert.match(text, /Waited · cancelled/, "an old stopped wait without its end time stays visible and never reads as still waiting")
+  assert.doesNotMatch(text, /Waiting/)
   assert.match(text, /Called 1 tool/, "reloaded blob preview folds immediately before blob loads")
   assert.match(text, /Ran npm test/, "real failed tool call stays visible")
   assert.ok(doc.querySelector(".ap-step.failed"), "real failed tool call keeps .failed class")
