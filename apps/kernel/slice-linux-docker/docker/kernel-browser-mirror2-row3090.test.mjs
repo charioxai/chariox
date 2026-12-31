@@ -606,3 +606,53 @@ test('Row 3090 (8): failed background fallback for an in-flight image must not b
   assert.equal(out2.length, 1, 'settled responseBodies image must be delivered');
   assert.equal(out2[0].key, 'r88');
 });
+
+test('Row 3090: a late fetch from the previous document cannot free a slot on the new page', async () => {
+  let finishOld, finishNew;
+  const oldBody = new Promise(resolve => { finishOld = resolve; });
+  const newBody = new Promise(resolve => { finishNew = resolve; });
+  const { mirror, stream, world } = makeMirror({ cachedImpl: url => url.endsWith('/old') ? oldBody : newBody });
+  const start = key => {
+    const entry = { key, kind: 'image', url: 'https://news.example/' + key };
+    stream.resources.set(key, entry);
+    mirror.startBackgroundCachedFetch(stream, stream.world, entry, false, 0);
+    return entry.bgFetch?.promise;
+  };
+  const old = start('old');
+  mirror.invalidate(stream);
+  stream.world = { ...world, documentId: 'doc-2' };
+  const current = Array.from({ length: 8 }, (_, i) => start('new' + i));
+  assert.ok(current.every(Boolean));
+  finishOld(PNG_1X1);
+  await old;
+  assert.equal(stream.bgFetchActive, 8);
+  assert.equal(start('extra'), undefined);
+  finishNew(PNG_1X1);
+  await Promise.all(current);
+  assert.equal(stream.bgFetchActive, 0);
+});
+
+test('Row 3090: a late failure cannot clear the replacement fetch for the same entry', async () => {
+  let finishOld, finishNew;
+  const oldBody = new Promise(resolve => { finishOld = resolve; });
+  const newBody = new Promise(resolve => { finishNew = resolve; });
+  const bodies = [oldBody, newBody];
+  const { mirror, stream, world } = makeMirror({ cachedImpl: () => bodies.shift() });
+  const entry = { key: 'r1', slot: 1, kind: 'image', url: 'https://news.example/image' };
+  stream.resources.set(entry.key, entry);
+  stream.frameSlots.set(1, { child: world });
+  mirror.startBackgroundCachedFetch(stream, world, entry, false, 0);
+  const old = entry.bgFetch;
+  const replacement = { ...world, contextId: 2 };
+  stream.frameSlots.set(1, { child: replacement });
+  mirror.startBackgroundCachedFetch(stream, replacement, entry, false, 0);
+  const current = entry.bgFetch;
+  finishOld(null);
+  await old.promise;
+  assert.equal(stream.bgFetchActive, 1);
+  assert.equal(entry.bgFetch, current);
+  assert.ok(!entry.bgFailed);
+  finishNew(PNG_1X1);
+  await current.promise;
+  assert.deepEqual(entry.bgFetch.result.body, PNG_1X1);
+});
