@@ -209,13 +209,13 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   const [offerNotices, setOfferNotices] = useState<readonly OfferNotice[]>([])
   const findFrom = useRef<HTMLElement | null>(null)
   const hasLongAnswers = useMemo(() => transcript?.turns.some(hasStoredAnswer) ?? false, [transcript?.turns])
-  const selection = usePaneSelection(scroll, agent.id)
+  const selection = usePaneSelection(scroll, agent.id, session, hasLongAnswers)
   const find = (event: { target: EventTarget; key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean; preventDefault(): void; stopPropagation(): void }) => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
     if (event.key.toLowerCase() === "a" && scroll.current?.contains(event.target as Node)
         && !(event.target as Element).closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=dialog]")) {
       event.preventDefault(); event.stopPropagation()
-      selection.selectAll(hasLongAnswers)
+      selection.selectAll()
       return
     }
     if (event.key.toLowerCase() !== "f") return

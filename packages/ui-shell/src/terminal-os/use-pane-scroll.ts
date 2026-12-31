@@ -252,7 +252,8 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
       const drift = current.element.getBoundingClientRect().top - current.top + moved
       if (Math.abs(drift) > 0.1) {
         pane.scrollTop = before + drift
-        if (longAnswers) {
+        // remember() skips a held anchor. Only then keep its adjusted coordinates here.
+        if (longAnswers && anchorUntil.current > Date.now()) {
           const scrollTop = pane.scrollTop
           anchor.current = { ...current, top: current.top - moved, scrollTop, measuredScrollTop: scrollTop }
         }

@@ -3,30 +3,47 @@
 import { useEffect, useRef, useState } from "react"
 
 type Visibility = (near: boolean) => void
-const paneWatchers = new WeakMap<Element, { observer: IntersectionObserver; targets: Map<Element, Visibility> }>()
+type Watcher = { observer: IntersectionObserver; targets: Map<Element, Visibility> }
+const paneWatchers = new WeakMap<Element, Map<string, Watcher>>()
 
 export function watchOutput(element: Element, margin: string, update: Visibility) {
   const pane = element.closest(".agent-terminal")
   const view = element.ownerDocument.defaultView
   if (!pane || !view?.IntersectionObserver) { update(true); return }
-  let watcher = paneWatchers.get(pane)
+  const byMargin = paneWatchers.get(pane) ?? new Map<string, Watcher>()
+  let watcher = byMargin.get(margin)
   if (!watcher) {
     const targets = new Map<Element, Visibility>()
     const observer = new view.IntersectionObserver(entries => {
       for (const entry of entries) targets.get(entry.target)?.(entry.isIntersecting)
     }, { root: pane, rootMargin: margin })
     watcher = { observer, targets }
-    paneWatchers.set(pane, watcher)
+    byMargin.set(margin, watcher)
+    paneWatchers.set(pane, byMargin)
   }
   const { observer, targets } = watcher
-  targets.set(element, update)
+  // Replacing a text node under either end of a native drag loses that end of the range.
+  const doc = element.ownerDocument
+  let pending = false
+  const deliver = () => {
+    const selection = doc.getSelection()
+    if (selection && !selection.isCollapsed && selection.containsNode(element, true)) {
+      doc.addEventListener("selectionchange", deliver)
+      return
+    }
+    doc.removeEventListener("selectionchange", deliver)
+    update(pending)
+  }
+  targets.set(element, near => { pending = near; deliver() })
   observer.observe(element)
   return () => {
+    doc.removeEventListener("selectionchange", deliver)
     observer.unobserve(element)
     targets.delete(element)
     if (!targets.size) {
       observer.disconnect()
-      paneWatchers.delete(pane)
+      byMargin.delete(margin)
+      if (!byMargin.size) paneWatchers.delete(pane)
     }
   }
 }

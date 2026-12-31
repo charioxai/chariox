@@ -201,6 +201,7 @@ button.ap-wait-what:hover { color: var(--ink); }
 .ap-compaction-summary { margin: var(--size-4) 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .ap-compaction-summary.missing { font-style: italic; }
 .ap-turn .pane-transcript-reply { margin: 0; }
+.ap-turn [data-answer-text] { white-space: pre-wrap; overflow-wrap: anywhere; }
 .ap-md { overflow-wrap: anywhere; }
 .ap-md > * { margin: 0 0 var(--ap-gap); }
 .ap-md > :last-child { margin-bottom: 0; }
