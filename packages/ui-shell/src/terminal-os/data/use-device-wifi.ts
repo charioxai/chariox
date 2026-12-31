@@ -134,13 +134,22 @@ export function useDeviceWifi(
 
   // The feed delivers values only. A machine with NetworkManager but no Wi-Fi radio refuses with
   // `wifi_absent`, so resolve a cold panel once without replacing a newer feed value (as useMobileArea does).
+  // Keep a resolved unavailable state when the Settings window loses focus (`active: true -> false`)
+  // while remaining visible beside another desktop window.
   useEffect(() => {
-    setUnavailable(null)
-    if (!active || state || store.view(deviceWifiResource, kernelId, undefined).state === "data" || typeof navigator.requestKernel !== "function") return
+    if (state || store.view(deviceWifiResource, kernelId, undefined).state === "data") {
+      setUnavailable(null)
+      return
+    }
+    setUnavailable(prev => prev?.kernel === kernelId ? prev : null)
+    if (!active || typeof navigator.requestKernel !== "function") return
     let current = true
     void service.wifi.status(kernelId).then(value => {
-      if (current && store.view(deviceWifiResource, kernelId, undefined).state !== "data") {
-        store.put(deviceWifiResource, kernelId, undefined, value)
+      if (current) {
+        setUnavailable(null)
+        if (store.view(deviceWifiResource, kernelId, undefined).state !== "data") {
+          store.put(deviceWifiResource, kernelId, undefined, value)
+        }
       }
     }, error => {
       if (!current) return

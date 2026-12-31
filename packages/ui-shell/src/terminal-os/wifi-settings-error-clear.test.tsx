@@ -292,7 +292,7 @@ function coldHarness(
   const host = document.createElement("div")
   document.body.append(host)
   const root = createRoot(host)
-  const render = () => act(async () => {
+  const render = (active = true) => act(async () => {
     root.render(
       <DataProvider store={store}>
         <WifiSettingsPage
@@ -301,7 +301,7 @@ function coldHarness(
           kernelName="Studio"
           availability={availability}
           refreshAreas={async () => {}}
-          active
+          active={active}
           openVault={() => {}}
         />
       </DataProvider>,
@@ -400,6 +400,29 @@ test("row 1600: cold Wi-Fi panel when machine is offline shows Couldn't load wit
     await flush()
     assert.equal(h.host.querySelector("[data-wifi-read-error]"), null, "Try again recovers when machine comes back")
     assert.match(h.host.textContent ?? "", /On/)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test("row 1600: losing window focus keeps resolved wifi_absent state instead of reverting to loading spinner", async t => {
+  captureUiErrors(t)
+  const h = coldHarness({ state: "available", service: "NetworkManager" }, async () => {
+    throw new Error("This machine has no Wi-Fi adapter. (code=wifi_absent retryable=false)")
+  })
+  try {
+    await h.render(true)
+    await flush()
+    assert.ok(h.host.querySelector("[data-wifi-absent='true']"), "resolves wifi_absent while focused")
+    assert.equal(h.host.querySelector(".loading-mark"), null)
+
+    // Another desktop window (e.g. Vault) takes focus while Settings > Wi-Fi stays visible.
+    await h.render(false)
+    await flush()
+    const absentWhileUnfocused = h.host.querySelector("[data-wifi-absent='true']")
+    assert.ok(absentWhileUnfocused, "must keep wifi_absent state when active becomes false")
+    assert.match(absentWhileUnfocused.textContent ?? "", /This machine has no Wi-Fi adapter\./)
+    assert.equal(h.host.querySelector(".loading-mark"), null, "must not revert to loading spinner when unfocused")
   } finally {
     await h.cleanup()
   }
