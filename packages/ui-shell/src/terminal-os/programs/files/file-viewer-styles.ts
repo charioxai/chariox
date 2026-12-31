@@ -30,7 +30,7 @@ export const fileViewerStyles = `
 .terminal-os [data-files-viewer] .files-media-preview:not([hidden]) { display: contents; }
 .terminal-os [data-files-viewer] .files-viewer-image { display: grid; flex: 1; min-height: 0; place-items: center; overflow: auto; padding: calc(var(--density-gap) * 1.5); }
 .terminal-os [data-files-viewer] .files-viewer-image img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
-.terminal-os [data-files-viewer] .files-viewer-loading { position: absolute; inset: 0; display: flex; background: var(--panel); }
+.terminal-os [data-files-viewer] .files-viewer-loading { position: absolute; inset: 0; display: flex; }
 .terminal-os [data-files-viewer] .files-viewer-pdf { flex: 1; min-height: 0; width: 100%; border: 0; background: var(--panel); }
 .terminal-os [data-files-viewer] .files-viewer-card { flex: 1; min-height: 0; background: var(--panel); padding: calc(var(--density-gap) * 3) calc(var(--density-gap) * 2); }
 .terminal-os [data-files-viewer] .files-viewer-card strong, .terminal-os [data-files-viewer] .files-viewer-card h2 { max-width: min(calc(var(--px) * 420), 100%); overflow-wrap: anywhere; }
