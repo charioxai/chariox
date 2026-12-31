@@ -280,4 +280,5 @@ test("row 3290: one click to expand the Agents panel from an open Room shows the
   assert.equal(projectCells.length, 2, "every agent row in the open Room shows its folder in the expanded Agents table")
   assert.deepEqual(projectCells.map(cell => cell.textContent), ["ProjectAlpha", "ProjectAlpha"])
   assert.deepEqual(projectCells.map(cell => cell.getAttribute("data-tooltip")), ["ProjectAlpha", "ProjectAlpha"])
+  assert.match(agentsPanelMoreStyles, /\.terminal-os \.agents-cell-where > \.agents-where-project\s*\{\s*color:\s*var\(--ink\);/, "folder in Where column overrides .agents-cell-where small with var(--ink)")
 })

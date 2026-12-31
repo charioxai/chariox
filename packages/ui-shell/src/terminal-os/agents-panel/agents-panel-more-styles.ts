@@ -44,7 +44,7 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-now { color: color-mix(in srgb, var(--ink) 82%, var(--muted)); }
 .terminal-os .agents-now.problem { color: color-mix(in srgb, var(--status-waiting) 48%, var(--ink)); font-weight: 500; }
 .terminal-os .agents-said, .terminal-os .agents-cell-where small { color: var(--muted); }
-.terminal-os .agents-cell-where > span { color: var(--ink); }
+.terminal-os .agents-cell-where > span, .terminal-os .agents-cell-where > .agents-where-project { color: var(--ink); }
 .terminal-os .agents-where-machine { display: inline-flex !important; align-items: center; gap: var(--density-pad-block); }
 .terminal-os .agents-where-machine > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* A search line sits 2px into its row's bottom padding: the row gives that up, so their boxes never overlap, at rest or in a move. */
