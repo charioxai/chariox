@@ -11256,3 +11256,85 @@ test('Row 3138: observer mirrors selected <picture><source> width/height onto <i
     obs.dispose();
   }
 });
+
+test('Row 1106/3060: forwarded pageWheel scroll defers materialize/refreshFonts/tiles during burst, avoids double materialize in empty loop, and stamps tilesAt on empty opaqueBoxes', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://www.dropbox.com/' };
+  const world = { ref: 'W', sessionId: 'S', documentId: 'D1', connection: { isOpen: () => true } };
+  const host = {
+    protection: policy, generation: 1, pageSize, scales: new Map([['t', 1]]),
+    tabs: new Map([['t', tab]]), layoutRevisions: new Map(),
+    browser: { connection: world.connection, documentIdsByTarget: new Map([['T', 'D1']]) },
+    mirrorTarget: async () => tab,
+  };
+  const header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'true', media_playing: 'false' };
+  const stream = {
+    id: 's', scope: 'scope', tab_id: 't', issued: 1, acked: 1, resetAt: 1, document_id: 'D1', policy, fallback: null,
+    header: { ...header }, sentScroll: [0, 0], pageScroll: '[0,0]',
+    resources: new Map([['r1', { key: 'r1', kind: 'image', url: 'https://www.dropbox.com/a.png', state: 'new', sent: false }]]),
+    attrSequence: new Map(), identity: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', tilesAt: 0, tilesPending: false, hasOpaque: true, scrollTilesPending: true, movedAt: Date.now() - 300,
+    inputAt: 0, scrollInputAt: 0, wheelScrollAt: 0, wheelAt: Date.now(), pageWheel: true, fontsDirty: true, chain: Promise.resolve(), world,
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.world = async () => world;
+  mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_s, src) => src, opaqueBoxes: async () => [], hasPendingSheets: () => false };
+
+  // 1. Forwarded `scroll` stamps wheelScrollAt without stamping inputAt.
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.point(')) return { x: 40, y: 40, visible: true };
+    if (expr.includes('.hitCheck(')) return true;
+    return {};
+  };
+  await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'scroll', node_id: 'n1', x: 40, y: 40, delta_x: 0, delta_y: 12 } }, 'scope');
+  assert.equal(stream.inputAt, 0, 'forwarded scroll must not stamp inputAt');
+  assert.ok(stream.wheelScrollAt > 0, 'forwarded scroll stamps wheelScrollAt');
+  assert.equal(mirror.wheelScrollBurst(stream), true);
+  assert.equal(mirror.scrollTilesDue(stream), false, 'scrollTilesDue stays deferred during active wheelScrollBurst');
+
+  // 2. During wheelScrollBurst, next() ships a scroll delta immediately without calling materialize, refreshFonts, or opaqueBoxes.
+  let materializeCalls = 0, refreshFontCalls = 0, opaqueCalls = 0;
+  mirror.materialize = async () => { materializeCalls++; return []; };
+  mirror.refreshFonts = async () => { refreshFontCalls++; return false; };
+  mirror.syncScriptFonts = async () => false;
+  mirror.askWheel = async () => {};
+  const scrollDelta = { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 24], snapshot_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, media_playing: false, opaque: true };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.drain(')) return scrollDelta;
+    if (expr.includes('.opaqueBoxes()')) { opaqueCalls++; return []; }
+    return {};
+  };
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 0 }, 'scope');
+  assert.equal(materializeCalls, 0, 'materialize skipped during active wheelScrollBurst');
+  assert.equal(refreshFontCalls, 0, 'refreshFonts skipped during active wheelScrollBurst');
+  assert.equal(opaqueCalls, 0, 'opaqueBoxes skipped during active wheelScrollBurst');
+
+  // 3. Once burst expires and opaqueBoxes() returns empty, stream.tilesAt is stamped so the next packet does not re-scan opaqueBoxes().
+  stream.wheelScrollAt = Date.now() - 500;
+  stream.movedAt = Date.now() - 500;
+  stream.tilesAt = 0;
+  stream.scrollTilesPending = false;
+  await mirror.tiles(world, tab, stream, false, false, false, false);
+  assert.equal(opaqueCalls, 1, 'initial empty opaqueBoxes scan runs once');
+  assert.ok(stream.tilesAt > 0, 'empty opaqueBoxes stamps stream.tilesAt');
+  await mirror.tiles(world, tab, stream, false, false, false, false);
+  assert.equal(opaqueCalls, 1, 'subsequent packet skips redundant opaqueBoxes scan within TILE_REFRESH_MS');
+
+  // 4. On an empty long-poll outside a burst, materialize() runs ONCE before waitDrain (never twice back-to-back).
+  materializeCalls = 0;
+  let materializeBeforeWaitDrain = -1;
+  const emptyDelta = { ...scrollDelta, scroll: [0, 24] };
+  stream.header.scroll = '[0,24]';
+  stream.sentScroll = [0, 24];
+  stream.pageScroll = '[0,24]';
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.drain(')) return emptyDelta;
+    if (expr.includes('.waitDrain(')) {
+      materializeBeforeWaitDrain = materializeCalls;
+      return { ...scrollDelta, scroll: [0, 48] };
+    }
+    return {};
+  };
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: stream.issued, wait_ms: 50 }, 'scope');
+  assert.equal(materializeBeforeWaitDrain, 1, 'empty long-poll calls materialize once before waitDrain, not twice back-to-back');
+});

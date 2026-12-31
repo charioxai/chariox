@@ -642,9 +642,10 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
             if (await nativeOnce(() => nativeWheel(input.x, input.y, nx, ny))) { clearLastClick(); onDispatch?.(); return; }
           }
           const params = { type: "mouseWheel", x: input.x * viewScale, y: input.y * viewScale, deltaX: input.delta_x, deltaY: input.delta_y };
-          if (!asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) {
+          if (typeof resolved?.after === "function" || !asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) {
             flushAsyncWheels(browser, tab, connection, sessionId, isWheelDocumentCurrent);
             await sendInput("Input.dispatchMouseEvent", params, clearLastClick);
+            if (typeof resolved?.after === "function") return await resolved.after();
             return;
           }
           // MP-08/MP-10 & Row 3060 part 2: the document fence and send stay

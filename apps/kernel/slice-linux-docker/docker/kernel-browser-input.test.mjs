@@ -1223,3 +1223,52 @@ test('row 2488: direct agent pointer move dispatches mouseMoved without pressing
   );
 });
 
+test('Row 1106/3060: mirror asyncScroll returns before renderer mouseWheel ack unless resolved.after is present', async () => {
+  const { browser, sent } = fixture();
+  const { connection } = await browser.resolvePageTarget();
+  const origSend = connection.send;
+  let releaseWheel;
+  let wheelAcked = new Promise(r => { releaseWheel = r; });
+  connection.send = async (method, params) => {
+    if (method === 'Input.dispatchMouseEvent') {
+      sent.push({ method, params });
+      await wheelAcked;
+      return {};
+    }
+    return origSend(method, params);
+  };
+  let guarded = 0, dispatched = 0;
+  const asyncResult = await inputHostTab(browser, tab, { kind: 'mirror', subscription_id: 's1', sequence: 1, action: { kind: 'scroll', node_id: 'n1', x: 10, y: 10, delta_x: 0, delta_y: 12 } }, {
+    asyncScroll: () => true,
+    onDispatch: () => { dispatched++; },
+    resolveMirror: async () => ({
+      input: { kind: 'scroll', x: 10, y: 10, delta_x: 0, delta_y: 12 },
+      fenced: true,
+      guard: async () => { guarded++; },
+    }),
+  });
+  assert.ok(asyncResult?.ack instanceof Promise, 'mirror scroll without after returns deferred ack immediately');
+  assert.equal(guarded, 1, 'guard still runs before async dispatch');
+  assert.equal(dispatched, 1);
+  releaseWheel();
+  await asyncResult.ack;
+
+  // When resolved.after is present (e.g. post-wheel probe), wait for mouseWheel ack before running after().
+  let afterRan = false, resolvedAfterAck = false;
+  wheelAcked = new Promise(r => { releaseWheel = r; });
+  const syncPromise = inputHostTab(browser, tab, { kind: 'mirror', subscription_id: 's1', sequence: 1, action: { kind: 'scroll', node_id: 'n1', x: 10, y: 10, delta_x: 0, delta_y: 12 } }, {
+    asyncScroll: () => true,
+    resolveMirror: async () => ({
+      input: { kind: 'scroll', x: 10, y: 10, delta_x: 0, delta_y: 12 },
+      fenced: true,
+      after: async () => { afterRan = true; return { probed: true }; },
+    }),
+  }).then(r => { resolvedAfterAck = true; return r; });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(afterRan, false, 'resolved.after waits for mouseWheel ack');
+  assert.equal(resolvedAfterAck, false, 'sync scroll with after does not return early');
+  releaseWheel();
+  const syncResult = await syncPromise;
+  assert.equal(afterRan, true);
+  assert.deepEqual(syncResult, { probed: true });
+});
