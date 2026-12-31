@@ -4078,7 +4078,7 @@ export class Mirror2 {
           recent.set(posKey, Date.now());
           if (recent.size > 16) recent.delete(recent.keys().next().value);
         }
-        if (watch.length) this.regions?.reconcileScroll?.(stream, Array.isArray(out?.regions) ? out.regions : [], movedAt, shownId);
+        this.regions?.reconcileScroll?.(stream, watch.length ? (Array.isArray(out?.regions) ? out.regions : []) : null, movedAt, shownId);
         if (prevPosKey !== posKey) {
           stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           this.schedulePostScrollRehover(stream, tab, world);

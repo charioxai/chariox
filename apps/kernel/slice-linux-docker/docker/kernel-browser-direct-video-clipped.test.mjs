@@ -2042,18 +2042,105 @@ test('Row 3241 C2: prepareScroll marks a second viewer lease on the same tab mov
   h.regions.mirror.regionBox = async (...args) => { regionBoxCalls++; return origRegionBox(...args); };
 
   const leaseB = await h.regions.resolve({ mirror_subscription_id: 'm2', generation: 1, document_id: 'doc-1', sequence: 1, region_id: 'n1' }, 'scope-2');
-  const displayB = { subscription_id: 'disp-b', observed_by: 'scope-2', tab_id: 'tab-1', sequence: 1, hasShownFrame: true, parked: false, endLease() {} };
+  let endLeaseCalls = 0;
+  const displayB = { subscription_id: 'disp-b', observed_by: 'scope-2', tab_id: 'tab-1', sequence: 1, hasShownFrame: true, parked: false, endLease() { endLeaseCalls++; } };
   leaseB.attachDisplay(displayB);
   try {
     const before = regionBoxCalls;
     assert.equal(await leaseB.publishCurrent(), true);
     assert.equal(regionBoxCalls, before, 'steady viewer B uses cache before any scroll');
 
-    // Viewer A scrolls the shared tab -> viewer B must immediately revalidate on its next publishCurrent().
-    h.regions.prepareScroll(h.stream, null);
+    // 1) Viewer A (with no video leases of its own -> watch.length === 0) prepares a scroll:
+    //    unpinned sibling viewer B must have its direct lease ended AND be marked moved before scrollTo.
+    const watch = h.regions.prepareScroll(h.stream, null);
+    assert.equal(watch.length, 0, 'viewer A has no active video lease');
+    assert.equal(endLeaseCalls, 1, 'prepareScroll must endDirectLease on unpinned sibling viewer B before scrollTo');
     assert.equal(leaseB.isSteady(), false, 'prepareScroll by viewer A must mark viewer B lease moved');
+
+    // 2) Race: viewer B validates mid-scroll (while scrollTo is still in flight), re-establishing steady state at pre-scroll box.
     assert.equal(await leaseB.publishCurrent(), true);
-    assert.equal(regionBoxCalls, before + 1, 'viewer B must revalidate immediately via regionBox instead of waiting 250 ms');
+    assert.equal(regionBoxCalls, before + 1, 'viewer B revalidates immediately via regionBox');
+    assert.equal(leaseB.isSteady(), true, 'viewer B is steady again at pre-scroll coordinates before scrollTo lands');
+
+    // 3) Post-scrollTo: reconcileScroll runs unconditionally (even when viewer A had watch.length === 0 -> boxes=null),
+    //    marking viewer B moved + ending its direct lease again so viewer B cannot keep pre-scroll coordinates.
+    h.regions.reconcileScroll(h.stream, null, Date.now(), null);
+    assert.equal(endLeaseCalls, 2, 'post-scroll reconcileScroll must endDirectLease on unpinned sibling viewer B again');
+    assert.equal(leaseB.isSteady(), false, 'post-scroll reconcileScroll must mark sibling viewer B moved again even when watch.length === 0');
+    assert.equal(await leaseB.publishCurrent(), true);
+    assert.equal(regionBoxCalls, before + 2, 'viewer B must revalidate again after scrollTo lands');
+  } finally {
+    await leaseB.close();
+  }
+});
+
+test('Row 3241 C2: real Mirror2 scroll_to invokes reconcileScroll after scrollTo lands even when scrolling viewer has watch.length === 0 and sibling validated mid-scroll', async () => {
+  const { Mirror2 } = await import('./kernel-browser-mirror2.mjs');
+  const tab = { tab_id: 'tab-1', target_id: 'tgt-1', document_id: 'doc-1' };
+  const connection = { isOpen: () => true, send: async m => m === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'f1', loaderId: tab.document_id } } } : {} };
+  const protection = { unknown: false, values: [], targets: [] };
+  const makeStream = (id, scope) => ({
+    id, tab_id: tab.tab_id, scope, wire: 2, document_id: tab.document_id, generation: 1,
+    issued: 1, resetAt: 1, policy: protection, chain: Promise.resolve(),
+    frames: new Map(), frameSlots: new Map(), introduced: new Map([['doc', 1], ['n1', 1]]),
+    identity: new Map(), attrSequence: new Map(), ownScrolls: new Map(), movedAt: 0,
+    world: { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'f1', loaderId: tab.document_id } },
+  });
+  const streamA = makeStream('mA', 'ownerA');
+  const streamB = makeStream('mB', 'ownerB');
+  const host = {
+    generation: 1, protection,
+    tabs: new Map([[tab.tab_id, tab]]), scales: new Map([[tab.tab_id, 2]]), displays: new Map(),
+    timing: () => {}, pageSize: () => ({ width: 800, height: 600 }), removeDisplay: async id => { host.displays.delete(id); },
+    browser: { connection, documentIdsByTarget: new Map([['tgt-1', tab.document_id]]) },
+  };
+  const service = {
+    host,
+    streams: new Map([['mA', streamA], ['mB', streamB]]),
+    require(id, scope, gen) {
+      const s = this.streams.get(id);
+      if (!s || s.scope !== scope || gen !== host.generation) throw Error('foreign');
+      return s;
+    },
+    wake() {},
+  };
+  const mirror = new Mirror2(service);
+  mirror.frames = { loaderId: async () => tab.document_id };
+  let regionBoxCalls = 0;
+  mirror.regionBoxes = async () => [{ id: 'n1', box: [20, 100, 400, 224], clip: [20, 100, 400, 224], distorted: false, page_origin: { pageX: 0, pageY: 0, scale: 1, scroll_gen: 0 } }];
+  mirror.regionBox = async () => {
+    regionBoxCalls++;
+    return { box: { id: 'n1', box: [20, 100, 400, 224], clip: [20, 100, 400, 224], distorted: false, page_origin: { pageX: 0, pageY: 0, scale: 1, scroll_gen: 0 } } };
+  };
+  mirror.regions.record(streamA, { reset: true, nodes: [{ id: 'doc', parent: null, kind: 'document' }] });
+  mirror.regions.record(streamB, { reset: true, nodes: [{ id: 'doc', parent: null, kind: 'document' }, { id: 'n1', parent: 'doc', kind: 'tile', tag: 'video' }] });
+
+  const leaseB = await mirror.regions.resolve({ mirror_subscription_id: 'mB', generation: 1, document_id: 'doc-1', sequence: 1, region_id: 'n1' }, 'ownerB');
+  let endLeaseCalls = 0;
+  leaseB.attachDisplay({ subscription_id: 'disp-b', observed_by: 'ownerB', tab_id: 'tab-1', sequence: 1, hasShownFrame: true, parked: false, endLease() { endLeaseCalls++; } });
+
+  // During viewer A's scrollTo RPC (watch.length === 0), viewer B validates at pre-scroll coordinates, resetting isSteady() = true.
+  let sawMidScrollEndLease = 0;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.scrollTo(')) {
+      sawMidScrollEndLease = endLeaseCalls;
+      assert.equal(leaseB.isSteady(), false, 'prepareScroll must mark viewer B moved before scrollTo');
+      assert.equal(await leaseB.publishCurrent(), true, 'viewer B validates mid-scroll');
+      assert.equal(leaseB.isSteady(), true, 'mid-scroll validation re-establishes steady state');
+      return [0, 300];
+    }
+    return {};
+  };
+
+  try {
+    const resolved = await mirror.resolveInput(streamA, tab, { subscription_id: 'mA', sequence: 1, action: { kind: 'scroll_to', node_id: null, x: 0, y: 300 } }, 'ownerA');
+    await resolved.perform();
+    assert.equal(sawMidScrollEndLease, 1, 'unpinned sibling viewer B direct lease must end before scrollTo');
+    assert.equal(endLeaseCalls, 2, 'post-scrollTo reconcileScroll must end sibling direct lease again even when watch.length === 0');
+    assert.equal(leaseB.isSteady(), false, 'sibling viewer B must be marked moved again after scrollTo lands');
+    const beforePost = regionBoxCalls;
+    assert.equal(await leaseB.publishCurrent(), true);
+    assert.equal(regionBoxCalls, beforePost + 1, 'viewer B must revalidate after scrollTo lands');
   } finally {
     await leaseB.close();
   }

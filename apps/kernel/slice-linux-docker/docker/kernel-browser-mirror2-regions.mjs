@@ -111,7 +111,10 @@ export class Mirror2Regions {
     for (const lease of this.leases.values()) {
       if (!lease.isAlive() || !lease.hasDisplay?.()) continue;
       if (lease.mirror_subscription_id !== stream.id) {
-        if (lease.tab_id === stream.tab_id) lease.markMoved?.();
+        if (lease.tab_id === stream.tab_id) {
+          if (lease.region_id.includes(':') || !lease.isScrollPinned?.()) lease.endDirectLease?.();
+          else lease.markMoved?.();
+        }
         continue;
       }
       if (!regionInSubtree(stream, scrollerId, lease.region_id)) continue;
@@ -124,12 +127,21 @@ export class Mirror2Regions {
   // Reconcile each active region lease against the synchronous post-scroll boxes from scrollTo.
   // Stationary sticky/fixed regions keep their direct lease and refresh publishCurrent; any region
   // that moved, clipped, or un-stuck immediately ends its direct lease before the next frame.
+  // Always marks sibling viewers on the same tab moved again after scrollTo lands (even when the
+  // scrolling viewer had watch.length === 0 -> boxes=null), closing any mid-scrollTo validation race.
   reconcileScroll(stream, boxes, movedAt, scrollerId = null) {
     const byId = new Map();
     for (const box of boxes ?? []) if (box?.id) byId.set(box.id, box);
     for (const lease of this.leases.values()) {
-      if (lease.mirror_subscription_id !== stream.id || !lease.hasDisplay?.()) continue;
-      if (!regionInSubtree(stream, scrollerId, lease.region_id)) continue;
+      if (!lease.isAlive() || !lease.hasDisplay?.()) continue;
+      if (lease.mirror_subscription_id !== stream.id) {
+        if (lease.tab_id === stream.tab_id) {
+          if (lease.region_id.includes(':') || !lease.isScrollPinned?.()) lease.endDirectLease?.();
+          else lease.markMoved?.();
+        }
+        continue;
+      }
+      if (!boxes || !regionInSubtree(stream, scrollerId, lease.region_id)) continue;
       lease.reconcileScrollBox?.(byId.get(lease.region_id), movedAt);
     }
   }
