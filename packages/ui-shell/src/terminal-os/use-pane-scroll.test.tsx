@@ -717,3 +717,71 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
     }
   })
 })
+
+test("row 2815: prepending stored answers keeps the prompt in place before the next resize notification", async t => {
+  const view = document.defaultView!
+  const original = Object.getOwnPropertyDescriptor(view, "ResizeObserver")
+  const hidden = Object.getOwnPropertyDescriptor(document, "hidden")
+  Object.defineProperty(document, "hidden", { configurable: true, value: false })
+  let notify = () => {}
+  class Observer {
+    constructor(callback: () => void) { notify = callback }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  Object.defineProperty(view, "ResizeObserver", { configurable: true, value: Observer })
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    container.remove()
+    if (original) Object.defineProperty(view, "ResizeObserver", original)
+    else Reflect.deleteProperty(view, "ResizeObserver")
+    if (hidden) Object.defineProperty(document, "hidden", hidden)
+    else Reflect.deleteProperty(document, "hidden")
+  })
+  let scrollTop = 0, height = 638
+  function History({ older }: { older: boolean }) {
+    const area = useRef<HTMLDivElement | null>(null)
+    // Paging history leaves the latest output revision unchanged.
+    const follow = usePaneScroll(area, "same", "current", false)
+    const top = () => (older ? height : 0) - scrollTop
+    return <div data-long-answers {...follow.events} ref={node => {
+      area.current = node
+      if (!node) return
+      Object.defineProperties(node, {
+        scrollTop: { configurable: true, get: () => scrollTop, set: (y: number) => { scrollTop = y } },
+        scrollHeight: { configurable: true, get: () => 4000 + (older ? height : 0) },
+        clientHeight: { configurable: true, value: 600 },
+      })
+      node.getBoundingClientRect = () => box(0, 390, 600)
+    }}>
+      {older && <article className="ap-turn" ref={el => { if (el) el.getBoundingClientRect = () => box(-scrollTop, 390, height) }}>Earlier</article>}
+      <article className="ap-turn" ref={el => { if (el) el.getBoundingClientRect = () => box(top(), 390, 4000) }}>
+        <div data-turn-prompt="" ref={el => { if (el) el.getBoundingClientRect = () => box(top() + 4, 390, 48) }}>Keep reading</div>
+      </article>
+    </div>
+  }
+  await act(async () => root.render(<History older={false} />))
+  await act(async () => { notify() })
+  const pane = container.firstElementChild!
+  const prompt = pane.querySelector("[data-turn-prompt]")!
+  await act(async () => {
+    pane.dispatchEvent(new view.WheelEvent("wheel", { bubbles: true, deltaY: -5000 }))
+    scrollTop = 0
+    pane.dispatchEvent(new view.Event("scroll"))
+  })
+  assert.equal(prompt.getBoundingClientRect().top, 4)
+  await act(async () => root.render(<History older />))
+  assert.equal(prompt.getBoundingClientRect().top, 4)
+  await act(async () => {
+    height += 1200
+    pane.querySelector(".ap-turn")!.textContent = "The rest of the older answer"
+  })
+  assert.equal(prompt.getBoundingClientRect().top, 4)
+  height += 400
+  await act(async () => { notify() })
+  assert.equal(prompt.getBoundingClientRect().top, 4)
+})
