@@ -222,11 +222,18 @@ export function usePhoneData(
       if (nextStatus.voice_capable) {
         const historyBefore = store?.view(phoneHistoryResource, targetClient.kernelId, undefined)
         const historyRevision = historyRevisionRef.current
-        const calls = await targetClient.history()
-        if (activeClientRef.current !== targetClient || refreshSeqRef.current !== seq) return
-        const currentHistory = store?.view(phoneHistoryResource, targetClient.kernelId, undefined)
-        const newerHistory = historyRevisionRef.current !== historyRevision || (currentHistory !== historyBefore && currentHistory?.state === "data")
-        if (!newerHistory) publishHistory(calls)
+        try {
+          const calls = await targetClient.history()
+          if (activeClientRef.current !== targetClient || refreshSeqRef.current !== seq) return
+          const currentHistory = store?.view(phoneHistoryResource, targetClient.kernelId, undefined)
+          const newerHistory = historyRevisionRef.current !== historyRevision || (currentHistory !== historyBefore && currentHistory?.state === "data")
+          if (!newerHistory) publishHistory(calls)
+        } catch (err) {
+          if (activeClientRef.current !== targetClient || refreshSeqRef.current !== seq) return
+          const hasHistory = store?.view(phoneHistoryResource, targetClient.kernelId, undefined).state === "data" || historyLoadedRef.current
+          if (!hasHistory) setHistoryFailedFor(targetClient.kernelId)
+          else reportBackgroundReadError("phone.history", err)
+        }
       } else {
         setHistoryLoadedFor(targetClient.kernelId)
         setHistoryFailedFor(current => current === targetClient.kernelId ? null : current)

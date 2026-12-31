@@ -2312,12 +2312,29 @@ test("PhoneWindow Recents shows LoadingMark while initial history() is unanswere
   )
 })
 
-test("PhoneWindow Recents on rejected history() shows retryable error instead of 'No recent calls.', survives banner dismiss, and ignores stale Try again replies", async t => {
+test("LoadingMark paints no opaque background box on frosted panes while files-viewer-loading covers media with var(--panel)", async () => {
+  const { prototypeStyles } = await import("../../prototype-styles.js")
+  const markRule = prototypeStyles.match(/\.terminal-os \.loading-mark\s*\{([^}]*)\}/)
+  assert.ok(markRule, "prototypeStyles defines .terminal-os .loading-mark")
+  assert.doesNotMatch(markRule[1]!, /\bbackground\b/, ".loading-mark must stay transparent so it sits straight on frosted panes")
+
+  const { fileViewerStyles } = await import("../files/file-viewer-styles.js")
+  const viewerOverlay = fileViewerStyles.match(/\.terminal-os \[data-files-viewer\] \.files-viewer-loading\s*\{([^}]*)\}/)
+  assert.ok(viewerOverlay, "fileViewerStyles defines .files-viewer-loading")
+  assert.match(viewerOverlay[1]!, /background:\s*var\(--panel\)/, ".files-viewer-loading keeps var(--panel) to cover decoding media")
+})
+
+test("PhoneWindow Recents on rejected history() shows one plain retryable error without duplicate CallHistory banner and ignores stale Try again replies", async t => {
   const client = new FakePhoneClient()
-  let mode: "fail" | "defer" = "fail"
+  let mode: "fail" | "fail-status" | "defer" = "fail"
   const pending: Array<(calls: readonly CallSnapshot[]) => void> = []
+  const baseStatus = client.status.bind(client)
+  client.status = () => {
+    if (mode === "fail-status") return Promise.reject(new Error("Request timed out (CallStatus)."))
+    return baseStatus()
+  }
   client.history = () => {
-    if (mode === "fail") return Promise.reject(new Error("kernel offline"))
+    if (mode === "fail") return Promise.reject(new Error("Request timed out (CallHistory)."))
     return new Promise<readonly CallSnapshot[]>(resolve => { pending.push(resolve) })
   }
   const store = createDataStore({ principal: "person", persistence: null })
@@ -2328,14 +2345,22 @@ test("PhoneWindow Recents on rejected history() shows retryable error instead of
   assert.ok(host.querySelector("[data-phone-recents-empty]") === null, "failed history() must never claim 'No recent calls.'")
   assert.ok(host.querySelector("[data-phone-recents-error]") !== null, "failed history() must explain that recent calls could not be loaded")
   assert.ok(host.querySelector("[data-action='phone-recents-retry']") !== null, "failed history() must offer Try again")
+  assert.equal(host.querySelector("[data-phone-error]"), null, "failed history() must not stack a duplicate top red banner above Recents")
+  assert.doesNotMatch(host.textContent ?? "", /CallHistory/, "internal CallHistory method name must not be shown to the person")
 
-  // Dismissing the top banner must still keep the failed-list state (never falling back to 'No recent calls.').
-  if (host.querySelector("[data-action='dismiss-phone-error']")) {
-    await click("[data-action='dismiss-phone-error']")
-    await settle()
-  }
-  assert.ok(host.querySelector("[data-phone-recents-empty]") === null, "dismissing banner must not reveal false 'No recent calls.'")
-  assert.ok(host.querySelector("[data-phone-recents-error]") !== null, "retryable list error remains after dismissing top banner")
+  // Switching to Keypad and back must not reveal a stale top red CallHistory banner either.
+  await click("[data-phone-tab='keypad']")
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error]"), null, "Keypad must not show a CallHistory top banner")
+  await click("[data-phone-tab='recents']")
+  await settle()
+
+  // Even if a retry fails during status() while Recents is open with cached voice-capable status, keep one plain error.
+  mode = "fail-status"
+  await click("[data-action='phone-recents-retry']")
+  await settle()
+  assert.ok(host.querySelector("[data-phone-recents-error]") !== null, "retry failure keeps Recents error state")
+  assert.equal(host.querySelector("[data-phone-error]"), null, "Recents error state must not duplicate readError in the top banner")
 
   // Clicking Try again starts read #1 (slow); a newer resync starts read #2 which finishes first with a real call;
   // slow read #1 arriving afterwards with [] must NOT overwrite read #2's list.

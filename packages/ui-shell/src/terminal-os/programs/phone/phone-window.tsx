@@ -507,6 +507,8 @@ export const PhoneWindow = memo(function PhoneWindow({
   }
 
   const isContactsTab = !activeCall && (tab === "contacts" || showRecentContact)
+  const recentsFailureShown = !activeCall && tab === "recents" && !showRecentContact && !recentEntry && history.length === 0 && !historyLoaded && historyFailed
+  const bannerError = actionError?.message ?? failure ?? (recentsFailureShown ? null : readError)
 
   return (
     <div className="phone-window" data-phone-window>
@@ -527,9 +529,9 @@ export const PhoneWindow = memo(function PhoneWindow({
         </div>
       ) : null}
 
-      {!activeCall && error ? (
+      {!activeCall && bannerError ? (
         <div className="phone-error" role="alert" data-phone-error>
-          <span className="phone-error-text">{error}</span>
+          <span className="phone-error-text">{bannerError}</span>
           <ToolbarButton
             className="phone-error-dismiss"
             data-action="dismiss-phone-error"
