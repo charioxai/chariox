@@ -2312,16 +2312,16 @@ test("PhoneWindow Recents shows LoadingMark while initial history() is unanswere
   )
 })
 
-test("LoadingMark paints no opaque background box on frosted panes while files-viewer-loading covers media with var(--panel)", async () => {
+test("LoadingMark keeps var(--panel) globally while Phone > Calls scopes its waiting mark straight onto Calls' own pane ground", async () => {
   const { prototypeStyles } = await import("../../prototype-styles.js")
   const markRule = prototypeStyles.match(/\.terminal-os \.loading-mark\s*\{([^}]*)\}/)
   assert.ok(markRule, "prototypeStyles defines .terminal-os .loading-mark")
-  assert.doesNotMatch(markRule[1]!, /\bbackground\b/, ".loading-mark must stay transparent so it sits straight on frosted panes")
+  assert.match(markRule[1]!, /background:\s*var\(--panel\)/, ".loading-mark keeps background: var(--panel) globally so translucent desktop panes never bleed wallpaper")
 
-  const { fileViewerStyles } = await import("../files/file-viewer-styles.js")
-  const viewerOverlay = fileViewerStyles.match(/\.terminal-os \[data-files-viewer\] \.files-viewer-loading\s*\{([^}]*)\}/)
-  assert.ok(viewerOverlay, "fileViewerStyles defines .files-viewer-loading")
-  assert.match(viewerOverlay[1]!, /background:\s*var\(--panel\)/, ".files-viewer-loading keeps var(--panel) to cover decoding media")
+  const { phoneProgramStyles } = await import("./phone-styles.js")
+  const callsMarkRule = phoneProgramStyles.match(/\.terminal-os \[data-phone-recents\] > \.loading-mark\s*\{([^}]*)\}/)
+  assert.ok(callsMarkRule, "phoneProgramStyles scopes .loading-mark inside [data-phone-recents]")
+  assert.match(callsMarkRule[1]!, /background:\s*transparent/, "Calls' waiting mark stays transparent so it uses Calls' own ground without a solid pale box")
 })
 
 test("PhoneWindow Recents on rejected history() shows one plain retryable error without duplicate CallHistory banner and ignores stale Try again replies", async t => {

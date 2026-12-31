@@ -163,6 +163,7 @@ ${callAgentWhyStyles}
 .terminal-os .phone-row > button:hover:enabled { background: var(--surface-hover); border-radius: var(--button-curve); }
 .terminal-os .phone-row-meta { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; flex: 0 0 auto; }
 .terminal-os .phone-empty { padding: calc(var(--px) * 24) 0; color: var(--muted); text-align: center; }
+.terminal-os [data-phone-recents] > .loading-mark { background: transparent; }
 .terminal-os .phone-detail-card { display: grid; gap: calc(var(--density-gap) * 1.25); padding: calc(var(--px) * 12); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); min-width: 0; overflow-wrap: anywhere; }
 .terminal-os .phone-detail-section { display: grid; gap: calc(var(--px) * 4); min-width: 0; }
 .terminal-os .phone-detail-label { color: var(--muted); font-weight: 600; }
