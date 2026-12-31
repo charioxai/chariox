@@ -188,7 +188,7 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
             },
             ProviderLoginMethod {
                 value: "setup_token",
-                label: "Sign in for other machines",
+                label: "For other machines",
                 vault_origin: None,
                 only_when_preferred: true,
             },

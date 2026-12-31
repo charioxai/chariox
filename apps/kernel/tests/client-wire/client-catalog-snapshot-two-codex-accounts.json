@@ -777,7 +777,7 @@
               "value": "terminal"
             },
             {
-              "label": "Sign in for other machines",
+              "label": "For other machines",
               "only_when_preferred": true,
               "value": "setup_token"
             }
