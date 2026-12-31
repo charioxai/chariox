@@ -164,7 +164,7 @@
     },
     {
       "name": "mail_draft",
-      "description": "Create or update a draft, open it visibly in Mail Compose (To/Subject/Body filled in) unless openCompose is false, and return its canonical sendSnapshot and messageDigest. When drafting in the owner's name, sign with the owner's name (profile or account senderName) without asking, or end cleanly without a dangling closing greeting when no name is known.",
+      "description": "Create or update a draft, open it visibly in Mail Compose (To/Subject/Body filled in) unless openCompose is false, and return its canonical sendSnapshot and messageDigest. When the person names someone, pass their spoken name or spelled letters straight into `to`/`cc`/`bcc` at once without checking contacts first; if two or more contacts fit, ask with clickable choices (only the people or addresses using your question tool, plain text only if no buttons exist); if nobody fits, offer to have the name spelled. When drafting in the owner's name, sign with the owner's name (profile or account senderName) without asking, or end cleanly without a dangling closing greeting when no name is known.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -174,6 +174,7 @@
           "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
           "identityId": { "type": "string", "maxLength": 64 },
           "openCompose": { "type": "boolean" },
+          "resolveContacts": { "type": "boolean" },
           "replyTo": { "type": "string", "maxLength": 256 },
           "to": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
           "cc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },

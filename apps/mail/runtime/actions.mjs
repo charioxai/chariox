@@ -825,6 +825,205 @@ export class MailActions {
   }
 
   mailDraft(input) {
+    if (input.resolveContacts === false) {
+      return this.#createMailDraft(input);
+    }
+    const needsLookup = ['to', 'cc', 'bcc'].some(
+      (field) =>
+        Array.isArray(input[field]) &&
+        input[field].some((raw) => {
+          const s = String(raw ?? '').trim();
+          return s.length > 0 && !s.includes('@');
+        }),
+    );
+    if (!needsLookup) {
+      return this.#createMailDraft(input);
+    }
+    return this.#resolveMailDraftRecipients(input).then((resolution) =>
+      resolution.ok ? this.#createMailDraft(resolution.input) : resolution.outcome,
+    );
+  }
+
+  async #resolveMailDraftRecipients(input) {
+    if (!this.db.getAccount(input.accountId)) {
+      const err = new Error(`Unknown mail account: ${input.accountId}`);
+      err.code = 'ACCOUNT_UNKNOWN';
+      throw err;
+    }
+    const resolveList = async (list) => {
+      if (!Array.isArray(list)) return { ok: true, list };
+      const out = [];
+      for (const raw of list) {
+        const s = String(raw ?? '').trim();
+        if (!s || s.includes('@')) {
+          out.push(raw);
+          continue;
+        }
+        const resolved = await this.#resolveContactEmail(s);
+        if (!resolved.ok) {
+          return resolved;
+        }
+        out.push(resolved.email);
+      }
+      return { ok: true, list: out };
+    };
+    const next = { ...input };
+    for (const field of ['to', 'cc', 'bcc']) {
+      if (!Array.isArray(input[field])) continue;
+      const res = await resolveList(input[field]);
+      if (!res.ok) return res;
+      next[field] = res.list;
+    }
+    return { ok: true, input: next };
+  }
+
+  async #searchContactsStrict(query, limit) {
+    if (!this.contacts?.search) {
+      const err = new Error(
+        'Contacts could not be read right now. Ask the person for the email address directly. Nothing was drafted.',
+      );
+      err.code = 'CONTACTS_UNAVAILABLE';
+      err.retryable = false;
+      throw err;
+    }
+    try {
+      return (await this.contacts.search(query, limit)) ?? [];
+    } catch (cause) {
+      this.log?.write('debug', 'contacts search failed', JSON.stringify({ code: cause?.code ?? 'UNKNOWN' }));
+      const retryable = Boolean(cause?.retryable || cause?.code === 'UNAVAILABLE');
+      const err = new Error(
+        retryable
+          ? 'Contacts could not be read right now. Retry in a moment or ask the person for the email address directly. Nothing was drafted.'
+          : 'Contacts are not available to Mail. Ask the person for the email address directly. Nothing was drafted.',
+      );
+      err.code = 'CONTACTS_UNAVAILABLE';
+      err.retryable = retryable;
+      throw err;
+    }
+  }
+
+  async #resolveContactEmail(said) {
+    const query = collapseSpelledName(said);
+    const fold = (s) =>
+      String(s ?? '')
+        .normalize('NFKD')
+        .replace(/\p{M}/gu, '')
+        .replace(/[.,;:!?]/g, ' ')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+    const wanted = fold(query);
+    if (!wanted) {
+      return { ok: false, outcome: recipientNotFoundOutcome(said) };
+    }
+
+    const DIRECT_SEARCH_LIMIT = 20;
+    const people = await this.#searchContactsStrict(query, DIRECT_SEARCH_LIMIT);
+    const withEmail = (list) =>
+      (list ?? [])
+        .map((p) => ({
+          name: String(p?.name ?? '').trim(),
+          otherNames: Array.isArray(p?.otherNames) ? p.otherNames.map((n) => String(n ?? '').trim()) : [],
+          emails: (Array.isArray(p?.emails) ? p.emails : [])
+            .map((e) => String(typeof e === 'string' ? e : e?.address ?? '').trim())
+            .filter((addr) => addr.includes('@')),
+        }))
+        .filter((p) => p.emails.length > 0);
+    const dedupPeople = (list) => {
+      const seen = new Set();
+      const out = [];
+      for (const p of list) {
+        const key = `${fold(p.name)}|${p.emails.map((e) => e.toLowerCase()).sort().join(',')}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(p);
+        }
+      }
+      return out;
+    };
+
+    const candidates = withEmail(people);
+
+    const BOOK_SCAN_LIMIT = 50;
+
+    const exact = candidates.filter(
+      (p) => fold(p.name) === wanted || p.otherNames.some((n) => fold(n) === wanted),
+    );
+    if (exact.length === 1) {
+      // Also check the contact book for punctuation/diacritic variants that substring search missed
+      // (e.g. "Aino, Korhonen" when querying "Aino Korhonen").
+      const all = await this.#searchContactsStrict('', BOOK_SCAN_LIMIT);
+      const exactMerged = dedupPeople([
+        ...exact,
+        ...withEmail(all).filter(
+          (p) => fold(p.name) === wanted || p.otherNames.some((n) => fold(n) === wanted),
+        ),
+      ]);
+      if (exactMerged.length > 1) {
+        return { ok: false, outcome: recipientAmbiguousOutcome(said, exactMerged) };
+      }
+      return formatSingleContactEmail(said, exactMerged[0]);
+    }
+    if (exact.length > 1) {
+      return { ok: false, outcome: recipientAmbiguousOutcome(said, exact) };
+    }
+
+    if (candidates.length === 1) {
+      // Unique non-exact hit: only auto-resolve full whole-token matches when the entire contact
+      // book fits under the scan cap with zero close-spelling siblings; otherwise return
+      // RECIPIENT_NEAR_MATCH so partial prefixes (e.g. "Al") or capped books (>50 contacts) never
+      // silently draft to the wrong person.
+      const hit = candidates[0];
+      const tokens = wanted.split(' ').filter(Boolean);
+      const hitTokens = fold(hit.name).split(' ').filter(Boolean);
+      const isWholeTokenMatch =
+        tokens.length > 0 && tokens.every((t) => hitTokens.includes(t));
+      const all = await this.#searchContactsStrict('', BOOK_SCAN_LIMIT);
+      const near = dedupPeople([
+        hit,
+        ...withEmail(all).filter((p) => isNearNameMatch(wanted, fold(p.name), p.otherNames.map(fold))),
+      ]);
+      if (near.length > 1) {
+        return { ok: false, outcome: recipientAmbiguousOutcome(said, near) };
+      }
+      if (isWholeTokenMatch && people.length < DIRECT_SEARCH_LIMIT) {
+        return formatSingleContactEmail(said, hit);
+      }
+      return { ok: false, outcome: recipientNearMatchOutcome(said, hit) };
+    }
+    if (candidates.length > 1) {
+      return { ok: false, outcome: recipientAmbiguousOutcome(said, candidates) };
+    }
+
+    // No direct search hit: check full contact list (up to BOOK_SCAN_LIMIT) for exact punctuation-folded or near matches.
+    const all = await this.#searchContactsStrict('', BOOK_SCAN_LIMIT);
+    const allWithEmail = withEmail(all);
+    const exactFallback = allWithEmail.filter(
+      (p) => fold(p.name) === wanted || p.otherNames.some((n) => fold(n) === wanted),
+    );
+    if (exactFallback.length === 1) {
+      if (all.length < BOOK_SCAN_LIMIT) {
+        return formatSingleContactEmail(said, exactFallback[0]);
+      }
+      return { ok: false, outcome: recipientNearMatchOutcome(said, exactFallback[0]) };
+    }
+    if (exactFallback.length > 1) {
+      return { ok: false, outcome: recipientAmbiguousOutcome(said, exactFallback) };
+    }
+    const near = dedupPeople(
+      allWithEmail.filter((p) => isNearNameMatch(wanted, fold(p.name), p.otherNames.map(fold))),
+    );
+    if (near.length === 1) {
+      return { ok: false, outcome: recipientNearMatchOutcome(said, near[0]) };
+    }
+    if (near.length > 1) {
+      return { ok: false, outcome: recipientAmbiguousOutcome(said, near) };
+    }
+
+    return { ok: false, outcome: recipientNotFoundOutcome(said) };
+  }
+
+  #createMailDraft(input) {
     const account = this.db.getAccount(input.accountId);
     if (!account) {
       const err = new Error(`Unknown mail account: ${input.accountId}`);
@@ -1886,7 +2085,7 @@ export class MailActions {
   #draftOf({ draftId, snapshot }) {
     if (draftId && this.db.getDraft(draftId)) return draftId;
     const { vaultBindingId: _account, from: _from, parts, ...written } = snapshot;
-    const draft = this.mailDraft({
+    const draft = this.#createMailDraft({
       ...written,
       ...(draftId ? { draftId } : {}),
       openCompose: false,
@@ -2044,4 +2243,161 @@ function clip(text, max) {
   const s = String(text ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').trim();
   if (!s) return '-';
   return s.length <= max ? s : `${s.slice(0, max - 1)}…`;
+}
+
+function collapseSpelledName(raw) {
+  const cleaned = String(raw ?? '').replace(/[.,;:!?]/g, ' ').trim();
+  if (!cleaned) return '';
+  // Collapse hyphenated single letters (e.g. "V-E-I-K-K-O H-A-L-O-N-E-N" -> "VEIKKO HALONEN").
+  const words = cleaned.split(/\s+/).map((token) => {
+    const parts = token.split('-').filter(Boolean);
+    if (parts.length >= 2 && parts.every((p) => Array.from(p).length === 1 && /\p{L}/u.test(p))) {
+      return parts.join('');
+    }
+    return token;
+  });
+  // Collapse space-separated single letters (e.g. "V E I K K O" -> "VEIKKO").
+  const out = [];
+  let buf = [];
+  for (const w of words) {
+    if (Array.from(w).length === 1 && /\p{L}/u.test(w)) {
+      buf.push(w);
+    } else {
+      if (buf.length >= 2) {
+        out.push(buf.join(''));
+      } else {
+        out.push(...buf);
+      }
+      buf = [];
+      out.push(w);
+    }
+  }
+  if (buf.length >= 2) {
+    out.push(buf.join(''));
+  } else {
+    out.push(...buf);
+  }
+  return out.join(' ').trim();
+}
+
+function uniqueEmails(emails) {
+  const seen = new Set();
+  const unique = [];
+  for (const email of emails ?? []) {
+    const key = email.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(email);
+    }
+  }
+  return unique;
+}
+
+function formatSingleContactEmail(said, person) {
+  const unique = uniqueEmails(person.emails);
+  if (unique.length > 1) {
+    return {
+      ok: false,
+      outcome: {
+        drafted: false,
+        status: 'needs_choice',
+        code: 'RECIPIENT_AMBIGUOUS',
+        query: said,
+        candidates: unique.map((email) => ({ name: person.name, email })),
+        message: `'${person.name}' has more than one email address (${unique.join(', ')}). Nothing was drafted. Ask with clickable choices (only the addresses, using your question tool; plain text only if no buttons exist), then call mail_draft again with that email address.`,
+      },
+    };
+  }
+  return { ok: true, email: unique[0] };
+}
+
+function recipientNearMatchOutcome(said, person) {
+  const unique = uniqueEmails(person.emails);
+  if (unique.length > 1) {
+    return {
+      drafted: false,
+      status: 'needs_choice',
+      code: 'RECIPIENT_AMBIGUOUS',
+      query: said,
+      candidates: unique.map((email) => ({ name: person.name, email })),
+      message: `No exact contact named '${said}'; the closest saved contact '${person.name}' has more than one email address (${unique.join(', ')}). Nothing was drafted. Ask with clickable choices (only the addresses, using your question tool; plain text only if no buttons exist), then call mail_draft again with that email address.`,
+    };
+  }
+  return {
+    drafted: false,
+    status: 'needs_confirmation',
+    code: 'RECIPIENT_NEAR_MATCH',
+    query: said,
+    candidates: [{ name: person.name, email: unique[0] }],
+    message: `No contact named '${said}' with an email address; the closest saved contact is '${person.name}' (${unique[0]}). Nothing was drafted. If that is the sole near match and differs only by sound or accent, call mail_draft again with that exact name or email address; otherwise ask with clickable choices (only that address, using your question tool; plain text only if no buttons exist).`,
+  };
+}
+
+function recipientAmbiguousOutcome(said, people) {
+  const shown = people.slice(0, 5);
+  const candidates = shown.flatMap((p) =>
+    uniqueEmails(p.emails).map((email) => ({ name: p.name, email })),
+  );
+  const list = shown.map((p) => `${p.name} (${uniqueEmails(p.emails).join(', ')})`).join(', ');
+  return {
+    drafted: false,
+    status: 'needs_choice',
+    code: 'RECIPIENT_AMBIGUOUS',
+    query: said,
+    candidates,
+    message: `More than one contact matches '${said}': ${list}. Nothing was drafted. Ask with clickable choices (only the people or addresses, using your question tool; plain text only if no buttons exist), then call mail_draft again with that exact name or email address.`,
+  };
+}
+
+function recipientNotFoundOutcome(said) {
+  return {
+    drafted: false,
+    status: 'not_found',
+    code: 'RECIPIENT_NOT_FOUND',
+    query: said,
+    candidates: [],
+    message: `No saved contact with an email address matches '${said}'. Nothing was drafted. Tell the person nobody in their contacts matched and offer to have the name spelled or ask for their email address.`,
+  };
+}
+
+function isNearNameMatch(wanted, name, otherNames) {
+  if (!wanted) return false;
+  const targets = [name, ...otherNames].filter(Boolean);
+  const wTokens = wanted.split(' ').filter(Boolean);
+  for (const target of targets) {
+    if (target.includes(wanted) || wanted.includes(target)) return true;
+    const maxDist = Math.max(1, Math.min(2, Math.floor(Math.min(wanted.length, target.length) / 3)));
+    if (editDistance(wanted, target) <= maxDist) return true;
+    const tTokens = target.split(' ').filter(Boolean);
+    if (
+      wTokens.length > 0 &&
+      wTokens.every((wt) =>
+        tTokens.some(
+          (tt) =>
+            tt.startsWith(wt) ||
+            wt.startsWith(tt) ||
+            (wt.length >= 3 && tt.length >= 3 && editDistance(wt, tt) <= (Math.min(wt.length, tt.length) >= 5 ? 2 : 1)),
+        ),
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function editDistance(a, b) {
+  const al = Array.from(a);
+  const bl = Array.from(b);
+  const dp = Array.from({ length: bl.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= al.length; i += 1) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= bl.length; j += 1) {
+      const tmp = dp[j];
+      dp[j] = al[i - 1] === bl[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[bl.length];
 }

@@ -296,6 +296,47 @@ impl KernelRuntimeState {
         Ok(result)
     }
 
+    /// Resolves a text recipient: an existing `thread_id` or E.164 phone number passes through
+    /// unchanged; a spoken contact name or spelled letters resolve through the phone's contacts
+    /// using the same lookup rules as phone calls.
+    async fn resolve_sms_to(&self, owner: &str, to: &str) -> Result<String, DaemonError> {
+        let trimmed = to.trim();
+        if trimmed.is_empty() {
+            return Ok(to.to_owned());
+        }
+        match self.messages_service().outbound_target(owner, trimmed) {
+            Ok(_) => Ok(trimmed.to_owned()),
+            Err(error) => {
+                if trimmed.chars().any(char::is_alphabetic)
+                    && matches!(
+                        &error,
+                        DaemonError::RelayTransport {
+                            operation: "messages",
+                            code,
+                            ..
+                        } if code == "messages_invalid_recipient"
+                    )
+                {
+                    return self.number_to_text(trimmed).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn refuse_emergency_sms(&self, number: &str) -> Result<(), DaemonError> {
+        let normalized = crate::calls::emergency::normalize_dial_number(number)
+            .unwrap_or_else(|_| number.trim().to_owned());
+        if self.is_emergency_call_number(&normalized) {
+            return Err(crate::messages::refuse(
+                "messages_emergency_number",
+                "Agents cannot text emergency numbers. Nothing was sent.",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
     /// An agent the person approved, here or on the kernel that forwarded its request, which has
     /// already been admitted (`authorize_external_request`, `authorize_on_behalf_of_request`).
     /// Its texts are recorded as an agent's, never as the person's, and go through the person's
@@ -305,7 +346,7 @@ impl KernelRuntimeState {
         &self,
         user: &str,
         grant_id: &str,
-        command: MessagesCommand,
+        mut command: MessagesCommand,
         forwarded_person_asked: bool,
     ) -> Result<MessagesResult, DaemonError> {
         // The phone and its texts are the kernel owner's.
@@ -316,8 +357,11 @@ impl KernelRuntimeState {
                 false,
             ));
         }
-        if let MessagesCommand::Send { to, body } = &command {
+        if let MessagesCommand::Send { to, body } = &mut command {
+            *to = self.resolve_sms_to(user, to).await?;
+            self.refuse_emergency_sms(to)?;
             let target = self.messages_service().outbound_target(user, to)?;
+            self.refuse_emergency_sms(&target.peer)?;
             let said = SaidBefore {
                 sudo: grant_id.starts_with("sudo:"),
                 standing: self.messages_service().standing_send(user, &target)?,
@@ -341,7 +385,7 @@ impl KernelRuntimeState {
         &self,
         session: &crate::session::RuntimeSession,
         agent: &crate::agent::AgentInstance,
-        command: MessagesCommand,
+        mut command: MessagesCommand,
     ) -> Result<MessagesResult, DaemonError> {
         if agent.archived()
             || agent.session_id() != session.id()
@@ -375,8 +419,10 @@ impl KernelRuntimeState {
         let owner = session.owner_user_id();
         let agent_id = Some(agent.id().to_string());
         let session_id = Some(session.id().to_string());
-        match &command {
+        match &mut command {
             MessagesCommand::Send { to, body } => {
+                *to = self.resolve_sms_to(owner, to).await?;
+                self.refuse_emergency_sms(to)?;
                 // An Ask me prompt keeps the owner's choice at its delivery.
                 let ask_me = self
                     .owned
@@ -388,6 +434,7 @@ impl KernelRuntimeState {
                     .await;
                 let service = self.messages_service();
                 let target = service.outbound_target(owner, to)?;
+                self.refuse_emergency_sms(&target.peer)?;
                 let said = SaidBefore {
                     sudo,
                     ask_me,
@@ -406,6 +453,7 @@ impl KernelRuntimeState {
             MessagesCommand::ProposeAgentReply { thread_id, body } => {
                 self.refuse_agent_texts_when_off()?;
                 let target = self.messages_service().outbound_target(owner, thread_id)?;
+                self.refuse_emergency_sms(&target.peer)?;
                 return self
                     .request_sms_send_preview(owner, target, body, agent_id, session_id)
                     .await;
@@ -496,6 +544,7 @@ impl KernelRuntimeState {
                 Ok(MessagesResult::Thread { thread, messages })
             }
             MessagesCommand::Send { to, body } => {
+                let to = self.resolve_sms_to(owner_user_id, &to).await?;
                 self.prepare_call_texts_logged();
                 let before = service.current_revision();
                 let result = service

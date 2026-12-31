@@ -50,12 +50,16 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: MESSAGES_SEND.into(),
-            description: "Text an E.164 phone number or an existing thread_id. The person sees the recipient and exact text on a Send/Cancel card and nothing goes out before Send, unless the person lets agents text, or /sudo or an auto_reply rule covers it (then it sends at once). Do not add a closing signature or the owner's name unless the person asked for one. Returns approval_requested with the card_id while it waits; your inbox gets sms_send_answered when they answer.".into(),
+            description: "Text a saved contact by name, an E.164 phone number, or an existing thread_id. Call this at once with the name or spelled letters as heard; the machine looks up spelled rows first, then exact and sound-matching contacts. Never look in contacts first, never say somebody is missing without trying, and never ask for a number first. Only this tool's answer decides: one exact match sends at once; a sole near match -> text again with that exact name only if spelling differs by sound or accent (otherwise ask with clickable choices—only that person or number using your question tool, plain text only if no buttons exist); if two or more fit, ask with clickable choices—only the people or numbers using your question tool, plain text only if no buttons exist; if nobody fits, say so and offer to have the name spelled. Tell the person to whom you sent it. Sends at once when the person asked in this turn while unlocked, when agents may text while unlocked, under /sudo, or under an auto_reply rule. Do not add a closing signature or the owner's name unless the person asked for one. Otherwise (autonomous sends without a person's turn, locked phone, ask_me rule, or paid numbers) returns approval_requested with card_id and sends sms_send_answered to your inbox; only mention a Send/Cancel card if approval_requested is returned.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["to", "body"],
                 "properties": {
-                    "to": { "type": "string", "minLength": 1 },
+                    "to": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Saved contact name or spelled letters as heard, an E.164 phone number, or an existing thread_id"
+                    },
                     "body": { "type": "string", "minLength": 1, "maxLength": 1600 }
                 },
                 "additionalProperties": false
@@ -143,4 +147,35 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
             }),
         },
     ]
+}
+
+#[cfg(test)]
+mod row_2759_messages_send_spec_tests {
+    use super::*;
+
+    #[test]
+    fn row_2759_messages_send_spec_guards_near_match_and_avoids_stale_card_wording() {
+        let send_spec = messages_tool_specs()
+            .into_iter()
+            .find(|spec| spec.name == MESSAGES_SEND)
+            .expect("messages.send spec");
+        assert!(send_spec
+            .description
+            .contains("Never look in contacts first"));
+        assert!(send_spec.description.contains("differs by sound or accent"));
+        assert!(send_spec.description.contains("clickable choices"));
+        assert!(!send_spec.description.contains("plus Cancel"));
+        assert!(send_spec.description.contains("only the people or numbers"));
+        assert!(send_spec.description.contains("question tool"));
+        assert!(send_spec.description.contains("to whom you sent it"));
+        assert!(send_spec
+            .description
+            .contains("Do not add a closing signature"));
+        assert!(!send_spec
+            .description
+            .contains("nothing goes out before Send"));
+        assert!(send_spec
+            .description
+            .contains("only mention a Send/Cancel card if approval_requested is returned"));
+    }
 }

@@ -466,7 +466,7 @@
     },
     {
       "name": "mail_draft",
-      "description": "Create or update a draft, open it visibly in Mail Compose unless openCompose is false, and return its canonical sendSnapshot. When drafting in the owner's name, end with the owner's name (from their profile or the account's senderName) without asking; if no name is known, end cleanly without a dangling closing greeting.",
+      "description": "Create or update a draft, open it visibly in Mail Compose unless openCompose is false, and return its canonical sendSnapshot. When the person names someone to email, pass their spoken name or spelled letters straight into `to`/`cc`/`bcc` at once — Mail looks up contacts itself. Never check contacts first, never say somebody is missing without trying, and never ask for an email address first. Let only this tool's answer decide: one exact match drafts at once; a sole near match -> retry with that exact name only if it differs only by sound or accent (otherwise ask with clickable choices: only that address using your question tool, plain text only if no buttons exist); two or more fit -> ask with clickable choices (only the people or addresses using your question tool, plain text only if no buttons exist); nobody fits -> say so and offer to have the name spelled. When drafting in the owner's name, end with the owner's name (from their profile or the account's senderName) without asking; if no name is known, end cleanly without a dangling closing greeting.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -476,10 +476,11 @@
           "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
           "identityId": { "type": "string", "maxLength": 64 },
           "openCompose": { "type": "boolean" },
+          "resolveContacts": { "type": "boolean" },
           "replyTo": { "type": "string", "maxLength": 256 },
-          "to": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
-          "cc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
-          "bcc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
+          "to": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100, "description": "Recipient email addresses or saved contact names / spelled letters as heard." },
+          "cc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100, "description": "CC email addresses or saved contact names / spelled letters as heard." },
+          "bcc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100, "description": "BCC email addresses or saved contact names / spelled letters as heard." },
           "subject": { "type": "string", "maxLength": 998 },
           "inReplyTo": { "type": "string", "maxLength": 256 },
           "references": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 64 },
@@ -534,7 +535,7 @@
     },
     {
       "name": "mail_send",
-      "description": "Queue and send an email through the account's SMTP server",
+      "description": "Queue and send an email through the account's SMTP server. Tell the person to whom you sent it.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

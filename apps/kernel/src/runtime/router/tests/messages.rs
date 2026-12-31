@@ -2824,3 +2824,874 @@ fn person_asked_owner_agent_sends_sms_without_card_while_off_paid_guest_and_auto
     );
     assert_eq!(rig.backend.sent_messages().len(), 2);
 }
+
+#[test]
+fn agent_messages_send_resolves_spoken_and_spelled_contact_names_directly() {
+    let sms_specs = crate::transport::runtime_tools::messages_tool_specs();
+    let sms_spec = sms_specs
+        .iter()
+        .find(|spec| spec.name == MESSAGES_SEND)
+        .expect("chariox.messages.send spec");
+    assert!(
+        sms_spec
+            .description
+            .contains("Never look in contacts first"),
+        "MESSAGES_SEND must forbid checking contacts first: {}",
+        sms_spec.description
+    );
+    assert!(
+        sms_spec.description.contains("differs by sound or accent"),
+        "MESSAGES_SEND must restrict sole near-match retry to sound or accent differences: {}",
+        sms_spec.description
+    );
+    assert!(
+        sms_spec.description.contains("clickable choices")
+            && !sms_spec.description.contains("plus Cancel")
+            && sms_spec.description.contains("only the people or numbers")
+            && sms_spec.description.contains("question tool"),
+        "MESSAGES_SEND must instruct asking with clickable choices (only the people or numbers, no extra Cancel) via the question tool: {}",
+        sms_spec.description
+    );
+    assert!(
+        sms_spec.description.contains("to whom you sent it"),
+        "MESSAGES_SEND must tell the agent to say to whom it sent the text: {}",
+        sms_spec.description
+    );
+    assert!(
+        sms_spec.description.contains("spelled"),
+        "MESSAGES_SEND must mention spelled contact names: {}",
+        sms_spec.description
+    );
+
+    let rig = SendPreviewRig::new_local();
+    crate::runtime::state::agent_texts::set_for_test(
+        &rig.harness.runtime_state(),
+        AgentSwitch::Ask,
+    );
+    let (_run, _token) = rig.launch_agent(&rig.agent);
+    rig.harness.with_app_mut(|app| {
+        crate::test_support::admit_room_test_turn(app, &rig.session, &rig.agent);
+    });
+    let add_contact = |name: &str, number: &str| {
+        let req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+            "PersonContacts": {
+                "command": {
+                    "action": "create",
+                    "contact": {
+                        "name": name,
+                        "phones": [{ "number": number }],
+                        "favorite": false,
+                        "is_me": false
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        rig.harness
+            .dispatch_as_user(&rig.owner, req)
+            .expect("contact created");
+    };
+    add_contact("Aino Korhonen Test", "+358401000101");
+    add_contact("Veikko Halonen Test", "+358401000102");
+    add_contact("Sanna Virtanen Test", "+358401000103");
+    add_contact("Sanna Virta Test", "+358401000104");
+    add_contact("José Morales Test", "+34600100105");
+    add_contact("Henrik Laine Test", "+358401000106");
+
+    let send_text = |to: &str, body: &str| {
+        rig.tool(MESSAGES_SEND, serde_json::json!({ "to": to, "body": body }))
+            .map(|result| result.payload)
+            .map_err(|error| error.to_string())
+    };
+
+    // Direct spoken invented contact name sends at once without a card when the owner asked.
+    let res = send_text("Aino Korhonen Test", "Hei Aino, nähdään pian.")
+        .expect("exact contact name sends");
+    assert_eq!(res["kind"], "sent");
+    assert_eq!(
+        rig.backend.sent_messages().last().unwrap().1,
+        "+358401000101"
+    );
+
+    // Accent-only difference resolves as a unique exact match without asking.
+    let res = send_text("Jose Morales Test", "Hola Jose.")
+        .expect("accent-folded exact contact name sends");
+    assert_eq!(res["kind"], "sent");
+    assert_eq!(
+        rig.backend.sent_messages().last().unwrap().1,
+        "+34600100105"
+    );
+
+    // Spelled invented name resolves and sends directly.
+    let res = send_text("V-E-I-K-K-O H-A-L-O-N-E-N", "Hei Veikko, tulen kohta.")
+        .expect("spelled contact name sends");
+    assert_eq!(res["kind"], "sent");
+    assert_eq!(
+        rig.backend.sent_messages().last().unwrap().1,
+        "+358401000102"
+    );
+
+    // Single non-exact sound/spelling near match (Henrick -> Henrik) must NOT send silently: return
+    // an ordinary non-error answer with the nearest exact name + sound/accent guard + "Nothing was sent.",
+    // then succeed once retried with that exact name.
+    let sent_before_near = rig.backend.sent_messages().len();
+    let near_res = send_text("Henrick Laine Test", "Hei Henrik, olen matkalla.")
+        .expect("single non-exact near match returns ordinary non-error answer");
+    assert_eq!(near_res["kind"], "recipient_choice_needed");
+    assert_eq!(near_res["sent"], false);
+    let near_msg = near_res["status"].as_str().unwrap_or("");
+    assert!(
+        near_msg.contains("Henrik Laine Test")
+            && near_msg.contains("differs only by sound or accent")
+            && near_msg.contains("Nothing was sent"),
+        "single near-match answer must name the closest contact, guard sound/accent retry, and say nothing was sent: {near_msg}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), sent_before_near);
+
+    let res = send_text("Henrik Laine Test", "Hei Henrik, olen matkalla.")
+        .expect("retrying with the exact contact name sends");
+    assert_eq!(res["kind"], "sent");
+    assert_eq!(
+        rig.backend.sent_messages().last().unwrap().1,
+        "+358401000106"
+    );
+
+    // Unfinished cut-off spelling never sends blindly.
+    let sent_before = rig.backend.sent_messages().len();
+    let unfinished = send_text("V double E double", "Hei, oletko siellä?")
+        .expect("unfinished spelled name returns ordinary non-error answer");
+    assert_eq!(unfinished["kind"], "recipient_choice_needed");
+    assert_eq!(unfinished["sent"], false);
+    assert!(
+        unfinished["status"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Nothing was sent"),
+        "unfinished spelling answer must say nothing was sent: {unfinished}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), sent_before);
+
+    // Two matching contacts return an ordinary choice answer without sending.
+    let ambig = send_text("Sanna", "Hei Sanna, soitellaan.")
+        .expect("ambiguous contact name returns ordinary non-error choice answer");
+    assert_eq!(ambig["kind"], "recipient_choice_needed");
+    assert_eq!(ambig["sent"], false);
+    let ambig_msg = ambig["status"].as_str().unwrap_or("");
+    assert!(
+        ambig_msg.contains("Sanna Virtanen Test") && ambig_msg.contains("Sanna Virta Test"),
+        "ambiguous answer should name both candidates: {ambig_msg}"
+    );
+    assert!(
+        ambig_msg.contains("Nothing was sent"),
+        "ambiguous answer must say nothing was sent: {ambig_msg}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), sent_before);
+
+    // Unknown name says nobody matched and offers to have the name spelled.
+    let miss = send_text("Mikko Koskinen Test", "Hei Mikko, nähdään huomenna.")
+        .expect("unknown contact name returns ordinary non-error answer");
+    assert_eq!(miss["kind"], "recipient_choice_needed");
+    assert_eq!(miss["sent"], false);
+    let miss_msg = miss["status"].as_str().unwrap_or("");
+    assert!(
+        miss_msg.to_lowercase().contains("spell"),
+        "unknown answer should offer to have the name spelled: {miss_msg}"
+    );
+    assert!(
+        miss_msg.contains("Nothing was sent"),
+        "unknown answer must say nothing was sent: {miss_msg}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), sent_before);
+
+    // One contact with TWO saved phone numbers (exact AND near match) must return choice answer without sending.
+    let multi_phone_req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+        "PersonContacts": {
+            "command": {
+                "action": "create",
+                "contact": {
+                    "name": "Matti Meikäläinen Test",
+                    "phones": [
+                        { "number": "+358401000201", "label": "mobile" },
+                        { "number": "+358401000202", "label": "work" }
+                    ],
+                    "favorite": false,
+                    "is_me": false
+                }
+            }
+        }
+    }))
+    .unwrap();
+    rig.harness
+        .dispatch_as_user(&rig.owner, multi_phone_req)
+        .expect("multi-phone contact created");
+
+    let multi_exact = send_text("Matti Meikäläinen Test", "Hei Matti, soitellaan.")
+        .expect("contact with two phone numbers returns ordinary choice answer");
+    assert_eq!(multi_exact["kind"], "recipient_choice_needed");
+    assert_eq!(multi_exact["sent"], false);
+    let multi_exact_msg = multi_exact["status"].as_str().unwrap_or("");
+    assert!(
+        multi_exact_msg.contains("More than one saved number fits")
+            && multi_exact_msg.contains("Nothing was sent"),
+        "multi-number answer must ask which number and send nothing: {multi_exact_msg}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), sent_before);
+
+    let multi_near = send_text("Mati Meikäläinen Test", "Hei Matti, olen myöhässä.")
+        .expect("near-matching contact with two phone numbers returns ordinary choice answer");
+    assert_eq!(multi_near["kind"], "recipient_choice_needed");
+    assert_eq!(multi_near["sent"], false);
+    let multi_near_msg = multi_near["status"].as_str().unwrap_or("");
+    assert!(
+        multi_near_msg.contains("More than one saved number fits")
+            && multi_near_msg.contains("Nothing was sent"),
+        "near-match multi-number answer must ask which number and send nothing: {multi_near_msg}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), sent_before);
+
+    // Two near-matching spoken contacts (`found.len() == 0, near.len() >= 2`) must return choice answer and never pick one.
+    let near_ambig = send_text("Sana", "Hei, nähdään pian.")
+        .expect("two near-matching contacts return ordinary choice answer");
+    assert_eq!(near_ambig["kind"], "recipient_choice_needed");
+    assert_eq!(near_ambig["sent"], false);
+    let near_ambig_msg = near_ambig["status"].as_str().unwrap_or("");
+    assert!(
+        near_ambig_msg.contains("Sanna Virtanen Test")
+            && near_ambig_msg.contains("Sanna Virta Test")
+            && near_ambig_msg.contains("Nothing was sent"),
+        "near-match ambiguity must name both candidates and send nothing: {near_ambig_msg}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), sent_before);
+}
+
+#[test]
+fn agent_messages_send_second_request_after_near_match_cancel_changed_name_and_large_book() {
+    // S1 (Cancel): near-match refusal, cancelled sms_reply_approval card for Veikko, then
+    // second request for Aino must target only Aino and send 0 texts to Veikko.
+    {
+        let rig = SendPreviewRig::new_local();
+        crate::runtime::state::agent_texts::set_for_test(
+            &rig.harness.runtime_state(),
+            AgentSwitch::Ask,
+        );
+        let (_run, _token) = rig.launch_agent(&rig.agent);
+        let add_contact = |name: &str, number: &str| {
+            let req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+                "PersonContacts": {
+                    "command": {
+                        "action": "create",
+                        "contact": {
+                            "name": name,
+                            "phones": [{ "number": number }],
+                            "favorite": false,
+                            "is_me": false
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            rig.harness
+                .dispatch_as_user(&rig.owner, req)
+                .expect("contact created");
+        };
+        add_contact("Aino Korhonen Test", "+358401000101");
+        add_contact("Veikko Halonen Test", "+358401000102");
+
+        let near_res = rig
+            .tool(
+                MESSAGES_SEND,
+                serde_json::json!({ "to": "Veiko Halonen Test", "body": "Hei" }),
+            )
+            .expect("single near match returns ordinary non-error answer before raising any card");
+        assert_eq!(near_res.payload["kind"], "recipient_choice_needed");
+        assert_eq!(near_res.payload["sent"], false);
+        let near_msg = near_res.payload["status"].as_str().unwrap_or("");
+        assert!(
+            near_msg.contains("Veikko Halonen Test") && near_msg.contains("Nothing was sent"),
+            "{near_msg}"
+        );
+        assert!(rig.backend.sent_messages().is_empty());
+
+        // Card-gated path (without owner-asked auto-send): raise card for Veikko and Cancel it.
+        let waiting = rig
+            .tool(
+                MESSAGES_SEND,
+                serde_json::json!({ "to": "Veikko Halonen Test", "body": "Hei Veikko" }),
+            )
+            .expect("card-gated exact name raises approval card");
+        assert_eq!(waiting.payload["kind"], "approval_requested");
+        let card_1 = waiting.payload["card_id"].as_str().unwrap().to_string();
+        assert!(rig
+            .card(&card_1)
+            .title()
+            .is_some_and(|title| title.contains("+358401000102")));
+        rig.answer(&card_1, "cancel");
+        let told = rig.settled(&card_1);
+        assert_eq!(told["status"], "cancelled", "{told}");
+        assert!(rig.backend.sent_messages().is_empty());
+
+        // Subsequent request for Aino targets only Aino; Veikko gets 0 texts.
+        let waiting_2 = rig
+            .tool(
+                MESSAGES_SEND,
+                serde_json::json!({ "to": "Aino Korhonen Test", "body": "Hei Aino" }),
+            )
+            .expect("second request raises card for Aino");
+        let card_2 = waiting_2.payload["card_id"].as_str().unwrap().to_string();
+        assert!(rig
+            .card(&card_2)
+            .title()
+            .is_some_and(|title| title.contains("+358401000101")));
+        rig.answer(&card_2, "send");
+        let told_2 = rig.settled(&card_2);
+        assert_eq!(told_2["status"], "sent", "{told_2}");
+        let sent = rig.backend.sent_messages();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, "+358401000101");
+    }
+
+    // S2 (Changed name) + S3 (55-entry address book): after near-match refusal on #54 Veikko,
+    // changed name to another near match, unknown, 10-way ambiguous Sanna (8 + "and 2 more"),
+    // and finally exact #55 Aino delivers ONLY to #55 and 0 texts to Veikko or any Sanna.
+    {
+        let rig = SendPreviewRig::new_local();
+        crate::runtime::state::agent_texts::set_for_test(
+            &rig.harness.runtime_state(),
+            AgentSwitch::Ask,
+        );
+        let (_run, _token) = rig.launch_agent(&rig.agent);
+        rig.harness.with_app_mut(|app| {
+            crate::test_support::admit_room_test_turn(app, &rig.session, &rig.agent);
+        });
+        let add_contact = |name: &str, number: &str| {
+            let req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+                "PersonContacts": {
+                    "command": {
+                        "action": "create",
+                        "contact": {
+                            "name": name,
+                            "phones": [{ "number": number }],
+                            "favorite": false,
+                            "is_me": false
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            rig.harness
+                .dispatch_as_user(&rig.owner, req)
+                .expect("contact created");
+        };
+        for idx in 1..=43u32 {
+            add_contact(
+                &format!("Kontakti {idx:02}"),
+                &format!("+3584010000{idx:02}"),
+            );
+        }
+        for idx in 1..=10u32 {
+            add_contact(
+                &format!("Sanna Surname{idx:02}"),
+                &format!("+3584010001{idx:02}"),
+            );
+        }
+        add_contact("Veikko Halonen Test", "+358401000154");
+        add_contact("Aino Korhonen Test", "+358401000155");
+
+        let send = |to: &str, body: &str| {
+            rig.tool(MESSAGES_SEND, serde_json::json!({ "to": to, "body": body }))
+                .map(|result| result.payload)
+                .map_err(|error| error.to_string())
+        };
+
+        // Request #1: near match at #54 returns ordinary answer without sending.
+        let near_veikko = send("Veiko Halonen Test", "Hei Veikko")
+            .expect("near match #54 returns ordinary answer");
+        assert_eq!(near_veikko["kind"], "recipient_choice_needed");
+        assert_eq!(near_veikko["sent"], false);
+        let near_veikko_msg = near_veikko["status"].as_str().unwrap_or("");
+        assert!(
+            near_veikko_msg.contains("Veikko Halonen Test")
+                && near_veikko_msg.contains("Nothing was sent"),
+            "{near_veikko_msg}"
+        );
+        assert!(rig.backend.sent_messages().is_empty());
+
+        // S2a: changed to different near match names ONLY Aino (never Veikko).
+        let near_aino = send("Aino Koronen Test", "Hei Aino")
+            .expect("different near match returns ordinary answer");
+        assert_eq!(near_aino["kind"], "recipient_choice_needed");
+        assert_eq!(near_aino["sent"], false);
+        let near_aino_msg = near_aino["status"].as_str().unwrap_or("");
+        assert!(
+            near_aino_msg.contains("Aino Korhonen Test")
+                && !near_aino_msg.contains("Veikko Halonen Test")
+                && near_aino_msg.contains("Nothing was sent"),
+            "{near_aino_msg}"
+        );
+        assert!(rig.backend.sent_messages().is_empty());
+
+        // S2b: changed to unknown returns ordinary answer with spell prompt.
+        let unknown = send("Mikko Koskinen Test", "Hei Mikko")
+            .expect("unknown contact returns ordinary answer");
+        assert_eq!(unknown["kind"], "recipient_choice_needed");
+        assert_eq!(unknown["sent"], false);
+        let unknown_msg = unknown["status"].as_str().unwrap_or("");
+        assert!(
+            unknown_msg.to_lowercase().contains("spell")
+                && unknown_msg.contains("Nothing was sent"),
+            "{unknown_msg}"
+        );
+        assert!(rig.backend.sent_messages().is_empty());
+
+        // S3a: changed to 10-contact ambiguous Sanna lists 8 + "and 2 more", 0 sent.
+        let ambig_sanna =
+            send("Sanna", "Hei Sanna").expect("10-way ambiguous Sanna returns ordinary answer");
+        assert_eq!(ambig_sanna["kind"], "recipient_choice_needed");
+        assert_eq!(ambig_sanna["sent"], false);
+        let ambig_sanna_msg = ambig_sanna["status"].as_str().unwrap_or("");
+        assert!(
+            ambig_sanna_msg.contains("and 2 more") && ambig_sanna_msg.contains("Nothing was sent"),
+            "{ambig_sanna_msg}"
+        );
+        assert!(rig.backend.sent_messages().is_empty());
+
+        // S2c + S3b: changed to exact #55 Aino sends ONLY to +358401000155.
+        let res = send("Aino Korhonen Test", "Hei Aino, nähdään pian.")
+            .expect("exact contact #55 must send");
+        assert_eq!(res["kind"], "sent");
+        let sent = rig.backend.sent_messages();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, "+358401000155");
+    }
+}
+
+#[test]
+fn row_2759_emergency_and_paid_numbers_blocked_by_contact_name_and_by_thread() {
+    let rig = SendPreviewRig::new_local();
+    crate::runtime::state::agent_texts::set_for_test(
+        &rig.harness.runtime_state(),
+        AgentSwitch::Allow,
+    );
+    let (_run, _token) = rig.launch_agent(&rig.agent);
+    rig.harness.with_app_mut(|app| {
+        crate::test_support::admit_room_test_turn(app, &rig.session, &rig.agent);
+    });
+    let add_contact = |name: &str, number: &str| {
+        let req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+            "PersonContacts": {
+                "command": {
+                    "action": "create",
+                    "contact": {
+                        "name": name,
+                        "phones": [{ "number": number }],
+                        "favorite": false,
+                        "is_me": false
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        rig.harness
+            .dispatch_as_user(&rig.owner, req)
+            .expect("contact created");
+    };
+    add_contact("Alert Desk Test", "112");
+    add_contact("Alert Plus Test", "+112");
+    add_contact("Alert Country Test", "+358112");
+    add_contact("Paid Service Test", "+18765550100");
+
+    // 1) Emergency numbers (short, plus-prefixed, and country-prefixed) saved under a contact name
+    // must be refused outright (0 sent, no card).
+    for contact_name in ["Alert Desk Test", "Alert Plus Test", "Alert Country Test"] {
+        let err = rig
+            .tool(
+                MESSAGES_SEND,
+                serde_json::json!({ "to": contact_name, "body": "Test" }),
+            )
+            .expect_err("emergency number resolved from contact name must be refused");
+        assert!(
+            err.to_string().contains("emergency") && err.to_string().contains("Nothing was sent"),
+            "expected emergency refusal for {contact_name}: {err}"
+        );
+    }
+    assert!(rig.backend.sent_messages().is_empty());
+
+    // 2) Existing replyable (`can_reply: true`) emergency thread must hit `refuse_emergency_sms`
+    // (never `messages_thread_read_only`, never sent, no card) on both Send and ProposeAgentReply.
+    let emergency_thread_id = "thread-emergency-replyable-test".to_string();
+    rig.harness
+        .runtime_state()
+        .durable_state_store()
+        .record_sms_message(crate::durable_state::StoredSmsRecord {
+            message_id: "msg-emergency-replyable-test".to_string(),
+            thread_id: emergency_thread_id.clone(),
+            owner_user_id: rig.owner.clone(),
+            peer: "+358112".to_string(),
+            can_reply: true,
+            direction: crate::local::SmsDirection::Inbound,
+            state: crate::local::SmsDeliveryState::Received,
+            body: "Alert notice".to_string(),
+            timestamp_ms: 1_700_000_040_000,
+            read_at_ms: None,
+            sent_by: crate::local::SmsSenderKind::Peer,
+            agent_id: None,
+            session_id: None,
+            modem_sms_path: None,
+            error_code: None,
+            error_message: None,
+        })
+        .expect("record replyable emergency thread");
+    let emergency_thread_err = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": emergency_thread_id, "body": "Test reply" }),
+        )
+        .expect_err("replying to a replyable emergency thread must hit refuse_emergency_sms");
+    assert!(
+        emergency_thread_err.to_string().contains("emergency")
+            && emergency_thread_err.to_string().contains("Nothing was sent"),
+        "expected messages_emergency_number refusal on replyable emergency thread: {emergency_thread_err}"
+    );
+    let emergency_propose_err = rig
+        .tool(
+            MESSAGES_PROPOSE_REPLY,
+            serde_json::json!({ "thread_id": emergency_thread_id, "body": "Test reply" }),
+        )
+        .expect_err("propose_reply on a replyable emergency thread must hit refuse_emergency_sms");
+    assert!(
+        emergency_propose_err.to_string().contains("emergency")
+            && emergency_propose_err
+                .to_string()
+                .contains("Nothing was sent"),
+        "expected messages_emergency_number refusal on propose_reply: {emergency_propose_err}"
+    );
+    assert!(rig.backend.sent_messages().is_empty());
+
+    // 3) Paid number saved under a contact name still triggers the paid-number check after resolution
+    // (must raise an approval card, never auto-send even under Allow + person_asked).
+    let paid_by_name = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Paid Service Test", "body": "INFO" }),
+        )
+        .expect("paid contact name must request preview card instead of auto-sending");
+    assert_eq!(paid_by_name.payload["kind"], "approval_requested");
+    assert!(rig.backend.sent_messages().is_empty());
+
+    // 4) Existing thread with a paid number also stays gated behind an approval card (0 auto-sent).
+    let paid_item = rig
+        .backend
+        .push_incoming("+18765550100", "Reply INFO", 1_700_000_050_000);
+    let paid_thread_id = rig.harness.block_on_test_task(async {
+        let state = rig.harness.runtime_state();
+        let ev = state
+            .messages_service()
+            .ingest_modem_sms(&rig.owner, paid_item)
+            .await
+            .unwrap()
+            .expect("event");
+        ev.thread.thread_id
+    });
+    let paid_by_thread = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": paid_thread_id, "body": "INFO" }),
+        )
+        .expect("paid thread must request preview card instead of auto-sending");
+    assert_eq!(paid_by_thread.payload["kind"], "approval_requested");
+    assert!(rig.backend.sent_messages().is_empty());
+}
+
+#[test]
+fn row_2759_ambiguous_and_near_contact_return_ordinary_button_choice_while_faults_error() {
+    let sms_specs = crate::transport::runtime_tools::messages_tool_specs();
+    let sms_spec = sms_specs
+        .iter()
+        .find(|spec| spec.name == MESSAGES_SEND)
+        .expect("chariox.messages.send spec");
+    assert!(
+        sms_spec.description.contains("question tool")
+            && !sms_spec.description.contains("plus Cancel")
+            && sms_spec.description.contains("only the people or numbers")
+            && (sms_spec.description.contains("buttons")
+                || sms_spec.description.contains("choices")),
+        "MESSAGES_SEND must instruct asking with button choices (only the people or numbers, no extra Cancel) via the question tool: {}",
+        sms_spec.description
+    );
+
+    let rig = SendPreviewRig::new_local();
+    crate::runtime::state::agent_texts::set_for_test(
+        &rig.harness.runtime_state(),
+        AgentSwitch::Ask,
+    );
+    let (_run, _token) = rig.launch_agent(&rig.agent);
+    rig.harness.with_app_mut(|app| {
+        crate::test_support::admit_room_test_turn(app, &rig.session, &rig.agent);
+    });
+    let add_contact = |name: &str, phones: serde_json::Value| {
+        let req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+            "PersonContacts": {
+                "command": {
+                    "action": "create",
+                    "contact": {
+                        "name": name,
+                        "phones": phones,
+                        "favorite": false,
+                        "is_me": false
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        rig.harness
+            .dispatch_as_user(&rig.owner, req)
+            .expect("contact created");
+    };
+    add_contact(
+        "Henrik Halonen Test",
+        serde_json::json!([{ "number": "+12025550102", "label": "mobile" }]),
+    );
+    add_contact(
+        "Sami Korhonen Test",
+        serde_json::json!([{ "number": "+12025550103", "label": "mobile" }]),
+    );
+    add_contact(
+        "Sani Korhonen Test",
+        serde_json::json!([{ "number": "+12025550104", "label": "mobile" }]),
+    );
+    add_contact(
+        "Nora Salminen Test",
+        serde_json::json!([
+            { "number": "+12025550105", "label": "home" },
+            { "number": "+12025550106", "label": "work" }
+        ]),
+    );
+    add_contact(
+        "Alert Desk Test",
+        serde_json::json!([{ "number": "112", "label": "other" }]),
+    );
+
+    // 1. Two near contacts -> ordinary non-error answer (no red tool error), 0 sent, button wording.
+    let two_contacts = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Sari Korhonen Test", "body": "Please take a look." }),
+        )
+        .expect("two near contacts must return an ordinary non-error choice answer");
+    assert!(two_contacts.ok);
+    assert_eq!(two_contacts.payload["kind"], "recipient_choice_needed");
+    assert_eq!(two_contacts.payload["sent"], false);
+    assert_eq!(two_contacts.payload["code"], "messages_contact_unclear");
+    let status_two = two_contacts.payload["status"].as_str().unwrap_or("");
+    assert!(
+        status_two.contains("Sami Korhonen Test")
+            && status_two.contains("Sani Korhonen Test")
+            && status_two.contains("Nothing was sent")
+            && !status_two.contains("Cancel")
+            && status_two.contains("only the people")
+            && status_two.contains("question tool"),
+        "unexpected two-contact answer: {status_two}"
+    );
+    assert!(rig.backend.sent_messages().is_empty());
+
+    // 2. Near contact with two numbers -> ordinary non-error answer, 0 sent, button wording.
+    let two_nums = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Norra Salminen Test", "body": "Uploaded the notes." }),
+        )
+        .expect("near contact with two numbers must return an ordinary non-error choice answer");
+    assert!(two_nums.ok);
+    assert_eq!(two_nums.payload["kind"], "recipient_choice_needed");
+    assert_eq!(two_nums.payload["sent"], false);
+    assert_eq!(two_nums.payload["code"], "messages_contact_unclear");
+    let status_nums = two_nums.payload["status"].as_str().unwrap_or("");
+    assert!(
+        status_nums.contains("Nora Salminen Test")
+            && status_nums.contains("0105")
+            && status_nums.contains("0106")
+            && status_nums.contains("Nothing was sent")
+            && !status_nums.contains("Cancel")
+            && status_nums.contains("only the numbers")
+            && status_nums.contains("question tool"),
+        "unexpected multi-number answer: {status_nums}"
+    );
+    assert!(rig.backend.sent_messages().is_empty());
+
+    // 3. Single sound-near contact (Henrick -> Henrik) -> ordinary non-error answer, 0 sent.
+    let near = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Henrick Halonen Test", "body": "Thursday works for me." }),
+        )
+        .expect("single near match must return an ordinary non-error answer");
+    assert!(near.ok);
+    assert_eq!(near.payload["kind"], "recipient_choice_needed");
+    assert_eq!(near.payload["sent"], false);
+    assert_eq!(near.payload["code"], "messages_contact_not_found");
+    let status_near = near.payload["status"].as_str().unwrap_or("");
+    assert!(
+        status_near.contains("Henrik Halonen Test")
+            && status_near.contains("differs only by sound or accent")
+            && !status_near.contains("Cancel")
+            && status_near.contains("only that contact or number")
+            && status_near.contains("Nothing was sent"),
+        "unexpected single near-match answer: {status_near}"
+    );
+    assert!(rig.backend.sent_messages().is_empty());
+
+    // 4. Real fault (emergency number via contact name) MUST still return Err (red).
+    let emergency_err = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Alert Desk Test", "body": "Test" }),
+        )
+        .expect_err("real fault (emergency number) must stay an error");
+    assert!(
+        emergency_err.to_string().contains("emergency")
+            && emergency_err.to_string().contains("Nothing was sent"),
+        "{emergency_err}"
+    );
+    assert!(rig.backend.sent_messages().is_empty());
+}
+
+#[test]
+fn row2759_contact_saved_without_country_code_qualifies_with_sim_home_country_and_guards_unknown_paid_emergency(
+) {
+    let rig = SendPreviewRig::new_local();
+    assert_eq!(rig.agent_texts(), AgentSwitch::Allow);
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    modem.simulate_network_context(Vec::new(), Some("24405"), Some("24405"), Some("home"));
+
+    rig.harness
+        .runtime_state()
+        .change_person_contacts(|_| {
+            Ok(vec![
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "pekka-nat".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Pekka National Test".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "040 1234567".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "sanna-00".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Sanna Intl Test".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "00358 40 7654321".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "paid-nat".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Helpline Paid Test".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "0600 555 010".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "emg-112".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Emergency Desk Test".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "112".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+            ])
+        })
+        .unwrap();
+
+    // 1. "040 1234567" with a Finnish SIM (244) is sent once to +358401234567.
+    let sent = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Pekka National Test", "body": "Hei Pekka" }),
+        )
+        .expect("national contact number with Finnish SIM must send");
+    assert_eq!(sent.payload["kind"], "sent", "got {:?}", sent.payload);
+    assert_eq!(sent.payload["message"]["peer"], "+358401234567");
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+    assert_eq!(rig.backend.sent_messages()[0].1, "+358401234567");
+
+    // 1b. "00358 40 7654321" converts 00 -> + and sends once to +358407654321.
+    let sent_00 = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Sanna Intl Test", "body": "Hei Sanna" }),
+        )
+        .expect("00-prefixed contact number must convert to + and send");
+    assert_eq!(sent_00.payload["kind"], "sent", "got {:?}", sent_00.payload);
+    assert_eq!(sent_00.payload["message"]["peer"], "+358407654321");
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+
+    // 2. National paid number ("0600 555 010" -> +358600555010) raises the approval card and sends nothing.
+    let paid = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Helpline Paid Test", "body": "Question" }),
+        )
+        .expect("national paid number must return approval_requested card");
+    assert_eq!(
+        paid.payload["kind"], "approval_requested",
+        "paid national contact must require approval card: {:?}",
+        paid.payload
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+
+    // 3. 112 stays refused as emergency.
+    let emg_err = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Emergency Desk Test", "body": "Test" }),
+        )
+        .expect_err("112 contact must stay refused");
+    assert!(
+        emg_err.to_string().contains("emergency")
+            && emg_err.to_string().contains("Nothing was sent"),
+        "{emg_err}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+
+    // 4. Home country unknown: ordinary answer (ok=true, sent=false) naming the person and saved
+    //    number and asking for a new try with the full number; nothing is sent.
+    modem.simulate_network_context(Vec::new(), None, None, None);
+    let unknown = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Pekka National Test", "body": "Hei again" }),
+        )
+        .expect("unknown home country must return ordinary non-error answer");
+    assert!(unknown.ok);
+    assert_eq!(unknown.payload["sent"], false);
+    assert_eq!(
+        unknown.payload["code"],
+        "messages_contact_needs_country_code"
+    );
+    let status = unknown.payload["status"].as_str().unwrap_or("");
+    assert!(
+        status.contains("Pekka National Test")
+            && status.contains("040 1234567")
+            && status.contains("Nothing was sent")
+            && status.contains("full number"),
+        "unexpected unknown-country status: {status}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+}

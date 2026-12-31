@@ -147,7 +147,34 @@ impl KernelRuntimeState {
             }
         };
 
-        let result = self.messages_agent_request(session, agent, command).await?;
+        let result = match self.messages_agent_request(session, agent, command).await {
+            Ok(result) => result,
+            Err(DaemonError::RelayTransport {
+                operation: "messages",
+                code,
+                message,
+                ..
+            }) if name == MESSAGES_SEND
+                && matches!(
+                    code.as_str(),
+                    "messages_contact_unclear"
+                        | "messages_contact_not_found"
+                        | "messages_contact_needs_country_code"
+                ) =>
+            {
+                self.authorize_current_external_response()?;
+                return Ok(RuntimeToolResult {
+                    ok: true,
+                    payload: serde_json::json!({
+                        "kind": "recipient_choice_needed",
+                        "sent": false,
+                        "code": code,
+                        "status": message,
+                    }),
+                });
+            }
+            Err(error) => return Err(error),
+        };
         self.authorize_current_external_response()?;
         let mut payload =
             serde_json::to_value(&result).map_err(|error| DaemonError::LocalTransport {
