@@ -788,6 +788,11 @@ impl KernelRuntimeState {
         if outcome != crate::local::InteractionOutcome::Dismissed {
             self.schedule_question_answer_delivery(interaction_id)?;
         }
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        if interaction_id.starts_with(crate::runtime::app_install_control::QUESTION_PREFIX) {
+            // The answer is stored by the next maintenance pass: run it now, not at the idle interval.
+            self.owned.runtime_projection_changes.record_change();
+        }
         Ok(outcome)
     }
 

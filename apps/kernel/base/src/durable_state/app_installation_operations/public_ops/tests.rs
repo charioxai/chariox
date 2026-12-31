@@ -264,6 +264,7 @@ fn update_input(expected_generation: u64) -> InstallInput {
         update: Some(UpdateTarget {
             installation_id: "installed".into(),
             expected_generation,
+            begun_by_kernel: false,
         }),
         ..input()
     }
@@ -934,6 +935,7 @@ mod deployment_consent {
                     update: Some(UpdateTarget {
                         installation_id: "installed".into(),
                         expected_generation: 1,
+                        begun_by_kernel: false,
                     }),
                     deployment: Some(DeploymentInstall {
                         consent: "app_deploy_1".into(),
@@ -1271,5 +1273,124 @@ fn row_2425_signed_store_install_approves_directly_without_prompt_while_local_an
             InstallReviewDisposition::Prompt(_)
         ),
         "local file install must still prompt"
+    );
+}
+
+#[test]
+fn an_update_nobody_asked_for_that_adds_rights_asks_the_owner_even_from_the_store() {
+    use chariox_app_runtime::installation::channel::AcquisitionSource;
+    let f = Fixture::new();
+    let next = release("1.1.0", 0, true, &f.store);
+    let digest = next.release_metadata().package_digest.clone();
+    let mut input = update_input(1);
+    input.source = AcquisitionSource::Library;
+    input.session_id = String::new();
+    input.update.as_mut().unwrap().begun_by_kernel = true;
+    // The mark is stored with the operation, so a kernel restart still asks.
+    let stored = serde_json::to_string(&input).unwrap();
+    assert_eq!(
+        serde_json::from_str::<InstallInput>(&stored).unwrap(),
+        input
+    );
+    assert!(
+        !serde_json::to_string(&update_input(1))
+            .unwrap()
+            .contains("begun_by_kernel"),
+        "ordinary updates keep their stored form"
+    );
+    f.store
+        .reserve_app_install("alice", "contract", input, &digest, budget())
+        .unwrap();
+    // Nothing is staged yet, and still every other check sees that this update runs.
+    let unfinished = |f: &Fixture| {
+        f.store
+            .installations_with_unfinished_operations("alice")
+            .unwrap()
+    };
+    assert!(unfinished(&f).contains("installed"));
+    f.store
+        .complete_app_install_preparation("alice", "contract", next, budget())
+        .unwrap();
+    let InstallReviewDisposition::Prompt(challenge) = f
+        .store
+        .arm_app_install_review("alice", "contract", "contract-card", budget())
+        .unwrap()
+    else {
+        panic!("an update nobody asked for must not get new rights by itself");
+    };
+    assert!(challenge.is_update());
+    let added = challenge.new_rights();
+    assert!(!added.is_empty(), "the question names what is new");
+    let question = |f: &Fixture| f.store.app_update_questions("alice").unwrap().remove(0);
+    let open = question(&f);
+    assert!(open.open);
+    assert_eq!(
+        (open.installation_id.as_str(), open.version.as_str()),
+        ("installed", "1.1.0")
+    );
+    assert_eq!(open.new_rights, added);
+
+    // A kernel that starts again asks the same single question.
+    let InstallReviewDisposition::Prompt(challenge) = f
+        .store
+        .arm_app_install_review("alice", "contract", "after-restart", budget())
+        .unwrap()
+    else {
+        panic!("the question returns after a restart");
+    };
+    assert_eq!(challenge.new_rights(), added);
+    assert_eq!(f.store.app_update_questions("alice").unwrap().len(), 1);
+
+    let declined = f
+        .store
+        .decide_app_install(Arc::new(challenge), false, budget())
+        .unwrap();
+    assert_eq!(declined.phase, InstallPhase::Cancelled);
+    let answered = question(&f);
+    assert!(!answered.open, "Not now is kept");
+    assert!(unfinished(&f).is_empty());
+    assert_eq!(answered.package_digest, digest);
+    let installed = f.store.get_app_installation("alice", "installed").unwrap();
+    assert_eq!(installed.generation, 1);
+    assert!(installed.active.is_some());
+}
+
+/// Questions nobody has answered yet may wait for days; they take no place from what the owner installs.
+#[test]
+fn unanswered_update_questions_do_not_block_an_install_and_are_limited_themselves() {
+    let f = Fixture::new();
+    let question = |number: usize| {
+        let mut input = update_input(1);
+        input.update.as_mut().unwrap().begun_by_kernel = true;
+        Connection::open(f.store.path())
+            .unwrap()
+            .execute(
+                "INSERT INTO app_installation_operations(owner_id,request_id,installation_id,package_digest,phase,
+                 session_id,interaction_id,created_ms,updated_ms,base_generation,generation,input_json)
+                 VALUES('alice',?1,?1,'sha256:x','approval','',?1,1,1,1,2,?2)",
+                rusqlite::params![
+                    format!("question-{number}"),
+                    serde_json::to_string(&input).unwrap()
+                ],
+            )
+            .unwrap();
+    };
+    for number in 0..OPEN_UPDATE_QUESTIONS as usize {
+        question(number);
+    }
+    assert_eq!(f.reserve("install").phase, InstallPhase::Preparing);
+    let mut one_more = update_input(1);
+    one_more.update.as_mut().unwrap().begun_by_kernel = true;
+    assert_eq!(
+        f.store
+            .reserve_app_install(
+                "alice",
+                "one-more",
+                one_more,
+                &format!("sha256:{}", "b".repeat(64)),
+                budget()
+            )
+            .unwrap_err(),
+        InstallOperationError::Limit
     );
 }

@@ -7,7 +7,8 @@ mod tests;
 use super::{store::*, *};
 use chariox_app_runtime::{
     installation::{
-        CapabilityDecision, InstallationError, InstallationRegistry, VerifiedStageError,
+        activation::ApprovalRequirement, CapabilityDecision, InstallationError,
+        InstallationRegistry, VerifiedStageError,
     },
     publisher_trust::PublisherTrustRegistry,
 };
@@ -52,6 +53,34 @@ impl InstallApprovalChallenge {
     pub fn review(&self) -> &serde_json::Value {
         &self.review
     }
+    /// The rights an update adds, one plain line each; empty for a first install or a reinstall.
+    pub fn new_rights(&self) -> Vec<String> {
+        new_rights_of(&self.review)
+    }
+}
+/// The review field with the lines of [`InstallApprovalChallenge::new_rights`].
+const NEW_RIGHTS: &str = "newRights";
+pub fn new_rights_of(review: &serde_json::Value) -> Vec<String> {
+    review[NEW_RIGHTS]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|line| line.as_str().map(str::to_owned))
+        .collect()
+}
+/// An update the kernel began by itself and asked the owner about, because it adds rights.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppUpdateQuestion {
+    pub installation_id: String,
+    pub request_id: String,
+    pub app_id: String,
+    pub version: String,
+    pub package_digest: String,
+    /// Still waiting for the answer; otherwise the owner said "Not now".
+    pub open: bool,
+    /// The question's interaction while it is open.
+    pub interaction_id: Option<String>,
+    pub new_rights: Vec<String>,
 }
 #[allow(
     clippy::large_enum_variant,
@@ -207,6 +236,116 @@ impl DurableKernelStateStore {
                 Ok((r.get(0)?, r.get(1)?))
             }))?;
         sql(rows.collect())
+    }
+
+    /// The owner's installations with an install or update that has begun and not ended, from the
+    /// moment it is reserved: the installation itself shows it only once the release is staged.
+    pub fn installations_with_unfinished_operations(
+        &self,
+        owner: &str,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let connection = self
+            .lock_connection("durable_state.installations_with_unfinished_operations")
+            .map_err(|_| InstallOperationError::Storage)?;
+        let mut statement = sql(connection.prepare(
+            "SELECT installation_id FROM app_installation_operations
+             WHERE owner_id=?1 AND phase IN ('preparing','approval','starting')",
+        ))?;
+        let rows = sql(statement.query_map([owner], |r| r.get(0)))?;
+        sql(rows.collect())
+    }
+
+    /// The owner's questions about updates the kernel began by itself: the open ones, and those
+    /// answered "Not now", oldest first. A question withdrawn for a newer version is neither.
+    pub fn app_update_questions(&self, owner: &str) -> Result<Vec<AppUpdateQuestion>> {
+        let connection = self
+            .lock_connection("durable_state.app_update_questions")
+            .map_err(|_| InstallOperationError::Storage)?;
+        let mut statement = sql(connection.prepare(
+            "SELECT installation_id,request_id,package_digest,interaction_id,review_json
+             FROM app_installation_operations
+             WHERE owner_id=?1 AND review_json IS NOT NULL
+             AND ((phase='approval' AND interaction_id IS NOT NULL) OR (phase='cancelled' AND failure IS NULL))
+             AND json_extract(input_json,'$.update.begun_by_kernel')=1
+             ORDER BY created_ms,request_id",
+        ))?;
+        let rows = sql(statement.query_map([owner], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        }))?;
+        sql(rows.collect::<rusqlite::Result<Vec<_>>>())?
+            .into_iter()
+            .map(
+                |(installation_id, request_id, package_digest, interaction_id, review)| {
+                    let review: serde_json::Value = serde_json::from_str(&review)
+                        .map_err(|_| InstallOperationError::Storage)?;
+                    let text = |key: &str| review[key].as_str().unwrap_or_default().to_owned();
+                    Ok(AppUpdateQuestion {
+                        installation_id,
+                        request_id,
+                        app_id: text("appId"),
+                        version: text("version"),
+                        package_digest,
+                        open: interaction_id.is_some(),
+                        interaction_id,
+                        new_rights: new_rights_of(&review),
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// Acquisition origin of the latest committed install/update operation for
+    /// `installation_id`, when recorded. Built-in bootstrap operations resolve
+    /// to `Library` so Store auto-updates cover Store and built-in Release Apps
+    /// while leaving file-installed (`LocalFile`) and dev Apps alone.
+    pub fn latest_committed_app_install_source(
+        &self,
+        owner: &str,
+        installation_id: &str,
+    ) -> Option<chariox_app_runtime::installation::channel::AcquisitionSource> {
+        let connection = self
+            .lock_connection("durable_state.latest_committed_app_install_source")
+            .ok()?;
+        let row: Option<(String, Option<String>)> = connection
+            .query_row(
+                "SELECT request_id, input_json FROM app_installation_operations
+                 WHERE owner_id = ?1 AND installation_id = ?2 AND phase = 'committed'
+                 ORDER BY generation DESC, updated_ms DESC
+                 LIMIT 1",
+                params![owner, installation_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()?;
+        let (request_id, recorded_input) = row?;
+        match recorded_input {
+            Some(json) => {
+                let input = serde_json::from_str::<InstallInput>(&json).ok()?;
+                // Internal built-in upgrade path sets session_id = "builtin" (never reachable
+                // through caller-supplied BeginAppInstall/BeginAppUpdate, which require a real
+                // session membership). Never override an ordinary LocalFile record by request_id.
+                if input.session_id == "builtin" && request_id.starts_with("builtin-") {
+                    return Some(
+                        chariox_app_runtime::installation::channel::AcquisitionSource::Library,
+                    );
+                }
+                Some(input.source)
+            }
+            None => {
+                // Genuine built-in bootstrap (`begin_first_app_install`) stores no input_json.
+                if request_id.starts_with("builtin-") {
+                    Some(chariox_app_runtime::installation::channel::AcquisitionSource::Library)
+                } else {
+                    None
+                }
+            }
+        }
     }
 }
 /// The capabilities digest of the installation's active release.
@@ -365,7 +504,11 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                 sql(tx.execute("UPDATE app_installation_operations SET updated_ms=?1 WHERE owner_id=?2 AND request_id=?3",params![now()?,owner,request_id]))?;
                 return commit(tx, &budget, old);
             }
-            admit(&tx, &owner)?;
+            let asks_later = input
+                .update
+                .as_ref()
+                .is_some_and(|update| update.begun_by_kernel);
+            admit(&tx, &owner, asks_later)?;
             let (id, base, generation) = match &input.update {
                 None => (format!("app_{:032x}", rand::random::<u128>()), 0, 1),
                 Some(target) => {
@@ -627,11 +770,16 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
             // chariox.store.install) is already consent for a signed Store App
             // whose capabilities are shown on its Store page, so install
             // directly without a second approval prompt. Deployment copies keep
-            // Protocol 367's consent rules above.
+            // Protocol 367's consent rules above. An update the kernel began by
+            // itself was pressed by nobody: the one approval rule below decides.
             if current.input.as_ref().is_some_and(|input| {
                 input.source
                     == chariox_app_runtime::installation::channel::AcquisitionSource::Library
                     && input.deployment.is_none()
+                    && !input
+                        .update
+                        .as_ref()
+                        .is_some_and(|update| update.begun_by_kernel)
             }) {
                 binding
                     .decide_in(
@@ -660,14 +808,20 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                 _ => active_capabilities(&tx, &current.token.installation_id)?,
             };
             let reinstall = current.token.base_generation > 0 && active.is_none();
-            let normalized_reuse = if current.token.base_generation > 0 && active.is_some() {
-                super::authority::reuses_in(&tx, &current.token)?
-            } else {
-                false
-            };
-            if normalized_reuse
-                || active.as_deref() == Some(update.release.capabilities_digest.as_str())
-            {
+            let same_digest =
+                active.as_deref() == Some(update.release.capabilities_digest.as_str());
+            let mut requirement = None;
+            // Only a release without a record of its rights is compared by its digest.
+            let mut unchanged = false;
+            if current.token.base_generation > 0 && active.is_some() {
+                requirement = super::authority::requirement_in(&tx, &current.token)?;
+                if requirement.is_none() {
+                    unchanged = same_digest;
+                    requirement = super::authority::unrecorded_requirement_in(&tx, &current.token)?;
+                }
+            }
+            let normalized_reuse = requirement == Some(ApprovalRequirement::Reuse);
+            if normalized_reuse || unchanged {
                 binding
                     .decide_in(
                         &tx,
@@ -693,7 +847,7 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                 tx.commit().map_err(commit_failed)?;
                 return Ok(Reply::Review(InstallReviewDisposition::Approved));
             }
-            let review = current.review.ok_or(InstallOperationError::Storage)?;
+            let mut review = current.review.ok_or(InstallOperationError::Storage)?;
             if review.get("capabilitiesDigest").and_then(|v| v.as_str())
                 != Some(update.release.capabilities_digest.as_str())
             {
@@ -707,7 +861,15 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                     |row| row.get(0),
                 )
                 .optional())?;
-            sql(tx.execute("UPDATE app_installation_operations SET interaction_id=?1,updated_ms=?2 WHERE owner_id=?3 AND request_id=?4",params![interaction_id,now()?,owner,request_id]))?;
+            // An update's question names what is new, in the words its owner reads. They are kept with
+            // the review, so the same question returns after a restart and a "Not now" stays explained.
+            if let Some(ApprovalRequirement::Prompt { added }) = &requirement {
+                review[NEW_RIGHTS] =
+                    chariox_app_runtime::installation::new_rights::lines(added).into();
+            }
+            let review_json =
+                serde_json::to_string(&review).map_err(|_| InstallOperationError::Storage)?;
+            sql(tx.execute("UPDATE app_installation_operations SET interaction_id=?1,updated_ms=?2,review_json=?5 WHERE owner_id=?3 AND request_id=?4",params![interaction_id,now()?,owner,request_id,review_json]))?;
             limit(&budget)?;
             tx.commit().map_err(commit_failed)?;
             Ok(Reply::Review(InstallReviewDisposition::Prompt(

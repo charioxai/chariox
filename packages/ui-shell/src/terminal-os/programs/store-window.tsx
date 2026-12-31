@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chariox Store window: browse, search, inspect details, install/update on a chosen machine, open, and uninstall.
+import { newRightsSentence } from "@chariox/terminal-domain/app-store"
 import { SettingButton } from "../../design-system/SettingButton.js"
 import { SearchInput } from "../../design-system/SearchInput.js"
 import { ActionButton } from "../../design-system/ActionButton.js"
@@ -102,7 +103,7 @@ export const StoreWindow = memo(function StoreWindow({
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<FilterTab>("all")
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null)
-  const { apps, notConfigured, loading, locked, error, actionError, detail, detailLoading, installs, installing, uninstallingAppId, startInstall, startUninstall, retry } = useAppStore(
+  const { newRights, apps, notConfigured, loading, locked, error, actionError, detail, detailLoading, installs, installing, uninstallingAppId, startInstall, startUninstall, retry } = useAppStore(
     navigator,
     selectedKernelId,
     selectedAppId,
@@ -324,6 +325,9 @@ export const StoreWindow = memo(function StoreWindow({
                 </div>
               </div>
 
+              {detail.status === "update_available" && newRights.length > 0 && !activeBusyFor(detail.appId) ? (
+                <p className="passkey-popup-meta" data-new-rights>{newRightsSentence(newRights)}</p>
+              ) : null}
               {actionError && actionError.appId === detail.appId ? (
                 <small className="store-action-error" role="alert" data-store-action-error>{actionError.message}</small>
               ) : null}

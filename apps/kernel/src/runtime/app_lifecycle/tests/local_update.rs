@@ -55,6 +55,7 @@ pub(super) fn stage_update(
                 update: Some(UpdateTarget {
                     installation_id: installation.into(),
                     expected_generation: 1,
+                    begun_by_kernel: false,
                 }),
                 deployment: None,
                 owner_turn_consent: None,

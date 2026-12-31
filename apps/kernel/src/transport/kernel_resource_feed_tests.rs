@@ -1084,6 +1084,224 @@ async fn app_installations_feed_refresh_verifies_release_archive_once() {
     );
 }
 
+#[tokio::test]
+async fn app_installation_commits_signal_second_resource_feed_immediately() {
+    use crate::durable_state::{
+        app_publishers::AppPublisherMutation,
+        apps::{AppRegistryMutation, AppRegistryOutcome},
+    };
+    use crate::runtime::{
+        app_operation_budget::AppOperationBudget, app_worker::FirstInstallHealth,
+    };
+    use chariox_app_package::{verify_app, VerificationPolicy};
+    use chariox_app_runtime::{
+        app_catalog::AppCatalog,
+        app_outbox::EventCatalog,
+        installation::{CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate},
+        publisher_trust::TrustDecision,
+    };
+
+    let kernel = Kernel::new();
+    let store = kernel.router.runtime_state().durable_state_store().clone();
+    let owner_id = crate::session::DEFAULT_LOCAL_USER_ID;
+    let caller = owner();
+
+    // Two independent resource feeds (60 s poll interval, 10 s unsignalled interval).
+    let (inbox1, mut events1) = kernel.feed();
+    let (inbox2, mut events2) = kernel.feed();
+    for inbox in [&inbox1, &inbox2] {
+        let refused = submit_watch_set(
+            inbox,
+            vec![watch("app_installations", None)],
+            caller.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+    let (_, init1) = next_change_within(&mut events1, Duration::from_secs(2)).await;
+    let (_, init2) = next_change_within(&mut events2, Duration::from_secs(2)).await;
+    assert_eq!(
+        init1["snapshot"]["data"]["installations"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(
+        init2["snapshot"]["data"]["installations"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    // Reads must never self-notify kernel_resource_changes.
+    let mut changes = kernel.router.kernel_resource_changes().subscribe();
+    changes.borrow_and_update();
+    let _ = store.list_app_installations(owner_id, None, 50).unwrap();
+    assert!(
+        !changes.has_changed().unwrap(),
+        "list_app_installations read must never self-notify kernel_resource_changes"
+    );
+
+    // 1. Commit a first install through the real durable `commit_first_app_install` path
+    //    (the background boundary of Store installs and auto-updates, which has no router.dispatch).
+    let (bytes_v1, publisher) = crate::durable_state::app_state::fixture_inbox_package();
+    store
+        .mutate_app_publisher(
+            owner_id,
+            AppPublisherMutation::Enroll {
+                publisher: publisher.clone(),
+                expected_revision: 0,
+                decision: TrustDecision {
+                    decision_id: "feed-trust-1".into(),
+                    authority_ref: "kernel-fixture".into(),
+                },
+                now_ms: 1,
+            },
+        )
+        .unwrap();
+    let trust = store
+        .trusted_app_publisher(owner_id, &publisher.publisher_id, &publisher.key_id)
+        .unwrap();
+    let package_v1 = verify_app(
+        &bytes_v1,
+        &VerificationPolicy::new(
+            crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+            vec![publisher.clone()],
+        ),
+    )
+    .unwrap();
+    let candidate = VerifiedInstallCandidate::from_verified(&package_v1, &trust).unwrap();
+    let budget = || AppOperationBudget::from_supervisor(|| false);
+    let op = store
+        .begin_first_app_install(owner_id, "feed-first-install", candidate, budget())
+        .unwrap();
+    let installation_id = op.token.installation_id.clone();
+    store
+        .mutate_app_installation(
+            owner_id,
+            AppRegistryMutation::Decide {
+                token: op.token.clone(),
+                decision: CapabilityDecision::Approved {
+                    approval: CapabilityApproval {
+                        decision_id: "feed-approve-1".into(),
+                        authority_ref: "kernel-fixture".into(),
+                    },
+                },
+                now_ms: 2,
+            },
+        )
+        .unwrap();
+    let admission = Arc::new(
+        store
+            .claim_first_app_install(owner_id, "feed-first-install", "attempt-1", budget())
+            .unwrap(),
+    );
+    let app_catalog =
+        Arc::new(AppCatalog::compile(&package_v1, admission.binding(), admission.trust()).unwrap());
+    let health = FirstInstallHealth::fixture(
+        Arc::new(EventCatalog::compile(&package_v1, app_catalog).unwrap()),
+        budget(),
+    );
+    store
+        .commit_first_app_install(admission, health, budget())
+        .unwrap();
+
+    // Both feeds hear the commit immediately (< 2 s, never waiting for the 10 s unsignalled poll).
+    let (_, after_install1) = next_change_within(&mut events1, Duration::from_secs(2)).await;
+    let (_, after_install2) = next_change_within(&mut events2, Duration::from_secs(2)).await;
+    for body in [&after_install1, &after_install2] {
+        let installs = body["snapshot"]["data"]["installations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(installs.len(), 1);
+        assert_eq!(installs[0]["installation_id"], installation_id);
+        assert_eq!(installs[0]["generation"], "1");
+    }
+
+    // 2. Background update commit to v2.0.0 -> both feeds hear generation 2 immediately.
+    let pkg_v2 = crate::durable_state::app_state::fixture_inbox_package_version("2.0.0", 0);
+    crate::durable_state::app_state::fixture_update_installation(
+        &store,
+        owner_id,
+        &installation_id,
+        pkg_v2,
+    );
+    let (_, after_update1) = next_change_within(&mut events1, Duration::from_secs(2)).await;
+    let (_, after_update2) = next_change_within(&mut events2, Duration::from_secs(2)).await;
+    for body in [&after_update1, &after_update2] {
+        let installs = body["snapshot"]["data"]["installations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(installs[0]["generation"], "2");
+        assert_eq!(installs[0]["active_release"]["version"], "2.0.0");
+    }
+
+    // 3. Staged update rolled back via Abort -> notifies kernel_resource_changes immediately.
+    let (bytes_v3, pub_v3) =
+        crate::durable_state::app_state::fixture_inbox_package_version("3.0.0", 0);
+    let pkg_v3 = verify_app(
+        &bytes_v3,
+        &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![pub_v3]),
+    )
+    .unwrap();
+    let cand_v3 = VerifiedInstallCandidate::from_verified(&pkg_v3, &trust).unwrap();
+    let AppRegistryOutcome::Update(staged) = store
+        .mutate_verified_app_installation(
+            owner_id,
+            crate::durable_state::app_installation_staging::AppVerifiedInstallationMutation::Stage {
+                installation_id: installation_id.clone(),
+                expected_generation: 2,
+                candidate: cand_v3,
+                now_ms: 20,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected staged update");
+    };
+    changes.borrow_and_update();
+    store
+        .mutate_app_installation(
+            owner_id,
+            AppRegistryMutation::Abort {
+                token: staged.token,
+                reason: "rollback_test".into(),
+                now_ms: 21,
+            },
+        )
+        .unwrap();
+    assert!(
+        changes.has_changed().unwrap(),
+        "AppRegistryMutation::Abort (rollback) must signal kernel_resource_changes"
+    );
+
+    // 4. Uninstall -> both feeds hear the uninstalled state immediately.
+    store
+        .mutate_app_installation(
+            owner_id,
+            AppRegistryMutation::Uninstall {
+                installation_id: installation_id.clone(),
+                expected_generation: 2,
+                now_ms: 22,
+            },
+        )
+        .unwrap();
+    let (_, after_uninstall1) = next_change_within(&mut events1, Duration::from_secs(2)).await;
+    let (_, after_uninstall2) = next_change_within(&mut events2, Duration::from_secs(2)).await;
+    for body in [&after_uninstall1, &after_uninstall2] {
+        let installs = body["snapshot"]["data"]["installations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(installs[0]["installation_id"], installation_id);
+        assert!(
+            installs[0]["active_release"].is_null() && installs[0]["data_kept"] == true,
+            "feed must reflect uninstalled state immediately: {}",
+            installs[0]
+        );
+    }
+}
+
 #[test]
 fn only_resource_changing_commands_signal_the_feed() {
     for changing in [

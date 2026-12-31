@@ -541,7 +541,7 @@ impl DaemonApp {
             sudo_window_projection: Default::default(),
             agent_runtime_projection: AgentRuntimeProjectionStore::default(),
             provider_catalog_projection: ProviderCatalogProjectionStore::default(),
-            kernel_resource_changes: Default::default(),
+            kernel_resource_changes: durable_state.kernel_resource_changes(),
             ui_surfaces: Default::default(),
             provider_run_projection: ProviderRunProjectionStore::default(),
             pending_agent_context_handoffs_slot: upper_bundle.pending_agent_context_handoffs,

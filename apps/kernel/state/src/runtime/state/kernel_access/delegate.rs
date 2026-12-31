@@ -25,6 +25,31 @@ fn owner_decision(pending: &PendingInteraction, interaction: &RuntimeInteraction
 }
 
 impl KernelRuntimeState {
+    /// Whether `request` answers, for the owner, the question about an App update the kernel began:
+    /// any agent of theirs may say yes or "Not now" as they would. Never in a turn a guest wrote in,
+    /// and never for an install the agent may have begun itself.
+    pub fn answers_update_question_for_owner(
+        &self,
+        command: &crate::runtime::command::KernelCommand,
+        request: &LocalDaemonRequest,
+    ) -> bool {
+        let LocalDaemonRequest::AnswerUserDomainInteraction(answer) = request else {
+            return false;
+        };
+        let owner = crate::runtime::command::command_caller_user_id(command);
+        self.owned
+            .user_domain_interactions(&owner)
+            .iter()
+            .any(|question| {
+                question.id() == answer.interaction_id
+                    && question.app_install().is_some_and(|install| {
+                        crate::runtime::store::is_auto_update_request_id(&install.request_id)
+                    })
+            })
+            && self.carries_owners_consent(command)
+            && !self.answers_a_person_only_card(request)
+    }
+
     /// The name of the agent answering for the person in this state, if one is.
     pub fn answering_agent(&self) -> Option<String> {
         self.forwarded_answering_assistant

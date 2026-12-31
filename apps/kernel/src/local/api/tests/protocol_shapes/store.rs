@@ -161,6 +161,7 @@ fn store_install_progress_leaves_an_unknown_size_out() {
         received_bytes: 0,
         total_bytes: None,
         failure: None,
+        new_rights: Vec::new(),
     };
     assert_eq!(
         serde_json::to_value(&install).unwrap(),

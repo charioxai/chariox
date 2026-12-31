@@ -71,7 +71,17 @@ export interface StoreInstallProgress {
   /** The package's length; null while the Store has not answered the download yet. */
   readonly totalBytes: number | null
   readonly failure: string | null
+  readonly version: string | null
+  /** The rights an update adds, in the kernel's words (protocol 1155): its owner was asked about them. */
+  readonly newRights: readonly string[]
 }
+
+/** An update the kernel began by itself waits for its owner, for days if need be: it is a question, not a running install. */
+export const waitsForOwner = (install: StoreInstallProgress): boolean =>
+  install.step === "awaiting_approval" && install.newRights.length > 0
+
+/** The new rights in one sentence, for the place where Update is pressed. */
+export const newRightsSentence = (rights: readonly string[]): string => `New rights: ${rights.join("; ")}.`
 
 /** The part of the ring the download fills; the kernel's own steps after it share the rest. */
 const downloadShare = 0.8
@@ -241,6 +251,8 @@ export async function readStoreInstalls(request: KernelRequester): Promise<reado
       receivedBytes: typeof raw.received_bytes === "number" ? raw.received_bytes : 0,
       totalBytes: typeof raw.total_bytes === "number" && raw.total_bytes > 0 ? raw.total_bytes : null,
       failure: optStr(raw.failure),
+      version: optStr(raw.version),
+      newRights: Array.isArray(raw.new_rights) ? raw.new_rights.filter((right): right is string => typeof right === "string" && right.length > 0) : [],
     }]
   })
 }

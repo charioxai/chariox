@@ -504,6 +504,7 @@ async fn install_one_builtin_app(
             crate::durable_state::app_installation_operations::UpdateTarget {
                 installation_id,
                 expected_generation,
+                begun_by_kernel: false,
             },
         ),
     };
@@ -708,7 +709,7 @@ async fn stage_builtin_archive(
                         &install_owner,
                         &install_req_id,
                         crate::durable_state::app_installation_operations::InstallInput {
-                            source: Default::default(),
+                            source: chariox_app_runtime::installation::channel::AcquisitionSource::Library,
                             expected_upload_digest: None,
                             session_id: "builtin".into(),
                             upload_handle,

@@ -7,7 +7,7 @@ use crate::local::{AppInstallPresentation, AppInstallPromptOperation};
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
 
 /// How long the durable decision may take once the owner has answered.
-const DECISION_LIMIT: Duration = Duration::from_secs(30);
+pub(super) const DECISION_LIMIT: Duration = Duration::from_secs(30);
 struct PumpGuard<'a>(&'a AtomicBool);
 impl Drop for PumpGuard<'_> {
     fn drop(&mut self) {
@@ -35,10 +35,26 @@ pub fn approval_interaction(challenge: &InstallApprovalChallenge) -> RuntimeInte
             AppInstallPromptOperation::Install,
         )
     };
-    let message = format!(
-        "{question}\n\n{}",
-        serde_json::to_string_pretty(challenge.review()).unwrap_or_default()
-    );
+    let new_rights = challenge.new_rights();
+    // An update's question is about what is new, in the same words for a person and for an agent.
+    let message = if new_rights.is_empty() {
+        format!(
+            "{question}\n\n{}",
+            serde_json::to_string_pretty(challenge.review()).unwrap_or_default()
+        )
+    } else {
+        format!(
+            "{} {} asks for new rights:\n- {}\n\nUntil you answer, the installed version stays as it is.",
+            friendly_app_name(challenge.review()),
+            challenge.review()["version"].as_str().unwrap_or_default(),
+            new_rights.join("\n- ")
+        )
+    };
+    let refuse = if new_rights.is_empty() {
+        "Cancel"
+    } else {
+        "Not now"
+    };
     RuntimeInteraction::for_kernel_operation(
         challenge.interaction_id(),
         format!("install:{}", challenge.installation_id()),
@@ -46,7 +62,7 @@ pub fn approval_interaction(challenge: &InstallApprovalChallenge) -> RuntimeInte
         message,
         vec![
             RuntimeInteractionChoice::new("approve", action, "approve", None),
-            RuntimeInteractionChoice::new("decline", "Cancel", "decline", None),
+            RuntimeInteractionChoice::new("decline", refuse, "decline", None),
         ],
     )
     .with_app_install(AppInstallPresentation {
@@ -718,6 +734,31 @@ fn schedule_eviction(
     }
     eviction.spawn(task);
     true
+}
+
+/// The answers owners have given that may not be stored yet.
+pub(super) fn answers_given(state: &mut State) -> Vec<(Arc<InstallApprovalChallenge>, bool)> {
+    state
+        .entries
+        .values_mut()
+        .filter(|entry| !entry.cancelled.load(Ordering::Acquire))
+        .filter_map(|entry| match &mut entry.step {
+            Step::Waiting {
+                challenge,
+                receiver,
+                ..
+            } => {
+                let accepted = install_decision(&receiver.try_recv().ok()?)?;
+                Some((challenge.clone(), accepted))
+            }
+            Step::Decide {
+                challenge,
+                accepted,
+                ..
+            } => Some((challenge.clone(), *accepted)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn install_decision(resolution: &PendingInteractionResolution) -> Option<bool> {

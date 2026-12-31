@@ -18,6 +18,7 @@ import { createBuiltInAppThemeDeliverer, loadBuiltInAppFontFaces } from "./app-v
 import type { AppNavigationRequest } from "../app-deep-links.js"
 import { useAction } from "../data/use-action.js"
 import { startStoppedAppWorker } from "../data/app-worker-start.js"
+import { newRightsSentence } from "@chariox/terminal-domain/app-store"
 import { useAppContractUpdate } from "../data/use-app-contract-update.js"
 import { readAppStartFailure } from "./app-start-failure.js"
 import type { RemoteDevPackPayload } from "../data/use-app-dev-mode.js"
@@ -1275,6 +1276,9 @@ export const AppViewWindow = memo(function AppViewWindow({
               data-app-view-failed
               data-app-view-failure-kind={failure?.kind ?? "failed"}
             >
+              {isAppUpdateNeeded && appContractUpdate.state.kind === "update-available" && appContractUpdate.state.newRights?.length ? (
+                <p data-new-rights>{newRightsSentence(appContractUpdate.state.newRights)}</p>
+              ) : null}
               {isUpdateNeeded ? (
                 <button
                   type="button"

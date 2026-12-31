@@ -708,6 +708,13 @@ impl KernelRuntimeState {
             ) => AppRequestErrorCode::Conflict,
             error => crate::runtime::app_control::registry_error(error),
         })?;
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        crate::runtime::store::auto_update::withdraw_open_question(
+            self,
+            &view_owner,
+            &view_installation,
+        )
+        .await;
         self.refresh_uninstalled_app_bindings(&view_owner, &view_installation)
             .await;
         self.stop_app_sound(&view_owner, &view_installation).await;

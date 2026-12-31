@@ -74,7 +74,7 @@ export async function runInbox(args: InboxArguments, send: InboxSend): Promise<u
   if (args.verb === "act") {
     const request = actionRequest(entry, args.choice!, args.reply)
     const answer = await send(request, machine.route)
-    return { machine: machine.machine, card_id: cardId, done: args.choice!.trim(), answer: "RespondToInteraction" in request ? answer : null }
+    return { machine: machine.machine, card_id: cardId, done: args.choice!.trim(), answer: "RespondToInteraction" in request || "AnswerUserDomainInteraction" in request ? answer : null }
   }
   await send({ SetInboxCardState: { card_ids: [cardId], change: CHANGES[args.verb] } }, machine.route)
   return { machine: machine.machine, card_id: cardId, done: args.verb }

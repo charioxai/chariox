@@ -201,8 +201,10 @@ export function appInstallSummary(install: AppInstallPrompt): AppInstallSummary 
       : String(review["appId"])
   const publisher = text(review["publisherName"]) ? review["publisherName"] : text(review["publisherId"]) ? review["publisherId"] : null
   const capabilities = record(review["capabilities"]) ? review["capabilities"] : null
-  const access: string[] = capabilities ? networkAccessLines(capabilities["network"]) : []
-  if (capabilities) {
+  // An update's question is about what is new; the kernel names it (protocol 1155).
+  const newRights = install.operation === "update" && Array.isArray(review["newRights"]) ? review["newRights"].filter(text) : []
+  const access: string[] = newRights.length > 0 ? newRights : capabilities ? networkAccessLines(capabilities["network"]) : []
+  if (capabilities && newRights.length === 0) {
     const tcpLine = tcpAccessLine(capabilities["tcp"])
     if (tcpLine) access.push(tcpLine)
     if (capabilities["deviceCamera"] === true) access.push(installCopy.device_camera)
@@ -238,7 +240,7 @@ export function appInstallSummary(install: AppInstallPrompt): AppInstallSummary 
     }
     access.push(...appAccessLines(capabilities))
   }
-  if (install.operation === "update") {
+  if (install.operation === "update" && newRights.length === 0) {
     const accounts = appInstallAccounts(install)
     for (let i = 0; i < accounts.length; i++) {
       const account = accounts[i]!

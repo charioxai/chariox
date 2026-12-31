@@ -242,7 +242,7 @@ pub(super) async fn run(
             let owner = key.0;
             let request = key.1;
             let limit = budget(cancelled);
-            let interaction = format!("app_install_{:032x}", rand::random::<u128>());
+            let interaction = format!("{QUESTION_PREFIX}{:032x}", rand::random::<u128>());
             let review = blocking(move || {
                 let _permit = permit;
                 store.arm_app_install_review(&owner, &request, &interaction, limit)

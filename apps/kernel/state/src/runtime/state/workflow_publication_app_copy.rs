@@ -507,6 +507,7 @@ impl KernelRuntimeState {
                 Some(UpdateTarget {
                     installation_id: copy.installation_id.clone(),
                     expected_generation: generation,
+                    begun_by_kernel: false,
                 })
             }
             None => None,

@@ -1302,7 +1302,7 @@ async fn row_2571_owner_agent_turn_consent_skips_prompt_and_posts_conversation_n
     };
     let ack = status(
         f.control()
-            .execute_with_consent(&f.state, &command, &begin, Some(consent))
+            .execute_with_consent(&f.state, &command, &begin, Some(consent).into())
             .await
             .expect("install accepted"),
     );

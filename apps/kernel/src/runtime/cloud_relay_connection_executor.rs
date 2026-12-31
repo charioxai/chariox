@@ -299,6 +299,13 @@ pub(crate) async fn execute_connect_cloud_relay_request(
                     &builtin_owner,
                 )
                 .await;
+                crate::runtime::store::auto_update_store_apps(
+                    &builtin_config,
+                    &builtin_runtime,
+                    &builtin_owner,
+                    false,
+                )
+                .await;
             });
         }
     }

@@ -28,6 +28,18 @@ pub fn archive_signed(
     publisher: serde_json::Value,
     capabilities: serde_json::Value,
 ) -> Vec<u8> {
+    archive_for_contract(3, signing_byte, app_id, version, publisher, capabilities)
+}
+
+/// The same package, built for this version of the App contract.
+pub fn archive_for_contract(
+    contract: u32,
+    signing_byte: u8,
+    app_id: &str,
+    version: &str,
+    publisher: serde_json::Value,
+    capabilities: serde_json::Value,
+) -> Vec<u8> {
     static COMPONENT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let component = COMPONENT.get_or_init(|| {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/app-wit");
@@ -53,7 +65,7 @@ pub fn archive_signed(
     let mut manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(json!({
         "schema":"chariox.app.v2", "appId":app_id, "version":version,
         "publisher":publisher,
-        "appContractVersion":3, "resourcePolicy":"chariox.app.resources.v1", "world":chariox_app_package::v2::APP_WORLD,
+        "appContractVersion":contract, "resourcePolicy":"chariox.app.resources.v1", "world":chariox_app_package::v2::APP_WORLD,
         "requiredFeatures":["wasm-component"], "runtime":{"engine":"wasm","component":"runtime/app.wasm"},
         "build":{"language":"fixture","toolchain":"wit-component 0.262.0","sdkVersion":"1.0.0"},
         "ui":{"entry":"ui/index.html"}, "capabilities":capabilities

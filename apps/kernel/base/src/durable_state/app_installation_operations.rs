@@ -13,7 +13,10 @@ mod store;
 mod tests;
 mod transitions;
 pub use deployment_consent::{ConsentStatus, ConsentedApp, DeploymentConsent, CONSENT_TTL_MS};
-pub use public_ops::{InstallApprovalChallenge, InstallReviewDisposition};
+pub use public_ops::{
+    new_rights_of, AppUpdateQuestion, InstallApprovalChallenge, InstallReviewDisposition,
+};
+pub use store::{OPEN_UPDATE_QUESTIONS, UNFINISHED_INSTALLS};
 
 use super::{
     app_activation::CommittedAppActivation, app_worker_lifecycle::ActiveStartAdmission,
@@ -121,6 +124,25 @@ pub struct DeploymentInstall {
 pub struct UpdateTarget {
     pub installation_id: String,
     pub expected_generation: u64,
+    /// The kernel began this update by itself. Nobody pressed Get, so its Store source is no
+    /// consent: the owner is asked when it adds rights.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub begun_by_kernel: bool,
+}
+/// What an install or update stands on when the kernel begins it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallConsent {
+    /// The request itself: its source and capabilities decide whether the owner is asked.
+    Request,
+    /// Row 2571: the owner's own agent, in a turn the person started.
+    OwnerTurn(OwnerTurnConsent),
+    /// Nobody asked for it: the kernel's own update check began it.
+    BegunByKernel,
+}
+impl From<Option<OwnerTurnConsent>> for InstallConsent {
+    fn from(consent: Option<OwnerTurnConsent>) -> Self {
+        consent.map_or(Self::Request, Self::OwnerTurn)
+    }
 }
 
 /// Minted only after reading the existing exact staged capability approval and

@@ -84,6 +84,7 @@ impl AppInstallControl {
                         target = Some(UpdateTarget {
                             installation_id: installation.installation_id,
                             expected_generation: installation.generation,
+                            begun_by_kernel: false,
                         });
                     }
                 }

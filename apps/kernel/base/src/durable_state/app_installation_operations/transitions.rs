@@ -76,7 +76,7 @@ pub fn apply(connection: &mut Connection, command: Command) -> Result<Reply> {
                 tx.commit().map_err(commit_failed)?;
                 return Ok(Reply::Operation(old));
             }
-            admit(&tx, &owner)?;
+            admit(&tx, &owner, false)?;
             let installation = format!("app_{:032x}", rand::random::<u128>());
             let time = now()?;
             candidate
