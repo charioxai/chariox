@@ -182,13 +182,13 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
         login_methods: &[
             ProviderLoginMethod {
                 value: "terminal",
-                label: "Claude subscription",
+                label: "Claude (this machine)",
                 vault_origin: None,
                 only_when_preferred: false,
             },
             ProviderLoginMethod {
                 value: "setup_token",
-                label: "For other machines",
+                label: "Claude (other machines)",
                 vault_origin: None,
                 only_when_preferred: true,
             },
