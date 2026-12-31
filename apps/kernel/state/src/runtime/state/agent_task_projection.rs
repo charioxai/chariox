@@ -173,31 +173,6 @@ impl KernelRuntimeOwnedState {
         task: &AgentTaskExecution,
         failure: Option<&crate::provider::TurnOutcome>,
     ) -> Result<Option<serde_json::Value>, DaemonError> {
-        if failure.is_none_or(|outcome| !outcome.is_error())
-            && task.cancelled_on_purpose()
-            && self.durable_state_store.agent_task_owes_reply(task)?
-        {
-            let name = self
-                .agent_store
-                .get_agent(&task.agent_id)
-                .ok()
-                .map(|agent| {
-                    agent
-                        .alias()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| agent.agent_ref().to_owned())
-                })
-                .unwrap_or_else(|| task.agent_id.clone());
-            return Ok(Some(
-                serde_json::to_value(
-                    crate::durable_state::agent_lifecycle::ReplyOutcome::NoAnswer {
-                        agent_id: task.agent_id.clone(),
-                        reason: format!("{name} was stopped, no answer will come."),
-                    },
-                )
-                .expect("reply outcome is serializable"),
-            ));
-        }
         // The settlement in hand wins; otherwise the turn's history has it. The
         // history append can trail the settlement by a moment.
         let recorded = if failure.is_some() {

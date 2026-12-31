@@ -15,7 +15,7 @@ import {
   type RoomSession,
 } from "@chariox/terminal-domain"
 import type { RuntimeAgentSummary, RuntimeWorkflowNodeSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
-import type { WorkflowSession } from "../data/workflow-session.js"
+import type { WorkflowSession } from "./workflow-session.js"
 import { NodeSettings } from "./node-settings.js"
 
 const store = <T,>(value: T) => ({ get: () => value, subscribe: () => () => {} })

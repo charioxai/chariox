@@ -5,15 +5,14 @@
 const host = ".terminal-os[data-look]"
 const shell = ".terminal-os[data-look] .shell"
 const lockedCall = ".terminal-os[data-look] > dialog.call-layer"
-const dialogs = ':is(dialog,[role="dialog"],.app-popup)'
-const overlays = ':is([role="menu"],[role="listbox"],[role="tooltip"],.toast,.provider-menu,.sub-agents-popup,.desk-arrangement-popover,.phone-model-sheet,.phone-room-menu,.incoming-call-banner-wrap > :where(.center-card))'
+const overlays = ':is(dialog,[role="dialog"],[role="menu"],[role="listbox"],[role="tooltip"],.toast,.provider-menu,.app-popup,.sub-agents-popup,.desk-arrangement-popover,.phone-model-sheet,.phone-room-menu,.incoming-call-banner-wrap > :where(.center-card))'
 const cards = ':is(.theme-card,.desk-card,.desk-card-preview,.phone-card-preview,.phone-model-sheet-card,.window-card,.phone-card,.app-view-agent-turn,.room-history-card,.files-viewer-card,.app-folder-grant-card,.agent-work-item,.settings-account-output,.settings-notif-card,.work-choice:not(:where(.primary)),.messages-rule-card,.messages-contact-list,.phone-transcript,.center-card,.center-talk,.center-preview,.center-example,.store-card,.store-detail-section)'
 const controls = ':is(.ui-input,.ui-select,.ui-textarea,.window-action,.window-tab-action,.app-view-footer-btn,.phone-sheet-controls,button.secondary-button,button.primary-button,.button-secondary,.button-danger,.button-success,.button-inverted,.work-choice:where(.primary),.button-ghost,.view-tab,.center-filter-pill,.kernel-browser-tab,.kernel-browser-omnibox,.kernel-browser-tool,.phone-switch-desk,.phone-switcher-start,.phone-key,.phone-control-btn,.phone-tab,.phone-search,.messages-input,.messages-btn,.person-call-control,.person-call-banner-collapse,.incoming-call-audio-btn,.store-machine-trigger)'
 
 /** Row 1363: a film below the page shows only where the page has exactly one colour. A soft shadow changes that colour and
  * would leave a black edge beside the menu until the page shows its own pictures again. */
 const filmBelow = `
-:root[data-chariox-film-below] .terminal-os.terminal-os.terminal-os :is(${dialogs},${overlays},.notification-banner,.live-call-panel,.person-call-banner,.center-card,.session-flyout-panel,[data-phone-sheet]) { box-shadow: none !important; }
+:root[data-chariox-film-below] .terminal-os.terminal-os.terminal-os :is(${overlays},.notification-banner,.live-call-panel,.person-call-banner,.center-card,.session-flyout-panel,[data-phone-sheet]) { box-shadow: none !important; }
 `
 
 export const materialSurfaces = filmBelow + `
@@ -32,27 +31,14 @@ ${shell} :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
   box-shadow: var(--lift) !important;
   backdrop-filter: var(--frost);
 }
-/* Row 2989: dialogs stay 100% opaque at rest in every theme and viewport so underlying text never shines through. */
-${shell} ${dialogs},
-${host} dialog.ds-modal {
-  border-radius: var(--pane-curve);
-  corner-shape: var(--cut, round);
-  background: var(--tint, var(--panel));
-  color: var(--ink);
-  border-color: var(--edge);
-  box-shadow: var(--lift) !important;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
 /* A menu that holds a second list beside it must not blur by itself: a filter makes it the frame its fixed list is placed in and cut off by.
    A layer behind its rows blurs instead, and draws the bright line at the top, which it would blur away otherwise. */
-${shell} :is(.provider-menu,.session-flyout-panel[role="menu"])[data-has-list]:not([data-phone-sheet]) { backdrop-filter: none; isolation: isolate; }
-${shell} :is(.provider-menu,.session-flyout-panel[role="menu"])[data-has-list]:not([data-phone-sheet]) > :not([role="menu"]) { position: relative; z-index: var(--z-raised); }
+${shell} :is(.provider-menu,.session-flyout-panel[role="menu"])[data-has-list]:not([data-phone-sheet]) { backdrop-filter: none; }
 ${shell} .provider-menu[data-has-list]:not([data-phone-sheet]) { box-shadow: var(--window-shadow) !important; }
 ${shell} :is(.provider-menu,.session-flyout-panel[role="menu"])[data-has-list]:not([data-phone-sheet])::before {
   content: "";
   position: absolute;
-  z-index: var(--z-base);
+  z-index: calc(var(--z-raised) * -1);
   inset: 0;
   border-radius: calc(var(--pane-curve) - var(--px));
   corner-shape: inherit;
@@ -78,7 +64,6 @@ ${shell} :is(.create-room-button,.prompt-setting,.agents-search,.command-search,
 }
 ${shell} .kernel-browser-page[data-has-placeholder="true"],
 ${shell} .kernel-browser-page-placeholder { background: var(--body-glass); }
-${shell} .kernel-browser-page-surface[data-paint-mode="loading"] { background: transparent; }
 ${shell} .window-header {
   background: var(--window-header-surface);
   border-color: var(--edge);
@@ -119,7 +104,7 @@ ${shell} :is(.phone-window,.call-layer,[data-phone-sheet]) .button-danger[data-s
   color: var(--call-action-label);
 }
 ${shell} .provider-menu .nav-row.danger { color: var(--glass-danger); }
-${shell} :is(.messages-window,.settings-shell,.sim-unlock-popup) button:disabled:not([data-setting-loading]) {
+${shell} :is(.messages-window,.settings-shell,.sim-unlock-popup) button:disabled {
   opacity: 1;
   background: var(--mist);
   color: var(--muted);

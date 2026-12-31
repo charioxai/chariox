@@ -1222,4 +1222,3 @@ test('row 2488: direct agent pointer move dispatches mouseMoved without pressing
     /stale_document_reference/,
   );
 });
-

@@ -85,14 +85,14 @@ export interface RoomSession {
   readonly roomId: string
   readonly state: Store<RoomState>
   /** `closed`: someone else answered first or the prompt expired, which is a normal outcome and not a failure. */
-  answerInteraction(interactionId: string, choiceId: string, customReply?: string, files?: readonly { readonly name: string; readonly contents_base64: string; readonly mime_type?: string }[], username?: string): Promise<{ readonly answered: true } | { readonly answered: false; readonly reason: string; readonly closed?: true }>
+  answerInteraction(interactionId: string, choiceId: string, customReply?: string, files?: readonly { readonly name: string; readonly contents_base64: string; readonly mime_type?: string }[]): Promise<{ readonly answered: true } | { readonly answered: false; readonly reason: string; readonly closed?: true }>
   controlSudo(entryId: string, action: "extend" | "revoke"): Promise<{ readonly done: true } | { readonly done: false; readonly reason: string }>
   /** Ends the wait a task is in. The kernel stops what the wait was for and does not wake the agent; the wait's row then says cancelled. */
-  cancelWait(taskId: string, startedAtMs: number): Promise<{ readonly done: true } | { readonly done: false; readonly reason: string; readonly code?: string }>
+  cancelWait(taskId: string, startedAtMs: number): Promise<{ readonly done: true } | { readonly done: false; readonly reason: string }>
   /** Waits (`taskId@startedAtMs`) and timers the person stopped: every view ends them at once (UI-OPTIMISTIC-01); a refusal takes one back. */
   readonly stops: Store<{ readonly waits: readonly string[]; readonly wakes: readonly string[] }>
   /** Ends one timer a task waits on; the task keeps waiting on its other events. */
-  cancelWake(wakeId: string): Promise<{ readonly done: true } | { readonly done: false; readonly reason: string; readonly code?: string }>
+  cancelWake(wakeId: string): Promise<{ readonly done: true } | { readonly done: false; readonly reason: string }>
   /** "closed": someone else answered first or it expired; the decision leaves with the next read. */
   respondToInteraction(interactionId: string, answer: RoomAnswer): Promise<"answered" | "closed">
   /** The owner's answer to an App's request for files: the chosen files' names and bytes. */
@@ -190,10 +190,6 @@ function withObservedTasks(response: unknown, held: Record<string, unknown> | nu
 
 /** The kernel's refusal of an answer to a prompt that someone else answered first or that expired. */
 const INTERACTION_CLOSED = "interaction_closed"
-/** Typed kernel error code when a wait or wake ended (fired, exited, lost, or cancelled) before an owner cancel landed. */
-export const WAIT_ALREADY_ENDED = "wait_already_ended"
-/** Typed kernel error code when cancelling a task's wait cannot close the task because other open obligations remain. */
-export const WAIT_HAS_OTHER_OPEN_WORK = "wait_has_other_open_work"
 /** How long a person's answer waits for a reconnecting Room before it is refused. */
 const answerReconnectWaitMs = 15_000
 const reason = (error: unknown) => error instanceof Error ? error.message : String(error)
@@ -1335,7 +1331,7 @@ export function startRoomSession(deps: {
       }
       return rawState
     },
-    async answerInteraction(interactionId, choiceId, customReply, files, username) {
+    async answerInteraction(interactionId, choiceId, customReply, files) {
       const waiting = () => state.get().interactions.some(item => item.id === interactionId)
       if (!waiting()) return { answered: false, reason: "This prompt is no longer waiting for an answer." }
       // An answer given while the Room reconnects (a kernel restart, a replaced link) is sent once the Room is back.
@@ -1344,7 +1340,7 @@ export function startRoomSession(deps: {
       if (!ready || !active) return { answered: false, reason: "The machine is not connected. The prompt is still waiting; answer it once the Room is back." }
       if (!waiting()) return { answered: false, closed: true, reason: "This prompt is no longer waiting for an answer." }
       try {
-        const response = record(await active.send<Record<string, unknown>>(respondToInteractionRequest(deps.roomId, interactionId, choiceId, customReply ?? null, null, files ?? null, username ?? null), { expectedFailure: (_message, code) => code === INTERACTION_CLOSED }))
+        const response = record(await active.send<Record<string, unknown>>(respondToInteractionRequest(deps.roomId, interactionId, choiceId, customReply ?? null, null, files ?? null), { expectedFailure: (_message, code) => code === INTERACTION_CLOSED }))
         if (!response || !("InteractionResponded" in response)) throw new Error("The machine did not confirm the answer.")
       } catch (error) {
         if ((error as { readonly code?: unknown }).code === INTERACTION_CLOSED) {
@@ -1377,17 +1373,11 @@ export function startRoomSession(deps: {
       const key = `${taskId}@${startedAtMs}`
       stop("waits", key, true)
       try {
-        const response = record(await link.send<Record<string, unknown>>(
-          { CancelAgentWait: { session_id: deps.roomId, attachment_id: attachmentId, work_id: taskId, started_at_ms: startedAtMs } },
-          { expectedFailure: (_message, code) => code === WAIT_ALREADY_ENDED || code === WAIT_HAS_OTHER_OPEN_WORK },
-        ))
+        const response = record(await link.send<Record<string, unknown>>({ CancelAgentWait: { session_id: deps.roomId, attachment_id: attachmentId, work_id: taskId, started_at_ms: startedAtMs } }))
         if (!response || !("AgentWorkUpdated" in response)) throw new Error("The machine did not confirm the change.")
       } catch (error) {
         stop("waits", key, false)
-        const code = typeof (error as { readonly code?: unknown }).code === "string" && (error as { readonly code: string }).code
-          ? (error as { readonly code: string }).code
-          : undefined
-        return { done: false, reason: reason(error), ...(code ? { code } : {}) }
+        return { done: false, reason: reason(error) }
       }
       return { done: true }
     },
@@ -1395,17 +1385,11 @@ export function startRoomSession(deps: {
       if (!link || !attachmentId || state.get().phase !== "ready") return { done: false, reason: "The machine is not connected. The wait goes on." }
       stop("wakes", wakeId, true)
       try {
-        const response = record(await link.send<Record<string, unknown>>(
-          { CancelAgentWake: { session_id: deps.roomId, attachment_id: attachmentId, wake_id: wakeId } },
-          { expectedFailure: (_message, code) => code === WAIT_ALREADY_ENDED },
-        ))
+        const response = record(await link.send<Record<string, unknown>>({ CancelAgentWake: { session_id: deps.roomId, attachment_id: attachmentId, wake_id: wakeId } }))
         if (!response || !("AgentWorkUpdated" in response)) throw new Error("The machine did not confirm the change.")
       } catch (error) {
         stop("wakes", wakeId, false)
-        const code = typeof (error as { readonly code?: unknown }).code === "string" && (error as { readonly code: string }).code
-          ? (error as { readonly code: string }).code
-          : undefined
-        return { done: false, reason: reason(error), ...(code ? { code } : {}) }
+        return { done: false, reason: reason(error) }
       }
       return { done: true }
     },
@@ -1448,7 +1432,7 @@ export function startRoomSession(deps: {
       // Access decisions always need a fresh passkey. Any other critical choice may rest on the owner's remember window, which only the kernel knows: it answers PASSKEY_REQUIRED when the window is closed.
       if (choice?.requiresPasskey && !answer.passkey && interaction && "freshPasskey" in interaction && interaction.freshPasskey) throw new Error(PASSKEY_REQUIRED_TEXT)
       // The passkey goes only with the choice that asks for it; the request is end-to-end encrypted to the kernel.
-      const reply = await link.send<Record<string, unknown>>({ RespondToInteraction: { session_id: deps.roomId, interaction_id: interactionId, choice_id: answer.choiceId, custom_reply: custom ? answer.reply! : null, ...(answer.username ? { username: answer.username } : {}), ...(choice?.requiresPasskey && answer.passkey ? { passkey: answer.passkey } : {}), ...(answer.files && answer.files.length > 0 ? { files: answer.files } : {}) } }, { expectedFailure: (_message, code) => code === INTERACTION_CLOSED })
+      const reply = await link.send<Record<string, unknown>>({ RespondToInteraction: { session_id: deps.roomId, interaction_id: interactionId, choice_id: answer.choiceId, custom_reply: custom ? answer.reply! : null, ...(choice?.requiresPasskey && answer.passkey ? { passkey: answer.passkey } : {}), ...(answer.files && answer.files.length > 0 ? { files: answer.files } : {}) } }, { expectedFailure: (_message, code) => code === INTERACTION_CLOSED })
         .catch((error: unknown) => {
           if ((error as { readonly code?: unknown }).code === INTERACTION_CLOSED) return null
           const refusal = passkeyRefusal(error instanceof Error ? error.message : String(error)); throw refusal ? new Error(refusal.text) : error

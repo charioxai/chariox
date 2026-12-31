@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's agent settings and their choosers, shared by the pane and Prompt bar; their menu rows load with the menus (agent-setting-rows.tsx).
 import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react"
-import { accessModeChoices, accessModeLabel, accessModeOf, catalogModelDisplayName, formatBackendProviderLabel, formatServiceTierLabel, launchCatalogScopeKey, modelDisplayName, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration, type PendingSettingField } from "@chariox/terminal-domain"
+import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, catalogModelDisplayName, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, launchCatalogScopeKey, modelDisplayName, modelIdForBackend, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, selectConfiguredModel, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration, type PendingSettingField } from "@chariox/terminal-domain"
 import { ModelChooser, OptionChooser, SettingRefusalNotice, VariantChooser } from "./lazy-surfaces.js"
-import type { pointerAim } from "./submenu-aim.js"
-import { submenuParents } from "./submenu-parents.js"
+import type { SettingRefusalEntry } from "./setting-refusal.js"
+import { pointerAim } from "./submenu-aim.js"
+import { submenuParents } from "./use-choice-menu.js"
 import { Icon } from "./icon.js"
+import { reportUiError } from "./ui-error.js"
 import { useAgentConfiguration } from "./data/use-agent-configuration.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 
@@ -58,6 +60,13 @@ export const modelVariant = (launch: KernelLaunch, config: PromptAgentConfigurat
 export const settingValue = (config: ShownSettings, field: SettingField): string => field === "model" ? (hasNamedProvider(config.provider) && config.model ? modelDisplayName(config.model) : formatBackendProviderLabel(config.provider)) : field === "permissions" ? config.permission === "yolo" ? "Full access" : "Ask first" : field === "effort" ? config.effort || "Default" : config[field]
 export const profileValue = (config: PromptAgentConfiguration, field: AgentMenuField): string => field === "account" ? config.accountProfile : field === "worktree" ? config.worktree : field === "access" ? accessModeLabel(accessModeOf(config.mode, config.permission)) : settingValue(config, field)
 
+/** A setting written the way the menu writes it: it shows at once and the kernel's answer settles it (UI-OPTIMISTIC-01). */
+function applyAgentSetting(navigator: Navigator, agent: AgentRef, field: ProfileField, value: string): Promise<void> {
+  if (field === "worktree") return navigator.prompts.setWorktree(agent, value === createWorktreeValue ? { kind: "create" } : { kind: "existing", path: value })
+  if (field === "mode" || field === "permissions") return navigator.prompts.setConfiguration(agent, field === "mode" ? value as "build" | "plan" : undefined, field === "permissions" ? value as "required" | "yolo" : undefined)
+  return navigator.prompts.updateProfile(agent, field === "provider" ? { provider: value } : field === "account" ? { accountProfile: value } : field === "model" ? { model: value } : { effort: value })
+}
+
 const pendingField = (field: Exclude<ProfileField, "worktree">): PendingSettingField => field === "account" ? "accountProfile" : field === "permissions" ? "permission" : field
 
 /** `given` is a configuration the caller already holds (a sub-agent's, from the kernel's tree): it is shown as it is and nothing is read. */
@@ -81,18 +90,20 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
   const aimDocument = open?.anchor.ownerDocument ?? null
   useEffect(() => {
     if (!aimDocument) return
-    let active = true
-    void import("./submenu-aim.js").then(({ pointerAim: startAim }) => {
-      if (!active) return
-      aim.current = startAim(aimDocument)
-    }).catch(() => {})
-    return () => { active = false; aim.current?.stop(); aim.current = null }
+    aim.current = pointerAim(aimDocument)
+    return () => { aim.current?.stop(); aim.current = null }
   }, [aimDocument])
   const choices = config && open ? (open.field === "access" ? accessModeChoices : profileChoices(launch, config, open.field)) : []
   const chooseField = async (field: AgentMenuField, value: string) => {
     if (!config) return
-    const { writeAgentField } = await import("./agent-settings-actions.js")
-    await writeAgentField(navigator, agent, field, value)
+    try {
+      if (field === "access") {
+        const next = accessModeConfig(value as AccessMode)
+        await navigator.prompts.setConfiguration(agent, next.mode, next.permission)
+      } else {
+        await applyAgentSetting(navigator, agent, field, value)
+      }
+    } catch (error) { reportUiError("agent-settings.write", error) }
   }
   const choose = async (value: string) => {
     if (!open || !config) return
@@ -104,20 +115,32 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
   const chooseModel = async (choice: { readonly provider: BackendProviderId; readonly model: string; readonly catalogId: string }) => {
     if (!config) return
     setOpen(null)
-    const { writeAgentModel } = await import("./agent-settings-actions.js")
-    await writeAgentModel(navigator, agent, config, choice)
+    const sameProvider = normalizeBackendProviderId(choice.provider) === normalizeBackendProviderId(config.provider)
+    if (sameProvider && (choice.model === config.model || choice.catalogId === config.model)) return
+    try {
+      await navigator.prompts.updateProfile(agent, sameProvider ? { model: choice.model } : { provider: choice.provider, model: choice.model })
+    } catch (error) { reportUiError("agent-settings.write", error) }
   }
   const chooseExecutionMode = async (provider: BackendProviderId) => {
     if (!config) return
     setOpen(null)
-    const { writeAgentExecutionMode } = await import("./agent-settings-actions.js")
-    await writeAgentExecutionMode(navigator, agent, launch, config, provider)
+    if (normalizeBackendProviderId(provider) === normalizeBackendProviderId(config.provider)) return
+    const scoped = config.accountProfile
+      ? launch.accountCatalogs?.[launchCatalogScopeKey({ provider, account: config.accountProfile, workerKernelId: config.workerKernelId })]?.catalog ?? null
+      : null
+    const targetCatalog = scoped ?? baseCatalogOf(launch, config.workerKernelId)?.catalog ?? null
+    const matched = config.model ? selectConfiguredModel(targetCatalog, modelIdForBackend(config.model, config.provider), provider) : null
+    const nextModel = matched ? modelIdForBackend(matched.id, provider) : (!targetCatalog ? config.model : undefined)
+    try {
+      await navigator.prompts.updateProfile(agent, { provider, ...(nextModel ? { model: nextModel } : {}) })
+    } catch (error) { reportUiError("agent-settings.write", error) }
   }
   const chooseServiceTier = async (tierId: string) => {
     if (!config) return
     setOpen(null)
-    const { writeAgentServiceTier } = await import("./agent-settings-actions.js")
-    await writeAgentServiceTier(navigator, agent, tierId)
+    try {
+      await navigator.prompts.updateProfile(agent, { serviceTier: tierId })
+    } catch (error) { reportUiError("agent-settings.write", error) }
   }
   const label = (field: AgentMenuField): string | null => {
     if (!config) return null

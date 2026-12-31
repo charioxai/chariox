@@ -122,7 +122,6 @@
     "./ipc-control-plane-requests": "./dist/ipc-control-plane-requests.js",
     "./runtime-card-types": "./dist/runtime-card-types.js",
     "./runtime-card-copy": "./dist/runtime-card-copy.js",
-    "./command-approval": "./dist/command-approval.js",
     "./app-access-lines": "./dist/app-access-lines.js",
     "./notes": "./dist/notes.js",
     "./kernel-browser": "./dist/kernel-types-kernel-browser.js",

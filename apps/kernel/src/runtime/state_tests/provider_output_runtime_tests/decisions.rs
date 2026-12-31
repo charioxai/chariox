@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 //! One decision is one card: a sub-agent's decision goes to the nearest parent that may answer
 //! it and otherwise reaches the user as the same interaction. The user sees it in the top
 //! parent's panel from the start, whoever holds it, and the first answer wins.
@@ -1675,7 +1673,6 @@ mod deadline_publication;
 mod detail;
 mod holder_inbox_reads;
 mod other_turns;
-mod person_inbox;
 mod reparent;
 mod restored;
 mod tenure;

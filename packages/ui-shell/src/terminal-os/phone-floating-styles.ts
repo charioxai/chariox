@@ -9,7 +9,7 @@ const promptSpace = `calc(var(--phone-prompt-reserve, 0px) - min(var(--phone-key
 export const phoneFloatingStyles = `
 .terminal-os .phone-floating {
   transition-property: none;
-  position: fixed; z-index: var(--z-modal);
+  position: fixed; z-index: calc(var(--z-toast) * 6 + var(--z-modal));
   color: var(--ink); background: var(--panel);
   border-radius: calc(18 * var(--px)); box-sizing: border-box;
   display: flex; flex-direction: column; overflow: hidden;
@@ -36,28 +36,28 @@ export const phoneFloatingStyles = `
 }
 .terminal-os .phone-floating[data-mode="full"] {
   top: 0; left: 0; right: 0; height: var(--phone-content-height, calc(100dvh - var(--phone-status-height, 0px))); border-radius: 0;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) max(var(--size-12), env(safe-area-inset-bottom), ${promptSpace}) env(safe-area-inset-left);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) max(calc(12 * var(--px)), env(safe-area-inset-bottom), ${promptSpace}) env(safe-area-inset-left);
 }
 @media (max-width: 700px) {
   .terminal-os .shell > .phone-model-sheet-scrim {
-    z-index: var(--z-menu);
+    z-index: calc(var(--z-toast) * 6 + var(--z-modal) + 3);
   }
   .terminal-os .shell > .shell-overlay:not(.phone-switcher-layer):not([data-has-phone-sheet="true"]) {
-    z-index: var(--z-sheet);
+    z-index: calc(var(--z-toast) * 7 + var(--z-sidebar));
   }
 }
 .terminal-os .shell.variant-a[data-phone-floating-full="true"] > .prompt-bar,
 .terminal-os .shell[data-phone-floating-full="true"] > .prompt-bar {
-  z-index: var(--z-modal);
+  z-index: calc(var(--z-toast) * 6 + var(--z-modal) + 1);
 }
 .terminal-os .shell.variant-a[data-phone-floating-full="true"],
 .terminal-os .shell[data-phone-floating-full="true"] {
   --phone-dock-height: 0px;
 }
 .terminal-os .phone-floating:is([data-mode="mini"],[data-mode="left"],[data-mode="right"])[data-dock="bottom"] {
-  top: max(calc(var(--top-h) + var(--size-12) + var(--touch-target) * 2), var(--phone-content-height, calc(100dvh - var(--phone-status-height, 0px))) - max(var(--size-12), env(safe-area-inset-bottom), ${promptSpace}));
+  top: max(calc(var(--top-h) + 12 * var(--px) + var(--touch-target) * 2), var(--phone-content-height, calc(100dvh - var(--phone-status-height, 0px))) - max(calc(12 * var(--px)), env(safe-area-inset-bottom), ${promptSpace}));
   transform: translateY(-100%);
-  max-height: max(calc(var(--touch-target) * 2), var(--phone-content-height, calc(100dvh - var(--phone-status-height, 0px))) - max(var(--size-12), env(safe-area-inset-bottom), ${promptSpace}) - calc(var(--top-h) + var(--size-12)));
+  max-height: max(calc(var(--touch-target) * 2), var(--phone-content-height, calc(100dvh - var(--phone-status-height, 0px))) - max(calc(12 * var(--px)), env(safe-area-inset-bottom), ${promptSpace}) - calc(var(--top-h) + 12 * var(--px)));
 }
 .terminal-os .phone-floating > header {
   display: flex; flex: none; align-items: center; justify-content: space-between;
@@ -100,19 +100,19 @@ export const phoneFloatingStyles = `
 }
 .terminal-os .phone-floating:is([data-mode="top"],[data-mode="bottom"]) > [data-floating-tab] { flex-direction: row; }
 .terminal-os .phone-floating > [data-floating-tab]::before {
-  content: ""; position: absolute; inset: 0 var(--size-12) 0 0; z-index: var(--z-base);
+  content: ""; position: absolute; inset: 0 calc(12 * var(--px)) 0 0; z-index: calc(0 - var(--z-raised));
   background: color-mix(in srgb, var(--panel) 91%, var(--ink)); border-radius: 0 1rem 1rem 0;
 }
-.terminal-os .phone-floating[data-mode="right"] > header::before { inset: 0 0 0 var(--size-12); border-radius: 1rem 0 0 1rem; }
-.terminal-os .phone-floating[data-mode="top"] > header::before { inset: 0 0 var(--size-12) 0; border-radius: 0 0 1rem 1rem; }
-.terminal-os .phone-floating[data-mode="bottom"] > header::before { inset: var(--size-12) 0 0 0; border-radius: 1rem 1rem 0 0; }
+.terminal-os .phone-floating[data-mode="right"] > header::before { inset: 0 0 0 calc(12 * var(--px)); border-radius: 1rem 0 0 1rem; }
+.terminal-os .phone-floating[data-mode="top"] > header::before { inset: 0 0 calc(12 * var(--px)) 0; border-radius: 0 0 1rem 1rem; }
+.terminal-os .phone-floating[data-mode="bottom"] > header::before { inset: calc(12 * var(--px)) 0 0 0; border-radius: 1rem 1rem 0 0; }
 .terminal-os .phone-floating[data-mode="right"] .icon-chevron { transform: rotate(180deg); }
 .terminal-os .phone-floating[data-mode="top"] .icon-chevron { transform: rotate(90deg); }
 .terminal-os .phone-floating[data-mode="bottom"] .icon-chevron { transform: rotate(-90deg); }
-.terminal-os .phone-floating > [data-floating-tab] button { position: relative; z-index: var(--z-raised); padding: 0 var(--size-12) 0 0; }
-.terminal-os .phone-floating[data-mode="right"] > header button { padding: 0 0 0 var(--size-12); }
-.terminal-os .phone-floating[data-mode="top"] > header button { padding: 0 0 var(--size-12) 0; }
-.terminal-os .phone-floating[data-mode="bottom"] > header button { padding: var(--size-12) 0 0 0; }
+.terminal-os .phone-floating > [data-floating-tab] button { padding: 0 calc(12 * var(--px)) 0 0; }
+.terminal-os .phone-floating[data-mode="right"] > header button { padding: 0 0 0 calc(12 * var(--px)); }
+.terminal-os .phone-floating[data-mode="top"] > header button { padding: 0 0 calc(12 * var(--px)) 0; }
+.terminal-os .phone-floating[data-mode="bottom"] > header button { padding: calc(12 * var(--px)) 0 0 0; }
 
 @media (prefers-reduced-motion: no-preference) {
   .terminal-os .phone-floating:not([data-dragging]) {

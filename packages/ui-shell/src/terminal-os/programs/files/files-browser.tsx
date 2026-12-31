@@ -25,7 +25,7 @@ import { abortDeviceTransfer, type DeviceTransfer } from "./files-device-transfe
 import type { EntryContext, PickEvent } from "./files-entry.js"
 import { FileViewer, type PreviewTarget } from "./file-viewer.js"
 import { FilesIcons, FilesList } from "./files-list.js"
-import { nameOf, parentOf, pathChain, trimSlash } from "./files-paths.js"
+import { nameOf, parentOf, pathChain } from "./files-paths.js"
 import { FilesConflictPopup, FilesContextMenu, FilesDragHint, FilesPanel, type MenuItem } from "./files-popups.js"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { filesStyles, phoneFilesStyles } from "./files-styles.js"
@@ -118,7 +118,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
   const [typingPath, setTypingPath] = useState(false)
 
   // A machine opens in the folder it was asked for, else its home: the one the layer remembers at once, else the one the kernel names. One the window already showed keeps its folder.
-  const rememberedHome = home.state === "data" ? trimSlash(home.data.path) : null
+  const rememberedHome = home.state === "data" ? home.data.path : null
   useEffect(() => {
     if (machine) return
     if (!start && rememberedHome) { dispatch({ type: "start", kernel: kernel.id, folder: rememberedHome }); return }
@@ -141,10 +141,9 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
     return () => { live = false }
   }, [request, files, kernel.id, state.request, machine === undefined, dispatch])
 
-  const rawFolder = machine?.folder ?? (!start ? rememberedHome : null)
-  const folder = rawFolder === null ? null : trimSlash(rawFolder)
+  const folder = machine?.folder ?? null
   const columns = !phone && folder !== null && state.view === "finder" && state.mode === "columns" ? pathChain(folder) : []
-  const tree = !phone && state.view === "editor" && folder !== null ? [machine?.treeRoot ?? folder, ...(machine?.expanded ?? [])] : []
+  const tree = !phone && machine && state.view === "editor" ? [machine.treeRoot, ...machine.expanded] : []
   const paths = folder === null ? [] : [...new Set([...columns, ...tree, folder])]
   const reads = useFolders(files, paths)
   const current = (folder === null ? undefined : reads.get(folder)) ?? pendingFolder
@@ -413,20 +412,20 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
   // A watch ends when its file disappears. Choosing the recovered row observes the new entry.
   const viewerKey = chosenRow ? JSON.stringify([kernel.id, chosenRow.path, chosenRow.revision]) : kernel.id
   const viewer = machine?.active ? <FileViewer key={viewerKey} confirmRow={!!chosenRow} files={files} path={machine.active} line={machine.line} request={state.request} onTarget={reportTarget} detect={detect} download={file => void actions.download(file.path, file.name)} /> : null
-  const body = folder === null ? (startRefusal ? <p className="files-refusal" role="alert">{startRefusal}</p> : <LoadingMark />)
-    : phone ? <PhoneFiles key={kernel.id} folder={folder} active={machine?.active ?? null} read={current} context={context} viewer={viewer} restore={place => {
+  const body = !machine ? (startRefusal ? <p className="files-refusal" role="alert">{startRefusal}</p> : <LoadingMark />)
+    : phone ? <PhoneFiles key={kernel.id} folder={machine.folder} active={machine.active} read={current} context={context} viewer={viewer} restore={place => {
         if (place.active) {
           dispatch({ type: "show", kernel: kernel.id, path: place.active, folder: place.folder, restoreSelection: true })
           return
         }
         go(place.folder)
-        const previous = place.folder === folder ? target?.path : folder
+        const previous = place.folder === machine.folder ? target?.path : machine.folder
         if (previous && parentOf(previous) === place.folder) select(previous, "replace", [], false)
       }} />
     : state.view === "editor" ? <div className="files-editor">
-      <div className="files-tree-pane"><FilesTree reads={reads} root={machine?.treeRoot ?? folder} expanded={machine?.expanded ?? []} context={context} /></div>
+      <div className="files-tree-pane"><FilesTree reads={reads} root={machine.treeRoot} expanded={machine.expanded} context={context} /></div>
       <div className="files-editor-main">
-        {machine?.tabs.length ? <div className="room-view-tabs files-tabs" role="tablist" aria-label="Open files">
+        {machine.tabs.length ? <div className="room-view-tabs files-tabs" role="tablist" aria-label="Open files">
           {machine.tabs.map(path => <div key={path} className={`window-tab${machine.active === path ? " active" : ""}`}>
             <ActionControl action="files.tab"><button type="button" className="window-tab-main" role="tab" aria-selected={machine.active === path} data-files-tab={path} title={path} onClick={() => dispatch({ type: "open", kernel: kernel.id, path })}><span>{nameOf(path)}</span></button></ActionControl>
             <ActionControl action="files.tab"><button type="button" className="window-tab-action window-tab-close" aria-label={`Close ${nameOf(path)}`} onClick={() => dispatch({ type: "closeTab", kernel: kernel.id, path })}><Icon name="close" /></button></ActionControl>
@@ -435,7 +434,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
         <div className="files-viewer-pane">{viewer}</div>
       </div>
     </div>
-    : state.mode === "columns" ? pictured.current !== kernel.id ? <LoadingMark /> : <FilesColumns chain={columns} reads={reads} active={machine?.active ?? null} context={context} viewer={viewer} />
+    : state.mode === "columns" ? pictured.current !== kernel.id ? <LoadingMark /> : <FilesColumns chain={columns} reads={reads} active={machine.active} context={context} viewer={viewer} />
     : <div ref={splitHost} className="files-split" style={viewer ? { "--files-list-share": `${listShare * 100}%` } as CSSProperties : undefined}>
       <div className="files-split-list">{state.mode === "list" ? <FilesList current={current} context={context} /> : <FilesIcons current={current} context={context} />}</div>
       {viewer ? <><FilesSplitter host={splitHost} ratio={listShare} change={setDragged} commit={ratio => { split?.set(ratio); setDragged(null) }} /><div className="files-viewer-pane">{viewer}</div></> : null}
@@ -484,7 +483,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
     {drag.hint && root.current ? <FilesDragHint host={root.current} {...drag.hint} /> : null}
     {menu && !menuExpired && root.current ? <FilesContextMenu host={root.current} at={menu} label={menu.entry?.name ?? "Files"} items={menuItems(menu.entry, menu.text)} close={() => setMenu(null)} /> : null}
     {actions.asking && pasteButton ? <FilesConflictPopup key={actions.asking.index} anchor={pasteButton} name={actions.asking.names[actions.asking.index]!.name} several={actions.asking.names.length > 1} choose={actions.answer} close={actions.cancelAsking} /> : null}
-    {syncAnchor && showSyncControl ? <FilesPanel anchor={syncAnchor} sheet="content" revision={`${folder ?? ""}:${folderSyncs.length}:${currentSync?.state ?? ""}:${currentSync?.conflicts.length ?? 0}:${currentSync?.peers.map(p => `${p.state}:${p.error ?? ""}`).join("|") ?? ""}`} close={() => setSyncAnchor(null)} data-files-sync-popover="">
+    {syncAnchor && showSyncControl ? <FilesPanel anchor={syncAnchor} sheet="content" revision={`${folder ?? ""}:${folderSyncs.length}:${currentSync?.state ?? ""}:${currentSync?.conflicts.length ?? 0}`} close={() => setSyncAnchor(null)} data-files-sync-popover="">
       <FilesSyncPanel
         folder={folder}
         activeSync={currentSync}

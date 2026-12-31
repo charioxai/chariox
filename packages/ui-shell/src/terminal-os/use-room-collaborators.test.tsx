@@ -8,7 +8,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { createDataStore, roomCollaboratorsResource, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { DataProvider } from "./data/data-context.js"
-import { useRoomCollaborators } from "./data/use-room-collaborators.js"
+import { useRoomCollaborators } from "./use-room-collaborators.js"
 
 const kernel = "k" as KernelId
 

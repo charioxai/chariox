@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { exactDateTime } from "./clock-time.js"
-import { providerFamilyName, providerReportsUsageMeters } from "./launch/provider-catalog.js"
+import { providerFamilyName } from "./launch/provider-catalog.js"
 // Presentation facts shared by every renderer of the kernel usage references.
 import type { AgentUsageSnapshot, UsageAccount, UsageMeter } from "./usage-reference.js"
 import type { KernelId } from "./platform/kernel-link.js"
@@ -62,7 +62,7 @@ function accountStatus(account: NamedUsageAccount): string {
     case "error": return "Sign-in unavailable"
     default: {
       const services = account.services.filter(service => service.auth_state === "authenticated").map(service => service.label).sort()
-      if (services.length || !providerReportsUsageMeters(account.provider)) return "Login saved"
+      if (services.length || account.provider === "opencode" || account.provider === "antigravity") return "Login saved"
       return account.usage.availability === "error" ? "Not measured yet" : account.usage.observed_at_ms === undefined ? "Usage not checked" : "Usage not reported"
     }
   }

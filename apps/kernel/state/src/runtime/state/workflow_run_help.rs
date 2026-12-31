@@ -207,7 +207,6 @@ impl KernelRuntimeState {
             reply: None,
             withdrawn: false,
             files: Vec::new(),
-            site_login: false,
         });
         Ok(Some(receiver))
     }

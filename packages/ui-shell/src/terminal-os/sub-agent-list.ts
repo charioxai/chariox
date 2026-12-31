@@ -98,14 +98,6 @@ const settledWordOf = (outcome: AgentTreeNode["outcome"], fallback: "idle" | "do
   return fallback
 }
 
-const usageLimitWordOf = (node: AgentTreeNode): Exclude<SubAgentWord, "needs you"> | null => {
-  if (!node.usageLimit || (node.outcome !== null && node.outcome !== "usage_limit")) return null
-  switch (node.usageLimit.decision.state) {
-    case "armed": case "asking": return "waiting"
-    case "declined": return "idle"
-  }
-}
-
 const wordOf = (node: AgentTreeNode, allowRunning: boolean): Exclude<SubAgentWord, "needs you"> => {
   switch (node.state) {
     case "starting": case "running": return allowRunning ? "running" : settledWordOf(node.outcome, "idle")
@@ -113,11 +105,10 @@ const wordOf = (node: AgentTreeNode, allowRunning: boolean): Exclude<SubAgentWor
     case "unreachable": return "unreachable"
     // An idle child with no outcome has not started (or sits between turns), never running (row 564).
     // A stopped or failed outcome shows its real state; "done" never stands for cancelled or failed (rows 816, 564).
-    // A child with an active usage-limit stop waits or rests on its Limit stripe rather than counting as an error.
-    case "idle": return usageLimitWordOf(node) ?? settledWordOf(node.outcome, "idle")
-    case "ended": return usageLimitWordOf(node) ?? settledWordOf(node.outcome, "done")
+    case "idle": return settledWordOf(node.outcome, "idle")
+    case "ended": return settledWordOf(node.outcome, "done")
     case "time_limit_ended": return "done"
-    case "error": return usageLimitWordOf(node) ?? "error"
+    case "error": return "error"
   }
 }
 
@@ -127,7 +118,6 @@ const byActivityThenCreation = (allowRunning: boolean) => (a: AgentTreeNode, b: 
 
 /** Public failure wording for a failed node: the kernel's public reason when supplied, else the outcome's plain headline. */
 const reasonOf = (node: AgentTreeNode, base: Exclude<SubAgentWord, "needs you">): string | undefined => {
-  if (node.usageLimit && base !== "error") return undefined
   const explicit = node.reason?.trim()
   if (explicit) return explicit
   if (base === "error" && isFailureOutcome(node.outcome)) {
@@ -139,10 +129,6 @@ const reasonOf = (node: AgentTreeNode, base: Exclude<SubAgentWord, "needs you">)
 
 /** A node held on the person's decision with no named card still reads "needs you"; an idle or failed node never reads "running". */
 const statusOf = (node: AgentTreeNode, now: number, base: Exclude<SubAgentWord, "needs you">): string => {
-  if (node.usageLimit && base !== "error") {
-    if (node.usageLimit.decision.state === "armed" || node.usageLimit.decision.state === "asking") return "waiting"
-    return "paused"
-  }
   if (base === "unreachable") return "Not reachable"
   if (base === "error") return "failed"
   if (base === "cancelled") return "cancelled"

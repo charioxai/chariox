@@ -79,9 +79,6 @@ pub struct RoomListSnapshot {
     /// Row 1134: the person's assistants on this machine. Their threads' Rooms are never in `sessions`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assistants: Vec<AssistantView>,
-    /// Row 2739: newest time the person cleared their default assistant on this machine (independent of any assistant Room).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assistant_default_cleared_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

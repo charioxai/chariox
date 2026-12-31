@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-11: wiring to existing agent lifecycle and wake ownership.
 use super::kernel_browser_runtime::host_error;
 use super::*;
@@ -47,16 +45,6 @@ impl KernelRuntimeState {
                 || self.provider_account_authority_owner_user_id(agent.owner_user_id()) != owner
             {
                 self.owned.kernel_browser_host.revoke_agent(&id);
-            } else {
-                self.owned
-                    .kernel_browser_host
-                    .release_ended_browser_turns(&owner, &id, || {
-                        self.owned
-                            .prompt_state_owner
-                            .with_active_prompt(&session, &id, |prompt| {
-                                Ok(prompt.map(|p| p.id().to_owned()))
-                            })
-                    });
             }
         }
     }

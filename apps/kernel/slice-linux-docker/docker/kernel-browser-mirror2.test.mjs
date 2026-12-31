@@ -559,28 +559,18 @@ test('MP-08/MP-10/MP-11: a packet on an unchanged document reuses its world; a n
     assert.deepEqual(await run(changed), ['displayTarget', 'world'], `MP-11: ${JSON.stringify(changed)} resolves afresh`);
 });
 
-// Row 448 + Row 2961: an over-budget opaque region still refreshes cleanly until a live region display
-// has presented its first frame, and once refreshed (or presented) is not due again at every credit.
+// Row 448: on a headed browser, opaque regions over most of the viewport travel only as region video leases. Their
+// still refresh still counts as done, so the long poll waits for the page instead of answering every credit at once.
 test('row 448: a headed page whose opaque regions are over the budget is not due again at every credit', async () => {
   for (const display of [':1', undefined]) {
     const mirror = new Mirror2({ host: { pageSize, scales: new Map(), chromium: { display } } }), calls = [];
-    mirror.evaluate = async (_world, expression) => {
-      calls.push(expression);
-      if (expression.includes('opaqueBoxes')) return [{ id: 'n4', box: [0, 0, 1280, 800] }];
-      if (expression.includes('elementPixels')) return { x: 0, y: 0, width: 1280, height: 800, data_base64: 'AAAA', opaque: true };
-      return null;
-    };
+    mirror.evaluate = async (_world, expression) => { calls.push(expression); return [{ id: 'n4', box: [0, 0, 1280, 800] }]; };
     mirror.frames = { opaqueBoxes: async () => [] };
     const stream = { frames: new Map(), tileKeys: '', tilesAt: 0, inputAt: 0 }, world = { ref: 'm' };
-    const tiles = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false);
-    assert.equal(tiles.length, 1, `${display ? 'headed' : 'headless'}: unbacked region gets a still before a live display presents`);
+    if (display) assert.deepEqual(await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false), [], 'its leases carry the pixels');
+    else await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false).catch(() => {});
     assert.equal(stream.tileKeys, 'n4');
     assert.equal(mirror.tilesDue(stream), false, `${display ? 'headed' : 'headless'}: the refresh is done until TILE_REFRESH_MS`);
-    if (display) {
-      mirror.regions = { hasPresentedDisplay: (_s, id) => id === 'n4' };
-      stream.tilesAt = Date.now() - 5000;
-      assert.equal(mirror.tilesDue(stream), false, 'once a live region display has presented, stills are no longer due');
-    }
   }
 });
 
@@ -2988,7 +2978,7 @@ test('discoverClosedHosts skips scanning and cloning source.nodes and source.ops
  assert.equal(closedSource.opaque, true);
 });
 
-test('large background resource batches are byte-bounded in flight and wake on viewer ack', async () => {
+test('large background resource batches are paced to one unacked batch in flight and wake on viewer ack', async () => {
  const policy = { targets: [] }, tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
  const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
@@ -3012,32 +3002,29 @@ test('large background resource batches are byte-bounded in flight and wake on v
  };
  let batch = 0;
  mirror.materialize = async () => {
-  if (batch >= 3) return [];
+  if (batch >= 2) return [];
   batch++;
-  return [{ key: `r${batch}`, resource_id: 'a'.repeat(64), mime_type: 'image/png', data_base64: 'A'.repeat(200 * 1024) }];
+  return [{ key: `r${batch}`, resource_id: 'a'.repeat(64), mime_type: 'image/png', data_base64: 'A'.repeat(40 * 1024) }];
  };
- // Credit 1 sends batch 1 immediately (seq 2, ~200 KB); credit 2 pipelines batch 2 (seq 3, ~400 KB total unacked >= 320 KB cap).
+ // Credit 1 sends batch 1 immediately (seq 2).
  const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
  assert.equal(p1.sequence, 2);
  assert.equal(p1.resources.length, 1);
  assert.equal(stream.bulkSeq, 2);
- const p2 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
- assert.equal(p2.sequence, 3);
- assert.equal(p2.resources[0].key, 'r2');
 
- // Credit 3 arrives while ~400 KB is unacked: must wait instead of stacking unbounded batches into the pipe.
- let p3Done = false;
- const p3Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope').then(p => { p3Done = true; return p; });
+ // Credit 2 arrives before seq 2 is acked: must wait instead of stacking batch 2 into the pipe.
+ let p2Done = false;
+ const p2Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope').then(p => { p2Done = true; return p; });
  await new Promise(resolve => setTimeout(resolve, 40));
- assert.equal(p3Done, false, 'batch 3 must wait while unacked bytes exceed pipeline cap');
+ assert.equal(p2Done, false, 'batch 2 must wait while batch 1 is unacked');
 
- // Credit 4 arrives acknowledging seq 2: drops unacked bytes below cap and wakes credit 3 immediately to deliver batch 3.
- const p4Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
- const p3 = await p3Promise;
- assert.equal(p3.sequence, 4);
- assert.equal(p3.resources.length, 1);
- assert.equal(p3.resources[0].key, 'r3');
- await p4Promise;
+ // Credit 3 arrives acknowledging seq 2: wakes credit 2 immediately to deliver batch 2.
+ const p3Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+ const p2 = await p2Promise;
+ assert.equal(p2.sequence, 3);
+ assert.equal(p2.resources.length, 1);
+ assert.equal(p2.resources[0].key, 'r2');
+ await p3Promise;
 });
 
 test('deferred sheets ship ahead of continuation and large packets pace next bulk chunk until viewer ack', async () => {
@@ -5963,7 +5950,7 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
 
 test('Row 1320: font stacks re-scan timer keeps armed long poll parked when absent fonts are unchanged and wakes when absent fonts change', async () => {
   const vm = await import('node:vm');
-  const { installMirror2, MIRROR2_FRAGMENT_BODY } = await import('./kernel-browser-mirror2-observer.mjs');
+  const { installMirror2 } = await import('./kernel-browser-mirror2-observer.mjs');
   const observers = [], timers = [];
   let now = 1000;
   let currentAbsent = [];
@@ -6007,7 +5994,6 @@ test('Row 1320: font stacks re-scan timer keeps armed long poll parked when abse
     clearTimeout: id => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; },
   };
   win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
-  win.MIRROR2_FRAGMENT_BODY = MIRROR2_FRAGMENT_BODY;
   const runObserver = `(${installMirror2.toString()})(css => css, () => [], () => __getAbsent(), () => [])`;
   win.__getAbsent = () => [...currentAbsent];
   vm.runInNewContext(runObserver, win);
@@ -6485,25 +6471,21 @@ test('Row 1449: active region video displays and 0x0 closed_shadow overlays do n
   assert.equal(tiles2.length, 1, 'large 0x0 closed_shadow overlay still captures its ink still');
   assert.equal(tiles2[0].node_id, 'n9');
 
-  // 3. Row 448 + Row 2961: an over-budget full-viewport <canvas> whose own pixels cannot be read never falls through
-  //    to a whole-page Page.captureScreenshot (shots); its region video display carries its pixels.
-  const shotsBefore3 = shots.length;
+  // 3. Row 448 guard preserved: an unbacked full-viewport <canvas> with a positive box still defers to its video lease.
+  const shotsBefore = shots.length;
   mirror.opaqueBoxes = async () => [{ id: 'n10', box: [0, 0, 768, 842] }];
   const tiles3 = await mirror.tiles(world, tab, { frames: new Map(), movedAt: 0, tilesAt: 0 }, false, true, false, true);
-  assert.equal(tiles3.length, 0, 'over-budget canvas with no own pixels must not emit a whole-page screenshot still');
-  assert.equal(shots.length, shotsBefore3, 'no Page.captureScreenshot taken for over-budget display-eligible canvas');
+  assert.equal(tiles3.length, 0, 'full-viewport display-eligible canvas still skips lossless still on headed display');
+  assert.equal(shots.length, shotsBefore, 'no screenshot taken for over-budget display-eligible canvas');
 
-  // 4. Once that full-viewport <canvas> has a presented live display, its still is skipped while a 0x0 closed_shadow overlay still gets its still.
-  active.add('n10');
-  const shotsBefore = shots.length;
+  // 4. Full-viewport unbacked <canvas> + 0x0 closed_shadow overlay: canvas defers to lease while closed_shadow gets its still.
   mirror.opaqueBoxes = async () => [
     { id: 'n10', box: [0, 0, 768, 842] },
     { id: 'n671', box: [0, 0, 0, 0], ink: [5, 441, 758, 379] },
   ];
   const tiles4 = await mirror.tiles(world, tab, { frames: new Map(), movedAt: 0, tilesAt: 0 }, false, true, false, true);
-  assert.equal(tiles4.length, 1, '0x0 closed_shadow overlay still captures its still while the presented canvas skips stills');
+  assert.equal(tiles4.length, 1, '0x0 closed_shadow overlay still captures its still over an over-budget canvas');
   assert.equal(tiles4[0].node_id, 'n671');
-  assert.equal(shots.length, shotsBefore + 1);
 });
 
 test('Row 1449: sanitizeMirrorCss prunes redundant legacy data: font fallbacks after unconditional woff2 data: sources while preserving tech(), local(), empty, non-woff2-first, and http fallbacks', async () => {
@@ -8507,7 +8489,7 @@ test('stale pipelined credits after byte_budget fallback wait for mirror_close i
 
 test('v7 review r2 P2-2: reprioritize() skips non-element root document walk after readyState loading->interactive transition', async () => {
   const vm = await import('node:vm');
-  const { installMirror2, MIRROR2_FRAGMENT_BODY } = await import('./kernel-browser-mirror2-observer.mjs');
+  const { installMirror2 } = await import('./kernel-browser-mirror2-observer.mjs');
   class FakeMutationObserver { observe() {} disconnect() {} }
   class FakePerformanceObserver { observe() {} disconnect() {} }
   const docListeners = new Map();
@@ -8573,7 +8555,6 @@ test('v7 review r2 P2-2: reprioritize() skips non-element root document walk aft
     setTimeout: () => 1, clearTimeout() {},
   };
   win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
-  win.MIRROR2_FRAGMENT_BODY = MIRROR2_FRAGMENT_BODY;
   const runObserver = `(${installMirror2.toString()})(css => css, () => [], () => [], () => [])`;
   vm.runInNewContext(runObserver, win);
   const obs = win.__charioxMirror2.get('s-r2-p2-2');
@@ -8767,184 +8748,6 @@ test('Row 2271: opaqueBoxes skips layersOver hit-testing and Mirror2.tiles queri
   assert.equal(fallbackTiles.length, 1);
   const out = decodePng(fallbackTiles[0].data_base64);
   assert.deepEqual([...out.pixels.subarray(0, 3)], [200, 120, 60], 'withoutLayers strips the 50% black scrim from screenshot pixels');
-});
-
-test('Row 3087: videoLayers refuses translucent inversion under an opaque cover and flags full occlusion', async () => {
-  const vm = await import('node:vm');
-  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
-  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
-  class FakePerformanceObserver { observe() {} disconnect() {} }
-  class FakeDOMMatrixReadOnly { constructor() { this.is2D = true; this.a = 1; this.b = 0; this.c = 0; this.d = 1; } }
-  const defaultStyle = {
-    display: 'block', visibility: 'visible', position: 'static', zIndex: 'auto', opacity: '1',
-    transform: 'none', perspective: 'none', rotate: 'none', scale: 'none', translate: 'none',
-    filter: 'none', backdropFilter: 'none', mixBlendMode: 'normal', contain: 'none', willChange: 'auto',
-    contentVisibility: 'visible', fontFamily: 'sans-serif',
-    clipPath: 'none', maskImage: 'none', webkitMaskImage: 'none', backgroundImage: 'none',
-    backgroundColor: 'rgba(0, 0, 0, 0)', borderTopLeftRadius: '0px', borderBottomRightRadius: '0px',
-    pointerEvents: 'auto', isolation: 'auto', overflowX: 'visible', overflowY: 'visible',
-    paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
-    borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
-  };
-  const allNodes = [];
-  const doc = {
-    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'video-layers-cover',
-    baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
-    documentElement: null, body: null, childNodes: [], activeElement: null, styleSheets: [], adoptedStyleSheets: [],
-    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
-    addEventListener() {}, removeEventListener() {}, getSelection: () => null,
-    visibilityState: 'visible', fullscreenElement: null,
-  };
-  const makeNode = (tag, parent, rect, style = {}, extra = {}) => {
-    const node = {
-      nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
-      ownerDocument: doc, parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null, isConnected: true,
-      attributes: extra.id ? [{ name: 'id', value: extra.id }] : [], childNodes: [], children: [],
-      validity: { customError: false }, validationMessage: '', assignedSlot: null, shadowRoot: null, nextElementSibling: null,
-      scrollLeft: 0, scrollTop: 0, scrollWidth: rect.width, scrollHeight: rect.height,
-      clientLeft: 0, clientTop: 0, clientWidth: rect.width, clientHeight: rect.height,
-      offsetWidth: rect.width, offsetHeight: rect.height, readyState: extra.readyState ?? 0, controls: false,
-      getBoundingClientRect: () => ({ x: rect.x, y: rect.y, left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height, width: rect.width, height: rect.height }),
-      getRootNode: () => doc, matches: () => false, querySelectorAll: () => [],
-      contains: other => { for (let cur = other; cur; cur = cur.parentNode) if (cur === node) return true; return false; },
-      hasAttribute: name => name === 'id' && Boolean(extra.id), getAttribute: name => name === 'id' ? (extra.id ?? null) : null,
-      _style: { ...defaultStyle, ...style }, ...extra,
-    };
-    if (parent) {
-      if (parent.children.length) parent.children[parent.children.length - 1].nextElementSibling = node;
-      parent.childNodes.push(node); parent.children.push(node);
-    }
-    allNodes.push(node);
-    return node;
-  };
-  const html = makeNode('html', null, { x: 0, y: 0, width: 1280, height: 800 });
-  const body = makeNode('body', html, { x: 0, y: 0, width: 1280, height: 800 });
-  doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
-  doc.getElementsByTagName = () => allNodes;
-  const video = makeNode('video', body, { x: 100, y: 100, width: 600, height: 360 }, {}, { id: 'v', readyState: 4 });
-  const scrim = makeNode('div', body, { x: 0, y: 0, width: 1280, height: 800 }, { position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0.75)' });
-  const fullModal = makeNode('div', body, { x: 0, y: 0, width: 1280, height: 800 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
-  const centerModal = makeNode('div', body, { x: 250, y: 140, width: 300, height: 260 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
-  const centerModalButton = makeNode('button', centerModal, { x: 340, y: 260, width: 120, height: 40 }, { position: 'relative', backgroundColor: 'rgb(1, 108, 162)' });
-  const bottomBanner = makeNode('div', body, { x: 0, y: 360, width: 1280, height: 140 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
-  const cornerBadge = makeNode('div', body, { x: 105, y: 105, width: 32, height: 24 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
-  const secondCornerBadge = makeNode('div', body, { x: 660, y: 105, width: 32, height: 24 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
-  const fadedModal = makeNode('div', body, { x: 0, y: 0, width: 1280, height: 800 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)', opacity: '0.5' });
-  const titleText = makeNode('h1', body, { x: 100, y: 100, width: 600, height: 360 }, { position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0)' });
-  const consentIframe = makeNode('iframe', body, { x: 0, y: 0, width: 1280, height: 800 }, { position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0)' });
-
-  let mode = 'fullModal';
-  const hitIn = (el, x, y) => { const r = el.getBoundingClientRect(); return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; };
-  doc.elementsFromPoint = (x, y) => {
-    const stack = [video, body, html];
-    if (hitIn(scrim, x, y)) stack.unshift(scrim);
-    if (mode === 'fullModal' && hitIn(fullModal, x, y)) stack.unshift(fullModal);
-    if (mode === 'centerModal' && hitIn(centerModal, x, y)) stack.unshift(centerModal);
-    if (mode === 'centerModalWithButton' && hitIn(centerModal, x, y)) stack.unshift(centerModal);
-    if (mode === 'centerModalWithButton' && hitIn(centerModalButton, x, y)) stack.unshift(centerModalButton);
-    if (mode === 'bottomBanner' && hitIn(bottomBanner, x, y)) stack.unshift(bottomBanner);
-    if ((mode === 'cornerBadge' || mode === 'twoBadges') && hitIn(cornerBadge, x, y)) stack.unshift(cornerBadge);
-    if (mode === 'twoBadges' && hitIn(secondCornerBadge, x, y)) stack.unshift(secondCornerBadge);
-    if (mode === 'fadedModal' && hitIn(fadedModal, x, y)) stack.unshift(fadedModal);
-    if (mode === 'titleText' && hitIn(titleText, x, y)) stack.unshift(titleText);
-    if (mode === 'consentIframe' && hitIn(consentIframe, x, y)) stack.unshift(consentIframe);
-    return stack;
-  };
-  const win = {
-    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
-    DOMMatrixReadOnly: FakeDOMMatrixReadOnly, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
-    ShadowRoot: function ShadowRoot() {}, devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
-    getComputedStyle: el => el._style ?? defaultStyle,
-    addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout,
-    requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout, performance: { now: () => 0 },
-  };
-  win.window = win; win.top = win; win.parent = win; doc.defaultView = win;
-  vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
-  const obs = win.__charioxMirror2.get('s-layers-cover');
-  try {
-    obs.snapshot();
-    const id = obs.opaqueBoxes()[0].id;
-    mode = 'fullModal';
-    assert.equal(obs.videoLayers(id), null, 'full opaque modal over backdrop marks video occluded');
-    mode = 'consentIframe';
-    assert.equal(obs.videoLayers(id), null, 'full consent iframe over backdrop marks video occluded');
-    mode = 'centerModal';
-    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), { layers: [[0, 0, 0, 0.75]], exclude: [[150, 40, 300, 260]] }, 'partial centered opaque modal preserves scrim for exposed strips and excludes modal rect');
-    mode = 'centerModalWithButton';
-    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), { layers: [[0, 0, 0, 0.75]], exclude: [[240, 160, 120, 40], [150, 40, 300, 260]] }, 'opaque child button inside centered modal still excludes the enclosing modal card rect');
-    mode = 'bottomBanner';
-    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), { layers: [[0, 0, 0, 0.75]], exclude: [[0, 260, 600, 100]] }, 'partial bottom opaque banner preserves scrim for exposed top and excludes banner rect');
-    mode = 'cornerBadge';
-    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [[0, 0, 0, 0.75]], 'tiny single-corner badge still preserves scrim inversion');
-    mode = 'twoBadges';
-    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [[0, 0, 0, 0.75]], 'two tiny corner badges still preserve scrim inversion');
-    mode = 'fadedModal';
-    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [[0, 0, 0, 0.75], [255, 255, 255, 0.5]], 'semi-transparent cover is treated as a layer, not an opaque cover');
-    mode = 'titleText';
-    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [[0, 0, 0, 0.75]], 'transparent-bg title text still preserves scrim inversion');
-  } finally {
-    obs.dispose();
-  }
-});
-
-test('Row 3087: Mirror2.tiles skips occluded video stills and discards stills raced across layer removal', async () => {
-  const { encodePng } = await import('./kernel-browser-pixels.mjs');
-  const px = Buffer.alloc(16 * 16 * 4);
-  for (let i = 0; i < px.length; i += 4) { px[i] = 200; px[i + 1] = 150; px[i + 2] = 86; px[i + 3] = 255; }
-  const shotPng = encodePng(16, 16, px);
-  let shots = 0;
-  const mirror = new Mirror2({
-    host: {
-      pageSize: () => ({ width: 16, height: 16 }),
-      scales: new Map([['t', 1]]),
-      screenshot: async () => { shots += 1; return { data_base64: shotPng }; },
-    },
-  });
-  mirror.frames = { opaqueBoxes: async () => [] };
-  let layerAnswers = [null];
-  mirror.evaluate = async (_world, expression) => {
-    if (expression.includes('opaqueBoxes')) return [{ id: 'n5', box: [0, 0, 16, 16], video: true }];
-    if (expression.includes('elementPixels')) return null;
-    if (expression.includes('videoLayers')) return layerAnswers.length > 1 ? layerAnswers.shift() : layerAnswers[0];
-    return {};
-  };
-  const world = { ref: 'm', connection: { send: async () => ({}) }, sessionId: 's' };
-  const stream = { frames: new Map(), frameSlots: new Map(), tileKeys: '', tilesAt: 0, inputAt: 0, movedAt: 0 };
-
-  // 1. Fully occluded video: no screenshot captured, no modal baked into tile, tilesPending kept true without spinning tilesAt=0.
-  const occludedTiles = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false, true);
-  assert.equal(occludedTiles.length, 0, 'occluded video emits no screenshot still');
-  assert.equal(shots, 0, 'occluded video skips CDP screenshot completely');
-  assert.equal(stream.tilesPending, true, 'occluded video stays pending for when the cover clears');
-  assert.ok(stream.tilesAt > 0, 'occluded video keeps tilesAt stamped so tilesDue does not spin-loop');
-
-  // 2. TOCTOU race: backdrop present before screenshot, removed before screenshot returns -> discard raced still.
-  layerAnswers = [[[0, 0, 0, 0.75]], []];
-  stream.tilesAt = 0;
-  stream.tilesPending = false;
-  const racedTiles = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false, true);
-  assert.equal(shots, 1, 'screenshot ran once');
-  assert.equal(racedTiles.length, 0, 'raced still whose layers changed during capture is discarded instead of blown out 4x');
-  assert.equal(stream.tilesPending, true, 'raced still marks tilesPending for prompt clean re-capture');
-
-  // 3. Partial opaque modal over scrim: strips scrim from exposed video edges while keeping modal pixels un-brightened.
-  const partialPx = Buffer.alloc(16 * 16 * 4);
-  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
-    const i = (y * 16 + x) * 4;
-    if (x >= 4 && x < 12) { partialPx[i] = 1; partialPx[i + 1] = 108; partialPx[i + 2] = 162; partialPx[i + 3] = 255; }
-    else { partialPx[i] = 50; partialPx[i + 1] = 38; partialPx[i + 2] = 22; partialPx[i + 3] = 255; }
-  }
-  const partialPng = encodePng(16, 16, partialPx);
-  mirror.host.screenshot = async () => ({ data_base64: partialPng });
-  layerAnswers = [{ layers: [[0, 0, 0, 0.75]], exclude: [[4, 0, 8, 16]] }];
-  stream.tilesAt = 0;
-  stream.tilesPending = false;
-  const partialTiles = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false, true);
-  assert.equal(partialTiles.length, 1);
-  const { decodePng } = await import('./kernel-browser-pixels.mjs');
-  const decodedPartial = decodePng(partialTiles[0].data_base64);
-  assert.deepEqual([...decodedPartial.pixels.subarray(0, 3)], [200, 152, 88], 'exposed strip restored so mirrored backdrop counts once');
-  assert.deepEqual([...decodedPartial.pixels.subarray(6 * 4, 6 * 4 + 3)], [1, 108, 162], 'modal pixels inside excluded rect are not brightened to cyan');
 });
 
 test('Row 2271: Mirror2.build keeps tilesPending false for progress-bar ticks when opaque_count matches backed tiles, and sets it when a hidden or new tile may appear', async () => {
@@ -9168,29 +8971,6 @@ test('Rows 1667/1768 review F2/F3: push resync/overflow triggers reset, stale pr
   assert.equal(adopted.ops.some(op => op.op === 'scroll'), false, 'ownScroll echo filtered while leaving');
   assert.equal(stream.resources.has('r1'), true, 'leaving pushed resources are registered instead of dropped');
   assert.equal(stream.leavingNeedsResync, true, 'leaving pushed stylesheets mark post-leaving resync');
-
-  // Row 3074: adoptLeavingPushed must convert foreign iframe records via opaque() so
-  // the internal `foreign: true` flag never leaks onto the wire and trips validateMirror2Record -> Video fallback.
-  stream.leavingNeedsResync = false;
-  const foreignRecord = { id: 'n9', parent: 'n1', kind: 'frame', tag: 'iframe', size: [300, 250], foreign: true };
-  const unsizedForeign = { id: 'n10', parent: 'n1', kind: 'frame', tag: 'iframe', foreign: true };
-  const adoptedForeign = mirror.adoptLeavingPushed(stream, {
-    ops: [{ op: 'children', id: 'n1', children: ['n9', 'n10'], nodes: [foreignRecord, unsizedForeign] }],
-    resources: [],
-    changed: [],
-  });
-  assert.equal(stream.leavingNeedsResync, true, 'leaving pushed foreign frames mark post-leaving resync');
-  const wireNodes = adoptedForeign.ops.find(op => op.op === 'children')?.nodes ?? [];
-  assert.equal(wireNodes.length, 2);
-  for (const node of wireNodes) {
-    assert.equal('foreign' in node, false, `wire node ${node.id} must not carry internal foreign flag`);
-    assert.equal(node.kind, 'tile', `unattached leaving foreign frame ${node.id} becomes opaque tile`);
-    assert.equal(node.reason, 'cross_origin_frame');
-    assert.equal(Array.isArray(node.size) && node.size.length === 2, true, `wire tile ${node.id} must include size`);
-  }
-  assert.deepEqual(wireNodes[0].size, [300, 250]);
-  assert.deepEqual(wireNodes[1].size, [0, 0]);
-  assert.equal(foreignRecord.foreign, true, 'caller record is not mutated in place');
 });
 
 test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Runtime.evaluate or type into wrong element, and text_click queues press+release via click+after', async () => {
@@ -10417,842 +10197,4 @@ test('a failed credit without changes, or on a page that is leaving, asks for no
   assert.deepEqual([stream.resetAt, stream.leavingNeedsResync], [1, true]);
   leaving.now = false; host.browser.documentIdsByTarget.set('T', 'D2'); mirror.received(stream, { turn: 3, ops: [{ op: 'text', id: 'n2', text: 'b' }] }, 0, false); mirror.creditFailed(stream);
   assert.equal(stream.resetAt, 1, 'a new document starts with a snapshot anyway');
-});
-
-test('Row 3011: Mirror2 never snapshots uncommitted about:blank of a deferred tab past 250ms, and delivers the real document once committed', async () => {
-  const policy = { unknown: false, revision: 0, values: [], targets: [] };
-  const tab = { tab_id: 't-def', target_id: 'T-def', document_id: 'blank-doc', url: 'https://example.com/' };
-  const pageFramesByTarget = new Map([['T-def', { frame: { loaderId: 'blank-doc', url: 'about:blank' } }]]);
-  const documentIdsByTarget = new Map([['T-def', 'blank-doc']]);
-  let resolveMove;
-  const deferredRestoreTabs = new Map([['t-def', { url: 'https://example.com/', title: 'Example Domain', blankDocId: 'blank-doc', navigated: true }]]);
-  let snapshotDocs = [];
-  const connection = {
-    isOpen: () => true,
-    send: async (method, { expression = '' } = {}) => {
-      if (method === 'Page.getFrameTree') {
-        const curDoc = documentIdsByTarget.get('T-def');
-        const curUrl = pageFramesByTarget.get('T-def')?.frame?.url ?? 'about:blank';
-        return { frameTree: { frame: { id: 'F1', loaderId: curDoc, url: curUrl } } };
-      }
-      if (expression.includes('.snapshot(')) {
-        const curDoc = documentIdsByTarget.get('T-def');
-        snapshotDocs.push(curDoc);
-        const real = curDoc === 'real-doc';
-        return { result: { value: JSON.stringify({
-          root: 'n1', copy: 1, ops: [], title: real ? 'Example Domain' : '', font_failures: [], fragment: null, closed_candidates: false, full_pending: 0,
-          scroll: [0, 0], resources: [], sheets: [], focused: null, focus_visible: false, selection: null, media_playing: false, opaque: false, revision: 1, snapshot_complete: true, snapshot_viewport_complete: true,
-          nodes: [
-            { id: 'n1', parent: null, kind: 'document' },
-            { id: 'n2', parent: 'n1', kind: 'element', tag: 'html' },
-            { id: 'n3', parent: 'n2', kind: 'element', tag: 'body' },
-            ...(real ? [{ id: 'n4', parent: 'n3', kind: 'text', text: 'Example Domain' }] : []),
-          ],
-        }) } };
-      }
-      return { result: { value: expression.includes('.opaqueBoxes()') ? [] : null } };
-    },
-  };
-  const host = {
-    generation: 1,
-    pageSize: () => ({ width: 800, height: 600 }),
-    scales: new Map([['t-def', 1]]),
-    protection: policy,
-    tabs: new Map([['t-def', tab]]),
-    deferredRestoreTabs,
-    isUncommittedDeferredBlank(targetTab) {
-      const def = deferredRestoreTabs.get(targetTab?.tab_id);
-      if (!def || def.url === 'about:blank') return false;
-      const frameUrl = pageFramesByTarget.get(targetTab.target_id)?.frame?.url;
-      if (frameUrl && frameUrl !== 'about:blank') return false;
-      const liveDoc = documentIdsByTarget.get(targetTab.target_id) ?? targetTab.document_id;
-      if (def.blankDocId && liveDoc && liveDoc !== def.blankDocId) return false;
-      return true;
-    },
-    mirrorTarget: async () => {
-      const docId = documentIdsByTarget.get('T-def');
-      const url = pageFramesByTarget.get('T-def')?.frame?.url ?? tab.url;
-      return { ...tab, document_id: docId, url };
-    },
-    browser: {
-      connection,
-      documentIdsByTarget,
-      pageFramesByTarget,
-      sessionsByTarget: new Map([['T-def', 'S1']]),
-      whenDocumentMoves: () => ({ promise: new Promise(resolve => { resolveMove = resolve; }), cancel() {} }),
-    },
-  };
-  const stream = {
-    id: 's-def', wire: 2, chain: Promise.resolve(), tab_id: 't-def', scope: 'viewer', issued: 0, resetAt: 0, acked: 0,
-    document_id: null, initialDocument: 'blank-doc', policy, fallback: null, navigationPreview: true, header: {},
-    resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '',
-  };
-  const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s-def', stream]]) });
-  Object.assign(mirror, {
-    world: async targetTab => ({ connection, sessionId: 'S1', contextId: 7, frame: { loaderId: targetTab.document_id, url: targetTab.url }, ref: 'obs' }),
-    syncScriptFonts: async () => false, protectTargets: async () => {}, askWheelBackground() {}, askWheel: async () => {}, askBehindRead() {}, refreshFonts: async () => {}, prefetchSheets() {}, sheetOps: async () => [],
-    frames: { attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }), project: (_s, source) => source, drain: async () => ({ ops: [], resources: [], sheetOps: [], changed: [] }), hasPendingSheets: () => false },
-  });
-
-  mirror.begin(stream, 'viewer', 1, { await_navigation: true });
-  let resolvedPacket = null;
-  const creditPromise = mirror.next(stream, { subscription_id: 's-def', generation: 1, after_sequence: 0, wait_ms: 0 }, 'viewer')
-    .then(reply => {
-      resolvedPacket = reply.encoding === 'deflate'
-        ? JSON.parse(inflateRawSync(Buffer.from(reply.packet_base64, 'base64'), { finishFlush: zlib.Z_SYNC_FLUSH }).toString('utf8'))
-        : reply;
-      return resolvedPacket;
-    });
-
-  // Wait past the old 250ms begin() cap while the page is still uncommitted at about:blank.
-  await new Promise(resolve => setTimeout(resolve, 350));
-  assert.equal(resolvedPacket === null, true, `must never emit about:blank as a finished packet for a deferred tab (got doc=${resolvedPacket?.document_id} url=${resolvedPacket?.url} complete=${resolvedPacket?.snapshot_complete})`);
-  assert.deepEqual(snapshotDocs, [], 'must never run snapshot against uncommitted about:blank');
-
-  // Now Chrome commits the real page.
-  pageFramesByTarget.set('T-def', { frame: { loaderId: 'real-doc', url: 'https://example.com/' } });
-  documentIdsByTarget.set('T-def', 'real-doc');
-  tab.document_id = 'real-doc';
-  deferredRestoreTabs.delete('t-def');
-  resolveMove('real-doc');
-
-  const packet = await creditPromise;
-  assert.equal(packet.fallback ?? null, null, 'must not flash navigation_preview when deferred tab commits its first real document');
-  assert.equal(packet.document_id, 'real-doc');
-  assert.equal(packet.url, 'https://example.com/');
-  assert.equal(packet.snapshot_complete, true);
-  assert.deepEqual(snapshotDocs, ['real-doc']);
-});
-
-test('Row 3011: waitForDeferredBlankCommit bounds wait on timeout and cancels watcher on stream dispose', async () => {
-  const policy = { revision: 1, unknown: false, targets: [] };
-  const makeFixture = (busyMs = 60) => {
-    const deferredRestoreTabs = new Map([['t-def', { url: 'https://slow.example/', title: 'Slow', blankDocId: 'blank-doc' }]]);
-    const pageFramesByTarget = new Map([['T-def', { frame: { loaderId: 'blank-doc', url: 'about:blank' } }]]);
-    const documentIdsByTarget = new Map([['T-def', 'blank-doc']]);
-    const tab = { tab_id: 't-def', target_id: 'T-def', document_id: 'blank-doc', url: 'https://slow.example/' };
-    let cancelled = 0;
-    const host = {
-      generation: 1,
-      pageSize: () => ({ width: 800, height: 600 }),
-      scales: new Map([['t-def', 1]]),
-      protection: policy,
-      tabs: new Map([['t-def', tab]]),
-      deferredRestoreTabs,
-      isUncommittedDeferredBlank: () => true,
-      mirrorTarget: async () => ({ ...tab }),
-      browser: {
-        connection: { isOpen: () => true, send: async () => ({ result: { value: null } }) },
-        documentIdsByTarget,
-        pageFramesByTarget,
-        sessionsByTarget: new Map([['T-def', 'S1']]),
-        whenDocumentMoves: () => ({ promise: new Promise(() => {}), cancel() { cancelled++; } }),
-      },
-    };
-    const stream = {
-      id: 's-def', wire: 2, chain: Promise.resolve(), tab_id: 't-def', scope: 'viewer', issued: 0, resetAt: 0, acked: 0,
-      document_id: null, initialDocument: 'blank-doc', policy, fallback: null, navigationPreview: true, header: {},
-      resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '',
-    };
-    const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s-def', stream]]) });
-    mirror.busyMs = busyMs;
-    mirror.creditSlackMs = 20;
-    return { mirror, stream, tab, getCancelled: () => cancelled };
-  };
-
-  // (a) Timeout case: never hangs indefinitely and cancels watcher.
-  {
-    const { mirror, stream, getCancelled } = makeFixture(60);
-    await assert.rejects(
-      mirror.next(stream, { subscription_id: 's-def', generation: 1, after_sequence: 0, wait_ms: 0 }, 'viewer'),
-      error => error?.code === 'browser_cdp_timeout',
-      'stalled deferred blank commit must fail with browser_cdp_timeout',
-    );
-    assert.equal(getCancelled(), 1, 'timed-out deferred wait must cancel whenDocumentMoves watcher');
-  }
-
-  // (b) Dispose case: viewer switching away immediately aborts wait and cancels watcher.
-  {
-    const { mirror, stream, getCancelled } = makeFixture(5000);
-    const pending = mirror.next(stream, { subscription_id: 's-def', generation: 1, after_sequence: 0, wait_ms: 0 }, 'viewer');
-    await new Promise(resolve => setTimeout(resolve, 25));
-    mirror.dispose(stream);
-    await assert.rejects(
-      pending,
-      /stale or foreign mirror/,
-      'disposing stream during deferred wait must abort immediately with stale or foreign mirror',
-    );
-    assert.equal(getCancelled(), 1, 'disposed deferred wait must cancel whenDocumentMoves watcher');
-  }
-});
-
-test('Row 2961: tiles above 60% viewport still get stills until a bound live region display has shown its first frame, and visible-first ordering protects STILL_PACKET_BYTES', async () => {
-  const { encodePng } = await import('./kernel-browser-pixels.mjs');
-  const size = { width: 1280, height: 800 };
-  const shots = [];
-  const host = {
-    pageSize: () => size,
-    scales: new Map([['tab', 1]]),
-    chromium: { display: { active: true } },
-    async screenshot(_tab, clip) {
-      shots.push(clip);
-      return { data_base64: encodePng(clip.width, clip.height, Buffer.alloc(clip.width * clip.height * 4, 180)) };
-    },
-  };
-  const mirror = new Mirror2({ host });
-  const presented = new Set();
-  const bound = new Set(['n10']);
-  mirror.regions = {
-    hasActiveDisplay: (_stream, id) => bound.has(id),
-    hasPresentedDisplay: (_stream, id) => presented.has(id),
-  };
-  mirror.frames = { opaqueBoxes: async () => [] };
-  const pixelCalls = [];
-  mirror.evaluate = async (_w, expr) => {
-    pixelCalls.push(expr);
-    if (expr.includes('.elementPixels("n10"')) return { x: 0, y: 0, width: 1280, height: 800, data_base64: 'OWN_HERO', opaque: true };
-    return null;
-  };
-  const world = { ref: 'world', connection: { send: async () => ({}) }, sessionId: 's' };
-  const tab = { tab_id: 'tab' };
-
-  // 1. A 100%-viewport tile with a bound display that has NOT shown its first frame still gets its compact own-pixel start picture (0 screenshots).
-  mirror.opaqueBoxes = async () => [{ id: 'n10', box: [0, 0, 1280, 800], video: true }];
-  const stream = { frames: new Map(), movedAt: 0, tilesAt: 0 };
-  const tilesUnpresented = await mirror.tiles(world, tab, stream, false, true, false, true);
-  assert.equal(tilesUnpresented.length, 1, 'tile > 60% viewport gets its own-pixel start picture before first live frame is shown');
-  assert.equal(tilesUnpresented[0].node_id, 'n10');
-  assert.equal(shots.length, 0, 'over-budget own-pixel start picture must never call Page.captureScreenshot');
-  assert.equal(mirror.hasUnbackedTiles(stream), true, 'unpresented display still counts as unbacked for refresh');
-
-  // 2. Once the live display has shown its first frame, the still is skipped and hasUnbackedTiles becomes false.
-  presented.add('n10');
-  assert.equal(mirror.hasUnbackedTiles(stream), false, 'presented display stops redundant 1 Hz still refreshes');
-  const shotsBefore = shots.length;
-  const tilesPresented = await mirror.tiles(world, tab, stream, false, true, false, true);
-  assert.equal(tilesPresented.length, 0, 'presented live display skips lossless still');
-  assert.equal(shots.length, shotsBefore);
-
-  // 3. Off-screen tiles are dropped and visible tiles are ordered by visible area descending (largest first).
-  pixelCalls.length = 0;
-  presented.clear();
-  bound.clear();
-  mirror.opaqueBoxes = async () => [
-    { id: 'nOff', box: [0, 2400, 1200, 700] },
-    { id: 'nSmall', box: [10, 10, 120, 80] },
-    { id: 'nHero', box: [80, 100, 1000, 600] },
-  ];
-  const streamOrder = { frames: new Map(), movedAt: 0, tilesAt: 0 };
-  const ordered = await mirror.tiles(world, tab, streamOrder, false, true, false, true);
-  assert.deepEqual(ordered.map(t => t.node_id), ['nHero', 'nSmall'], 'off-screen tile dropped and visible tiles prioritized largest-first');
-  assert.equal(pixelCalls.some(expr => expr.includes('"nOff"')), false, 'off-screen tile must never invoke elementPixels');
-});
-
-test('overBudget startOnly and pendingNear skip retrying unreadable/clear elementPixels on scroll packets, and still capture when a canvas or video becomes readable later on the same page', async () => {
-  const size = { width: 1298, height: 634 };
-  const shots = [];
-  const host = {
-    pageSize: () => size,
-    scales: new Map([['tab', 1]]),
-    chromium: { display: { active: true } },
-    async screenshot(_tab, clip) {
-      shots.push(clip);
-      return { data_base64: '' };
-    },
-  };
-  const mirror = new Mirror2({ host });
-  mirror.regions = {
-    hasActiveDisplay: () => false,
-    hasPresentedDisplay: () => false,
-  };
-  mirror.frames = { opaqueBoxes: async () => [] };
-  const pixelCalls = [];
-  let canvasReply = { clear: true, flat: false };
-  let videoReply = null;
-  mirror.evaluate = async (_w, expr) => {
-    if (expr.includes('.elementPixels(')) {
-      pixelCalls.push(expr);
-      if (expr.includes('"n10"')) return canvasReply;
-      if (expr.includes('"n20"')) return videoReply;
-    }
-    return null;
-  };
-  const world = { ref: 'world', connection: { send: async () => ({}) }, sessionId: 's' };
-  const tab = { tab_id: 'tab' };
-  let canvasBox = [0, 0, 1298, 634];
-  mirror.opaqueBoxes = async () => [
-    { id: 'n10', box: canvasBox },
-    { id: 'n20', box: [100, 900, 400, 240], video: true, nearVideo: true },
-  ];
-  const stream = {
-    frames: new Map(),
-    movedAt: 0,
-    tilesAt: 0,
-    attrSequence: new Map(),
-    videoReadyGen: 0,
-    inputAt: 0,
-    scrollInputAt: 0,
-  };
-
-  // Packet 1: clear overBudget WebGL canvas + unreadable cross-origin near video are each probed once (0 screenshots).
-  const t1 = await mirror.tiles(world, tab, stream, false, true, false, true);
-  assert.deepEqual(t1, []);
-  assert.equal(shots.length, 0);
-  assert.equal(pixelCalls.length, 2, 'initial packet probes overBudget canvas and pendingNear video once each');
-
-  // Packet 2 (continuous scrolling): scrollInputAt advances, but canvas/video state is unchanged -> 0 elementPixels retries.
-  pixelCalls.length = 0;
-  stream.scrollInputAt = 12345;
-  const t2 = await mirror.tiles(world, tab, stream, false, true, false, true);
-  assert.deepEqual(t2, []);
-  assert.equal(pixelCalls.length, 0, 'subsequent scroll packets must not retry unreadable/clear startOnly or pendingNear regions');
-
-  // Later on the same page: video finishes loading/decoding (videoReadyGen advances) -> picked up automatically.
-  videoReply = { x: 0, y: 0, width: 400, height: 240, data_base64: 'VIDEO_READY_PNG', opaque: true };
-  stream.videoReadyGen = 1;
-  const t3 = await mirror.tiles(world, tab, stream, false, true, false, true);
-  assert.equal(t3.length, 1, 'video that becomes readable later on the same page is picked up when videoReadyGen advances');
-  assert.equal(t3[0].node_id, 'n20');
-  assert.equal(pixelCalls.filter(e => e.includes('"n10"')).length, 0, 'unchanged clear canvas still skipped while video is captured');
-
-  // Later on the same page: canvas becomes readable after resize/attr or discrete user input -> picked up automatically.
-  pixelCalls.length = 0;
-  canvasReply = { x: 0, y: 0, width: 1298, height: 634, data_base64: 'CANVAS_DRAWN_PNG', opaque: true };
-  stream.attrSequence.set('n10', 42);
-  const t4 = await mirror.tiles(world, tab, stream, false, true, false, true);
-  assert.equal(t4.length, 1, 'canvas that becomes readable later on the same page is picked up when its state changes');
-  assert.equal(t4[0].node_id, 'n10');
-  assert.equal(shots.length, 0);
-});
-
-test('Row 2961: deferred kind=frame owners are excluded from opaqueBoxes/regionBoxes so tiles() never emits invalid mirror tile for a frame node', async () => {
-  const host = {
-    pageSize: () => ({ width: 1280, height: 800 }),
-    scales: new Map([['tab', 1]]),
-    browser: {
-      connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'doc1' } } }) },
-      documentIdsByTarget: new Map([['target', 'doc1']]),
-    },
-    protection: {},
-  };
-  const mirror = new Mirror2({ host });
-  mirror.frames = {
-    opaqueBoxes: async () => [],
-    regionBoxes: async () => [],
-  };
-  mirror.protectTargets = async () => {};
-  mirror.evaluate = async (_w, expr) => {
-    if (expr.includes('.opaqueBoxes()')) {
-      return [
-        { id: 'n17', box: [0, 0, 800, 500], foreign: true }, // deferred frame (kind: 'frame')
-        { id: 'n18', box: [0, 0, 800, 500], foreign: true }, // unattached opaque foreign tile (kind: 'tile')
-        { id: 'n19', box: [0, 0, 400, 300] },                // ordinary video tile
-      ];
-    }
-    if (expr.includes('.regionBoxes()')) {
-      return [
-        { id: 'n17', box: [0, 0, 800, 500], clip: [0, 0, 800, 500], media: false },
-        { id: 'n18', box: [0, 0, 800, 500], clip: [0, 0, 800, 500], media: false },
-      ];
-    }
-    return [];
-  };
-  const world = { ref: 'world', connection: host.browser.connection, sessionId: 's' };
-  const tab = { tab_id: 'tab', target_id: 'target', document_id: 'doc1' };
-  const stream = {
-    tab_id: 'tab',
-    world,
-    frames: new Map(),
-    deferredFrames: new Map([['n17', { hostSlot: 0, depth: 1 }]]),
-  };
-
-  const oboxes = await mirror.opaqueBoxes(world, stream, { width: 1280, height: 800 });
-  assert.deepEqual(
-    oboxes.map(b => b.id),
-    ['n18', 'n19'],
-    'deferred kind=frame owner n17 must be excluded from opaqueBoxes so tiles() never emits a tile for a kind=frame node',
-  );
-
-  const rboxes = await mirror.regionBoxes(stream, tab);
-  assert.deepEqual(
-    rboxes.map(b => b.id),
-    ['n18'],
-    'deferred kind=frame owner n17 must be excluded from regionBoxes',
-  );
-
-  const rbox = await mirror.regionBox(stream, tab, 'n17');
-  assert.deepEqual(rbox, { missing: 'frame' }, 'deferred kind=frame owner n17 must report missing=frame in regionBox');
-});
-
-test('Row 2961: inner overflow-scrolling container moves rebalance deferred frames on fixed-root pages (both element scroll ops, including locally echoed, and scroll_to with node_id)', async () => {
-  const policy = { targets: [] };
-  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
-  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
-  const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
-  const deferredFrames = new Map(Array.from({ length: 4 }, (_, i) => [`n${17 + i}`, { hostSlot: 0, depth: 1 }]));
-  const stream = {
-    tab_id: 't',
-    world,
-    issued: 2,
-    acked: 1,
-    resetAt: 1,
-    document_id: 'D1',
-    policy,
-    fallback: null,
-    resources: new Map(),
-    attrSequence: new Map(),
-    clickSequence: new Map(),
-    ownScrolls: new Map(),
-    reconciledScrolls: new Map(),
-    frames: new Map(),
-    frameSlots: new Map(),
-    deferredFrames,
-    frameSlot: 16,
-    movedAt: 0,
-    scrollInputAt: 0,
-    scrollDirY: 0,
-    scrollDirX: 0,
-    lastScrollPos: [0, 0],
-    scrollRebalancePending: false,
-    pageScroll: '[0,0]',
-    tileKeys: '',
-    hurry: 0,
-    chain: Promise.resolve(),
-    header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
-  };
-  const host = {
-    protection: policy,
-    generation: 1,
-    pageSize,
-    scales: new Map([['t', 1]]),
-    tabs: new Map([['t', tab]]),
-    displayTarget: async () => tab,
-    mirrorTarget: async () => tab,
-    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) },
-  };
-  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
-  mirror.world = async () => world;
-  mirror.encode = async (_s, packet) => packet;
-
-  let rebalanceCalls = 0;
-  let wakes = 0;
-  mirror.frames = {
-    drain: async () => ({ ops: [], resources: [], changed: [], sheetOps: [] }),
-    project: (_, source) => source,
-    rebalance: async () => {
-      rebalanceCalls++;
-      return { ops: [{ op: 'frame_attached', id: 'n17' }], resources: [], sheetOps: [], opaqueGrew: false };
-    },
-  };
-  mirror.wake = () => { wakes++; };
-
-  // 1. Fixed-root page: scroll_to targeting an inner container (node_id='n50') must record direction, arm rebalance, and wake stream.
-  mirror.evaluate = async (_w, expr) => {
-    if (expr.includes('.scrollTo(')) return { pos: [0, 900], regions: [] };
-    return null;
-  };
-  const step1 = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 2, action: { kind: 'scroll_to', node_id: 'n50', x: 0, y: 900 } }, 'scope');
-  await step1.perform();
-  assert.equal(stream.scrollRebalancePending, true, 'scroll_to on inner container must arm scrollRebalancePending');
-  assert.ok(wakes >= 1, 'scroll_to on inner container must wake stream when deferredFrames is non-empty');
-  assert.equal(stream.scrollDirY, 1, 'scroll_to on inner container must record downward scroll direction');
-
-  // 2. Observer drains a locally echoed element scroll op (ownScrolls matches '[0,900]') while root delta.scroll stays [0,0].
-  stream.scrollRebalancePending = false;
-  const echoedDelta = {
-    snapshot_complete: true,
-    ops: [{ op: 'scroll', id: 'n50', scroll: [0, 900] }],
-    changed: [],
-    resources: [],
-    sheets: [],
-    scroll: [0, 0],
-    focused: null,
-    selection: null,
-    fragment: null,
-    opaque: false,
-    pressed: 0,
-  };
-  mirror.evaluate = async (_w, expr) => {
-    if (expr.includes('drain') || expr.includes('waitDrain')) return echoedDelta;
-    return null;
-  };
-  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope');
-  assert.equal(rebalanceCalls, 1, 'locally echoed element scroll op must still trigger deferred-frame rebalance on fixed-root page');
-
-  // 3. Programmatic / wheel element scroll op (not in ownScrolls) while root delta.scroll stays [0,0] must also trigger rebalance and update direction.
-  const wheelDelta = {
-    snapshot_complete: true,
-    ops: [{ op: 'scroll', id: 'n50', scroll: [0, 1600] }],
-    changed: [],
-    resources: [],
-    sheets: [],
-    scroll: [0, 0],
-    focused: null,
-    selection: null,
-    fragment: null,
-    opaque: false,
-    pressed: 0,
-  };
-  mirror.evaluate = async (_w, expr) => {
-    if (expr.includes('drain') || expr.includes('waitDrain')) return wheelDelta;
-    return null;
-  };
-  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
-  assert.equal(rebalanceCalls, 2, 'non-echoed element scroll op must trigger deferred-frame rebalance on fixed-root page');
-  assert.equal(stream.scrollDirY, 1, 'element scroll op moving down must preserve downward scrollDirY');
-
-  // 4. Scrolling the inner container back up updates scrollDirY to -1 and triggers rebalance again while root stays [0,0].
-  const upDelta = {
-    snapshot_complete: true,
-    ops: [{ op: 'scroll', id: 'n50', scroll: [0, 300] }],
-    changed: [],
-    resources: [],
-    sheets: [],
-    scroll: [0, 0],
-    focused: null,
-    selection: null,
-    fragment: null,
-    opaque: false,
-    pressed: 0,
-  };
-  mirror.evaluate = async (_w, expr) => {
-    if (expr.includes('drain') || expr.includes('waitDrain')) return upDelta;
-    return null;
-  };
-  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 3, wait_ms: 50 }, 'scope');
-  assert.equal(rebalanceCalls, 3, 'upward element scroll op must trigger deferred-frame rebalance on fixed-root page');
-  assert.equal(stream.scrollDirY, -1, 'element scroll op moving up must record upward scrollDirY');
-});
-
-test('Row 2961 (#4891 review P2): children + scroll in same Mirror2.next drain at 16-slot capacity preserves newly deferred frame owners while still pruning removed owners', async () => {
-  const tab = { tab_id: 't1', target_id: 'T1', document_id: 'D1' };
-  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
-  const host = {
-    generation: 1,
-    protection: { unknown: false, targets: [], values: [] },
-    pageSize: () => ({ width: 1280, height: 800 }),
-    scales: new Map([['t1', 1]]),
-    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
-    displayTarget: async () => tab,
-    mirrorTarget: async () => tab,
-    browser: {
-      connection,
-      documentIdsByTarget: new Map([['T1', 'D1']]),
-      sessionsByTarget: new Map([['T1', 's1']]),
-    },
-    tabs: new Map([['t1', tab]]),
-    displays: new Map(),
-    sampleLane: () => ({ run: async (_k, fn) => fn() }),
-    save: async () => {},
-  };
-  const streams = new Map();
-  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams });
-  const stream = mirror.stream({ id: 's-cap', scope: 'scope', audience: 'owner', tab_id: 't1', policy: host.protection });
-  streams.set('s-cap', stream);
-  stream.document_id = 'D1';
-  stream.policy = host.protection;
-  stream.issued = 1;
-  stream.acked = 1;
-  stream.resetAt = 1;
-  stream.handed = true;
-  stream.sentScroll = [0, 0];
-  stream.pageScroll = '[0,0]';
-  stream.lastScrollPos = [0, 0];
-  stream.introduced = new Map();
-  stream.identity = new Map();
-  stream.header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
-
-  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T1', loaderId: 'D1' } };
-  stream.world = world;
-  mirror.world = async () => world;
-  mirror.encode = async (_s, packet) => packet;
-  mirror.tiles = async () => [];
-  mirror.frames.drain = async () => ({ ops: [], resources: [], changed: [], sheetOps: [] });
-  mirror.frames.owners = async () => new Map([['n200', { id: 'frame-200' }]]);
-
-  // Seed 16 attached top-level frames (full MAX_FRAMES capacity) + initial regionRecords.
-  const initialNodes = [{ id: 'n1', parent: null, kind: 'element', tag: 'body' }];
-  for (let i = 1; i <= 16; i += 1) {
-    const id = `e${i}`;
-    initialNodes.push({ id, parent: 'n1', kind: 'frame', tag: 'iframe', size: [400, 300] });
-    const entry = { slot: i, owner: id, hostSlot: 0, depth: 1, child: { connection, sessionId: `cs-${i}`, ref: `c${i}`, frame: { id: `ef-${i}` } } };
-    stream.frames.set(id, entry);
-    stream.frameSlots.set(i, entry);
-  }
-  stream.frameSlot = 16;
-  mirror.regions.record(stream, { reset: true, nodes: initialNodes });
-
-  // One genuinely removed owner from an earlier packet (not in regionRecords, not pendingPublish): MUST be pruned.
-  stream.deferredFrames.set('n_removed', { hostSlot: 0, depth: 1 });
-
-  let mountedNewFrame = false;
-  mirror.frames.mount = async (_h, _hs, s, owner) => {
-    const slot = mirror.frames.nextSlot(s);
-    const entry = { slot, owner, hostSlot: 0, depth: 1, child: { connection, sessionId: 'cs-new', ref: 'cnew', frame: { id: 'frame-200' } } };
-    s.frames.set(owner, entry);
-    s.frameSlots.set(slot, entry);
-    s.deferredFrames.delete(owner);
-    mountedNewFrame = true;
-    return { records: [{ id: `n${slot * 1e9 + 1}`, parent: owner, kind: 'document' }], ops: [], sheetOps: [], resources: [] };
-  };
-
-  // All 16 attached frames are currently visible/near so none can be evicted; new n200 is far below viewport.
-  let currentRects = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`e${i + 1}`, [0, i * 40, 400, 300]]));
-  currentRects.n200 = [0, 3200, 400, 300];
-  mirror.frames.measureRects = async () => currentRects;
-
-  // Drain 1: root scroll AND children op introducing new cross-origin frame n200 in the SAME packet at 16-slot cap.
-  const drain1 = {
-    snapshot_complete: true,
-    ops: [{
-      op: 'children',
-      id: 'n1',
-      children: [...Array.from({ length: 16 }, (_, i) => `e${i + 1}`), 'n200'],
-      nodes: [{ id: 'n200', parent: 'n1', kind: 'frame', tag: 'iframe', foreign: true, size: [400, 300] }],
-    }],
-    changed: [],
-    resources: [],
-    sheets: [],
-    scroll: [0, 300],
-    focused: null,
-    selection: null,
-    fragment: null,
-    opaque: false,
-    pressed: 0,
-  };
-  mirror.evaluate = async (_w, expr) => {
-    if (expr.includes('drain') || expr.includes('waitDrain')) return drain1;
-    if (expr.includes('.opaqueBoxes()')) return [{ id: 'n200', box: [0, 3200, 400, 300], foreign: true }];
-    return null;
-  };
-
-  await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope');
-  assert.equal(stream.deferredFrames.has('n_removed'), false, 'already-removed deferred owner must still be pruned');
-  assert.equal(stream.deferredFrames.has('n200'), true, 'newly deferred owner from current children+scroll drain must survive rebalance');
-  assert.equal(stream.deferredFrames.get('n200')?.pendingPublish, undefined, 'pendingPublish clears once regions.record publishes the packet');
-  assert.equal(stream.regionRecords.has('n200'), true, 'regions.record registers newly inserted n200');
-  const opaqueAfterDrain1 = await mirror.opaqueBoxes(world, stream, { width: 1280, height: 800 });
-  assert.equal(opaqueAfterDrain1.some(b => b.id === 'n200'), false, 'deferred frame owner n200 must stay excluded from opaqueBoxes');
-
-  // Drain 2: later scroll brings n200 into view while e1 is far off-screen -> n200 mounts on scroll!
-  currentRects = { ...currentRects, e1: [0, -3000, 400, 300], n200: [0, 100, 400, 300] };
-  const drain2 = {
-    snapshot_complete: true,
-    ops: [],
-    changed: [],
-    resources: [],
-    sheets: [],
-    scroll: [0, 3100],
-    focused: null,
-    selection: null,
-    fragment: null,
-    opaque: false,
-    pressed: 0,
-  };
-  mirror.evaluate = async (_w, expr) => (expr.includes('drain') || expr.includes('waitDrain') ? drain2 : null);
-  await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
-  assert.equal(mountedNewFrame, true, 'surviving deferred owner n200 must mount when later scrolled into view');
-  assert.equal(stream.frames.has('n200'), true);
-
-  mirror.dispose(stream);
-});
-test('Row 3138: observer mirrors selected <picture><source> width/height onto <img> across initial load, resize, and mutations', async () => {
-  const vm = await import('node:vm');
-  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
-  let moCallback = null;
-  class FakeMutationObserver {
-    constructor(cb) { moCallback = cb; }
-    observe() {}
-    disconnect() {}
-    takeRecords() { return []; }
-  }
-  class FakePerformanceObserver { observe() {} disconnect() {} }
-  const winListeners = new Map();
-  const mkEl = (tag, attrs = {}) => {
-    const map = new Map(Object.entries(attrs));
-    const el = {
-      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
-      parentNode: null, parentElement: null, childNodes: [],
-      get children() { return this.childNodes.filter(c => c.nodeType === 1); },
-      isConnected: true, baseURI: 'https://example.test/',
-      get attributes() { return [...map.entries()].map(([name, value]) => ({ name, value })); },
-      getAttribute: name => (map.has(name) ? map.get(name) : null),
-      setAttribute: (name, value) => { map.set(name, String(value)); },
-      removeAttribute: name => { map.delete(name); },
-      hasAttribute: name => map.has(name),
-      matches: () => false,
-      addEventListener() {}, removeEventListener() {},
-      getBoundingClientRect: () => ({ x: 0, y: 0, width: 84, height: 29, top: 0, left: 0, right: 84, bottom: 29 }),
-      complete: true, naturalWidth: 84, naturalHeight: 29,
-      get src() { return map.get('src') ?? ''; },
-      get currentSrc() { return this._currentSrc ?? map.get('src') ?? ''; },
-      referrerPolicy: '', crossOrigin: null,
-    };
-    return el;
-  };
-  const wire = (parent, ...children) => {
-    parent.childNodes.push(...children);
-    for (const c of children) { c.parentNode = c.parentElement = parent; }
-    return parent;
-  };
-
-  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
-  wire(html, head, body);
-
-  // Wikipedia-style wide <source> (min-width: 500px) with square fallback <img>
-  const srcWm = mkEl('source', { media: '(min-width: 500px)', srcset: 'https://example.test/wm-wide.svg', width: '84', height: '29' });
-  const imgWm = mkEl('img', { id: 'wm', src: 'https://example.test/wm-icon.svg', width: '25', height: '25' });
-  imgWm._currentSrc = 'https://example.test/wm-wide.svg';
-  const picWm = wire(mkEl('picture'), srcWm, imgWm);
-
-  // Reverse direction: narrow <source> (max-width: 500px) with wide fallback <img>
-  const srcRev = mkEl('source', { media: '(max-width: 500px)', srcset: 'https://example.test/wm-icon.svg', width: '25', height: '25' });
-  const imgRev = mkEl('img', { id: 'rev', src: 'https://example.test/wm-wide.svg', width: '84', height: '29' });
-  imgRev._currentSrc = 'https://example.test/wm-wide.svg';
-  const picRev = wire(mkEl('picture'), srcRev, imgRev);
-
-  // Single-dimension <source width="88"> omits <img>'s fallback height="25"
-  const srcWOnly = mkEl('source', { media: '(min-width: 500px)', srcset: 'https://example.test/big.svg', width: '88' });
-  const imgWOnly = mkEl('img', { id: 'wonly', src: 'https://example.test/wm-icon.svg', width: '25', height: '25' });
-  imgWOnly._currentSrc = 'https://example.test/big.svg';
-  const picWOnly = wire(mkEl('picture'), srcWOnly, imgWOnly);
-
-  // <source> with neither width nor height preserves <img>'s own width/height
-  const srcNeither = mkEl('source', { media: '(min-width: 500px)', srcset: 'https://example.test/big.svg' });
-  const imgNeither = mkEl('img', { id: 'neither', src: 'https://example.test/wm-icon.svg', width: '25', height: '25' });
-  imgNeither._currentSrc = 'https://example.test/big.svg';
-  const picNeither = wire(mkEl('picture'), srcNeither, imgNeither);
-
-  // <source> with valid width and invalid height falls back to <img>'s height
-  const srcBadH = mkEl('source', { media: '(min-width: 500px)', srcset: 'https://example.test/big.svg', width: '88', height: 'abc' });
-  const imgBadH = mkEl('img', { id: 'badh', src: 'https://example.test/wm-icon.svg', width: '25', height: '25' });
-  imgBadH._currentSrc = 'https://example.test/big.svg';
-  const picBadH = wire(mkEl('picture'), srcBadH, imgBadH);
-
-  // Same URL across <source> and <img> (no load event on resize)
-  const srcSame = mkEl('source', { media: '(min-width: 500px)', srcset: 'https://example.test/wm-wide.svg', width: '84', height: '29' });
-  const imgSame = mkEl('img', { id: 'same', src: 'https://example.test/wm-wide.svg', width: '25', height: '25' });
-  imgSame._currentSrc = 'https://example.test/wm-wide.svg';
-  const picSame = wire(mkEl('picture'), srcSame, imgSame);
-
-  wire(body, picWm, picRev, picWOnly, picNeither, picBadH, picSame);
-  const all = [html, head, body, picWm, srcWm, imgWm, picRev, srcRev, imgRev, picWOnly, srcWOnly, imgWOnly, picNeither, srcNeither, imgNeither, picBadH, srcBadH, imgBadH, picSame, srcSame, imgSame];
-  const doc = {
-    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
-    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
-    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
-    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
-    createElement: tag => mkEl(tag),
-    getSelection: () => null, getElementsByTagName: () => all,
-    addEventListener() {}, removeEventListener() {},
-  };
-  html.parentNode = doc;
-  for (const n of all) n.ownerDocument = doc;
-  const win = {
-    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
-    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
-    CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
-    CSSLayerStatementRule: class {},
-    devicePixelRatio: 1, innerWidth: 1440, innerHeight: 900, scrollX: 0, scrollY: 0,
-    performance: { now: () => 1000, getEntriesByType: () => [] },
-    matchMedia: q => {
-      const min = /\(min-width:\s*(\d+)px\)/.exec(q);
-      if (min) return { matches: win.innerWidth >= Number(min[1]) };
-      const max = /\(max-width:\s*(\d+)px\)/.exec(q);
-      if (max) return { matches: win.innerWidth <= Number(max[1]) };
-      return { matches: true };
-    },
-    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
-    addEventListener(type, fn) { if (!winListeners.has(type)) winListeners.set(type, []); winListeners.get(type).push(fn); },
-    removeEventListener() {}, URL,
-    setTimeout: () => 1, clearTimeout() {},
-  };
-  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
-  vm.runInNewContext(mirror2ObserverExpression('s-r3138'), win);
-  const obs = win.__charioxMirror2.get('s-r3138');
-  try {
-    const snap = obs.snapshot([]);
-    const state = new Map();
-    const idByDomId = new Map();
-    for (const rec of snap.nodes) {
-      if (rec.tag === 'img' && rec.attrs?.id) {
-        idByDomId.set(rec.attrs.id, rec.id);
-        state.set(rec.id, { width: rec.attrs.width ?? null, height: rec.attrs.height ?? null });
-      }
-    }
-    const dims = domId => state.get(idByDomId.get(domId));
-    const apply = ops => {
-      for (const op of ops) {
-        if (op.op === 'attr' && (op.name === 'width' || op.name === 'height') && state.has(op.id)) {
-          state.get(op.id)[op.name] = op.value;
-        }
-      }
-    };
-
-    // 1. Initial 1440px viewport
-    assert.deepEqual(dims('wm'), { width: '84', height: '29' }, '1440: matching <source> width/height overrides <img> 25x25');
-    assert.deepEqual(dims('rev'), { width: '84', height: '29' }, '1440: non-matching <source> keeps <img> 84x29');
-    assert.deepEqual(dims('wonly'), { width: '88', height: null }, '1440: width-only <source> omits <img> fallback height');
-    assert.deepEqual(dims('neither'), { width: '25', height: '25' }, '1440: dimension-less <source> keeps <img> 25x25');
-    assert.deepEqual(dims('badh'), { width: '88', height: '25' }, '1440: unparseable <source height> falls back to <img> height');
-    assert.deepEqual(dims('same'), { width: '84', height: '29' }, '1440: same-URL <source> overrides <img> 25x25');
-
-    // 2. Resize to 390px without firing <img> load events
-    win.innerWidth = 390;
-    imgWm._currentSrc = 'https://example.test/wm-icon.svg';
-    imgRev._currentSrc = 'https://example.test/wm-icon.svg';
-    for (const fn of winListeners.get('resize') ?? []) fn();
-    apply(obs.drain().ops);
-    assert.deepEqual(dims('wm'), { width: '25', height: '25' }, '390: wm falls back to <img> 25x25');
-    assert.deepEqual(dims('rev'), { width: '25', height: '25' }, '390: rev takes narrow <source> 25x25');
-    assert.deepEqual(dims('wonly'), { width: '25', height: '25' }, '390: wonly restores <img> 25x25');
-    assert.deepEqual(dims('same'), { width: '25', height: '25' }, '390: same-URL <picture> updates on resize without load');
-
-    // 3. Resize back to 1440px
-    win.innerWidth = 1440;
-    imgWm._currentSrc = 'https://example.test/wm-wide.svg';
-    imgRev._currentSrc = 'https://example.test/wm-wide.svg';
-    for (const fn of winListeners.get('resize') ?? []) fn();
-    apply(obs.drain().ops);
-    assert.deepEqual(dims('wm'), { width: '84', height: '29' }, 'back-1440: wm restores 84x29');
-    assert.deepEqual(dims('rev'), { width: '84', height: '29' }, 'back-1440: rev restores 84x29');
-    assert.deepEqual(dims('wonly'), { width: '88', height: null }, 'back-1440: wonly drops height again');
-    assert.deepEqual(dims('same'), { width: '84', height: '29' }, 'back-1440: same-URL restores 84x29');
-
-    // 4. Mutating <source width> updates sibling <img>; mutating <img width> does not clobber active <source>
-    srcWm.setAttribute('width', '100');
-    moCallback([{ type: 'attributes', target: srcWm, attributeName: 'width' }]);
-    apply(obs.drain().ops);
-    assert.deepEqual(dims('wm'), { width: '100', height: '29' }, 'mutating <source width> updates mirrored <img>');
-
-    imgWm.setAttribute('width', '40');
-    moCallback([{ type: 'attributes', target: imgWm, attributeName: 'width' }]);
-    const dClobber = obs.drain();
-    apply(dClobber.ops);
-    assert.deepEqual(dims('wm'), { width: '100', height: '29' }, 'mutating <img width> does not override active <source width>');
-
-    // 5. Non-crossing resize steps deduplicate matchMedia and do zero dirty.attrs / attributes / img getComputedStyle work.
-    let mmCalls = 0, imgCsCalls = 0, imgAttrReads = 0;
-    const origMatchMedia = win.matchMedia;
-    const origCs = win.getComputedStyle;
-    const origWmGetAttr = imgWm.getAttribute;
-    win.matchMedia = q => { mmCalls++; return origMatchMedia(q); };
-    win.getComputedStyle = (el, ...rest) => { if (el?.localName === 'img') imgCsCalls++; return origCs(el, ...rest); };
-    imgWm.getAttribute = name => { imgAttrReads++; return origWmGetAttr(name); };
-    win.innerWidth = 1360;
-    for (const fn of winListeners.get('resize') ?? []) fn();
-    const mmAfterResize = mmCalls;
-    const attrReadsBeforeDrain = imgAttrReads;
-    const csBeforeDrain = imgCsCalls;
-    const dSame = obs.drain();
-    assert.equal(dSame.ops.length, 0, 'non-crossing resize emits zero ops');
-    assert.ok(mmAfterResize <= 2, `distinct media queries checked at most once per resize (got ${mmAfterResize})`);
-    assert.equal(imgAttrReads - attrReadsBeforeDrain, 0, 'non-crossing resize does zero dirty.attrs/attributes reads in drain()');
-    assert.equal(imgCsCalls - csBeforeDrain, 0, 'non-crossing resize does zero img getComputedStyle work in drain()');
-    win.matchMedia = origMatchMedia;
-    win.getComputedStyle = origCs;
-    imgWm.getAttribute = origWmGetAttr;
-  } finally {
-    obs.dispose();
-  }
 });

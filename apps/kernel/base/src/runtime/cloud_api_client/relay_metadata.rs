@@ -3,7 +3,7 @@
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::transport::relay_discovery::authorization::{
-    cloud_is_silent, config_with_kept_grant, lists_online, lists_online_for_start, GrantedKernels,
+    lists_online, lists_online_for_start, GrantedKernels,
 };
 use std::time::Duration;
 
@@ -30,8 +30,7 @@ pub async fn relay_metadata_discovery_config_granting(
 
 /// `relay_metadata_discovery_config` to reach `wanted`, a kernel or machine. A grant names the
 /// kernels Cloud lists online, so a kept list without `wanted` is asked again first, for up to
-/// `wait`; the grant is then made as always, but not for a kernel that is not on the list while
-/// Cloud is silent.
+/// `wait`; the grant is then made as always.
 pub async fn relay_metadata_discovery_config_to_find(
     config: &DaemonConfig,
     wanted: &str,
@@ -43,13 +42,7 @@ pub async fn relay_metadata_discovery_config_to_find(
         .is_some_and(|url| config.relay_url_uses_cloud_profile(url));
     if let Some(profile) = config.cloud_relay.as_ref().filter(|_| hosted) {
         let deadline = tokio::time::Instant::now() + wait;
-        while !lists_online(profile, wanted).await? {
-            if cloud_is_silent(config) {
-                return config_with_kept_grant(config).await;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
+        while !lists_online(profile, wanted).await? && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
@@ -95,10 +88,7 @@ impl SearchGrants {
             .is_some_and(|url| config.relay_url_uses_cloud_profile(url));
         self.newer(async {
             if let Some(profile) = config.cloud_relay.as_ref().filter(|_| hosted) {
-                if !lists_online_for_start(profile, wanted, since).await? && cloud_is_silent(config)
-                {
-                    return config_with_kept_grant(config).await;
-                }
+                lists_online_for_start(profile, wanted, since).await?;
             }
             relay_metadata_discovery_config(config).await
         })

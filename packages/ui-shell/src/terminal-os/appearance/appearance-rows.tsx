@@ -7,7 +7,6 @@ import { memo, useSyncExternalStore } from "react"
 import { ActionControl } from "../action-control.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { lastChangeOf, type LastChange } from "./appearance-last.js"
-import "../press-styles.js"
 
 export function useLastChange(look: LookHost): LastChange | null {
   const { subscribe, current } = lastChangeOf(look)

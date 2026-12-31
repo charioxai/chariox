@@ -16,16 +16,6 @@ const CHUNK_FETCH_FAILURE = /Failed to fetch dynamically imported module|Importi
 const CHUNK_RETRY_DELAYS_MS = [300, 700] as const
 
 const chunkFailureListeners = new Set<() => void>()
-let foregroundLoads: Promise<unknown> = Promise.resolve()
-
-function trackForegroundLoad(loading: Promise<unknown>): void {
-  foregroundLoads = foregroundLoads.then(() => loading).catch(() => {})
-}
-
-/** Resolves at once when no mounted surface is waiting on a chunk, else once all active user-triggered chunk loads settle. */
-export function waitForForegroundChunks(): Promise<void> {
-  return foregroundLoads.then(() => undefined)
-}
 
 /** Subscribes to failed dynamic chunk fetches (e.g. HTTP 404 after a deploy) for on-demand build checks. */
 export function subscribeChunkLoadFailure(listener: () => void): () => void {
@@ -77,12 +67,9 @@ function withRetryQuery(url: string, token: number): string {
   return `${address}${address.includes("?") ? "&" : "?"}load_retry=${token}${fragment}`
 }
 
-/** The import of a chunk; `beside` is what every load of it waits for too, also a retry at another address (withPressStyles). */
-export type ChunkImport<M> = { (): Promise<M>; readonly beside?: () => Promise<void> }
-
 /** Retries a transient chunk fetch failure quietly before failing. When the browser names a same-origin module URL, cache-busting bypasses Chrome's cached failed module-map entry. */
 export async function loadDeferredChunkWithRetry<M extends object>(
-  importChunk: ChunkImport<M>,
+  importChunk: () => Promise<M>,
   options: {
     readonly delaysMs?: readonly number[]
     readonly wait?: (ms: number) => Promise<void>
@@ -100,10 +87,9 @@ export async function loadDeferredChunkWithRetry<M extends object>(
   let retryUrl: string | null = null
   for (let attempt = 0; ; attempt++) {
     try {
-      if (attempt === 0 || !retryUrl) return await importChunk()
-      const module = await importUrl(withRetryQuery(retryUrl, nextToken()))
-      await importChunk.beside?.()
-      return module
+      return attempt === 0 || !retryUrl
+        ? await importChunk()
+        : await importUrl(withRetryQuery(retryUrl, nextToken()))
     } catch (error) {
       lastError = error
       if (!isChunkFetchFailure(error) || attempt >= delays.length) throw lastError
@@ -115,7 +101,7 @@ export async function loadDeferredChunkWithRetry<M extends object>(
 
 export function deferredChunk<M extends object>(
   scope: string,
-  importChunk: ChunkImport<M>,
+  importChunk: () => Promise<M>,
   wrap?: (loading: Promise<M>) => Promise<M>,
 ): DeferredChunk<M> {
   let state: DeferredChunkState<M> = "loading"
@@ -156,18 +142,8 @@ export function deferredChunk<M extends object>(
 /** The chunk as a component reads it, its load started by the first component that asks. Not a Suspense boundary: React keeps a boundary's content back for up to 300 ms after its fallback showed. */
 export function useDeferredChunk<M>(chunk: DeferredChunk<M>): DeferredChunkState<M> {
   const state = useSyncExternalStore(chunk.subscribe, chunk.state, chunk.state)
-  if (state === "loading") {
-    const loading = chunk.load()
-    trackForegroundLoad(loading)
-    void loading.catch(() => {})
-  }
+  if (state === "loading") void chunk.load().catch(() => {})
   // A component drawn after a failed load asks again once; one already drawn keeps the failure rather than asking on every render.
-  useEffect(() => {
-    if (chunk.state() === "failed") {
-      const loading = chunk.load()
-      trackForegroundLoad(loading)
-      void loading.catch(() => {})
-    }
-  }, [chunk])
+  useEffect(() => { if (chunk.state() === "failed") void chunk.load().catch(() => {}) }, [chunk])
   return state
 }

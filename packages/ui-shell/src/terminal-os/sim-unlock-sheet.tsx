@@ -29,7 +29,7 @@ export function simTriesLabel(retriesLeft: number | undefined): string | null {
   return retriesLeft === 1 ? "1 try left" : `${retriesLeft} tries left`
 }
 
-export const simUnlockStyles = `
+const simUnlockStyles = `
 .terminal-os .shell .shell-overlay > .sim-unlock-popup,
 .terminal-os .shell .shell-overlay > .sim-unlock-popup[data-phone-sheet] {
   background: var(--lens);
@@ -38,20 +38,13 @@ export const simUnlockStyles = `
 .terminal-os .shell .shell-overlay > .sim-unlock-popup:not([data-phone-sheet]) { animation: none; }
 .sim-unlock-sheet { display: grid; gap: calc(var(--density-gap) * 1.5); }
 .sim-unlock-sheet .ui-input { background: var(--paper); }
-.terminal-os .shell .sim-unlock-popup .dialog-actions > button,
-.terminal-os .shell .sim-unlock-popup .dialog-actions > button.button-secondary.button-secondary,
-.terminal-os .shell .sim-unlock-popup .dialog-actions > button.button-inverted.button-inverted { flex: 1; height: auto; min-height: var(--touch-target); justify-content: center; }
+.terminal-os .shell .sim-unlock-popup .dialog-actions > button { flex: 1; min-height: var(--touch-target); justify-content: center; }
 .terminal-os .shell .sim-unlock-popup .dialog-actions > .button-inverted:disabled {
   background: color-mix(in srgb, var(--action-fill) 74%, var(--paper)); color: var(--action-label);
 }
 .sim-unlock-header { display: grid; gap: calc(var(--density-gap) / 2); }
 .sim-unlock-title { margin: 0; font-weight: 600; color: var(--ink); }
 .sim-unlock-subtitle { margin: 0; color: var(--muted); }
-@media (max-width: 700px) {
-  .terminal-os .sim-unlock-sheet .ui-input.ui-input.ui-input { height: auto; min-height: var(--touch-target); }
-  .terminal-os .sim-unlock-sheet .device-secret-field-row > button,
-  .terminal-os .sim-unlock-sheet .device-secret-field-row > button.button-secondary.button-secondary { height: auto; min-height: var(--touch-target); min-width: var(--touch-target); }
-}
 `
 warmHeadStyle("sim-unlock-sheet", simUnlockStyles)
 

@@ -6,7 +6,6 @@
 import { memo } from "react"
 import type { DeviceKernelInfo } from "../data/use-device-settings.js"
 import { SettingsRow } from "../settings-row.js"
-import "../press-styles.js"
 
 export const AboutPanel = memo(function AboutPanel({ kernel }: { readonly kernel: DeviceKernelInfo }) {
   return (

@@ -772,36 +772,10 @@ async fn dictation_configuration_is_explicit_persistent_and_can_be_cleared() {
 
 #[tokio::test]
 async fn dictation_migrates_existing_model_and_remote_selection_without_reasking() {
-    for (name, settings, model, expected_service, expected_configured) in [
-        ("old-local", r#"{"service":"local"}"#, true, "local", true),
-        (
-            "old-remote-silent-no-model",
-            r#"{"service":"openai"}"#,
-            false,
-            "local",
-            false,
-        ),
-        (
-            "old-remote-silent-with-model",
-            r#"{"service":"openai"}"#,
-            true,
-            "local",
-            true,
-        ),
-        (
-            "explicit-remote",
-            r#"{"service":"openai","service_explicit":true}"#,
-            false,
-            "openai",
-            true,
-        ),
-        (
-            "old-unused",
-            r#"{"service":"local"}"#,
-            false,
-            "local",
-            false,
-        ),
+    for (name, settings, model) in [
+        ("old-local", r#"{"service":"local"}"#, true),
+        ("old-remote", r#"{"service":"openai"}"#, false),
+        ("old-unused", r#"{"service":"local"}"#, false),
     ] {
         let dir = scratch(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -811,16 +785,9 @@ async fn dictation_migrates_existing_model_and_remote_selection_without_reasking
             std::fs::write(spec.path(&dir), MODEL_BYTES).unwrap();
         }
         let (current, _) = service(&dir, spec, "words");
-        let status = serde_json::to_value(current.status(OWNER)).unwrap();
         assert_eq!(
-            status["service"],
-            serde_json::json!(expected_service),
-            "case {name}"
-        );
-        assert_eq!(
-            status["configured"],
-            serde_json::json!(expected_configured),
-            "case {name}"
+            serde_json::to_value(current.status(OWNER)).unwrap()["configured"],
+            serde_json::json!(name != "old-unused")
         );
         let _ = std::fs::remove_dir_all(dir);
     }

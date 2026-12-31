@@ -6,7 +6,6 @@ use super::{calculate_agent_layout, AgentInstance, AgentState};
 pub struct AgentStore {
     agents: HashMap<String, AgentInstance>,
     agent_ids_by_session: HashMap<String, Vec<String>>,
-    child_ids_by_parent: HashMap<String, Vec<String>>,
 }
 
 impl AgentStore {
@@ -88,17 +87,6 @@ impl AgentStore {
             if !session_index.iter().any(|existing| existing == &agent_id) {
                 session_index.push(agent_id.clone());
             }
-            if let Some(old_parent) = self
-                .agents
-                .get(&agent_id)
-                .and_then(AgentInstance::parent_agent_id)
-                .map(str::to_owned)
-            {
-                Self::remove_parent_entry(&mut self.child_ids_by_parent, &old_parent, &agent_id);
-            }
-            if let Some(parent_id) = agent.parent_agent_id().map(str::to_owned) {
-                Self::add_parent_entry(&mut self.child_ids_by_parent, &parent_id, &agent_id);
-            }
             stored_agents.push(agent.clone());
             self.agents.insert(agent_id, agent);
         }
@@ -126,17 +114,6 @@ impl AgentStore {
         if !session_index.iter().any(|existing| existing == &agent_id) {
             session_index.push(agent_id.clone());
         }
-        let existing_parent_id = self
-            .agents
-            .get(&agent_id)
-            .and_then(AgentInstance::parent_agent_id)
-            .map(str::to_owned);
-        if let Some(old_parent) = existing_parent_id {
-            self.remove_parent_index_entry(&old_parent, &agent_id);
-        }
-        if let Some(parent_id) = agent.parent_agent_id().map(str::to_owned) {
-            self.add_parent_index_entry(&parent_id, &agent_id);
-        }
         self.agents.insert(agent_id, agent);
     }
 
@@ -152,35 +129,9 @@ impl AgentStore {
         self.agents.get_mut(agent_id)
     }
 
-    pub fn set_parent_agent(
-        &mut self,
-        agent_id: &str,
-        parent: Option<crate::agent::AgentRef>,
-    ) -> Option<AgentInstance> {
-        let old_parent = self
-            .agents
-            .get(agent_id)?
-            .parent_agent_id()
-            .map(str::to_owned);
-        if let Some(old_parent) = old_parent {
-            self.remove_parent_index_entry(&old_parent, agent_id);
-        }
-        let agent = self.agents.get_mut(agent_id)?;
-        agent.set_parent_agent(parent);
-        let new_parent = agent.parent_agent_id().map(str::to_owned);
-        let updated = agent.clone();
-        if let Some(new_parent) = new_parent {
-            self.add_parent_index_entry(&new_parent, agent_id);
-        }
-        Some(updated)
-    }
-
     pub fn remove(&mut self, agent_id: &str) -> Option<AgentInstance> {
         let removed = self.agents.remove(agent_id)?;
         self.remove_session_index_entry(removed.session_id(), agent_id);
-        if let Some(parent_id) = removed.parent_agent_id() {
-            self.remove_parent_index_entry(parent_id, agent_id);
-        }
         Some(removed)
     }
 
@@ -269,34 +220,32 @@ impl AgentStore {
             .agent_ids_by_session
             .remove(session_id)
             .unwrap_or_default();
-        let mut removed = Vec::with_capacity(to_remove.len());
-        for id in to_remove {
-            if let Some(agent) = self.agents.remove(&id) {
-                if let Some(parent_id) = agent.parent_agent_id() {
-                    self.remove_parent_index_entry(parent_id, &id);
-                }
-                removed.push(agent);
-            }
-        }
-        removed
+        to_remove
+            .into_iter()
+            .filter_map(|id| self.agents.remove(&id))
+            .collect()
     }
 
     /// The sub-agents, in any Room, of the agents of `session_id`.
     pub fn sub_agents_of_session(&self, session_id: &str) -> Vec<AgentInstance> {
-        let Some(parent_ids) = self.session_agent_ids(session_id) else {
+        let parents = self
+            .session_agent_ids(session_id)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        if parents.is_empty() {
             return Vec::new();
-        };
-        let mut sub_agents = Vec::new();
-        for parent_id in parent_ids {
-            if let Some(children) = self.child_ids_by_parent.get(parent_id) {
-                for child_id in children {
-                    if let Some(agent) = self.agents.get(child_id) {
-                        sub_agents.push(agent.clone());
-                    }
-                }
-            }
         }
-        sub_agents
+        self.agents
+            .values()
+            .filter(|agent| {
+                agent
+                    .parent_agent_id()
+                    .is_some_and(|parent| parents.contains(parent))
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn all(&self) -> impl Iterator<Item = &AgentInstance> {
@@ -325,43 +274,6 @@ impl AgentStore {
             };
         if should_remove_session {
             self.agent_ids_by_session.remove(session_id);
-        }
-    }
-
-    fn add_parent_index_entry(&mut self, parent_id: &str, child_id: &str) {
-        Self::add_parent_entry(&mut self.child_ids_by_parent, parent_id, child_id);
-    }
-
-    fn remove_parent_index_entry(&mut self, parent_id: &str, child_id: &str) {
-        Self::remove_parent_entry(&mut self.child_ids_by_parent, parent_id, child_id);
-    }
-
-    fn add_parent_entry(
-        child_ids_by_parent: &mut HashMap<String, Vec<String>>,
-        parent_id: &str,
-        child_id: &str,
-    ) {
-        let children = child_ids_by_parent
-            .entry(parent_id.to_string())
-            .or_default();
-        if !children.iter().any(|existing| existing == child_id) {
-            children.push(child_id.to_string());
-        }
-    }
-
-    fn remove_parent_entry(
-        child_ids_by_parent: &mut HashMap<String, Vec<String>>,
-        parent_id: &str,
-        child_id: &str,
-    ) {
-        let should_remove = if let Some(children) = child_ids_by_parent.get_mut(parent_id) {
-            children.retain(|id| id != child_id);
-            children.is_empty()
-        } else {
-            false
-        };
-        if should_remove {
-            child_ids_by_parent.remove(parent_id);
         }
     }
 }

@@ -13,7 +13,6 @@ import { Overlay } from "./overlay.js"
 import { PaneClipboardContext } from "./pane-clipboard.js"
 import { reportUiError } from "./ui-error.js"
 import { useCompact } from "./use-compact.js"
-import "./press-styles.js"
 
 const hour = 3_600_000
 const levels: readonly { readonly level: CollaborationLevel; readonly name: string; readonly line: string }[] = [

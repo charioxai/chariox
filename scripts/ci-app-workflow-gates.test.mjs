@@ -316,7 +316,6 @@ test('App components workflow runs only on landing branches and manual dispatch,
     'packages/kernel-client/src/kernel-types.ts',
     'apps/kernel/base/src/local/api/types.rs',
     'apps/kernel/base/src/transport/relay_peer.rs',
-    'apps/kernel/tests/client-wire/manifest.json',
   ]);
   for (const match of generatorSource.matchAll(/"((?:fixtures|apps\/kernel|packages\/kernel-client|docker)\/[^"]+)"/g)) {
     checkedPaths.add(match[1]);

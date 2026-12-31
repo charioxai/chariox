@@ -704,7 +704,6 @@ impl KernelRuntimeState {
                     ),
                     withdrawn: false,
                     files: Vec::new(),
-                    site_login: false,
                 }
             }
             Err(error) => {

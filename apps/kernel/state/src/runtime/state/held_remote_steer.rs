@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11: a message sent into a running turn on another machine is held
 //! while nobody knows whether it arrived. The hold ends with the turn it was sent into.
 use super::KernelRuntimeState;
@@ -166,7 +164,7 @@ impl KernelRuntimeState {
             else {
                 return Ok(());
             };
-            self.settle_prompts_steered_into(&task, None).await
+            self.settle_prompts_steered_into(&task).await
         };
         if let Err(error) = ended.await {
             let error: DaemonError = error;

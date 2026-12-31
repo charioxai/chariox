@@ -113,8 +113,6 @@ export function useDeviceLock(
   const [error, setError] = useState<string | null>(null)
   const latestResult = useRef<DeviceLockMutationResult>({ ok: false })
   const latestTalk = useRef<DeviceLockMutationResult>({ ok: false })
-  const activeKernelRef = useRef<KernelId | null>(kernelId)
-  activeKernelRef.current = kernelId
 
   useEffect(() => {
     if (!active || !kernelId) return
@@ -153,25 +151,8 @@ export function useDeviceLock(
   }, [client, kernelId, store])
 
   const refreshAction = useAction("device.lock.refresh", async () => {
-    if (!client || !kernelId) {
-      setError("Connect to this device before changing lock settings.")
-      return
-    }
-    const targetKernel = kernelId
-    const before = store.view(deviceLockResource, targetKernel, undefined)
-    try {
-      const next = await client.status()
-      if (activeKernelRef.current === targetKernel) setError(null)
-      // Keep the polled answer only if no newer record arrived (e.g. from the live feed) while the read was in flight.
-      if (store.view(deviceLockResource, targetKernel, undefined) === before) {
-        store.put(deviceLockResource, targetKernel, undefined, next)
-      }
-    } catch (err) {
-      const refusal = deviceLockRefusal(err)
-      if (activeKernelRef.current === targetKernel && store.view(deviceLockResource, targetKernel, undefined).state !== "data") {
-        setError(refusal.message)
-      }
-    }
+    const result = await runMutation(api => api.status())
+    if (!result.ok && result.refusal) setError(result.refusal.message)
   })
   const lockAction = useAction("device.lock.lock", async () => {
     latestResult.current = await runMutation(api => api.lock())
@@ -200,11 +181,8 @@ export function useDeviceLock(
   })
 
   const state = view.state === "data" ? view.data : null
-  useEffect(() => {
-    if (state !== null) setError(null)
-  }, [state])
   const loading = Boolean(active && kernelId && state === null && error === null)
-  const busy = (state === null && refreshAction.busy) || lockAction.busy || unlockAction.busy || setPinAction.busy || clearPinAction.busy || autoLockAction.busy || talkWhileLockedAction.busy || heyPhoneWhileLockedAction.busy
+  const busy = refreshAction.busy || lockAction.busy || unlockAction.busy || setPinAction.busy || clearPinAction.busy || autoLockAction.busy || talkWhileLockedAction.busy || heyPhoneWhileLockedAction.busy
 
   return {
     state,

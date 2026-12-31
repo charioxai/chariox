@@ -184,7 +184,6 @@ pub fn codex_response_item_observed_turn(
             text,
             provider_turn_id: string_field(payload, &["id", "item_id", "message_id"]),
             observed_at_ms,
-            user_origin: Default::default(),
         });
     }
     if item_type == Some("agentMessage") {
@@ -197,7 +196,6 @@ pub fn codex_response_item_observed_turn(
                 .or_else(|| payload.get("content").and_then(text_from_content))?,
             provider_turn_id: string_field(payload, &["id", "item_id", "message_id"]),
             observed_at_ms,
-            user_origin: Default::default(),
         });
     }
     if item_type == Some("reasoning") {
@@ -222,7 +220,6 @@ pub fn codex_response_item_observed_turn(
             provider_turn_id: string_field(payload, &["id", "item_id", "message_id"])
                 .or_else(|| observed_at_ms.map(|ms| format!("reasoning-{ms}"))),
             observed_at_ms,
-            user_origin: Default::default(),
         });
     }
     if matches!(
@@ -245,7 +242,6 @@ pub fn codex_response_item_observed_turn(
             text: codex_tool_text(payload),
             provider_turn_id: codex_tool_turn_id(payload),
             observed_at_ms,
-            user_origin: Default::default(),
         });
     }
     item_type.map(|item_type| ObservedExternalProviderTurn {
@@ -254,7 +250,6 @@ pub fn codex_response_item_observed_turn(
         provider_turn_id: string_field(payload, &["id", "item_id", "message_id"])
             .or_else(|| observed_at_ms.map(|ms| format!("{item_type}-{ms}"))),
         observed_at_ms,
-        user_origin: Default::default(),
     })
 }
 
@@ -273,21 +268,18 @@ pub fn codex_event_message_observed_turn(
             provider_turn_id: string_field(payload, &["id", "item_id", "message_id"])
                 .or_else(|| observed_at_ms.map(|ms| format!("user-message-{ms}"))),
             observed_at_ms,
-            user_origin: Default::default(),
         }),
         "agent_reasoning" => Some(ObservedExternalProviderTurn {
             role: ObservedExternalProviderTurnRole::Reasoning,
             text: payload.get("text").and_then(Value::as_str)?.to_string(),
             provider_turn_id: observed_at_ms.map(|ms| format!("agent-reasoning-{ms}")),
             observed_at_ms,
-            user_origin: Default::default(),
         }),
         "agent_message" => Some(ObservedExternalProviderTurn {
             role: ObservedExternalProviderTurnRole::Assistant,
             text: payload.get("message").and_then(Value::as_str)?.to_string(),
             provider_turn_id: observed_at_ms.map(|ms| format!("agent-message-{ms}")),
             observed_at_ms,
-            user_origin: Default::default(),
         }),
         "mcp_tool_call_end" => Some(ObservedExternalProviderTurn {
             role: ObservedExternalProviderTurnRole::Tool,
@@ -295,7 +287,6 @@ pub fn codex_event_message_observed_turn(
             provider_turn_id: string_field(payload, &["call_id"])
                 .map(|call_id| format!("mcp-tool-end-{call_id}")),
             observed_at_ms,
-            user_origin: Default::default(),
         }),
         "token_count" | "task_started" | "task_complete" => Some(ObservedExternalProviderTurn {
             role: ObservedExternalProviderTurnRole::Status,
@@ -304,14 +295,12 @@ pub fn codex_event_message_observed_turn(
                 .map(|turn_id| format!("{event_type}-{turn_id}"))
                 .or_else(|| observed_at_ms.map(|ms| format!("{event_type}-{ms}"))),
             observed_at_ms,
-            user_origin: Default::default(),
         }),
         _ => Some(ObservedExternalProviderTurn {
             role: ObservedExternalProviderTurnRole::Status,
             text: codex_metadata_text(&format!("codex event {event_type}"), payload),
             provider_turn_id: observed_at_ms.map(|ms| format!("{event_type}-{ms}")),
             observed_at_ms,
-            user_origin: Default::default(),
         }),
     }
 }

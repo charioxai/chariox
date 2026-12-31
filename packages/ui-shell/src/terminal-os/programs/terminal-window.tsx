@@ -10,10 +10,7 @@ import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host
 import { ChunkLoadFailed } from "../chunk-load-failed.js"
 import { useDeferredChunk } from "../deferred-chunk.js"
 import { Icon } from "../icon.js"
-import { useHeadStyle } from "../head-style.js"
 import { LoadingMark } from "../loading-mark.js"
-import { PhoneTerminalKeys, type PhoneTerminalDictation } from "../phone-terminal-keys.js"
-import { phoneTerminalStyles } from "../phone-terminal-styles.js"
 import { roomTerminalChunk } from "../room-terminal-chunk.js"
 import { useCompact } from "../use-compact.js"
 import "../../kernel-browser/browser-styles.js"
@@ -25,39 +22,14 @@ export const terminalMinimumKernelProtocol = 1012
 /** True once the kernel has said its protocol and it is older than the Terminal needs. A link that has not connected yet is not a reason to refuse. */
 export const terminalNeedsKernelUpdate = (link: KernelLinkStatus | null | undefined) => link?.state === "ready" && typeof link.protocol === "number" && link.protocol < terminalMinimumKernelProtocol
 
-const noopTerminalKey = () => {}
-const pendingTerminalDictation: PhoneTerminalDictation = {
-  phase: "idle",
-  levels: [],
-  problem: null,
-  canUnmuteMic: false,
-  unmuting: false,
-  onToggle: noopTerminalKey,
-  onCancel: noopTerminalKey,
-  onUnmuteAndRetry: noopTerminalKey,
-  onDismissProblem: noopTerminalKey,
-}
-
 /** Frame-0 shell drawn from remembered `kernel.terminals` while the terminal emulator chunk loads, avoiding an empty loading flash on reload. */
 export const RememberedTerminalShell = memo(function RememberedTerminalShell({ navigator, kernel }: { readonly navigator: Navigator; readonly kernel: OutlineKernel | null }) {
   const phone = useCompact()
-  useHeadStyle("phone-terminal", phoneTerminalStyles)
   const [, bump] = useState(0)
   useEffect(() => navigator.data?.subscribe(() => bump(v => v + 1)), [navigator.data])
   const view = kernel ? navigator.data?.view(kernelTerminalsResource, kernel.id, undefined) : undefined
   const entries = kernel && view?.state === "data" ? view.data.map(terminal => ({ key: `${kernel.id}:${terminal.terminal_id}`, kernel, terminal })) : []
-  if (phone) {
-    return (
-      <section className="workspace-surface workspace-terminal" data-room-terminal aria-label="Terminal">
-        <div className="room-terminal-screens">
-          <div className="agent-terminal terminal-screen" data-terminal-keys="true" data-terminal-keys-pending="true">
-            <div className="room-terminal-surface"><LoadingMark /></div>
-            <PhoneTerminalKeys ctrl={false} toggle={noopTerminalKey} pressKey={noopTerminalKey} dictation={pendingTerminalDictation} />
-          </div>
-        </div>
-      </section>
-    )
-  }
+  if (phone || entries.length === 0) return <LoadingMark />
   const active = entries.find(entry => entry.terminal.status.state === "running") ?? entries[0]
   return <section className="workspace-surface workspace-terminal" data-room-terminal aria-label="Terminal">
     <header className="workspace-related-header room-view-header">
@@ -72,7 +44,7 @@ export const RememberedTerminalShell = memo(function RememberedTerminalShell({ n
         <ToolbarButton className="pane-action" data-terminal-new label="New terminal" disabled><Icon name="plus" /></ToolbarButton>
       </span>
     </header>
-    <div className="room-terminal-screens">{entries.length === 0 ? <LoadingMark /> : null}</div>
+    <div className="room-terminal-screens" />
   </section>
 })
 

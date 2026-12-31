@@ -1,12 +1,11 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { noteMime, noteOnlyPrompt, type PendingUserPrompt, type PromptAttachment } from "@chariox/terminal-domain"
+import type { PendingUserPrompt, PromptAttachment } from "@chariox/terminal-domain"
 import { formatSentAt } from "@chariox/terminal-domain/dist/transcript/turn-line.js"
 import { PaneImage } from "./pane-images.js"
 import { PromptWithCode, promptHasCode } from "./room-transcript.js"
 import { memo, useEffect, useState } from "react"
 import { TurnMeta } from "./pane-turn-info.js"
-import { SentAttachmentStrip } from "./sent-attachment-strip.js"
 
 /** What the pane knows of a turn in the Room's transcript. */
 export interface ShownTurn { readonly id: string; readonly promptId?: string; readonly text: string }
@@ -49,8 +48,7 @@ export function placePendingPrompts(rows: readonly PendingUserPrompt[], turns: r
   for (const row of rows) {
     let first = seen.get(row.id)
     if (!first) {
-      // An uploading prompt carries a file tile, "sending…" and Cancel, so keep it as a turn bubble even if the agent is still busy; once the upload finishes and the kernel queues it, row.state === "queued" hands it off to the queue.
-      first = { place: !row.cancel && (busy || turn.length + queue.length > 0) ? "queue" : "turn", before: new Set(turns.map(turn => turn.id)), beforeQueued: queuedIds, ...(now === undefined ? {} : { at: now }) }
+      first = { place: busy || turn.length + queue.length > 0 ? "queue" : "turn", before: new Set(turns.map(turn => turn.id)), beforeQueued: queuedIds, ...(now === undefined ? {} : { at: now }) }
       seen.set(row.id, first)
     }
     const known = row.promptId !== undefined && (ids.has(row.promptId) || queuedIds.has(row.promptId))
@@ -88,7 +86,7 @@ export const PendingPrompts = memo(function PendingPrompts({ rows, starting = fa
   return <>{rows.map(row => <PendingTurn key={row.id} row={row} starting={starting} stopping={stopping} />)}</>
 })
 
-const picture = (file: PromptAttachment) => file.mime.startsWith("image/") && Boolean(file.contents_base64)
+const picture = (file: PromptAttachment) => file.mime.startsWith("image/")
 
 /** A prompt still on its way after this long says "sending…"; before that its line stays empty. */
 const sendingSayMs = 2_000
@@ -113,25 +111,11 @@ function useSlow(row: PendingUserPrompt): boolean {
 
 const PendingTurn = memo(function PendingTurn({ row, starting, stopping }: { readonly row: PendingUserPrompt; readonly starting: boolean; readonly stopping: boolean }) {
   const slow = useSlow(row)
-  const noteOnly = row.text.trim() === noteOnlyPrompt && row.attachments.some(file => file.mime === noteMime)
-  const body = noteOnly ? "" : row.text.trim()
-  // The transcript's own markup for a person's prompt (including sent file tiles above text), so the turn that takes its place draws the same bubble.
+  // The transcript's own markup for a person's prompt, so the turn that takes its place draws the same bubble.
   return <article className="terminal-os-turn ap-turn live" data-pending-prompt={row.id} data-prompt-state={row.state} aria-busy="true">
-    <div className="pane-transcript-prompt"><div data-entry-key={`pending:${row.id}`}><section className="freeform-message freeform-user-prompt"><SentAttachmentStrip attachments={row.attachments} sizes={row.attachmentSizes} />{body ? (!row.attachments.length && promptHasCode(row.text) ? <PromptWithCode text={body} /> : <p>{body}</p>) : null}</section></div></div>
+    <div className="pane-transcript-prompt"><div data-entry-key={`pending:${row.id}`}><section className="freeform-message freeform-user-prompt">{!row.attachments.length && promptHasCode(row.text) ? <PromptWithCode text={row.text.trim()} /> : <p>{row.text.trim()}</p>}</section></div>{row.attachments.filter(file => !picture(file)).map(file => <small key={file.url}>{file.filename ?? "Attachment"} </small>)}</div>
     {/* A sent picture is drawn where and as the Room's turn draws it, so the hand-off moves nothing. */}
     {row.attachments.some(picture) ? <div className="ap-prompt-images">{row.attachments.filter(picture).map(file => <PaneImage key={file.url} src={file.contents_base64 ? `data:${file.mime};base64,${file.contents_base64}` : undefined} caption={file.filename ?? "Image"} showCaption={false} />)}</div> : null}
-    <TurnMeta>
-      <span className="ap-meta-text">{pendingMeta(row, slow, starting, stopping)}</span>
-      {row.cancel ? (
-        <button
-          type="button"
-          className="ap-meta-cancel"
-          data-action="cancel-pending-upload"
-          onClick={event => { event.stopPropagation(); row.cancel?.() }}
-        >
-          Cancel
-        </button>
-      ) : null}
-    </TurnMeta>
+    <TurnMeta><span className="ap-meta-text">{pendingMeta(row, slow, starting, stopping)}</span></TurnMeta>
   </article>
 })

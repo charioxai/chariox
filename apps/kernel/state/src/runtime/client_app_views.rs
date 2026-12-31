@@ -886,9 +886,6 @@ pub fn resolve_owner_vault_secret(
         .get(vault_credential_id)
         .map_err(|_| Error::StorageUnavailable)?
         .ok_or(Error::NotFound)?;
-    if crate::config::vault_kind::VaultKind::is_site_login(&entry) {
-        return Err(Error::InvalidRequest);
-    }
     let UserCredentialSourceConfig::Vault { key } = &entry.source else {
         return Err(Error::InvalidRequest);
     };

@@ -145,7 +145,7 @@ function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
     }
     case "card": return `${wait.text} (${age})`
     case "tool": return `${short(wait.text) || "step"} since ${clock(wait.sinceMs, options)} (${age})`
-    case "source": return `${waitTaskDisplayName({ kind: "source", label: wait.text })} (${age})`
+    case "source": return wait.text.startsWith("agent ") ? `reply from ${wait.text.slice("agent ".length)} (${age})` : `${wait.text} (${age})`
     case "sub_agent": return `${wait.text} (${age})`
     case "provider": return age
   }
@@ -202,16 +202,14 @@ export function runningStepWaitNote(liveness: RoomLiveness | undefined, now: num
   return undefined
 }
 
-const INTERNAL_PEER_ID = /^(?:(?:task|source|reg|wake|agent)\s+)?(?:[^/\s]+\/[^/\s]+\/(?:agent|subscription)[-_][A-Za-z0-9_-]{4,}|[^/\s]+\/[0-9a-f]{8,}\/[^/\s]+|[0-9a-f]{8,}\/(?:agent|subscription)[-_][A-Za-z0-9_-]{4,}|agent-[0-9a-f]{8,})$/i
-const INTERNAL_WAIT_ID = /^(?:(?:task|source|reg|wake|agent)\s+)?(?:(?:spawn-prompt|prompt|work|task|reg|wake|agent-event|sub-reg|registration|subscription|kernel|machine)[-_][A-Za-z0-9_-]{4,}|agent-[0-9a-f]{8,}|[^/\s]+\/[^/\s]+\/(?:agent|subscription)[-_][A-Za-z0-9_-]{4,}|[^/\s]+\/[0-9a-f]{8,}\/[^/\s]+|[0-9a-f]{8,}\/(?:agent|subscription)[-_][A-Za-z0-9_-]{4,})$/i
+const INTERNAL_WAIT_ID = /^(?:(?:task|source|reg|wake)\s+)?(?:spawn-prompt|prompt|work|task|reg|wake|agent-event|sub-reg|registration)[-_][A-Za-z0-9_-]{4,}$/i
 
-/** True when a wait label is an internal kernel identifier (e.g. `spawn-prompt-agent-...`, `reg-...`, `kernel/room/agent-...`) rather than a person-facing name. */
+/** True when a wait label is an internal kernel identifier (e.g. `spawn-prompt-agent-...`, `reg-...`) rather than a person-facing name. */
 export function isInternalWaitId(text: string): boolean {
   return INTERNAL_WAIT_ID.test(text.trim())
 }
 
-const fallbackWaitNoun = (kind: RoomWaitKind, raw?: string): string => {
-  if (kind === "source" && raw && INTERNAL_PEER_ID.test(raw.trim())) return "another agent"
+const fallbackWaitNoun = (kind: RoomWaitKind): string => {
   switch (kind) {
     case "timer": return "a timer"
     case "background_command":
@@ -230,12 +228,11 @@ const fallbackWaitNoun = (kind: RoomWaitKind, raw?: string): string => {
  *  Strips redundant kind prefixes ("timer ", "command ", "watcher ", "job ") and never leaks internal kernel IDs. */
 export function waitTaskDisplayName(event: Pick<RoomWaitEventReason, "kind" | "label">): string {
   const raw = event.label.replace(/\s+/g, " ").trim()
-  if (!raw) return fallbackWaitNoun(event.kind)
+  if (!raw || INTERNAL_WAIT_ID.test(raw)) return fallbackWaitNoun(event.kind)
   if (event.kind === "source" && raw.startsWith("agent ")) {
     const who = raw.slice("agent ".length).trim()
     return who && !INTERNAL_WAIT_ID.test(who) ? `reply from ${who}` : "a reply"
   }
-  if (INTERNAL_WAIT_ID.test(raw)) return fallbackWaitNoun(event.kind, raw)
   const prefixes: readonly string[] = event.kind === "timer" ? ["timer"]
     : event.kind === "background_command" ? ["command", "terminal"]
     : event.kind === "declared" ? ["wait"]
@@ -253,7 +250,7 @@ export function waitTaskDisplayName(event: Pick<RoomWaitEventReason, "kind" | "l
   if ((stripped.startsWith("'") && stripped.endsWith("'")) || (stripped.startsWith('"') && stripped.endsWith('"'))) {
     stripped = stripped.slice(1, -1).trim()
   }
-  if (!stripped || INTERNAL_WAIT_ID.test(stripped)) return fallbackWaitNoun(event.kind, stripped)
+  if (!stripped || INTERNAL_WAIT_ID.test(stripped)) return fallbackWaitNoun(event.kind)
   return stripped
 }
 
@@ -326,7 +323,11 @@ export function liveActivityStep(liveness: RoomLiveness | undefined): string | u
       return label ? `Waiting on ${label}` : "Waiting"
     }
     case "source": {
-      const label = short(waitTaskDisplayName({ kind: "source", label: wait.text }))
+      if (wait.text.startsWith("agent ")) {
+        const who = short(wait.text.slice("agent ".length))
+        return who ? `Waiting on reply from ${who}` : "Waiting on reply"
+      }
+      const label = short(wait.text)
       return label ? `Waiting on ${label}` : "Waiting"
     }
     case "sub_agent":

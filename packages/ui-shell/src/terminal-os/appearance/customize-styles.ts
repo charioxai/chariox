@@ -25,9 +25,9 @@ export const customizeStyles = `
 .terminal-os .customize-swatches { display: grid; grid-template-columns: repeat(10, 1fr); gap: calc(var(--density-gap) / 2); }
 .terminal-os .customize-swatches > .customize-swatch { width: auto; height: auto; aspect-ratio: 1; }
 .terminal-os .customize-swatches > .customize-swatch:hover { border-color: var(--ink); }
-.terminal-os .customize-pick-layer { position: fixed; inset: 0; z-index: var(--z-sheet); user-select: none; -webkit-user-select: none; }
-.terminal-os .customize-pick-outline { position: fixed; z-index: var(--z-menu); box-sizing: border-box; pointer-events: none; border: var(--density-pad-block) solid var(--accent); border-radius: var(--density-radius); background: color-mix(in srgb, var(--accent) 8%, transparent); }
-.terminal-os .customize-pick-bar { position: fixed; left: var(--density-gap); right: var(--density-gap); bottom: max(var(--density-gap), env(safe-area-inset-bottom)); z-index: var(--z-tooltip); display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); box-shadow: var(--window-shadow); }
+.terminal-os .customize-pick-layer { position: fixed; inset: 0; z-index: var(--z-toast); user-select: none; -webkit-user-select: none; }
+.terminal-os .customize-pick-outline { position: fixed; z-index: var(--z-toast); box-sizing: border-box; pointer-events: none; border: var(--density-pad-block) solid var(--accent); border-radius: var(--density-radius); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.terminal-os .customize-pick-bar { position: fixed; left: var(--density-gap); right: var(--density-gap); bottom: max(var(--density-gap), env(safe-area-inset-bottom)); z-index: var(--z-toast); display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); box-shadow: var(--window-shadow); }
 .terminal-os .customize-save-as { gap: var(--density-gap); flex-wrap: wrap; }
 .terminal-os .customize-save-as > .ui-input { flex: 1 1 calc(var(--density-gap) * 20); min-width: 0; }
 .terminal-os .customize-save-as > .dialog-actions { margin: 0; padding-top: 0; gap: var(--density-pad-block); }
@@ -51,10 +51,10 @@ export const customizeStyles = `
   .terminal-os [data-colour-picker] .customize-swatches { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--density-gap); }
   .terminal-os [data-colour-picker] .customize-swatches > .customize-swatch { min-height: var(--touch-target); height: var(--touch-target); border-radius: var(--density-radius); }
   .terminal-os .window-frame[data-appearance-picking="true"] { display: none; }
-  .terminal-os .customize-pick-layer { z-index: var(--z-sheet); }
-  .terminal-os .customize-pick-outline { z-index: var(--z-menu); }
-  .terminal-os .appearance-pick-tooltip { z-index: var(--z-tooltip); }
-  .terminal-os .customize-pick-bar { left: var(--overlay-scrollbar-gutter); right: var(--overlay-scrollbar-gutter); bottom: max(var(--overlay-scrollbar-gutter), env(safe-area-inset-bottom)); z-index: var(--z-tooltip); min-height: 3rem; padding: var(--density-pad-inline) var(--density-gap) var(--density-pad-inline) var(--overlay-scrollbar-gutter); border-radius: calc(var(--density-radius) * 2); background: color-mix(in srgb, var(--chrome) 96%, transparent); color: var(--ink); backdrop-filter: none; box-sizing: border-box; }
+  .terminal-os .customize-pick-layer { z-index: calc(var(--z-toast) * 2 + var(--z-modal)); }
+  .terminal-os .customize-pick-outline { z-index: calc(var(--z-toast) * 2 + var(--z-modal) + var(--z-raised)); }
+  .terminal-os .appearance-pick-tooltip { z-index: calc(var(--z-toast) * 3 + var(--z-modal)); }
+  .terminal-os .customize-pick-bar { left: var(--overlay-scrollbar-gutter); right: var(--overlay-scrollbar-gutter); bottom: max(var(--overlay-scrollbar-gutter), env(safe-area-inset-bottom)); z-index: calc(var(--z-toast) * 3 + var(--z-modal)); min-height: 3rem; padding: var(--density-pad-inline) var(--density-gap) var(--density-pad-inline) var(--overlay-scrollbar-gutter); border-radius: calc(var(--density-radius) * 2); background: color-mix(in srgb, var(--chrome) 96%, transparent); color: var(--ink); backdrop-filter: none; box-sizing: border-box; }
   .terminal-os .customize-pick-bar > .button-secondary.button-secondary { min-height: var(--touch-target); height: var(--touch-target); padding-inline: var(--overlay-scrollbar-gutter); }
 }
 `

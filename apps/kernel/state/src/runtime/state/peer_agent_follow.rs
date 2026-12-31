@@ -62,12 +62,6 @@ fn valid_id(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= 128
 }
 
-fn looks_like_raw_agent_id(value: &str) -> bool {
-    value
-        .strip_prefix("agent-")
-        .is_some_and(|hex| hex.len() >= 8 && hex.chars().all(|c| c.is_ascii_hexdigit()))
-}
-
 impl KernelRuntimeState {
     /// Followed side: `kernel` follows, or stops following, an agent of a room of `owner` here.
     pub fn receive_peer_follow(
@@ -112,21 +106,11 @@ impl KernelRuntimeState {
                 else {
                     unreachable!()
                 };
-                let alias = target
-                    .alias()
-                    .map(str::trim)
-                    .filter(|alias| !alias.is_empty())
-                    .or_else(|| {
-                        let r = target.agent_ref().trim();
-                        (!r.is_empty()).then_some(r)
-                    })
-                    .map(str::to_owned);
                 Ok(RelayPeerResponse::PeerAgentSubscribed {
                     protocol_version: VERSION,
                     subscription_id,
                     generation: followed.generation,
                     target: self.peer_agent_stamp(&target),
-                    alias,
                 })
             }
             // No stamp: the follow it ends must be the sending kernel's own.
@@ -269,8 +253,8 @@ impl KernelRuntimeState {
                 subscription.clone(),
             )
             .await;
-        let (target, remote_alias) = match followed {
-            Ok(followed) => followed,
+        let target = match followed {
+            Ok(target) => target,
             Err(error) => {
                 self.owned
                     .durable_state_store
@@ -298,26 +282,6 @@ impl KernelRuntimeState {
                 tracing::warn!(%unfollow, %kernel, "peer follow left on the other kernel");
             }
             return Err(error);
-        }
-        let caller_alias = agent.trim().trim_start_matches('@');
-        let resolved_alias = remote_alias
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty() && !looks_like_raw_agent_id(name))
-            .or_else(|| {
-                (!caller_alias.is_empty()
-                    && caller_alias != target.agent_id
-                    && !looks_like_raw_agent_id(caller_alias))
-                .then_some(caller_alias)
-            });
-        if let Some(name) = resolved_alias {
-            if let Err(error) = self
-                .owned
-                .durable_state_store
-                .set_agent_registration_label(&subscription, &format!("agent {name}"))
-            {
-                tracing::warn!(%error, registration = %subscription, "peer follow display label not saved");
-            }
         }
         Ok(serde_json::json!({
             "registration_id": subscription,
@@ -758,9 +722,8 @@ impl KernelRuntimeState {
 
     /// Followed side: a followed agent or room that is gone tells its followers so. An archived
     /// agent is gone for them too: it runs no turn, and an unarchived one takes new follows.
-    pub fn settle_lost_peer_follows(&self, now: u64) -> Result<usize, DaemonError> {
+    pub fn settle_lost_peer_follows(&self, now: u64) -> Result<(), DaemonError> {
         let store = &self.owned.durable_state_store;
-        let mut settled = 0;
         for (room, agent) in store.peer_followed_agents()? {
             let present = self.owned.session_store.get_session(&room).is_ok()
                 && self
@@ -770,22 +733,9 @@ impl KernelRuntimeState {
                     .is_ok_and(|found| found.session_id() == room && !found.archived());
             if !present {
                 store.agent_lifecycle(Operation::PeerSourceLost { room, agent, now })?;
-                settled += 1;
             }
         }
-        Ok(settled)
-    }
-
-    /// Settles lost peer follows and starts immediate outbox delivery so remote waiters learn a
-    /// Room ended or was deleted right away instead of waiting for the 30-second periodic sweep.
-    pub fn notify_lost_peer_follows(&self) {
-        match self.settle_lost_peer_follows(crate::session::unix_epoch_ms()) {
-            Ok(0) => {}
-            Ok(_) => self.spawn_peer_agent_outcome_delivery(),
-            Err(error) => {
-                tracing::warn!(%error, "peer follows of gone agents retained for the next sweep");
-            }
-        }
+        Ok(())
     }
 }
 

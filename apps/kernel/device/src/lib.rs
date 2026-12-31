@@ -27,7 +27,6 @@ pub(crate) use chariox_kernel_base::messages;
 pub(crate) use chariox_kernel_base::outbound_dial;
 pub(crate) use chariox_kernel_base::person_contacts;
 pub(crate) use chariox_kernel_base::phone_cores;
-pub(crate) use chariox_kernel_base::phone_number;
 pub(crate) use chariox_kernel_base::process_spawn;
 pub(crate) use chariox_kernel_base::runtime;
 pub(crate) use chariox_kernel_base::secret;

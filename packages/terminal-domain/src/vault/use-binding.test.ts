@@ -2,10 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { connectEntryOffers } from "../passkeys/app-connect.js"
-import { registerRecordedKernelProviders } from "../kernel-wire/recorded-kernel-wire.fixture.js"
-import { providerLoginVaultEntries, providerLoginVaultOrigin } from "../provider-accounts/enrollment.js"
-import { vaultEntries } from "./entries.js"
 import { VaultUseError, vaultUseBinding, vaultUseErrors, vaultUseFields, vaultUseLabel } from "./use-binding.js"
 import { isApiSite, looksLikeApiKey, suggestsApiKey } from "./kind-hint.js"
 
@@ -20,54 +16,6 @@ test("owner Use produces the same exact bindings as agent creation", () => {
   assert.equal(vaultUseLabel(stdin), "stdin for https://api.cloudflare.com")
   assert.deepEqual(vaultUseBinding("File secret", "/work/key").target, { kind: "file", path: "/work/key" })
   assert.deepEqual(vaultUseBinding("2FA code", "https://github.com").target, { kind: "totp", origin: "https://github.com" })
-})
-
-test("row 2989: vaultEntries() preserves full canonical origin in usage for OpenCode enrollment and App connect callers", (t) => {
-  registerRecordedKernelProviders()
-  t.after(registerRecordedKernelProviders)
-  const entries = vaultEntries({
-    CredentialsListed: {
-      credentials: [
-        {
-          id: "cred-opencode",
-          description: "OpenCode Go key",
-          source: { type: "vault", key: "vault/opencode" },
-          injection: { kind: "http" },
-          allowed_uses: ["http"],
-          allowed_hosts: [],
-          metadata: {
-            created_by_kind: "owner_api_key",
-            use_binding: vaultUseBinding("API key", "https://opencode.ai"),
-          },
-        },
-        {
-          id: "cred-github",
-          description: "GitHub API token",
-          source: { type: "vault", key: "vault/github" },
-          injection: { kind: "http" },
-          allowed_uses: ["http"],
-          allowed_hosts: [],
-          metadata: {
-            created_by_kind: "owner_api_key",
-            use_binding: vaultUseBinding("API key", "https://api.github.com"),
-          },
-        },
-      ],
-    },
-  })
-
-  const opencodeOrigin = providerLoginVaultOrigin("opencode", "opencode_go_api_key")
-  assert.equal(opencodeOrigin, "https://opencode.ai")
-  assert.deepEqual(
-    providerLoginVaultEntries(entries, opencodeOrigin).map(entry => entry.id),
-    ["cred-opencode"],
-    "OpenCode sign-in must match owner Vault entries returned by vaultEntries()",
-  )
-  assert.deepEqual(
-    connectEntryOffers(entries, { credential: "github", origin: "https://api.github.com", host: "api.github.com", allow: "read" }).map(entry => entry.id),
-    ["cred-github"],
-    "App connect must match owner Vault entries returned by vaultEntries() by full origin",
-  )
 })
 test("ambiguous owner uses are refused before sending a value", () => {
   for (const value of ["", "http://example.com", "https://u:p@example.com", "https://example.com/path", "https://example.com#fragment", "https://example.com?query", "ftp://example.com"]) assert.throws(() => vaultUseBinding("Password", value))

@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { readRoomSnapshot } from "./room-state.js"
 
-const snapshot = (tasks: readonly unknown[], status = 'Active') => recordedSessionStateReply({ session: { id: 'r', status, agents: [{ id: 'a', provider: 'codex' }], agent_work: tasks }, agent_activity: { a: {} } })
+const snapshot = (tasks: readonly unknown[], status = 'Active') => ({ SessionState: { session: { id: 'r', status, agents: [{ id: 'a', provider: 'codex' }], agent_work: tasks }, agent_activity: { a: {} } } })
 const stopped = { work_id: 'old', agent_id: 'a', prompt_id: 'p1', state: 'cancelled', reason: 'Stopped by the user', last_progress_at_ms: 10, revision: 3 }
 const banners = (tasks: readonly unknown[], status = 'Active') => readRoomSnapshot(snapshot(tasks, status), 'r').agents[0]!.banners
 

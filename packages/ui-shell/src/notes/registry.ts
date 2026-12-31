@@ -17,19 +17,19 @@ export type NoteSurface = {
   settleSelection?: () => Promise<void>
 }
 const targets = new Map<Element, () => NoteSurface | null>()
-const selectionListeners = new Set<(hasSelection?: boolean) => void>()
+const selectionListeners = new Set<() => void>()
 const surfaceListeners = new Set<() => void>()
 export function hasNoteSurfaces(): boolean { return targets.size > 0 }
 export function subscribeNoteSurfaces(listener: () => void): () => void {
   surfaceListeners.add(listener)
   return () => { surfaceListeners.delete(listener) }
 }
-export function subscribeNoteSelection(listener: (hasSelection?: boolean) => void): () => void {
+export function subscribeNoteSelection(listener: () => void): () => void {
   selectionListeners.add(listener)
   return () => { selectionListeners.delete(listener) }
 }
-/** An applied kernel observation can retire or wake a selection without waiting for the 1 s poll. */
-export function notifyNoteSelectionChanged(hasSelection?: boolean): void { for (const listener of selectionListeners) listener(hasSelection) }
+/** An applied kernel observation can retire a selection without another RPC. */
+export function notifyNoteSelectionChanged(): void { for (const listener of selectionListeners) listener() }
 export function registerNoteSurface(element: Element, read: () => NoteSurface | null): () => void {
   targets.set(element, read)
   for (const listener of surfaceListeners) listener()

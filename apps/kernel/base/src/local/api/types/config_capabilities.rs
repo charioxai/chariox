@@ -655,10 +655,6 @@ pub enum OwnerVaultResult {
     Revealed {
         id: String,
         value: VaultPassphrase,
-        /// Row 2989: present for `VaultValueKind::SiteLogin` entries so Vault Reveal shows
-        /// username and password as two distinct values, never raw JSON.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        username: Option<VaultPassphrase>,
     },
     Activity {
         id: String,

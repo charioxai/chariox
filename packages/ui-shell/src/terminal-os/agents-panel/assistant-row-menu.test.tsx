@@ -44,11 +44,6 @@ test("row 2445: phone Agents panel puts Options (Set as default, Rename, Delete)
             const updated = kernel.assistants.find(a => a.assistant_id === req.assistant_id)!
             return { Assistants: { result: { kind: "updated", assistant: updated } } } as T
           }
-          if (req.action === "clear_default") {
-            kernel.assistants = kernel.assistants.map(a => a.assistant_id === req.assistant_id ? { ...a, is_default: false, default_since_ms: null } : a)
-            const updated = kernel.assistants.find(a => a.assistant_id === req.assistant_id)!
-            return { Assistants: { result: { kind: "updated", assistant: updated } } } as T
-          }
           if (req.action === "rename") {
             kernel.assistants = kernel.assistants.map(a => a.assistant_id === req.assistant_id ? { ...a, name: req.name! } : a)
             const updated = kernel.assistants.find(a => a.assistant_id === req.assistant_id)!
@@ -88,18 +83,14 @@ test("row 2445: phone Agents panel puts Options (Set as default, Rename, Delete)
   assert.ok(adaTrigger, "default Assistant row shows an Options button on phone")
   assert.ok(bobTrigger, "non-default Assistant row shows an Options button on phone")
 
-  // 1) Default Assistant (Ada) shows Clear default, Rename, and Delete (hiding redundant Set as default).
+  // 1) Default Assistant (Ada) shows Rename and Delete, hiding redundant Set as default.
   await shell.click("[data-action='assistant-row-menu'][aria-label='Options for Ada']")
   await settle()
   assert.deepEqual(
     shell.text("[data-assistant-row-menu] [role='menuitem']"),
-    ["Clear default", "Rename", "Delete"],
-    "default Assistant menu offers Clear default, Rename, and Delete",
+    ["Rename", "Delete"],
+    "default Assistant menu offers Rename and Delete only",
   )
-  await shell.click("[data-assistant-action='clear-default']")
-  await settle(40)
-  assert.deepEqual(sentActions.at(-1), { action: "clear_default", assistant_id: "asst-ada" })
-  assert.equal(shell.doc.querySelectorAll(".assistant-default-tag").length, 0, "clearing default leaves no assistant marked Default")
 
   // 2) Non-default Assistant (Bob) offers Set as default, Rename, and Delete -> Set as default updates immediately.
   await shell.click("[data-action='assistant-row-menu'][aria-label='Options for Bob']")

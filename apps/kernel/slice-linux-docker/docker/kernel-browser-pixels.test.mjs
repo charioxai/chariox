@@ -164,18 +164,3 @@ test("Row 1449: withoutLayers takes see-through layers out of a picture, the top
   assert.equal(below.pixels[3], 128);
   assert.deepEqual([...picture.pixels.subarray(0, 3)], over.map(Math.round), "the picture itself stays as it is");
 });
-
-test("Row 3087: withoutLayers strips translucent scrim outside excluded opaque cover rects without brightening pixels inside them", () => {
-  const width = 12, height = 4, pixels = Buffer.alloc(width * height * 4);
-  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
-    const i = (y * width + x) * 4;
-    if (x >= 4 && x < 8) { pixels[i] = 1; pixels[i + 1] = 108; pixels[i + 2] = 162; pixels[i + 3] = 255; }
-    else { pixels[i] = 50; pixels[i + 1] = 38; pixels[i + 2] = 22; pixels[i + 3] = 255; }
-  }
-  const out = withoutLayers({ width, height, pixels }, [[0, 0, 0, 0.75]], [[4, 0, 4, 4]]);
-  // Exposed left/right strips outside the modal rect are restored 4x so the mirrored 0.75 backdrop counts once.
-  assert.deepEqual([...out.pixels.subarray(0, 3)], [200, 152, 88], "left exposed strip restored");
-  assert.deepEqual([...out.pixels.subarray(10 * 4, 10 * 4 + 3)], [200, 152, 88], "right exposed strip restored");
-  // Pixels inside the opaque modal rect stay untouched (never amplified 4x into neon cyan [4, 255, 255]).
-  assert.deepEqual([...out.pixels.subarray(5 * 4, 5 * 4 + 3)], [1, 108, 162], "modal button pixel stays blue, not cyan");
-});

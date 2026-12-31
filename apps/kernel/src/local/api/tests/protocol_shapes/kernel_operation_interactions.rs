@@ -37,7 +37,6 @@ fn kernel_operation_interaction_subject_is_versioned_and_uses_the_existing_reply
             interaction_id: "decision".into(),
             choice_id: "approve".into(),
             custom_reply: None,
-            username: None,
             passkey: Some(crate::local::ApprovalPasskey::new("passkey")),
             passkey_remember_minutes: Some(5),
             files: None,

@@ -6,7 +6,7 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import type { Navigator, OutlineKernel } from "@chariox/terminal-domain"
-import { useProcessSamples } from "../data/use-process-samples.js"
+import { useProcessSamples } from "./use-process-samples.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 

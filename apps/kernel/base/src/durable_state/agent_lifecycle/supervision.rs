@@ -644,7 +644,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 now,
             )?;
             replies::reconcile_source(tx, &room, &source)?;
-            if !success && !id.starts_with("task-terminal-") {
+            if !success {
                 replies::recipient_lost(tx, &room, &source, now, public_answer.as_ref())?;
             }
             Ok(Outcome::Saved)
@@ -1430,11 +1430,6 @@ pub fn cancel_intent(
             quarantine::registrations(tx, &task.task_id)?;
             // Explicit cancellation invalidates subscriptions, while the task's
             // resource obligations remain supervised until physical settlement.
-            tx.execute(
-                "DELETE FROM agent_registration_labels WHERE registration_id IN (SELECT id FROM agent_registrations WHERE task_id=?1)",
-                [&task.task_id],
-            )
-            .map_err(sql)?;
             tx.execute(
                 "DELETE FROM agent_registrations WHERE task_id=?1",
                 [&task.task_id],

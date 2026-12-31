@@ -5,8 +5,7 @@
 import { Checkbox } from "../design-system/Checkbox.js"
 import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useState } from "react"
-import { type KernelId, type Navigator } from "@chariox/terminal-domain"
-import { uninstallInstalledApp } from "@chariox/terminal-domain/app-actions"
+import { uninstallInstalledApp, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 
 import { Overlay } from "./overlay.js"

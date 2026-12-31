@@ -4,7 +4,6 @@ import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } fr
 import { useHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
 import { completePane, PANE_NAVIGATE } from "./use-pane-scroll.js"
-import "./press-styles.js"
 
 /** Every place the words appear in the pane's loaded turns, in reading order: the text a person reads, not decorations. */
 export function findInTranscript(root: HTMLElement, words: string): Range[] {

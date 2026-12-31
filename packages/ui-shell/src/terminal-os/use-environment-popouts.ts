@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react"
 import type { EnvironmentOperationHandle, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { tabsForFrame, type ShellState, type WindowFrame } from "@chariox/terminal-os-model"
 import { useEnvironmentDrafts } from "./use-environment-drafts.js"
-import { useEnvironmentTabModels, waitForEnvironmentModel, type EnvironmentProjectOperations, type KernelOperations } from "./data/use-environment-models.js"
+import { useEnvironmentTabModels, type EnvironmentProjectOperations, type KernelOperations } from "./use-environment-models.js"
 import type { EditedText } from "./environment-parts.js"
 import type { WindowPopoutContent } from "./use-window-popouts.js"
 
@@ -92,8 +92,6 @@ export function useEnvironmentPopouts(navigator: Navigator, kernels: readonly Ou
         }
       },
     }
-    const awaitReady = (tabId: string, kernelId: KernelId, maxMs = 300) =>
-      waitForEnvironmentModel(models(tabId).get(kernelId), maxMs)
-    return { drafts, models, content, awaitReady }
+    return { drafts, models, content }
   }, [drafts, models, operations, version])
 }

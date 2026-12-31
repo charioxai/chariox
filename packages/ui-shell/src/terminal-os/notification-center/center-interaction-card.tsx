@@ -11,8 +11,8 @@ import { cardText, ChooseFilesButton, InlineReply, replyWord, type InteractionCa
 import { formatLocaleDateTime } from "../locale-format.js"
 import { formatRecentTimestamp } from "../recent-timestamp.js"
 import { compactCardActionLabel, splitCardActions, type CardActionItem } from "./card-actions.js"
-import { asksForCommand, parseCommandApproval } from "@chariox/kernel-client/command-approval"
-import { CommandApprovalBody } from "../command-approval-body.js"
+import { asksForCommand, parseCommandApproval } from "./command-approval.js"
+import { PaneCode } from "../pane-content.js"
 import { ScrollableMessage } from "./scrollable-message.js"
 
 interface CenterCardButton extends CardActionItem {
@@ -149,7 +149,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
     })
   }
   if (interaction.customChoice && (unlock || interaction.customChoice.secret)) {
-    const text = unlock ? "Unlock" : interaction.customChoice.username ? (interaction.customChoice.username.action === "sign_in" ? runtimeCardCopy.credential_secret.sign_in_action : runtimeCardCopy.credential_secret.save_action) : interaction.customChoice.label
+    const text = unlock ? "Unlock" : interaction.customChoice.label
     const isPrimary = !unlock && leading === undefined
     const disabled = held || pending
     buttons.push({
@@ -203,7 +203,16 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
           <ScrollableMessage contentKey={failed ?? (confirming ? interaction.id : commandApproval ? `${commandApproval.command}|${commandApproval.folder ?? ""}|${commandApproval.reason ?? ""}|${commandApproval.extra ?? ""}` : cardMessage)}>
             {failed ? <span role="alert" className="center-card-note">{failed}</span>
               : confirming ? <AppConfirmationSummary confirmation={confirming} className="center-card-preview" />
-                : commandApproval ? <CommandApprovalBody approval={commandApproval} />
+                : commandApproval ? (
+                  <div className="center-card-command-approval" data-command-approval="true">
+                    <div className="center-card-command" data-approval-command>
+                      <PaneCode text={commandApproval.command} language="sh" limit={Number.POSITIVE_INFINITY} bare />
+                    </div>
+                    {commandApproval.folder ? <div className="center-card-approval-meta" data-approval-folder><span className="center-card-approval-label">Folder</span><span className="center-card-approval-value">{commandApproval.folder}</span></div> : null}
+                    {commandApproval.reason ? <div className="center-card-approval-meta" data-approval-reason><span className="center-card-approval-label">Reason</span><span className="center-card-approval-value">{commandApproval.reason}</span></div> : null}
+                    {commandApproval.extra ? <span className="center-card-note">{commandApproval.extra}</span> : null}
+                  </div>
+                )
                   : cardMessage ? <span className="center-card-note">{cardMessage}</span>
                     : null}
           </ScrollableMessage>

@@ -6,7 +6,6 @@ export const settingsWindowStyles = `
 .terminal-os .settings-shell .inner-panel-tabs button { text-transform: none; }
 @container (max-width: 480px) { .terminal-os .settings-shell { grid-template-columns: calc(var(--room-panel-w) * 0.72) minmax(0, 1fr); } }
 .terminal-os .settings-view { overflow: auto; }
-.terminal-os .settings-view .loading-mark { background: transparent; }
 .terminal-os .settings-window { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-gap); align-content: start; padding: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) var(--density-row); color: var(--ink); }
 .terminal-os .settings-window > :not(dialog) { min-width: 0; max-width: calc(var(--room-panel-w) * 4 + var(--density-gap) * 5); }
 .terminal-os .settings-window-section { margin: 0; color: var(--ink); font-weight: 600; }
@@ -16,15 +15,6 @@ export const settingsWindowStyles = `
 .terminal-os .settings-window > .nav-row-primary .icon:last-child { margin-left: auto; }
 .terminal-os [data-menu-anchor] { display: inline-flex; align-items: center; color: var(--muted); }
 .terminal-os [data-dictation-settings] .nav-row-compact { min-height: var(--density-row); padding-inline: 0; border-radius: 0; border-bottom: var(--rule); }
-.terminal-os .choice-row-split { display: flex; align-items: stretch; width: 100%; min-width: 0; }
-.terminal-os .choice-row-split > .nav-row-compact.choice-row-main { flex: 1 1 auto; min-width: 0; width: auto; border-radius: 0; padding-inline-end: var(--density-pad-inline); }
-.terminal-os .choice-row-split > .nav-row-compact.choice-row-note-action { flex: 0 0 auto; width: auto; align-self: stretch; justify-content: center; border-radius: 0; border-inline-start: var(--rule); padding-inline: var(--density-pad-inline); background: color-mix(in srgb, var(--accent) 11%, transparent); color: var(--accent); font-weight: 600; white-space: nowrap; }
-.terminal-os .choice-row-split > .nav-row-compact.choice-row-note-action:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
-.terminal-os .settings-shell .choice-row-split > .choice-row-note-action > span { white-space: nowrap; overflow-wrap: normal; }
-@media (max-width: 700px) {
-  .terminal-os .choice-row-split > .nav-row-compact.choice-row-main,
-  .terminal-os .choice-row-split > .nav-row-compact.choice-row-note-action { min-height: var(--touch-target); }
-}
 .terminal-os [data-dictation-settings] .device-switch-row { padding-inline: 0; }
 .terminal-os [data-owner-voice] .status-row { min-height: calc(var(--ui-text) * 3 + var(--density-pad-block) * 2); }
 .terminal-os [data-dictation-settings] .nav-row-compact > .nav-row-count, .terminal-os [data-empty-apps] { color: var(--muted); }
@@ -88,12 +78,10 @@ export const settingsWindowStyles = `
 .terminal-os .settings-account-input :is(.ui-input, .ui-select) { flex: 1 1 auto; }
 .terminal-os .settings-kernel .kernel-choice-name { display: grid; gap: calc(var(--density-pad-block) / 2); min-width: 0; flex: 1; text-align: left; }
 .terminal-os .settings-kernel > .agent-option-choice { flex: 1; min-width: 0; }
-.terminal-os .voice-calls-active-row, .terminal-os [data-calls-number] > .nav-row { padding-inline-end: calc(var(--density-pad-inline) * 4); }
 .terminal-os .settings-window-title { margin: 0; color: var(--ink); font-weight: 600; }
 .terminal-os .settings-shell .inner-panel-tabs { align-content: start; grid-auto-rows: max-content; overflow-y: auto; }
 .terminal-os .settings-shell .inner-panel-tabs .settings-window-rule { margin: var(--density-gap) var(--density-pad-block); }
 .terminal-os .settings-window > small.nav-row-count, .terminal-os .settings-kernels > small.nav-row-count { color: var(--muted); }
 .terminal-os [data-dictation-settings] .nav-row-compact + .settings-window-rule { display: none; }
-.terminal-os [data-dictation-settings] .choice-row-split + .settings-window-rule { display: none; }
 .terminal-os .settings-sidebar-group { padding: var(--density-pad-block) var(--density-pad-inline); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 `

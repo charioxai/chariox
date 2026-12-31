@@ -59,15 +59,6 @@ struct Waiting {
     folds: bool,
 }
 
-/// One read of the Inbox: what waits, and what the shell has to know about it.
-struct InboxRead<'a> {
-    waiting: Vec<Waiting>,
-    /// The cards that arrived during Do Not Disturb.
-    quiet: std::collections::BTreeSet<&'a str>,
-    /// The open questions the Inbox leaves to the agents holding them.
-    held_by_agents: &'a std::collections::HashSet<String>,
-}
-
 /// What one read of the Inbox asks of the shell.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
@@ -370,7 +361,7 @@ impl KernelRuntimeState {
             lock.cards.clear();
             return;
         }
-        let Some((cards, _)) = self.owner_inbox_cards() else {
+        let Some(cards) = self.owner_inbox_cards() else {
             lock.cards.clear();
             return;
         };
@@ -461,7 +452,7 @@ impl KernelRuntimeState {
             }
         };
         if shell.present() {
-            let (cards, _) = self.owner_inbox_cards().unwrap_or_default();
+            let cards = self.owner_inbox_cards().unwrap_or_default();
             if let Some(ids) = reused {
                 for card in waiting(&cards, self.device_services().is_locked()) {
                     let shown_card = Shown {
@@ -524,7 +515,7 @@ impl KernelRuntimeState {
             // A read that failed leaves the shell as it is; the next change reads again.
             let read_at_ms = unix_epoch_ms();
             let cards = self.owner_inbox_cards();
-            if let Some((cards, held_by_agents)) = &cards {
+            if let Some(cards) = &cards {
                 let arrival = |card: &PersonInboxCard| match &card.body {
                     PersonInboxCardBody::Notice(notice) => notice.created_at_ms,
                     PersonInboxCardBody::NeedsYou { interaction } => interaction.requested_at_ms(),
@@ -542,17 +533,14 @@ impl KernelRuntimeState {
                     &mut shown,
                     &service,
                     &mut kept,
-                    InboxRead {
-                        waiting: waiting(cards, locked),
-                        quiet,
-                        held_by_agents,
-                    },
+                    waiting(cards, locked),
+                    &quiet,
                 )
                 .await;
             }
             let snooze_ends = cards
                 .iter()
-                .flat_map(|(cards, _)| cards)
+                .flatten()
                 .filter_map(|card| card.snoozed_until_ms)
                 .min()
                 .map(|until_ms| Duration::from_millis(until_ms.saturating_sub(unix_epoch_ms())));
@@ -579,7 +567,7 @@ impl KernelRuntimeState {
         }
     }
 
-    /// Brings what `shell` shows to what waits in `read`, persisting each shell notification id on disk
+    /// Brings what `shell` shows to `waiting`, persisting each shell notification id on disk
     /// right after `shell.show` and before `alert_locked_device` so a restart mid-alert cannot
     /// lose track of a shown notification.
     async fn show_waiting(
@@ -588,9 +576,10 @@ impl KernelRuntimeState {
         shown: &mut BTreeMap<String, Shown>,
         service: &Option<String>,
         kept: &mut KeptIds,
-        read: InboxRead<'_>,
+        waiting: Vec<Waiting>,
+        quiet: &std::collections::BTreeSet<&str>,
     ) {
-        for step in steps(shown, &read.waiting) {
+        for step in steps(shown, &waiting) {
             match step {
                 Step::Show {
                     card_id,
@@ -608,7 +597,7 @@ impl KernelRuntimeState {
                     // replacement never alerts.
                     // A card that arrived again (a second text in a thread) wakes and sounds like a
                     // new one, in place of its notification; Do Not Disturb holds that back too.
-                    let quiet = read.quiet.contains(card_id.as_str());
+                    let quiet = quiet.contains(card_id.as_str());
                     let id = if quiet && replaces.is_none() {
                         None
                     } else {
@@ -635,14 +624,7 @@ impl KernelRuntimeState {
                     if let Some(id) = id {
                         shell.close(id).await;
                     }
-                    // A question that went back to the agent holding it may return: it has had
-                    // its one notification.
-                    match shown.get_mut(&card_id) {
-                        Some(card) if read.held_by_agents.contains(&card_id) => card.id = None,
-                        _ => {
-                            shown.remove(&card_id);
-                        }
-                    }
+                    shown.remove(&card_id);
                     self.keep_shell_ids(service, shown, kept).await;
                 }
             }
@@ -669,28 +651,15 @@ impl KernelRuntimeState {
         }
     }
 
-    /// The Inbox of the kernel's owner, as their own client reads it, and the open questions
-    /// it leaves to the agents holding them; `None` when the read failed, which is logged.
-    fn owner_inbox_cards(
-        &self,
-    ) -> Option<(Vec<PersonInboxCard>, std::collections::HashSet<String>)> {
+    /// The Inbox of the kernel's owner, as their own client reads it; `None` when the read
+    /// failed, which is logged.
+    fn owner_inbox_cards(&self) -> Option<Vec<PersonInboxCard>> {
         let caller = KernelCaller {
             user_id: Some(self.kernel_owner_user_id()),
             ..KernelCaller::for_source(&KernelCommandSource::DaemonBackground)
         };
-        // Read before the Inbox: a decision only moves up, so a card missing below because an
-        // agent holds it is among these.
-        let mut held = self
-            .owned
-            .cards_agents_hold(&self.list_inbox_session_snapshots());
         match crate::runtime::person_inbox::execute_person_inbox_request(self, &caller) {
-            Ok(LocalDaemonResponse::PersonInbox { cards, .. }) => {
-                // One the Inbox lists is the person's to snooze, and notifies again after that.
-                for card in &cards {
-                    held.remove(&card.card_id);
-                }
-                Some((cards, held))
-            }
+            Ok(LocalDaemonResponse::PersonInbox { cards, .. }) => Some(cards),
             Ok(_) => None,
             Err(error) => {
                 // The failure's code only: its text could quote a card.

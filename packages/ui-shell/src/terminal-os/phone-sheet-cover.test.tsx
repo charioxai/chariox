@@ -77,7 +77,7 @@ test("the keyboard does not leave an embedded page for a control under a sheet",
 })
 
 test("an approval loses its place above everything while another sheet lies over it", async t => {
-  const rule = phoneWorkSheetStyles.match(/([^{}]*passkey-popup-layer[^{}]*)\{\s*z-index: var\(--z-approval\)/)?.[1]
+  const rule = phoneWorkSheetStyles.match(/([^{}]*passkey-popup-layer[^{}]*)\{\s*z-index: calc\(var\(--z-toast\) \* 8/)?.[1]
   assert.ok(rule, "the rule that puts an approval on top")
   const onTop = rule.replace(/\/\*[\s\S]*?\*\//g, "").trim()
   const layer = (name: string) => `<div class="shell-overlay ${name}"><div class="sheet" aria-modal="true"></div></div>`

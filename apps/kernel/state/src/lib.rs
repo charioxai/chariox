@@ -1,4 +1,4 @@
-#![recursion_limit = "512"]
+#![recursion_limit = "256"]
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
@@ -59,7 +59,6 @@ pub use chariox_kernel_base::person_assets;
 pub use chariox_kernel_base::person_contacts;
 pub use chariox_kernel_base::person_doc;
 pub use chariox_kernel_base::phone_cores;
-pub use chariox_kernel_base::phone_number;
 pub use chariox_kernel_base::private_directory;
 pub use chariox_kernel_base::process_spawn;
 pub use chariox_kernel_base::project_environment;

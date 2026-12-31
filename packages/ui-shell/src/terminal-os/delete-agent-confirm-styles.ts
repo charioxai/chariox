@@ -3,8 +3,7 @@
 // The Delete agent confirmation's layout, loaded lazily into document.head when the confirmation mounts (delete-agent-confirm.tsx),
 // never on the first load. Its layer stacks above the carried panels (.carry-layer, 500) so a carried agent never covers the question.
 export const deleteAgentConfirmStyles = `
-.terminal-os .delete-agent-popup-layer { z-index: var(--z-sheet); inset: 0; }
-@media (max-width: 700px) { .terminal-os .shell > .shell-overlay.delete-agent-popup-layer:not([inert]):not([data-under-sheet]) { z-index: var(--z-menu); } }
+.terminal-os .delete-agent-popup-layer { z-index: calc(var(--z-toast) * 5 + var(--z-dropdown) + var(--z-sidebar)); inset: 0; }
 .terminal-os .delete-agent-popup { width: min(calc(var(--density-gap) * 52.5), calc(100vw - var(--density-gap) * 4)); }
 .terminal-os .delete-agent-popup .app-popup-body { padding: calc(var(--density-gap) * 2); }
 .terminal-os .delete-agent-popup p { margin: 0 0 calc(var(--density-gap) * 1.25); }

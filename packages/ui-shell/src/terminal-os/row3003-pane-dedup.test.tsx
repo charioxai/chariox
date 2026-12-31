@@ -124,6 +124,7 @@ async function renderPane(
             ready={true}
             deskActive={true}
             windowTab={() => ({ id: "t1", kind: "room", title: "room-b", kernel: "k1" as never, roomId: "r1" }) as never}
+            audit={[]}
           />
         </PasskeyContext.Provider>
       </CarryProvider>,

@@ -8,7 +8,7 @@ import { createServer } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeSliceImageFixture } from '../../../../scripts/lib/slice-image-fixture.mjs';
-import { AGENT_TRIGGER_GATEWAY_ENTRY, assemble, PLATFORMS, SLICE_PROVISIONER, WORKFLOW_PUBLICATION_GATEWAY_ENTRY } from '../../../../scripts/release-bundle.mjs';
+import { AGENT_TRIGGER_GATEWAY_ENTRY, assemble, PLATFORMS, SLICE_PROVISIONER } from '../../../../scripts/release-bundle.mjs';
 import { createMinimalLinuxElfFixture } from '../../../../scripts/lib/linux-elf-fixture.mjs';
 import { SLICE_DOCKERFILE } from '../../../../scripts/slice-build-context.mjs';
 import { installLocal } from '../../../../apps/setup/installer.mjs';
@@ -98,7 +98,6 @@ const keys = generateKeyPairSync('ed25519');
 const sliceImage = await writeSliceImageFixture(join(root, 'slice-image'), sliceBuildContext, PLATFORMS[platform].sliceArchitecture);
 const agentTriggerGateway = join(root, 'agent-trigger-gateway');
 await put(join(agentTriggerGateway, AGENT_TRIGGER_GATEWAY_ENTRY), 'export {};\n');
-await put(join(agentTriggerGateway, WORKFLOW_PUBLICATION_GATEWAY_ENTRY), 'export {};\n');
 await put(join(agentTriggerGateway, 'agent-trigger-assets/viewer.js'), 'export {};\n');
 const options = { agentTriggerGateway, platform, version, sourceCommit: 'a'.repeat(40), executables, sliceBuildContext, sliceImage, releaseBase: 'https://releases.example.test/download', sourceRoot, output: bundle };
 if (platform === 'darwin-arm64') {

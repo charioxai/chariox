@@ -68,10 +68,7 @@ test('a new account is called connected only when its mail server let it in', in
   }), true, 'the reason is in view beside the pressed button, not above it');
   assert.equal(await form.locator('input[type=email]').inputValue(), 'ben@example.net', 'what was typed is still there');
 
-  await page.evaluate(() => window.server('account_connected', { status: 'syncing', lastErrorCode: null, hasSynced: false }));
-  await mail.locator('#settings-modal').waitFor({ state: 'hidden', timeout: 8000 });
-  assert.equal(await mail.getByText('Connected ben@example.net').count(), 0, 'not called connected before the first sync finishes');
-
-  await page.evaluate(() => window.server('account_synced', { status: 'connected', lastErrorCode: null, hasSynced: true }));
+  await page.evaluate(() => window.server('account_connected', { status: 'syncing', lastErrorCode: null }));
   await mail.getByText('Connected ben@example.net').waitFor({ timeout: 8000 });
+  assert.equal(await mail.locator('#settings-modal').isVisible(), false);
 });

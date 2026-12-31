@@ -528,7 +528,7 @@ fn v014_last_wait_stop_two_stops_expire_earlier_cancel_notice_and_end_quietly() 
     let t2 = f.create("t2", "timer", Some(6_000_000), None);
     f.wait_on(&["t1", "t2"]);
 
-    // First Stop leaves t2 running: task stays Waiting with no pending source_lost (row 3029).
+    // First Stop leaves t2 running: task stays Waiting with one pending source_lost receipt.
     let Outcome::OwnerCancelled {
         notice: first_notice,
         ..
@@ -540,18 +540,14 @@ fn v014_last_wait_stop_two_stops_expire_earlier_cancel_notice_and_end_quietly() 
     else {
         panic!("expected OwnerCancelled");
     };
-    assert!(first_notice);
+    assert!(!first_notice);
     assert_eq!(f.task().state, ExecutionState::Waiting);
-    assert!(
+    assert_eq!(
         f.inbox()
             .iter()
-            .all(|e| !(e.kind == "source_lost" && e.state == "pending")),
-        "row 3029: stopping one of two timers must not leave a pending source_lost: {:?}",
-        f.inbox()
-    );
-    assert!(
-        !f.store.agent_has_unread_work("room", "agent").unwrap(),
-        "row 3029: stopping one of two timers must not start a turn"
+            .filter(|e| e.kind == "source_lost" && e.state == "pending")
+            .count(),
+        1
     );
 
     // Second Stop ends the last timer: earlier pending source_lost MUST expire too so no turn starts.
@@ -608,12 +604,11 @@ fn v014_last_wait_stop_timer_with_card_keeps_wait_open_and_card_untouched() {
     }) else {
         panic!("expected OwnerCancelled");
     };
-    assert!(notice);
+    assert!(!notice);
     assert_eq!(f.wake("t1").state, "cancelled");
     assert_eq!(f.wake(&card.id).state, "starting");
     assert_eq!(f.task().state, ExecutionState::Waiting);
     assert_eq!(live_registrations(&f), 1);
-    assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
 }
 
 #[test]
@@ -650,12 +645,8 @@ fn v014_last_wait_stop_timer_with_sub_agent_yielded_and_unyielded_keeps_sub_agen
         }) else {
             panic!("expected OwnerCancelled");
         };
-        assert!(notice, "yielded_sub_agent={yielded_sub_agent}");
+        assert!(!notice, "yielded_sub_agent={yielded_sub_agent}");
         assert_eq!(f.wake("t1").state, "cancelled");
-        assert!(
-            !f.store.agent_has_unread_work("room", "agent").unwrap(),
-            "yielded_sub_agent={yielded_sub_agent}: stopping timer must not start a turn"
-        );
         let task = f.task();
         assert_eq!(
             task.state,
@@ -761,10 +752,9 @@ fn v014_last_wait_stop_timer_folded_between_draw_and_click_keeps_folded_timer_al
     }) else {
         panic!("expected OwnerCancelled");
     };
-    assert!(notice);
+    assert!(!notice);
     assert_eq!(f.wake("drawn-t").state, "cancelled");
     assert_eq!(f.wake("folded-t").state, "scheduled");
-    assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
     let p2_after = f.store.agent_task("p2").unwrap().unwrap();
     assert_eq!(p2_after.state, ExecutionState::Waiting);
     assert!(f
@@ -792,11 +782,10 @@ fn v014_last_wait_stop_goal_wait_stays_waiting() {
     }) else {
         panic!("expected OwnerCancelled");
     };
-    assert!(notice);
+    assert!(!notice);
     assert_eq!(f.wake("timer").state, "cancelled");
     assert_eq!(f.task().state, ExecutionState::Waiting);
     assert!(f.task().goal.is_some());
-    assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
 }
 
 #[test]
@@ -937,30 +926,18 @@ fn v014_last_wait_stop_cross_task_peer_follow_does_not_expire_other_tasks_receip
         now: 25,
     });
 
-    // Agent unsubscribes reg-a1 on Task A from a later turn: reg-a2 stays live so Task A keeps a
-    // pending source_lost receipt on peer-1.
-    f.apply(Operation::Begin {
-        owner: "owner".into(),
-        room: "room".into(),
-        agent: "agent".into(),
-        prompt: "p-unsub".into(),
-        run: Some("run-unsub".into()),
-        now: 26,
-    });
-    f.apply(Operation::Unsubscribe {
-        task: "p-unsub".into(),
-        prompt: "p-unsub".into(),
+    // Owner stops reg-a1 on Task A: reg-a2 stays live so Task A keeps its pending source_lost.
+    let Outcome::OwnerFollowEnded {
+        closed: a_closed, ..
+    } = f.apply(Operation::EndOwnerFollow {
         registration: "reg-a1".into(),
-    });
-    f.apply(Operation::Settle {
         room: "room".into(),
-        agent: "agent".into(),
-        prompt: "p-unsub".into(),
-        run: "run-unsub".into(),
-        has_answer: true,
-        cancelled: false,
-        now: 27,
-    });
+        owner: "owner".into(),
+    })
+    else {
+        panic!("expected OwnerFollowEnded");
+    };
+    assert!(!a_closed);
     let task_a_receipt_seq = f
         .inbox()
         .into_iter()
@@ -1018,7 +995,6 @@ fn v014_last_wait_stop_cross_task_peer_follow_does_not_expire_other_tasks_receip
     // Task A's pending source_lost receipt on peer-1.
     let Outcome::OwnerFollowEnded {
         task: task_b,
-        ended: b_ended,
         closed: b_closed,
     } = f.apply(Operation::EndOwnerFollow {
         registration: "reg-b1".into(),
@@ -1028,7 +1004,6 @@ fn v014_last_wait_stop_cross_task_peer_follow_does_not_expire_other_tasks_receip
     else {
         panic!("expected OwnerFollowEnded");
     };
-    assert!(b_ended, "Task B sole follow must report ended=true");
     assert!(b_closed, "Task B sole follow must close quietly");
     assert_eq!(task_b.state, ExecutionState::Done);
     assert_eq!(task_b.reason, CANCELLED_WAIT_REASON);
@@ -1170,501 +1145,4 @@ fn v014_last_wait_stop_placed_job_and_restart_while_cancelling() {
             }));
         }
     }
-}
-
-#[test]
-fn row_3029_partial_stop_watched_process_with_timer_starts_no_turn_and_keeps_timer_live() {
-    // A) Process exits first while sibling timer stays live: no turn, one work_cancelled notice,
-    //    wait stays open; stopping the timer afterwards closes the wait quietly.
-    {
-        let f = Fixture::new();
-        let proc = f.create("proc", "process", None, None);
-        f.apply(Operation::ProcessStarted {
-            id: proc.id.clone(),
-            pid: 4244,
-            now: 15,
-        });
-        let t1 = f.create("t1", "timer", Some(5_000_000), None);
-        f.wait_on(&["proc", "t1"]);
-
-        let Outcome::OwnerCancelled { wakes, notice } = f.apply(Operation::CancelOwnerWake {
-            id: proc.id.clone(),
-            room: "room".into(),
-            owner: "owner".into(),
-        }) else {
-            panic!("expected OwnerCancelled");
-        };
-        assert_eq!(wakes[0].state, "cancelling");
-        assert!(!notice);
-
-        let Outcome::Wakes(settled) = f.apply(Operation::ProcessExited {
-            id: proc.id.clone(),
-            exit_code: Some(143),
-            tail: String::new(),
-            now: 40,
-        }) else {
-            panic!("expected Wakes");
-        };
-        assert!(!owner_wait_closed(&settled[0]));
-        assert_eq!(f.wake("proc").state, "cancelled");
-        assert_eq!(f.wake("t1").state, "scheduled");
-        assert_eq!(f.task().state, ExecutionState::Waiting);
-        assert!(
-            f.inbox()
-                .iter()
-                .all(|e| !(e.kind == "source_lost" && e.state == "pending")),
-            "row 3029: partial process cancel must leave no pending source_lost: {:?}",
-            f.inbox()
-        );
-        assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
-        assert_eq!(
-            f.inbox()
-                .iter()
-                .filter(|e| e.kind == "work_cancelled" && e.source_id == "proc")
-                .count(),
-            1
-        );
-
-        let Outcome::OwnerCancelled {
-            wakes: last_wakes,
-            notice: last_notice,
-        } = f.apply(Operation::CancelOwnerWake {
-            id: t1.id.clone(),
-            room: "room".into(),
-            owner: "owner".into(),
-        })
-        else {
-            panic!("expected OwnerCancelled");
-        };
-        assert!(last_notice);
-        assert!(owner_wait_closed(&last_wakes[0]));
-        assert_eq!(f.task().state, ExecutionState::Done);
-        assert_eq!(f.task().reason, CANCELLED_WAIT_REASON);
-        assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
-    }
-
-    // B) Timer stopped while process is still cancelling, then process exits: closes quietly.
-    {
-        let f = Fixture::new();
-        let proc = f.create("proc", "process", None, None);
-        f.apply(Operation::ProcessStarted {
-            id: proc.id.clone(),
-            pid: 4245,
-            now: 15,
-        });
-        let t1 = f.create("t1", "timer", Some(5_000_000), None);
-        f.wait_on(&["proc", "t1"]);
-
-        f.apply(Operation::CancelOwnerWake {
-            id: proc.id.clone(),
-            room: "room".into(),
-            owner: "owner".into(),
-        });
-        let Outcome::OwnerCancelled {
-            wakes: t_wakes,
-            notice: t_notice,
-        } = f.apply(Operation::CancelOwnerWake {
-            id: t1.id.clone(),
-            room: "room".into(),
-            owner: "owner".into(),
-        })
-        else {
-            panic!("expected OwnerCancelled");
-        };
-        assert!(t_notice);
-        assert!(!owner_wait_closed(&t_wakes[0]));
-        assert_eq!(f.task().state, ExecutionState::Waiting);
-        assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
-
-        let Outcome::Wakes(settled) = f.apply(Operation::ProcessExited {
-            id: proc.id.clone(),
-            exit_code: Some(143),
-            tail: String::new(),
-            now: 50,
-        }) else {
-            panic!("expected Wakes");
-        };
-        assert!(owner_wait_closed(&settled[0]));
-        assert_eq!(f.task().state, ExecutionState::Done);
-        assert_eq!(f.task().reason, CANCELLED_WAIT_REASON);
-        assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
-        assert_eq!(
-            f.inbox()
-                .iter()
-                .filter(|e| e.kind == "work_cancelled" && e.source_id == "proc")
-                .count(),
-            1
-        );
-    }
-
-    // C) Process cannot be stopped (exit_code = None) while sibling timer stays live: still wakes.
-    {
-        let f = Fixture::new();
-        let proc = f.create("proc-stuck", "process", None, None);
-        f.apply(Operation::ProcessStarted {
-            id: proc.id.clone(),
-            pid: 4246,
-            now: 15,
-        });
-        f.create("t1", "timer", Some(5_000_000), None);
-        f.wait_on(&["proc-stuck", "t1"]);
-
-        f.apply(Operation::CancelOwnerWake {
-            id: proc.id.clone(),
-            room: "room".into(),
-            owner: "owner".into(),
-        });
-        f.apply(Operation::ProcessExited {
-            id: proc.id.clone(),
-            exit_code: None,
-            tail: "process_lost: could not be stopped".into(),
-            now: 40,
-        });
-        assert_eq!(f.wake("proc-stuck").state, "lost");
-        assert_eq!(f.task().state, ExecutionState::Waiting);
-        assert!(f.inbox().iter().any(|e| {
-            e.source_id == "proc-stuck"
-                && e.kind == "source_lost"
-                && e.state == "pending"
-                && e.payload["public_answer"]["process_lost"] == true
-        }));
-    }
-}
-
-#[test]
-fn row_3029_partial_stop_placed_job_with_timer_starts_no_turn_and_keeps_timer_live() {
-    let binding = LeasedProcessBinding {
-        worker_kernel_id: "worker-k".into(),
-        worker_machine_id: "worker-m".into(),
-        execution_lease_id: "lease-3029".into(),
-        leased_agent_id: "leased-agent".into(),
-        home_prompt_id: "p".into(),
-        worker_provider_run_id: "worker-run".into(),
-    };
-    for (end, expect_quiet) in [(WakeEnd::Failed, true), (WakeEnd::Lost, false)] {
-        let f = Fixture::new();
-        let wake: AgentWake = serde_json::from_value(serde_json::json!({
-            "id": "job-3029", "task_id": "p", "room_id": "room", "agent_id": "agent",
-            "registration_id": "completion-job-3029", "kind": "job", "label": "placed build",
-            "state": "running", "created_at_ms": 10, "verified_at_ms": 10,
-            "next_due_ms": null, "interval_ms": null, "command": ["cargo", "test"],
-            "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
-            "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null,
-            "last_sequence": null, "last_delivery": null, "last_delivered_at_ms": null,
-            "last_acknowledged_at_ms": null, "alerted_sequence": null
-        }))
-        .unwrap();
-        f.apply(Operation::CreateLeasedWake {
-            task: "p".into(),
-            prompt: "p".into(),
-            wake,
-            binding: binding.clone(),
-        });
-        f.create("t1", "timer", Some(5_000_000), None);
-        f.wait_on(&["job-3029", "t1"]);
-
-        f.apply(Operation::CancelOwnerWake {
-            id: "job-3029".into(),
-            room: "room".into(),
-            owner: "owner".into(),
-        });
-        assert_eq!(f.wake("job-3029").state, "cancelling");
-
-        let Outcome::Wakes(settled) = f.apply(Operation::WakeOccurred {
-            id: "job-3029".into(),
-            occurrence: "job-3029-end".into(),
-            kind: "job_finished".into(),
-            payload: serde_json::json!({"exit_code": 1}),
-            summary: Some("job ended".into()),
-            end: Some(end),
-            now: 50,
-        }) else {
-            panic!("expected Wakes");
-        };
-        assert!(!owner_wait_closed(&settled[0]));
-        assert_eq!(f.task().state, ExecutionState::Waiting);
-        assert_eq!(f.wake("t1").state, "scheduled");
-        if expect_quiet {
-            assert_eq!(f.wake("job-3029").state, "cancelled");
-            assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
-            assert_eq!(
-                f.inbox()
-                    .iter()
-                    .filter(|e| e.kind == "work_cancelled" && e.source_id == "job-3029")
-                    .count(),
-                1
-            );
-        } else {
-            assert_eq!(f.wake("job-3029").state, "lost");
-            assert!(f.inbox().iter().any(|e| {
-                e.source_id == "job-3029" && e.kind == "source_lost" && e.state == "pending"
-            }));
-        }
-    }
-}
-
-#[test]
-fn row_3029_partial_stop_peer_follows_starts_no_turn_and_subsequent_stop_closes_quietly() {
-    let f = Fixture::new();
-    for (id, source) in [("reg-1", "peer-1"), ("reg-2", "peer-2")] {
-        f.apply(Operation::Subscribe {
-            task: "p".into(),
-            prompt: "p".into(),
-            registration: Registration {
-                id: id.into(),
-                task_id: "p".into(),
-                source_id: source.into(),
-                obligation_id: None,
-                source_cursor: 0,
-                live: true,
-                peer: true,
-            },
-        });
-    }
-    f.apply(Operation::Yield {
-        task: "p".into(),
-        prompt: "p".into(),
-        registrations: vec!["reg-1".into(), "reg-2".into()],
-        cursor: 0,
-        deadline: Some(5_000_000),
-        reason: "wait on two peers".into(),
-        now: 20,
-    });
-    f.apply(Operation::Settle {
-        room: "room".into(),
-        agent: "agent".into(),
-        prompt: "p".into(),
-        run: "run".into(),
-        has_answer: true,
-        cancelled: false,
-        now: 25,
-    });
-
-    let Outcome::OwnerFollowEnded { ended, closed, .. } = f.apply(Operation::EndOwnerFollow {
-        registration: "reg-1".into(),
-        room: "room".into(),
-        owner: "owner".into(),
-    }) else {
-        panic!("expected OwnerFollowEnded");
-    };
-    assert!(ended);
-    assert!(!closed);
-    assert_eq!(f.task().state, ExecutionState::Waiting);
-    assert!(!f.store.agent_registration("reg-1").unwrap().unwrap().live);
-    assert!(f.store.agent_registration("reg-2").unwrap().unwrap().live);
-    assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
-    assert_eq!(
-        f.inbox()
-            .iter()
-            .filter(|e| e.kind == "work_cancelled" && e.source_id == "reg-1")
-            .count(),
-        1
-    );
-
-    // Repeat is a no-op.
-    let inbox_after_first = f.inbox();
-    let Outcome::OwnerFollowEnded {
-        ended: repeat_ended,
-        closed: repeat_closed,
-        ..
-    } = f.apply(Operation::EndOwnerFollow {
-        registration: "reg-1".into(),
-        room: "room".into(),
-        owner: "owner".into(),
-    })
-    else {
-        panic!("expected OwnerFollowEnded");
-    };
-    assert!(!repeat_ended);
-    assert!(!repeat_closed);
-    assert_eq!(f.inbox(), inbox_after_first);
-
-    // Stopping the second follow closes the wait quietly with zero turns.
-    let Outcome::OwnerFollowEnded {
-        task,
-        ended: second_ended,
-        closed: second_closed,
-    } = f.apply(Operation::EndOwnerFollow {
-        registration: "reg-2".into(),
-        room: "room".into(),
-        owner: "owner".into(),
-    })
-    else {
-        panic!("expected OwnerFollowEnded");
-    };
-    assert!(second_ended);
-    assert!(second_closed);
-    assert_eq!(task.state, ExecutionState::Done);
-    assert_eq!(task.reason, CANCELLED_WAIT_REASON);
-    assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
-    assert_eq!(
-        f.inbox()
-            .iter()
-            .filter(|e| e.kind == "work_cancelled" && e.source_id == "reg-2")
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn row_3029_partial_stop_timer_then_sibling_fires_and_settles_cleanly() {
-    let f = Fixture::new();
-    let t1 = f.create("t1", "timer", Some(5_000_000), None);
-    f.create("t2", "timer", Some(6_000_000), None);
-    f.wait_on(&["t1", "t2"]);
-
-    let Outcome::OwnerCancelled { notice, .. } = f.apply(Operation::CancelOwnerWake {
-        id: t1.id.clone(),
-        room: "room".into(),
-        owner: "owner".into(),
-    }) else {
-        panic!("expected OwnerCancelled");
-    };
-    assert!(notice);
-    assert_eq!(f.task().state, ExecutionState::Waiting);
-    assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
-
-    // Remaining timer fires and wakes the agent.
-    f.apply(Operation::FireWakes { now: 6_000_001 });
-    assert!(f.store.agent_has_unread_work("room", "agent").unwrap());
-    let fire = f
-        .inbox()
-        .into_iter()
-        .find(|e| e.source_id == "t2" && e.state == "pending")
-        .expect("t2 fire must be pending");
-    f.apply(Operation::Attempt {
-        room: "room".into(),
-        agent: "agent".into(),
-        sequence: fire.sequence,
-        prompt: "wake-turn".into(),
-        target: None,
-        run: Some("run2".into()),
-        work: None,
-        now: 6_000_002,
-        through: fire.sequence,
-    });
-    f.apply(Operation::Receipt {
-        room: "room".into(),
-        agent: "agent".into(),
-        sequence: fire.sequence,
-        state: "accepted".into(),
-        now: 6_000_003,
-    });
-    f.apply(Operation::Begin {
-        owner: "owner".into(),
-        room: "room".into(),
-        agent: "agent".into(),
-        prompt: "wake-turn".into(),
-        run: Some("run2".into()),
-        now: 6_000_003,
-    });
-    f.apply(Operation::Ack {
-        room: "room".into(),
-        agent: "agent".into(),
-        sequence: fire.sequence,
-        handled: true,
-        now: 6_000_004,
-        reader: None,
-    });
-    f.apply(Operation::Settle {
-        room: "room".into(),
-        agent: "agent".into(),
-        prompt: "wake-turn".into(),
-        run: "run2".into(),
-        has_answer: true,
-        cancelled: false,
-        now: 6_000_005,
-    });
-    let task = f.task();
-    assert_eq!(task.state, ExecutionState::Done);
-    assert!(task.wait.is_none());
-    assert!(
-        task.reason.is_empty() || task.reason == RESOLVED_WAIT_REASON,
-        "unexpected settled reason: {:?}",
-        task.reason
-    );
-}
-
-#[test]
-fn row3046_cancel_owner_wait_and_wake_return_typed_codes_without_sentence_matching() {
-    // 1) Timer fires right before owner cancel: CancelOwnerWait and CancelOwnerWake return
-    //    typed `wait_already_ended`, while the remaining timers on the task still cancel cleanly.
-    let f = Fixture::new();
-    let t1 = f.create("t-fast", "timer", Some(1_000), None);
-    let t2 = f.create("t-slow-b", "timer", Some(5_000_000), None);
-    let t3 = f.create("t-slow-c", "timer", Some(5_000_000), None);
-    f.wait_on(&[&t1.id, &t2.id, &t3.id]);
-    let started_at_ms = f.task().wait.unwrap().started_at_ms;
-
-    f.apply(Operation::FireWakes { now: 1_500 });
-    assert_eq!(f.wake(&t1.id).state, "fired");
-    let fire = f.inbox().remove(0);
-    // Simulate the fired timer waking the task back to Working before the owner's click lands.
-    f.apply(Operation::Attempt {
-        room: "room".into(),
-        agent: "agent".into(),
-        sequence: fire.sequence,
-        prompt: "wake-turn".into(),
-        target: None,
-        run: Some("run".into()),
-        now: 1_600,
-        work: Some("p".into()),
-        through: fire.sequence,
-    });
-    assert_eq!(f.task().state, ExecutionState::Working);
-
-    let wait_err = f
-        .store
-        .agent_lifecycle(Operation::CancelOwnerWait {
-            task: "p".into(),
-            room: "room".into(),
-            owner: "owner".into(),
-            started_at_ms,
-        })
-        .unwrap_err();
-    assert!(
-        matches!(&wait_err, crate::error::DaemonError::MachineRequest { code, .. } if code == "wait_already_ended"),
-        "expected typed wait_already_ended from CancelOwnerWait, got: {wait_err:?}"
-    );
-    let wake_err = f
-        .store
-        .agent_lifecycle(Operation::CancelOwnerWake {
-            id: t1.id.clone(),
-            room: "room".into(),
-            owner: "owner".into(),
-        })
-        .unwrap_err();
-    assert!(
-        matches!(&wake_err, crate::error::DaemonError::MachineRequest { code, .. } if code == "wait_already_ended"),
-        "expected typed wait_already_ended from CancelOwnerWake on fired wake, got: {wake_err:?}"
-    );
-    for id in [&t2.id, &t3.id] {
-        f.apply(Operation::CancelOwnerWake {
-            id: id.clone(),
-            room: "room".into(),
-            owner: "owner".into(),
-        });
-        assert_eq!(f.wake(id).state, "cancelled");
-    }
-
-    // 2) Task with other open work: CancelOwnerWait returns typed `wait_has_other_open_work`.
-    let f2 = Fixture::new();
-    f2.create("t1", "timer", Some(5_000_000), None);
-    f2.apply(Operation::RegisterObligation {
-        owner: "owner".into(),
-        room: "room".into(),
-        agent: "agent".into(),
-        prompt: "p".into(),
-        run: Some("run".into()),
-        id: "live-delegate".into(),
-        kind: "delegate".into(),
-        resource: Some("child-agent".into()),
-        now: 15,
-    });
-    f2.wait_on(&["t1"]);
-    let other_err = cancel(&f2, "owner").unwrap_err();
-    assert!(
-        matches!(&other_err, crate::error::DaemonError::MachineRequest { code, .. } if code == "wait_has_other_open_work"),
-        "expected typed wait_has_other_open_work, got: {other_err:?}"
-    );
 }

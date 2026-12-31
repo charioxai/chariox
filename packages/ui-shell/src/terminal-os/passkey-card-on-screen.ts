@@ -36,25 +36,3 @@ export const isInCard = (card: CardOnScreen, entry: InboxEntry): boolean => {
   const { interaction, roomId } = entry.card
   return card.requests.some(request => request.interactionId === interaction.id && request.sessionId === roomId && (request.origin === undefined || request.origin === entry.kernel.id))
 }
-
-const inboxQuestionSets = new Map<symbol, ReadonlySet<string>>()
-/** Entry keys of `needs_you` questions currently standing visible with their buttons in an open Inbox window (Row 2602). */
-export const inboxQuestionsOnScreen = createStore<ReadonlySet<string>>(new Set())
-
-function publishInboxQuestions(): void {
-  const combined = new Set<string>()
-  for (const keys of inboxQuestionSets.values()) for (const key of keys) combined.add(key)
-  inboxQuestionsOnScreen.update(previous =>
-    previous.size === combined.size && [...combined].every(key => previous.has(key)) ? previous : combined,
-  )
-}
-
-export function setInboxQuestionSet(token: symbol, keys: ReadonlySet<string>): void {
-  inboxQuestionSets.set(token, keys)
-  publishInboxQuestions()
-}
-
-export function clearInboxQuestionSet(token: symbol): void {
-  if (!inboxQuestionSets.delete(token)) return
-  publishInboxQuestions()
-}

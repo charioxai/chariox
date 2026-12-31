@@ -39,7 +39,7 @@ export const buttonStyles = `
 .terminal-os .ap-preview-actions .window-action:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .dialog-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: calc(var(--px) * 8); padding-top: calc(var(--px) * 8); }
 .terminal-os .dialog-actions-lead { margin-right: auto; }
-.terminal-os [data-interaction-detail] .dialog-actions { position: sticky; bottom: 0; z-index: var(--z-lifted); background: var(--paper); }
+.terminal-os [data-interaction-detail] .dialog-actions { position: sticky; bottom: 0; z-index: calc(var(--z-raised) * 2); background: var(--paper); }
 .terminal-os .ui-input, .terminal-os .ui-select, .terminal-os .ui-textarea { width: 100%; min-width: 0; }
 .terminal-os .ui-input.ui-input.ui-input, .terminal-os .ui-select.ui-select, .terminal-os .ui-textarea.ui-textarea { min-height: calc(var(--px) * 28); padding: calc(var(--px) * 4) calc(var(--px) * 8); border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: var(--density-radius); background: var(--paper); color: var(--ink); font: inherit; line-height: 1.43; }
 .terminal-os :is(.ui-input, .ui-textarea)::placeholder { color: var(--muted); }
@@ -57,9 +57,6 @@ dialog.ds-modal[data-phone-kbd-open="true"] .secret-key-paste.button-secondary.b
   .terminal-os .secret-key-field > .ui-input.ui-input.ui-input.secret-key-input { flex: 1 0 100%; min-height: var(--touch-target); height: var(--touch-target); }
   .terminal-os .secret-key-icon-btn { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os .secret-key-paste.button-secondary.button-secondary { min-height: var(--touch-target); height: var(--touch-target); min-width: calc(var(--px) * 84); padding-inline: var(--density-pad-inline); }
-  .terminal-os .button-inverted.button-inverted,
-  .terminal-os .button-danger.button-danger,
-  .terminal-os :is(.button-inverted, .button-danger).button-compact.button-compact { height: auto; min-height: var(--touch-target); }
 }
 .terminal-os .ui-input.ui-input.ui-input.ui-input-compact, .terminal-os .ui-select.ui-select.ui-select-compact { min-height: calc(var(--px) * 24); padding: calc(var(--px) * 2) calc(var(--px) * 7); }
 .terminal-os .ui-textarea.ui-textarea { min-height: calc(var(--px) * 68); resize: vertical; }
@@ -78,8 +75,7 @@ dialog.ds-modal[data-phone-kbd-open="true"] .secret-key-paste.button-secondary.b
 .terminal-os .settings-inline-add .work-editor-field { margin: 0; min-width: 0; }
 .terminal-os .settings-inline-add :is(input,button) { min-height: var(--touch-target); }
 .terminal-os .choice-row-chevron { width: calc(var(--px) * 12); height: calc(var(--px) * 12); flex: none; color: var(--muted); }
-.terminal-os .nav-row:disabled:not([data-setting-loading]) { opacity: .45; cursor: var(--cursor-default); }
-.terminal-os .nav-row[data-setting-loading]:disabled { cursor: var(--cursor-default); }
+.terminal-os .nav-row:disabled { opacity: .45; cursor: var(--cursor-default); }
 .terminal-os .menu-status-note { margin: 0; padding: calc(var(--px) * 6) calc(var(--px) * 8); color: var(--muted); }
 .terminal-os .mini-avatar { display: inline-grid; place-items: center; width: calc(var(--px) * 20); height: calc(var(--px) * 20); flex: none; border-radius: 50%; background: var(--accent-soft); color: var(--accent); }
 .terminal-os .room-setup-row-actions { grid-column: 3 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: calc(var(--px) * 8); min-width: 0; }

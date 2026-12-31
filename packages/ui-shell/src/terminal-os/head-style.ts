@@ -19,10 +19,7 @@ export function ensureHeadStyle(doc: Document | null | undefined, id: string, cs
   const sheet = doc.createElement("style")
   sheet.dataset.charioxSheet = id
   sheet.textContent = css
-  // Phone prompt overrides sit after phone-shell even if phone-prompt finishes preloading first.
-  const phonePrompt = id === "phone-shell" ? doc.head.querySelector('style[data-chariox-sheet="phone-prompt"]') : null
-  if (phonePrompt) phonePrompt.before(sheet)
-  else doc.head.append(sheet)
+  doc.head.append(sheet)
 }
 
 export function warmHeadStyle(id: string, css: string): void {

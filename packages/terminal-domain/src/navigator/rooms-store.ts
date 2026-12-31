@@ -37,8 +37,6 @@ export interface RoomSummary {
   readonly kernelId: KernelId
   readonly id: string
   readonly title: string
-  readonly alias?: string | null
-  readonly workspaceId?: string | null
   readonly projectId: string | null
   /** The busiest of its agents: error, then working, then finished-and-unseen, then idle. */
   readonly status: AgentStatus | "needs-input"
@@ -214,8 +212,6 @@ export function roomSummary(kernelId: KernelId, session: InventorySessionSource)
     pinnedAtMs: session.pinned_at_ms ?? undefined,
     createdAtMs: session.created_at_ms ?? 0,
     title: session.alias?.trim() || session.id,
-    ...(session.alias !== undefined ? { alias: session.alias } : {}),
-    ...(session.workspace_id !== undefined ? { workspaceId: session.workspace_id } : {}),
     projectId: session.project_id ?? null,
     ...(typeof session.pinned === "boolean" ? { pinned: session.pinned } : {}),
     status,

@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person's own voice on calls from their number (Settings -> Voice), off until they record it.
 import { memo, useEffect, useRef, useState } from "react"
-import { DictationRecorderError, type DictationRecorder, type DictationRecording, type OutlineKernel } from "@chariox/terminal-domain"
-import { dictationMessage } from "@chariox/terminal-domain/dictation"
+import { DictationRecorderError, dictationMessage, type DictationRecorder, type DictationRecording, type OutlineKernel } from "@chariox/terminal-domain"
 import { VoiceServiceError, type KernelVoice, type VoiceStatus } from "@chariox/terminal-domain/voice"
 
 import { Icon } from "./icon.js"

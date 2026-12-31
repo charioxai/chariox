@@ -384,7 +384,6 @@ fn apply(
     workflow_notifications::enroll_owner_in(tx, old, new)?;
     // A view the owner took away from an agent stays taken away.
     super::owner_view::enroll_owner_in(tx, old, new).map_err(sql)?;
-    super::assistant_default_clear::enroll_owner_in(tx, old, new).map_err(sql)?;
     let threads = super::messages::enroll_owner_in(tx, old, new, joined).map_err(sql)?;
     super::person_inbox::enroll_owner_in(tx, enrollment, &threads).map_err(sql)?;
     super::usage_alerts::enroll_owner_in(tx, old, new, &enrollment.owned_rooms).map_err(sql)?;

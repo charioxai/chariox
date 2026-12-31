@@ -38,8 +38,8 @@ const refusedForNow=(error:unknown):boolean=>error instanceof BrowserKernelReque
 const OTHER_PAGE="Another page opened, so what you typed was dropped. Type it again."
 export type BrowserPaintMode = "mirror" | "video" | "recovering" | "unavailable"
 // A navigation preview is native video by design until the mirror takes over; only a page the
-// mirror cannot show is a video fallback (exposed via DOM state attributes, never a visible plate).
-export const isVideoFallback=(mode:BrowserPaintMode|null,preview:boolean):boolean=>mode==="video"&&!preview
+// mirror cannot show is a fallback (r47 BBC: every navigation read "Video fallback" for ~5 s).
+export const paintNotice=(mode:BrowserPaintMode|null,preview:boolean):string|null=>mode==="video"&&!preview?"Video fallback":null
 /** kernels from 454 serve protected video; their errors recover in place. */
 export const browserVideoRecoveryMinimumProtocol = 454
 // A teardown step that never answers (a display attach still in flight, a close behind a stalled relay request)
@@ -529,7 +529,7 @@ export function startBrowserPage(options: {
       }
     }
     const regions = (options.client.localDaemonProtocolVersion ?? 0) >= pageRegionMinimumProtocolVersion ? new Mirror2RegionConsumer(options.binding,
-      (binding, canvas, presented, sinkFactory, beforeAck, sinkSlotSize) => adapters.display(options.client, binding, canvas, undefined, { presented, watched, sinkFactory, beforeAck, sinkSlotSize }),
+      (binding, canvas, presented, sinkFactory, beforeAck) => adapters.display(options.client, binding, canvas, undefined, { presented, watched, sinkFactory, beforeAck }),
       error => { if (active && current) diagnostic('mirror_region_still', error, { wire: 2 }) },
       // A mirror's last word can come after its replacement's first.
       moving => { movingMirrors += moving ? 1 : -1; options.onVideoMoving?.(movingMirrors > 0) }) : undefined
@@ -690,7 +690,7 @@ export function startBrowserPage(options: {
           if(packet.fallback){kernelFallback=true;if(!bgMode)mirrorSelection=undefined;settle(packet.fallback);return}
           if(!bgMode&&typeof packet.media_playing==='boolean')options.onMediaPlaying?.(packet.media_playing)
           present(packet)
-        },presented:present},{preserveFrameOnFailure:true,prefetch:!bgMode&&Boolean(options.prefetch&&!watched.value),retention,preattachedSubscription,liveCredits:()=>watched.value?Number.POSITIVE_INFINITY:1})
+        },presented:present},{preserveFrameOnFailure:true,retention,preattachedSubscription,liveCredits:()=>watched.value?Number.POSITIVE_INFINITY:1})
       own=attached
       attached.renderer.seenDocument=()=>seenDocument(attached.renderer)
       attached.renderer.typeAheadGate=()=>!!transition?.holdsClick||!!heldClicks?.pending
@@ -824,10 +824,8 @@ export function startBrowserPage(options: {
           backoff=options.mirrorRetryMs??250
           continue
         }
-        // Row 1905 / Row 3011: the kernel gave a hidden page's stream to another Tab, or refused background prewarm of an
-        // unloaded deferred tab (`deferred_tab_prefetch`): park while hidden or retry immediately if already watched, never video fallback.
-        const deferredPrefetch=ended.failure instanceof Error&&/\bdeferred_tab_prefetch\b/.test(ended.failure.message)
-        const givenAway=deferredPrefetch||!watched.value&&ended.failure instanceof Error&&/\bmirror_subscription_retired\b/.test(ended.failure.message)
+        // Row 1905: the kernel gave a hidden page's stream to another Tab: like one it gave back itself, it asks again when it is seen.
+        const givenAway=!watched.value&&ended.failure instanceof Error&&/\bmirror_subscription_retired\b/.test(ended.failure.message)
         if(givenAway||ended.failure instanceof Error&&ended.failure.message===UNWATCHED){parked=!!heldMirror;backoff=options.mirrorRetryMs??250;continue}
         if(parked){parked=false;if(typingWaiting)options.onError("Reconnecting… what you typed is kept and goes out when the page is back")}
         // The person's display changed size: the same page is subscribed again at the new layout, never through video.

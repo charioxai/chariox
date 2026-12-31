@@ -21,7 +21,7 @@ pub mod attachments;
 mod awaiting_rows;
 mod cancel_fence;
 pub mod context_delivery;
-pub(crate) mod hidden_context;
+mod hidden_context;
 pub mod live_reply;
 mod local_denial;
 pub mod permission;
@@ -55,8 +55,8 @@ pub use trust_dialog::{
 };
 
 use attachments::{
-    extract_claude_native_prompt_attachments, format_claude_native_attachment_prompt_suffix,
-    join_claude_context,
+    extract_claude_native_prompt_attachments, format_claude_attachment_context,
+    format_claude_native_attachment_prompt_suffix, join_claude_context,
 };
 use cancel_fence::{
     claude_stopped_turn, claude_turn_fenced, release_claude_cancelled_turn, StoppedTurn,
@@ -99,6 +99,7 @@ use transcript::{
     load_claude_transcript_cursor, remember_claude_transcript_path, save_claude_transcript_cursor,
 };
 
+const CLAUDE_ATTACHMENT_CONTEXT_BYTES: usize = 64 * 1024;
 const CLAUDE_TRANSCRIPT_STOP_DRAIN_MS: u64 = 300;
 pub const CLAUDE_TRANSCRIPT_STOP_DRAIN_MARKER_PREFIX: &str = "stop-draining:";
 const CLAUDE_WORKSPACE_TRUST_DENIED: &str =
@@ -199,19 +200,6 @@ pub struct ClaudeNativeProcessOutcome {
     pub rejected_prompts: Vec<crate::session::PromptQueueItem>,
 }
 
-/// Request to prepare live native handover context while reserving `reserved_bytes`
-/// for mandatory path-only attachment references appended after the handover.
-pub struct NativeContextRequest<'a> {
-    pub session_id: &'a str,
-    pub agent_id: &'a str,
-    pub run_id: &'a str,
-    pub prompt_id: &'a str,
-    pub steering: bool,
-    pub base: String,
-    pub handoff_room: Option<usize>,
-    pub reserved_bytes: usize,
-}
-
 /// Kernel-owned conversation policy for native-origin turns. The bridge only
 /// wires its hidden hook context and acknowledgement into that shared policy.
 pub trait NativePromptHandoffPolicy: Send + Sync {
@@ -229,25 +217,6 @@ pub trait NativePromptHandoffPolicy: Send + Sync {
         base: String,
         handoff_room: Option<usize>,
     ) -> Result<String, DaemonError>;
-
-    fn prepare_context_with_reserve(
-        &self,
-        request: NativeContextRequest<'_>,
-    ) -> Result<String, DaemonError> {
-        self.prepare_context(
-            request.session_id,
-            request.agent_id,
-            request.run_id,
-            request.prompt_id,
-            request.steering,
-            request.base,
-            request.handoff_room,
-        )
-    }
-
-    fn scrub_context(&self, _session_id: &str, context: String) -> Result<String, DaemonError> {
-        Ok(context)
-    }
     fn protect_inputs(
         &self,
         session_id: &str,
@@ -382,17 +351,6 @@ pub fn claude_native_prompt_is_internal_control(prompt: &str) -> bool {
         .user_prompt_is_internal_control(prompt)
 }
 
-fn claude_native_hook_prompt_is_internal_control(event: &Value, prompt: &str) -> bool {
-    match crate::provider::claude_user_turn_origin(event) {
-        crate::provider::ClaudeUserTurnOrigin::Person => false,
-        crate::provider::ClaudeUserTurnOrigin::TaskNotification => true,
-        crate::provider::ClaudeUserTurnOrigin::Unknown => {
-            event.get("notification_context").and_then(Value::as_bool) == Some(true)
-                || claude_native_prompt_is_internal_control(prompt)
-        }
-    }
-}
-
 fn claude_headless_dispatch_matches_prompt(
     context_file: &str,
     dispatch_prompt_id: &str,
@@ -429,8 +387,7 @@ pub fn acknowledge_claude_headless_dispatch_from_hook_events(
         else {
             continue;
         };
-        if crate::provider::claude_user_turn_origin(&event)
-            != crate::provider::ClaudeUserTurnOrigin::TaskNotification
+        if !claude_native_prompt_is_internal_control(observed_prompt)
             && claude_headless_dispatch_matches_prompt(
                 context_file,
                 dispatch_prompt_id,
@@ -650,13 +607,6 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
             app,
             prompt_handoff: None,
             before_prompt_write: None,
-        }
-    }
-
-    fn scrub_context(&self, session_id: &str, text: String) -> Result<String, DaemonError> {
-        match self.prompt_handoff {
-            Some(policy) => policy.scrub_context(session_id, text),
-            None => Ok(text),
         }
     }
 
@@ -882,29 +832,38 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                 else {
                     continue;
                 };
+                // Claude emits this synthetic UserPromptSubmit hook when its
+                // process is interrupted. It is provider control state, not a
+                // user prompt, and must never create a zero-duration turn.
+                if claude_native_prompt_is_internal_control(prompt) {
+                    if let Some(request_id) =
+                        event.get("hook_context_request_id").and_then(Value::as_str)
+                    {
+                        write_claude_hook_context_response(context_file, request_id, "")?;
+                    }
+                    continue;
+                }
                 let active_prompt = self
                     .app
                     .prompt_owner_active_prompt_for_agent(session_id, &agent_id)?;
                 let marker = claude_native_marker(context_file);
-                let dispatch_prompt_id = marker
-                    .as_deref()
-                    .and_then(claude_native_dispatch_prompt_id)
-                    .map(str::to_string);
-                if let Some(dispatch_prompt_id) = dispatch_prompt_id.as_deref() {
+                if let Some(dispatch_prompt_id) =
+                    marker.as_deref().and_then(claude_native_dispatch_prompt_id)
+                {
                     // Idle submissions acknowledge through UserPromptSubmit.
                     // A busy Claude run records steering as a native queue
                     // enqueue instead, but some versions also emit this hook;
                     // only accept that steering hook when its prompt matches
-                    // the exact text Chariox injected. Check managed dispatch
-                    // before internal-control filtering so a person who submits
-                    // `<task-notification>...` through Chariox keeps their prompt.
-                    let matches_managed_dispatch = crate::provider::claude_user_turn_origin(&event)
-                        != crate::provider::ClaudeUserTurnOrigin::TaskNotification
-                        && claude_headless_dispatch_matches_prompt(
-                            context_file,
-                            dispatch_prompt_id,
-                            prompt,
-                        );
+                    // the exact text Chariox injected. Consume mismatched/stale
+                    // hook events while a Chariox prompt is active, and also
+                    // consume an exact late acknowledgement after cancellation
+                    // so it cannot resurrect the cancelled managed turn as an
+                    // external prompt.
+                    let matches_managed_dispatch = claude_headless_dispatch_matches_prompt(
+                        context_file,
+                        dispatch_prompt_id,
+                        prompt,
+                    );
                     if matches_managed_dispatch {
                         // The official hook waits for this turn's response even
                         // when a managed dispatch already staged hidden context.
@@ -918,8 +877,9 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                             {
                                 continue;
                             }
-                            let prepared = self.prepare_managed_base_context(
+                            let base = self.managed_base_context(
                                 session_id,
+                                context_file,
                                 provider_run,
                                 &ClaudeNativePromptInjection {
                                     id: &inputs.prompt_id,
@@ -932,29 +892,17 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                             )?;
                             let base = crate::provider::fit_claude_native_hidden_context(
                                 provider_run_id,
-                                join_claude_context([
-                                    prepared.mandatory_base(),
-                                    inputs.skill_context,
-                                ]),
+                                join_claude_context([base, inputs.skill_context]),
                             )?;
-                            let reserved_bytes = prepared
-                                .path_only_reserved(context_file, &|text| {
-                                    policy.scrub_context(session_id, text)
-                                })?;
-                            let mandatory =
-                                policy.prepare_context_with_reserve(NativeContextRequest {
-                                    session_id,
-                                    agent_id: &agent_id,
-                                    run_id: provider_run_id,
-                                    prompt_id: dispatch_prompt_id,
-                                    steering: inputs.prompt_id != inputs.origin_prompt_id,
-                                    base,
-                                    handoff_room: inputs.handoff_room,
-                                    reserved_bytes,
-                                })?;
-                            prepared.finish(provider_run_id, mandatory, context_file, &|text| {
-                                policy.scrub_context(session_id, text)
-                            })?
+                            policy.prepare_context(
+                                session_id,
+                                &agent_id,
+                                provider_run_id,
+                                dispatch_prompt_id,
+                                inputs.prompt_id != inputs.origin_prompt_id,
+                                base,
+                                inputs.handoff_room,
+                            )?
                         } else {
                             fs::read_to_string(context_file).map_err(|error| {
                                 DaemonError::ProviderProtocol {
@@ -1027,21 +975,9 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                         )?;
                         continue;
                     }
-                }
-                // Claude emits a synthetic UserPromptSubmit hook for interrupts and
-                // background task notifications. Respect explicit origin fields so a
-                // person who types `<task-notification>` keeps their own words, while
-                // provider-originated notifications never create a person turn.
-                if claude_native_hook_prompt_is_internal_control(&event, prompt) {
-                    if let Some(request_id) =
-                        event.get("hook_context_request_id").and_then(Value::as_str)
-                    {
-                        write_claude_hook_context_response(context_file, request_id, "")?;
+                    if active_prompt.is_some() {
+                        continue;
                     }
-                    continue;
-                }
-                if dispatch_prompt_id.is_some() && active_prompt.is_some() {
-                    continue;
                 }
                 let hook_request_id = event.get("hook_context_request_id").and_then(Value::as_str);
                 let hook_context = if hook_request_id.is_some() {
@@ -2809,30 +2745,24 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
         {
             return Ok(());
         }
-        let prepared = self.prepare_managed_base_context(session_id, provider_run, prompt)?;
-        let mandatory_base = self.scrub_context(session_id, prepared.mandatory_base())?;
-        let path_only = prepared
-            .path_only_context(context_file, &|text| self.scrub_context(session_id, text))?;
-        let hidden_context = crate::provider::fit_claude_native_hidden_context(
-            provider_run_id,
-            join_claude_context([mandatory_base.clone(), path_only]),
-        )
-        .map_err(|error| {
-            if matches!(
-                &error,
-                DaemonError::ProviderProtocol {
-                    operation: "claude_hidden_context_size",
-                    ..
+        let hidden_context = self
+            .managed_base_context(session_id, context_file, provider_run, prompt)
+            .map_err(|error| {
+                if matches!(
+                    &error,
+                    DaemonError::ProviderProtocol {
+                        operation: "claude_hidden_context_size",
+                        ..
+                    }
+                ) && !(prompt.context_handoff)(usize::MAX).is_empty()
+                {
+                    crate::provider::switch_turn::too_large(
+                        "the required instructions and attachments together with the handoff brief",
+                    )
+                } else {
+                    error
                 }
-            ) && !(prompt.context_handoff)(usize::MAX).is_empty()
-            {
-                crate::provider::switch_turn::too_large(
-                    "the required instructions and attachments together with the handoff brief",
-                )
-            } else {
-                error
-            }
-        })?;
+            })?;
         // MP-08 / MP-10 / MP-11: native PTY runs use the same validated
         // skill adapter as structured runs. Only its visible /name enters the
         // PTY; instruction bodies remain in UserPromptSubmit additionalContext.
@@ -2860,11 +2790,10 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
         let (handoff_text, handoff_room) = handoff.map_or((String::new(), None), |handoff| {
             (handoff.text, Some(handoff.room))
         });
-        let mandatory = join_claude_context([mandatory_base, skill_context.clone(), handoff_text]);
-        let hidden_context =
-            prepared.finish(provider_run_id, mandatory, context_file, &|text| {
-                self.scrub_context(session_id, text)
-            })?;
+        let hidden_context = crate::provider::fit_claude_native_hidden_context(
+            provider_run_id,
+            join_claude_context([envelope.hidden_system_context, handoff_text]),
+        )?;
         if provider_run
             .pty_env()
             .get("CHARIOX_CLAUDE_NATIVE_CONTEXT_RECEIPTS")

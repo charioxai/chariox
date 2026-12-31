@@ -229,6 +229,7 @@ impl DurableKernelStateStore {
     /// Protocol 367: the owner's installations without deployment copies,
     /// which belong to their deployment. The page query excludes them, so
     /// only the last page is short.
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     pub fn list_app_installations_without_copies(
         &self,
         owner_id: &str,
@@ -272,35 +273,6 @@ impl DurableKernelStateStore {
             installations,
             next_cursor,
         })
-    }
-
-    /// Reads one installation of `owner_id` only when it is not a workflow deployment copy.
-    /// Returns `Ok(None)` if it does not exist, belongs to another owner, or is a deployment copy.
-    pub fn get_app_installation_without_copies(
-        &self,
-        owner_id: &str,
-        installation_id: &str,
-    ) -> Result<Option<Installation>, AppRegistryError> {
-        validate_owner(owner_id)?;
-        let mut connection =
-            self.lock_connection("durable_state.get_app_installation_without_copies")?;
-        let is_copy: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM app_installation_deployments
-                 WHERE owner_id=?1 AND installation_id=?2)",
-                rusqlite::params![owner_id, installation_id],
-                |row| row.get(0),
-            )
-            .map_err(InstallationError::from)?;
-        if is_copy {
-            return Ok(None);
-        }
-        let registry = InstallationRegistry::new(&mut connection);
-        match owned_installation(&registry, owner_id, installation_id) {
-            Ok(installation) => Ok(Some(installation)),
-            Err(InstallationError::NotFound) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
     }
 
     pub fn app_installation_journal(

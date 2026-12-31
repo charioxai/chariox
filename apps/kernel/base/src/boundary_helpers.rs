@@ -295,7 +295,6 @@ fn picture_media_type(header: &[u8]) -> Option<&'static str> {
 pub mod prompt_attachment_materialization {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use base64::Engine as _;
 
@@ -304,317 +303,60 @@ pub mod prompt_attachment_materialization {
 
     pub const INLINE_PROMPT_ATTACHMENT_DIR: &str = "chariox-terminal-prompt-attachments";
 
-    static NEXT_STAGED_ATTACHMENT_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    const MAX_ATTACHMENT_DISK_FILENAME_BYTES: usize = 120;
-    const MAX_ATTACHMENT_EXTENSION_BYTES: usize = 16;
-
-    pub fn decode_inline_base64(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {
-        if raw.bytes().any(|b| b.is_ascii_whitespace()) {
-            let compact: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-            base64::engine::general_purpose::STANDARD.decode(compact)
-        } else {
-            base64::engine::general_purpose::STANDARD.decode(raw)
-        }
-    }
-
-    fn attachment_display_label(attachment: &PromptAttachment, index: usize) -> String {
-        attachment
-            .filename()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                let url = attachment.url().trim();
-                (!url.is_empty() && !url.to_ascii_lowercase().starts_with("data:"))
-                    .then(|| url.to_owned())
-            })
-            .unwrap_or_else(|| format!("attachment-{}", index + 1))
-    }
-
-    pub fn validate_inline_prompt_attachments(
-        attachments: &[PromptAttachment],
-    ) -> Result<(), String> {
-        for (index, attachment) in attachments.iter().enumerate() {
-            if crate::prompt_notes::is_note(attachment) {
-                continue;
-            }
-            if let Some(raw) = attachment.contents_base64() {
-                if decode_inline_base64(raw).is_err() {
-                    let label = attachment_display_label(attachment, index);
-                    return Err(format!(
-                        "Attachment '{label}' has unreadable base64 contents."
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn materialize_inline_prompt_attachments(
         session_id: &str,
         agent_id: &str,
         attachments: Vec<PromptAttachment>,
     ) -> Result<Vec<PromptAttachment>, DaemonError> {
-        let upload_cache_root = crate::provider::prompt_attachments::prompt_upload_cache_root();
-        materialize_prompt_attachments_with_upload_cache_root(
-            session_id,
-            agent_id,
-            attachments,
-            upload_cache_root.as_deref(),
-        )
-    }
-
-    /// Materializes inline attachments while skipping any whose stored `contents_base64`
-    /// cannot be decoded, returning plain notice lines for skipped items so inbox delivery
-    /// never blocks behind an unreadable attachment. Disk I/O errors still return `Err`.
-    pub fn materialize_inline_prompt_attachments_lossy(
-        session_id: &str,
-        agent_id: &str,
-        attachments: Vec<PromptAttachment>,
-    ) -> Result<(Vec<PromptAttachment>, Vec<String>), DaemonError> {
-        let upload_cache_root = crate::provider::prompt_attachments::prompt_upload_cache_root();
-        let mut prepared = Vec::with_capacity(attachments.len());
-        let mut unreadable_notes = Vec::new();
-        for (index, attachment) in attachments.into_iter().enumerate() {
-            if crate::prompt_notes::is_note(&attachment) {
-                prepared.push((index, attachment, None));
-                continue;
-            }
-            if let Some(raw) = attachment.contents_base64() {
-                match decode_inline_base64(raw) {
-                    Ok(bytes) => prepared.push((index, attachment, Some(bytes))),
-                    Err(_) => {
-                        let label = attachment_display_label(&attachment, index);
-                        unreadable_notes.push(format!(
-                            "Attachment '{label}' could not be read because its base64 contents are invalid."
-                        ));
-                    }
-                }
-            } else {
-                prepared.push((index, attachment, None));
-            }
-        }
-        let mut materialized = Vec::with_capacity(prepared.len());
-        for (index, attachment, decoded) in prepared {
-            if let Some(bytes) = decoded {
-                materialized.push(write_materialized_inline_attachment(
-                    session_id,
-                    agent_id,
-                    index,
-                    &attachment,
-                    &bytes,
-                )?);
-            } else if let Some(cache_root) = upload_cache_root.as_deref() {
-                match stage_uploaded_prompt_attachment_from_root(
-                    session_id,
-                    agent_id,
-                    index,
-                    &attachment,
-                    cache_root,
-                ) {
-                    Ok(Some(staged)) => materialized.push(staged),
-                    Ok(None) => materialized.push(attachment),
-                    Err(DaemonError::LocalTransport {
-                        operation: "stage uploaded prompt attachment",
-                        message,
-                    }) if message.contains("symlink") => {
-                        let label = attachment_display_label(&attachment, index);
-                        unreadable_notes.push(format!(
-                            "Attachment '{label}' could not be read because symlinked uploads are not permitted."
-                        ));
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
-                materialized.push(attachment);
-            }
-        }
-        Ok((materialized, unreadable_notes))
-    }
-
-    pub fn materialize_prompt_attachments_with_upload_cache_root(
-        session_id: &str,
-        agent_id: &str,
-        attachments: Vec<PromptAttachment>,
-        upload_cache_root: Option<&Path>,
-    ) -> Result<Vec<PromptAttachment>, DaemonError> {
-        // Decode every inline attachment before writing any files so a bad base64
-        // payload fails cleanly without writing sibling files to disk.
-        let mut prepared = Vec::with_capacity(attachments.len());
-        for (index, attachment) in attachments.into_iter().enumerate() {
-            if crate::prompt_notes::is_note(&attachment) {
-                prepared.push((index, attachment, None));
-                continue;
-            }
-            let decoded = match attachment.contents_base64() {
-                Some(raw) => Some(decode_inline_base64(raw).map_err(|error| {
-                    let label = attachment_display_label(&attachment, index);
-                    DaemonError::LocalTransport {
-                        operation: "decode inline prompt attachment",
-                        message: format!(
-                            "Attachment '{label}' has unreadable base64 contents: {error}"
-                        ),
-                    }
-                })?),
-                None => None,
-            };
-            prepared.push((index, attachment, decoded));
-        }
-        prepared
+        attachments
             .into_iter()
-            .map(|(index, attachment, decoded)| {
+            .enumerate()
+            .map(|(index, attachment)| {
                 if crate::prompt_notes::is_note(&attachment) {
                     return Ok(attachment);
                 }
-                if let Some(bytes) = decoded {
-                    return write_materialized_inline_attachment(
-                        session_id,
-                        agent_id,
-                        index,
-                        &attachment,
-                        &bytes,
-                    );
-                }
-                if let Some(cache_root) = upload_cache_root {
-                    if let Some(staged) = stage_uploaded_prompt_attachment_from_root(
-                        session_id,
-                        agent_id,
-                        index,
-                        &attachment,
-                        cache_root,
-                    )? {
-                        return Ok(staged);
-                    }
-                }
-                Ok(attachment)
+                let Some(contents_base64) = attachment.contents_base64() else {
+                    return Ok(attachment);
+                };
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(contents_base64)
+                    .map_err(|error| DaemonError::LocalTransport {
+                        operation: "decode inline prompt attachment",
+                        message: error.to_string(),
+                    })?;
+                let filename = attachment
+                    .filename()
+                    .map(sanitize_attachment_filename)
+                    .unwrap_or_else(|| format!("attachment-{index}"));
+                let root = ensure_inline_prompt_attachment_root(session_id, agent_id).map_err(
+                    |error| DaemonError::LocalTransport {
+                        operation: "create inline prompt attachment directory",
+                        message: error.to_string(),
+                    },
+                )?;
+                let path = root.join(format!(
+                    "{}-{}-{}",
+                    crate::session::unix_epoch_ms(),
+                    index,
+                    filename
+                ));
+                fs::write(&path, bytes).map_err(|error| DaemonError::LocalTransport {
+                    operation: "write inline prompt attachment",
+                    message: error.to_string(),
+                })?;
+                Ok(PromptAttachment::new(
+                    format!("file://{}", path.display()),
+                    attachment.mime().to_string(),
+                    Some(filename),
+                ))
             })
             .collect()
     }
 
-    fn unwritable_attachment_dir_error(error: std::io::Error) -> DaemonError {
-        DaemonError::LocalTransport {
-            operation: "create inline prompt attachment directory",
-            message: format!(
-                "Could not store your attached file in the durable attachment folder ({error}); your message was not sent."
-            ),
-        }
-    }
-
-    fn write_materialized_inline_attachment(
-        session_id: &str,
-        agent_id: &str,
-        index: usize,
-        attachment: &PromptAttachment,
-        bytes: &[u8],
-    ) -> Result<PromptAttachment, DaemonError> {
-        let display_filename = attachment
-            .filename()
-            .and_then(preserved_attachment_filename)
-            .unwrap_or_else(|| format!("attachment-{index}"));
-        let disk_filename = sanitize_attachment_filename(&display_filename);
-        let root = ensure_inline_prompt_attachment_root(session_id, agent_id)
-            .map_err(unwritable_attachment_dir_error)?;
-        let seq = NEXT_STAGED_ATTACHMENT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = root.join(format!(
-            "{}-{}-{}",
-            crate::session::unix_epoch_ms(),
-            seq,
-            disk_filename
-        ));
-        fs::write(&path, bytes).map_err(|error| DaemonError::LocalTransport {
-            operation: "write inline prompt attachment",
-            message: format!(
-                "Could not write your attached file in the durable attachment folder ({error}); your message was not sent."
-            ),
-        })?;
-        Ok(PromptAttachment::new(
-            format!("file://{}", path.display()),
-            attachment.mime().to_string(),
-            Some(display_filename),
-        ))
-    }
-
-    fn stage_uploaded_prompt_attachment_from_root(
-        session_id: &str,
-        agent_id: &str,
-        index: usize,
-        attachment: &PromptAttachment,
-        upload_cache_root: &Path,
-    ) -> Result<Option<PromptAttachment>, DaemonError> {
-        let Some(local_path) =
-            crate::provider::prompt_attachments::resolve_local_attachment_path(attachment.url())
-        else {
-            return Ok(None);
-        };
-        let Ok(canonical_cache_root) = fs::canonicalize(upload_cache_root) else {
-            return Ok(None);
-        };
-        if !canonical_cache_root.is_dir() {
-            return Ok(None);
-        }
-        let source = Path::new(&local_path);
-        let Ok(source_meta) = fs::symlink_metadata(source) else {
-            return Ok(None);
-        };
-        if source_meta.file_type().is_symlink() {
-            if source.starts_with(upload_cache_root) || source.starts_with(&canonical_cache_root) {
-                return Err(DaemonError::LocalTransport {
-                    operation: "stage uploaded prompt attachment",
-                    message: "symlinked uploaded prompt attachments are not permitted".to_string(),
-                });
-            }
-            return Ok(None);
-        }
-        if !source_meta.is_file() {
-            return Ok(None);
-        }
-        let Ok(canonical_source) = fs::canonicalize(source) else {
-            return Ok(None);
-        };
-        if !canonical_source.starts_with(&canonical_cache_root)
-            || canonical_source == canonical_cache_root
-            || !canonical_source.is_file()
-        {
-            return Ok(None);
-        }
-        let display_filename = attachment
-            .filename()
-            .or_else(|| canonical_source.file_name().and_then(|name| name.to_str()))
-            .and_then(preserved_attachment_filename)
-            .unwrap_or_else(|| format!("attachment-{index}"));
-        let disk_filename = sanitize_attachment_filename(&display_filename);
-        let root = ensure_inline_prompt_attachment_root(session_id, agent_id)
-            .map_err(unwritable_attachment_dir_error)?;
-        let seq = NEXT_STAGED_ATTACHMENT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dest = root.join(format!(
-            "{}-{}-{}",
-            crate::session::unix_epoch_ms(),
-            seq,
-            disk_filename
-        ));
-        if fs::hard_link(&canonical_source, &dest).is_err() {
-            fs::copy(&canonical_source, &dest).map_err(|error| DaemonError::LocalTransport {
-                operation: "stage uploaded prompt attachment",
-                message: format!(
-                    "Could not copy your attached file into the durable attachment folder ({error}); your message was not sent."
-                ),
-            })?;
-        }
-        Ok(Some(PromptAttachment::new(
-            format!("file://{}", dest.display()),
-            attachment.mime().to_string(),
-            Some(display_filename),
-        )))
-    }
-
-    /// Durable parent folder for materialized prompt attachments, directly inside the kernel home.
-    pub fn inline_prompt_attachment_base() -> PathBuf {
-        crate::config::default_config_dir().join(INLINE_PROMPT_ATTACHMENT_DIR)
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     pub fn inline_prompt_attachment_root(session_id: &str, agent_id: &str) -> PathBuf {
-        inline_prompt_attachment_base()
+        std::env::temp_dir()
+            .join(INLINE_PROMPT_ATTACHMENT_DIR)
             .join(sanitize_path_component(session_id))
             .join(sanitize_path_component(agent_id))
     }
@@ -623,33 +365,13 @@ pub mod prompt_attachment_materialization {
         session_id: &str,
         agent_id: &str,
     ) -> std::io::Result<PathBuf> {
-        let base = inline_prompt_attachment_base();
+        let base = std::env::temp_dir().join(INLINE_PROMPT_ATTACHMENT_DIR);
         let session = base.join(sanitize_path_component(session_id));
         let agent = session.join(sanitize_path_component(agent_id));
         for path in [&base, &session, &agent] {
-            if let Ok(meta) = fs::symlink_metadata(path) {
-                if meta.file_type().is_symlink() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "prompt attachment directory '{}' must not be a symlink",
-                            path.display()
-                        ),
-                    ));
-                }
-            }
             crate::agent_temp::ensure_private_directory(path)?;
         }
         Ok(agent)
-    }
-
-    fn preserved_attachment_filename(value: &str) -> Option<String> {
-        let name = Path::new(value)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::trim)
-            .filter(|name| !name.is_empty())?;
-        Some(name.to_string())
     }
 
     fn sanitize_attachment_filename(value: &str) -> String {
@@ -657,34 +379,7 @@ pub mod prompt_attachment_materialization {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("attachment");
-        let sanitized = sanitize_path_component(file_name);
-        truncate_ascii_filename(&sanitized, MAX_ATTACHMENT_DISK_FILENAME_BYTES)
-    }
-
-    fn truncate_ascii_filename(name: &str, max_bytes: usize) -> String {
-        if name.len() <= max_bytes {
-            return name.to_string();
-        }
-        let ext = name
-            .rsplit_once('.')
-            .filter(|(stem, ext)| {
-                !stem.is_empty() && !ext.is_empty() && ext.len() < MAX_ATTACHMENT_EXTENSION_BYTES
-            })
-            .map(|(_, ext)| format!(".{ext}"));
-        let stem_budget = match &ext {
-            Some(ext) => max_bytes.saturating_sub(ext.len()).max(1),
-            None => max_bytes.max(1),
-        };
-        let stem_source = match &ext {
-            Some(ext) => name.strip_suffix(ext.as_str()).unwrap_or(name),
-            None => name,
-        };
-        let cut = stem_source[..stem_source.len().min(stem_budget)].trim_end_matches(['.', '-']);
-        let stem = if cut.is_empty() { "attachment" } else { cut };
-        match ext {
-            Some(ext) => format!("{stem}{ext}"),
-            None => stem.to_string(),
-        }
+        sanitize_path_component(file_name)
     }
 
     fn sanitize_path_component(value: &str) -> String {

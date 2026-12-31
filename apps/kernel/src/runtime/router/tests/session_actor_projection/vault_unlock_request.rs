@@ -238,7 +238,6 @@ impl Fixture {
                 interaction_id: prompt.to_owned(),
                 choice_id: choice.into(),
                 custom_reply: reply.map(str::to_owned),
-                username: None,
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,
@@ -1013,7 +1012,6 @@ async fn a_member_cannot_answer_the_passphrase_change_prompt() {
             interaction_id: prompt,
             choice_id: "cancel".into(),
             custom_reply: None,
-            username: None,
             passkey: None,
             passkey_remember_minutes: None,
             files: None,
@@ -1530,7 +1528,6 @@ fn owner_vault_response_is_withheld_from_every_model_bound_projection() {
         result: crate::local::OwnerVaultResult::Revealed {
             id: "entry".into(),
             value: VaultPassphrase::new(SENTINEL),
-            username: None,
         },
     };
     let mut wire = serde_json::to_value(response).unwrap();

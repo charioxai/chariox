@@ -382,8 +382,6 @@ struct HandoffTurn {
     external_turn_id: Option<String>,
     timestamp_ms: u64,
     user_prompt: String,
-    user_prompt_text: Option<String>,
-    user_prompt_attachments: Vec<String>,
     /// One entry per answer item: a streamed item's deltas, or a whole block.
     assistant_outputs: Vec<String>,
     /// Non-external (Chariox-owned) answer items in this turn, used to suppress
@@ -404,28 +402,6 @@ struct HandoffTurn {
 }
 
 impl HandoffTurn {
-    /// Merge prompt text and attachment references for a turn (including repeated sightings of the
-    /// same external turn): new text replaces old text, new attachments replace old attachments,
-    /// and whichever part a later sighting omits stays intact.
-    fn merge_user_prompt(&mut self, text: Option<String>, attachments: Vec<String>) {
-        if text.is_some() {
-            self.user_prompt_text = text;
-        }
-        if !attachments.is_empty() {
-            self.user_prompt_attachments = attachments;
-        }
-        let mut parts = Vec::with_capacity(
-            usize::from(self.user_prompt_text.is_some()) + self.user_prompt_attachments.len(),
-        );
-        if let Some(ref prompt_text) = self.user_prompt_text {
-            parts.push(prompt_text.as_str());
-        }
-        for attachment in &self.user_prompt_attachments {
-            parts.push(attachment.as_str());
-        }
-        self.user_prompt = parts.join("\n");
-    }
-
     /// Deltas of one streamed item join as written; separate items, or text
     /// on either side of a tool call, start a new line.
     fn push_output(&mut self, event: &HistoryEvent, content: &str) {
@@ -580,33 +556,7 @@ fn collect_turns(sorted: &[HistoryEvent], leading_partial: bool) -> Vec<HandoffT
         }
         match event.kind {
             HistoryEventKind::UserPrompt => {
-                let text = non_empty_content(event);
-                let attachments: Vec<crate::history::SessionHistoryPromptAttachment> = event
-                    .metadata
-                    .get("attachments")
-                    .cloned()
-                    .and_then(|value| serde_json::from_value(value).ok())
-                    .unwrap_or_default();
-                let mut attachment_refs = Vec::new();
-                for attachment in &attachments {
-                    if attachment.mime == crate::prompt_notes::NOTE_ATTACHMENT_MIME {
-                        continue;
-                    }
-                    let local_path =
-                        crate::provider::prompt_attachments::resolve_local_attachment_path(
-                            &attachment.url,
-                        );
-                    let location = local_path.as_deref().unwrap_or(&attachment.url);
-                    attachment_refs.push(
-                        crate::provider::prompt_attachments::format_file_attachment_reference_parts(
-                            attachment.filename.as_deref(),
-                            &attachment.mime,
-                            attachment.size_bytes,
-                            location,
-                        ),
-                    );
-                }
-                if text.is_some() || !attachment_refs.is_empty() {
+                if let Some(content) = non_empty_content(event) {
                     let is_external = event.is_external_provider_observed();
                     let external_turn_id = is_external
                         .then(|| event_external_turn_id(event).map(str::to_string))
@@ -617,20 +567,19 @@ fn collect_turns(sorted: &[HistoryEvent], leading_partial: bool) -> Vec<HandoffT
                                 turn.is_external
                                     && turn.external_turn_id.as_deref() == Some(ext_id.as_str())
                             }) {
-                                existing.merge_user_prompt(text, attachment_refs);
+                                existing.user_prompt = content;
                                 continue;
                             }
                         }
                     }
-                    let mut turn = HandoffTurn {
+                    turns.push(HandoffTurn {
                         prompt_id: event.prompt_id.clone(),
                         is_external,
                         external_turn_id,
                         timestamp_ms: event.timestamp_ms,
+                        user_prompt: content,
                         ..HandoffTurn::default()
-                    };
-                    turn.merge_user_prompt(text, attachment_refs);
-                    turns.push(turn);
+                    });
                 }
             }
             HistoryEventKind::ProviderOutput => {
@@ -2450,139 +2399,5 @@ mod tests {
             2,
             "later genuine outside turn repeating Done. must survive while same-window backfill drops: {packet}"
         );
-    }
-
-    #[test]
-    fn row3039_rebuilt_conversation_keeps_attachment_place_only_without_file_bytes() {
-        let mut with_text = user_event(1, "session", "agent", "Inspect this log");
-        with_text.metadata.insert(
-            "attachments".into(),
-            serde_json::to_value(vec![crate::history::SessionHistoryPromptAttachment {
-                url: "file:///tmp/chariox-terminal-prompt-attachments/s/a/big.log".into(),
-                mime: "text/plain".into(),
-                filename: Some("big.log".into()),
-                preview_url: None,
-                size_bytes: Some(1_048_576),
-                contents_base64: None,
-            }])
-            .unwrap(),
-        );
-        let mut file_only = user_event(2, "session", "agent", "");
-        file_only.metadata.insert(
-            "attachments".into(),
-            serde_json::to_value(vec![crate::history::SessionHistoryPromptAttachment {
-                url: "file:///var/tmp/example-home/.cache/chariox-prompt-attachments/id/only.csv"
-                    .into(),
-                mime: "text/csv".into(),
-                filename: Some("only.csv".into()),
-                preview_url: None,
-                size_bytes: Some(2048),
-                contents_base64: None,
-            }])
-            .unwrap(),
-        );
-        let events = vec![with_text, file_only];
-        let rendered = AgentConversation::from_events(&events)
-            .render(24_000)
-            .expect("conversation with attachments should render");
-        assert!(rendered.contains("Inspect this log"), "{rendered}");
-        assert!(
-            rendered.contains("Attachment: big.log (text/plain, 1048576 bytes) at /tmp/chariox-terminal-prompt-attachments/s/a/big.log"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("Attachment: only.csv (text/csv, 2048 bytes) at /var/tmp/example-home/.cache/chariox-prompt-attachments/id/only.csv"),
-            "{rendered}"
-        );
-    }
-
-    #[test]
-    fn row3039_external_turn_replay_preserves_omitted_text_or_attachments() {
-        let make_external_prompt = |seq: u64,
-                                    turn_id: &str,
-                                    text: &str,
-                                    file: Option<(&str, &str)>| {
-            let mut event = HistoryEvent::transcript(
-                seq,
-                &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                    "session",
-                    None,
-                    "agent",
-                    crate::history::SessionHistoryEntryKind::UserPrompt,
-                    text,
-                    "antigravity",
-                    "conv-1",
-                    Some(format!("external:antigravity:conv-1:step:{seq}")),
-                    Some(turn_id.into()),
-                    Some(1_798_500_000_000 + seq * 1_000),
-                ),
-                HistoryEventTurnContext::default(),
-            );
-            if let Some((name, path)) = file {
-                event.metadata.insert(
-                    "attachments".into(),
-                    serde_json::to_value(vec![crate::history::SessionHistoryPromptAttachment {
-                        url: format!("file://{path}"),
-                        mime: "text/plain".into(),
-                        filename: Some(name.into()),
-                        preview_url: None,
-                        size_bytes: Some(512),
-                        contents_base64: None,
-                    }])
-                    .unwrap(),
-                );
-            }
-            event
-        };
-
-        // Direction 1: first sighting has text + file; second sighting has updated text only ->
-        // new text replaces old text while original file stays.
-        let t1_first = make_external_prompt(
-            1,
-            "antigravity:conv-1:turn:1",
-            "Draft prompt",
-            Some((
-                "first.log",
-                "/tmp/chariox-terminal-prompt-attachments/s/a/first.log",
-            )),
-        );
-        let t1_second = make_external_prompt(2, "antigravity:conv-1:turn:1", "Final prompt", None);
-
-        // Direction 2: first sighting has text + file; second sighting has new file only ->
-        // original text stays while new file replaces old file.
-        let t2_first = make_external_prompt(
-            3,
-            "antigravity:conv-1:turn:2",
-            "Keep this text",
-            Some((
-                "old.csv",
-                "/tmp/chariox-terminal-prompt-attachments/s/a/old.csv",
-            )),
-        );
-        let t2_second = make_external_prompt(
-            4,
-            "antigravity:conv-1:turn:2",
-            "",
-            Some((
-                "new.csv",
-                "/tmp/chariox-terminal-prompt-attachments/s/a/new.csv",
-            )),
-        );
-
-        let rendered = AgentConversation::from_events(&[t1_first, t1_second, t2_first, t2_second])
-            .render(24_000)
-            .expect("external turns with replayed text/attachments should render");
-        assert!(rendered.contains("Final prompt"), "{rendered}");
-        assert!(!rendered.contains("Draft prompt"), "{rendered}");
-        assert!(
-            rendered.contains("Attachment: first.log (text/plain, 512 bytes) at /tmp/chariox-terminal-prompt-attachments/s/a/first.log"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("Keep this text"), "{rendered}");
-        assert!(
-            rendered.contains("Attachment: new.csv (text/plain, 512 bytes) at /tmp/chariox-terminal-prompt-attachments/s/a/new.csv"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("old.csv"), "{rendered}");
     }
 }

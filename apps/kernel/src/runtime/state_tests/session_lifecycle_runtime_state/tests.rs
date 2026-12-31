@@ -325,36 +325,6 @@ async fn ending_session_with_active_turn_survives_restart() {
 }
 
 #[tokio::test]
-async fn ending_session_without_peer_followers_starts_no_peer_outcome_delivery() {
-    let runtime = runtime_state_for_rollback_test().await;
-    let config = runtime.app.lock().await.config().clone();
-    let session = create_activity_test_session(&runtime, "end-no-followers");
-    let session_id = session.id().to_string();
-    let mut hold = runtime
-        .peer_outcome_deliveries
-        .try_claim_idle()
-        .expect("peer outcome delivery should start idle");
-
-    runtime.end_session(&session_id).await.unwrap();
-
-    assert!(
-        !hold.asked_again(),
-        "ending a Room with no peer followers must not ask for a peer outcome delivery pass"
-    );
-    drop(hold);
-    drop(runtime);
-    let restored = DaemonApp::bootstrap(config).unwrap();
-    assert_eq!(
-        restored
-            .sessions()
-            .get_session(&session_id)
-            .unwrap()
-            .status(),
-        crate::session::SessionStatus::Ended
-    );
-}
-
-#[tokio::test]
 async fn ending_last_active_session_persists_final_idle_transition() {
     let runtime = runtime_state_for_rollback_test().await;
     runtime

@@ -177,14 +177,9 @@ function askingByKernelFromInboxes(inboxes: ReadonlyMap<KernelId, PersonInbox>):
     const asking = new Map<string, string>()
     for (const card of inbox.cards ?? []) {
       if (card.kind !== "needs_you") continue
-      // Blocked-work question cards (`work-blocked-...`) carry the waiting agent in `related_agent_id`
-      // (and `origin.agentId`) while `shownInAgentId` names the pane where the card renders (e.g. a
-      // parent Assistant showing a helper's card). Prefer the actual waiting agent before display fallback.
-      const askingAgentId =
-        card.interaction.agentId
-        ?? card.interaction.relatedAgentId
-        ?? card.origin?.agentId
-        ?? card.interaction.shownInAgentId
+      // Blocked-work question cards (`work-blocked-...`) carry the waiting agent in `related_agent_id`,
+      // which `readRoomInteraction` maps to `shownInAgentId` while `agentId` stays null.
+      const askingAgentId = card.interaction.agentId ?? card.interaction.shownInAgentId
       if (askingAgentId && !asking.has(`${card.roomId}/${askingAgentId}`)) asking.set(`${card.roomId}/${askingAgentId}`, card.interaction.title)
     }
     if (asking.size > 0) result.set(kernelId, asking)

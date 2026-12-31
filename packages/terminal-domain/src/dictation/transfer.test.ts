@@ -63,14 +63,3 @@ test("opt-in transfer carries the explicit setup state, including resetting a co
   assert.deepEqual(await copyDictation(source.side, target.side), { settings: "copied", model: "none" })
   assert.deepEqual(choices, [null])
 })
-
-test("row 3142: copying a machine never copies a remote dictation service unless the source has an explicit dictation choice", async () => {
-  const source = kernel("notDownloaded", null), target = kernel("notDownloaded", null)
-  const current = await source.side.status()
-  source.side.status = async () => ({ ...current, configured: false, service: "openai", keyState: "saved" })
-  target.side.status = async () => ({ ...current, configured: false, service: "local", keyState: "notRequired" })
-  const choices: unknown[] = []
-  target.side.setService = async service => { choices.push(service); return { ...current, configured: service !== null, service: service ?? "local" } }
-  assert.deepEqual(await copyDictation(source.side, target.side), { settings: "unchanged", model: "none" })
-  assert.deepEqual(choices, [])
-})

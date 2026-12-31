@@ -1636,14 +1636,6 @@ impl MockModemBackend {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_emergency_numbers(&self, emergency_numbers: Vec<String>) {
-        let mut state = self.lock();
-        if let Some(modem) = state.modems.first_mut() {
-            modem.emergency_numbers = emergency_numbers;
-        }
-    }
-
     pub fn with_modems(modems: Vec<ModemInfo>) -> Self {
         Self {
             state: Mutex::new(MockModemState {

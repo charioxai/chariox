@@ -163,35 +163,24 @@ impl KernelRuntimeState {
             let store = &self.owned.durable_state_store;
             let owner = agent.owner_user_id();
             let immediate = self.agent_can_use_app_tools_immediately(agent);
-            #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-            let include_installed = self.assistant_uses_person_apps(agent);
-            #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-            let switched_off = control.switched_off_notes(agent, include_installed);
             let apps = page
                 .installations
                 .into_iter()
                 .filter(|installation| installation.visible_in_room(Some(agent.session_id())))
                 .map(|installation| {
                     let id = installation.installation_id.as_str();
-                    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-                    let granted = self.agent_can_use_app(agent, id);
-                    #[cfg(not(any(
-                        target_os = "macos",
-                        all(target_os = "linux", target_env = "gnu")
-                    )))]
                     let granted =
                         agent.has_extension_grant(crate::extension::ExtensionKind::App, id);
                     let active = installation.active.is_some();
-                    let start_gate = store.app_worker_start_gate(owner, id);
                     let listed = control.active_app_lease(owner, id).is_some()
                         || control.is_app_dormant(owner, id)
                         || matches!(
-                            start_gate,
+                            store.app_worker_start_gate(owner, id),
                             Ok(crate::durable_state::app_worker_lifecycle::StartGate::Allowed)
                         );
                     let (ready_state, effective) =
                         app_readiness(active, granted, listed, immediate);
-                    let mut entry = serde_json::json!({
+                    serde_json::json!({
                         "kind": "app", "name": id,
                         "app_id": installation.app_id,
                         "granted": granted,
@@ -199,27 +188,7 @@ impl KernelRuntimeState {
                         "tools_available": granted && listed,
                         "ready_state": ready_state,
                         "effective_when_requested": effective
-                    });
-                    if matches!(
-                        start_gate,
-                        Ok(crate::durable_state::app_worker_lifecycle::StartGate::UserStopped)
-                    ) {
-                        entry["note"] = serde_json::json!(
-                            "Turned off by the person. They can turn it on in Settings > Apps."
-                        );
-                    }
-                    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-                    {
-                        let off_notes: Vec<&str> = switched_off
-                            .iter()
-                            .filter(|note| note.installation_id == id && note.group_name.is_some())
-                            .map(|note| note.message.as_str())
-                            .collect();
-                        if !off_notes.is_empty() {
-                            entry["turned_off"] = serde_json::json!(off_notes);
-                        }
-                    }
-                    entry
+                    })
                 })
                 .collect::<Vec<_>>();
             (apps, page.next_cursor)

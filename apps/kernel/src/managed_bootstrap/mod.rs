@@ -7,29 +7,10 @@ pub(crate) mod supervisor;
 mod tests;
 
 use std::thread;
-use std::time::Duration;
 
 use chrono::Utc;
 
 use crate::error::DaemonError;
-
-const ENROLLMENT_POLL_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Trying again cannot help a machine that was never signed up and has a blank enrollment file.
-/// Ending the program would not help either: systemd starts it again. So it says so once and waits.
-fn wait_for_an_enrollment(
-    config: &state::BootstrapConfig,
-    poll_interval: Duration,
-    say: impl FnOnce(&str),
-) {
-    let Some(refusal) = blank_enrollment_refusal(config) else {
-        return;
-    };
-    say(&refusal.to_string());
-    while blank_enrollment_refusal(config).is_some() {
-        thread::sleep(poll_interval);
-    }
-}
 
 pub fn run_from_env() -> Result<(), DaemonError> {
     let topology = managed_provider_topology()?;
@@ -38,14 +19,6 @@ pub fn run_from_env() -> Result<(), DaemonError> {
     let mut retry_delay = MIN_PREPARE_RETRY_DELAY;
     loop {
         let prepared = state::BootstrapConfig::from_env().and_then(|config| {
-            wait_for_an_enrollment(&config, ENROLLMENT_POLL_INTERVAL, |refusal| {
-                eprintln!("{refusal}");
-                crate::logging::error_with_fields(
-                    "managed_bootstrap.not_signed_up",
-                    refusal,
-                    serde_json::json!({}),
-                );
-            });
             prepare_managed_kernel(&config, &cloud, Utc::now()).map(|prepared| (config, prepared))
         });
         match prepared {

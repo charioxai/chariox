@@ -17,14 +17,6 @@ use super::mcp_config::create_claude_runtime_files_root;
 const CLAUDE_PROBE_OUTPUT_BYTES: u64 = 1024 * 1024;
 const CLAUDE_CREDENTIAL_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
 const CLAUDE_RATE_LIMIT_READ_TIMEOUT: Duration = Duration::from_secs(60);
-#[cfg(unix)]
-const CLAUDE_USAGE_READ_NICE: libc::c_int = 19;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ClaudeProbePriority {
-    Normal,
-    Background,
-}
 /// Oldest Claude Code whose `haiku` alias answers the credential check with
 /// the marker: 2.1.212 resolves it to Haiku 4.5, which replies with prose and
 /// leaves every Vault-backed login "inconclusive". The managed image pin
@@ -49,7 +41,6 @@ pub fn probe_claude_skill_version(
                 None,
                 Duration::from_secs(8),
                 "Claude native skill version",
-                ClaudeProbePriority::Normal,
             )?;
             if !status.success() || bytes.len() > 512 {
                 return Err(probe_error(
@@ -248,7 +239,6 @@ pub fn read_claude_rate_limits(
         None,
         CLAUDE_RATE_LIMIT_READ_TIMEOUT,
         "Claude usage read",
-        ClaudeProbePriority::Background,
     )?;
     output
         .split(|byte| *byte == b'\n')
@@ -279,15 +269,8 @@ fn run_claude_print(
         "",
     ];
     command_args.extend_from_slice(&args[1..]);
-    let (status, output) = run_claude_capture(
-        executable,
-        environment,
-        &command_args,
-        None,
-        timeout,
-        label,
-        ClaudeProbePriority::Normal,
-    )?;
+    let (status, output) =
+        run_claude_capture(executable, environment, &command_args, None, timeout, label)?;
     Ok((status, serde_json::from_slice(&output).ok()))
 }
 
@@ -318,7 +301,6 @@ pub fn probe_claude_models(
         Some(input),
         Duration::from_secs(10),
         "Claude model catalog",
-        ClaudeProbePriority::Normal,
     )?;
     if status.success() {
         for line in output.split(|byte| *byte == b'\n') {
@@ -347,7 +329,6 @@ fn run_claude_capture(
     input: Option<&[u8]>,
     timeout: Duration,
     label: &'static str,
-    priority: ClaudeProbePriority,
 ) -> Result<(std::process::ExitStatus, Vec<u8>), DaemonError> {
     let print_error = |message: String| DaemonError::LocalTransport {
         operation: label,
@@ -406,26 +387,19 @@ fn run_claude_capture(
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
 
-    #[cfg(not(unix))]
-    let _ = priority;
-
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         // A monitored spool alone can overshoot between polls. The child has a
-        // hard per-file cap as well; only this owned probe inherits the limit
-        // and (for background usage reads) the lowered CPU priority.
+        // hard per-file cap as well; only this owned probe inherits the limit.
         unsafe {
-            command.pre_exec(move || {
+            command.pre_exec(|| {
                 let limit = libc::rlimit {
                     rlim_cur: CLAUDE_PROBE_OUTPUT_BYTES as libc::rlim_t,
                     rlim_max: CLAUDE_PROBE_OUTPUT_BYTES as libc::rlim_t,
                 };
                 if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
                     return Err(std::io::Error::last_os_error());
-                }
-                if priority == ClaudeProbePriority::Background {
-                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, CLAUDE_USAGE_READ_NICE);
                 }
                 Ok(())
             });
@@ -1051,104 +1025,6 @@ process.stdout.write(JSON.stringify({
         assert!(args.contains("--output-format stream-json"), "{args}");
         assert!(args.contains("--max-turns 1"), "{args}");
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rate_limit_read_runs_child_and_descendant_at_low_priority_without_changing_parent() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let parent_before = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-        let root = crate::test_support::TestTempDir::new("claude-usage-nice");
-        let executable = root.path().join("claude");
-        let nice_log = root.path().join("nice.txt");
-        let event = serde_json::json!({
-            "type": "rate_limit_event",
-            "rate_limit_info": {
-                "status": "allowed", "resetsAt": 1_794_758_400, "rateLimitType": "seven_day",
-                "overageStatus": "rejected", "isUsingOverage": false,
-                "unifiedWindows": { "seven_day": { "utilization": 0.12, "resetsAt": 1_794_758_400 } }
-            }
-        });
-        fs::write(
-            &executable,
-            format!(
-                "#!/bin/sh\nnice > '{}'\n/bin/sh -c nice >> '{}'\nprintf '%s\\n' '{}' '{{\"type\":\"result\",\"is_error\":false}}'\n",
-                nice_log.display(),
-                nice_log.display(),
-                event,
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let environment = BTreeMap::from([(
-            "CLAUDE_CONFIG_DIR".into(),
-            root.path().join("profile").display().to_string(),
-        )]);
-
-        let usage = read_claude_rate_limits(&executable, &environment).unwrap();
-        assert_eq!(usage.meters.len(), 1);
-
-        let recorded: Vec<i32> = fs::read_to_string(&nice_log)
-            .unwrap()
-            .lines()
-            .map(|line| line.trim().parse::<i32>().expect("numeric nice value"))
-            .collect();
-        assert_eq!(
-            recorded,
-            vec![CLAUDE_USAGE_READ_NICE, CLAUDE_USAGE_READ_NICE],
-            "both usage-read child and its grandchild must inherit nice {CLAUDE_USAGE_READ_NICE}"
-        );
-        let parent_after = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-        assert_eq!(
-            parent_after, parent_before,
-            "parent kernel process priority must remain unchanged"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn credential_check_keeps_normal_priority() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let parent_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-        let root = crate::test_support::TestTempDir::new("claude-cred-nice");
-        let executable = root.path().join("claude");
-        let nice_log = root.path().join("nice.txt");
-        let reply = serde_json::json!({
-            "type": "result",
-            "subtype": "success",
-            "is_error": false,
-            "num_turns": 1,
-            "result": "OK",
-            "usage": { "output_tokens": 1 },
-            "modelUsage": { "claude-haiku-5-5": { "outputTokens": 1 } }
-        });
-        fs::write(
-            &executable,
-            format!(
-                "#!/bin/sh\nnice > '{}'\nprintf '%s\\n' '{}'\n",
-                nice_log.display(),
-                reply,
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let environment = BTreeMap::from([(
-            "CLAUDE_CONFIG_DIR".into(),
-            root.path().join("profile").display().to_string(),
-        )]);
-
-        verify_claude_account_credential(&executable, &environment).unwrap();
-        let child_nice: i32 = fs::read_to_string(&nice_log)
-            .unwrap()
-            .trim()
-            .parse()
-            .expect("numeric nice value");
-        assert_eq!(
-            child_nice, parent_nice,
-            "interactive credential check must keep parent priority"
-        );
     }
 
     #[cfg(unix)]

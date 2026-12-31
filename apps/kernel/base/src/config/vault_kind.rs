@@ -139,24 +139,12 @@ impl VaultKind {
         }
     }
 
-    /// Row 2989: whether this entry stores a structured username + password site sign-in.
-    pub fn is_site_login(credential: &UserCredentialConfig) -> bool {
-        credential
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.use_binding.as_ref())
-            .is_some_and(|binding| binding.value_kind == VaultValueKind::SiteLogin)
-    }
-
     /// The refusal for an entry whose Kind does not serve `requested`, naming the Kind the
     /// person can change it to. None when no change of Kind would serve it.
     pub fn refusal_for(
         credential: &UserCredentialConfig,
         requested: UserCredentialUse,
     ) -> Option<String> {
-        if Self::is_site_login(credential) {
-            return None;
-        }
         let current = Self::of(credential)?;
         let (wanted, word) = Self::serving(requested)?;
         if current == wanted || current.change_refusal(wanted).is_some() {

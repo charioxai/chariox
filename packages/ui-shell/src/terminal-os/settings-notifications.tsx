@@ -19,7 +19,6 @@ import { useOptionalHolders } from "./data/use-resource.js"
 import { AppIconArtwork } from "./app-icon.js"
 import { Icon } from "./icon.js"
 import { originIconName } from "./notification-center/origin-badge.js"
-import "./press-styles.js"
 
 const settingsNotificationsStyles = `
 .terminal-os .settings-notif-list { display:grid; gap:calc(var(--density-gap) * 1.25); min-width:0; }

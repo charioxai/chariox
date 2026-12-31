@@ -11,7 +11,6 @@ import { Icon } from "../icon.js"
 import { OptionChooser } from "../option-chooser.js"
 import type { WorkflowRoom } from "./new-workflow.js"
 import type { WorkflowCommandEnvelope } from "./workflow-commands.js"
-import "../press-styles.js"
 
 const newRoomChoice = "new-room"
 const roomValue = (room: WorkflowRoom) => `${room.kernelId}/${room.id}`

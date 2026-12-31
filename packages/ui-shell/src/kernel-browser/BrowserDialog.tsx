@@ -7,7 +7,7 @@ import { Button, Input } from "../design-system/index.js"
 import { Overlay } from "../terminal-os/overlay.js"
 import { reportUiError } from "../terminal-os/ui-error.js"
 import { plainFailureText } from "@chariox/terminal-domain"
-import { shellStylesNow } from "../terminal-os/shell-sheets.js"
+import { terminalOsStyles } from "../terminal-os/styles.js"
 import { loadShellFonts } from "../terminal-os/fonts.js"
 import type { KernelBrowserController } from "./controller.js"
 
@@ -51,8 +51,7 @@ export const BrowserDialog = memo(function BrowserDialog({ dialog, controller, v
     theme.style.zIndex = "var(--z-modal)"
     theme.style.color = "var(--ink)"
     theme.style.fontSize = "var(--ui-text)"
-    // A copy is enough: this popup writes none of the names whose rules come late (press-rules.ts).
-    style.textContent = shellStylesNow()
+    style.textContent = terminalOsStyles
       .replace(/html:has\(\.terminal-os\)\s*\{[^}]*\}/g, "")
       .replace(".shell :where(", "[data-browser-dialog-theme] :where(")
     document.head.append(style); (viewport ?? document.body).append(theme)

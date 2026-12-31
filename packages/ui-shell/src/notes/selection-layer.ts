@@ -79,15 +79,7 @@ export class NoteSelectionLayer {
     if (!this.interaction || this.interaction.client !== this.deps.client?.()
       || this.interaction.scope !== this.deps.scope?.() || this.interaction.session !== this.deps.sessionId?.()) return
     const target = readDomNoteTarget(this.deps.sessionId?.() ?? null)
-    if (!target) {
-      if (this.native || this.pending) {
-        ++this.epoch
-        this.native = null
-        this.pending = null
-        this.deps.changed(true)
-      }
-      return
-    }
+    if (!target) return
     this.surface() // Fence a previously admitted native target before deduplication.
     if (this.native?.target.element === target.element && sameNativeSelection(this.native.target.native, target.native)) return
     const binding = this.deps.binding()

@@ -19,24 +19,6 @@ pub enum VoiceTarget {
     Both,
 }
 
-/// Service selection target: changing spoken voice never changes dictation; dictation requires `target: "dictation"`.
-#[derive(serde::Deserialize, Clone, Copy, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ServiceTarget {
-    Dictation,
-    #[default]
-    Voice,
-}
-
-impl From<ServiceTarget> for VoiceTarget {
-    fn from(target: ServiceTarget) -> Self {
-        match target {
-            ServiceTarget::Dictation => Self::Dictation,
-            ServiceTarget::Voice => Self::Voice,
-        }
-    }
-}
-
 /// `voice <action>`. API keys and Vault secrets have no field here: they stay with the person.
 #[derive(serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -50,13 +32,13 @@ pub enum VoiceCommandArgs {
     SetService {
         service: DictationProvider,
         #[serde(default)]
-        target: ServiceTarget,
+        target: VoiceTarget,
         #[serde(default)]
         machine: Option<String>,
     },
     ClearService {
         #[serde(default)]
-        target: ServiceTarget,
+        target: VoiceTarget,
         #[serde(default)]
         machine: Option<String>,
     },

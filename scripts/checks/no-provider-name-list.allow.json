@@ -2,7 +2,7 @@
  {"path":"apps/cli/src/agent-command-table.ts","count":2,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"apps/cli/src/cli-main.tsx","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"apps/cli/src/index.ts","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"apps/kernel/base/src/account_profile.rs","count":8,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
+ {"path":"apps/kernel/base/src/account_profile.rs","count":9,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"apps/kernel/base/src/account_profile_copy.rs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"apps/kernel/base/src/app/external_provider_session_discovery.rs","count":5,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"apps/kernel/base/src/app/external_provider_session_discovery/paths.rs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},

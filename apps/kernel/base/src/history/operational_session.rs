@@ -59,17 +59,6 @@ const PROMPT_TURN_ROWS_SQL: &str = "SELECT event_json, sequence FROM history_eve
 const MANAGED_OUTPUT_SQL: &str = "SELECT event_json FROM history_events
      WHERE session_id = ?1 AND agent_id = ?2 AND merge_key = ?3
        AND kind = 'provider_output'";
-/// Maximum global `rowid` delta scanned via the table tail before falling back to
-/// `idx_history_events_agent_sequence` with an index-filtered `rowid > ?1` predicate.
-const INCREMENTAL_RANGE_TAIL_SCAN_LIMIT: i64 = 512;
-
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    /// Runs once on a reader thread right after pinning the WAL read snapshot and reading
-    /// `MAX(rowid)`, before running the range query inside that same snapshot.
-    pub static AFTER_INCREMENTAL_RANGE_SNAPSHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        Default::default();
-}
 
 impl OperationalHistoryStore {
     pub fn lock_legacy_import(&self) -> Result<MutexGuard<'_, ()>, DaemonError> {
@@ -564,57 +553,29 @@ impl OperationalHistoryStore {
             sequence_start,
             sequence_end,
         };
-        let mut cached = self.range_cache.take(&key);
+        let cached = self.range_cache.take(&key);
         let failed =
             |operation: &'static str, error: rusqlite::Error| DaemonError::SessionHistoryFailed {
                 session_id: Some(session_id.to_string()),
                 operation,
                 message: error.to_string(),
             };
-        let mut connection = self.lock_read_connection(Some(session_id))?;
-        // Read `MAX(rowid)` and the range rows from ONE WAL read snapshot so a concurrent write
-        // committed after `MAX(rowid)` is never skipped by the next read's frontier.
-        let tx = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
-            .map_err(|error| {
-                failed(
-                    "begin operational history incremental range snapshot",
-                    error,
-                )
-            })?;
-        let snapshot_max_rowid: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(rowid), 0) FROM history_events",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| failed("read operational history max rowid", error))?;
-        #[cfg(any(test, feature = "test-support"))]
-        AFTER_INCREMENTAL_RANGE_SNAPSHOT.with(|hook| {
-            if let Some(hook) = hook.borrow_mut().take() {
-                hook();
-            }
-        });
-
-        let query_plan = match (cached.max_event_rowid, cached.table_frontier) {
-            (Some(_), Some(table_frontier)) if snapshot_max_rowid == table_frontier => None,
-            (Some(_), Some(table_frontier))
-                if snapshot_max_rowid > table_frontier
-                    && snapshot_max_rowid - table_frontier <= INCREMENTAL_RANGE_TAIL_SCAN_LIMIT =>
-            {
-                Some((
-                    "SELECT rowid, event_json
-                     FROM history_events
-                     WHERE rowid > ?1
-                       AND +session_id = ?2
-                       AND +agent_id = ?3
-                       AND +sequence >= ?4
-                       AND +sequence <= ?5
-                     ORDER BY rowid ASC",
-                    table_frontier,
-                ))
-            }
-            (Some(max_event_rowid), _) if snapshot_max_rowid >= max_event_rowid => Some((
+        let connection = self.lock_read_connection(Some(session_id))?;
+        // Past the frontier the rows are the table's tail, which the unary plus makes the planner
+        // walk; a range read the first time uses the sequence index.
+        let (sql, from) = match cached.frontier {
+            Some(frontier) => (
+                "SELECT rowid, event_json
+                 FROM history_events
+                 WHERE rowid > ?1
+                   AND +session_id = ?2
+                   AND +agent_id = ?3
+                   AND +sequence >= ?4
+                   AND +sequence <= ?5
+                 ORDER BY rowid ASC",
+                frontier,
+            ),
+            None => (
                 "SELECT rowid, event_json
                  FROM history_events
                  WHERE rowid > ?1
@@ -623,65 +584,47 @@ impl OperationalHistoryStore {
                    AND sequence >= ?4
                    AND sequence <= ?5
                  ORDER BY sequence ASC, rowid ASC",
-                max_event_rowid,
-            )),
-            _ => {
-                cached.reset_for_full_reload();
-                Some((
-                    "SELECT rowid, event_json
-                     FROM history_events
-                     WHERE rowid > ?1
-                       AND session_id = ?2
-                       AND agent_id = ?3
-                       AND sequence >= ?4
-                       AND sequence <= ?5
-                     ORDER BY sequence ASC, rowid ASC",
-                    0,
-                ))
-            }
+                0,
+            ),
         };
-
+        let mut statement = connection
+            .prepare(sql)
+            .map_err(|error| failed("prepare operational history incremental range load", error))?;
+        let mut rows = statement
+            .query(params![
+                from,
+                session_id,
+                agent_id,
+                sequence_start as i64,
+                sequence_end as i64
+            ])
+            .map_err(|error| failed("load operational history incremental range", error))?;
         let mut found = Vec::new();
-        if let Some((sql, from)) = query_plan {
-            let mut statement = tx.prepare(sql).map_err(|error| {
-                failed("prepare operational history incremental range load", error)
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| failed("read operational history event", error))?
+        {
+            let rowid = row
+                .get::<_, i64>(0)
+                .map_err(|error| failed("read operational history event", error))?;
+            let event_json = row
+                .get::<_, String>(1)
+                .map_err(|error| failed("read operational history event", error))?;
+            let event = serde_json::from_str::<HistoryEvent>(&event_json).map_err(|error| {
+                DaemonError::SessionHistoryFailed {
+                    session_id: Some(session_id.to_string()),
+                    operation: "decode operational history event",
+                    message: error.to_string(),
+                }
             })?;
-            let mut rows = statement
-                .query(params![
-                    from,
-                    session_id,
-                    agent_id,
-                    sequence_start as i64,
-                    sequence_end as i64
-                ])
-                .map_err(|error| failed("load operational history incremental range", error))?;
-            while let Some(row) = rows
-                .next()
-                .map_err(|error| failed("read operational history event", error))?
-            {
-                let rowid = row
-                    .get::<_, i64>(0)
-                    .map_err(|error| failed("read operational history event", error))?;
-                let event_json = row
-                    .get::<_, String>(1)
-                    .map_err(|error| failed("read operational history event", error))?;
-                let event = serde_json::from_str::<HistoryEvent>(&event_json).map_err(|error| {
-                    DaemonError::SessionHistoryFailed {
-                        session_id: Some(session_id.to_string()),
-                        operation: "decode operational history event",
-                        message: error.to_string(),
-                    }
-                })?;
-                found.push((rowid, event_json.len(), event));
-            }
-            drop(rows);
-            drop(statement);
+            found.push((rowid, event_json.len(), event));
         }
         #[cfg(any(test, feature = "test-support"))]
         self.range_cache.count_decoded(found.len());
-        drop(tx);
+        drop(rows);
+        drop(statement);
         drop(connection);
-        Ok(self.range_cache.put(key, cached, snapshot_max_rowid, found))
+        Ok(self.range_cache.put(key, cached, found))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1238,12 +1181,8 @@ impl OperationalHistoryStore {
         else {
             return Ok(None);
         };
-        let Some(prompt_id) = self.first_prompt_of_provider_tool(
-            &entry.session_id,
-            entry.agent_id.as_deref(),
-            provider_run_id,
-            merge_key,
-        )?
+        let Some(prompt_id) =
+            self.first_prompt_of_provider_tool(&entry.session_id, provider_run_id, merge_key)?
         else {
             return Ok(None);
         };
@@ -1263,7 +1202,6 @@ impl OperationalHistoryStore {
     fn first_prompt_of_provider_tool(
         &self,
         session_id: &str,
-        agent_id: Option<&str>,
         provider_run_id: &str,
         merge_key: &str,
     ) -> Result<Option<String>, DaemonError> {
@@ -1271,10 +1209,10 @@ impl OperationalHistoryStore {
         connection
             .query_row(
                 "SELECT prompt_id FROM history_events
-                 WHERE session_id = ?1 AND agent_id IS ?2 AND merge_key = ?3
-                   AND provider_run_id = ?4 AND kind = 'provider_tool'
+                 WHERE session_id = ?1 AND provider_run_id = ?2 AND kind = 'provider_tool'
+                   AND merge_key = ?3
                  ORDER BY sequence ASC LIMIT 1",
-                params![session_id, agent_id, merge_key, provider_run_id],
+                params![session_id, provider_run_id, merge_key],
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()

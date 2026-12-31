@@ -11,8 +11,8 @@ pub(super) struct Room {
     _env: TestMetaRuntimeEnv,
     pub(super) router: CommandRouter,
     auth: String,
-    pub(super) session_id: String,
-    pub(super) agent_id: String,
+    session_id: String,
+    agent_id: String,
 }
 
 pub(super) fn room(label: &str) -> Room {

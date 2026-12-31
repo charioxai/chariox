@@ -13,10 +13,3 @@ test("phone sheet rules that apply outside .terminal-os use only :root structure
     assert.deepEqual((body!.match(/var\(--[\w-]+\)/g) ?? []).filter(variable => !rootConstants.has(variable)), [], selector!.trim())
   }
 })
-
-test("row 2989: phone sheets stay solid over cards behind them even when [data-look] defines translucent --lens/--mist", () => {
-  assert.match(
-    phoneWorkSheetStyles,
-    /\.terminal-os\[data-look\] \.shell \.shell-overlay\[data-has-phone-sheet="true"\] > \[data-phone-sheet\][\s\S]*?\.terminal-os\[data-look\] \.shell \[data-phone-sheet\] > \.phone-sheet-controls\s*\{\s*background:\s*var\(--tint,\s*var\(--panel\)\);\s*backdrop-filter:\s*none;/,
-  )
-})

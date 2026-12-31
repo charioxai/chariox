@@ -119,34 +119,6 @@
       "types": "./dist/environment/index.d.ts",
       "import": "./dist/environment/index.js"
     },
-    "./workflows": {
-      "types": "./dist/workflows/index.d.ts",
-      "import": "./dist/workflows/index.js"
-    },
-    "./workflows/workflow-kernel-bridge": {
-      "types": "./dist/workflows/workflow-kernel-bridge.d.ts",
-      "import": "./dist/workflows/workflow-kernel-bridge.js"
-    },
-    "./extensions": {
-      "types": "./dist/extensions/index.d.ts",
-      "import": "./dist/extensions/index.js"
-    },
-    "./slices": {
-      "types": "./dist/slices/index.d.ts",
-      "import": "./dist/slices/index.js"
-    },
-    "./app-actions": {
-      "types": "./dist/app-actions/index.d.ts",
-      "import": "./dist/app-actions/index.js"
-    },
-    "./skills": {
-      "types": "./dist/skills/index.d.ts",
-      "import": "./dist/skills/index.js"
-    },
-    "./settings-actions": {
-      "types": "./dist/settings-actions/index.d.ts",
-      "import": "./dist/settings-actions/index.js"
-    },
     "./dist/*": "./dist/*"
   },
   "scripts": {

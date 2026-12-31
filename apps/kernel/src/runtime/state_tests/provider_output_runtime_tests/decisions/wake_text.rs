@@ -154,11 +154,7 @@ async fn call_events_blocked(t: &Tree, room: &str, agent: &str, reason: &str) ->
     )
 }
 
-pub(super) async fn spawn_cross_room_child(
-    t: &Tree,
-    alias: &str,
-    parent_id: &str,
-) -> (String, String) {
+async fn spawn_cross_room_child(t: &Tree, alias: &str, parent_id: &str) -> (String, String) {
     let destination = {
         let mut app = t.app.lock().await;
         crate::app::KernelSessionService::new(&mut app)

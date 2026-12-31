@@ -19,7 +19,7 @@ export function noteLabel(note: Pick<PromptNote, "comment" | "quote">): string {
   return text.length > 48 ? text.slice(0, 47) + "…" : text
 }
 export function noteFile(note: PromptNote): File {
-  return new File([JSON.stringify(note)], noteLabel(note) || "Note", { type: noteMime })
+  return new File([JSON.stringify(note)], `Note: ${noteLabel(note)}`, { type: noteMime })
 }
 export function readNote(contentsBase64: string | null | undefined): PromptNote | null {
   if (!contentsBase64) return null

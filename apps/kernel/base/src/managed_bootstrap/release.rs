@@ -28,12 +28,6 @@ const BUILD_ATTESTATION_SIGNATURE_PATH: &str = "/usr/lib/chariox/build-attestati
 const BUILDER_PUBLIC_KEY_PATH: &str = "/usr/lib/chariox/builder-public-key";
 const BUILTIN_APPS_ARTIFACT_NAME: &str = "chariox-builtin-apps";
 const BUILTIN_APPS_PATH: &str = "/usr/local/share/chariox/apps";
-const WORKFLOW_PUBLICATION_GATEWAY_ARTIFACT_NAME: &str = "workflow-publication-main.mjs";
-const WORKFLOW_PUBLICATION_GATEWAY_PATH: &str =
-    "/usr/local/share/chariox/agent-trigger-gateway/workflow-publication-main.mjs";
-const AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME: &str = "agent-trigger-main.mjs";
-const AGENT_TRIGGER_GATEWAY_PATH: &str =
-    "/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs";
 /// The built-in Apps of a managed machine, which its boot release lists file by file: exactly
 /// these, in this order (`deploy/runtime-release/boot-release.mjs` holds the same list).
 const BOOT_BUILTIN_APP_ARTIFACT_NAMES: [&str; 4] = [
@@ -410,20 +404,6 @@ pub fn verify_release_evidence_with_kernel_manifest_path(
     if codec_count == codec_names.len() {
         expected_names.extend(codec_names);
     }
-    if manifest
-        .artifacts
-        .iter()
-        .any(|artifact| artifact.name == WORKFLOW_PUBLICATION_GATEWAY_ARTIFACT_NAME)
-    {
-        expected_names.push(WORKFLOW_PUBLICATION_GATEWAY_ARTIFACT_NAME);
-    }
-    if manifest
-        .artifacts
-        .iter()
-        .any(|artifact| artifact.name == AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME)
-    {
-        expected_names.push(AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME);
-    }
     expected_names.push(BUILTIN_APPS_ARTIFACT_NAME);
     if attestation.schema_version != 1
         || !is_git_object_id(&attestation.source_commit)
@@ -506,10 +486,6 @@ pub fn verify_release_evidence_with_kernel_manifest_path(
         }
         let installed_path = if codec_names.contains(&artifact.name.as_str()) {
             format!("/usr/local/lib/chariox/display-codecs/{}", artifact.name)
-        } else if artifact.name == WORKFLOW_PUBLICATION_GATEWAY_ARTIFACT_NAME {
-            WORKFLOW_PUBLICATION_GATEWAY_PATH.to_string()
-        } else if artifact.name == AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME {
-            AGENT_TRIGGER_GATEWAY_PATH.to_string()
         } else {
             format!("/usr/local/bin/{}", artifact.name)
         };

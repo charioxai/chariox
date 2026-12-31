@@ -74,14 +74,10 @@ export interface AssistantsController {
   readonly create: (options: AssistantCreateOptions) => PersonAssistantRow | Promise<PersonAssistantRow>
   readonly ensureDefault: (options: Omit<AssistantCreateOptions, "name" | "makeDefault">) => AssistantEnsureDefaultResult | Promise<AssistantEnsureDefaultResult>
   readonly setDefault: (key: string) => void | Promise<void>
-  readonly clearDefault?: (key: string) => void | Promise<void>
   readonly rename: (key: string, name: string) => void | Promise<void>
   readonly remove: (key: string) => void | Promise<void>
   readonly replace: (rows: readonly PersonAssistantRow[]) => void
 }
-
-/** Row 2739: how long the client holds a chosen default assistant while its machine is away before letting another machine's older mark take over. */
-export const DEFAULT_ASSISTANT_AWAY_GRACE_MS = 5 * 60_000
 
 export const assistantKey = (row: Pick<PersonAssistantRow, "kernel_id" | "id">): string =>
   `${row.kernel_id}/${row.id}`
@@ -123,31 +119,10 @@ export const assistantStatusDot = (
     ? "unreachable"
     : ({ working: "working", waiting: "waiting", blocked: "error", done: "unread", idle: "idle" } as const)[row.status]
 
-/** Person's default assistant: newest default_since_ms among machines the client sees that is strictly newer than any clear decision (docs/ASSISTANTS.md). None marked: the machine is asked for one, as a listed assistant can be another person's. */
-export function defaultAssistantOf(
-  rows: readonly PersonAssistantRow[],
-  clearedAtMs?: number | null,
-): PersonAssistantRow | null {
-  const clearFloor = typeof clearedAtMs === "number" && clearedAtMs > 0 ? clearedAtMs : 0
-  const defaults = rows.filter(row => row.is_default && (clearFloor === 0 || (row.default_since_ms ?? 0) > clearFloor))
+/** Person's default assistant: newest default_since_ms among machines the client sees (docs/ASSISTANTS.md). None marked: the machine is asked for one, as a listed assistant can be another person's. */
+export function defaultAssistantOf(rows: readonly PersonAssistantRow[]): PersonAssistantRow | null {
+  const defaults = rows.filter(row => row.is_default)
   return [...defaults].sort((a, b) => (b.default_since_ms ?? 0) - (a.default_since_ms ?? 0))[0] ?? null
-}
-
-/** Highest default or clear decision timestamp seen across all known machines, used so a slower clock still stamps strictly after it. */
-export function highestDefaultDecisionMs(
-  rows: readonly PersonAssistantRow[],
-  clearedByKernel?: Readonly<Record<string, number>>,
-): number {
-  let max = 0
-  for (const row of rows) {
-    if (typeof row.default_since_ms === "number" && row.default_since_ms > max) max = row.default_since_ms
-  }
-  if (clearedByKernel) {
-    for (const stamp of Object.values(clearedByKernel)) {
-      if (typeof stamp === "number" && stamp > max) max = stamp
-    }
-  }
-  return max
 }
 
 export function sortAssistants(rows: readonly PersonAssistantRow[]): readonly PersonAssistantRow[] {
@@ -168,7 +143,6 @@ export interface MemoryAssistantsController extends AssistantsController {
   readonly create: (options: AssistantCreateOptions) => PersonAssistantRow
   readonly ensureDefault: (options: Omit<AssistantCreateOptions, "name" | "makeDefault">) => AssistantEnsureDefaultResult
   readonly setDefault: (key: string) => void
-  readonly clearDefault: (key: string) => void
   readonly rename: (key: string, name: string) => void
   readonly remove: (key: string) => void
 }
@@ -235,20 +209,6 @@ export function createMemoryAssistantsController(
     )
   }
 
-  const clearDefault = (key: string): void => {
-    const current = rows.get()
-    const winner = defaultAssistantOf(current)
-    const clearingWinner = winner !== null && assistantKey(winner) === key
-    rows.update(list =>
-      list.map(row => {
-        if (assistantKey(row) === key || (clearingWinner && row.is_default)) {
-          return { ...row, is_default: false, default_since_ms: null }
-        }
-        return row
-      }),
-    )
-  }
-
   const rename = (key: string, name: string): void => {
     const trimmed = name.trim()
     if (!trimmed) return
@@ -271,5 +231,5 @@ export function createMemoryAssistantsController(
     rows.update(() => [...next])
   }
 
-  return { rows, create, ensureDefault, setDefault, clearDefault, rename, remove, replace }
+  return { rows, create, ensureDefault, setDefault, rename, remove, replace }
 }

@@ -12,32 +12,15 @@ pub enum AssistantsRequest {
         choices: AssistantChoices,
         #[serde(default)]
         make_default: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        after_ms: Option<u64>,
     },
     /// The default for a prompt sent with nothing focused: this machine's default, or a new one made
     /// the default with these choices. Two clients asking at once get the same assistant.
     EnsureDefault {
         #[serde(flatten)]
         choices: AssistantChoices,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        after_ms: Option<u64>,
     },
     SetDefault {
         assistant_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        after_ms: Option<u64>,
-    },
-    /// Clears the person's default mark on this machine without assigning another assistant as default.
-    /// `after_ms` carries the highest decision timestamp seen across machines on explicit clear;
-    /// `sync_cleared_at_ms` propagates an existing clear timestamp from another machine without advancing it.
-    ClearDefault {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        assistant_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        after_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sync_cleared_at_ms: Option<u64>,
     },
     Rename {
         assistant_id: String,
@@ -66,8 +49,6 @@ pub struct AssistantChoices {
 pub enum AssistantsResult {
     Listed {
         assistants: Vec<AssistantView>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        default_cleared_at_ms: Option<u64>,
     },
     Created {
         assistant: AssistantView,
@@ -78,11 +59,6 @@ pub enum AssistantsResult {
     },
     Updated {
         assistant: AssistantView,
-    },
-    DefaultCleared {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        assistant: Option<AssistantView>,
-        default_cleared_at_ms: u64,
     },
     Deleted {
         assistant_id: String,

@@ -15,7 +15,6 @@ import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { activeDesk, creatingRoomOf, roomLayoutOf, tabsForFrame, type Desk, type ShellState, type WindowTab } from "@chariox/terminal-os-model"
 import type { RoomViewRegistry, RoomViews } from "./room-view-registry.js"
 import { installWorkflowWorkbenchStyles } from "./shell-sheets.js"
-import { withPressStyles } from "./press-ready.js"
 
 // A Room still being created has no kernel session to open.
 const roomKey = (tab: WindowTab) => typeof tab.kernel === "string" && typeof tab.roomId === "string" && creatingRoomOf(tab) === null && (tab.kind === "room" || tab.kind === "workflow") ? JSON.stringify([tab.kernel, tab.roomId]) : null
@@ -32,7 +31,7 @@ export function desksKeptAttached(desks: readonly Desk[], activeId: string, left
 let workbench: Promise<typeof import("./workflows/workflow-workbench.js")> | null = null
 let loadedWorkbench: typeof import("./workflows/workflow-workbench.js")["default"] | null = null
 export const readyWorkflowWorkbench = () => loadedWorkbench
-export const loadWorkflowWorkbench = () => workbench ??= withPressStyles(() => import("./workflows/workflow-workbench.js"))().then(module => { installWorkflowWorkbenchStyles(module.workflowWorkbenchStyles); loadedWorkbench = module.default; return module })
+export const loadWorkflowWorkbench = () => workbench ??= import("./workflows/workflow-workbench.js").then(module => { installWorkflowWorkbenchStyles(module.workflowWorkbenchStyles); loadedWorkbench = module.default; return module })
   // A failed load is tried again the next time it is wanted.
   .catch(error => { workbench = null; throw error })
 

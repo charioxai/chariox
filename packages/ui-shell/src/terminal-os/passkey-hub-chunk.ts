@@ -3,7 +3,7 @@
 // Loads the passkey prompt hub and its registry/App-install/kernel-access parsers out of the initial bundle.
 // Cold load holds only empty stores; the first kernel retain (or direct action) imports `./passkey-hub.js` once.
 import { createStore, type KernelId, type KernelLink, type PasskeyPopupState } from "@chariox/terminal-domain"
-import type { AppInstallFailure, PasskeyHub, PasskeyHubDeps } from "./data/passkey-hub.js"
+import type { AppInstallFailure, PasskeyHub, PasskeyHubDeps } from "./passkey-hub.js"
 
 type PasskeyHubModule = { readonly createPasskeyHub: (deps: PasskeyHubDeps) => PasskeyHub }
 type RetainedKernel = { readonly kernelId: KernelId; release: (() => void) | null }
@@ -17,7 +17,7 @@ const defaultSchedule = (run: () => void, delayMs: number) => {
 
 export function createDeferredPasskeyHub(
   deps: PasskeyHubDeps,
-  load: () => Promise<PasskeyHubModule> = () => import("./data/passkey-hub.js"),
+  load: () => Promise<PasskeyHubModule> = () => import("./passkey-hub.js"),
 ): PasskeyHub {
   const retryDelays = deps.retryDelaysMs ?? defaultRetryDelaysMs
   const schedule = deps.schedule ?? defaultSchedule

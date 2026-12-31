@@ -31,10 +31,6 @@ export const bootArtifacts = new Map([
   ['COPYING.LGPLv2.1', '/usr/local/lib/chariox/display-codecs/COPYING.LGPLv2.1'],
   ['COPYING.VAAPI-MIT', '/usr/local/lib/chariox/display-codecs/COPYING.VAAPI-MIT'],
   ['FFMPEG-NOTICE.txt', '/usr/local/lib/chariox/display-codecs/FFMPEG-NOTICE.txt'],
-  // Self-contained workflow trigger server launched directly by chariox-kernel with Node.js (row 3009).
-  ['workflow-publication-main.mjs', '/usr/local/share/chariox/agent-trigger-gateway/workflow-publication-main.mjs'],
-  // Self-contained HTTP agent trigger server launched directly by chariox-kernel with Node.js (row 3034).
-  ['agent-trigger-main.mjs', '/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs'],
   // The signed built-in Apps of a machine that Chariox starts for its owner, scanned by
   // apps/kernel/state/src/runtime/builtin_apps.rs. The list is exact: the packager and the kernel refuse a missing and an
   // extra App (such a machine has no camera).

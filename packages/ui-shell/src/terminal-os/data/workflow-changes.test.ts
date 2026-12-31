@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { cancelWorkflowRunRequest, disableWorkflowPublicationRequest, invokeWorkflowEndpointRequest, pauseWorkflowRunRequest, removeWorkflowScheduleRequest, setWorkflowScheduleEnabledRequest } from "@chariox/terminal-domain/workflows"
-import { startWorkflowSession } from "./workflow-session.js"
+import { cancelWorkflowRunRequest, disableWorkflowPublicationRequest, invokeWorkflowEndpointRequest, pauseWorkflowRunRequest, removeWorkflowScheduleRequest, setWorkflowScheduleEnabledRequest } from "@chariox/terminal-domain"
+import { startWorkflowSession } from "../workflows/workflow-session.js"
 
 /** A Room's workflows as last known, over a machine that answers when the test says so. */
 function room() {

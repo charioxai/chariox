@@ -10,10 +10,9 @@ export type AssistantChoices = {
 
 export type AssistantsRequest =
   | { readonly action: "list" }
-  | ({ readonly action: "create"; readonly name?: string; readonly make_default?: boolean; readonly after_ms?: number } & AssistantChoices)
-  | ({ readonly action: "ensure_default"; readonly after_ms?: number } & AssistantChoices)
-  | { readonly action: "set_default"; readonly assistant_id: string; readonly after_ms?: number }
-  | { readonly action: "clear_default"; readonly assistant_id?: string; readonly after_ms?: number; readonly sync_cleared_at_ms?: number }
+  | ({ readonly action: "create"; readonly name?: string; readonly make_default?: boolean } & AssistantChoices)
+  | ({ readonly action: "ensure_default" } & AssistantChoices)
+  | { readonly action: "set_default"; readonly assistant_id: string }
   | { readonly action: "rename"; readonly assistant_id: string; readonly name: string }
   | { readonly action: "delete"; readonly assistant_id: string }
 
@@ -39,9 +38,8 @@ export type AssistantView = {
 }
 
 export type AssistantsResult =
-  | { readonly kind: "listed"; readonly assistants: readonly AssistantView[]; readonly default_cleared_at_ms?: number | null }
+  | { readonly kind: "listed"; readonly assistants: readonly AssistantView[] }
   | { readonly kind: "created"; readonly assistant: AssistantView }
   | { readonly kind: "ensured"; readonly assistant: AssistantView; readonly created: boolean }
   | { readonly kind: "updated"; readonly assistant: AssistantView }
-  | { readonly kind: "default_cleared"; readonly assistant?: AssistantView | null; readonly default_cleared_at_ms: number }
   | { readonly kind: "deleted"; readonly assistant_id: string }

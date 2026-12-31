@@ -12,7 +12,6 @@ fn resolution(
         reply: reply.map(ToOwned::to_owned),
         files: Vec::new(),
         withdrawn: false,
-        site_login: false,
     }
 }
 
@@ -225,7 +224,6 @@ fn a_withdrawn_unlock_card_is_not_a_cancel() {
         reply: None,
         withdrawn: false,
         files: Vec::new(),
-        site_login: false,
     };
     assert!(matches!(
         vault_unlock_answer(&card, withdrawn, "test"),
@@ -1317,7 +1315,6 @@ fn unavailable_vault_unlock_resolution_is_retryable_closed_not_declined() {
             reply: None,
             withdrawn: false,
             files: Vec::new(),
-            site_login: false,
         },
         "test",
     )

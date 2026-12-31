@@ -3,15 +3,13 @@
 // A listed file may keep today's count (scripts/checks/no-provider-name-list.allow.json); a new list or gate anywhere is red.
 import { isTestOnlyAttribute, rustCode } from '../lib/rust-production-source.mjs'
 
-const PRODUCTION_SOURCE = /^(apps\/kernel\/(?:[^/]+\/)?src|apps\/(?:cli|ui|desktop|server)\/src|apps\/setup|packages\/[^/]+\/src|scripts)\//
+const PRODUCTION_SOURCE = /^(apps\/kernel\/(?:[^/]+\/)?src|apps\/cli\/src|packages\/kernel-client\/src|apps\/setup|apps\/server\/src|scripts)\//
 const SOURCE_EXT = /\.(rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|py|sh)$/
 const EXCLUDED = [
   /^scripts\/checks\//,
   /^apps\/kernel\/(?:base\/)?src\/provider\/(claude|codex|opencode|antigravity)([_/.]|$)/,
   /^apps\/kernel\/(?:base\/)?src\/app\/external_provider_session_discovery\/(claude|codex|opencode|antigravity)\.rs$/,
   /^apps\/kernel\/(?:base\/)?src\/provider\/(descriptors|registry)\.rs$/,
-  /^packages\/ui-shell\/src\/terminal-os\/provider-icon-paths\.ts$/,
-  /^packages\/ui-shell\/src\/ui\/provider-mark-assets\.ts$/,
   /(\.test\.|\.bun-test\.|\.spec\.|\.browser-test\.|\.test-support\.|\.fixture\.|\/tests?\/|\/__tests__\/|\/fixtures?\/|\/test_support\/|_tests\.rs$|_tests\/|\/tests\.rs$|\/test_support\.rs$|(?:^|\/)test_[^/]+\.py$|_test\.py$)/,
 ]
 

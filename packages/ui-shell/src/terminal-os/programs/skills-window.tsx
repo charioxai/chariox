@@ -17,7 +17,7 @@ import { useSettingsCommands } from "../ui-actions/settings-commands.js"
 import { vaultStyles } from "./vault-styles.js"
 import { openProgramRoom, programAgentId } from "./program-room.js"
 import { Icon } from "../icon.js"
-import { DelayedLoadingMark } from "./files/delayed-loading-mark.js"
+import { LoadingMark } from "../loading-mark.js"
 import { InstallForm, NativeImport, PackageForm, RepositoryImport, type InstallPreset } from "./skills-forms.js"
 import { InheritedList, ProviderList, SkillList, type SkillRowActions } from "./skills-list.js"
 import { ActionMenu } from "./skills-menu.js"
@@ -74,7 +74,7 @@ export const SkillsWindow = memo(function SkillsWindow({ navigator, shell, kerne
     update: (skill: SkillProjection) => { management.closeDetail(); setForm({ kind: "update", preset: { kind: "update", skill } }) },
   }
   const body = !catalog
-    ? runtime === "missing" ? <div className="skills-empty" data-skills-unavailable>This machine has no Skills service. Update it to use skills.</div> : <DelayedLoadingMark />
+    ? runtime === "missing" ? <div className="skills-empty" data-skills-unavailable>This machine has no Skills service. Update it to use skills.</div> : <LoadingMark />
     : tab === "providers"
       ? <ProviderList entries={catalog.native} inspect={selection => { setForm(null); void management.inspectProvider(selection) }} importEntry={selection => { management.closeDetail(); setForm({ kind: "native", selection }) }} />
       : <>

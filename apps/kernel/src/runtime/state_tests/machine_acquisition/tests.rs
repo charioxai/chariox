@@ -105,7 +105,6 @@ async fn offload_automatic_setting_off_awaits_one_human_decision_before_returnin
         interaction_id: id.clone(),
         choice_id: "approve".into(),
         custom_reply: None,
-        username: None,
         passkey: None,
         passkey_remember_minutes: None,
         files: None,

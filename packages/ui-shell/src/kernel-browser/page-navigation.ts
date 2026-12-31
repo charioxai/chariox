@@ -28,8 +28,6 @@ export type NavigationDisplay = {
  switched?(): boolean
  /** The presented picture is a blank page (Chrome's white before the document's first paint). */
  blank?(): boolean
- /** Row 2780: composite the presented picture (VideoSink video frame + repair overlay canvas) onto `context` at full canvas pixel size. */
- snapshot?(context: CanvasRenderingContext2D): boolean
 }
 /** A snapshot is settled when complete, or (viewport-first, protocol 629) when its viewport records are complete and placed; packets without that field wait for a filled viewport.
  * `progressive`: a navigation's handover does not wait for the kept boxes to sit where the native page has them. */
@@ -38,7 +36,7 @@ export function mirrorViewportSettled(packet:Mirror2Packet|undefined,renderer:Pi
   ?!!renderer?.viewportFilled?.():packet.snapshot_viewport_complete&&(progressive||!!renderer?.viewportPlaced?.())))
 }
 type NavigationMirror = {
- renderer: {documentId?: string; frame?: HTMLIFrameElement; readyForHandover?(progressive?:boolean):Promise<boolean>; viewportFilled?():boolean; viewportPlaced?():boolean; handover?(focus?:boolean):void; releaseTypeAhead?():void; showHistoryPreview?(url:string,width:number,height:number):boolean; cancelHistoryPreview?():boolean; seedVideoTilesFromPreview?(canvas:HTMLCanvasElement,snapshotPreview?:(context:CanvasRenderingContext2D)=>boolean):number}
+ renderer: {documentId?: string; frame?: HTMLIFrameElement; readyForHandover?(progressive?:boolean):Promise<boolean>; viewportFilled?():boolean; viewportPlaced?():boolean; handover?(focus?:boolean):void; releaseTypeAhead?():void; showHistoryPreview?(url:string,width:number,height:number):boolean; cancelHistoryPreview?():boolean}
  synchronize(): Promise<Mirror2Packet>
 }
 const BLANK_HOLD_MS = 10_000
@@ -495,9 +493,6 @@ export class BrowserNavigationTransition {
    mirror.renderer.handover?.(focused)
    // A page without a focused element of its own still takes the keys, as Chrome's loaded page does: its document.
    if(focused&&this.options.canvas.ownerDocument.activeElement!==mirror.renderer.frame)mirror.renderer.frame?.focus({preventScroll:true})
-   // Row 2780: keep the last painted preview picture inside visible unbacked <video> boxes before hiding the
-   // preview canvas so autoplaying video never drops to an empty/black box while Mirror2's first region frame arrives.
-   if(this.showing&&this.presented?.documentId===doc)mirror.renderer.seedVideoTilesFromPreview?.(this.options.canvas,this.display?.snapshot)
    this.documentId=undefined;this.latest=undefined;this.showing=false;this.showingHistory=false;this.historyPaintPending=undefined;this.clearPendingHistory();this.commitEpoch++;this.rebound()
    if(this.display?.tabDisplay&&!this.closed){
     if(this.display.park){const parking=this.display.park(true);parking.catch(()=>{});if(this.running)this.parkRequest=parking}

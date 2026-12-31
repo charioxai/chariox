@@ -11,7 +11,6 @@ import type { KernelId, Navigator, RoomChange } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { DismissWhileLoading, openedSurface } from "./lazy-surfaces.js"
-import { withPressStyles } from "./press-ready.js"
 
 /** The Room's place among the person's favorites: whether it is one, and the star's toggle. */
 export type RoomFavorite = { readonly on: boolean; readonly toggle: () => void }
@@ -20,7 +19,7 @@ export type RoomFavorite = { readonly on: boolean; readonly toggle: () => void }
 export type RoomRemoteJobs = { readonly navigator: Navigator; readonly kernelId: KernelId; readonly sessionId: string }
 
 type RoomSettingsMenuProps = { readonly favorite?: RoomFavorite; readonly remoteJobs?: RoomRemoteJobs; readonly subject?: "Room" | "Workflow"; readonly initialAction?: RoomChange["kind"]; readonly title: string; readonly trigger: HTMLElement; readonly change: (change: RoomChange) => Promise<boolean>; readonly onClose: () => void }
-const roomSettingsMenuSurface = openedSurface("room-settings-menu.load", withPressStyles(() => import("./room-settings-menu.js")), (module, props: RoomSettingsMenuProps) => <module.RoomSettingsMenuBody {...props} />, () => null, props => <DismissWhileLoading anchor={props.trigger} onClose={props.onClose} />)
+const roomSettingsMenuSurface = openedSurface("room-settings-menu.load", () => import("./room-settings-menu.js"), (module, props: RoomSettingsMenuProps) => <module.RoomSettingsMenuBody {...props} />, () => null, props => <DismissWhileLoading anchor={props.trigger} onClose={props.onClose} />)
 export const RoomSettingsMenu = roomSettingsMenuSurface.Surface
 
 export const RoomSettings = memo(function RoomSettings({ title, change, deskActive, favorite, remoteJobs, subject = "Room" }: { readonly favorite?: RoomFavorite; readonly remoteJobs?: RoomRemoteJobs; readonly deskActive: boolean; readonly title: string; readonly change: (change: RoomChange) => Promise<boolean>; readonly subject?: "Room" | "Workflow" }) {

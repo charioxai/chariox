@@ -6,8 +6,8 @@ pub mod provider_profile_refusal;
 pub mod runtime_tool;
 mod user_domain_refusal;
 pub use actionable_refusals::{
-    message as actionable_refusal_message, person_message as actionable_refusal_person_message,
-    remote_steer_code, LOST_TURN_ENDING_CODE, PROVIDER_DEV_STUB_DISABLED_CODE,
+    message as actionable_refusal_message, remote_steer_code, LOST_TURN_ENDING_CODE,
+    PROVIDER_DEV_STUB_DISABLED_CODE,
 };
 pub use provider_profile_refusal::{ProviderProfileRefusal, UsageExhaustion};
 pub use user_domain_refusal::HostFailure;
@@ -18,87 +18,21 @@ use crate::session::SessionStatus;
 
 pub const AGENT_DEADLINE_REACHED: &str = "agent_deadline_reached";
 
-fn format_deadline_utc(deadline_ms: u64) -> Option<String> {
-    i64::try_from(deadline_ms)
+pub fn agent_deadline_refusal(deadline_ms: u64) -> DaemonError {
+    let message = i64::try_from(deadline_ms)
         .ok()
         .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|deadline| deadline.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-}
-
-fn is_internal_agent_id(name: &str) -> bool {
-    name.strip_prefix("agent-")
-        .is_some_and(|rest| rest.len() >= 16 && rest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-}
-
-fn deadline_ms_from_refusal(error: &DaemonError) -> Option<u64> {
-    let message = match error {
-        DaemonError::MachineRequest { code, message }
-        | DaemonError::RelayTransport { code, message, .. }
-            if code == AGENT_DEADLINE_REACHED =>
-        {
-            message.as_str()
-        }
-        _ => return None,
-    };
-    let rest = message.split_once("time limit ended at ")?.1;
-    let stamp = rest.get(..23)?;
-    let parsed = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S UTC").ok()?;
-    u64::try_from(parsed.and_utc().timestamp_millis()).ok()
-}
-
-pub fn agent_deadline_refusal(deadline_ms: u64) -> DaemonError {
-    let message = format_deadline_utc(deadline_ms).map_or_else(
-        || external_request_failure_message(AGENT_DEADLINE_REACHED).into(),
-        |time| {
-            format!("This agent’s time limit ended at {time}. The owner, or its parent, can extend or clear it with `agent deadline <agent> <duration|none>` and then prompt it again; the same agent continues with its context. Or start a new agent for new work.")
-        },
-    );
+        .map_or_else(
+            || external_request_failure_message(AGENT_DEADLINE_REACHED).into(),
+            |deadline| {
+                let time = deadline.format("%Y-%m-%d %H:%M:%S UTC");
+                format!("This agent’s time limit ended at {time}. The owner, or its parent, can extend or clear it with `agent deadline <agent> <duration|none>` and then prompt it again; the same agent continues with its context. Or start a new agent for new work.")
+            },
+        );
     DaemonError::MachineRequest {
         code: AGENT_DEADLINE_REACHED.into(),
         message,
     }
-}
-
-/// One short person-facing sentence for an ended agent time limit.
-/// Keeps the UTC format that client notice formatting turns into local clock time.
-pub fn agent_deadline_person_message(agent_name: Option<&str>, deadline_ms: Option<u64>) -> String {
-    let subject = agent_name
-        .map(str::trim)
-        .filter(|name| !name.is_empty() && !is_internal_agent_id(name))
-        .unwrap_or("This agent");
-    match deadline_ms.and_then(format_deadline_utc) {
-        Some(time) => format!("{subject}’s time limit ended at {time}."),
-        None => format!("{subject}’s time limit ended."),
-    }
-}
-
-pub fn agent_deadline_person_notice(
-    agent_name: Option<&str>,
-    deadline_ms: Option<u64>,
-    error: &DaemonError,
-) -> String {
-    agent_deadline_person_message(
-        agent_name,
-        deadline_ms.or_else(|| deadline_ms_from_refusal(error)),
-    )
-}
-
-/// Person-facing wording when a kernel refusal reaches a conversation notice.
-/// Leaves the agent/CLI `DaemonError` wording untouched while keeping typed commands,
-/// flags, and RPC names out of notices shown to people.
-pub fn person_error_message(error: &DaemonError) -> String {
-    if is_agent_deadline_refusal(error) {
-        return agent_deadline_person_notice(None, None, error);
-    }
-    match error {
-        DaemonError::MachineRequest { code, .. } | DaemonError::RelayTransport { code, .. } => {
-            if let Some(person) = actionable_refusal_person_message(code) {
-                return person.to_string();
-            }
-        }
-        _ => {}
-    }
-    error.to_string()
 }
 
 pub fn is_agent_deadline_refusal(error: &DaemonError) -> bool {
@@ -893,110 +827,5 @@ mod peer_delivery_error_tests {
         };
         assert!(!on_the_way_there.is_peer_answer_lost());
         assert!(on_the_way_there.is_answered_peer_refusal());
-    }
-
-    #[test]
-    fn row3016_agent_deadline_refusal_and_person_notice_stay_separate() {
-        let deadline_ms = 1_798_536_480_000; // 2026-12-29 09:28:00 UTC
-        let refusal = super::agent_deadline_refusal(deadline_ms);
-        let agent_text = refusal.to_string();
-        assert!(
-            agent_text.contains("`agent deadline <agent> <duration|none>`"),
-            "agent instruction must remain intact: {agent_text}"
-        );
-
-        let named =
-            super::agent_deadline_person_notice(Some("worker-1"), Some(deadline_ms), &refusal);
-        assert_eq!(
-            named,
-            "worker-1’s time limit ended at 2026-12-29 09:28:00 UTC."
-        );
-        assert!(!named.contains('`') && !named.contains("agent deadline"));
-
-        let from_error = super::person_error_message(&refusal);
-        assert_eq!(
-            from_error,
-            "This agent’s time limit ended at 2026-12-29 09:28:00 UTC."
-        );
-
-        let peer_refusal = DaemonError::RelayTransport {
-            operation: "read relay peer response",
-            code: super::AGENT_DEADLINE_REACHED.into(),
-            message: agent_text,
-            retryable: false,
-        };
-        assert_eq!(
-            super::agent_deadline_person_notice(
-                Some("agent-0123456789abcdef0123456789abcdef"),
-                None,
-                &peer_refusal,
-            ),
-            "This agent’s time limit ended at 2026-12-29 09:28:00 UTC."
-        );
-    }
-
-    #[test]
-    fn row3016_person_error_messages_contain_no_typed_commands_or_rpc_names() {
-        let codes = [
-            "provider_profile_unavailable",
-            super::PROVIDER_DEV_STUB_DISABLED_CODE,
-            "agent_not_in_session",
-            "agent_not_found",
-            "attachment_not_found",
-            "attachment_not_in_session",
-            "no_active_prompt",
-            "prompt_steer_rejected",
-            "heartbeat_interval_not_routable",
-            "secret_link_unavailable",
-            "vault_locked",
-            "target_vault_locked",
-            "secret_request_exists",
-            "secret_request_invalid",
-            "secret_request_denied",
-            "secret_request_unknown",
-            super::AGENT_DEADLINE_REACHED,
-            "agent_deadline_invalid",
-            "agent_deadline_cleanup_pending",
-            "slice_needs_new_worker",
-            "slice_placement_unavailable",
-            "kernel_unknown",
-            "kernel_ambiguous",
-            "kernel_offline",
-            "kernel_unpaired",
-            "kernel_access_ended",
-            "kernel_request_timeout",
-            "steer_unconfirmed",
-            "kernel_connection_lost",
-        ];
-        let forbidden = [
-            "`",
-            "--",
-            "agent deadline",
-            "agent spawn",
-            "chariox ",
-            "ListAgents",
-            "GetSessionState",
-            "AttachToSession",
-            "SetAgentDeadline",
-            "GetAgentDeadline",
-            "ListProviderAccountProfiles",
-            "CHARIOX_PROVIDER_DEV_STUB",
-        ];
-        for code in codes {
-            let err = DaemonError::MachineRequest {
-                code: code.into(),
-                message: super::actionable_refusal_message(code)
-                    .unwrap_or("raw refusal with `agent spawn --slice new`")
-                    .into(),
-            };
-            let person = super::person_error_message(&err);
-            assert!(!person.trim().is_empty(), "empty person text for {code}");
-            for token in forbidden {
-                assert!(
-                    !person.contains(token),
-                    "person message for `{code}` leaked `{token}`: {person}"
-                );
-            }
-        }
     }
 }

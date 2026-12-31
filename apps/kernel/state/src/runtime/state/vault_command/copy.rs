@@ -144,16 +144,16 @@ impl KernelRuntimeState {
         };
         if source.metadata.as_ref().is_some_and(|metadata| {
             metadata.payment_card.is_some()
-                || metadata.use_binding.as_ref().is_some_and(|binding| {
-                    binding.value_kind == crate::config::VaultValueKind::SiteLogin
-                        || matches!(binding.target, VaultUseTarget::MachineLogin { .. })
-                })
+                || matches!(
+                    metadata.use_binding.as_ref().map(|binding| &binding.target),
+                    Some(VaultUseTarget::MachineLogin { .. })
+                )
         }) || matches!(
             source.injection,
             UserCredentialInjectionConfig::Totp(_) | UserCredentialInjectionConfig::BackupCodes
         ) {
             return Err(error(
-                "payment cards, site logins, TOTP seeds, backup codes and Machine login entries cannot be copied",
+                "payment cards, TOTP seeds, backup codes and Machine login entries cannot be copied",
             ));
         }
         let _unlock = self

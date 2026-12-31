@@ -618,7 +618,10 @@ impl KernelRuntimeState {
         }
         // Held until the copy returns.
         let _unlock = unlock;
-        let peer = crate::transport::relay_discovery::get_live_kernel(&config, worker_kernel_id)
+        let discovery = crate::transport::relay_discovery::metadata_discovery_config(&config)
+            .await
+            .map_err(|_| lease_copy_failure(TRANSFER_TARGET_NOT_OWNED, provider))?;
+        let peer = crate::transport::relay_discovery::get_live_kernel(&discovery, worker_kernel_id)
             .await
             .map_err(|_| lease_copy_failure(TRANSFER_TARGET_NOT_OWNED, provider))?;
         // One operation per (account, worker): a retry returns the saved receipt, so a copy the

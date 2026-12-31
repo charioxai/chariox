@@ -27,12 +27,8 @@ export interface ComponentUpdates {
   readonly machineIdForKernel: (kernelId: KernelId | null) => string | null
   /** Whether the selected machine (all of its currently connected capable kernels, and at least one report) has answered. */
   readonly reportedForMachine: (machineId: string | null) => boolean
-  /** Whether a connected capable kernel on the selected machine has been asked and has not yet answered. */
-  readonly pendingForMachine: (machineId: string | null) => boolean
   /** Waiting update count for one selected kernel's machine (0 when that kernel has no machine reporting; all machines only when no kernel is asked about). */
   readonly countForKernel: (kernelId: KernelId | null) => number
-  /** Whether a Chariox update is actually available to install on the given kernel's machine. */
-  readonly hasCharioxUpdateForKernel?: (kernelId: KernelId | null) => boolean
   readonly outcomes: ReadonlyMap<string, ApplyOutcome>
   /** Asks every connected kernel to look for new releases now (Software Update opened). */
   readonly check: () => void
@@ -71,7 +67,6 @@ function writeSkipped(storage: ClientStorage | undefined, skipped: ReadonlyMap<s
 }
 
 const schedule = (run: () => void, delayMs: number) => { const timer = setTimeout(run, delayMs); return () => clearTimeout(timer) }
-const pendingLimitMs = 15_000
 
 /** The lines without the releases the person skipped. A machine that can no longer save lists a skipped Chariox again: it is the way out (row 2135). */
 export const withoutSkipped = (lines: readonly ComponentUpdateLine[], skipped: ReadonlyMap<string, string>, notSaving: ReadonlySet<string>): readonly ComponentUpdateLine[] =>
@@ -91,59 +86,23 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
     [own],
   )
   const asked = askedIds.join("\n")
-  const [failedKernels, setFailedKernels] = useState<ReadonlySet<KernelId>>(() => new Set())
   // One reader per asked kernel for as long as it is asked: a kernel that connects starts its own, and the others keep theirs.
-  const readers = useRef(new Map<KernelId, { readonly reader: ComponentUpdatesReader; readonly link: KernelLink; stopPendingTimer: (() => void) | null }>())
+  const readers = useRef(new Map<KernelId, { readonly reader: ComponentUpdatesReader; readonly link: KernelLink }>())
   useEffect(() => {
     const held = readers.current
-    return () => { for (const { reader, link, stopPendingTimer } of held.values()) { stopPendingTimer?.(); reader.stop(); void link.close() } held.clear() }
+    return () => { for (const { reader, link } of held.values()) { reader.stop(); void link.close() } held.clear() }
   }, [navigator, store])
   useEffect(() => {
     const wanted = new Set(asked.split("\n").filter(Boolean) as KernelId[])
-    for (const [kernelId, { reader, link, stopPendingTimer }] of readers.current) if (!wanted.has(kernelId)) { stopPendingTimer?.(); reader.stop(); void link.close(); readers.current.delete(kernelId) }
-    setFailedKernels(current => {
-      let changed = false
-      for (const kernelId of current) if (!wanted.has(kernelId)) changed = true
-      if (!changed) return current
-      return new Set([...current].filter(kernelId => wanted.has(kernelId)))
-    })
+    for (const [kernelId, { reader, link }] of readers.current) if (!wanted.has(kernelId)) { reader.stop(); void link.close(); readers.current.delete(kernelId) }
     for (const kernelId of wanted) {
       if (readers.current.has(kernelId)) continue
       const link = navigator.openViewLink(kernelId)
-      const clearTimer = () => {
-        const entry = readers.current.get(kernelId)
-        if (!entry?.stopPendingTimer) return
-        entry.stopPendingTimer()
-        entry.stopPendingTimer = null
-      }
-      const entry = {
-        link,
-        stopPendingTimer: null as (() => void) | null,
-        reader: startComponentUpdatesReader({
-          link, schedule, retryDelaysMs: kernelLinkRetryDelaysMs,
-          apply: entries => {
-            clearTimer()
-            setFailedKernels(current => {
-              if (!current.has(kernelId)) return current
-              const next = new Set(current)
-              next.delete(kernelId)
-              return next
-            })
-            store.put(componentUpdatesResource, kernelId, undefined, entries)
-          },
-          failed: error => {
-            clearTimer()
-            setFailedKernels(current => current.has(kernelId) ? current : new Set([...current, kernelId]))
-            reportBackgroundReadError("software-update.read", error)
-          },
-        }),
-      }
-      // Match the reader's 15 s request bound so a connected machine whose own view link never becomes ready stops spinning.
-      entry.stopPendingTimer = schedule(() => {
-        entry.stopPendingTimer = null
-        setFailedKernels(current => current.has(kernelId) ? current : new Set([...current, kernelId]))
-      }, pendingLimitMs)
-      readers.current.set(kernelId, entry)
+      readers.current.set(kernelId, { link, reader: startComponentUpdatesReader({
+        link, schedule, retryDelaysMs: kernelLinkRetryDelaysMs,
+        apply: entries => store.put(componentUpdatesResource, kernelId, undefined, entries),
+        failed: error => reportBackgroundReadError("software-update.read", error),
+      }) })
     }
   }, [navigator, store, asked])
   const [outcomes, setOutcomes] = useState<ReadonlyMap<string, ApplyOutcome>>(new Map())
@@ -196,13 +155,6 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
       && askedOnMachine.every(kernelId => reportedKernels.has(kernelId))
   }, [own, kernelMachineMap, askedIds, reportedKernels, reported])
 
-  const pendingForMachine = useCallback((machineId: string | null): boolean => {
-    const isPending = (kernelId: KernelId) => !reportedKernels.has(kernelId) && !failedKernels.has(kernelId)
-    if (!machineId) return askedIds.some(isPending)
-    const machineKernels = own.filter(kernel => kernelMachineMap.get(kernel.id) === machineId)
-    return machineKernels.some(kernel => askedIds.includes(kernel.id) && isPending(kernel.id))
-  }, [own, kernelMachineMap, askedIds, reportedKernels, failedKernels])
-
   const countForKernel = useCallback((kernelId: KernelId | null): number => {
     if (kernelId === null) return view.count
     const machineId = machineIdForKernel(kernelId)
@@ -212,19 +164,6 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
       && line.entry.status !== "applying"
       && outcomes.get(line.entry.installId) !== "sending",
     ).length
-  }, [machineIdForKernel, view, outcomes])
-
-  const hasCharioxUpdateForKernel = useCallback((kernelId: KernelId | null): boolean => {
-    if (!kernelId) return false
-    const machineId = machineIdForKernel(kernelId)
-    if (!machineId) return false
-    return view.lines.some(line =>
-      line.entry.machineId === machineId
-      && line.entry.componentId === "chariox"
-      && line.entry.availableVersion !== null
-      && line.entry.status !== "applying"
-      && outcomes.get(line.entry.installId) !== "sending",
-    )
   }, [machineIdForKernel, view, outcomes])
 
   const send = useKeyedAction<[ComponentUpdateLine]>("software-update.apply", line => line.entry.installId, async line => {
@@ -263,7 +202,7 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
   }, [storage])
   const check = useCallback(() => { for (const { reader } of readers.current.values()) reader.check() }, [])
   return useMemo(
-    () => ({ view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, pendingForMachine, countForKernel, hasCharioxUpdateForKernel, outcomes, check, apply, skip }),
-    [view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, pendingForMachine, countForKernel, hasCharioxUpdateForKernel, outcomes, check, apply, skip],
+    () => ({ view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, countForKernel, outcomes, check, apply, skip }),
+    [view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, countForKernel, outcomes, check, apply, skip],
   )
 }

@@ -244,26 +244,14 @@ export async function captureProtectedPage(browser, tab, values, targets, captur
   } catch { throw Error("MP-11: fill target capture unavailable; retry"); }
 }
 
-// The picture below even see-through layers ([red, green, blue, alpha], lowest first): each layer's share is taken out again,
-// skipping pixels inside any excluded opaque cover rect ([x, y, width, height] in still-local physical pixels).
-export function withoutLayers({ width, height, pixels }, layers, exclude = []) {
+// The picture below even see-through layers ([red, green, blue, alpha], lowest first): each layer's share is taken out again.
+export function withoutLayers({ width, height, pixels }, layers) {
   const maps = [0, 1, 2].map(channel => Uint8Array.from({ length: 256 }, (_, value) => {
     for (const layer of [...layers].reverse()) value = (value - layer[channel] * layer[3]) / (1 - layer[3]);
     return Math.min(255, Math.max(0, Math.round(value)));
   }));
   const out = Buffer.from(pixels);
-  const covered = exclude?.length
-    ? (x, y) => exclude.some(([rx, ry, rw, rh]) => x >= rx && x < rx + rw && y >= ry && y < ry + rh)
-    : null;
-  if (!covered) {
-    for (let i = 0; i < out.length; i += 4) for (let channel = 0; channel < 3; channel++) out[i + channel] = maps[channel][out[i + channel]];
-  } else {
-    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
-      if (covered(x, y)) continue;
-      const i = (y * width + x) * 4;
-      for (let channel = 0; channel < 3; channel++) out[i + channel] = maps[channel][out[i + channel]];
-    }
-  }
+  for (let i = 0; i < out.length; i += 4) for (let channel = 0; channel < 3; channel++) out[i + channel] = maps[channel][out[i + channel]];
   return { width, height, pixels: out };
 }
 

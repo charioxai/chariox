@@ -15,9 +15,9 @@ const phoneSkills = deferredChunk("phone-skill-picker", () => import("./phone-sk
 /** The list under the `$`; the text field keeps focus, and the keys go through the picker's `key`. */
 export const SkillPickerMenu = memo(function SkillPickerMenu({ picker, phone }: { readonly picker: SkillPicker; readonly phone: boolean }) {
   if (phone) return <PhoneSkillChoice picker={picker} />
-  if (picker.runtime === "missing") return <div className="provider-menu skill-picker" data-skill-picker data-prompt-owned="true" role="status"><div className="skill-picker-empty">This machine has no Skills service.</div></div>
-  if (picker.rows.length === 0) return picker.loaded ? <div className="provider-menu skill-picker" data-skill-picker data-prompt-owned="true" role="status"><div className="skill-picker-empty">No skill matches.</div></div> : null
-  return <div className="provider-menu skill-picker" data-skill-picker data-prompt-owned="true" role="listbox" aria-label="Skills">
+  if (picker.runtime === "missing") return <div className="skill-picker" data-skill-picker role="status">This machine has no Skills service.</div>
+  if (picker.rows.length === 0) return picker.loaded ? <div className="skill-picker" data-skill-picker role="status">No skill matches.</div> : null
+  return <div className="skill-picker" data-skill-picker role="listbox" aria-label="Skills">
     {picker.rows.map((row, position) => <NavRowButton key={row.id} role="option" className="nav-row-primary" aria-selected={position === picker.index} data-skill-row={row.id}
       onMouseDown={event => { event.preventDefault(); picker.choose(row) }}><span>{row.label}</span><small>{row.description}</small></NavRowButton>)}
   </div>

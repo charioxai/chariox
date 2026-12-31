@@ -190,12 +190,6 @@ test("row 1394: a page that scrolls on moves its thumb without a written style, 
     assert.ok(h.slides[1]!.currentTime > from)
     assert.equal(h.thumbY.style.transform, "")
     assert.ok("shown" in h.thumbY.dataset)
-    // Repeated scroll ticks while the thumb is already shown must not rewrite data-shown attribute.
-    let attrWrites = 0
-    const origSetAttr = h.thumbY.setAttribute.bind(h.thumbY)
-    h.thumbY.setAttribute = (name: string, value: string) => { attrWrites++; return origSetAttr(name, value) }
-    for (const top of [500, 600, 700, 800]) scroll(top)
-    assert.equal(attrWrites, 0, "scrolling while thumb is already shown must not rewrite data-shown")
   } finally {
     h.dispose()
   }

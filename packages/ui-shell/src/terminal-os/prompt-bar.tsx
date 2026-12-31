@@ -1,23 +1,19 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { ActionControl } from "./action-control.js"
 import { workflowNodeAgentName as humanTargetName, workflowNodeDisplayName } from "./workflows/workflow-node-name.js"
-import { AgentUsageMenu, DictationBanner, DictationModelMenu, DictationWaveform, LazySentAttachmentStrip, NewRoomPromptSettings, PromptAttachmentTiles, PromptPlusMenu, PromptSound, PromptVoiceConversation } from "./lazy-surfaces.js"
+import { AgentUsageMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptAttachmentTiles, PromptPlusMenu, PromptSound, PromptVoiceConversation } from "./lazy-surfaces.js"
 import { useKernelRestarted } from "./kernel-unreachable.js"
-import { assistantStatusDot, createWorktreeValue, promptSchedule, promptStarting, defaultKernel, kernelEntrySupportsUsageAlert, launchOf, localSessionRestarted, kernelIsListed, listedKernelIds, shownKernelIds, readNewRoomPicks, rememberPromptPicks, type FilesRegistryApi, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
+import { assistantStatusDot, createWorktreeValue, promptStarting, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, localSessionRestarted, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
 import { isUnlockedTalkRunning, UnlockedTalkGlassMark, unlockedTalkLabel, unlockedTalkLevels, unlockedTalkProblemText, useAutoClearNothingHeardTalk, type UnlockedTalk } from "./unlocked-talk-state.js"
 import { sendDeviceLockAction } from "./data/use-lock-enforcement.js"
 import { flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
 import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/prompt-draft-events.js"
-import { memo, startTransition, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type Dispatch, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type RefObject, type SetStateAction } from "react"
+import { memo, startTransition, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type Dispatch, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject, type SetStateAction } from "react"
 import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
 import type { LiveAudioDriver } from "./data/browser-live-audio.js"
 import { keyboardWasLast, watchInputModality } from "../kernel-browser/input-modality.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
-
-let loadedDraftBlobs: typeof import("./prompt-draft-blobs.js") | null = null
-const loadDraftBlobs = () => loadedDraftBlobs ? Promise.resolve(loadedDraftBlobs) : import("./prompt-draft-blobs.js").then(m => (loadedDraftBlobs = m))
 
 const emptyLaunchState: LaunchState = { byKernel: {} }
 
@@ -45,50 +41,24 @@ const idleMachineRoom: MachineRoomLaunchState = {
   cancelMachineRoom: async () => false,
 }
 import {
-  assistantKey, defaultAssistantOf, dictationSetupKey, isKernelAwayMessage, isCreationDraftId, newRoomDraftId, rememberCreationDraft, forgetCreationDraft, recoverCreationDrafts, agentsOfRoom, agentContextView, insertDictatedWords, promptTargetKernel, roomsOf, promptHistoryKey, promptDraftId, readPromptDraft, resolvePromptTarget, savePromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, refuseUnsentPrompt, releaseUnsentPrompt, recoverUnsentPrompts, hasLargeDraftAttachments, isExternalDraftAttachment, withoutExternalDraftAttachments,
-  type KernelId, type OutlineKernel, type NewRoomOptions, type AgentRef, type ClientStorage, type ClientStorageKey, type DictationRecorder, type KernelLink, type Navigator, type PersonAssistantRow, type PromptAttachment, type PromptDraft, type PromptTarget,
+  assistantKey, defaultAssistantOf, dictationSetupKey, isKernelAwayMessage, isCreationDraftId, newRoomDraftId, rememberCreationDraft, forgetCreationDraft, recoverCreationDrafts, agentsOfRoom, agentContextView, insertDictatedWords, promptTargetKernel, kernelConnectivity, roomsOf, noteFile, noteMime, readNote, promptHistoryKey, promptDraftId, readPromptDraft, resolvePromptTarget, savePromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, refuseUnsentPrompt, releaseUnsentPrompt, recoverUnsentPrompts, PreparedRoomCreationError,
+  type KernelId, type OutlineKernel, type NewRoomOptions, type AgentRef, type ClientStorage, type ClientStorageKey, type DictationRecorder, type KernelLink, type Navigator, type PersonAssistantRow, type PromptDraft, type PromptTarget,
 } from "@chariox/terminal-domain"
 import { focusKey, type PromptFocus } from "./prompt-focus.js"
-import { activeDesk, activeTabForFrame, isPrintableAltChar, tabsForFrame, shouldFocusPromptForKey, shouldSelectPromptForKey, shellCreatingRoom, shellPromptContext, type CreatingRoom, type ShellState } from "@chariox/terminal-os-model"
+import { activeDesk, activeTabForFrame, tabsForFrame, shouldFocusPromptForKey, shouldSelectPromptForKey, shellCreatingRoom, shellPromptContext, type CreatingRoom, type ShellState } from "@chariox/terminal-os-model"
 import type { PromptCaptureHost } from "../platform/prompt-capture.js"
 import type { ScreenshotVersion, ScreenshotVersions } from "../screenshot/editor/version.js"
 import { useCarryAgent } from "./carry-state.js"
 import type { PromptNotesHost } from "@chariox/terminal-domain"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import { kernelLinkClient } from "@chariox/ui-web-platform/kernel-link-client"
-import {
-  footerNewRoomReadiness,
-  promptKernelChangeToken,
-  promptKernelsSignature,
-  promptSendBlockCause,
-} from "./data/prompt-connectivity.js"
-export { promptKernelsSignature } from "./data/prompt-connectivity.js"
 import { Icon } from "./icon.js"
 import { SkillChips, SkillPickerMenu, useSkillPicker } from "./skill-picker.js"
 import { usePhoneFocus, useTalkWhileLocked } from "./talk-while-locked.js"
 import { type NewRoomPromptSelection } from "./new-room-prompt-settings.js"
 import type { NewRoomDraft, NewRoomRetry } from "./new-room.js"
 import { NewRoomDialog } from "./new-room-dialog.js"
-import { PromptAttachmentLoads, type AttachmentLoadHandle } from "./prompt-attachment-loads.js"
-import {
-  attachmentReadFailureMessage,
-  editPromptAttachment,
-  noteFile,
-  notifyPromptSendFailure,
-  pendingAttachmentsForFiles,
-  preparePromptFiles,
-  promptNeedsFileTransfer,
-  runQueuedSendBehindReads,
-  uploadReloadNoteText,
-  workflowSendFailureNotice,
-} from "./prompt-attachment-actions.js"
-import {
-  beginNewRoomCreation,
-  closeReturnedNewRoomDraft,
-  handleMachineRoomCreated,
-  runDispatchNewRoomSend,
-  syncRetryServiceTierPicks,
-} from "./prompt-new-room-actions.js"
+import { readPromptFiles } from "./prompt-attachments.js"
 import { drainPromptRecalls, promptRecalls } from "./prompt-recall.js"
 
 function interruptedOfferKey(principal: string, draftKey: string): ClientStorageKey<string> {
@@ -118,17 +88,15 @@ function interruptedNoteKey(principal: string, draftKey: string): ClientStorageK
 }
 import { PromptSettings } from "./prompt-settings.js"
 import { useCompact } from "./use-compact.js"
-import { getFloatingPromptChunkSnapshot, loadFloatingPromptRuntime, useFloatingPromptChunk } from "./floating-prompt-pref.js"
-import type { DesktopFloatingPromptApi } from "./floating-prompt-runtime.js"
 import { startTalkEvent, unfoldPromptEvent, usePhonePrompt } from "./use-phone-prompt.js"
 import { DESKTOP_AUTO_MAX_ROWS, measureComposerDragBounds, PHONE_AUTO_MAX_ROWS, useComposerSize } from "./use-composer-size.js"
-import { isDictationLive, useDictation, useDictationKernel, type VoicePlaybackBridge } from "./use-dictation.js"
+import { isDictationLive, useDictation, type VoicePlaybackBridge } from "./use-dictation.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useAgentUsage } from "./use-usage-reference.js"
 
-import { useDeferredChunk } from "./deferred-chunk.js"
-import { phonePromptLayoutChunk } from "./phone-prompt-layout-chunk.js"
+import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 
+const phonePromptLayoutChunk = deferredChunk("phone-prompt-layout", () => import("./phone-prompt-layout.js"))
 const PhonePromptLayoutSlot = memo(function PhonePromptLayoutSlot(props: import("./phone-prompt-layout.js").PhonePromptLayoutProps) {
   const state = useDeferredChunk(phonePromptLayoutChunk)
   if (state === "loading" || state === "failed") return null
@@ -146,6 +114,17 @@ import { canStartFooterNewRoom, isFooterNewRoomWarming, listedRoomSelection, res
 
 const noteRetryFirstMs = 3_000, noteRetryMaxMs = 30_000
 const noopSubscribe = () => () => {}
+
+const workflowSendFailureNotice = async (kernelName: string, cause: PromptFailureCause): Promise<string> => {
+  const { promptFailureText } = await import("@chariox/terminal-domain/dist/prompt/prompt-failure-text.js")
+  const name = kernelName || "This machine"
+  const cleanCause: PromptFailureCause = cause.kind === "refused" && isKernelAwayMessage(cause.reason) ? { kind: "refused", reason: "" } : cause
+  const text = promptFailureText({ agent: { kernelId: "" as KernelId, sessionId: "", agentId: "" }, action: "send", cause: cleanCause, kernelName: name })
+  const what = cleanCause.kind === "refused" && text.what.startsWith(`${name} `)
+    ? `This prompt was not sent${text.what.slice(name.length).replace(/^ did not take this prompt/, "")}`
+    : text.what
+  return `${what} ${text.todo}`
+}
 
 const INITIAL_ASSISTANT_DRAFT_ID = JSON.stringify(["assistant", "initial"])
 
@@ -228,7 +207,6 @@ type PromptBarProps = {
   readonly onSelectMachine?: ((kernel: KernelId) => void) | undefined
   readonly registerCancelMachine?: (cancel: ((creatingId: string) => Promise<boolean>) | null) => void
   readonly openAccounts: (kernelId: KernelId) => void
-  readonly openMachines?: (() => void) | undefined
   readonly openDictationSettings: (kernelId: KernelId | null) => void
   readonly creation: CreatingRooms
   readonly dictationRecorder: DictationRecorder | undefined
@@ -243,17 +221,8 @@ type PromptBarProps = {
   readonly principal: string
   readonly openRoom: (agent: AgentRef & { readonly title: string }) => Promise<void>
   readonly notify: (message: string) => void
-  readonly getFiles?: (() => Promise<FilesRegistryApi>) | undefined
   readonly unlockedTalk?: UnlockedTalk | null | undefined
   readonly unlockedTalkSurfaceKey?: string | undefined
-  readonly desktopPromptHidden?: boolean | undefined
-  readonly desktopPromptHidePending?: boolean | undefined
-  readonly desktopPromptWantsHidden?: boolean | undefined
-  readonly onDesktopPromptKeptShownChange?: ((kept: boolean) => void) | undefined
-  readonly promptActiveForWidenRef?: MutableRefObject<() => boolean> | undefined
-  readonly onDesktopPromptHiddenChange?: ((hidden: boolean) => void) | undefined
-  readonly desktopPromptControlRef?: MutableRefObject<((hidden: boolean) => void) | null> | undefined
-  readonly desktopQuestionSignal?: string | undefined
 }
 
 type PromptBarInnerProps = PromptBarProps & {
@@ -291,7 +260,6 @@ function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInner
     && prev.onSelectMachine === next.onSelectMachine
     && prev.registerCancelMachine === next.registerCancelMachine
     && prev.openAccounts === next.openAccounts
-    && prev.openMachines === next.openMachines
     && prev.openDictationSettings === next.openDictationSettings
     && prev.creation === next.creation
     && prev.dictationRecorder === next.dictationRecorder
@@ -305,17 +273,8 @@ function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInner
     && prev.principal === next.principal
     && prev.openRoom === next.openRoom
     && prev.notify === next.notify
-    && prev.getFiles === next.getFiles
     && prev.unlockedTalk === next.unlockedTalk
     && prev.unlockedTalkSurfaceKey === next.unlockedTalkSurfaceKey
-    && prev.desktopPromptHidden === next.desktopPromptHidden
-    && prev.desktopPromptHidePending === next.desktopPromptHidePending
-    && prev.desktopPromptWantsHidden === next.desktopPromptWantsHidden
-    && prev.onDesktopPromptKeptShownChange === next.onDesktopPromptKeptShownChange
-    && prev.promptActiveForWidenRef === next.promptActiveForWidenRef
-    && prev.onDesktopPromptHiddenChange === next.onDesktopPromptHiddenChange
-    && prev.desktopPromptControlRef === next.desktopPromptControlRef
-    && prev.desktopQuestionSignal === next.desktopQuestionSignal
 }
 
 export function PromptBar(props: PromptBarProps) {
@@ -353,6 +312,24 @@ export function PromptBar(props: PromptBarProps) {
 export interface PromptWatchedRoom {
   readonly kernelId: KernelId
   readonly sessionId: string
+}
+
+/** Narrow signature of kernel metadata/connectivity consumed by `PromptBarInner`, ignoring heartbeat ticks. */
+export function promptKernelsSignature(kernels: ReturnType<Navigator["kernels"]["get"]>): string {
+  const parts: string[] = [
+    listedKernelIds(kernels).join("\x1f"),
+    shownKernelIds(kernels).join("\x1f"),
+    defaultKernel(kernels) ?? "",
+  ]
+  for (const id of Object.keys(kernels.byId).sort()) {
+    const entry = kernels.byId[id as KernelId]
+    if (!entry) continue
+    const conn = kernelConnectivity(entry)
+    parts.push(
+      `${id}\x1f${entry.name}\x1f${kernelIsListed(entry) ? 1 : 0}\x1f${conn.state}\x1f${kernelEntrySupportsServiceTier(entry) ? 1 : 0}\x1f${kernelEntrySupportsUsageAlert(entry) ? 1 : 0}`,
+    )
+  }
+  return parts.join("\x1e")
 }
 
 /** Narrow signature of only the rooms watched by `PromptBarInner` (phase, existence, title, projectId). */
@@ -394,20 +371,10 @@ export function promptAgentsSignature(agents: ReturnType<Navigator["agents"]["ge
   return parts.join("\x1e")
 }
 
-const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus: frontAssistant, exposed, lockKernel, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, getFiles, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, openMachines, unlockedTalk = null, unlockedTalkSurfaceKey, desktopPromptHidden = false, desktopPromptHidePending = false, desktopPromptWantsHidden = false, onDesktopPromptKeptShownChange, promptActiveForWidenRef, onDesktopPromptHiddenChange, desktopPromptControlRef, desktopQuestionSignal = "", currentShell, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
+const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus: frontAssistant, exposed, lockKernel, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, unlockedTalk = null, unlockedTalkSurfaceKey, currentShell, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
   // The Room just created and its first agent are known before the Navigator lists them.
   const [opening, setOpening] = useState<(AgentRef & { readonly title: string }) | null>(null)
-  // Row 3026: prompts sent to the very first Assistant before ensure_default creates an agent id stay visible from millisecond 0.
-  const [unanchoredPending, setUnanchoredPending] = useState<readonly { readonly id: string; readonly text: string; readonly attachments: readonly PromptAttachment[]; readonly attachmentSizes?: Readonly<Record<string, number>> }[]>([])
-  const addUnanchoredPending = (text: string, attachments: readonly PromptAttachment[], attachmentSizes?: Readonly<Record<string, number>>): string => {
-    const id = `starting-${crypto.randomUUID()}`
-    setUnanchoredPending(rows => [...rows, { id, text, attachments, ...(attachmentSizes ? { attachmentSizes } : {}) }])
-    return id
-  }
-  const clearUnanchoredPending = (pendingId: string) => {
-    setUnanchoredPending(rows => rows.some(row => row.id === pendingId) ? rows.filter(row => row.id !== pendingId) : rows)
-  }
   const carry = useCarryAgent()
   const compact = useCompact()
   const desk = activeDesk(state)
@@ -420,29 +387,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const composerId = useId()
   const [resizingPrompt, setResizingPrompt] = useState(false)
   const drafts = useRef(new Map<string, PromptDraft>())
-  // Row 3036: client-side File handles for large attachments waiting to upload via WriteKernelFile on send.
-  const uploadFiles = useRef(new Map<string, File>())
-  useEffect(() => () => { uploadFiles.current.clear() }, [])
-  const sizesForAttachments = (attachments: readonly PromptAttachment[]): Record<string, number> => {
-    const sizes: Record<string, number> = {}
-    for (const attachment of attachments) {
-      const file = uploadFiles.current.get(attachment.url)
-      if (file) sizes[attachment.url] = file.size
-    }
-    return sizes
-  }
-  const releaseUploadFileIfUnused = (url: string) => {
-    for (const draft of drafts.current.values()) {
-      if (draft.attachments.some(attachment => attachment.url === url)) return
-    }
-    uploadFiles.current.delete(url)
-  }
   const loading = useRef(new Set<string>())
-  const attachmentLoads = useRef<PromptAttachmentLoads | null>(null)
-  attachmentLoads.current ??= new PromptAttachmentLoads()
-  // A New Room created while files are still being read takes the draft with it; the files follow it there.
-  const moved = useRef(new Map<string, string>())
-  const draftKeyNow = (key: string) => { let at = key; while (moved.current.has(at)) at = moved.current.get(at)!; return at }
   // Follow-ups keep their order within a destination; another kernel or agent never waits for that link.
   const sends = useRef(new Map<string, Promise<unknown>>())
   const dictationActiveRef = useRef(false)
@@ -764,7 +709,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     () => target.kind === "newRoom" ? resolveFooterNewRoom({ kernels, launches, directoryReady: directory.state === "ready", selection: newRoomSelection, preferred: target.kernelId ?? selectedMachine, now: Date.now() }) : null,
     [target.kind, target.kind === "newRoom" ? target.kernelId : null, kernels, launches, directory.state, newRoomSelection, selectedMachine, providerRegistry],
   )
-  const footerReadiness = footerNewRoomReadiness(footerNewRoom, directory.state === "ready", newRoomSelection.picks)
+  const footerConnectivity = footerNewRoom?.present ? kernelConnectivity(footerNewRoom.present).state : null
   const activeMachineDraft = activeReturnedDraftId ? returnedMachineDrafts.find(draft => draft.draftId === activeReturnedDraftId) ?? null : null
   const dialogRetry = activeMachineDraft ? null : retry
   const dialogDraftKey = activeMachineDraft?.draftId ?? dialogRetry?.draftId ?? newRoomDraftId
@@ -798,7 +743,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const listedKernel = room ? kernels.byId[room.kernelId] : undefined
   // A kernel that is certainly out of reach fails a send at once, with the reason, and keeps the draft. While its link is unknown, opening or being reopened the prompt
   // leaves the Prompt bar and waits in the pane, and goes once the link is up. Connection state is shown by the indicator alone.
-  const kernelChangeToken = promptKernelChangeToken(listedKernel)
+  const away = listedKernel ? kernelConnectivity(listedKernel) : null
   const isOpening = opening !== null && room !== null && opening.kernelId === room.kernelId && opening.sessionId === room.sessionId
   const matchedAssistant = activeAssistant ?? (agent ? assistantForAgent(agent) : null)
   const matchedAssistantName = matchedAssistant ? (humanTargetName(matchedAssistant.name) || "Assistant") : ""
@@ -849,7 +794,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       if (current && chosen) setNodeLabel({ key: nodeKey, id: chosen.id, name: chosen.name, agentId: chosen.agentId })
     }, error => { if (current && !isKernelAwayMessage(error instanceof Error ? error.message : String(error))) reportUiError("prompt-bar.workflow-nodes", error) })
     return () => { current = false }
-  }, [navigator, nodeKey, nodeRoomPhase, kernelChangeToken, nodeConfiguration])
+  }, [navigator, nodeKey, nodeRoomPhase, away?.state, nodeConfiguration])
   const nodeAgent = node && nodeLabel?.key === nodeKey && nodeLabel.agentId
     ? agentsOfRoom(agents, node.kernelId, node.sessionId).find(a => a.id === nodeLabel.agentId)
     : undefined
@@ -862,7 +807,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const moveDraftToCreatingRef = useRef<(creatingId: string) => string>(() => "")
   const restoreCreatingDraftRef = useRef<(draftId: string) => void>(() => {})
   const deliverRef = useRef<((target: PromptTarget, prompt: PromptDraft) => Promise<void>) | null>(null)
-  const queueRoomCreatedSendRef = useRef<((key: string, agent: AgentRef) => void) | null>(null)
   const [liveMachineRoom, setLiveMachineRoom] = useState<MachineRoomLaunchState | null>(null)
   const machineRoom = liveMachineRoom ?? idleMachineRoom
   const machineRoomOptions: MachineRoomLaunchProps = {
@@ -888,15 +832,24 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     onCloseNewRoom: () => { setPanel(null); setSheet(null) },
     onOpenSheetForVault: draft => { setSheet({ draftKey: draft.draftId ?? newRoomDraftId, kernel: draft.kernel, projectId: draft.picks.project?.startsWith("existing:") ? draft.picks.project.slice("existing:".length) : null, alias: draft.alias, agentName: draft.agentName, picks: draft.picks }) },
     onRoomCreated: (kernelId, options, agent, _draft, draftId, creatingId, loginsStaying) => {
-      handleMachineRoomCreated({
-        kernelId, options, agent, draftId, creatingId, loginsStaying,
-        storage, principal, drafts: drafts.current, loading: loading.current, moved: moved.current,
-        rememberedCreations: rememberedCreations.current, attachmentLoads: attachmentLoads.current!,
-        draftKeyNow, returnedMachineDraftsRef, setReturnedMachineDrafts, setActiveReturnedDraftId,
-        setNewRoomSelection, setOpening, creation, kernels, notify,
-        sendFirstPromptByDraft: sendFirstPromptByDraft.current, put,
-        queueRoomCreatedSend: queueRoomCreatedSendRef.current, deliver: deliverRef.current,
-      })
+      rememberCreatedRoom(storage, principal, kernelId, options, agent.projectId ?? undefined, options.workspaceDirectory !== undefined ? agent.options.workspaceId : undefined)
+      setNewRoomSelection({ kernel: null, picks: readNewRoomPicks(storage, principal).picks ?? {} })
+      const nextReturned = returnedMachineDraftsRef.current.filter(item => item.draftId !== draftId)
+      returnedMachineDraftsRef.current = nextReturned
+      setReturnedMachineDrafts(nextReturned)
+      setActiveReturnedDraftId(prev => prev === draftId ? null : prev)
+      setOpening(agent)
+      const key = promptDraftId({ kind: "agent", source: "window", agent })
+      const prompt = drafts.current.get(draftId) ?? readPromptDraft(storage, principal, draftId)
+      if (put(key, prompt)) { forgetCreationDraft(storage, principal, draftId); rememberedCreations.current.delete(draftId); put(draftId, { text: "", attachments: [] }) }
+      const reading = loading.current.has(draftId)
+      if (reading) { moved.current.set(draftId, key); loading.current.add(key) }
+      creation.resolve(creatingId, agent)
+      const machineName = kernels.byId[kernelId]?.name ?? "the new machine"
+      notify(`Room ${options.alias.trim() || "New Room"} is open on ${machineName}.${loginsStaying.length > 0 ? ` Your ${loginsStaying.join(" and ")} login can't go there: sign in on it from Settings.` : ""}`)
+      const shouldSend = sendFirstPromptByDraft.current.get(draftId) === true
+      sendFirstPromptByDraft.current.delete(draftId)
+      if (shouldSend && !reading) void deliverRef.current?.({ kind: "agent", source: "window", agent }, prompt)
     },
   }
   useEffect(() => {
@@ -972,19 +925,11 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const focusWhenShown = useRef(false)
   const talkWhenShown = useRef(false)
   const startTalkRef = useRef<() => void>(() => {})
-  const desktopHiddenPendingRef = useRef(false)
   useEffect(() => {
     const bar = phone.bar.current
     if (!bar) return
-    const unfold = () => {
-      flushSync(() => {
-        phone.fold(false)
-        if (desktopHiddenPendingRef.current) markPromptUsedRef.current()
-      })
-      input.current?.focus()
-    }
+    const unfold = () => { flushSync(() => phone.fold(false)); input.current?.focus() }
     const startTalk = () => {
-      if (desktopHiddenPendingRef.current) flushSync(() => markPromptUsedRef.current())
       if (phone.folded) {
         if (!phone.active) focusWhenShown.current = true
         talkWhenShown.current = true
@@ -1014,40 +959,22 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       startTalkRef.current()
     }
   }, [phone.folded, phone.active])
+  // A New Room created while files are still being read takes the draft with it; the files follow it there.
+  const moved = useRef(new Map<string, string>())
   const [history, setHistory] = useState<readonly string[]>(() => storage.read(promptHistoryKey(principal)) ?? [])
   const [storageUnavailable, setStorageUnavailable] = useState(false)
   // Sends finish one after another, each after renders that may not have happened yet: each adds to the latest list, not to its own.
   const latestHistory = useRef(history)
   const historyIndex = useRef(-1)
   const historyDraft = useRef("")
-  // Row 3024 + Row 3036: keep only the check "is there a big file in this draft?" on cold load; IndexedDB code loads lazily.
-  const blobOwner = useRef({})
-  const sendingBlobs = useRef(new Set<string>())
-  const hasIdb = () => typeof indexedDB !== "undefined"
-  const withBlobs = (fn: (m: typeof import("./prompt-draft-blobs.js")) => unknown) => { void loadDraftBlobs().then(fn).catch(() => {}) }
-  const blobCtx = (key: string) => ({
-    owner: blobOwner.current, storage, principal, key, activeDraftId: id, drafts: drafts.current, uploadFiles: uploadFiles.current, restored: restored.current,
-    redraw, put, notify,
-  })
-  const hydrateDraft = (key: string) => {
-    if (hasIdb() && (drafts.current.get(key) ?? readPromptDraft(storage, principal, key)).attachments.some(isExternalDraftAttachment)) {
-      withBlobs(m => m.hydrateDraftBlobs(blobCtx(key)))
+  const persist = (key: string, draft: PromptDraft) => {
+    const result = savePromptDraft(storage, principal, key, draft, [...restored.current.get(key) ?? []])
+    if (result.saved) {
+      restored.current.delete(key)
+      notifyPromptDraftChanged(principal, key, draft)
     }
-  }
-  const persist = (key: string, draft: PromptDraft, prev?: readonly PromptAttachment[]) => {
-    const large = hasLargeDraftAttachments(draft)
-    const saveFallback = () => {
-      const result = savePromptDraft(storage, principal, key, large ? withoutExternalDraftAttachments(draft) : draft, [...restored.current.get(key) ?? []])
-      if (result.saved) { restored.current.delete(key); notifyPromptDraftChanged(principal, key, draft) }
-      else reportUiError("prompt-bar.draft-save", result.reason)
-      return result.saved
-    }
-    if (hasIdb() && (large || prev?.some(isExternalDraftAttachment) || (prev?.length && loadedDraftBlobs))) {
-      if (loadedDraftBlobs) return loadedDraftBlobs.persistDraftWithBlobs(blobCtx(key), draft, prev)
-      void loadDraftBlobs().then(m => m.persistDraftWithBlobs(blobCtx(key), draft, prev)).catch(saveFallback)
-      return true
-    }
-    return saveFallback()
+    if (!result.saved) reportUiError("prompt-bar.draft-save", result.reason)
+    return result.saved
   }
   const pendingPersist = useRef<{ key: string; draft: PromptDraft; timer: ReturnType<typeof setTimeout> | null } | null>(null)
   const flushPersist = () => {
@@ -1091,24 +1018,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const rememberedCreations = useRef(new Set<string>())
   const offeredInterruptedTurns = useRef(new Map<string, string>())
   const interruptedDraftNotes = useRef(new Map<string, string | null>())
-  const mounted = useRef(true)
-  const pageUnloading = useRef(false)
-  useEffect(() => {
-    mounted.current = true
-    pageUnloading.current = false
-    const onUnload = () => { pageUnloading.current = true }
-    if (typeof window !== "undefined") {
-      window.addEventListener("beforeunload", onUnload)
-      window.addEventListener("pagehide", onUnload)
-    }
-    return () => {
-      mounted.current = false
-      if (typeof window !== "undefined") {
-        window.removeEventListener("beforeunload", onUnload)
-        window.removeEventListener("pagehide", onUnload)
-      }
-    }
-  }, [])
   useEffect(() => {
     rememberedCreations.current.clear()
     offeredInterruptedTurns.current.clear()
@@ -1149,7 +1058,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       // Cancel any pending debounced write whenever this draft is replaced or cleared, including
       // non-persisting send clears (deliver() calls put(key, emptyDraft, false) after holdUnsentPrompt).
       cancelPendingPersist(key)
-      if (persistDraft) saved = persist(key, draft, previous?.attachments)
+      if (persistDraft) saved = persist(key, draft)
     }
     if (deferRender) startTransition(() => redraw(value => value + 1))
     else redraw(value => value + 1)
@@ -1182,7 +1091,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (recovered.text || recovered.attachments.length) {
       put(key, recovered, false)
       notifyPromptDraftChanged(principal, key, recovered)
-      hydrateDraft(key)
     }
   }
   useEffect(() => {
@@ -1213,17 +1121,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useEffect(() => { if (!current.text.trim()) setDictatedDraftId(null) }, [current.text])
   useEffect(() => { if (agent && draftEmpty) navigator.prompts.dismissFailure(agent, "send") }, [navigator, agent?.kernelId, agent?.sessionId, agent?.agentId, draftEmpty])
   useEffect(() => {
-    uploadFiles.current.clear()
-    sendingBlobs.current.clear()
-    loadedDraftBlobs?.resetDraftBlobs(blobOwner.current, principal)
     const recovered = recoverCreationDrafts(storage, principal)
     if (!recovered.saved) reportUiError("prompt-bar.draft-restore", recovered.reason)
     else if (recovered.recovered > 0) redraw(value => value + 1)
-    if (hasIdb() && storage.read({ name: `chariox.os.v1.prompt-blob-drafts:${encodeURIComponent(principal)}`, parse: r => r, serialize: r => r })) {
-      withBlobs(m => m.pruneOrphanDraftBlobs(blobCtx(id)))
-    }
   }, [storage, principal])
-  useEffect(() => { hydrateDraft(id) }, [storage, principal, id])
   // `$` lists the focused agent's skills; the text field keeps the focus and its cursor.
   const [cursor, setCursor] = useState(0)
   const skills = useSkillPicker({
@@ -1242,17 +1143,16 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     }
     dictationAnchor.current = null
     setDictationProblem(null)
-    const latestDraft = drafts.current.get(id) ?? current
-    const hasSkillContext = latestDraft.text.includes("$") || value.includes("$") || skills.chips.length > 0
+    const hasSkillContext = current.text.includes("$") || value.includes("$") || skills.chips.length > 0
     if (hasSkillContext) {
-      skills.edited(latestDraft.text, value)
+      skills.edited(current.text, value)
       setCursor(position)
     }
-    const prevEmpty = latestDraft.text.trim().length === 0
+    const prevEmpty = current.text.trim().length === 0
     const nextEmpty = value.trim().length === 0
     // On mid-word phone typing where sendability and skill context are unchanged, avoid blocking key-to-echo paint on a synchronous PromptBar re-render and localStorage write.
     const deferTyping = phone.active && !prevEmpty && !nextEmpty && !hasSkillContext && !value.includes("\n")
-    put(id, { ...latestDraft, text: value }, true, deferTyping)
+    put(id, { ...current, text: value }, true, deferTyping)
     historyIndex.current = -1
     if (value === "/" && !phone.active) { setPlusOrigin("slash"); setPanel("plus") }
     else if (panel === "plus" && plusOrigin === "slash") setPanel(null)
@@ -1297,8 +1197,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }, [storage, principal])
   const latest = useRef({ id, current, target, panel, pending: creating, activeAssistant, frontAssistant })
   latest.current = { id, current, target, panel, pending: creating, activeAssistant, frontAssistant }
-  const targetKernel = target.kind === "newRoom" ? newRoomSelection.kernel ?? promptTargetKernel(target) : promptTargetKernel(target)
-  const dictationKernel = useDictationKernel(targetKernel)
+  const dictationKernel = target.kind === "newRoom" ? newRoomSelection.kernel ?? promptTargetKernel(target) : promptTargetKernel(target)
   const voiceSpeaker = useRef<VoicePlaybackBridge | null>(null)
   const voiceConversationEndRef = useRef<(() => void) | null>(null)
   const voiceConversationSpeakerControlRef = useRef<((speaker: boolean) => void) | null>(null)
@@ -1381,7 +1280,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     recorder: dictationRecorder,
     navigator,
     kernelId: dictationKernel,
-    ...(agent && dictationKernel === targetKernel ? { context: { sessionId: agent.sessionId, agentId: agent.agentId } } : {}),
+    ...(agent ? { context: { sessionId: agent.sessionId, agentId: agent.agentId } } : {}),
     speakerBridgeRef: voiceSpeaker,
   }, words => {
     const { id: key } = latest.current, draft = drafts.current.get(key) ?? latest.current.current
@@ -1433,198 +1332,43 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   changeRef.current = change
   const phoneRouteRef = useRef(phone)
   phoneRouteRef.current = phone
-  const floatingChunk = useFloatingPromptChunk()
-  const desktopHidden = !compact && desktopPromptHidden && floatingChunk.status === "ready"
-  const [floatingOpen, setFloatingOpen] = useState(false)
-  const [floatingBudgetKey, setFloatingBudgetKey] = useState<string | null>(null)
-  const [sendRefusalNote, setSendRefusalNote] = useState<string | null>(null)
-  const desktopHiddenRef = useRef(desktopHidden)
-  desktopHiddenRef.current = desktopHidden
-  const floatingOpenRef = useRef(floatingOpen)
-  floatingOpenRef.current = floatingOpen
-  const lastHiddenSentAgentRef = useRef<AgentRef | null>(null)
-  const turnAwaySinceEnterRef = useRef(false)
-  const stopEscapeStateRef = useRef<{
-    agent: AgentRef | null
-    targetRestarted: boolean
-    stoppable: boolean
-    stopAccepted: boolean
-    stopStopping: boolean
-    stopPress: () => void
-  }>({ agent: null, targetRestarted: false, stoppable: false, stopAccepted: false, stopStopping: false, stopPress: () => {} })
-  const floatingApiRef = useRef<DesktopFloatingPromptApi | null>(null)
-  const voiceOrDictationActiveRef = useRef(false)
-  voiceOrDictationActiveRef.current = dictationLive || voiceConversationActive || Boolean(unlockedTalkRunning)
-  const unlockedTalkProblemRef = useRef(unlockedTalkProblem)
-  unlockedTalkProblemRef.current = unlockedTalkProblem
-  const stopUnlockedTalkRef = useRef(stopUnlockedTalk)
-  stopUnlockedTalkRef.current = stopUnlockedTalk
-  useLayoutEffect(() => { setSendRefusalNote(null) }, [id])
-  const clearFloatingNotices = useCallback(() => {
-    setSendRefusalNote(null)
-    setDictationProblem(null)
-    setVoiceConversationProblem(null)
-    if (unlockedTalkProblemRef.current) stopUnlockedTalkRef.current()
-  }, [])
-  const openDesktopFloating = useCallback(() => {
-    if (!desktopHiddenRef.current) return
-    floatingApiRef.current?.open()
-  }, [])
-  const openDesktopFloatingRef = useRef(openDesktopFloating)
-  openDesktopFloatingRef.current = openDesktopFloating
-  const closeDesktopFloating = useCallback((restoreFocus = true) => {
-    if (floatingApiRef.current) floatingApiRef.current.close(restoreFocus)
-    else { floatingOpenRef.current = false; setFloatingOpen(false); clearFloatingNotices() }
-  }, [clearFloatingNotices])
-  const restoringFloatingFocusRef = useRef(false)
-  const closeFloatingAfterSend = useCallback(() => {
-    if (!desktopHiddenRef.current || !floatingOpenRef.current) return
-    restoringFloatingFocusRef.current = true
-    try {
-      closeDesktopFloating()
-    } finally {
-      restoringFloatingFocusRef.current = false
-    }
-  }, [closeDesktopFloating])
-  const hidingExplicitlyRef = useRef(false)
-  // Shared desktop hide/show action for both the person's Hide/Show buttons and an agent's `prompt.hide` call.
-  const setDesktopPromptHidden = useCallback((hidden: boolean) => {
-    if (hidden) {
-      hidingExplicitlyRef.current = true
-      try {
-        latest.current.panel = null
-        flushSync(() => setPanel(null))
-        input.current?.blur()
-        const active = phoneRouteRef.current.bar.current?.ownerDocument.activeElement as HTMLElement | null
-        if (active && promptBox.current?.contains(active)) active.blur()
-        onDesktopPromptKeptShownChange?.(false)
-        void loadFloatingPromptRuntime()
-      } finally {
-        hidingExplicitlyRef.current = false
-      }
-    } else {
-      closeDesktopFloating()
-    }
-    onDesktopPromptHiddenChange?.(hidden)
-  }, [closeDesktopFloating, onDesktopPromptHiddenChange, onDesktopPromptKeptShownChange])
-  const restoreDesktopPrompt = useCallback(() => { setDesktopPromptHidden(false) }, [setDesktopPromptHidden])
-  useLayoutEffect(() => {
-    if (!desktopPromptControlRef) return
-    desktopPromptControlRef.current = setDesktopPromptHidden
-    return () => { if (desktopPromptControlRef.current === setDesktopPromptHidden) desktopPromptControlRef.current = null }
-  }, [desktopPromptControlRef, setDesktopPromptHidden])
-  // Row 2924: preload immediately when desktop preference is hidden, or quietly on idle when shown (never on phone).
-  useEffect(() => {
-    if (compact) return
-    if (desktopPromptWantsHidden || desktopPromptHidden) {
-      if (getFloatingPromptChunkSnapshot().status === "idle") void loadFloatingPromptRuntime()
-      return
-    }
-    const view = phoneRouteRef.current.bar.current?.ownerDocument.defaultView
-    if (!view) return
-    const ric = typeof view.requestIdleCallback === "function" ? view.requestIdleCallback : null
-    const start = () => { if (getFloatingPromptChunkSnapshot().status === "idle") void loadFloatingPromptRuntime() }
-    const handle = ric ? ric.call(view, start) : view.setTimeout(start, 200)
-    return () => { if (handle !== undefined) (ric ? view.cancelIdleCallback : view.clearTimeout).call(view, handle) }
-  }, [compact, desktopPromptWantsHidden, desktopPromptHidden])
-  const markPromptUsedRef = useRef<() => void>(() => {})
-  markPromptUsedRef.current = () => {
-    if (hidingExplicitlyRef.current) return
-    if (!compact && desktopPromptWantsHidden && !desktopHiddenRef.current) onDesktopPromptKeptShownChange?.(true)
-  }
-  if (promptActiveForWidenRef) {
-    promptActiveForWidenRef.current = () => {
-      const active = phoneRouteRef.current.bar.current?.ownerDocument.activeElement as HTMLElement | null
-      return pointerInPromptBox.current || Boolean(active && promptBox.current?.contains(active) && !active.closest("[data-action='hide-prompt-bar']"))
-    }
-  }
-  useEffect(() => {
-    if (!desktopHidden) { setFloatingOpen(false); setFloatingBudgetKey(null) }
-  }, [desktopHidden])
-  useEffect(() => {
-    const sent = lastHiddenSentAgentRef.current
-    if (!sent) return
-    if (!desktopHidden || floatingOpen) { lastHiddenSentAgentRef.current = null; return }
-    if (agent && (agent.kernelId !== sent.kernelId || agent.sessionId !== sent.sessionId || agent.agentId !== sent.agentId)) {
-      lastHiddenSentAgentRef.current = null
-    }
-  }, [desktopHidden, floatingOpen, agent?.kernelId, agent?.sessionId, agent?.agentId])
-  const activeFactsOf = (active: HTMLElement | null) => ({
-    tagName: active?.tagName,
-    inputType: active?.getAttribute("type") ?? undefined,
-    isContentEditable: active?.isContentEditable,
-    inTextRole: !!active?.closest("[role=textbox], [role=searchbox], [role=combobox], [role=spinbutton], [contenteditable]:not([contenteditable='false'])"),
-    role: active?.getAttribute("role") ?? undefined,
-    hasHref: active?.hasAttribute("href") ?? false,
-    inProtectedSurface: Boolean(
-      active?.closest(
-        "[data-room-browser], [data-room-browser-pages], .kernel-browser-window, [data-room-bound-page], [data-room-terminal], [data-room-terminal-screen], .terminal-screen, .xterm, [data-notes-overlay], .notes-overlay, [data-note-editor], [data-screenshot-overlay], .screenshot-capture-overlay, dialog[open], [role=dialog], [role=alertdialog], [role=menu], [role=listbox], [role=grid], [role=slider], [role=separator], [role=spinbutton]",
-      )
-      || active?.matches?.('canvas[aria-label="Screenshot editing canvas"]'),
-    ),
-  })
-  const showFloatingSendRefusal = useCallback((reason: string) => {
-    if (!desktopHiddenRef.current) return
-    const doc = phoneRouteRef.current.bar.current?.ownerDocument
-    const active = doc?.activeElement as HTMLElement | null
-    const modalOpen = Boolean(doc?.querySelector("[aria-modal=true]"))
-    const keepOtherFocus = Boolean(active && active !== input.current && !shouldFocusPromptForKey({ key: "a" }, activeFactsOf(active), { modalOpen }))
-    flushSync(() => {
-      setSendRefusalNote(reason)
-      openDesktopFloatingRef.current()
-    })
-    if (!keepOtherFocus) input.current?.focus()
-  }, [])
   useEffect(() => {
     const route = (event: KeyboardEvent) => {
       const active = document.activeElement as HTMLElement | null
-      const activeFacts = activeFactsOf(active)
-      const hiddenClosed = (desktopHiddenRef.current && !floatingOpenRef.current) || desktopHiddenPendingRef.current
-      const context = { modalOpen: document.querySelector("[aria-modal=true]") !== null, hiddenEmpty: hiddenClosed }
+      if (active?.closest("[data-room-browser], .screenshot-capture-overlay, dialog[open], [role=menu], [role=listbox]")) return
+      const activeFacts = {
+        tagName: active?.tagName,
+        inputType: active?.getAttribute("type") ?? undefined,
+        isContentEditable: active?.isContentEditable,
+        inTextRole: !!active?.closest("[role=textbox], [role=combobox], [contenteditable=true]"),
+      }
+      const context = { modalOpen: document.querySelector("[aria-modal=true]") !== null }
       const element = input.current
       if (shouldSelectPromptForKey(event, activeFacts, context)) {
         event.preventDefault()
         document.defaultView?.getSelection()?.removeAllRanges()
         if (!element) return
         if (phoneRouteRef.current.active && phoneRouteRef.current.folded) flushSync(() => phoneRouteRef.current.fold(false))
-        if (desktopHiddenRef.current && !floatingOpenRef.current) flushSync(() => openDesktopFloatingRef.current())
-        if (desktopHiddenPendingRef.current) flushSync(() => markPromptUsedRef.current())
-        else markPromptUsedRef.current()
         element.focus()
         element.select()
         return
       }
       if (!shouldFocusPromptForKey(event, activeFacts, context) || !element) return
       if (phoneRouteRef.current.active && phoneRouteRef.current.folded) flushSync(() => phoneRouteRef.current.fold(false))
-      if (desktopHiddenRef.current && !floatingOpenRef.current) flushSync(() => openDesktopFloatingRef.current())
-      if (desktopHiddenPendingRef.current) flushSync(() => markPromptUsedRef.current())
-      else markPromptUsedRef.current()
       if (element.readOnly) { element.focus(); return }
       const key = event.key || ""
-      // Dead keys / IME composition: focus synchronously without preventDefault so OS IME composes into the textarea.
-      if (event.isComposing || key === "Dead" || key === "Process" || event.keyCode === 229) {
-        element.focus()
-        return
-      }
-      // Insert the first typed character synchronously through native execCommand("insertText") so browser Undo (Ctrl/Cmd+Z)
-      // tracks it cleanly and never resurrects a previously cleared draft (fallback to direct assignment if unsupported).
-      if (!event.ctrlKey && !event.metaKey && (!event.altKey || isPrintableAltChar(key)) && !event.isComposing && key.length === 1) {
+      // Insert the first typed character synchronously rather than relying on the browser to retarget
+      // an in-flight keydown after focus(), which drops the first letter in WebKit/Firefox and on buttons.
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing && key.length === 1) {
         event.preventDefault()
         element.focus()
         const start = element.selectionStart ?? element.value.length
         const end = element.selectionEnd ?? start
-        element.setSelectionRange(start, end)
-        const doc = element.ownerDocument
-        const inserted = typeof doc.execCommand === "function" && doc.execCommand("insertText", false, key)
-        if (!inserted) {
-          const next = element.value.slice(0, start) + key + element.value.slice(end)
-          const caret = start + key.length
-          element.value = next
-          element.setSelectionRange(caret, caret)
-          changeRef.current(next, caret)
-        } else {
-          changeRef.current(element.value, element.selectionStart ?? element.value.length)
-        }
+        const next = element.value.slice(0, start) + key + element.value.slice(end)
+        const caret = start + key.length
+        element.value = next
+        element.setSelectionRange(caret, caret)
+        changeRef.current(next, caret)
         return
       }
       if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing && (key === "Backspace" || key === "Delete")) {
@@ -1632,152 +1376,59 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         element.focus()
         const start = element.selectionStart ?? element.value.length
         const end = element.selectionEnd ?? start
-        element.setSelectionRange(start, end)
-        const doc = element.ownerDocument
-        const deleted = typeof doc.execCommand === "function" && doc.execCommand(key === "Backspace" ? "delete" : "forwardDelete", false)
-        if (!deleted) {
-          let from = start
-          let to = end
-          if (from === to) {
-            if (key === "Backspace") from = Math.max(0, from - 1)
-            else to = Math.min(element.value.length, to + 1)
-          }
-          if (from !== to) {
-            const next = element.value.slice(0, from) + element.value.slice(to)
-            element.value = next
-            element.setSelectionRange(from, from)
-            changeRef.current(next, from)
-          }
-        } else {
-          changeRef.current(element.value, element.selectionStart ?? element.value.length)
+        let from = start
+        let to = end
+        if (from === to) {
+          if (key === "Backspace") from = Math.max(0, from - 1)
+          else to = Math.min(element.value.length, to + 1)
+        }
+        if (from !== to) {
+          const next = element.value.slice(0, from) + element.value.slice(to)
+          element.value = next
+          element.setSelectionRange(from, from)
+          changeRef.current(next, from)
         }
         return
       }
       element.focus()
     }
     document.addEventListener("keydown", route)
-    const view = phoneRouteRef.current.bar.current?.ownerDocument.defaultView ?? (typeof window !== "undefined" ? window : null)
-    let escapeBlockedByStart = false
-    const escapeFirst = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return
-      const doc = view?.document ?? document
-      const active = doc.activeElement as HTMLElement | null
-      const modalOpen = doc.querySelector("[aria-modal=true]") !== null
-      escapeBlockedByStart = modalOpen || !shouldFocusPromptForKey({ key: "a" }, activeFactsOf(active), { modalOpen })
-    }
-    const escapeLast = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.repeat || event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
-      if (escapeBlockedByStart || !desktopHiddenRef.current || floatingOpenRef.current) return
-      const sent = lastHiddenSentAgentRef.current
-      const live = stopEscapeStateRef.current
-      if (!sent || !live.agent || live.agent.kernelId !== sent.kernelId || live.agent.sessionId !== sent.sessionId || live.agent.agentId !== sent.agentId) return
-      if (live.targetRestarted || !live.stoppable || live.stopAccepted || live.stopStopping) return
-      event.preventDefault()
-      live.stopPress()
-    }
-    const turnAwayPointer = (event: Event) => {
-      if (!phoneRouteRef.current.bar.current?.contains(event.target as Node | null)) {
-        turnAwaySinceEnterRef.current = true
-        lastHiddenSentAgentRef.current = null
-      }
-    }
-    const turnAwayFocus = (event: FocusEvent) => {
-      if (restoringFloatingFocusRef.current) return
-      const targetEl = event.target as Element | null
-      if (targetEl && !phoneRouteRef.current.bar.current?.contains(targetEl) && targetEl.matches?.("button, a[href], input, textarea, select, summary, [role=button], [role=menuitem], [role=menuitemcheckbox], [role=menuitemradio], [role=option], [role=tab], [role=switch], [role=checkbox], [role=radio], [role=combobox], [role=textbox], [role=searchbox], [role=dialog], [role=alertdialog], [role=menu], [contenteditable]:not([contenteditable='false'])")) {
-        turnAwaySinceEnterRef.current = true
-        lastHiddenSentAgentRef.current = null
-      }
-    }
-    view?.addEventListener("keydown", escapeFirst, true)
-    view?.addEventListener("keydown", escapeLast, false)
-    view?.addEventListener("pointerdown", turnAwayPointer, true)
-    view?.addEventListener("focusin", turnAwayFocus, true)
-    return () => {
-      document.removeEventListener("keydown", route)
-      view?.removeEventListener("keydown", escapeFirst, true)
-      view?.removeEventListener("keydown", escapeLast, false)
-      view?.removeEventListener("pointerdown", turnAwayPointer, true)
-      view?.removeEventListener("focusin", turnAwayFocus, true)
-    }
+    return () => document.removeEventListener("keydown", route)
   }, [])
-  const syncAttachmentLoads = () => {
-    attachmentLoads.current!.syncLoadingSet(loading.current, moved.current, draftKeyNow)
-    redraw(value => value + 1)
-  }
+  const draftKeyNow = (key: string) => { let at = key; while (moved.current.has(at)) at = moved.current.get(at)!; return at }
   const addFiles = async (
     files: readonly File[],
     key = id,
-    options?: { readonly shouldCommit?: () => boolean; readonly onCommitted?: () => void; readonly existingLoad?: AttachmentLoadHandle },
+    options?: { readonly shouldCommit?: () => boolean; readonly onCommitted?: () => void },
   ): Promise<boolean> => {
     if (!files.length) return true
-    if (desktopHiddenPendingRef.current) flushSync(() => markPromptUsedRef.current())
-    else markPromptUsedRef.current()
-    if (desktopHiddenRef.current && !floatingOpenRef.current) {
-      flushSync(() => openDesktopFloatingRef.current())
-      input.current?.focus()
-    }
     if (key === id) touchRecipient()
-    let load: AttachmentLoadHandle
-    if (options?.existingLoad) {
-      load = options.existingLoad
-    } else {
-      const pendingDescriptor = pendingAttachmentsForFiles(files, crypto.randomUUID())
-      load = attachmentLoads.current!.start(key, pendingDescriptor.attachments, pendingDescriptor.sizes)
-    }
-    syncAttachmentLoads()
+    if (loading.current.has(key)) return false
+    loading.current.add(key); redraw(value => value + 1)
     try {
-      const prepared = await preparePromptFiles(files)
-      const attachments = prepared.attachments
-      if (options?.shouldCommit && !options.shouldCommit()) { load.resolve({ kind: "cancelled" }); return false }
-      for (const [url, file] of prepared.uploadFiles) uploadFiles.current.set(url, file)
-      options?.onCommitted?.()
-      if (load.isClaimed()) {
-        if (hasIdb()) void loadDraftBlobs().then(m => m.recordSourceBlobs(blobOwner.current, principal, attachments, files, prepared.uploadFiles)).catch(() => {})
-        load.resolve({ kind: "ok", attachments })
-        return true
-      }
+      const attachments = await readPromptFiles(files)
+      if (options?.shouldCommit && !options.shouldCommit()) return false
       const destination = draftKeyNow(key)
-      setInterruptedNote(destination, null)
       const draft = drafts.current.get(destination) ?? readPromptDraft(storage, principal, destination)
-      const combined: PromptDraft = { ...draft, attachments: [...draft.attachments, ...attachments] }
-      if (hasLargeDraftAttachments(combined) && hasIdb()) {
-        const blobs = await loadDraftBlobs().catch(() => null)
-        if (blobs) {
-          if (!(await blobs.commitAttachedBlobs(blobCtx(destination), attachments, files, prepared.uploadFiles, combined, () => draftKeyNow(key), options?.shouldCommit))) {
-            load.resolve({ kind: "cancelled" }); return false
-          }
-        } else {
-          put(destination, combined)
-        }
-      } else {
-        put(destination, combined)
-      }
-      load.resolve({ kind: "ok", attachments })
+      put(destination, { ...draft, attachments: [...draft.attachments, ...attachments] })
+      options?.onCommitted?.()
       return true
-    } catch (error) {
-      reportUiError("prompt-bar.attachments", error)
-      if (!load.isClaimed()) notify(attachmentReadFailureMessage(error))
-      load.resolve({ kind: "failed", error })
-      return false
-    } finally {
-      syncAttachmentLoads()
+    } catch (error) { reportUiError("prompt-bar.attachments", error); return false }
+    finally {
+      const destination = draftKeyNow(key)
+      loading.current.delete(destination)
+      const sources = [...moved.current.keys()].filter(source => draftKeyNow(source) === destination)
+      for (const source of sources) { loading.current.delete(source); moved.current.delete(source) }
+      loading.current.delete(key); redraw(value => value + 1)
     }
   }
   // Row 1135: per machine (the kernel id's own place in `sends`), the line a first prompt holds until its own send has left;
   // an assistant send on that machine queues after it. Room sends never wait here.
-  const holdAssistantOrder = (kernelId: string): { readonly before: Promise<unknown> | null; readonly release: () => void } => {
-    const before = sends.current.get(kernelId) ?? null
-    let releaseHeld!: () => void
-    const held = new Promise<void>(resolve => { releaseHeld = resolve })
-    const entry = before ? before.then(() => held) : held
-    sends.current.set(kernelId, entry)
-    const cleanup = () => { if (sends.current.get(kernelId) === entry) sends.current.delete(kernelId) }
-    void entry.then(cleanup)
-    const release = () => {
-      releaseHeld()
-      if (!before) cleanup()
-    }
+  const holdAssistantOrder = (kernelId: string) => {
+    const before = sends.current.get(kernelId) ?? Promise.resolve()
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    sends.current.set(kernelId, before.then(() => held))
     return { before, release }
   }
   const deliver = async (
@@ -1786,96 +1437,39 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     submittedAssistant: PersonAssistantRow | null = null,
     preserveDraft = false,
     shouldFocusSubmitted: () => boolean = () => false,
-    // Given: this send already holds its order barrier (`null` when nothing was ahead, or the promise ahead of it).
-    firstAhead?: Promise<unknown> | null,
+    // Given: this is a first prompt holding its machine's line; it waits only for what was ahead of it there.
+    firstAhead?: Promise<unknown>,
     sourceWindowKey: string = promptWindowKeyRef.current(),
-    options?: {
-      readonly orderEntry?: Promise<unknown>
-      readonly replacedSendIds?: readonly string[]
-      readonly preHoldKey?: string
-      readonly capturedSelections?: ReturnType<typeof skills.selections>
-      readonly capturedChips?: ReturnType<typeof skills.take>
-      readonly stagedPending?: { readonly id: string; readonly claim: () => void }
-      readonly onSubmitted?: () => void
-    },
   ) => {
     const key = submittedAssistant ? assistantDraftId(submittedAssistant) : promptDraftId(target)
-    if (!preserveDraft && sendingBlobs.current.has(key)) return
     const edits = draftEdits.current.get(key) ?? 0
-    const sameKeyReplaced = options?.replacedSendIds && (!options.preHoldKey || options.preHoldKey === key) ? options.replacedSendIds : []
-    const releaseForeignPreHold = () => {
-      if (!options?.replacedSendIds?.length || !options.preHoldKey || options.preHoldKey === key) return
-      for (const oldId of options.replacedSendIds) releaseUnsentPrompt(storage, principal, oldId)
-    }
+    const restoredSends = [...restored.current.get(key) ?? []]
     const targetAgent = target.kind === "agent" || target.kind === "roomDefault" ? target.agent : null
     const targetKernelId = targetAgent?.kernelId ?? (target.kind === "workflowNode" ? target.node.kernelId : null)
     const targetKernel = targetKernelId ? navigator.kernels.get().byId[targetKernelId] : undefined
-    const blockCause = promptSendBlockCause(targetKernel)
-    let readySent = sent
-    let draftToHold = sent
-    let storedInIdb = true
-    let releaseInFlight: (() => void) | undefined
-    if (hasLargeDraftAttachments(sent)) {
-      const blobs = hasIdb() ? await loadDraftBlobs().catch(() => null) : null
-      if (blobs) {
-        if (!preserveDraft) sendingBlobs.current.add(key)
-        try {
-          const prep = await blobs.prepareAndStoreSend(blobCtx(key), sent, preserveDraft)
-          if (!prep) return
-          ;({ readySent, draftToHold, storedInIdb, releaseInFlight } = prep)
-        } finally {
-          if (!preserveDraft) sendingBlobs.current.delete(key)
-        }
-      } else {
-        storedInIdb = false
-        draftToHold = withoutExternalDraftAttachments(sent)
-      }
-    }
-    const restoredSends = [...restored.current.get(key) ?? [], ...sameKeyReplaced]
+    const targetAway = targetKernel ? kernelConnectivity(targetKernel) : null
     const restoreEarly = () => {
-      if (sameKeyReplaced.length > 0) {
-        const copies = restored.current.get(key) ?? new Set<string>()
-        for (const oldId of sameKeyReplaced) copies.add(oldId)
-        restored.current.set(key, copies)
-      }
       if (!preserveDraft) {
         const current = drafts.current.get(key)
         if (current && (current.text || current.attachments.length > 0)) persist(key, current)
-        releaseForeignPreHold()
         return
       }
       const now = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
       const empty = !now.text && now.attachments.length === 0
-      if (empty && options?.capturedChips?.length) skills.restore(key, options.capturedChips)
-      put(key, empty ? readySent : { text: [readySent.text, now.text].filter(Boolean).join("\n\n"), attachments: [...readySent.attachments, ...now.attachments] })
-      releaseForeignPreHold()
+      put(key, empty ? sent : { text: [sent.text, now.text].filter(Boolean).join("\n\n"), attachments: [...sent.attachments, ...now.attachments] })
     }
-    if (targetKernel && blockCause) {
+    if (targetKernel && targetAway && (targetAway.state === "offline" || targetAway.state === "unreachable" || targetAway.state === "access-expired" || targetAway.state === "needs-update")) {
       restoreEarly()
-      releaseInFlight?.()
-      const awayMessage = blockCause.kind === "offline"
-        ? `${targetKernel.name} is offline. Your draft is kept; try again when it reconnects.`
-        : blockCause.kind === "signed-out"
-          ? `Access to ${targetKernel.name} expired. Renew access and try again.`
-          : blockCause.kind === "needs-update"
-            ? `${targetKernel.name} needs an update before sending.`
-            : `${targetKernel.name} could not receive this prompt. Your draft is kept; try again.`
-      showFloatingSendRefusal(awayMessage)
-      if (targetAgent) navigator.prompts.fail({ agent: targetAgent, action: "send", cause: blockCause, kernelName: targetKernel.name })
-      else if (target.kind === "workflowNode") notify(await workflowSendFailureNotice(targetKernel.name, blockCause))
+      const cause = promptFailureCause(targetAway, undefined)
+      if (targetAgent) navigator.prompts.fail({ agent: targetAgent, action: "send", cause, kernelName: targetKernel.name })
+      else if (target.kind === "workflowNode") notify(await workflowSendFailureNotice(targetKernel.name, cause))
       return
     }
     // Until it leaves for the kernel the send is kept in storage too, so a reload while it waits behind another puts it back in the Prompt bar.
     if (!preserveDraft) cancelPendingPersist(key)
     const preservedDraft = preserveDraft ? (drafts.current.get(key) ?? readPromptDraft(storage, principal, key)) : null
     const sendId = crypto.randomUUID()
-    let held = holdUnsentPrompt(storage, principal, { sendId, draftId: key, draft: draftToHold }, restoredSends)
-    // Row 3026: browser localStorage (~5 MB) cannot store large files (e.g. 20 MB) that the kernel accepts (up to 64 MiB).
-    // If saving fails only because of attachments, keep a text-only reload-recovery copy and still deliver the full prompt.
-    if (!held.saved && !held.unavailable && draftToHold.attachments.length > 0) {
-      const textOnly = holdUnsentPrompt(storage, principal, { sendId, draftId: key, draft: { text: readySent.text, attachments: [] } }, restoredSends)
-      if (textOnly.saved) held = textOnly
-    }
+    const held = holdUnsentPrompt(storage, principal, { sendId, draftId: key, draft: sent }, restoredSends)
     // Row 302 (decided 11-21, UX first): a browser that denies storage outright still sends; only the reload-recovery copy is skipped,
     // and the Prompt bar says once that drafts do not survive a reload here. A reachable storage that refuses (full) keeps the not-sent state.
     const keepsCopy = held.saved
@@ -1884,15 +1478,11 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       if (!held.unavailable) {
         // Nothing was sent, so the draft stays; the pane says so, like any prompt that did not go, and Try again sends it as it is now.
         restoreEarly()
-        releaseInFlight?.()
-        showFloatingSendRefusal("Browser storage is full. Your draft is kept; free space and try again.")
         if (targetAgent && targetKernel) navigator.prompts.fail({ agent: targetAgent, action: "send", cause: { kind: "unsaved" }, kernelName: targetKernel.name, retry: () => { void sendLatest.current() } })
         else notify(await workflowSendFailureNotice(targetKernel?.name ?? "", { kind: "unsaved" }))
         return
       }
       setStorageUnavailable(true)
-    } else {
-      releaseForeignPreHold()
     }
     restored.current.delete(key)
     let dispatchFailed = false
@@ -1906,209 +1496,93 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (!preserveDraft && dictationAnchor.current?.id === key) dictationAnchor.current = null
     const shouldClearDraft = !preserveDraft && (draftEdits.current.get(key) ?? 0) === edits
     const clearedSaved = shouldClearDraft && put(key, { text: "", attachments: [] }, false)
-    setSendRefusalNote(null)
-    if (shouldClearDraft) {
-      if (key === latest.current.id && input.current) input.current.value = ""
-      resetPromptHeight(sourceWindowKey)
-      closeFloatingAfterSend()
-    }
-    if (desktopHiddenRef.current && targetAgent && !turnAwaySinceEnterRef.current) {
-      lastHiddenSentAgentRef.current = { kernelId: targetAgent.kernelId, sessionId: targetAgent.sessionId, agentId: targetAgent.agentId }
-    }
+    if (shouldClearDraft) resetPromptHeight(sourceWindowKey)
     if (preserveDraft) {
       const kept = drafts.current.get(key) ?? preservedDraft
       if (kept && (kept.text || kept.attachments.length > 0)) {
         drafts.current.set(key, kept)
         persist(key, kept)
       }
-    } else if (!shouldClearDraft && readySent.attachments.length > 0 && loadedDraftBlobs) {
-      loadedDraftBlobs.reconcileConcurrentDraft(blobCtx(key), readySent.attachments)
     }
     const cleared = draftEdits.current.get(key) ?? 0
-    const selections = options?.capturedSelections ?? skills.selections(key)
-    const sentChips = options?.capturedChips ?? skills.take(key)
+    const selections = skills.selections(key)
+    const sentChips = skills.take(key)
     // A typed question follows the single speaker button: if double-press deferred idle read_aloud so the kernel's
     // press_to_talk watcher stays unblocked between presses, release that defer as the typed prompt is submitted.
     setDeferReadAloudAfterDoublePress(false)
     // An assistant's sends leave after that machine's first prompt still waiting for its assistant: the person's order.
-    const ahead = (firstAhead !== undefined
-      ? [firstAhead]
-      : [sends.current.get(key), submittedAssistant && sends.current.get(submittedAssistant.kernel_id)]
-    ).filter((entry): entry is Promise<unknown> => Boolean(entry))
-    const aheadPending = ahead.length > 0
+    const ahead = firstAhead ? [firstAhead] : [sends.current.get(key), submittedAssistant && sends.current.get(submittedAssistant.kernel_id)]
     const roomTarget = !submittedAssistant && (target.kind === "agent" || target.kind === "roomDefault") ? target.agent : null
     const matchingRoom = (tab: ReturnType<typeof activeTabForFrame>) =>
       tab.kind === "room" && !!roomTarget && tab.kernel === roomTarget.kernelId && tab.roomId === roomTarget.sessionId
     const hasWindow = () => currentShell.current.desks.some(desk => desk.windows.some(frame => tabsForFrame(frame).some(matchingRoom)))
     const hadWindow = roomTarget && hasWindow()
-    const revealRoomIfHidden = () => {
-      if (!roomTarget || latest.current.id !== key || (hadWindow && !hasWindow())) return
-      const desk = activeDesk(currentShell.current)
-      const shown = desk.windows.some(frame => !frame.minimized && frame.id === desk.focusedWindowId && matchingRoom(activeTabForFrame(frame)))
-      const room = roomsOf(navigator.rooms.get(), roomTarget.kernelId).rooms.find(row => row.id === roomTarget.sessionId)
-      if (!shown && room) void openRoom({ ...roomTarget, title: room.title }).catch(error => reportUiError("room.open", error))
-    }
-    const needsTransfer = readySent.attachments.length > 0 && !promptSchedule(readySent.text)
-      && promptNeedsFileTransfer(readySent.text, readySent.attachments, uploadFiles.current)
-    let uploadReloadNoteWritten = false
-    const clearUploadReloadNote = () => {
-      if (!uploadReloadNoteWritten) return
-      uploadReloadNoteWritten = false
-      interruptedDraftNotes.current.set(key, null)
-      storage.write(interruptedNoteKey(principal, key), "")
-    }
-    if (needsTransfer && !storedInIdb) {
-      const noteText = uploadReloadNoteText(readySent.attachments, uploadFiles.current)
-      if (noteText) {
-        // Persist a reload-only note without populating the live tab cache so the active composer stays quiet while uploading.
-        interruptedDraftNotes.current.set(key, null)
-        storage.write(interruptedNoteKey(principal, key), noteText)
-        uploadReloadNoteWritten = true
-      }
-    }
-    const uploadAbort = needsTransfer ? new AbortController() : null
-    let ownStagedPending: { readonly id: string; readonly release: () => void } | null = null
-    let ownStagedClaimed = false
-    let uploadCancelled = false
-    const restoreDraftIntoComposer = () => {
-      const now = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
-      const editsNow = draftEdits.current.get(key) ?? 0
-      const empty = !now.text && now.attachments.length === 0
-      const [first, second] = editsNow === restoredAt.current.get(key) ? [now, readySent] : [readySent, now]
-      const replaceDraft = (shouldClearDraft && editsNow === cleared) || empty
-      if (replaceDraft) skills.restore(key, sentChips)
-      put(key, replaceDraft ? readySent : { text: [first.text, second.text].filter(Boolean).join("\n\n"), attachments: [...first.attachments, ...second.attachments] })
-      restoredAt.current.set(key, draftEdits.current.get(key) ?? 0)
-    }
-    const cancelPendingUpload = needsTransfer ? () => {
-      if (uploadCancelled || ownStagedClaimed) return
-      uploadCancelled = true
-      uploadAbort?.abort()
-      ownStagedPending?.release()
-      clearUploadReloadNote()
-      if (keepsCopy) {
-        const released = releaseUnsentPrompt(storage, principal, sendId)
-        if (!released.saved) reportUiError("prompt-bar.cancel-upload-release", released.reason)
-      }
-      restoreDraftIntoComposer()
-    } : undefined
-    if (!options?.stagedPending && targetAgent && (needsTransfer || aheadPending)) {
-      ownStagedPending = navigator.prompts.stagePending?.(targetAgent, readySent.text, readySent.attachments, sizesForAttachments(readySent.attachments), cancelPendingUpload) ?? null
-      if (ownStagedPending) options?.onSubmitted?.()
-    }
-    // Open the Assistant sheet or hidden Room immediately on Enter when uploading or queued behind an active send so the sending bubble is visible from ms 0 on phone and slow links (plain text waits for SubmitPrompt acceptance so refused/unfocused sends never open an empty window).
-    if ((needsTransfer || ownStagedPending || options?.stagedPending) && submittedAssistant && shouldFocusSubmitted()) onAssistantPromptSubmitted?.(submittedAssistant)
-    if (needsTransfer || ownStagedPending) revealRoomIfHidden()
-    let uploadedSourceUrls: readonly string[] = []
-    let uploadPhaseFailed = false
-    const uploaderRef: { current: typeof import("./prompt-file-upload.js") | null } = { current: null }
-    const submitted = Promise.all(ahead).then(async () => {
-      if (uploadCancelled || uploadAbort?.signal.aborted) {
-        throw Object.assign(new Error("The upload was canceled."), { name: "AbortError" })
-      }
-      let readyAttachments = readySent.attachments
-      let readySizes: Readonly<Record<string, number>> | undefined
-      if (needsTransfer) {
-        try {
-          if (!targetKernelId) throw new Error("Choose a machine before sending this file.")
-          const uploader = await import("./prompt-file-upload.js")
-          uploaderRef.current = uploader
-          const transferred = await uploader.uploadPromptAttachments({
-            kernelId: targetKernelId,
-            text: readySent.text,
-            attachments: readySent.attachments,
-            uploadFiles: uploadFiles.current,
-            getFiles,
-            navigator,
-            signal: uploadAbort?.signal,
-          })
-          readyAttachments = transferred.attachments
-          readySizes = transferred.sizes
-          uploadedSourceUrls = transferred.uploadedSourceUrls
-        } catch (error) {
-          uploadPhaseFailed = true
-          throw error
-        }
-      }
-      if (uploadCancelled || uploadAbort?.signal.aborted) {
-        throw Object.assign(new Error("The upload was canceled."), { name: "AbortError" })
-      }
-      options?.stagedPending?.claim()
-      ownStagedClaimed = true
-      const stagedId = options?.stagedPending?.id ?? ownStagedPending?.id
-      return navigator.prompts.submit(target, readySent.text, readyAttachments, dispatch, selections, stagedId, readySizes)
-    })
+    const submitted = Promise.all(ahead).then(() => navigator.prompts.submit(target, sent.text, sent.attachments, dispatch, selections))
     const settled = submitted.catch(() => {})
-    if (!options?.orderEntry) {
-      sends.current.set(key, settled)
-      void settled.then(() => { if (sends.current.get(key) === settled) sends.current.delete(key) })
-    }
+    sends.current.set(key, settled)
+    void settled.then(() => { if (sends.current.get(key) === settled) sends.current.delete(key) })
     try {
       await submitted
-      clearUploadReloadNote()
       // First let go of the waiting text: the machine keeps it as a draft for as long as it stands here.
       if (keepsCopy) {
         const released = releaseUnsentPrompt(storage, principal, sendId)
         if (!released.saved) reportUiError("prompt-bar.admitted-save", released.reason)
       }
-      releaseInFlight?.()
-      for (const url of uploadedSourceUrls) releaseUploadFileIfUnused(url)
-      if (readySent.attachments.length > 0 && hasIdb()) {
-        withBlobs(m => m.deleteUnusedDraftBlobs(blobCtx(key), readySent.attachments.map(a => a.url)))
-      }
-      options?.onSubmitted?.()
       if (submittedAssistant && shouldFocusSubmitted()) onAssistantPromptSubmitted?.(submittedAssistant)
-      revealRoomIfHidden()
-      if (clearedSaved || preserveDraft) recoverDraft(key)
+      if (roomTarget && latest.current.id === key && (!hadWindow || hasWindow())) {
+        const desk = activeDesk(currentShell.current)
+        const shown = desk.windows.some(frame => !frame.minimized && frame.id === desk.focusedWindowId && matchingRoom(activeTabForFrame(frame)))
+        const room = roomsOf(navigator.rooms.get(), roomTarget.kernelId).rooms.find(row => row.id === roomTarget.sessionId)
+        if (!shown && room) void openRoom({ ...roomTarget, title: room.title }).catch(error => reportUiError("room.open", error))
+      }
+      if (clearedSaved) recoverDraft(key)
       // Clear (or immediately replace) the machine-local continuity draft only once the machine accepted this send
       // and no newer unaccepted send for this target has already taken over the slot.
       const latestSend = sends.current.get(key)
-      if (latestSend === undefined || latestSend === settled || latestSend === options?.orderEntry) {
+      if (latestSend === undefined || latestSend === settled) {
         if (pendingPersist.current?.key === key) flushPersist()
         const currentDraft = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
         notifyPromptDraftChanged(principal, key, currentDraft, true)
       }
-      if (options?.preHoldKey && options.preHoldKey !== key) {
-        if (pendingPersist.current?.key === options.preHoldKey) flushPersist()
-        const sourceDraft = drafts.current.get(options.preHoldKey) ?? readPromptDraft(storage, principal, options.preHoldKey)
-        notifyPromptDraftChanged(principal, options.preHoldKey, sourceDraft, true)
-      }
-      const nextHistory = [readySent.text, ...latestHistory.current.filter(value => value !== readySent.text)].slice(0, 50)
+      const nextHistory = [sent.text, ...latestHistory.current.filter(value => value !== sent.text)].slice(0, 50)
       latestHistory.current = nextHistory
       setHistory(nextHistory)
       const savedHistory = storage.write(promptHistoryKey(principal), nextHistory)
       if (!savedHistory.saved) { reportUiError("prompt-bar.history-save", savedHistory.reason); return }
     } catch (error) {
-      if (ownStagedPending && !ownStagedClaimed) ownStagedPending.release()
-      if (uploadCancelled) return
-      // Keep the persisted recovery copy and reload-interrupted note intact if the upload failed during page reload/unmount.
-      if (!mounted.current || pageUnloading.current) return
-      clearUploadReloadNote()
       const held = keepsCopy ? refuseUnsentPrompt(storage, principal, sendId) : { saved: true as const }
       if (!held.saved) reportUiError("prompt-bar.refused-save", held.reason)
       const copies = restored.current.get(key) ?? new Set<string>()
       copies.add(sendId)
       restored.current.set(key, copies)
       // A refused send is never lost: it comes back to the Prompt bar. Words typed since stay after it; an earlier refused send put back stays before it.
-      restoreDraftIntoComposer()
-      const reasonText = error instanceof Error && error.message.trim() ? error.message.trim() : "Could not send. Your draft is kept; try again."
-      showFloatingSendRefusal(reasonText)
+      const now = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
+      const edits = draftEdits.current.get(key) ?? 0
+      const empty = !now.text && now.attachments.length === 0
+      const [first, second] = edits === restoredAt.current.get(key) ? [now, sent] : [sent, now]
+      const replaceDraft = (shouldClearDraft && edits === cleared) || empty
+      if (replaceDraft) skills.restore(key, sentChips)
+      put(key, replaceDraft ? sent : { text: [first.text, second.text].filter(Boolean).join("\n\n"), attachments: [...first.attachments, ...second.attachments] })
+      restoredAt.current.set(key, draftEdits.current.get(key) ?? 0)
       reportUiError("prompt-bar.send", error)
       // A Workflow node has no agent pane notice of its own, so a refused send reports once here instead of returning silently.
-      await notifyPromptSendFailure({
-        error, uploadPhaseFailed, uploader: uploaderRef.current, target, navigator, dispatchFailed, submittedAssistant, notify,
-      })
-    } finally {
-      releaseInFlight?.()
+      if (target.kind === "workflowNode") {
+        const kernel = navigator.kernels.get().byId[target.node.kernelId]
+        const cause = dispatchFailed ? { kind: "unsaved" as const } : promptFailureCause(kernel && kernelConnectivity(kernel), error)
+        notify(await workflowSendFailureNotice(kernel?.name ?? target.node.kernelId, cause))
+      } else if (submittedAssistant) {
+        const actions = await import("./assistants/assistant-actions.js").catch(() => null)
+        notify(actions ? actions.assistantSendFailureMessage(error) : "Could not send to the assistant. Your words are kept; try again.")
+      }
     }
   }
-  const startFromFooter = (explicitPrompt?: PromptDraft): "started" | "warming" | "blocked" => {
+  const startFromFooter = (): "started" | "warming" | "blocked" => {
     if (!footerNewRoom) return "blocked"
-    if (footerReadiness.canStart && footerNewRoom.kernel !== null && footerNewRoom.form.create.ready) {
-      begin(footerNewRoom.kernel, footerNewRoom.form.create.options, footerNewRoom.form.create.projectName, { kernel: footerNewRoom.kernel, picks: newRoomSelection.picks, alias: "", agentName: "", ...(footerNewRoom.directory ? { directory: footerNewRoom.directory } : {}) }, true, explicitPrompt)
+    if (canStartFooterNewRoom(footerNewRoom, newRoomSelection.picks, footerConnectivity) && footerNewRoom.kernel !== null && footerNewRoom.form.create.ready) {
+      begin(footerNewRoom.kernel, footerNewRoom.form.create.options, footerNewRoom.form.create.projectName, { kernel: footerNewRoom.kernel, picks: newRoomSelection.picks, alias: "", agentName: "", ...(footerNewRoom.directory ? { directory: footerNewRoom.directory } : {}) }, true)
       return "started"
     }
-    if (footerReadiness.warming) {
+    if (isFooterNewRoomWarming(footerNewRoom, directory.state === "ready", newRoomSelection.picks, footerConnectivity)) {
       if (footerNewRoom.kernel) {
         const provider = footerNewRoom.form.rows.find(row => row.key === "provider")?.value ?? ""
         const account = footerNewRoom.form.rows.find(row => row.key === "account")?.value ?? ""
@@ -2129,7 +1603,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const outcome = startFromFooter()
     if (outcome === "started") { setPendingNewRoomSend(null); return }
     if (outcome === "blocked") { setPendingNewRoomSend(null); sendFirstPrompt.current = true; setPanel("newRoom") }
-  }, [pendingNewRoomSend, target.kind, panel, creating, id, current.text, current.attachments.length, footerNewRoom, footerReadiness.key, directory.state])
+  }, [pendingNewRoomSend, target.kind, panel, creating, id, current.text, current.attachments.length, footerNewRoom, footerConnectivity, directory.state])
   const recallPrompt = (text: string) => {
     partialAnchor.current = null
     if (dictation.phase === "starting" || dictation.phase === "listening") {
@@ -2145,221 +1619,42 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }
   const flushingDictation = useRef(false)
   const ensuringAssistant = useRef(false)
-  // Cache the loaded assistant-actions module once imported so recipient handoff runs synchronously without dropping mid-word typing.
-  const assistantActionsRef = useRef<typeof import("./assistants/assistant-actions.js") | null>(null)
   // The first prompt on its way: its machine, and the first-assistant draft's edit count when it left.
   const firstPromptInFlight = useRef<{ readonly kernelId: KernelId; readonly edits: number } | null>(null)
   const [flushingSend, setFlushingSend] = useState(false)
   const draftAccess = { read: (key: string) => drafts.current.get(key) ?? readPromptDraft(storage, principal, key), put, edits: (key: string) => draftEdits.current.get(key) ?? 0 }
   // Loads with the assistant actions: a cold Room never runs it.
-  const runHandoffDraftToAssistant = (actions: typeof import("./assistants/assistant-actions.js"), source: string, assistant: PersonAssistantRow, pendingSend?: { readonly preEnsureEdits: number; readonly sent: PromptDraft }) =>
-    actions.handoffInitialDraft({
+  const handoffDraftToAssistant = async (source: string, assistant: PersonAssistantRow, pendingSend?: { readonly preEnsureEdits: number; readonly sent: PromptDraft }) =>
+    (await import("./assistants/assistant-actions.js")).handoffInitialDraft({
       source, target: assistantDraftId(assistant), latestId: latest.current.id,
       alias: id => { initialAssistantAlias.current = id }, anchors: [partialAnchor, dictationAnchor, dictatedSelection],
       loading: loading.current, moved: moved.current, ...draftAccess,
     }, pendingSend)
-  const handoffDraftToAssistant = async (source: string, assistant: PersonAssistantRow, pendingSend?: { readonly preEnsureEdits: number; readonly sent: PromptDraft }) => {
-    const actions = assistantActionsRef.current ?? (assistantActionsRef.current = await import("./assistants/assistant-actions.js"))
-    return runHandoffDraftToAssistant(actions, source, assistant, pendingSend)
-  }
   const handoffInitialAssistantDraft = (assistant: PersonAssistantRow, pendingSend?: { readonly preEnsureEdits: number; readonly sent: PromptDraft }) =>
     handoffDraftToAssistant(INITIAL_ASSISTANT_DRAFT_ID, assistant, pendingSend)
   // Words written for the first assistant before there was one belong to that machine's default assistant: they move to it
   // when the person addresses it (opening it, even while their first prompt still waits; or that prompt making it). A
   // default that changes without the person moves nothing.
   const recipientKey = recipient.kind === "assistant" ? recipient.key : null
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (!activeAssistant?.is_default || initialMachine.current !== activeAssistant.kernel_id) return
     // Opened while that machine's first prompt is still on its way: untouched words left with it, and are not a draft.
     const inFlight = firstPromptInFlight.current
     if (inFlight?.kernelId === activeAssistant.kernel_id && draftAccess.edits(INITIAL_ASSISTANT_DRAFT_ID) === inFlight.edits) put(INITIAL_ASSISTANT_DRAFT_ID, { text: "", attachments: [] })
-    else if (assistantActionsRef.current) runHandoffDraftToAssistant(assistantActionsRef.current, INITIAL_ASSISTANT_DRAFT_ID, activeAssistant)
     else void handoffInitialAssistantDraft(activeAssistant)
   }, [recipientKey])
   const sendText = dictation.partialText ? displayedText : current.text
-  const readLiveDraft = (draftKey: string): PromptDraft => {
-    const stored = drafts.current.get(draftKey) ?? readPromptDraft(storage, principal, draftKey)
-    const element = input.current
-    if (draftKey === latest.current.id && element && !dictation.partialText && !isDictationLive(dictation.phase) && element.value !== stored.text) {
-      const synced = { ...stored, text: element.value }
-      put(draftKey, synced, false)
-      return synced
-    }
-    return stored
-  }
-  const dispatchPreparedSend = async (params: {
-    readonly sourceKey: string
-    readonly sourceWindowKey: string
-    readonly draft: PromptDraft
-    readonly liveTarget: PromptTarget
-    readonly liveAssistant: PersonAssistantRow | null
-    readonly currentRecipient: RecipientState["recipient"]
-    readonly startedWithAssistantFocus: boolean
-    readonly preserveDraft: boolean
-    readonly firstAhead?: Promise<unknown> | null
-    readonly orderEntry?: Promise<unknown>
-    readonly replacedSendIds?: readonly string[]
-    readonly preHoldKey?: string
-    readonly capturedSelections?: ReturnType<typeof skills.selections>
-    readonly capturedChips?: ReturnType<typeof skills.take>
-    readonly stagedPending?: { readonly id: string; readonly claim: () => void }
-    readonly unanchoredPendingId?: string
-    readonly assistantHold?: { readonly before: Promise<unknown> | null; readonly release: () => void }
-    readonly deskMode?: {
-      readonly unfocusedDeskSend: boolean
-      readonly deskMachineId: KernelId | null
-      readonly deskDefault: PersonAssistantRow | null
-      readonly firstDefaultAssistantMode: boolean
-    }
-  }) => {
-    const {
-      sourceKey, sourceWindowKey, draft, liveTarget, liveAssistant, currentRecipient,
-      startedWithAssistantFocus, preserveDraft, firstAhead, orderEntry,
-      replacedSendIds, preHoldKey, capturedSelections, capturedChips, stagedPending, unanchoredPendingId, assistantHold, deskMode,
-    } = params
+  const send = async () => {
+    if (targetRestarted || loading.current.has(id) || creating || flushingDictation.current) return
+    touchRecipient()
+    const startedWithAssistantFocus = !!frontAssistant
+    // After the send, its assistant opens only while it is still the composer's recipient and was not closed in flight.
     const shouldFocusAssistant = (assistant: PersonAssistantRow) => {
       if (startedWithAssistantFocus && !latest.current.frontAssistant) return false
       const now = recipientState.current.recipient
       return latest.current.panel !== "newRoom" && !latest.current.pending && now.kind === "assistant" && now.key === assistantKey(assistant)
     }
-    const deliverOptions = {
-      orderEntry,
-      replacedSendIds,
-      preHoldKey,
-      capturedSelections,
-      capturedChips,
-      stagedPending,
-      onSubmitted: unanchoredPendingId ? () => clearUnanchoredPending(unanchoredPendingId) : undefined,
-    }
-    if (liveTarget.kind === "newRoom") {
-      const needsTransferForNewRoom = !stagedPending && draft.attachments.length > 0 && !promptSchedule(draft.text)
-        && promptNeedsFileTransfer(draft.text, draft.attachments, uploadFiles.current)
-      await runDispatchNewRoomSend({
-        sourceKey, sourceWindowKey, draft, currentRecipient, startedWithAssistantFocus, preserveDraft,
-        replacedSendIds, preHoldKey, capturedChips, unanchoredPendingId, assistantHold, deskMode,
-        deliverOptions,
-        earlyOpenAssistant: Boolean(stagedPending) || needsTransferForNewRoom,
-        shouldFocusAssistant, latest,
-        footerNewRoomKernel: footerNewRoom?.kernel ?? null,
-        newRoomSelection, selectedMachine, kernels, recipientLive,
-        firstDefaultAssistantMode, supportsInitialAssistant,
-        onEnsureDefaultAssistant, onAssistantPromptSubmitted, ensuringAssistant,
-        assistantActionsRef, recipientState,
-        initialAssistantDraftId: INITIAL_ASSISTANT_DRAFT_ID,
-        initialAssistantAlias, partialAnchor, dictationAnchor, dictatedSelection,
-        loading: loading.current, moved: moved.current, draftAccess, assistantDraftId,
-        put, inputEl: input.current, redraw: () => redraw(value => value + 1),
-        resetPromptHeight, holdAssistantOrder, firstPromptInFlight,
-        addUnanchoredPending, clearUnanchoredPending, sizesForAttachments,
-        navigator, notify, runHandoffDraftToAssistant,
-        deliver: (t, s, a, keep, focus, after, winKey, opts) => deliver(t, s, a, keep, focus, after, winKey, opts),
-        draftKeyNow, restored: restored.current, drafts: drafts.current, storage, principal,
-        restoreSkills: (k, chips) => skills.restore(k, chips as ReturnType<typeof skills.take>),
-        startFromFooter, setPendingNewRoomSend, draftEdits: draftEdits.current,
-        setActiveReturnedDraftId, setSheet, sendFirstPrompt, setPanel,
-      })
-      return
-    }
-    if (liveTarget.kind === "none") return
-    await deliver(liveTarget, draft, liveAssistant, preserveDraft, liveAssistant ? () => shouldFocusAssistant(liveAssistant) : () => false, firstAhead, sourceWindowKey, deliverOptions)
-  }
-  const queueSendBehindReads = async (params: {
-    readonly sourceKey: string
-    readonly sourceWindowKey: string
-    readonly snapshotDraft: PromptDraft
-    readonly liveTarget: PromptTarget
-    readonly liveAssistant: PersonAssistantRow | null
-    readonly currentRecipient: RecipientState["recipient"]
-    readonly startedWithAssistantFocus: boolean
-  }) => {
-    const { sourceKey, sourceWindowKey, snapshotDraft, liveTarget, liveAssistant, currentRecipient, startedWithAssistantFocus } = params
-    if (liveTarget.kind === "none") return
-    const unfocusedDeskSend = liveTarget.kind === "newRoom" && latest.current.panel !== "newRoom" && currentRecipient.kind === "shell" && currentRecipient.pin === null
-    const deskMachineId = liveTarget.kind === "newRoom"
-      ? (currentRecipient.kind === "initialAssistant" ? currentRecipient.kernelId : null) ?? footerNewRoom?.kernel ?? newRoomSelection.kernel ?? selectedMachine ?? listedKernelIds(kernels)[0] ?? null
-      : null
-    const deskDefault = unfocusedDeskSend ? recipientLive.defaultOn(deskMachineId) : null
-    const useDeskDefault = Boolean(unfocusedDeskSend && deskDefault?.session_id && deskDefault.agent_id)
-    const useFirstAssistant = Boolean(liveTarget.kind === "newRoom" && !useDeskDefault && (firstDefaultAssistantMode || (unfocusedDeskSend && supportsInitialAssistant)) && onEnsureDefaultAssistant !== undefined && deskMachineId)
-    const preHoldKey = useFirstAssistant && currentRecipient.kind === "initialAssistant" ? INITIAL_ASSISTANT_DRAFT_ID : sourceKey
-    // Claim pending reads, place the FIFO barrier, and clear the composer synchronously before awaiting the deferred chunk,
-    // so a double-Enter never submits twice and follow-up typing starts the next message cleanly.
-    const claimed = attachmentLoads.current!.claim(sourceKey, draftKeyNow)
-    if (!claimed) return
-    const capturedSelections = skills.selections(sourceKey)
-    const capturedChips = skills.take(sourceKey)
-    let releaseOrder: () => void = () => {}
-    let firstAhead: Promise<unknown> | null | undefined
-    let orderEntry: Promise<unknown> | undefined
-    let assistantHold: { readonly before: Promise<unknown> | null; readonly release: () => void } | undefined
-    if (useDeskDefault && deskDefault) {
-      assistantHold = holdAssistantOrder(deskDefault.kernel_id)
-      releaseOrder = assistantHold.release
-    } else if (useFirstAssistant && deskMachineId) {
-      assistantHold = holdAssistantOrder(deskMachineId)
-      releaseOrder = assistantHold.release
-    } else if (liveTarget.kind !== "newRoom") {
-      const sendOrderKey = liveAssistant ? assistantDraftId(liveAssistant) : promptDraftId(liveTarget)
-      const priorAhead = [sends.current.get(sendOrderKey), liveAssistant && sends.current.get(liveAssistant.kernel_id)].filter((entry): entry is Promise<unknown> => Boolean(entry))
-      firstAhead = priorAhead.length > 0 ? Promise.all(priorAhead) : null
-      let releaseBarrier!: () => void
-      const barrier = new Promise<void>(resolve => { releaseBarrier = resolve })
-      const barrierChain = firstAhead ? firstAhead.then(() => barrier) : barrier
-      orderEntry = barrierChain
-      sends.current.set(sendOrderKey, barrierChain)
-      void barrierChain.then(() => { if (sends.current.get(sendOrderKey) === barrierChain) sends.current.delete(sendOrderKey) })
-      releaseOrder = releaseBarrier
-    }
-    if (partialAnchor.current?.id === preHoldKey) partialAnchor.current = null
-    if (dictationAnchor.current?.id === preHoldKey) dictationAnchor.current = null
-    put(preHoldKey, { text: "", attachments: [] }, false)
-    if (preHoldKey === latest.current.id && input.current) input.current.value = ""
-    resetPromptHeight(sourceWindowKey)
-    closeFloatingAfterSend()
-    syncAttachmentLoads()
-    await runQueuedSendBehindReads({
-      sourceKey, sourceWindowKey, snapshotDraft, liveTarget, liveAssistant, currentRecipient, startedWithAssistantFocus,
-      initialAssistantDraftId: INITIAL_ASSISTANT_DRAFT_ID,
-      latestPanel: latest.current.panel, latestPending: latest.current.pending, latestFrontAssistant: latest.current.frontAssistant, latestId: latest.current.id,
-      deskMachineId, deskDefault, unfocusedDeskSend, useDeskDefault, useFirstAssistant, firstDefaultAssistantMode,
-      claimed, preHoldKey, capturedSelections, capturedChips, firstAhead, orderEntry, releaseOrder, assistantHold,
-      storage, principal, navigator, drafts: drafts.current, restored: restored.current,
-      skills, draftKeyNow, cancelPendingPersist, setStorageUnavailable,
-      sendLatest: () => sendLatest.current(), notify, workflowSendFailureNotice, sizesForAttachments,
-      onAssistantPromptSubmitted, addUnanchoredPending, clearUnanchoredPending, put,
-      syncAttachmentLoads, removedNow,
-      onStorageFullRefusal: () => showFloatingSendRefusal("Browser storage is full. Your draft is kept; free space and try again."),
-      dispatchPreparedSend,
-    })
-  }
-  queueRoomCreatedSendRef.current = (key, agent) => {
-    const prompt = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
-    void queueSendBehindReads({
-      sourceKey: key,
-      sourceWindowKey: promptWindowKeyRef.current(),
-      snapshotDraft: prompt,
-      liveTarget: { kind: "agent", source: "window", agent },
-      liveAssistant: null,
-      currentRecipient: recipientState.current.recipient,
-      startedWithAssistantFocus: false,
-    })
-  }
-  const launchLoadingForNewRoom = (liveTarget: PromptTarget, currentRecipient: RecipientState["recipient"]): boolean => {
-    if (liveTarget.kind !== "newRoom") return false
-    const unfocusedDesk = latest.current.panel !== "newRoom" && currentRecipient.kind === "shell" && currentRecipient.pin === null
-    const machineId = (currentRecipient.kind === "initialAssistant" ? currentRecipient.kernelId : null) ?? footerNewRoom?.kernel ?? newRoomSelection.kernel ?? selectedMachine ?? listedKernelIds(kernels)[0] ?? null
-    if (unfocusedDesk && recipientLive.defaultOn(machineId)?.session_id && recipientLive.defaultOn(machineId)?.agent_id) return false
-    if (!machineId) return true
-    const launch = launchOf(navigator.launch.get(), machineId)
-    return launch.catalog === null || launch.defaults === null
-  }
-  const submitPromptDraft = async () => {
-    if (targetRestarted || creating || flushingDictation.current) return
-    turnAwaySinceEnterRef.current = false
-    touchRecipient()
-    const startedWithAssistantFocus = !!frontAssistant
-    let resolvedDraftId = id
-    let draft = readLiveDraft(resolvedDraftId)
+    let draft = current
     if (dictation.phase === "starting") {
       dictationBaseDraft.current = null
       partialAnchor.current = null
@@ -2382,7 +1677,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       }
       const sameConversation = latest.current.id === sendDraftId || (sendDraftId === INITIAL_ASSISTANT_DRAFT_ID && latest.current.id === initialAssistantAlias.current)
       if (finished.cancelled || !sameConversation) return
-      resolvedDraftId = latest.current.id
+      const resolvedDraftId = latest.current.id
       const latestDraft = drafts.current.get(resolvedDraftId) ?? latest.current.current
       if (!finished.words && visiblePartial) {
         const fallbackAnchor = anchor ?? selectionRange(resolvedDraftId, latestDraft.text.length)
@@ -2393,37 +1688,115 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         draft = latestDraft
       }
     }
+    if (!draft.text.trim() && draft.attachments.length === 0) return
     const sourceWindowKey = promptWindowKeyRef.current()
     const liveTarget = latest.current.target
-    if (liveTarget.kind === "none") return
-    if (attachmentLoads.current!.hasUnclaimed(resolvedDraftId, draftKeyNow)) {
-      if (launchLoadingForNewRoom(liveTarget, recipientState.current.recipient)) return
-      await queueSendBehindReads({
-        sourceKey: resolvedDraftId,
-        sourceWindowKey,
-        snapshotDraft: draft,
-        liveTarget,
-        liveAssistant: latest.current.activeAssistant,
-        currentRecipient: recipientState.current.recipient,
-        startedWithAssistantFocus,
-      })
+    if (liveTarget.kind === "newRoom") {
+      const currentRecipient = recipientState.current.recipient
+      const unfocusedDeskSend = latest.current.panel !== "newRoom" && currentRecipient.kind === "shell" && currentRecipient.pin === null
+      const deskMachineId = (currentRecipient.kind === "initialAssistant" ? currentRecipient.kernelId : null) ?? footerNewRoom?.kernel ?? newRoomSelection.kernel ?? selectedMachine ?? listedKernelIds(kernels)[0] ?? null
+      if (unfocusedDeskSend) {
+        const deskDefault = recipientLive.defaultOn(deskMachineId)
+        if (deskDefault?.session_id && deskDefault.agent_id) {
+          if (ensuringAssistant.current) return
+          const preHandoffEdits = draftAccess.edits(id)
+          let preserveDraft = true
+          ensuringAssistant.current = true
+          try {
+            const actions = await import("./assistants/assistant-actions.js")
+            const before = recipientState.current
+            if (before.recipient === currentRecipient) {
+              preserveDraft = actions.handoffInitialDraft({
+                source: id, target: assistantDraftId(deskDefault), latestId: latest.current.id,
+                alias: aliasId => { initialAssistantAlias.current = aliasId }, anchors: [partialAnchor, dictationAnchor, dictatedSelection],
+                loading: loading.current, moved: moved.current, ...draftAccess,
+              }, { preEnsureEdits: preHandoffEdits, sent: draft }).preserveDraft
+              recipientState.current = { recipient: { kind: "assistant", key: assistantKey(deskDefault), row: deskDefault }, fixed: true, requests: before.requests }
+            } else if (draftAccess.edits(id) === preHandoffEdits) {
+              put(id, { text: "", attachments: [] })
+            }
+          } finally {
+            ensuringAssistant.current = false
+          }
+          redraw(value => value + 1)
+          resetPromptHeight(sourceWindowKey)
+          await deliver({ kind: "agent", agent: { kernelId: deskDefault.kernel_id, sessionId: deskDefault.session_id, agentId: deskDefault.agent_id }, source: "explicit" }, draft, deskDefault, preserveDraft, () => shouldFocusAssistant(deskDefault), undefined, sourceWindowKey)
+          return
+        }
+      }
+      if ((firstDefaultAssistantMode || (unfocusedDeskSend && supportsInitialAssistant)) && onEnsureDefaultAssistant) {
+        if (ensuringAssistant.current) return
+        // Rule (b): a snapshot of (recipient, text), on the recipient's own machine (assistant-actions.ts).
+        const initial = currentRecipient
+        const machineId = deskMachineId
+        if (machineId) {
+          const sourceDraftKey = initial.kind === "initialAssistant" ? INITIAL_ASSISTANT_DRAFT_ID : id
+          const request = initial.kind === "initialAssistant" ? initial.request : 0
+          // Taken before any wait: a second Enter waits, and an assistant send on this machine queues behind this one.
+          const hold = holdAssistantOrder(machineId), preEnsureEdits = draftAccess.edits(sourceDraftKey)
+          ensuringAssistant.current = true
+          const inFlight = { kernelId: machineId, edits: preEnsureEdits }
+          firstPromptInFlight.current = inFlight
+          const actions = await import("./assistants/assistant-actions.js").catch((error: unknown) => { ensuringAssistant.current = false; firstPromptInFlight.current = null; hold.release(); throw error })
+          await actions.sendFirstAssistantPrompt({
+            request, preEnsureEdits, draft, hold,
+            ensuring: on => { ensuringAssistant.current = on },
+            ensure: async () => {
+              const picks = footerNewRoom?.kernel === machineId ? newRoomSelection.picks : {}
+              const currentLaunch = !picks.provider
+                ? await actions.waitForLaunchReady(navigator, machineId)
+                : launchOf(navigator.launch.get(), machineId)
+              const resolvedFooter = resolveFooterNewRoom({
+                kernels: navigator.kernels.get(),
+                launches: { byKernel: { [machineId]: currentLaunch } },
+                directoryReady: navigator.directoryPhase.get().state === "ready",
+                selection: { kernel: machineId, picks },
+                preferred: machineId,
+                now: Date.now(),
+              })
+              return actions.resolveAndEnsureDefaultAssistant({
+                machineId,
+                launch: currentLaunch,
+                formRows: resolvedFooter.kernel === machineId ? resolvedFooter.form.rows : undefined,
+                picks,
+                ensure: onEnsureDefaultAssistant,
+                refuse: notify,
+              })
+            },
+            adopt: (req, row) => {
+              const before = recipientState.current
+              recipientState.current = initial.kind === "initialAssistant"
+                ? stepRecipient(before, { kind: "ensured", request: req, row })
+                : before.recipient === initial
+                  ? { ...before, recipient: { kind: "assistant", key: assistantKey(row), row }, fixed: true }
+                  : before
+              return recipientState.current !== before
+            },
+            clearIfUntouched: edits => { if (draftAccess.edits(sourceDraftKey) === edits) { put(sourceDraftKey, { text: "", attachments: [] }); resetPromptHeight(sourceWindowKey) } },
+            handoff: (row, pendingSend) => handoffDraftToAssistant(sourceDraftKey, row, pendingSend),
+            redraw: () => redraw(value => value + 1),
+            deliver: (row, sent, preserveDraft, after) => deliver({ kind: "agent", agent: { kernelId: row.kernel_id, sessionId: row.session_id!, agentId: row.agent_id! }, source: "explicit" }, sent, row, preserveDraft, () => shouldFocusAssistant(row), after, sourceWindowKey),
+          }).finally(() => { if (firstPromptInFlight.current === inFlight) firstPromptInFlight.current = null })
+          return
+        }
+      }
+      const outcome = startFromFooter()
+      if (outcome === "started") { setPendingNewRoomSend(null); resetPromptHeight(sourceWindowKey); return }
+      if (outcome === "warming") { setPendingNewRoomSend({ key: id, edits: draftEdits.current.get(id) ?? 0 }); return }
+      setPendingNewRoomSend(null)
+      setActiveReturnedDraftId(null)
+      setSheet(null)
+      sendFirstPrompt.current = true
+      setPanel("newRoom")
       return
     }
-    if (!draft.text.trim() && draft.attachments.length === 0) return
-    await dispatchPreparedSend({
-      sourceKey: resolvedDraftId,
-      sourceWindowKey,
-      draft,
-      liveTarget,
-      liveAssistant: latest.current.activeAssistant,
-      currentRecipient: recipientState.current.recipient,
-      startedWithAssistantFocus,
-      preserveDraft: false,
-    })
+    if (liveTarget.kind === "none") return
+    const liveAssistant = latest.current.activeAssistant
+    await deliver(liveTarget, draft, liveAssistant, false, liveAssistant ? () => shouldFocusAssistant(liveAssistant) : () => false, undefined, sourceWindowKey)
   }
-  sendLatest.current = submitPromptDraft
+  sendLatest.current = send
   // The capture overlay outlives renders, so it reads the prompt's current target through this ref.
-  const [pendingCaptures, setPendingCaptures] = useState<readonly { readonly id: string; readonly loadId: number; readonly draftKey: string; readonly width: number; readonly height: number; readonly abort: () => void }[]>([])
+  const [pendingCaptures, setPendingCaptures] = useState<readonly { readonly id: string; readonly draftKey: string; readonly width: number; readonly height: number; readonly abort: () => void }[]>([])
   const pendingCaptureSeq = useRef(0)
   const captureTarget = useRef({ id, addFiles, client: null as UserAppKernelClient | null, attachmentId: null as string | null })
   captureTarget.current.id = id; captureTarget.current.addFiles = addFiles
@@ -2433,26 +1806,19 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     begin: (region, abort) => {
       const captureKey = `capture-${++pendingCaptureSeq.current}`
       const targetDraftKey = captureTarget.current.id
-      const captureLoad = attachmentLoads.current!.start(targetDraftKey, [{
-        url: `pending-attachment://${captureKey}`,
-        filename: "screenshot.png",
-        mime: "image/png",
-      }])
       let cancelled = false
       const removePending = () => setPendingCaptures(prev => prev.some(item => item.id === captureKey) ? prev.filter(item => item.id !== captureKey) : prev)
-      const cancelPending = () => { cancelled = true; captureLoad.resolve({ kind: "cancelled" }); removePending(); syncAttachmentLoads() }
+      const cancelPending = () => { cancelled = true; removePending() }
       const abortCapture = () => { cancelPending(); abort() }
       flushSync(() => {
-        attachmentLoads.current!.syncLoadingSet(loading.current, moved.current, draftKeyNow)
-        setPendingCaptures(prev => [...prev, { id: captureKey, loadId: captureLoad.id, draftKey: targetDraftKey, width: region.width, height: region.height, abort: abortCapture }])
+        setPendingCaptures(prev => [...prev, { id: captureKey, draftKey: targetDraftKey, width: region.width, height: region.height, abort: abortCapture }])
       })
       return {
         finish: async (file, _sourceUrl, check) => {
           try {
-            if (cancelled) { captureLoad.resolve({ kind: "cancelled" }); return false }
+            if (cancelled) return false
             check()
             const attached = await captureTarget.current.addFiles([file], targetDraftKey, {
-              existingLoad: captureLoad,
               shouldCommit: () => {
                 if (cancelled) return false
                 try { check(); return true } catch { return false }
@@ -2462,9 +1828,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
             if (!attached) removePending()
             return attached
           } catch (error) {
-            captureLoad.resolve(cancelled ? { kind: "cancelled" } : { kind: "failed", error })
             removePending()
-            syncAttachmentLoads()
             throw error
           }
         },
@@ -2503,8 +1867,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           if (!pane.contains(document.activeElement)) pane.querySelector<HTMLElement>(".agent-terminal")?.focus({ preventScroll: true })
         }
       })
-      // That pane's agent is now the prompt's target; start reading synchronously so an immediate Enter never outraces the drop.
-      void captureTarget.current.addFiles(files, captureTarget.current.id)
+      // That pane's agent is now the prompt's target; its draft is the current one after the render above.
+      setTimeout(() => { void captureTarget.current.addFiles(files, captureTarget.current.id) })
     }
     document.addEventListener("dragover", over)
     document.addEventListener("dragleave", leave)
@@ -2557,8 +1921,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const captureRegion = async (event: Event) => {
     if (!capture) return
     setPanel(null)
-    // Get the floating composer cleanly out of the way before region selection starts; addFiles re-opens it with the captured tile.
-    if (desktopHiddenRef.current && floatingOpenRef.current) flushSync(() => closeDesktopFloating(false))
     try {
       const prepared = await navigator.prompts.prepare(target)
       captureTarget.current.client = prepared ? kernelLinkClient(prepared.link) : null; captureTarget.current.attachmentId = prepared?.attachmentId ?? null
@@ -2569,19 +1931,31 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const editAttachment = async (index: number, tile: DOMRect) => {
     const attachment = current.attachments[index], key = id
     if (!attachment?.contents_base64) return
-    await editPromptAttachment({
-      attachment, key, tile, capture, notes, draftKeyNow,
-      readDraft: draftKey => drafts.current.get(draftKey) ?? readPromptDraft(storage, principal, draftKey),
-      put, editedVersions,
+    const latest = () => drafts.current.get(draftKeyNow(key)) ?? readPromptDraft(storage, principal, draftKeyNow(key))
+    const check = () => { if (!latest().attachments.some(candidate => candidate.url === attachment.url)) throw new Error("The attachment was removed from the draft") }
+    const replace = async (file: File, edited?: ScreenshotVersion) => {
+      check()
+      const [prepared] = await readPromptFiles([file])
+      check()
+      if (edited) {
+        editedVersions.current ??= new (await import("../screenshot/editor/version.js")).ScreenshotVersions()
+        editedVersions.current.move(attachment.url, prepared!.url, edited)
+      }
+      put(draftKeyNow(key), { ...latest(), attachments: latest().attachments.map(candidate => candidate.url === attachment.url ? prepared! : candidate) })
+      return prepared!
+    }
+    const note = attachment.mime === noteMime ? readNote(attachment.contents_base64) : null
+    if (note) { notes?.edit({ note, anchor: { x: tile.x, y: tile.y, width: tile.width, height: tile.height }, submit: async comment => { await replace(noteFile({ ...note, comment })) } }); return }
+    if (!capture || !attachment.mime.startsWith("image/")) return
+    const name = attachment.filename ?? "screenshot.png"
+    const version = editedVersions.current?.get(attachment.url) ?? await capture.original(new File([Uint8Array.from(atob(attachment.contents_base64), character => character.charCodeAt(0))], name, { type: attachment.mime }), `chariox-web-native://prompt/${encodeURIComponent(name)}`)
+    await capture.edit(version, check, async edited => {
+      await replace(edited.file, edited)
     })
   }
-  const hasUnclaimedLoad = attachmentLoads.current!.hasUnclaimed(id, draftKeyNow)
-  const hasWaitingSend = attachmentLoads.current!.hasWaitingSend(id, draftKeyNow)
-  const readingBlocksSend = hasUnclaimedLoad && launchLoadingForNewRoom(target, recipient)
-  const hasDraftOrDictation = Boolean(sendText.trim() || current.attachments.length || dictationLive || hasUnclaimedLoad)
+  const hasDraftOrDictation = Boolean(sendText.trim() || current.attachments.length || dictationLive)
   // A working agent, or one the kernel says a Stop ends waits of: the Stop button and Escape both offer it.
   const stoppable = !targetRestarted && (working || stopTurn.ends.length > 0)
-  stopEscapeStateRef.current = { agent, targetRestarted, stoppable, stopAccepted: stopTurn.accepted, stopStopping: stopTurn.stopping, stopPress: stopAsked.press }
   // On the phone there is no Escape key: keep a one-press Stop button beside Send while a draft or active dictation stands in the field.
   const phoneStopBesideSend = phone.active && stoppable && !stopTurn.accepted && hasDraftOrDictation
   // Nothing to queue: the button is Stop. A draft or active dictation keeps it Send, which queues the draft behind the turn.
@@ -2611,8 +1985,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const draftId = JSON.stringify([null, "creatingRoom", creatingId])
     const source = newRoomSourceDraftId(dialogRetry?.draftId)
     const prompt = source ? (drafts.current.get(source) ?? readPromptDraft(storage, principal, source)) : current
-    const sourceReading = source ? attachmentLoads.current!.hasAny(source, draftKeyNow) : false
-    const shouldSend = sendFirstPrompt.current || dialogRetry?.sendFirstPrompt === true || Boolean(prompt.text.trim() || prompt.attachments.length > 0 || sourceReading)
+    const shouldSend = sendFirstPrompt.current || dialogRetry?.sendFirstPrompt === true || Boolean(prompt.text.trim() || prompt.attachments.length > 0)
     sendFirstPrompt.current = false
     sendFirstPromptByDraft.current.set(draftId, shouldSend)
     const remembered = rememberCreationDraft(storage, principal, draftId)
@@ -2621,7 +1994,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       if (put(draftId, prompt) && remembered.saved) {
         put(source, { text: "", attachments: [] }); forgetCreationDraft(storage, principal, source); rememberedCreations.current.delete(source)
       }
-      if (sourceReading) { moved.current.set(source, draftId); attachmentLoads.current!.move(source, draftId); attachmentLoads.current!.syncLoadingSet(loading.current, moved.current, draftKeyNow) }
+      if (loading.current.has(source)) { moved.current.set(source, draftId); loading.current.add(draftId) }
       machineRoom.moveSheetMemory(source, draftId)
     }
     if (activeMachineDraft && source === activeMachineDraft.draftId) {
@@ -2641,23 +2014,55 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     sendFirstPromptByDraft.current.delete(draftId)
   }
   // The window of the new Room opens in the frame of the click; the kernel's answer names the Room, and a refusal closes the window and reopens the popup with the choices and the reason.
-  const begin = (kernelId: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft, sendOnCreate?: boolean, explicitPrompt?: PromptDraft) => {
+  const begin = (kernelId: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft, sendOnCreate?: boolean) => {
     const activeRetry = panel === "newRoom" ? dialogRetry : null
-    if (panel === "newRoom") {
-      if (latest.current.panel !== "newRoom") return
-      latest.current.panel = activeRetry && retries.length > 1 ? "newRoom" : null
-    }
+    const shouldSend = sendOnCreate ?? (sendFirstPrompt.current || activeRetry?.sendFirstPrompt === true)
+    sendFirstPrompt.current = false
+    const preparation = activeRetry?.kernel === kernelId ? activeRetry.preparation : undefined
+    const scope = (value: NewRoomOptions) => JSON.stringify([value.workspaceId, value.workspaceDirectory, value.worktree, value.slice])
+    const chosen = preparation && scope(preparation.requested) === scope(options)
+      ? { ...options, workspaceId: preparation.ready.workspaceId, workspaceDirectory: undefined, worktree: preparation.ready.worktree, slice: preparation.ready.slice }
+      : options
+    const creating: CreatingRoom = { id: `c${crypto.randomUUID()}`, provider: options.provider, model: options.model, effort: options.effort, mode: options.mode, permission: options.permission, project: projectName }
+    const draftId = JSON.stringify([null, "creatingRoom", creating.id])
     const source = newRoomSourceDraftId(activeRetry?.draftId)
-    beginNewRoomCreation({
-      kernelId, options, projectName, draft, sendOnCreate, explicitPrompt,
-      panel, dialogRetry, retriesLength: retries.length, sendFirstPrompt, source,
-      storage, principal, drafts: drafts.current, rememberedCreations: rememberedCreations.current,
-      latestId: latest.current.id, inputEl: input.current, attachmentLoads: attachmentLoads.current!,
-      loading: loading.current, moved: moved.current, draftKeyNow, machineRoom,
-      activeMachineDraft, returnedMachineDraftsRef, setReturnedMachineDrafts, setActiveReturnedDraftId,
-      creation, setPanel, setRetries, navigator, setNewRoomSelection, setOpening, put,
-      queueRoomCreatedSend: queueRoomCreatedSendRef.current,
-      deliver: (target, prompt) => deliver(target, prompt),
+    const remembered = rememberCreationDraft(storage, principal, draftId)
+    if (!remembered.saved) reportUiError("prompt-bar.draft-index", remembered.reason)
+    if (source) {
+      if (put(draftId, drafts.current.get(source) ?? readPromptDraft(storage, principal, source)) && remembered.saved) {
+        put(source, { text: "", attachments: [] }); forgetCreationDraft(storage, principal, source); rememberedCreations.current.delete(source)
+      }
+      if (loading.current.has(source)) { moved.current.set(source, draftId); loading.current.add(draftId) }
+      machineRoom.moveDraftState(source, draftId)
+      machineRoom.moveSheetMemory(source, draftId)
+    }
+    if (activeMachineDraft && source === activeMachineDraft.draftId) {
+      const nextReturned = returnedMachineDraftsRef.current.filter(item => item.draftId !== source)
+      returnedMachineDraftsRef.current = nextReturned
+      setReturnedMachineDrafts(nextReturned)
+      setActiveReturnedDraftId(null)
+    }
+    if (activeRetry?.creatingId) creation.drop(activeRetry.creatingId)
+    creation.begin(kernelId, creating, options.alias.trim() || "New Room")
+    setPanel(activeRetry && retries.length > 1 ? "newRoom" : null)
+    if (activeRetry) setRetries(previous => previous.filter(item => item !== activeRetry))
+    void navigator.prompts.createRoom(kernelId, chosen, progress => creation.update(creating.id, { progress })).then(agent => {
+      rememberCreatedRoom(storage, principal, kernelId, options, agent.projectId, options.workspaceDirectory !== undefined ? agent.options.workspaceId : draft.directory)
+      setNewRoomSelection({ kernel: null, picks: readNewRoomPicks(storage, principal).picks ?? {} })
+      setOpening(agent)
+      const key = promptDraftId({ kind: "agent", source: "window", agent })
+      const prompt = drafts.current.get(draftId) ?? readPromptDraft(storage, principal, draftId)
+      if (put(key, prompt)) { forgetCreationDraft(storage, principal, draftId); rememberedCreations.current.delete(draftId); put(draftId, { text: "", attachments: [] }) }
+      const reading = loading.current.has(draftId)
+      if (reading) { moved.current.set(draftId, key); loading.current.add(key) }
+      creation.resolve(creating.id, agent)
+      machineRoom.clearDraftState(draftId)
+      if (shouldSend && !reading && (prompt.text.trim() || prompt.attachments.length > 0)) void deliver({ kind: "agent", source: "window", agent }, prompt)
+    }, error => {
+      reportUiError("prompt-bar.create-room", error)
+      creation.drop(creating.id)
+      setRetries(previous => [...previous, { ...draft, draftId, creatingId: null, sendFirstPrompt: shouldSend, ...(error instanceof PreparedRoomCreationError ? { preparation: { requested: options, ready: error.prepared } } : {}) }])
+      setPanel("newRoom")
     })
   }
   const beginDictation = () => {
@@ -2687,7 +2092,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }
   // On phone, opening the + bottom sheet covers the screen, and dictation errors float above the composer without
   // changing its height; expanding the prompt bar for either would resize --phone-prompt-height on .shell and shift controls.
-  const visiblePendingCaptures = pendingCaptures.filter(item => draftKeyNow(item.draftKey) === id && !attachmentLoads.current!.isClaimed(item.loadId))
+  const visiblePendingCaptures = pendingCaptures.filter(item => draftKeyNow(item.draftKey) === id)
   const hasAttachments = current.attachments.length > 0 || visiblePendingCaptures.length > 0
   const dictatedOpen = dictatedDraftId === id && current.text.trim().length > 0
   const recipientRemovedNote = target.kind === "none" && (heldAssistant?.kind === "removed" || removedRoom)
@@ -2723,7 +2128,18 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     rememberPromptPicks(storage, principal, kernel, picks)
     bumpPicksRevision(value => value + 1)
     if (field === "serviceTier") {
-      setRetries(current => [...syncRetryServiceTierPicks({ retries: current, kernel, picks, kernels, navigator })])
+      const legacyReset = !kernelEntrySupportsServiceTier(kernels.byId[kernel]) && picks.serviceTier === undefined
+      const launch = launchOf(navigator.launch.get(), kernel)
+      const targetKey = (candidate: NewRoomPicks) => {
+        const rows = resolveNewRoom({ kernelId: kernel, kernelName: "", launch, alias: "", picks: candidate, now: 0 }).rows
+        return `${rows.find(row => row.key === "provider")?.value ?? ""}\0${rows.find(row => row.key === "account")?.value ?? ""}\0${rows.find(row => row.key === "model")?.value ?? ""}`
+      }
+      const footerTarget = targetKey(picks)
+      setRetries(current => current.map((item, index) => {
+        if (index !== 0 || item.kernel !== kernel) return item
+        const retryTarget = targetKey(item.picks)
+        return legacyReset || (retryTarget !== "\0\0" && retryTarget === footerTarget) ? { ...item, picks: { ...item.picks, serviceTier: picks.serviceTier } } : item
+      }))
     }
   }
   const onNewRoomPicked = useCallback((kernel: KernelId, picks: NewRoomPicks, field?: "workspace" | "worktree" | "model" | "account" | "variant" | "access" | "serviceTier") => { onNewRoomPickedRef.current(kernel, picks, field) }, [])
@@ -2737,13 +2153,12 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useLayoutEffect(() => {
     const element = input.current
     if (!element) return
-    const liveDisplayed = partialInsertion ? partialInsertion.text : (drafts.current.get(id)?.text ?? displayedText)
-    if (element.value !== liveDisplayed) element.value = liveDisplayed
+    if (element.value !== displayedText) element.value = displayedText
     if (partialCursor !== null) {
       if (!phone.active || element.ownerDocument.activeElement === element) element.setSelectionRange(partialCursor, partialCursor)
-      if (partialCursor === liveDisplayed.length && element.scrollHeight > element.clientHeight) element.scrollTop = element.scrollHeight
+      if (partialCursor === displayedText.length && element.scrollHeight > element.clientHeight) element.scrollTop = element.scrollHeight
     }
-  }, [id, displayedText, partialCursor, phone.active, revision])
+  }, [displayedText, partialCursor, phone.active])
   useLayoutEffect(() => {
     const selection = dictatedSelection.current
     dictatedSelection.current = null
@@ -2754,6 +2169,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       }
     }
   }, [id, current.text, revision, phone.active])
+  useComposerSize(input, displayedText, hasAttachments, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight, revision)
   const onResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 && event.pointerType !== "touch") return
     const element = input.current
@@ -2807,36 +2223,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     event.stopPropagation()
     setPromptManualHeight(key, next === null ? null : Math.round(next))
   }
-  const showResizeHandle = (!phone.active || phoneExpanded) && !dictationLive && !unlockedTalkRunning && !desktopHidden
+  const showResizeHandle = (!phone.active || phoneExpanded) && !dictationLive && !unlockedTalkRunning
   const hasPromptSettings = target.kind === "newRoom" || Boolean(agent)
   const promptBannerProblem = dictationProblem ?? voiceConversationProblem ?? unlockedTalkProblem
-  const forceDesktopFloat = dictationLive || voiceConversationActive || Boolean(promptBannerProblem) || Boolean(sendRefusalNote) || Boolean(unlockedTalkRunning)
-  const desktopFloating = desktopHidden && (floatingOpen || forceDesktopFloat)
-  const desktopHiddenPending = !compact && !desktopHidden && desktopPromptHidePending && !promptFocused && displayedText.length === 0 && !hasAttachments && skills.chips.length === 0 && !forceDesktopFloat && panel === null
-  desktopHiddenPendingRef.current = desktopHiddenPending
-  const promptBoxHidden = desktopHidden && !desktopFloating
-  const prevPromptBoxHiddenRef = useRef(promptBoxHidden)
-  const showHiddenStop = desktopHidden && !desktopFloating && stoppable && !stopTurn.accepted
-  const handleFloatingOpenChange = useCallback((open: boolean) => {
-    setFloatingOpen(open)
-    if (!open) setPanel(current => current === "newRoom" ? current : null)
-  }, [])
-  // Single transition point: whenever the prompt enters "hidden and no floating box" (from shown bar or from open floating box, even before the floating chunk loads), clear non-dialog panels and notify every menu anchored to this bar once. Never fires on initial mount with a hidden bar.
-  useLayoutEffect(() => {
-    const wasHidden = prevPromptBoxHiddenRef.current
-    prevPromptBoxHiddenRef.current = promptBoxHidden
-    if (!wasHidden && promptBoxHidden) {
-      setPanel(current => current === "newRoom" ? current : null)
-      const barEl = phone.bar.current
-      if (barEl && barEl.closest<HTMLElement>("[data-terminal-os]")?.style.visibility !== "hidden") {
-        const EventCtor = barEl.ownerDocument.defaultView?.Event ?? Event
-        barEl.dispatchEvent(new EventCtor("chariox:floating-prompt-closed"))
-      }
-    }
-  }, [promptBoxHidden])
-  // Run after floating origin layout writes --fp-max-height so manual heights and growing drafts clamp to the anchor's remaining space.
-  useComposerSize(input, displayedText, hasAttachments, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight, revision, floatingBudgetKey)
-  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); if (panel) { setPanel(null); if (!desktopHidden || desktopFloating) input.current?.focus() } else if (desktopFloating) { closeDesktopFloating(true) } else if (!desktopHidden) { setPanel(null); input.current?.focus() } } }} data-prompt-bar data-desktop-hidden={desktopHidden ? "true" : undefined} data-desktop-hidden-pending={desktopHiddenPending ? "true" : undefined} data-desktop-floating={desktopHidden ? String(desktopFloating) : undefined} inert={desktopHiddenPending ? true : undefined} aria-hidden={desktopHiddenPending ? "true" : undefined} data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
+  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
     onTouchStartCapture={event => {
       if (!compact) return
       const targetEl = event.target as Element | null
@@ -2906,31 +2296,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       }
     }}>
     {unlockedTalkRunning ? <UnlockedTalkGlassMark /> : null}
-    {desktopHidden && floatingChunk.module ? (
-      <floatingChunk.module.DesktopFloatingPromptRuntime
-        barRef={phone.bar}
-        promptBoxRef={promptBox}
-        inputRef={input}
-        apiRef={floatingApiRef}
-        voiceOrDictationActiveRef={voiceOrDictationActiveRef}
-        floatingOpen={floatingOpen}
-        onFloatingOpenChange={handleFloatingOpenChange}
-        onClearSendRefusal={clearFloatingNotices}
-        onRestorePrompt={restoreDesktopPrompt}
-        onBudgetKeyChange={setFloatingBudgetKey}
-        desktopFloating={desktopFloating}
-        forceOpen={forceDesktopFloat}
-        showHiddenStop={showHiddenStop}
-        stopLabel={stopLabel}
-        stopBusy={stopTurn.stopping}
-        stopDisabled={targetRestarted}
-        onStopTurn={() => { if (!targetRestarted) stopAsked.press() }}
-        displayedText={displayedText}
-        hasAttachments={hasAttachments}
-        desktopQuestionSignal={desktopQuestionSignal}
-        layoutDepsKey={`${Number(dictationLive)}:${Number(voiceConversationActive)}:${promptBannerProblem ?? ""}:${sendRefusalNote ?? ""}:${panel ?? ""}:${Number(skills.open)}:${returnedMachineDrafts.length}`}
-      />
-    ) : null}
     {phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem ? (
       <>
         {voiceConversationState ? (() => {
@@ -2962,32 +2327,13 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         <button type="button" className="phone-show-prompt" data-action="show-prompt" onClick={() => { flushSync(() => phone.fold(false)); input.current?.focus() }}>Show prompt</button>
       </>
     ) : null}
-    {!desktopHidden || desktopFloating ? <SkillPickerMenu key={`skills:${id}`} phone={phone.active} picker={skills} /> : null}
+    <SkillPickerMenu key={`skills:${id}`} phone={phone.active} picker={skills} />
     {promptBannerProblem ? <DictationBanner problem={promptBannerProblem} actionLabel={dictationProblem && dictation.canUnmuteMic ? "Unmute" : undefined} actionBusy={dictationProblem ? dictation.unmuting : undefined} onAction={dictationProblem && dictation.canUnmuteMic ? () => { void dictation.unmuteAndRetry() } : undefined} onDismiss={() => { setDictationProblem(null); setVoiceConversationProblem(null); if (unlockedTalkProblem) stopUnlockedTalk() }} /> : null}
-    {unanchoredPending.length > 0 ? (
-      <div className="prompt-bar-pending ap" data-unanchored-pending>
-        {unanchoredPending.map(row => (
-          <article key={row.id} className="terminal-os-turn ap-turn live" data-pending-prompt={row.id} data-prompt-state="waiting" aria-busy="true">
-            <div className="pane-transcript-prompt">
-              <div data-entry-key={`pending:${row.id}`}>
-                <section className="freeform-message freeform-user-prompt">
-                  <LazySentAttachmentStrip attachments={row.attachments} sizes={row.attachmentSizes} />
-                  {row.text.trim() ? <p>{row.text.trim()}</p> : null}
-                </section>
-              </div>
-            </div>
-            <div className="ap-info"><div className="ap-meta"><span className="ap-meta-text">sending…</span></div></div>
-          </article>
-        ))}
-      </div>
-    ) : null}
     <div
       ref={promptBox}
       className={`prompt-box${keyboardFocus ? " keyboard-focus" : ""}`}
-      inert={desktopHidden && !desktopFloating ? true : undefined}
       onPointerDown={event => {
         if (!event.currentTarget.contains(event.target as Node | null)) return
-        if (!(event.target as Element | null)?.closest("[data-action='hide-prompt-bar']")) markPromptUsedRef.current()
         if ((event.target as Element | null)?.closest("textarea, input, [data-prompt-resize-handle]")) return
         clearPointerRelease()
         pointerInPromptBox.current = true
@@ -3006,41 +2352,33 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       }}
       onFocus={event => {
         if (!event.currentTarget.contains(event.target as Node | null)) return
-        if (!(event.target as Element | null)?.closest("[data-action='hide-prompt-bar']")) markPromptUsedRef.current()
         touchRecipient()
         if (phone.active && (event.target as Element | null)?.closest?.(".prompt-plus") && !keyboardWasLast(event.currentTarget.ownerDocument)) return
         setPromptFocused(true)
       }}
       onBlur={event => { flushPersist(); if (!pointerInPromptBox.current && !event.currentTarget.contains(event.relatedTarget as Node | null)) setPromptFocused(false) }}
     >
-      {!compact && !desktopHidden && onDesktopPromptHiddenChange ? (
-        <ActionControl action="prompt.hide"><button type="button" className="prompt-hide-toggle" data-action="hide-prompt-bar" data-tooltip="Hide prompt area" aria-label="Hide prompt area" onPointerEnter={() => { void loadFloatingPromptRuntime() }} onFocus={() => { void loadFloatingPromptRuntime() }} onClick={() => { setDesktopPromptHidden(true) }}>
-          <Icon name="chevrons-down" />
-        </button></ActionControl>
-      ) : null}
       {showResizeHandle ? <div role="separator" aria-orientation="horizontal" aria-label="Resize prompt input" aria-controls={composerId} aria-valuemin={1} aria-valuemax={phone.active ? PHONE_AUTO_MAX_ROWS : DESKTOP_AUTO_MAX_ROWS} aria-valuenow={1} aria-valuetext="1 line" tabIndex={0} className="prompt-resize-handle" data-prompt-resize-handle data-dragging={resizingPrompt ? "true" : undefined} onPointerDown={onResizePointerDown} onKeyDown={onResizeKeyDown} onDoubleClick={() => resetPromptHeight()} /> : null}
-      {hasAttachments ? <PromptAttachmentTiles attachments={current.attachments} pendingCaptures={visiblePendingCaptures} onEdit={capture || notes ? (index, tile) => { void editAttachment(index, tile).catch(error => reportUiError("prompt-bar.edit-attachment", error)) } : undefined} onRemove={index => { const removed = current.attachments[index]; put(id, { ...current, attachments: current.attachments.filter((_, i) => i !== index) }); if (removed) releaseUploadFileIfUnused(removed.url) }} onCancelPending={pendingId => { const item = pendingCaptures.find(candidate => candidate.id === pendingId); setPendingCaptures(prev => prev.filter(candidate => candidate.id !== pendingId)); item?.abort() }} /> : null}
+      {hasAttachments ? <PromptAttachmentTiles attachments={current.attachments} pendingCaptures={visiblePendingCaptures} onEdit={capture || notes ? (index, tile) => { void editAttachment(index, tile).catch(error => reportUiError("prompt-bar.edit-attachment", error)) } : undefined} onRemove={index => put(id, { ...current, attachments: current.attachments.filter((_, i) => i !== index) })} onCancelPending={pendingId => { const item = pendingCaptures.find(candidate => candidate.id === pendingId); setPendingCaptures(prev => prev.filter(candidate => candidate.id !== pendingId)); item?.abort() }} /> : null}
       <SkillChips chips={skills.chips} />
       {recipientRemovedNote ? <p className="prompt-bar-note" role="status" data-recipient-removed>{target.reason}. Choose another.</p> : null}
-      {sendRefusalNote ? <p className="prompt-bar-note prompt-bar-error" role="alert" data-prompt-send-error>{sendRefusalNote}</p> : null}
       {storageUnavailable ? <p className="prompt-bar-note" role="status" data-prompt-unsaved-note>This browser does not allow saving, so drafts are lost if the page reloads.</p> : null}
       {(() => {
-        const note = readInterruptedNote(id)
+        const note = !draftEmpty ? readInterruptedNote(id) : null
         return note ? <p className="prompt-bar-note" role="status" data-interrupted-draft-note>{note}</p> : null
       })()}
-      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictationLive || recipientRemovedNote ? "" : placeholder} onFocus={event => { touchRecipient(); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => { markPromptUsedRef.current(); if (sendRefusalNote) setSendRefusalNote(null); change(event.currentTarget.value, event.currentTarget.selectionStart) }} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
+      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictationLive || recipientRemovedNote ? "" : placeholder} onFocus={event => { touchRecipient(); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
         onPaste={event => { const files = Array.from(event.clipboardData.files); if (files.length) { event.preventDefault(); void addFiles(files) } }}
         onKeyDown={event => {
           if ((!phone.active || event.key === "Escape") && skills.key(event)) return
           if (event.key === "Escape") {
             setPendingNewRoomSend(null)
-            // An open panel closes first; when floating on desktop, Escape dismisses the float and keeps the draft.
+            // An open panel closes first; with none open, Escape is the Stop button's own path.
             if (panel) setPanel(null)
-            else if (desktopFloating) { closeDesktopFloating() }
             else if (!targetRestarted && stoppable && !stopTurn.accepted && !stopTurn.stopping && !event.nativeEvent.isComposing) stopAsked.press()
             return
           }
-          if (event.key === "Enter" && (!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback || event.ctrlKey || event.metaKey) && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); void submitPromptDraft() }
+          if (event.key === "Enter" && (!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback || event.ctrlKey || event.metaKey) && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); void send() }
           if (panel === "plus" && !triggerMenu && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
             const items = plusMenu.current ? [...plusMenu.current.querySelectorAll<HTMLElement>('button:not(:disabled), [role="menuitem"][href]')] : []
             const destination = event.key === "ArrowDown" ? items[0] : items.at(-1)
@@ -3064,7 +2402,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           ? <button type="button" className="prompt-icon-button prompt-plus" data-action="cancel-dictation" data-tooltip="Cancel dictation" aria-label="Cancel dictation" onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={cancelDictationSession}><Icon name="close" /></button>
           : <button type="button" ref={plus} className="prompt-icon-button prompt-plus" data-action="prompt-plus" data-tooltip="Add to the prompt" aria-label="Add to the prompt" aria-haspopup="menu" aria-expanded={panel === "plus"} onClick={() => { setPlusOrigin("button"); setPanel(panel === "plus" ? null : "plus") }}><Icon name="plus" /></button>}
         <div className="prompt-controls-settings">
-          {matchedAssistant ? <span className="prompt-recipient" data-prompt-recipient={matchedAssistantName} data-tooltip={`Talking to ${matchedAssistantName}`} data-tooltip-overflow>{matchedAssistantName}</span> : desktopFloating && name ? <span className="prompt-recipient" data-prompt-recipient={name} data-tooltip={`Message ${name}`} data-tooltip-overflow>{name}</span> : null}
+          {matchedAssistant ? <span className="prompt-recipient" data-prompt-recipient={matchedAssistantName} title={`Talking to ${matchedAssistantName}`}>{matchedAssistantName}</span> : null}
           {target.kind === "newRoom" ? <NewRoomPromptSettings assistantMode={firstDefaultAssistantMode} phone={compact} onPhoneSheetChange={setPhoneSheetOpen} openNewRoom={openNewRoomSettings} navigator={navigator} preferred={target.kernelId ?? selectedMachine} selection={newRoomSelection} change={setNewRoomSelection} picked={onNewRoomPicked} /> : null}
           {agent ? <PromptSettings key={JSON.stringify(agent)} assistantMode={activeAssistant !== null} phone={compact} onPhoneSheetChange={setPhoneSheetOpen} machineNote={machineNote} navigator={navigator} agent={agent} route={usage?.route} workspaceLocation={listedAgent?.location ?? undefined} working={reportedWorking} kernelName={listedKernel?.name ?? agent.kernelId} /> : null}
         </div>
@@ -3078,7 +2416,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         ) : dictationLivePhase ? <DictationWaveform phase={dictationLivePhase} levels={dictation.levels} levelFeed={dictation.levelFeed} /> : null}
         <span className="prompt-toolbar">
           <PromptFileInput inputRef={fileInput} onFiles={onFileInput} />
-          <PromptSound navigator={navigator} storage={storage} principal={principal} focusedAgent={agent} kernelId={targetKernel} openVoiceSettings={openDictationSettings} notify={notify} player={voicePlayer} dictationRecorder={dictationRecorder} speakerBridgeRef={voiceSpeaker} isDictating={dictation.phase !== "idle"} suspended={voiceConversationActive || unlockedTalkRunning || deferReadAloudAfterDoublePress} liveTalkSpeaker={voiceConversationSpeaker} liveTalkSpeakerControlRef={voiceConversationSpeakerControlRef} voiceQuestionNonce={voiceQuestionNonce} onVoiceQuestionHandled={acknowledgeVoiceQuestion} onUserToggle={clearDoublePressReadAloudDefer} onSilenceUnlockedTalk={unlockedTalkRunning ? stopUnlockedTalk : undefined} onBargeIn={handoff => { if (phone.active) input.current?.blur(); else input.current?.focus(); dictation.startFromBargeIn(handoff) }} />
+          <PromptSound navigator={navigator} storage={storage} principal={principal} focusedAgent={agent} kernelId={dictationKernel} openVoiceSettings={openDictationSettings} notify={notify} player={voicePlayer} dictationRecorder={dictationRecorder} speakerBridgeRef={voiceSpeaker} isDictating={dictation.phase !== "idle"} suspended={voiceConversationActive || unlockedTalkRunning || deferReadAloudAfterDoublePress} liveTalkSpeaker={voiceConversationSpeaker} liveTalkSpeakerControlRef={voiceConversationSpeakerControlRef} voiceQuestionNonce={voiceQuestionNonce} onVoiceQuestionHandled={acknowledgeVoiceQuestion} onUserToggle={clearDoublePressReadAloudDefer} onSilenceUnlockedTalk={unlockedTalkRunning ? stopUnlockedTalk : undefined} onBargeIn={handoff => { if (phone.active) input.current?.blur(); else input.current?.focus(); dictation.startFromBargeIn(handoff) }} />
           <PromptVoiceConversation navigator={navigator} target={agent ?? (() => { const fallback = recipientLive.defaultOn(deskMachine); return fallback?.session_id && fallback.agent_id ? { kernelId: fallback.kernel_id, sessionId: fallback.session_id, agentId: fallback.agent_id } : null })()} targetName={matchedAssistantName || agentDisplayName || undefined} phone={phone.active} onBeforeStart={() => { if (phone.active) input.current?.blur(); setDeferReadAloudAfterDoublePress(false); markVoiceQuestion(); setVoiceConversationActive(true); setVoiceConversationState("connecting"); setVoiceConversationProblem(null); voiceSpeaker.current?.stopNow(); if (dictation.phase !== "idle") cancelDictationSession() }} onActiveChange={setVoiceConversationActive} onStateChange={setVoiceConversationState} onSpeakerChange={setVoiceConversationSpeaker} speakerControlRef={voiceConversationSpeakerControlRef} onMicMutedChange={setVoiceConversationMicMuted} micMuteControlRef={voiceConversationMicMuteControlRef} onProblem={setVoiceConversationProblem} endRef={voiceConversationEndRef} notify={notify} audioDriver={voiceAudioDriver} />
           {phone.active ? <PhonePromptLayoutSlot bar={phone.bar} navigator={navigator} kernelId={dictationKernel} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} /> : null}
           {voiceConversationMicMuted !== null ? (
@@ -3098,7 +2436,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
             {phoneStopBesideSend ? (
               <button type="button" className="prompt-icon-button prompt-stop-button" data-action="stop-turn" data-tooltip={stopLabel} aria-label={stopLabel} aria-busy={stopTurn.stopping || undefined} disabled={targetRestarted} onClick={() => { if (targetRestarted) return; stopAsked.press() }}><Icon name="stop" /></button>
             ) : null}
-            <button type="button" className="send-button" data-action={stopMode ? "stop-turn" : "send-prompt"} data-tooltip={stopMode ? sendLabel : sendTooltip} aria-label={sendLabel} aria-busy={(stopMode ? stopTurn.stopping : flushingSend || hasWaitingSend) || undefined} disabled={targetRestarted || (stopMode ? false : flushingSend || target.kind === "none" || !hasDraftOrDictation || readingBlocksSend)} onClick={() => { if (targetRestarted) return; if (stopMode) stopAsked.press(); else void submitPromptDraft() }}><Icon name={stopMode ? "stop" : "send"} /></button>
+            <button type="button" className="send-button" data-action={stopMode ? "stop-turn" : "send-prompt"} data-tooltip={stopMode ? sendLabel : sendTooltip} aria-label={sendLabel} aria-busy={(stopMode ? stopTurn.stopping : flushingSend) || undefined} disabled={targetRestarted || (stopMode ? false : loading.current.has(id) || flushingSend || target.kind === "none" || !hasDraftOrDictation)} onClick={() => { if (targetRestarted) return; if (stopMode) stopAsked.press(); else void send() }}><Icon name={stopMode ? "stop" : "send"} /></button>
           </>}
         </span>
       </div>
@@ -3123,24 +2461,20 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       plusOrigin={plusOrigin}
       triggerMenu={triggerMenu}
       setTriggerMenu={setTriggerMenu}
-      loading={hasUnclaimedLoad}
+      loading={loading.current.has(id)}
       hasCapture={Boolean(capture)}
       hasUsage={hasUsage}
       context={context}
       agent={agent}
       navigator={navigator}
-      desktopPromptHidden={desktopHidden}
-      desktopFloating={desktopFloating}
-      onReadAloud={() => { setPanel(null); phone.bar.current?.querySelector<HTMLButtonElement>("[data-action='toggle-mute']")?.click() }}
-      onLiveTalk={() => { setPanel(null); phone.bar.current?.querySelector<HTMLButtonElement>("[data-action='toggle-voice-conversation']")?.click() }}
       onClose={() => setPanel(null)}
       onHidePrompt={() => { setPanel(null); input.current?.blur(); phone.fold(true); phone.bar.current?.ownerDocument.defaultView?.requestAnimationFrame(() => phone.bar.current?.querySelector<HTMLButtonElement>(".phone-show-prompt")?.focus()) }}
       onAttachFile={() => { setPanel(null); fileInput.current?.click() }}
       onCaptureRegion={event => { void captureRegion(event) }}
       onOpenUsage={() => { setPanel("usage"); refreshUsage() }}
     /> : null}
-    {panel === "usage" && plus.current && hasUsage ? <AgentUsageMenu key={agent ? `${agent.kernelId}:${agent.sessionId}:${agent.agentId}` : "none"} anchor={plus.current} context={context} consumption={usage?.consumption} alert={usage?.alert} navigator={navigator} agent={agent} alertsSupported={kernelEntrySupportsUsageAlert(agent ? kernels.byId[agent.kernelId] : undefined)} onSaved={refreshUsage} onClose={() => { setPanel(null); if (phone.bar.current?.dataset.desktopFloating !== "false") plus.current?.focus() }} /> : null}
-    {panel === "dictation" && dictationKernel && microphone.current ? <DictationModelMenu trigger={microphone.current} ready={() => notify("Dictation on this machine is ready.")} dictation={navigator.dictation} kernelId={dictationKernel} close={() => { setPanel(null); if (phone.bar.current?.dataset.desktopFloating !== "false") input.current?.focus() }} chosen={chooseDictationSetup} settings={() => { setPanel(null); openDictationSettings(dictationKernel) }} /> : null}
+    {panel === "usage" && plus.current && hasUsage ? <AgentUsageMenu key={agent ? `${agent.kernelId}:${agent.sessionId}:${agent.agentId}` : "none"} anchor={plus.current} context={context} consumption={usage?.consumption} alert={usage?.alert} navigator={navigator} agent={agent} alertsSupported={kernelEntrySupportsUsageAlert(agent ? kernels.byId[agent.kernelId] : undefined)} onSaved={refreshUsage} onClose={() => { setPanel(null); plus.current?.focus() }} /> : null}
+    {panel === "dictation" && dictationKernel && microphone.current ? <DictationModelMenu trigger={microphone.current} ready={() => notify("Dictation on this machine is ready.")} dictation={navigator.dictation} kernelId={dictationKernel} close={() => { setPanel(null); input.current?.focus() }} chosen={chooseDictationSetup} settings={() => { setPanel(null); openDictationSettings(dictationKernel) }} /> : null}
     {panel === "newRoom" ? (() => {
       const dialogPendingMachine = machineRoom.pendingMachineFor(dialogDraftKey)
       const dialogRefusal = machineRoom.refusalFor(dialogDraftKey)
@@ -3148,25 +2482,47 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       const dialogAmbiguousSaved = machineRoom.ambiguousSavedImagesFor(dialogDraftKey)
       return <NewRoomDialog key={activeMachineDraft?.draftId ?? dialogRetry?.draftId ?? "new"} chooseMachine={chooseNewRoomMachine} initialNames={activeMachineDraft ? { alias: activeMachineDraft.alias, agentName: activeMachineDraft.agentName } : undefined} setupActions={offer || dialogPendingMachine || dialogRefusal || dialogUnfinished !== null || dialogAmbiguousSaved.length > 0 || machineRoom.busy ? { keepQuestion: machineContributions?.keepQuestion, openSheet: offer ? setup => setSheet({ ...setup, draftKey: dialogDraftKey }) : undefined, pendingMachine: dialogPendingMachine, clearPendingMachine: () => machineRoom.clearPendingMachine(dialogDraftKey), refusal: dialogRefusal, busy: machineRoom.busy, unfinishedMachine: () => machineRoom.unfinishedMachineFor(dialogDraftKey), leaveUnfinished: action => machineRoom.leaveUnfinishedFor(dialogDraftKey, action), ambiguousSavedImages: dialogAmbiguousSaved, beginMachineRoom: (plan, draft) => machineRoom.beginMachineRoom(dialogDraftKey, plan, draft) } : undefined} navigator={navigator} storage={storage} principal={principal} preferred={activeMachineDraft?.kernel ?? (target.kind === "newRoom" ? newRoomSelection.kernel ?? target.kernelId : dialogRetry?.kernel ?? room?.kernelId ?? null)} initialPicks={activeMachineDraft ? activeMachineDraft.picks : target.kind === "newRoom" ? newRoomSelection.picks : undefined} restored={dialogRetry} close={() => {
       const returning = activeMachineDraft?.draftId
-      const finishClose = (keepReturnedDraft: boolean) => {
-        sendFirstPrompt.current = false
-        setPanel(null)
-        if (returning && !keepReturnedDraft) {
-          const nextReturned = returnedMachineDraftsRef.current.filter(item => item.draftId !== returning)
-          returnedMachineDraftsRef.current = nextReturned
-          setReturnedMachineDrafts(nextReturned)
+      let keepReturnedDraft = false
+      if (returning) {
+        const currentNewRoom = drafts.current.get(newRoomDraftId) ?? readPromptDraft(storage, principal, newRoomDraftId)
+        const returnedDraft = drafts.current.get(returning) ?? readPromptDraft(storage, principal, returning)
+        const returnedLoading = loading.current.has(returning)
+        const returnedHasContent = Boolean(returnedDraft.text) || returnedDraft.attachments.length > 0 || returnedLoading
+        const returnedHasPlan = machineRoom.pendingMachineFor(returning) !== null
+        const returnedHasUnfinished = machineRoom.unfinishedMachineFor(returning) !== null || machineRoom.ambiguousSavedImagesFor(returning).length > 0
+        const newRoomFree = !currentNewRoom.text && currentNewRoom.attachments.length === 0 && !loading.current.has(newRoomDraftId) && machineRoom.pendingMachineFor(newRoomDraftId) === null && machineRoom.unfinishedMachineFor(newRoomDraftId) === null && machineRoom.ambiguousSavedImagesFor(newRoomDraftId).length === 0
+        if (returnedHasContent || returnedHasPlan || returnedHasUnfinished) {
+          if (newRoomFree) {
+            if (!returnedHasContent || put(newRoomDraftId, returnedDraft)) {
+              if (returnedHasContent) {
+                forgetCreationDraft(storage, principal, returning)
+                rememberedCreations.current.delete(returning)
+                put(returning, { text: "", attachments: [] })
+                if (returnedLoading) { moved.current.set(returning, newRoomDraftId); loading.current.add(newRoomDraftId) }
+              }
+              machineRoom.moveDraftState(returning, newRoomDraftId)
+              machineRoom.moveSheetMemory(returning, newRoomDraftId)
+            } else {
+              keepReturnedDraft = true
+            }
+          } else {
+            // Keep the returned launch draft and its managed destination on its own key while `newRoomDraftId` holds another draft.
+            keepReturnedDraft = true
+          }
         }
-        setActiveReturnedDraftId(null)
       }
-      if (!returning) { finishClose(false); return }
-      finishClose(closeReturnedNewRoomDraft({
-        returning, storage, principal, drafts: drafts.current, loading: loading.current, moved: moved.current,
-        rememberedCreations: rememberedCreations.current, attachmentLoads: attachmentLoads.current!, draftKeyNow, machineRoom, put,
-      }))
-    }} begin={begin} openAccounts={openAccounts} openMachines={openMachines} />
+      sendFirstPrompt.current = false
+      setPanel(null)
+      if (returning && !keepReturnedDraft) {
+        const nextReturned = returnedMachineDraftsRef.current.filter(item => item.draftId !== returning)
+        returnedMachineDraftsRef.current = nextReturned
+        setReturnedMachineDrafts(nextReturned)
+      }
+      setActiveReturnedDraftId(null)
+    }} begin={begin} openAccounts={openAccounts} />
     })() : null}
     {MachinePrompt ? <Suspense fallback={null}><MachinePrompt options={machineRoomOptions}
-      kernelId={agent?.kernelId ?? null} connection={kernelChangeToken} onNote={setMachineNote}
+      kernelId={agent?.kernelId ?? null} connection={away?.state ?? ""} onNote={setMachineNote}
       wanted={offerWanted} active={panel === "newRoom" || noMachines} refresh={offerRefresh}
       onOffer={setOffer} onChange={setLiveMachineRoom} sheet={sheet} close={() => setSheet(null)} /></Suspense> : null}
   </div>

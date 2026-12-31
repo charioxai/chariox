@@ -7,11 +7,6 @@ export const subAgentStyles = `
 .terminal-os [data-sub-agents-card] .project-tree-item,
 .terminal-os [data-sub-agents-card] .project-tree-row,
 .terminal-os [data-sub-agents-card] .sub-agent-footer { border-top: 0; border-bottom: 0; }
-.terminal-os [data-sub-agents-card] .sub-agent-entry { border-radius: var(--density-radius); }
-.terminal-os [data-sub-agents-card] .sub-agent-entry:hover,
-.terminal-os [data-sub-agents-card] .sub-agent-entry:focus-within { background: var(--surface-hover); }
-.terminal-os [data-sub-agents-card] .sub-agent-entry > .project-tree-row.nav-row:hover,
-.terminal-os [data-sub-agents-card] .sub-agent-entry > .project-tree-row.nav-row:focus-within { background: transparent; }
 .terminal-os [data-sub-agents-card] .project-tree-row .tree-name { color: var(--ink); opacity: 1; }
 .terminal-os [data-sub-agents-card] .project-tree-row[data-dimmed] .tree-name,
 .terminal-os [data-sub-agents-card] .project-tree-row[data-dimmed] .project-session-count { opacity: 1; }
@@ -26,8 +21,6 @@ export const subAgentStyles = `
 .terminal-os [data-sub-agents-card] .sub-agent-footer .prompt-setting:first-child { padding-left: 0; }
 .terminal-os [data-sub-agents-card] .sub-agent-footer .prompt-setting span { overflow: visible; text-overflow: clip; white-space: nowrap; }
 .terminal-os [data-sub-agents-card] .sub-agent-footer::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; width: calc(var(--px) * 36); background: linear-gradient(to right, transparent, var(--panel)); pointer-events: none; }
-.terminal-os [data-sub-agents-card] .sub-agent-entry:hover .sub-agent-footer::after,
-.terminal-os [data-sub-agents-card] .sub-agent-entry:focus-within .sub-agent-footer::after { background: linear-gradient(to right, transparent, var(--surface-hover)), linear-gradient(to right, transparent, var(--panel)); border-bottom-right-radius: var(--density-radius); }
 .terminal-os [data-sub-agents-card] .sub-agent-reason { margin: 0; padding: 0 var(--size-7) var(--size-4); color: var(--muted); }
 
 /* Sub-agent view: a selected sub-agent pane keeps the focused frame even when only one pane is open (not in Overview). */
@@ -37,7 +30,7 @@ export const subAgentStyles = `
   border-width: var(--line-2);
   margin: -1px;
   background: var(--pane-active-surface);
-  box-shadow: var(--pane-active-shadow) !important;
+  box-shadow: inset 0 8px 18px color-mix(in srgb, var(--ink) var(--pane-active-shadow-deep), transparent), inset 6px 0 13px color-mix(in srgb, var(--ink) var(--pane-active-shadow-side), transparent), inset -3px -3px 6px color-mix(in srgb, var(--paper) var(--pane-active-shadow-lift), transparent), inset 0 0 0 1px color-mix(in srgb, var(--ink) var(--pane-active-shadow-edge), transparent) !important;
   transform: translateY(var(--size-1));
 }
 

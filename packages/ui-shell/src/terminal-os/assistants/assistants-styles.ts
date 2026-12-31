@@ -30,17 +30,12 @@ export const assistantsStyles = `
 .terminal-os .assistants-empty-canvas { display: grid; flex: 1 1 auto; align-content: center; justify-items: center; gap: var(--density-gap); padding: var(--density-pad-inline); color: var(--muted); text-align: center; }
 .terminal-os .assistants-empty-canvas h2 { margin: 0; color: var(--ink); font-weight: 600; }
 .terminal-os .assistants-empty-canvas p { max-width: calc(var(--density-row) * 12); margin: 0; }
-.terminal-os .assistants-footer-identity { display: grid; flex: 1 1 0; min-width: 0; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); align-items: center; gap: var(--density-gap); overflow: hidden; }
-.terminal-os .assistants-footer-identity > .room-footer-field { min-width: 0; max-width: 100%; }
-.terminal-os .assistants-footer-identity > [data-assistant-footer-machine] { container: assistant-footer-machine / inline-size; width: 100%; }
-@container assistant-footer-machine (max-width: 2.5em) { .terminal-os .assistants-footer-identity > [data-assistant-footer-machine] > * { display: none; } }
-.terminal-os .assistants-footer-meta { display: inline-flex; flex: 0 0 auto; min-width: 0; align-items: center; gap: var(--density-gap); margin-left: auto; color: var(--muted); white-space: nowrap; }
+.terminal-os .assistants-footer-meta { display: inline-flex; min-width: 0; align-items: center; gap: var(--density-gap); margin-left: auto; color: var(--muted); }
 .terminal-os .assistants-footer-default-badge { padding: 0 var(--density-pad-block); border: var(--rule); border-radius: var(--density-radius); color: var(--ink); font-weight: 500; }
 .terminal-os .assistants-footer-icon-button { display: inline-flex; align-items: center; justify-content: center; width: var(--density-row-compact); height: var(--density-row-compact); padding: 0; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--muted); cursor: var(--cursor-pointer); }
 .terminal-os .assistants-footer-icon-button:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .assistants-rename-form { display: inline-flex; min-width: 0; }
-.terminal-os .assistants-rename-input { width: calc(var(--density-row) * 5); max-width: 100%; min-width: 0; padding: 0 var(--density-pad-block); border: var(--rule); border-color: var(--accent); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); font: inherit; }
-@media (max-width: 700px) { .terminal-os .shell .window-frame .assistants-window { padding-bottom: var(--phone-prompt-reserve, 4rem); } }
+.terminal-os .assistants-rename-input { width: calc(var(--density-row) * 5); padding: 0 var(--density-pad-block); border: var(--rule); border-color: var(--accent); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); font: inherit; }
 `
 
 export function ensureAssistantsStyles(doc: Document | null | undefined = typeof document !== "undefined" ? document : null): void {

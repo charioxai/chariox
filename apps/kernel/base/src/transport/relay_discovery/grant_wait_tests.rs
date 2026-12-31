@@ -6,7 +6,6 @@
 
 use super::authorization::{self, GrantedKernels};
 use super::authorization_tests::hosted_config;
-use super::{find_kernel_or_machine, get_live_kernel};
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::runtime::cloud_api_client::{
@@ -39,13 +38,6 @@ type Asked = Arc<Mutex<Vec<Question>>>;
 
 /// A Cloud whose answers take their time on the test's paused clock.
 async fn cloud(answer: fn(&Question) -> (u64, Answer)) -> (DaemonConfig, Asked) {
-    cloud_with_online_targets(answer, 1).await
-}
-
-async fn cloud_with_online_targets(
-    answer: fn(&Question) -> (u64, Answer),
-    online_count: usize,
-) -> (DaemonConfig, Asked) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = hosted_config(
         format!("http://{}", listener.local_addr().unwrap()),
@@ -104,22 +96,7 @@ async fn cloud_with_online_targets(
             let (seconds, answer) = answer(&question);
             advance(Duration::from_secs(seconds)).await;
             let good = match &question.grant {
-                None => {
-                    let mut entries: Vec<_> = if online_count == 1 {
-                        vec![serde_json::json!({"daemonId": "one", "status": "ONLINE"})]
-                    } else {
-                        (0..online_count)
-                            .map(|i| {
-                                serde_json::json!({
-                                    "daemonId": format!("online-{i:02}"),
-                                    "status": "ONLINE"
-                                })
-                            })
-                            .collect()
-                    };
-                    entries.push(serde_json::json!({"daemonId": "two", "status": "OFFLINE"}));
-                    serde_json::json!({"targets": entries}).to_string()
-                }
+                None => r#"{"targets":[{"daemonId":"one","status":"ONLINE"},{"daemonId":"two","status":"OFFLINE"}]}"#.to_string(),
                 Some(targets) => serde_json::json!({
                     "token": targets.join("+"),
                     "expiresAt": "2099-01-01T00:00:00Z",
@@ -499,104 +476,4 @@ async fn a_grant_asker_that_gives_up_leaves_no_failure_and_nobody_hanging() {
     );
     assert!(gave_up.is_err(), "the first asker gave up");
     assert_eq!(waited.unwrap(), "one", "the second one asked Cloud itself");
-}
-
-// Every attempt of a look for a kernel makes its own grant. If Cloud does not answer the first
-// one, two more would hold the caller up for another 24 s.
-#[tokio::test]
-async fn a_look_for_a_kernel_waits_for_one_silent_grant_question() {
-    let (config, asked) = cloud(too_slow_for_a_grant).await;
-    let from = Instant::now();
-    let looked = timeout(Duration::from_secs(600), get_live_kernel(&config, "one"))
-        .await
-        .expect("the caller hangs");
-    assert!(looked.is_err());
-    assert!(from.elapsed() <= Duration::from_secs(21));
-    assert_eq!((lists(&asked), grants(&asked)), (1, TRIES));
-}
-
-fn silent_after_the_first_list(question: &Question) -> (u64, Answer) {
-    match question.grant {
-        None if question.before == 0 => (0, Answer::Good),
-        None => (20, Answer::Nothing),
-        Some(_) => (6, Answer::Nothing),
-    }
-}
-
-// An agent names a machine that is off while Cloud takes every question and never answers. Each
-// step of the look asked for the list and for a grant that could not name that machine: 128 s.
-#[tokio::test]
-async fn a_look_for_a_machine_that_is_off_waits_for_a_silent_cloud_once() {
-    let (config, asked) = cloud(silent_after_the_first_list).await;
-    let profile = config.cloud_relay.as_ref().unwrap();
-    authorization::routing_directory(profile).await.unwrap();
-    advance(Duration::from_secs(6)).await;
-    let from = Instant::now();
-    // A start looks once more in each of its next steps, right after the first look.
-    for _ in 0..3 {
-        let looked = timeout(
-            Duration::from_secs(600),
-            find_kernel_or_machine(&config, "two", true),
-        )
-        .await
-        .expect("the caller hangs");
-        assert!(looked.is_err());
-        assert!(authorization::cloud_is_silent(&config));
-    }
-    assert!(
-        from.elapsed() <= Duration::from_secs(23),
-        "{:?}",
-        from.elapsed()
-    );
-    assert_eq!((lists(&asked), grants(&asked)), (2, 0));
-}
-
-// Above the 64-target grant batch limit, an offline target with zero cached batch grants must
-// still refuse after the silent list check instead of asking silent Cloud for per-batch grants.
-#[tokio::test]
-async fn a_look_for_a_machine_that_is_off_with_over_64_online_targets_waits_for_silent_cloud_once()
-{
-    let (config, asked) = cloud_with_online_targets(silent_after_the_first_list, 65).await;
-    let profile = config.cloud_relay.as_ref().unwrap();
-    authorization::routing_directory(profile).await.unwrap();
-    advance(Duration::from_secs(6)).await;
-    let from = Instant::now();
-    for _ in 0..3 {
-        let looked = timeout(
-            Duration::from_secs(600),
-            find_kernel_or_machine(&config, "two", true),
-        )
-        .await
-        .expect("the caller hangs");
-        assert!(looked.is_err());
-        assert!(authorization::cloud_is_silent(&config));
-    }
-    assert!(
-        from.elapsed() <= Duration::from_secs(23),
-        "{:?}",
-        from.elapsed()
-    );
-    assert_eq!((lists(&asked), grants(&asked)), (2, 0));
-}
-
-// Silence is no answer about a kernel on the list: its grant is still asked for.
-#[tokio::test]
-async fn a_kernel_on_the_last_list_is_asked_for_while_cloud_is_silent() {
-    let (config, asked) = cloud(|question| match question.grant {
-        None if question.before == 0 => (0, Answer::Good),
-        None => (20, Answer::Nothing),
-        Some(_) => (0, Answer::Good),
-    })
-    .await;
-    let profile = config.cloud_relay.as_ref().unwrap();
-    authorization::routing_directory(profile).await.unwrap();
-    advance(Duration::from_secs(6)).await;
-    let (waited, granted) = message(&config).await;
-    assert_eq!(granted.unwrap().as_deref(), Some("one"));
-    assert!(waited <= Duration::from_secs(21));
-    assert_eq!((lists(&asked), grants(&asked)), (2, 1));
-    assert!(
-        !authorization::cloud_is_silent(&config),
-        "it answered since"
-    );
 }

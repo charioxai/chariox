@@ -104,8 +104,6 @@ export class MailActions {
     this.stopped = false;
     // The address and the account name of every sign-in that has not ended yet.
     this.signInsUnderWay = new Set();
-    // Accounts whose IMAP server has already accepted login during this run (survives change-feed races).
-    this.serverReachedAccounts = new Set();
   }
 
   #clearMailNotifications(messageIds) {
@@ -115,14 +113,6 @@ export class MailActions {
   }
 
   recordChange(kind, detail = {}) {
-    if (kind === 'account_connected' && detail?.accountId) {
-      this.serverReachedAccounts.add(detail.accountId);
-    } else if (
-      (kind === 'account_registered' || kind === 'account_removed' || kind === 'sync_failed') &&
-      detail?.accountId
-    ) {
-      this.serverReachedAccounts.delete(detail.accountId);
-    }
     this.changeSeq += 1;
     this.changeLog.push({ seq: this.changeSeq, delta: { kind, detail, ts: Date.now() } });
     if (this.changeLog.length > 128) {
@@ -154,7 +144,6 @@ export class MailActions {
   viewState() {
     const accounts = this.db.listAccounts();
     const folders = this.db.listFolders();
-    const syncedAccounts = new Set(folders.filter((f) => f.uidValidity > 0).map((f) => f.accountId));
     const outbox = this.db.listOutbox(['queued', 'sending', 'partial_failure', 'paused_rebind', 'uncertain', 'failed']);
     const recent = this.db.searchMessages({ limit: 30 });
     return {
@@ -167,8 +156,6 @@ export class MailActions {
         authKind: a.authKind,
         vaultAccountLabel: a.vaultAccountLabel,
         status: a.status,
-        serverReached: a.status !== 'error' && this.serverReachedAccounts.has(a.id),
-        hasSynced: syncedAccounts.has(a.id),
         lastErrorCode: a.lastErrorCode,
         ...mailServers(a),
         unreadCount: a.unreadCount,
@@ -456,13 +443,11 @@ export class MailActions {
     });
     // Ensure default INBOX folder row exists immediately so UI can render.
     this.db.upsertFolder({ accountId: account.id, path: 'INBOX', specialUse: 'inbox' });
-    if (typeof this.sync?.syncAccount === 'function') {
-      this.db.setAccountStatus(account.id, 'syncing', null);
-      this.recordChange('account_registered', { accountId: account.id });
-    }
     this.sync?.startIdle?.(account.id);
     this.sync?.startPeriodicPoll?.();
     if (typeof this.sync?.syncAccount === 'function') {
+      this.db.setAccountStatus(account.id, 'syncing', null);
+      this.recordChange('account_registered', { accountId: account.id });
       queueMicrotask(() => {
         syncWhole(this.sync, account.id).catch((err) => {
           this.log?.write?.(

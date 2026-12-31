@@ -216,18 +216,12 @@ impl KernelRuntimeState {
         };
         let name = agent.alias().unwrap_or(agent.agent_ref());
         let is_back = back(stop);
-        let owner_tz = self.owned.owner_time_zone();
         let when = stop
             .resumes_at_ms
-            .map(|at_ms| {
-                format!(
-                    ", resets at {}",
-                    super::usage_limit_runtime::clock(at_ms, owner_tz.as_deref())
-                )
-            })
+            .map(|at_ms| format!(", back at {}", super::usage_limit_runtime::clock(at_ms)))
             .unwrap_or_default();
         let (title, message) = if is_back {
-            ("Ready to try again", format!("{name}: ready to try again."))
+            ("Usage is back", format!("{name}: usage is back."))
         } else {
             (
                 "Usage limit reached",

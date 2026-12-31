@@ -17,9 +17,36 @@ import { useCompact } from "../use-compact.js"
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react"
 import type { KernelId, Navigator, RoomSession, WorkflowDesignNodePatch, WorkflowPromptNode, WorkflowScheduleBuilderMode, WorkflowScheduleIntervalUnit, WorkflowScheduleOverlapPolicy } from "@chariox/terminal-domain"
 import type { WindowTab } from "@chariox/terminal-os-model"
-import { agentDisplayName, endpointNotificationBindings, isKernelAwayMessage, notificationInventory, readRecordField, turnOnlyStop } from "@chariox/terminal-domain"
-import { cancelWorkflowRunRequest, clearWorkflowPromptQueueRequest, createWorkflowPromptQueueRequest, createWorkflowPublicationRequest, createWorkflowScheduleRequest, defaultPublicationName, disableWorkflowPublicationRequest, invokeWorkflowEndpointRequest, parsePublicationAdvanced, pauseWorkflowRunRequest, previewWorkflowScheduleRequest, publicationOptions, rebuildWorkflowCodeSourceRequest, removeWorkflowPromptQueueRequest, removeWorkflowScheduleRequest, resumeWorkflowRunRequest, setWorkflowScheduleEnabledRequest, updateWorkflowCodeSourceFromWorkflowRequest, updateWorkflowPromptQueueRequest, workflowScheduleTriggerFromBuilder, workflowSchedulesForSession } from "@chariox/terminal-domain/workflows"
-import { isTerminalWorkflowRunStatus, resolveActiveWorkflowRun } from "@chariox/terminal-domain/workflows"
+import {
+  agentDisplayName,
+  cancelWorkflowRunRequest,
+  clearWorkflowPromptQueueRequest,
+  createWorkflowPromptQueueRequest,
+  createWorkflowPublicationRequest,
+  createWorkflowScheduleRequest,
+  defaultPublicationName,
+  disableWorkflowPublicationRequest,
+  endpointNotificationBindings,
+  invokeWorkflowEndpointRequest,
+  isKernelAwayMessage,
+  notificationInventory,
+  parsePublicationAdvanced,
+  pauseWorkflowRunRequest,
+  previewWorkflowScheduleRequest,
+  publicationOptions,
+  readRecordField,
+  rebuildWorkflowCodeSourceRequest,
+  removeWorkflowPromptQueueRequest,
+  removeWorkflowScheduleRequest,
+  resumeWorkflowRunRequest,
+  setWorkflowScheduleEnabledRequest,
+  turnOnlyStop,
+  updateWorkflowCodeSourceFromWorkflowRequest,
+  updateWorkflowPromptQueueRequest,
+  workflowScheduleTriggerFromBuilder,
+  workflowSchedulesForSession,
+} from "@chariox/terminal-domain"
+import { isTerminalWorkflowRunStatus, resolveActiveWorkflowRun } from "../../react/workflows/workflow-model.js"
 import { parseWorkflowSchemaJsonc } from "../../workflows/schema-jsonc.js"
 import { validateWorkflowPayloadDraft7, validateWorkflowSchemaDraft7 } from "../../workflows/workflow-schema-validation.js"
 import { Icon } from "../icon.js"
@@ -39,13 +66,11 @@ import { NodeSettings } from "./node-settings.js"
 import { EdgeSettings } from "./edge-settings.js"
 import { EndpointSettings } from "./endpoint-settings.js"
 import { ExitSettings } from "./exit-settings.js"
-import { type WorkflowSession } from "../data/workflow-session.js"
-import { workflowOperations } from "../data/workflow-operations.js"
+import { type WorkflowSession } from "./workflow-session.js"
 import type { WorkflowViewports } from "./workflow-viewports.js"
 
 import { workflowWorkbenchStyles as baseWorkflowWorkbenchStyles } from "./workflow-workbench-styles.js"
 import { workflowRunCardStyles } from "./workflow-run-card-styles.js"
-import "../press-styles.js"
 export const workflowWorkbenchStyles = `${baseWorkflowWorkbenchStyles}\n${workflowRunCardStyles}`
 
 const workflowPhonePicker = deferredChunk("workflow-phone-picker.load", () => import("./workflow-phone-picker.js"))
@@ -227,7 +252,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
           const queueId = cmd.queue ? findQueue(cmd.queue)?.id : (cmd.prompt ? queues[0]?.id : undefined)
           if (cmd.queue && !queueId) return failCommand("queue_not_found", `No queue "${cmd.queue}" on this workflow.`)
           return runAsync("workflow_run_failed", async () => {
-            await workflowOperations(controller, roomId).invokeEndpoint(workflow.id, ep.id, cmd.prompt ?? null, queueId ?? null)
+            await controller.request(invokeWorkflowEndpointRequest(roomId, workflow.id, ep.id, cmd.prompt ?? null, queueId ?? null))
             return { workflow: workflow.id, action: "start", endpoint: ep.id, ...(queueId ? { queue: queueId } : {}) }
           })
         }
@@ -238,15 +263,14 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
           if (cmd.action === "pause" && isPaused) return failCommand("run_already_paused", `Run "${target.id}" is already paused.`)
           if (cmd.action === "resume" && !isPaused) return failCommand("run_not_paused", `Run "${target.id}" is not paused.`)
           return runAsync("workflow_run_failed", async () => {
-            const ops = workflowOperations(controller, roomId)
-            await (cmd.action === "resume" ? ops.resumeRun(target.id) : ops.pauseRun(target.id))
+            await controller.request(cmd.action === "resume" ? resumeWorkflowRunRequest(roomId, target.id) : pauseWorkflowRunRequest(roomId, target.id))
             return { workflow: workflow.id, action: cmd.action, run_id: target.id }
           })
         }
         const target = cmd.runId ? activeRuns.find(item => item.id === cmd.runId) : (openRuns.length === 1 ? openRuns[0] : null)
         if (!target) return failCommand("no_active_run", openRuns.length > 1 ? "Multiple active runs; provide run_id." : "No active workflow run.")
         return runAsync("workflow_run_failed", async () => {
-          await workflowOperations(controller, roomId).cancelRun(target.id)
+          await controller.request(cancelWorkflowRunRequest(roomId, target.id))
           return { workflow: workflow.id, action: "stop", run_id: target.id }
         })
       }
@@ -406,7 +430,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
         }
         if (cmd.action === "create") {
           return runAsync("workflow_queue_failed", async () => {
-            await workflowOperations(controller, roomId).createPromptQueue(workflow.id, (cmd.alias ?? "").trim(), cmd.priority ?? 0)
+            await controller.request(createWorkflowPromptQueueRequest(roomId, workflow.id, (cmd.alias ?? "").trim(), cmd.priority ?? 0))
             return { workflow: workflow.id, action: "create", alias: (cmd.alias ?? "").trim(), priority: cmd.priority ?? 0 }
           })
         }
@@ -414,23 +438,23 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
         if (!queue) return failCommand("queue_not_found", `No queue "${cmd.queue ?? ""}" on this workflow.`)
         if (cmd.action === "clear") {
           return runAsync("workflow_queue_failed", async () => {
-            await workflowOperations(controller, roomId).clearPromptQueue(workflow.id, queue.id)
+            await controller.request(clearWorkflowPromptQueueRequest(roomId, workflow.id, queue.id))
             return { workflow: workflow.id, action: "clear", queue: queue.id }
           })
         }
         if (cmd.action === "delete") {
           if (queue.id === "default" || queue.alias === "default") return failCommand("default_queue", "The default queue cannot be deleted.")
           return runAsync("workflow_queue_failed", async () => {
-            await workflowOperations(controller, roomId).removePromptQueue(workflow.id, queue.id)
+            await controller.request(removeWorkflowPromptQueueRequest(roomId, workflow.id, queue.id))
             return { workflow: workflow.id, action: "delete", queue: queue.id }
           })
         }
         return runAsync("workflow_queue_failed", async () => {
-          await workflowOperations(controller, roomId).updatePromptQueue(workflow.id, queue.id, {
+          await controller.request(updateWorkflowPromptQueueRequest(roomId, workflow.id, queue.id, {
             ...(cmd.alias !== undefined ? { alias: cmd.alias.trim() } : {}),
             ...(cmd.priority !== undefined ? { priority: cmd.priority } : {}),
             ...(cmd.enabled !== undefined ? { enabled: cmd.enabled } : {}),
-          })
+          }))
           return { workflow: workflow.id, action: "update", queue: queue.id }
         })
       }
@@ -521,8 +545,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
           const matched = schedules.find(item => item.id === cmd.schedule)
           if (!matched) return failCommand("schedule_not_found", `No schedule "${cmd.schedule ?? ""}" on this workflow.`)
           return runAsync("workflow_schedule_failed", async () => {
-            const ops = workflowOperations(controller, roomId)
-            await (cmd.action === "delete" ? ops.removeSchedule(matched.id) : ops.setScheduleEnabled(matched.id, cmd.action === "enable"))
+            await controller.request(cmd.action === "delete" ? removeWorkflowScheduleRequest(roomId, matched.id) : setWorkflowScheduleEnabledRequest(roomId, matched.id, cmd.action === "enable"))
             return { workflow: workflow.id, action: cmd.action, schedule: matched.id }
           })
         }
@@ -540,7 +563,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
         const trigger = built.trigger
         if (cmd.action === "preview") {
           return runAsync("workflow_schedule_failed", async () => {
-            const response = await workflowOperations(controller, roomId).previewSchedule(trigger, null, 3)
+            const response = await controller.request(previewWorkflowScheduleRequest(trigger, null, 3))
             const data = readRecordField(readRecordField(response, "WorkflowSchedulePreviewed"), "preview")
             return { workflow: workflow.id, action: "preview", next_run_at_ms: Array.isArray(data?.next_run_at_ms) ? data.next_run_at_ms : [] }
           })
@@ -551,7 +574,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
         const queueId = cmd.queue ? findQueue(cmd.queue)?.id : queues[0]?.id
         if (!queueId) return failCommand("queue_not_found", "No prompt queue available on this workflow.")
         return runAsync("workflow_schedule_failed", async () => {
-          await workflowOperations(controller, roomId).createSchedule(workflow.id, ep.id, trigger, (cmd.prompt ?? "").trim(), (cmd.overlap ?? "skip") as WorkflowScheduleOverlapPolicy, cmd.maxRuns, queueId)
+          await controller.request(createWorkflowScheduleRequest(roomId, workflow.id, ep.id, trigger, (cmd.prompt ?? "").trim(), (cmd.overlap ?? "skip") as WorkflowScheduleOverlapPolicy, cmd.maxRuns, queueId))
           return { workflow: workflow.id, action: "create", endpoint: ep.id, queue: queueId }
         })
       }
@@ -573,7 +596,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
           const alias = (cmd.name?.trim() || defaultPublicationName(workflow, ep, queueId, "human_http"))
           const route = (cmd.route?.trim() || "/")
           return runAsync("workflow_publication_failed", async () => {
-            await workflowOperations(controller, roomId).createPublication(workflow.id, ep.id, {
+            await controller.request(createWorkflowPublicationRequest(roomId, workflow.id, ep.id, {
               ...publicationOptions({
                 type: "human_http",
                 queueRef: queueId,
@@ -589,7 +612,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
               }),
               expectedWorkflowRevision: workflow.revision ?? 0,
               operationKey: crypto.randomUUID(),
-            })
+            }))
             return { workflow: workflow.id, action: "create", endpoint: ep.id, alias, route }
           })
         }
@@ -597,7 +620,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
         if (!pub) return failCommand("publication_not_found", `No publication "${cmd.publication ?? ""}" on this workflow.`)
         if (cmd.action === "disable") {
           return runAsync("workflow_publication_failed", async () => {
-            await workflowOperations(controller, roomId).disablePublication(pub.id)
+            await controller.request(disableWorkflowPublicationRequest(roomId, pub.id))
             return { workflow: workflow.id, action: "disable", publication: pub.id }
           })
         }
@@ -612,7 +635,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
           const targetNode = findNode(cmd.node ?? "")
           if (!targetNode) return failCommand("node_not_found", `No node "${cmd.node ?? ""}" in this workflow.`)
           return runAsync("workflow_notification_failed", async () => {
-            await workflowOperations(controller, roomId).registerNotificationSource(workflow.id, targetNode.id, cmd.enabled === true)
+            await controller.request(registerWorkflowNotificationSourceRequest(roomId, workflow.id, targetNode.id, cmd.enabled === true))
             return { workflow: workflow.id, action: "set_exit_enabled", node: targetNode.id, enabled: cmd.enabled === true }
           })
         }
@@ -625,18 +648,17 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
             return failCommand("invalid_input", "Provide source_id for a workflow source, or installation_id and event_name for an app source.")
           }
           return runAsync("workflow_notification_failed", async () => {
-            const ops = workflowOperations(controller, roomId)
             let publicationId = liveSession.workflow_publications?.find(row => row.workflow_id === workflow.id && row.endpoint_id === ep.id && row.kind === "event_based" && row.queue_ref === queueId)?.id
             if (!publicationId) {
-              const response = await ops.createPublication(workflow.id, ep.id, { kind: "event_based", queueRef: queueId, expectedWorkflowRevision: workflow.revision ?? 0, operationKey: crypto.randomUUID() })
+              const response = await controller.request(createWorkflowPublicationRequest(roomId, workflow.id, ep.id, { kind: "event_based", queueRef: queueId, expectedWorkflowRevision: workflow.revision ?? 0, operationKey: crypto.randomUUID() }))
               const created = readRecordField(readRecordField(response, "WorkflowPublicationCreated"), "publication")
               if (typeof created?.id !== "string") throw new Error("The kernel did not create the notification trigger.")
               publicationId = created.id
             }
             if (cmd.sourceId) {
-              await ops.attachWorkflowNotification(cmd.sourceId, publicationId)
+              await controller.request({ AttachWorkflowNotification: { session_id: roomId, source_id: cmd.sourceId, publication_ref: publicationId } })
             } else {
-              await ops.configureAppAutomation(cmd.installationId!, cmd.eventName!, publicationId)
+              await controller.request({ ConfigureAppAutomation: { installation_id: cmd.installationId, automation_id: `notification-${crypto.randomUUID()}`, expected_revision: 0, event_name: cmd.eventName, session_id: roomId, publication_ref: publicationId, queue_ref: null, scheduled: false } })
             }
             return { workflow: workflow.id, action: "subscribe", endpoint: ep.id, publication: publicationId }
           })
@@ -650,7 +672,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
             || (cmd.installationId && cmd.eventName && "app" in item.source.source && item.source.source.app.installation_id === cmd.installationId && item.source.source.app.event_name === cmd.eventName),
           )
           if (!matched) throw new Error("No matching notification binding found on this entry point.")
-          await workflowOperations(controller, roomId).removeNotificationBinding(matched.remove)
+          await controller.request(matched.remove)
           return { workflow: workflow.id, action: "unsubscribe", endpoint: ep.id, binding: matched.id }
         })
       }
@@ -658,10 +680,9 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
         if (cmd.action === "rebuild" || cmd.action === "update") {
           if (!workflow.code_source) return failCommand("no_code_source", "This workflow has no bound code source.")
           return runAsync("workflow_code_failed", async () => {
-            const ops = workflowOperations(controller, roomId)
-            await (cmd.action === "rebuild"
-              ? ops.rebuildCodeSource(workflow.id, workflow.revision ?? 0)
-              : ops.updateCodeSourceFromWorkflow(workflow.id, workflow.revision ?? 0))
+            await controller.request(cmd.action === "rebuild"
+              ? rebuildWorkflowCodeSourceRequest(roomId, workflow.id, workflow.revision ?? 0)
+              : updateWorkflowCodeSourceFromWorkflowRequest(roomId, workflow.id, workflow.revision ?? 0))
             return { workflow: workflow.id, action: cmd.action }
           })
         }
@@ -717,9 +738,9 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
       </div>
       {phone && surface === "canvas" && <ActionControl action="workflow.inspect"><button type="button" className="workflow-settings-button" aria-label="Select by name" data-phone-section="pick" onClick={event => { event.currentTarget.focus(); setPicking(true) }}>Select by name</button></ActionControl>}
       <div className="workflow-run-controls"><span className={`workflow-run-status ${status}`}><span />{status === "running" ? "Running" : status === "paused" ? "Paused" : "Idle"}</span>
-        <ActionControl action="workflow.run"><button type="button" aria-label="Run workflow" disabled={!endpoint || unfinished.length > 0 || starting || creating !== null} onClick={() => endpoint && unfinished.length === 0 && !creating && run(() => workflowOperations(controller, roomId).invokeEndpoint(workflow.id, endpoint.id))}><Icon name="play" /></button></ActionControl>
-        <ActionControl action="workflow.run"><button type="button" aria-label={`${pausePaused ? "Resume" : "Pause"} workflow`} disabled={!pauseTarget} title={pauseReason} onClick={() => pauseTarget && run(() => { const ops = workflowOperations(controller, roomId); return pauseTarget.status?.toLowerCase() === "paused" ? ops.resumeRun(pauseTarget.id) : ops.pauseRun(pauseTarget.id) })}><Icon name={pausePaused ? "play" : "pause"} /></button></ActionControl>
-        <ActionControl action="workflow.run"><button type="button" aria-label="Stop workflow" disabled={!stopTarget} title={stopReason} onClick={() => stopTarget && run(() => workflowOperations(controller, roomId).cancelRun(stopTarget.id))}><Icon name="stop" /></button></ActionControl>
+        <ActionControl action="workflow.run"><button type="button" aria-label="Run workflow" disabled={!endpoint || unfinished.length > 0 || starting || creating !== null} onClick={() => endpoint && unfinished.length === 0 && !creating && run(() => controller.request(invokeWorkflowEndpointRequest(roomId, workflow.id, endpoint.id)))}><Icon name="play" /></button></ActionControl>
+        <ActionControl action="workflow.run"><button type="button" aria-label={`${pausePaused ? "Resume" : "Pause"} workflow`} disabled={!pauseTarget} title={pauseReason} onClick={() => pauseTarget && run(() => controller.request(pauseTarget.status?.toLowerCase() === "paused" ? resumeWorkflowRunRequest(roomId, pauseTarget.id) : pauseWorkflowRunRequest(roomId, pauseTarget.id)))}><Icon name={pausePaused ? "play" : "pause"} /></button></ActionControl>
+        <ActionControl action="workflow.run"><button type="button" aria-label="Stop workflow" disabled={!stopTarget} title={stopReason} onClick={() => stopTarget && run(() => controller.request(cancelWorkflowRunRequest(roomId, stopTarget.id)))}><Icon name="stop" /></button></ActionControl>
       </div>
     </header>
     <div className="workflow-workbench-content">

@@ -48,11 +48,6 @@ export interface BargeInHandoff {
 /** Kernel running on this browser's own hardware (phone kiosk / local machine), or null for remote browsers. */
 export const LocalDeviceKernelContext = createContext<KernelId | null>(null)
 
-/** Prefer the machine the person sits at for dictation; thin web pages without a local kernel keep the connected kernel. */
-export function useDictationKernel(targetKernelId: KernelId | null): KernelId | null {
-  return useContext(LocalDeviceKernelContext) ?? targetKernelId
-}
-
 export interface StreamingDictationOptions {
   readonly recorder: DictationRecorder | undefined
   readonly navigator: Pick<Navigator, "dictation" | "openViewLink"> & { readonly requestKernel?: Navigator["requestKernel"] }
@@ -106,6 +101,13 @@ export function useDictation(
   const publishLevels = (next: readonly number[]) => {
     levelsRef.current = next
     for (const listener of levelListenersRef.current) listener(next)
+  }
+  const pushLevel = (raw: number) => {
+    const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0
+    const value = clamped > 0.01 ? Math.round(clamped * 100) / 100 : 0
+    const current = levelsRef.current
+    if (value === 0 && current.every(level => level === 0)) return
+    publishLevels([...current.slice(1), value])
   }
   const resetLevels = () => {
     if (levelsRef.current.every(level => level === 0)) return
@@ -208,7 +210,7 @@ export function useDictation(
     setMicMuted(false)
     callbacks.current.notify(null)
     const options = callbacks.current.streaming
-    const effectiveKernelId = callbacks.current.captureKernelId ?? options.kernelId
+    const effectiveKernelId = options.kernelId ?? callbacks.current.captureKernelId
     if (!options.recorder || (handoff && (!options.recorder.beginLive || !effectiveKernelId))) {
       abortHandoff(handoff)
       if (!handoff) reportNotice("unsupported")
@@ -231,7 +233,7 @@ export function useDictation(
         else reportNotice(error)
       }
     }
-    void loadRunner().then(({ createDictationCapture, messageFor, nextDictationLevels }) => {
+    void loadRunner().then(({ createDictationCapture, messageFor }) => {
       if (recognition.current !== session || screenLockedRef.current) {
         abortHandoff(handoff)
         if (recognition.current === session) { discard(); setPhase("idle") }
@@ -249,8 +251,7 @@ export function useDictation(
         onPartial: text => { if (recognition.current === session) setPartialText(text) },
         onLevel: level => {
           if (recognition.current !== session || session.stopping) return
-          const next = nextDictationLevels(levelsRef.current, level)
-          if (next) publishLevels(next)
+          pushLevel(level)
         },
         onWords: words => { if (recognition.current === session) { session.words = words; setPartialText(""); callbacks.current.onWords(words) } },
         onStopping: () => { if (recognition.current === session && !session.stopping) { session.stopping = true; resetLevels(); setPhase("transcribing") } },
@@ -271,13 +272,17 @@ export function useDictation(
     unmutingRef.current = true
     setUnmuting(true)
     try {
-      const { runUnmuteAndRetry } = await loadRunner()
-      await runUnmuteAndRetry({
-        options,
-        deviceKernelId,
-        notify: message => callbacks.current.notify(message),
-        onUnmuted: () => { setMicMuted(false); callbacks.current.notify(null); begin() },
-      })
+      const { unmuteMicrophone } = await loadRunner()
+      const ok = await unmuteMicrophone(options.navigator, deviceKernelId)
+      if (!ok) {
+        callbacks.current.notify("Could not unmute microphone. Check Sound settings and try again.")
+        return
+      }
+      setMicMuted(false)
+      callbacks.current.notify(null)
+      begin()
+    } catch {
+      callbacks.current.notify("Could not unmute microphone. Check Sound settings and try again.")
     } finally {
       unmutingRef.current = false
       setUnmuting(false)

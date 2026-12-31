@@ -150,12 +150,6 @@ function normalizeAction(action) {
     if (action.plain_target === true && expectedDocumentUrl === null) {
       throw invalidAction("a Vault fill into a plain field requires a bound document URL");
     }
-    if (action.username_target === true && expectedDocumentUrl === null) {
-      throw invalidAction("a Vault username fill requires a bound document URL");
-    }
-    if (action.username_target === true && (action.plain_target === true || action.mask_code_input === true || action.vault_factor_input === true)) {
-      throw invalidAction("a Vault username fill cannot be combined with plain or masked code flags");
-    }
     return {
       kind: "fill",
       text: action.text,
@@ -165,7 +159,6 @@ function normalizeAction(action) {
       maskCodeInput: action.mask_code_input === true,
       vaultFactorInput: action.vault_factor_input === true,
       plainTarget: action.plain_target === true,
-      usernameTarget: action.username_target === true,
     };
   }
   if (action?.kind === "submit") {
@@ -503,7 +496,7 @@ async function fillSecret(connection, sessionId, objectId, action) {
     "Runtime.callFunctionOn",
     {
       objectId,
-      functionDeclaration: `function(text, append, expectedDocumentUrl, submit, maskCodeInput, vaultFactorInput, plainTarget, usernameTarget) {
+      functionDeclaration: `function(text, append, expectedDocumentUrl, submit, maskCodeInput, vaultFactorInput, plainTarget) {
         const ownerDocument = this.ownerDocument;
         const ownerWindow = ownerDocument?.defaultView;
         if (!ownerWindow || ownerWindow.location.href !== expectedDocumentUrl) {
@@ -556,34 +549,11 @@ async function fillSecret(connection, sessionId, objectId, action) {
         // page is not changed; the kernel masks the box in model-bound observations.
         const isPlainEditableTarget = () => editable() && (isTextarea || this.isContentEditable ||
           (isInput && ["text", "search", "url", "email", "tel", "password"].includes(String(getAttribute.call(this, "type") || "text").toLowerCase())));
-        // Row 2989: Vault username fill accepts only an editable <input> of type text or email
-        // (never search, address, free text, payment, or code/OTP inputs).
-        const isUsernameEditableTarget = () => {
-          if (!editable() || !isInput || this.isContentEditable) return false;
-          const typeAttr = String(getAttribute.call(this, "type") || "text").trim().toLowerCase() || "text";
-          if (typeAttr !== "text" && typeAttr !== "email") return false;
-          const roleAttr = String(getAttribute.call(this, "role") || "").trim().toLowerCase();
-          if (roleAttr === "searchbox") return false;
-          const inputModeAttr = String(getAttribute.call(this, "inputmode") || "").trim().toLowerCase();
-          if (["numeric", "decimal", "tel", "url", "search"].includes(inputModeAttr)) return false;
-          const autocompleteAttr = String(getAttribute.call(this, "autocomplete") || "").trim().toLowerCase();
-          if (autocompleteAttr) {
-            const forbidden = new Set([
-              "one-time-code", "street-address", "address-line1", "address-line2", "address-line3",
-              "address-level1", "address-level2", "address-level3", "address-level4",
-              "postal-code", "country", "country-name", "current-password", "new-password",
-            ]);
-            for (const token of autocompleteAttr.split(/\\s+/)) {
-              if (token.startsWith("cc-") || forbidden.has(token)) return false;
-            }
-          }
-          return true;
-        };
-        const acceptsTarget = () => usernameTarget ? isUsernameEditableTarget() : plainTarget ? isPlainEditableTarget() : isAcceptedInput();
-        const rejected = usernameTarget ? "target_not_username" : plainTarget ? "target_not_editable" : "target_not_masked";
+        const acceptsTarget = () => plainTarget ? isPlainEditableTarget() : isAcceptedInput();
+        const rejected = plainTarget ? "target_not_editable" : "target_not_masked";
         const restoreMaskAfterHandler = () => {
           if (acceptsTarget()) return true;
-          if (plainTarget || usernameTarget) return false;
+          if (plainTarget) return false;
           maskCodeTarget();
           return false;
         };
@@ -653,7 +623,6 @@ async function fillSecret(connection, sessionId, objectId, action) {
         { value: action.maskCodeInput },
         { value: action.vaultFactorInput },
         { value: action.plainTarget },
-        { value: action.usernameTarget },
       ],
       returnByValue: true,
       awaitPromise: false,
@@ -684,12 +653,6 @@ async function fillSecret(connection, sessionId, objectId, action) {
       throw new BrowserActionError(
         "browser_secret_target_not_editable",
         "a Vault fill_field target must stay an editable text field (input, textarea or contenteditable)",
-      );
-    }
-    if (outcome?.reason === "target_not_username") {
-      throw new BrowserActionError(
-        "browser_secret_target_not_username",
-        "a Vault username fill target must stay an editable text or email input (not search, address, free text, payment, or code)",
       );
     }
     if (outcome?.reason === "form_not_found") {

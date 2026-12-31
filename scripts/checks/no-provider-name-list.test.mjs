@@ -72,25 +72,6 @@ test('two-name gates (matches!, includes, equality) are red', () => {
   planted(r6, /cli\/src\/sample\.ts:1: gates on 2 providers \(claude, codex\) by name/)
 })
 
-test('UI packages are guarded by no-provider-name-list while static brand icon tables stay excluded', () => {
-  const uiFile = 'packages/ui-shell/src/terminal-os/sample.tsx'
-  const domainFile = 'packages/terminal-domain/src/sample.ts'
-  const r1 = makeRepo({ [uiFile]: 'export const ok = true\n' })
-  r1.write(uiFile, 'export const label = (p: string) => p === "claude" ? "Claude" : p === "codex" ? "Codex" : p === "opencode" ? "OpenCode" : "Other"\n')
-  planted(r1, /ui-shell\/src\/terminal-os\/sample\.tsx:1: lists 3 providers \(claude, codex, opencode\)/)
-
-  const r2 = makeRepo({ [domainFile]: 'export const ok = true\n' })
-  r2.write(domainFile, 'export const hasMeters = (p: string) => p === "opencode" || p === "antigravity"\n')
-  planted(r2, /terminal-domain\/src\/sample\.ts:1: gates on 2 providers \(antigravity, opencode\) by name/)
-
-  const r3 = makeRepo({
-    'packages/ui-shell/src/terminal-os/provider-icon-paths.ts': 'export const ICONS = ["claude", "codex", "opencode", "antigravity"]\n',
-    'packages/ui-shell/src/ui/provider-mark-assets.ts': 'export const MARKS = ["claude", "codex", "opencode", "antigravity"]\n',
-  })
-  assert.equal(r3.run(check.name).status, 0)
-  r3.dispose()
-})
-
 test('a launch variant pair of the same provider family is not flagged as a two-name gate', () => {
   const r = makeRepo({ [KERNEL_FILE]: 'pub fn f(p: &str) -> bool { matches!(p, "claude-p" | "claude-headless") }\n' })
   assert.equal(r.run(check.name).status, 0)

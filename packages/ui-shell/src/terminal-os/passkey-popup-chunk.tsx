@@ -5,7 +5,7 @@ import { createStore, type PasskeyPopupState } from "@chariox/terminal-domain"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { withWindowDecoders } from "./data/window-decoders.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
-import { DeferredOverlay as Overlay } from "./deferred-overlay.js"
+import { Overlay } from "./overlay.js"
 import { useCardOnScreen } from "./passkey-card-on-screen.js"
 import { usePasskeyHub } from "./passkey-context.js"
 

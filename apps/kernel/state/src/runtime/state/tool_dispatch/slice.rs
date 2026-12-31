@@ -214,12 +214,6 @@ impl KernelRuntimeState {
                     operation: "runtime_tool_paste_secret_to_slice",
                     message: format!("invalid tool arguments: {error}"),
                 })?;
-                if args.field == crate::transport::runtime_tools::BrowserCredentialField::Username {
-                    return Err(DaemonError::LocalTransport {
-                        operation: "runtime_tool_paste_secret_to_slice",
-                        message: "Username fill requires the protected browser controller, which is unavailable on the legacy slice browser path.".to_string(),
-                    });
-                }
                 let status_output =
                     run_slice_screen_command(vec!["browser-status".to_string()]).await?;
                 let browser_status = slice_browser_json(&status_output)?;

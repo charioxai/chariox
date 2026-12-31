@@ -15,8 +15,8 @@ pub fn room_list_agent_activity_summary(
         .queued_prompts_for_agent(agent.id())
         .map(|queued| queued.len())
         .unwrap_or(0);
+    let error = agent.state() == AgentState::Error;
     let working = active_prompt_count > 0;
-    let error = !working && agent.state() == AgentState::Error;
     RoomListItemActivitySummary {
         working,
         active_prompt_count,
@@ -143,9 +143,7 @@ pub fn room_list_session_activity_summary(
             .agents()
             .iter()
             .filter(|agent| counted_in_room(agent))
-            .filter(|agent| {
-                !active_prompt_agent_ids.contains(agent.id()) && agent.state() == AgentState::Error
-            })
+            .filter(|agent| agent.state() == AgentState::Error)
             .count(),
         remote_agent_count,
         missing_worker_provider_run_count,
@@ -819,68 +817,6 @@ mod tests {
             room_list_session_activity_summary(&session, crate::session::DEFAULT_LOCAL_USER_ID)
                 .unread_idle_agent_count,
             0
-        );
-    }
-
-    #[test]
-    fn row2979_armed_usage_limit_agent_is_not_counted_as_error_in_room_list() {
-        use crate::agent::{UsageLimitStop, UsageLimitStopState};
-        let mut armed = agent("agent-armed", AgentState::Error, false);
-        armed.set_usage_limit_stop(Some(UsageLimitStop {
-            prompt_id: "p1".into(),
-            provider: armed.provider().into(),
-            account_profile: armed.provider_account_profile().into(),
-            account_label: "Work Pro".into(),
-            stopped_at_ms: 1,
-            resumes_at_ms: Some(60_000),
-            refused: 0,
-            state: UsageLimitStopState::Armed { at_ms: 60_000 },
-        }));
-        let mut asking = agent("agent-asking", AgentState::Error, false);
-        asking.set_usage_limit_stop(Some(UsageLimitStop {
-            prompt_id: "p2".into(),
-            provider: asking.provider().into(),
-            account_profile: asking.provider_account_profile().into(),
-            account_label: "Work Pro".into(),
-            stopped_at_ms: 1,
-            resumes_at_ms: None,
-            refused: 0,
-            state: UsageLimitStopState::Asking,
-        }));
-        let session = session_with_agents(vec![armed, asking]);
-        let armed_ref = session
-            .agents()
-            .iter()
-            .find(|a| a.id() == "agent-armed")
-            .unwrap();
-        let asking_ref = session
-            .agents()
-            .iter()
-            .find(|a| a.id() == "agent-asking")
-            .unwrap();
-        assert!(
-            !room_list_agent_activity_summary(
-                &session,
-                armed_ref,
-                crate::session::DEFAULT_LOCAL_USER_ID
-            )
-            .error,
-            "armed usage-limit agent must not have error=true in room list"
-        );
-        assert!(
-            room_list_agent_activity_summary(
-                &session,
-                asking_ref,
-                crate::session::DEFAULT_LOCAL_USER_ID
-            )
-            .error,
-            "asking usage-limit agent stays surfaced until the person decides"
-        );
-        assert_eq!(
-            room_list_session_activity_summary(&session, crate::session::DEFAULT_LOCAL_USER_ID)
-                .error_agent_count,
-            1,
-            "only the asking agent counts toward error_agent_count, never the armed one"
         );
     }
 }

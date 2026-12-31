@@ -9,7 +9,6 @@ import { useAppAgentRules } from "./data/use-app-agent-rules.js"
 import { Overlay } from "./overlay.js"
 import { CAMERA_APP_ID } from "./programs/open-camera.js"
 import { useCompact } from "./use-compact.js"
-import "./press-styles.js"
 
 export const agentSwitchOptions: readonly { readonly value: AppAgentSwitch; readonly label: string }[] = [{ value: "allow", label: "Allow" }, { value: "ask", label: "Ask" }, { value: "off", label: "Off" }]
 export const cameraAgentSwitchOptions: readonly { readonly value: AppAgentSwitch; readonly label: string }[] = [{ value: "allow", label: "Allow" }, { value: "off", label: "Off" }]

@@ -209,10 +209,6 @@ pub fn claude_user_prompt(value: &Value) -> Option<String> {
     {
         return None;
     }
-    let user_origin = crate::provider::claude_user_turn_origin(value);
-    if user_origin == crate::provider::ClaudeUserTurnOrigin::TaskNotification {
-        return None;
-    }
     if crate::provider::claude_compaction(value).is_some() {
         return None;
     }
@@ -220,12 +216,9 @@ pub fn claude_user_prompt(value: &Value) -> Option<String> {
     text_from_content(message.get("content")?)
         .and_then(clean_provider_prompt)
         .filter(|prompt| {
-            user_origin == crate::provider::ClaudeUserTurnOrigin::Person || {
-                let policy =
-                    crate::provider::ExternalProviderObservationPolicy::for_provider("claude");
-                !policy.user_prompt_is_interrupt_marker(prompt)
-                    && !policy.user_prompt_is_compaction_control(prompt)
-            }
+            let policy = crate::provider::ExternalProviderObservationPolicy::for_provider("claude");
+            !policy.user_prompt_is_interrupt_marker(prompt)
+                && !policy.user_prompt_is_compaction_control(prompt)
         })
 }
 

@@ -14,7 +14,6 @@ import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { Icon } from "./icon.js"
-import "./press-styles.js"
 
 export type AccountMenuChoice = "default" | "sign-in" | "remove"
 export type AccountCopyTarget = { readonly id: string; readonly name: string }

@@ -161,29 +161,12 @@ impl KernelRuntimeOwnedState {
             Ok(())
         }
 
-        if let (Some(parent_id), Some(parent_room_id)) =
-            (agent.parent_agent_id(), agent.parent_room_id())
+        if let Some(parent_id) = agent
+            .parent_agent_id()
+            .filter(|_| agent.parent_room_id().is_some())
         {
-            // Enforce the child's folder check against the live parent, or against the stored
-            // parent snapshot when the parent's Room is closed/archived so restoring the parent's
-            // Room later can never leave parent and child disagreeing.
-            let parent_room = self.session_store.get_session(parent_room_id)?;
-            let parent = match self.agent_store.get_agent(parent_id) {
-                Ok(live_parent) => live_parent,
-                Err(DaemonError::AgentNotFound { .. })
-                    if parent_room.status() == crate::session::SessionStatus::Ended =>
-                {
-                    parent_room
-                        .agents()
-                        .iter()
-                        .find(|stored| stored.id() == parent_id)
-                        .cloned()
-                        .ok_or_else(|| DaemonError::AgentNotFound {
-                            agent_id: parent_id.to_owned(),
-                        })?
-                }
-                Err(error) => return Err(error),
-            };
+            let parent = self.agent_store.get_agent(parent_id)?;
+            let parent_room = self.session_store.get_session(parent.session_id())?;
             check(&parent, &parent_room, agent, room)?;
         }
         for child in self.agent_store.list_agents().into_iter().filter(|child| {
@@ -393,8 +376,14 @@ impl KernelRuntimeOwnedState {
                         )?;
                         self.provider_run_projection.update(updated);
                     } else if !active_turn {
-                        let ended = self.terminate_run_for_profile_change(session_id, run.id())?;
-                        self.clear_active_provider_run_session_pointer(session_id, ended.id())?;
+                        let outcome = self
+                            .provider_store
+                            .terminate_run_provider_only(session_id, run.id())?;
+                        self.clear_active_provider_run_session_pointer(
+                            session_id,
+                            outcome.run().id(),
+                        )?;
+                        let ended = outcome.into_run();
                         terminated_run_ids.push(ended.id().to_string());
                         self.provider_run_projection.update(ended);
                     }

@@ -10,7 +10,7 @@ use crate::session::{
 use super::controller_browser_projection::*;
 use super::slice_browser::{
     browser_status_url, ensure_browser_fill_target, ensure_browser_secret_target_is_editable,
-    ensure_browser_target_matches_expectations, ensure_browser_username_target_is_editable,
+    ensure_browser_target_matches_expectations,
 };
 
 impl KernelRuntimeState {
@@ -57,43 +57,15 @@ impl KernelRuntimeState {
             Err(error) => return Err(error),
         };
         ensure_browser_fill_target(browser, Some(&element_ref))?;
-        let is_username =
-            args.field == crate::transport::runtime_tools::BrowserCredentialField::Username;
-        if is_username {
-            ensure_browser_username_target_is_editable(browser, Some(&element_ref))?;
-        } else {
-            ensure_browser_secret_target_is_editable(browser, Some(&element_ref))?;
-        }
-        let snapshot =
-            status
-                .structured_snapshot
-                .as_ref()
-                .ok_or_else(|| DaemonError::LocalTransport {
-                    operation: "runtime_tool_paste_secret_to_slice",
-                    message: "browser snapshot is unavailable for secret target authorization"
-                        .to_string(),
-                })?;
-        if is_username {
-            let dom_node = snapshot
-                .dom_nodes
-                .iter()
-                .find(|node| node.element_ref == element_ref)
-                .ok_or_else(|| DaemonError::LocalTransport {
-                    operation: "runtime_tool_paste_secret_to_slice",
-                    message: "browser username target was not found in the observed DOM snapshot"
-                        .to_string(),
-                })?;
-            if !crate::runtime::state::kernel_browser_secret_runtime::is_dom_node_username_target(
-                &dom_node.node_name,
-                &dom_node.attributes,
-            ) {
-                return Err(DaemonError::LocalTransport {
-                    operation: "runtime_tool_paste_secret_to_slice",
-                    message: "paste_secret_to_slice with field=username requires an observed editable text or email input (never search, address, free text, payment, or code fields)".to_string(),
-                });
-            }
-        }
-        let target_document_url = snapshot
+        ensure_browser_secret_target_is_editable(browser, Some(&element_ref))?;
+        let target_document_url = status
+            .structured_snapshot
+            .as_ref()
+            .ok_or_else(|| DaemonError::LocalTransport {
+                operation: "runtime_tool_paste_secret_to_slice",
+                message: "browser snapshot is unavailable for secret target authorization"
+                    .to_string(),
+            })?
             .document_url_for_element(&element_ref)
             .map(str::to_string)
             .map_err(|message| DaemonError::LocalTransport {
@@ -102,19 +74,16 @@ impl KernelRuntimeState {
             })?;
         // The Room controller and vault share home authority. A leased worker
         // forwards the opaque credential handle, never a resolved secret.
-        if is_username {
-            self.home_runtime_secret_service()?
-                .validate_browser_username_input_for_target_url(
-                    &args.credential_id,
-                    &target_document_url,
-                )?;
-        } else {
-            self.home_runtime_secret_service()?
-                .validate_browser_secret_input_for_target_url(
-                    &args.credential_id,
-                    &target_document_url,
-                )?;
-        }
+        self.home_runtime_secret_service()?
+            .validate_browser_secret_input_for_target_url(
+                &args.credential_id,
+                &target_document_url,
+            )?;
+        self.home_runtime_secret_service()?
+            .validate_browser_secret_input_for_target_url(
+                &args.credential_id,
+                &target_document_url,
+            )?;
         let _vault_unlock = self
             .ensure_vault_unlocked_for_agent(
                 session_id,
@@ -127,50 +96,14 @@ impl KernelRuntimeState {
         let (service, _vault_observation_guard) = self
             .room_secret_input_service(session_id, &args.credential_id)
             .await?;
-        let secret = if is_username {
-            service.validate_browser_username_input_for_target_url(
-                &args.credential_id,
-                &target_document_url,
-            )?;
-            let element = self
-                    .resolve_room_environment_element_reference(session_id, &element_ref)
-                    .map_err(|error| {
-                        crate::runtime::state::browser_controller_runtime_state::environment_runtime_error(
-                            "runtime_tool_paste_secret_to_slice",
-                            error,
-                        )
-                    })?;
-            let binding = self
-                    .room_environment_controller_tab_binding(session_id, &element.tab_id)
-                    .map_err(|error| {
-                        crate::runtime::state::browser_controller_runtime_state::environment_runtime_error(
-                            "runtime_tool_paste_secret_to_slice",
-                            error,
-                        )
-                    })?;
-            self.owned
-                .room_secret_observations
-                .resolve_and_protect_browser_username_fill(
-                    session_id,
-                    &service,
-                    &args.credential_id,
-                    &target_document_url,
-                    &binding.runtime_target_id,
-                    &binding.document_id,
-                    &element.controller_node_ref,
-                )?
-        } else {
-            service.validate_browser_secret_input_for_target_url(
-                &args.credential_id,
-                &target_document_url,
-            )?;
-            zeroize::Zeroizing::new(
-                service.browser_secret_input_for_target_url(
-                    &args.credential_id,
-                    &target_document_url,
-                )?,
-            )
-        };
+        service.validate_browser_secret_input_for_target_url(
+            &args.credential_id,
+            &target_document_url,
+        )?;
+        let secret = zeroize::Zeroizing::new(
+            service
+                .browser_secret_input_for_target_url(&args.credential_id, &target_document_url)?,
+        );
         let result = self
             .perform_browser_environment_locator_action_as_agent(
                 session_id,
@@ -181,7 +114,6 @@ impl KernelRuntimeState {
                     append: false,
                     submit: args.submit,
                     expected_document_url: Some(target_document_url),
-                    username_target: is_username,
                 },
                 crate::runtime::browser_controller_action::MAX_BROWSER_ACTION_TIMEOUT_MS,
             )
@@ -317,7 +249,6 @@ impl KernelRuntimeState {
                     append: false,
                     submit: false,
                     expected_document_url: None,
-                    username_target: false,
                 },
                 crate::runtime::browser_controller_action::MAX_BROWSER_ACTION_TIMEOUT_MS,
             )

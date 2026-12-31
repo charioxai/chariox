@@ -596,10 +596,7 @@ impl KernelRuntimeState {
             Err(error) => {
                 self.record_agent_trigger_notice(
                     dispatch,
-                    format!(
-                        "A scheduled trigger could not send its prompt: {}",
-                        crate::error::person_error_message(&error)
-                    ),
+                    format!("A scheduled trigger could not send its prompt: {error}"),
                 );
                 self.owned.session_store.write().mark_agent_trigger_failed(
                     &dispatch.session_id,

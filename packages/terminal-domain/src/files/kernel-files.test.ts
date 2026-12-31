@@ -23,26 +23,6 @@ test("FILES-01 the home folder is read once from the kernel's own answer for ~/"
   assert.deepEqual(kernel.requests, [{ StatKernelFile: { path: "~/", with_sha256: false } }])
 })
 
-test("FILES-01 trailing slash in kernel stat(~/) answer is normalized so home and pathChain share one cache key", async () => {
-  const data = createDataStore({ principal: null, persistence: null })
-  const send = async (request: Record<string, unknown>) => {
-    if ("StatKernelFile" in request) {
-      return { KernelFileStat: { stat: { exists: true, path: "/tmp/box/home/", kind: "directory", size: 0, modified_ms: null, revision: "r1", mode: 0o755 } } }
-    }
-    if ("ListKernelDirectory" in request) {
-      const p = (request.ListKernelDirectory as { path: string }).path
-      return { KernelDirectoryListed: { path: p, entries: [], truncated: false } }
-    }
-    throw new Error(`unexpected ${Object.keys(request)[0]}`)
-  }
-  const files = new KernelFilesModel(k1, send, { data, watch: () => () => {} })
-  const home = await files.home()
-  assert.equal(home, "/tmp/box/home", "home() strips trailing slash from kernel stat(~/ )")
-  await files.list("/tmp/box/home")
-  assert.ok(files.cached("/tmp/box/home") !== undefined, "canonical path hits cache")
-  assert.ok(files.cached("/tmp/box/home/") !== undefined, "trailing-slash lookup hits the same cache entry")
-})
-
 test("FILES-01 a listing reads every page, sorts folders first, then files, then links, each by name without case", async () => {
   const kernel = new FakeKernel()
   kernel.pageSize = 3
@@ -309,32 +289,6 @@ test("FILES-05 an upload aborted midway stops sending, and keeps what arrived fo
   assert.equal(kernel.writes.length, sent)
   assert.ok(sent < 16)
   assert.ok(kernel.partials.get("/home/me/a.bin")!.length > 0)
-})
-
-test("row 3036: upload with discardPartialOnFailure removes staged partial bytes on abort and on error", async () => {
-  const kernel = new FakeKernel()
-  const content = pattern(1_000_000)
-  kernel.delayMs = 10
-  const files = model(kernel)
-  const controller = new AbortController()
-  const sending = files.upload(new File([content], "cancel.bin"), "/home/me", {
-    conflict: "replace",
-    signal: controller.signal,
-    discardPartialOnFailure: true,
-    progress: progress => { if (progress.done > 100_000) controller.abort() },
-  })
-  await assert.rejects(sending, (error: Error) => error.name === "AbortError")
-  assert.equal(kernel.partials.size, 0, "aborted upload leaves no .chariox-partial")
-  assert.equal(kernel.bytes("/home/me/cancel.bin"), undefined, "aborted upload publishes no target file")
-  assert.equal(kernel.trashed.size, 0, "discard never pollutes OS Trash")
-
-  kernel.failWriteAfter(3, "No space left on device (os error 28)")
-  await assert.rejects(
-    files.upload(new File([content], "full.bin"), "/home/me", { conflict: "replace", discardPartialOnFailure: true }),
-    /No space left on device/,
-  )
-  assert.equal(kernel.partials.size, 0, "failed upload leaves no .chariox-partial")
-  assert.equal(kernel.bytes("/home/me/full.bin"), undefined)
 })
 
 test("FILES-07 upload conflicts: fail is refused by the kernel, replace overwrites, skip keeps the existing file, keep both numbers the name", async () => {

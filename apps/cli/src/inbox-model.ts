@@ -2,7 +2,6 @@
 // `ListInboxCards` with its cards already sectioned, grouped, ranked and with each action's request (the kernel
 // decides all of that); this module only merges the machines' answers by rank, finds a card, and hands back
 // the request its kernel listed.
-import { formatCommandApprovalSummary, parseCommandApproval } from "@chariox/kernel-client/command-approval"
 import { CommandFailure } from "./agent-command-table.js"
 
 export type InboxSection = "needs_you" | "apps" | "information"
@@ -17,7 +16,7 @@ export type InboxCard = {
   snoozed_until_ms?: number | null
   origin: { kind: string; label: string; app_id?: string | null }
   body:
-    | { needs_you: { interaction: { kind?: string; message: string; title?: string | null; requested_at_ms: number } } }
+    | { needs_you: { interaction: { message: string; title?: string | null; requested_at_ms: number } } }
     | { notice: { title: string; body: string | null; read: boolean; created_at_ms: number } }
 }
 export type InboxCardEntry = { card: InboxCard; section: InboxSection; group?: string | null; rank: [number, number, number]; actions: InboxCardAction[] }
@@ -77,13 +76,8 @@ export function actionName(action: InboxCardAction): string {
 export function rowOf({ machine, entry }: Located): Record<string, unknown> {
   const body = entry.card.body
   const [title, text, read, createdAt] = "needs_you" in body
-    ? (() => {
-        const interaction = body.needs_you.interaction
-        const parsed = interaction.kind === "permission" || interaction.kind === undefined ? parseCommandApproval(interaction.message) : null
-        const cleanMessage = parsed ? formatCommandApprovalSummary(parsed) : interaction.message
-        return [interaction.title || cleanMessage, cleanMessage, null, interaction.requested_at_ms] as const
-      })()
-    : [body.notice.title, body.notice.body, body.notice.read, body.notice.created_at_ms] as const
+    ? [body.needs_you.interaction.title || body.needs_you.interaction.message, body.needs_you.interaction.message, null, body.needs_you.interaction.requested_at_ms]
+    : [body.notice.title, body.notice.body, body.notice.read, body.notice.created_at_ms]
   return {
     machine: machine.machine,
     card_id: entry.card.card_id,

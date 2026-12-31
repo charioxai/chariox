@@ -45,14 +45,6 @@ impl Kernel {
         .await
         .expect("kernel must exit within its shutdown budget")
     }
-
-    /// Stops this kernel process cleanly without removing `scratch`, so a
-    /// restarted kernel can boot against the same durable state.
-    pub async fn stop_keeping_state(mut self, budget: Duration) -> std::process::ExitStatus {
-        let status = self.terminate_within(budget).await;
-        std::mem::forget(self);
-        status
-    }
 }
 
 impl Drop for Kernel {
@@ -126,7 +118,6 @@ pub fn start_binary(
     std::fs::create_dir_all(scratch.join("tmp")).unwrap();
     let token = format!("{:032x}", rand::random::<u128>());
     let token_file = scratch.join("kernel.token");
-    let _ = std::fs::remove_file(&token_file);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

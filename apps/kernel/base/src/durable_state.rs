@@ -61,7 +61,6 @@ pub mod app_worker_lifecycle;
 pub mod apps;
 #[cfg(test)]
 mod apps_tests;
-pub mod assistant_default_clear;
 pub mod browser_import;
 pub mod created_resources;
 pub mod decision_holders;
@@ -500,10 +499,6 @@ pub enum DurableWriteOperation {
         session_id: String,
         agent_ids: Vec<String>,
     },
-    RemoveAgentFromDeletingMark {
-        event_sequence: i64,
-        agent_id: String,
-    },
 }
 
 #[derive(Debug)]
@@ -764,12 +759,6 @@ impl DurableKernelStateStore {
         owner_view::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.owner_view",
             message: error.to_string(),
-        })?;
-        assistant_default_clear::initialize(&connection).map_err(|error| {
-            DaemonError::LocalTransport {
-                operation: "durable_state.assistant_default_clear",
-                message: error.to_string(),
-            }
         })?;
         person_inbox::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.person_inbox",
@@ -1199,20 +1188,6 @@ impl DurableKernelStateStore {
                        WHERE latest.sequence > ?1
                          AND latest.subject_id = event.subject_id
                          AND latest.kind = 'session.updated'
-                     )
-                     -- The first update after a close reopens the Room. Its agents
-                     -- must see it before any later pin or schedule snapshot.
-                     OR EXISTS (
-                       SELECT 1 FROM durable_state_events closed
-                       WHERE closed.kind = 'session.ended'
-                         AND closed.subject_id = event.subject_id
-                         AND closed.sequence < event.sequence
-                         AND closed.sequence > COALESCE((
-                           SELECT MAX(prior.sequence) FROM durable_state_events prior
-                           WHERE prior.kind = 'session.updated'
-                             AND prior.subject_id = event.subject_id
-                             AND prior.sequence < event.sequence
-                         ), 0)
                      )
                    )
                    AND (
@@ -1897,8 +1872,6 @@ impl DurableKernelStateStore {
                 message: error.to_string(),
             })?;
         LAST_LOCK_ORDER.set(crate::session::next_read_order());
-        #[cfg(any(test, feature = "test-support"))]
-        DB_LOCK_READS.with(|count| count.set(count.get() + 1));
         Ok(connection)
     }
 
@@ -1906,11 +1879,6 @@ impl DurableKernelStateStore {
     /// the read. Numbered under the lock the reads take turns on, so the numbers follow them.
     pub fn last_read_order(&self) -> u64 {
         LAST_LOCK_ORDER.get()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn lock_read_count() -> u64 {
-        DB_LOCK_READS.with(|count| count.get())
     }
 
     pub fn enqueue_custom_write(
@@ -1929,8 +1897,6 @@ impl DurableKernelStateStore {
 
 std::thread_local! {
     static LAST_LOCK_ORDER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    #[cfg(any(test, feature = "test-support"))]
-    static DB_LOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2775,14 +2741,6 @@ fn commit_durable_write_batch(
                 session_id,
                 agent_ids,
             ),
-            DurableWriteOperation::RemoveAgentFromDeletingMark {
-                event_sequence,
-                agent_id,
-            } => agent_subtree_deletion::write_remove_agent_from_deleting_mark(
-                &transaction,
-                *event_sequence,
-                agent_id,
-            ),
         };
         match result {
             Ok(sequence) => results.push(sequence),
@@ -2882,7 +2840,6 @@ fn insert_event_in(
     event_connection_imports::apply_event(transaction, kind, payload_json)?;
     decision_holders::apply_event(transaction, kind, payload_json)?;
     owner_view::apply_event(transaction, kind, payload_json)?;
-    assistant_default_clear::apply_event(transaction, kind, payload_json)?;
     if kind.starts_with("person_inbox.") || kind.starts_with("messages.") {
         overwriting_deleted(transaction, || {
             person_inbox::apply_event(transaction, kind, payload_json)?;

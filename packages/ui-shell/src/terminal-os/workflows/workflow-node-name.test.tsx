@@ -11,7 +11,7 @@ import type { RuntimeAgentSummary, RuntimeSessionSummary, RuntimeWorkflowNodeSum
 import { projectWorkflowGraph } from "./workflow-graph.js"
 import { NodeSettings } from "./node-settings.js"
 import { isInternalWorkflowName, workflowNodeAgentName, workflowNodeCustomAlias, workflowNodeDisplayName } from "./workflow-node-name.js"
-import type { WorkflowSession } from "../data/workflow-session.js"
+import type { WorkflowSession } from "./workflow-session.js"
 
 const rawAgentId = "agent-5a5e5fd123456789abcdef0123456789"
 const rawNodeId = "01a2af94784d0001"

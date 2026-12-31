@@ -29,94 +29,7 @@ struct TurnedOff {
     tools: BTreeSet<String>,
 }
 
-/// Plain-language note for an App or action group switched off by the person, used by
-/// `chariox.tools.find` and `chariox.list_extensions` so an assistant tells the person what is
-/// off and where in `Settings > Apps` to turn it on instead of claiming it has no access.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SwitchedOffAppNote {
-    pub installation_id: String,
-    pub app_name: String,
-    pub group_name: Option<String>,
-    pub tool_names: BTreeSet<String>,
-    pub message: String,
-}
-
 impl AppControlService {
-    /// One single installation set for an agent: its explicit `ExtensionKind::App` grants, plus
-    /// (only when `include_installed` is true for an eligible local Assistant) the person's active
-    /// installed Apps visible on this machine (excluding workflow deployment copies).
-    pub fn accessible_installations(
-        &self,
-        agent: &AgentInstance,
-        include_installed: bool,
-    ) -> Result<BTreeSet<String>, AppToolsError> {
-        let mut apps = Self::explicit_app_grants(agent);
-        if !include_installed {
-            return Ok(apps);
-        }
-        let owner = agent.owner_user_id();
-        let mut cursor: Option<String> = None;
-        for _ in 0..8 {
-            let page = self
-                .store
-                .list_app_installations_without_copies(owner, cursor.as_deref(), 100)
-                .map_err(installed_list_error)?;
-            for installation in page.installations {
-                if installation.active.is_some()
-                    && installation.visible_in_room(Some(agent.session_id()))
-                {
-                    apps.insert(installation.installation_id);
-                }
-            }
-            match page.next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-        Ok(apps)
-    }
-
-    /// Whether `installation` is an active, Room-visible App of `owner` that is not a workflow
-    /// deployment copy, so an eligible local Assistant may use it without an explicit grant.
-    pub fn assistant_can_use_installation(
-        &self,
-        owner: &str,
-        session_id: &str,
-        installation: &str,
-    ) -> Result<bool, AppToolsError> {
-        let Some(record) = self
-            .store
-            .get_app_installation_without_copies(owner, installation)
-            .map_err(installed_list_error)?
-        else {
-            return Ok(false);
-        };
-        Ok(record.active.is_some() && record.visible_in_room(Some(session_id)))
-    }
-
-    fn explicit_app_grants(agent: &AgentInstance) -> BTreeSet<String> {
-        agent
-            .extension_grants()
-            .iter()
-            .filter(|grant| grant.kind == ExtensionKind::App)
-            .map(|grant| grant.name.clone())
-            .collect()
-    }
-
-    fn accessible_installations_or_grants(
-        &self,
-        agent: &AgentInstance,
-        include_installed: bool,
-    ) -> BTreeSet<String> {
-        match self.accessible_installations(agent, include_installed) {
-            Ok(apps) => apps,
-            Err(error) => {
-                tracing::warn!(%error, "could not read installed Apps list");
-                Self::explicit_app_grants(agent)
-            }
-        }
-    }
-
     /// `agent` and the occupied runtime namespace come from the existing kernel
     /// stores, never App request data. All callers share this projection instead
     /// of creating an MCP server or a second remote installation registry.
@@ -127,20 +40,10 @@ impl AppControlService {
         agent: &AgentInstance,
         occupied: &BTreeSet<String>,
     ) -> Result<Vec<RemoteExtensionTool>, AppToolsError> {
-        self.app_extension_tools_for_agent_with_installed(agent, occupied, false)
-    }
-
-    pub fn app_extension_tools_for_agent_with_installed(
-        &self,
-        agent: &AgentInstance,
-        occupied: &BTreeSet<String>,
-        include_installed: bool,
-    ) -> Result<Vec<RemoteExtensionTool>, AppToolsError> {
-        if !include_installed
-            && !agent
-                .extension_grants()
-                .iter()
-                .any(|grant| grant.kind == ExtensionKind::App)
+        if !agent
+            .extension_grants()
+            .iter()
+            .any(|grant| grant.kind == ExtensionKind::App)
         {
             return Ok(Vec::new());
         }
@@ -149,18 +52,13 @@ impl AppControlService {
             // Saturated: an agent whose Apps neither run nor are dormant gets
             // no App tools now, as before seeding; a running App's tools must
             // not silently disappear.
-            if self.has_active_apps_for_agent_with_installed(agent, include_installed) {
+            if self.has_active_apps_for_agent(agent) {
                 return Err(crate::runtime::app_worker::AppWorkerError::Busy.into());
             }
             self.note_listing(agent, &BTreeSet::new());
             return Ok(Vec::new());
         };
-        self.app_extension_listing_admitted_with_installed(
-            agent,
-            occupied,
-            &permit,
-            include_installed,
-        )
+        self.app_extension_listing_admitted(agent, occupied, &permit)
     }
 
     /// The tools an agent's provider lists, under the caller's App admission
@@ -170,20 +68,9 @@ impl AppControlService {
         &self,
         agent: &AgentInstance,
         occupied: &BTreeSet<String>,
-        permit: &tokio::sync::OwnedSemaphorePermit,
-    ) -> Result<Vec<RemoteExtensionTool>, AppToolsError> {
-        self.app_extension_listing_admitted_with_installed(agent, occupied, permit, false)
-    }
-
-    pub fn app_extension_listing_admitted_with_installed(
-        &self,
-        agent: &AgentInstance,
-        occupied: &BTreeSet<String>,
         _permit: &tokio::sync::OwnedSemaphorePermit,
-        include_installed: bool,
     ) -> Result<Vec<RemoteExtensionTool>, AppToolsError> {
-        let apps = self.accessible_installations(agent, include_installed)?;
-        let (mut tools, listed) = self.project_for_agent(agent, &apps, occupied)?;
+        let (mut tools, listed) = self.project_for_agent(agent, occupied)?;
         self.note_listing(agent, &listed);
         let off = self.turned_off(agent, &listed);
         tools.retain(|tool| !off.iter().any(|app| app.tools.contains(&tool.tool_name)));
@@ -231,109 +118,16 @@ impl AppControlService {
 
     /// The groups the person turned off in the agent's Apps, as `App: group`.
     pub fn turned_off_for(&self, agent: &AgentInstance) -> Vec<String> {
-        self.turned_off_for_agent(agent, false)
-    }
-
-    pub fn turned_off_for_agent(
-        &self,
-        agent: &AgentInstance,
-        include_installed: bool,
-    ) -> Vec<String> {
-        let apps = self.accessible_installations_or_grants(agent, include_installed);
+        let apps = agent
+            .extension_grants()
+            .iter()
+            .filter(|grant| grant.kind == ExtensionKind::App)
+            .map(|grant| grant.name.clone())
+            .collect();
         self.turned_off(agent, &apps)
             .into_iter()
             .flat_map(|app| app.groups)
             .collect()
-    }
-
-    /// Plain-language notes for Apps the person stopped (`UserStopped`) or action groups the
-    /// person turned off (`AgentSwitch::Off`), naming where in `Settings > Apps` to turn them on.
-    pub fn switched_off_notes(
-        &self,
-        agent: &AgentInstance,
-        include_installed: bool,
-    ) -> Vec<SwitchedOffAppNote> {
-        use crate::durable_state::app_worker_lifecycle::StartGate;
-        let owner = agent.owner_user_id();
-        let apps = self.accessible_installations_or_grants(agent, include_installed);
-        let mut notes = Vec::new();
-        for installation in &apps {
-            let catalog = self
-                .store
-                .active_app_event_catalog(owner, installation)
-                .ok();
-            let app_name = catalog
-                .as_ref()
-                .map(|c| AppFacts::of(c.app_catalog()).app_name)
-                .unwrap_or_else(|| installation.clone());
-            if matches!(
-                self.store.app_worker_start_gate(owner, installation),
-                Ok(StartGate::UserStopped)
-            ) {
-                let tool_names = catalog
-                    .as_ref()
-                    .map(|c| {
-                        c.app_catalog()
-                            .tools()
-                            .map(|tool| tool.name.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                notes.push(SwitchedOffAppNote {
-                    installation_id: installation.clone(),
-                    app_name: app_name.clone(),
-                    group_name: None,
-                    tool_names,
-                    message: format!(
-                        "{app_name} is turned off by the person. They can turn it on in Settings > Apps."
-                    ),
-                });
-                continue;
-            }
-            let Some(catalog) = catalog else {
-                continue;
-            };
-            let facts = AppFacts::of(catalog.app_catalog());
-            let Ok(rules) = self
-                .store
-                .app_agent_rules(owner, installation, &facts.groups)
-            else {
-                continue;
-            };
-            for group in facts
-                .groups
-                .iter()
-                .filter(|group| rules.switch(group) == AgentSwitch::Off)
-            {
-                let tool_names = catalog
-                    .app_catalog()
-                    .tools()
-                    .filter(|tool| {
-                        matches!(
-                            facts.decide(
-                                &rules,
-                                agent.id(),
-                                &tool.local_name,
-                                &serde_json::Value::Null
-                            ),
-                            Decision::Off(found) if found.name == group.name
-                        )
-                    })
-                    .map(|tool| tool.name.clone())
-                    .collect();
-                notes.push(SwitchedOffAppNote {
-                    installation_id: installation.clone(),
-                    app_name: facts.app_name.clone(),
-                    group_name: Some(group.name.clone()),
-                    tool_names,
-                    message: format!(
-                        "{}: {} is turned off by the person. They can turn it on in Settings > Apps > {}.",
-                        facts.app_name, group.name, facts.app_name
-                    ),
-                });
-            }
-        }
-        notes
     }
 
     /// Caller obtained this AppControl service's shared permit before entering
@@ -343,20 +137,9 @@ impl AppControlService {
         &self,
         agent: &AgentInstance,
         occupied: &BTreeSet<String>,
-        permit: &tokio::sync::OwnedSemaphorePermit,
-    ) -> Result<Vec<RemoteExtensionTool>, AppToolsError> {
-        self.app_extension_tools_for_agent_admitted_with_installed(agent, occupied, permit, false)
-    }
-
-    pub fn app_extension_tools_for_agent_admitted_with_installed(
-        &self,
-        agent: &AgentInstance,
-        occupied: &BTreeSet<String>,
         _permit: &tokio::sync::OwnedSemaphorePermit,
-        include_installed: bool,
     ) -> Result<Vec<RemoteExtensionTool>, AppToolsError> {
-        let apps = self.accessible_installations(agent, include_installed)?;
-        Ok(self.project_for_agent(agent, &apps, occupied)?.0)
+        Ok(self.project_for_agent(agent, occupied)?.0)
     }
 
     /// The agent's App tools and the installations they come from. The caller
@@ -364,15 +147,11 @@ impl AppControlService {
     fn project_for_agent(
         &self,
         agent: &AgentInstance,
-        apps: &BTreeSet<String>,
         occupied: &BTreeSet<String>,
     ) -> Result<(Vec<RemoteExtensionTool>, BTreeSet<String>), AppToolsError> {
-        if apps.is_empty() {
-            return Ok(Default::default());
-        }
-        self.seed_dormant_for_apps(agent.owner_user_id(), apps);
-        let leases = self.bound_app_leases(agent.owner_user_id(), apps);
-        let dormant = self.bound_dormant_catalogs(agent.owner_user_id(), apps);
+        self.seed_bound_dormant(agent);
+        let leases = self.bound_app_leases(agent);
+        let dormant = self.bound_dormant_catalogs(agent);
         let catalogs = leases
             .iter()
             .map(|lease| lease.catalog().clone())
@@ -389,9 +168,7 @@ impl AppControlService {
 
     /// A listing showed the agent the bound Apps in `listed`: the others are
     /// remembered, so the agent's catalog is refreshed once one starts; a
-    /// listed App needs no refresh. Only explicit `ExtensionKind::App` grants
-    /// participate; local Assistants discover installed Apps live via
-    /// `chariox.tools.find` without provider restarts.
+    /// listed App needs no refresh.
     pub fn note_listing(&self, agent: &AgentInstance, listed: &BTreeSet<String>) {
         for grant in agent.extension_grants() {
             if grant.kind != ExtensionKind::App {
@@ -446,13 +223,12 @@ impl AppControlService {
     /// user stop, a failed generation or a revoked publisher keeps it unlisted.
     /// The caller holds an App admission slot.
     pub fn seed_bound_dormant(&self, agent: &AgentInstance) {
-        let apps = Self::explicit_app_grants(agent);
-        self.seed_dormant_for_apps(agent.owner_user_id(), &apps);
-    }
-
-    fn seed_dormant_for_apps(&self, owner: &str, apps: &BTreeSet<String>) {
-        for installation in apps {
-            self.seed_dormant(owner, installation);
+        for grant in agent.extension_grants() {
+            if grant.kind == ExtensionKind::App
+                && agent.has_extension_grant(ExtensionKind::App, &grant.name)
+            {
+                self.seed_dormant(agent.owner_user_id(), &grant.name);
+            }
         }
     }
 
@@ -476,41 +252,24 @@ impl AppControlService {
     }
 
     pub fn has_active_apps_for_agent(&self, agent: &AgentInstance) -> bool {
-        self.has_active_apps_for_agent_with_installed(agent, false)
-    }
-
-    pub fn has_active_apps_for_agent_with_installed(
-        &self,
-        agent: &AgentInstance,
-        include_installed: bool,
-    ) -> bool {
-        let apps = self.accessible_installations_or_grants(agent, include_installed);
-        if apps.is_empty() {
-            return false;
-        }
-        !self
-            .bound_app_leases(agent.owner_user_id(), &apps)
-            .is_empty()
-            || !self
-                .bound_dormant_catalogs(agent.owner_user_id(), &apps)
-                .is_empty()
+        !self.bound_app_leases(agent).is_empty() || !self.bound_dormant_catalogs(agent).is_empty()
     }
 
     fn bound_dormant_catalogs(
         &self,
-        owner: &str,
-        apps: &BTreeSet<String>,
+        agent: &AgentInstance,
     ) -> Vec<std::sync::Arc<chariox_app_runtime::app_outbox::EventCatalog>> {
-        self.dormant_app_catalogs(owner)
+        self.dormant_app_catalogs(agent.owner_user_id())
             .into_iter()
-            .filter(|catalog| apps.contains(catalog.installation_id()))
+            .filter(|catalog| {
+                agent.has_extension_grant(ExtensionKind::App, catalog.installation_id())
+            })
             .collect()
     }
 
     fn bound_app_leases(
         &self,
-        owner: &str,
-        apps: &BTreeSet<String>,
+        agent: &AgentInstance,
     ) -> Vec<crate::runtime::app_worker::AppWorkerLease> {
         let mut leases = Vec::new();
         let mut cursor: Option<(String, String)> = None;
@@ -527,7 +286,9 @@ impl AppControlService {
                 )
             });
             leases.extend(page.into_iter().filter(|lease| {
-                lease.owner() == owner && apps.contains(lease.catalog().installation_id())
+                lease.owner() == agent.owner_user_id()
+                    && agent
+                        .has_extension_grant(ExtensionKind::App, lease.catalog().installation_id())
             }));
             if !full {
                 break;
@@ -625,11 +386,4 @@ impl io::Write for EncodingBudget {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-fn installed_list_error(error: crate::durable_state::apps::AppRegistryError) -> AppToolsError {
-    AppToolsError::Storage(crate::error::DaemonError::LocalTransport {
-        operation: "app.tools",
-        message: format!("Could not read installed Apps list: {error}"),
-    })
 }

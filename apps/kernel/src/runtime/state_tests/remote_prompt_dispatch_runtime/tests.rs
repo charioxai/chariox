@@ -3974,29 +3974,7 @@ mod receipt_reconciliation {
                     .owned
                     .prompt_state_owner
                     .state_parts(&session, &fixture.agent_id);
-                // History settlement is written directly after `sessions` unlocks (never under the
-                // lock), so wait for the settled row alongside the cleared queue before asserting.
-                let successor_settled = active.is_none()
-                    && queued.is_empty()
-                    && fixture
-                        .runtime
-                        .owned
-                        .operational_history_store
-                        .load_session_events_for_agent_sequence_range(
-                            &fixture.session_id,
-                            &fixture.agent_id,
-                            0,
-                            i64::MAX as u64,
-                        )
-                        .expect("durable home history should load")
-                        .iter()
-                        .any(|event| {
-                            event.prompt_id.as_deref() == Some(fixture.successor_prompt_id.as_str())
-                                && event
-                                    .metadata
-                                    .contains_key(crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY)
-                        });
-                if successor_settled {
+                if active.is_none() && queued.is_empty() {
                     break;
                 }
                 if server.is_finished() {
@@ -4132,9 +4110,7 @@ mod receipt_reconciliation {
         );
         if successor_runs {
             // A restart restores prompt state from the latest durable event: the ended original
-            // must be gone from it, never restored as Dispatching. Check exact prompt ids rather
-            // than raw JSON substring because a successor's random `pending-prompt-1...` id in
-            // `remote_settlement` contains `"prompt-1"` 1/16 of the time.
+            // must be gone from it, never restored as Dispatching.
             let latest = fixture
                 .runtime
                 .owned
@@ -4144,17 +4120,12 @@ mod receipt_reconciliation {
                 .into_iter()
                 .rfind(|event| event.subject_id.as_deref() == Some(fixture.session_id.as_str()))
                 .expect("the settlement is durable");
-            let state: crate::durable_prompt_state::DurablePromptStateEventPayload =
-                serde_json::from_value(latest.payload.clone())
-                    .expect("durable prompt state payload should decode");
-            let ended_id = fixture.dispatch.prompt_id.as_str();
             assert!(
-                state.active_prompt.as_ref().map(|p| p.id()) != Some(ended_id)
-                    && !state.queued_prompts.iter().any(|p| p.id() == ended_id)
-                    && state.remote_settlement.as_ref().map(|s| s.prompt.id()) != Some(ended_id)
-                    && state.ended_turn.as_ref().map(|s| s.prompt.id()) != Some(ended_id)
-                    && !state.private_states.iter().any(|s| s.prompt_id == ended_id),
-                "durable state still holds the ended prompt {ended_id}: {}",
+                !latest
+                    .payload
+                    .to_string()
+                    .contains(&fixture.dispatch.prompt_id),
+                "durable state still holds the ended prompt: {}",
                 latest.payload
             );
         }

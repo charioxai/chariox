@@ -3,7 +3,7 @@
 // Row 524 cells W1-W7: the same words the OSS kernel-client says (kernel-client wait-reason.test.ts), read from the kernel's JSON.
 import assert from "node:assert/strict"
 import test from "node:test"
-import { agentStatusLine, formatWaitAge, isInternalWaitId, lastActivityText, liveActivityStep, livenessWithoutShownCards, readLiveness, runningStepWaitNote, waitReasonText, waitTaskDisplayName } from "../index.js"
+import { agentStatusLine, formatWaitAge, lastActivityText, liveActivityStep, livenessWithoutShownCards, readLiveness, runningStepWaitNote, waitReasonText } from "../index.js"
 
 const MIN = 60_000
 const NOW = Date.parse("2026-11-24T05:00:00Z")
@@ -173,25 +173,4 @@ test("1314-QUIET a working agent says how long it has been quiet once a minute h
     text({ last_activity_at_ms: ago(5_000), waiting_on: { kind: "tool", detail: "", since_ms: Date.parse("2026-11-24T04:40:00Z") } }),
     "running step since 04:40 (20 min)",
   )
-})
-
-test("row 3025: internal peer/machine/room/agent ids never leak through wait display names or waitReasonText", () => {
-  const peerTriple = "demo-worker-0123456/00112233aabbccdd/agent-0123456789abcdef0123456789abcdef"
-  assert.equal(isInternalWaitId(peerTriple), true)
-  assert.equal(isInternalWaitId(`task ${peerTriple}`), true)
-  assert.equal(isInternalWaitId("agent-0123456789abcdef0123456789abcdef"), true)
-  assert.equal(isInternalWaitId("00112233aabbccdd/agent-0123456789abcdef0123456789abcdef"), true)
-  assert.equal(isInternalWaitId("subscription-0123456789abcdef0123456789abcdef"), true)
-  assert.equal(isInternalWaitId("helper-b"), false)
-  assert.equal(isInternalWaitId("an agent on worker-box"), false)
-
-  assert.equal(waitTaskDisplayName({ kind: "source", label: `task ${peerTriple}` }), "another agent")
-  assert.equal(waitTaskDisplayName({ kind: "source", label: peerTriple }), "another agent")
-  assert.equal(waitTaskDisplayName({ kind: "source", label: "agent agent-0123456789abcdef0123456789abcdef" }), "a reply")
-  assert.equal(waitTaskDisplayName({ kind: "source", label: "agent helper-b" }), "reply from helper-b")
-  assert.equal(waitTaskDisplayName({ kind: "source", label: "an agent on worker-box" }), "an agent on worker-box")
-
-  assert.equal(text(wire("source", `task ${peerTriple}`, ago(MIN))), "Waiting on: another agent (1 min)")
-  assert.equal(text(wire("source", "an agent on worker-box", ago(MIN))), "Waiting on: an agent on worker-box (1 min)")
-  assert.equal(liveActivityStep(readLiveness(wire("source", `task ${peerTriple}`, ago(MIN)))), "Waiting on another agent")
 })

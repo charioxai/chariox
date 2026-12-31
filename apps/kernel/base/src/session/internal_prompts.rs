@@ -6,6 +6,7 @@ use super::PromptOrigin;
 
 pub const WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX: &str = "workflow-output-follow-up-";
 pub const USAGE_RESUME_PROMPT_PREFIX: &str = "usage-resume-";
+pub const USAGE_RESUME_DISPLAY_LINE: &str = "Usage is back, work goes on";
 
 pub fn is_internal_prompt_echo_id(prompt_id: &str) -> bool {
     crate::durable_state::agent_lifecycle::goals::is_completion_check_prompt_id(prompt_id)

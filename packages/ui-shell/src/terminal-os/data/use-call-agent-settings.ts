@@ -6,7 +6,6 @@
 // `CallCommand::SetPolicy` while preserving all other call policy fields.
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import {
-  deviceLockResource,
   launchOf,
   modelIdForBackend,
   plainFailureText,
@@ -25,9 +24,7 @@ import {
 } from "@chariox/terminal-domain"
 import { callSetPolicyRequest, readPhoneStatusResponse } from "@chariox/terminal-domain/phone"
 import { useProviderRegistry } from "../use-provider-registry.js"
-import { useOptionalDataStore } from "./data-context.js"
 import { useAction } from "./use-action.js"
-import { useOptionalResource } from "./use-resource.js"
 
 export interface CallAgentOption {
   readonly id: string
@@ -85,43 +82,12 @@ export function useCallAgentSettings(
     () => (kernelId ? launchOf(navigator.launch.get(), kernelId) : null),
   )
   const providerRegistry = useProviderRegistry()
-  const store = useOptionalDataStore()
-  const [retired, setRetired] = useState(false)
-  const [retireEpoch, setRetireEpoch] = useState(0)
-  useEffect(() => {
-    setRetired(false)
-    if (!store) return
-    const stopRetired = store.onRetired(() => {
-      const signedOut = typeof store.principal === "function" ? store.principal() === null : true
-      setRetired(signedOut)
-      setRetireEpoch(n => n + 1)
-      setFallback({ kernel: activeKernelRef.current, status: null, loaded: false })
-    })
-    const stopSettled = store.onSettledAfterRetirement(() => setRetired(false))
-    return () => { stopRetired(); stopSettled() }
-  }, [store])
-  const lockView = useOptionalResource(deviceLockResource, kernelId, undefined)
-  const deviceLocked = lockView.state === "data" && lockView.data.enforced_for_client && (lockView.data.locked || lockView.data.chariox_locked)
-  const hideData = retired || deviceLocked
-  const storeView = useOptionalResource(phoneStatusResource, hideData ? null : kernelId, undefined)
-  const [fallback, setFallback] = useState<{ readonly kernel: KernelId | null; readonly status: PhoneStatus | null; readonly loaded: boolean }>(() => ({
-    kernel: kernelId,
-    status: null,
-    loaded: false,
-  }))
+  const [status, setStatus] = useState<PhoneStatus | null>(null)
+  const [loaded, setLoaded] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const activeKernelRef = useRef(kernelId)
   activeKernelRef.current = kernelId
   const mountedRef = useRef(true)
-
-  const status: PhoneStatus | null = hideData
-    ? null
-    : storeView.state === "data"
-      ? storeView.data
-      : fallback.kernel === kernelId
-        ? fallback.status
-        : null
-  const loaded = !hideData && (storeView.state === "data" || (fallback.kernel === kernelId && fallback.loaded))
 
   useEffect(() => {
     mountedRef.current = true
@@ -129,16 +95,15 @@ export function useCallAgentSettings(
   }, [])
 
   useEffect(() => {
+    setStatus(null)
+    setLoaded(false)
     setError(null)
-    if (!kernelId || retired) {
-      setFallback({ kernel: kernelId, status: null, loaded: false })
-      return
-    }
+    if (!kernelId) return
     return navigator.watchKernelResource(kernelId, phoneStatusResource, undefined, {}, next => {
-      if (store) store.put(phoneStatusResource, kernelId, undefined, next)
-      setFallback({ kernel: kernelId, status: next, loaded: true })
+      setStatus(next)
+      setLoaded(true)
     })
-  }, [navigator, kernelId, store, retired, retireEpoch])
+  }, [navigator, kernelId])
 
   const catalog = launch?.catalog?.catalog ?? null
   const accounts = launch?.catalog?.accounts ?? null
@@ -222,13 +187,7 @@ export function useCallAgentSettings(
         const confirmed = readPhoneStatusResponse(response)
         // A newer feed update or a switch to another phone wins over a late reply.
         if (mountedRef.current && activeKernelRef.current === targetKernel) {
-          if (store) {
-            const current = store.view(phoneStatusResource, targetKernel, undefined)
-            if (current.state !== "data" || current.data === status) {
-              store.put(phoneStatusResource, targetKernel, undefined, confirmed)
-            }
-          }
-          setFallback(current => (current.kernel === targetKernel && current.status === status ? { kernel: targetKernel, status: confirmed, loaded: true } : current))
+          setStatus(current => current === status ? confirmed : current)
         }
       } catch (err) {
         if (mountedRef.current && activeKernelRef.current === targetKernel) {

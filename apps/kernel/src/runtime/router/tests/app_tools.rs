@@ -7,7 +7,6 @@ use chariox_app_runtime::{
     worker_process::test_fixture::{Fixture, Mode},
 };
 
-mod assistant_apps;
 mod leased;
 
 struct RejectBroker;

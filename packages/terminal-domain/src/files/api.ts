@@ -204,7 +204,7 @@ export interface KernelFiles {
   /** Calls `changed` with the new info when the kind or revision changes, including changes since the supplied observation, or `gone` when removed. */
   watchFile(path: string, changed: (info: FileInfo) => void, gone: () => void, observed?: FileInfo | null): () => void
   /** Uploads `file` into `folder` on this machine in the kernel's write requests (browser -> relay -> kernel). Resumes an unfinished upload of the same name. Rejects with the kernel's words. */
-  upload(file: File, folder: string, options: { readonly conflict: FileConflict; readonly signal?: AbortSignal; readonly progress?: (sent: TransferProgress) => void; readonly discardPartialOnFailure?: boolean }): Promise<{ readonly path: string }>
+  upload(file: File, folder: string, options: { readonly conflict: FileConflict; readonly signal?: AbortSignal; readonly progress?: (sent: TransferProgress) => void }): Promise<{ readonly path: string }>
   /** Downloads a file of this machine as a Blob (kernel -> relay -> browser). */
   download(path: string, size: number, options?: { readonly signal?: AbortSignal; readonly progress?: (read: TransferProgress) => void }): Promise<Blob>
   /** The transfers this machine receives, newest first; polled while one is running. */

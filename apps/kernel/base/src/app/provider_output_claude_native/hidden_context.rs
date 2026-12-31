@@ -55,123 +55,14 @@ pub fn load_managed_inputs(context_file: &str) -> Result<ManagedPromptInputs, Da
     })
 }
 
-pub(crate) fn claude_section_added_bytes(section: &str) -> usize {
-    let trimmed = section.trim();
-    if trimmed.is_empty() {
-        0
-    } else {
-        trimmed.len().saturating_add(2)
-    }
-}
-
-/// One shared rule for both staging and hook confirmation: all mandatory context
-/// (instructions, notes, skills, live handover) is assembled and scrubbed first;
-/// attached files come last into whatever hook room remains, each whole or by path.
-/// If post-scrubbing still exceeds the hook ceiling, attached files fall back to
-/// path-only references rather than failing the turn.
-pub(crate) fn append_claude_attachments_into_remaining_room(
-    provider_run_id: &str,
-    mandatory_context: String,
-    attachments: &[PromptAttachment],
-    context_file: &str,
-    attachment_root: Option<&std::path::Path>,
-    scrub: &dyn Fn(String) -> Result<String, DaemonError>,
-) -> Result<String, DaemonError> {
-    let mandatory_context = scrub(mandatory_context)?;
-    if attachments.is_empty() {
-        return crate::provider::fit_claude_native_hidden_context(
-            provider_run_id,
-            mandatory_context,
-        );
-    }
-    let room = crate::provider::claude_native_hidden_context_room(&mandatory_context);
-    let attachment_context = attachments::format_claude_attachment_context_scrubbed(
-        attachments,
-        context_file,
-        attachment_root,
-        room,
-        scrub,
-    )?;
-    let candidate = scrub(join_claude_context([
-        mandatory_context.clone(),
-        attachment_context,
-    ]))?;
-    if crate::provider::ensure_claude_native_hidden_context_fits(provider_run_id, &candidate)
-        .is_ok()
-    {
-        return Ok(candidate);
-    }
-    let path_only = attachments::format_claude_attachment_context_scrubbed(
-        attachments,
-        context_file,
-        attachment_root,
-        0,
-        scrub,
-    )?;
-    let fallback = scrub(join_claude_context([mandatory_context, path_only]))?;
-    crate::provider::fit_claude_native_hidden_context(provider_run_id, fallback)
-}
-
-pub(crate) struct PreparedClaudeBaseContext {
-    mandatory_base: String,
-    attachments: Vec<PromptAttachment>,
-    attachment_root: Option<PathBuf>,
-}
-
-impl PreparedClaudeBaseContext {
-    pub(crate) fn mandatory_base(&self) -> String {
-        self.mandatory_base.clone()
-    }
-
-    pub(crate) fn path_only_context(
-        &self,
-        context_file: &str,
-        scrub: &dyn Fn(String) -> Result<String, DaemonError>,
-    ) -> Result<String, DaemonError> {
-        attachments::format_claude_attachment_context_scrubbed(
-            &self.attachments,
-            context_file,
-            self.attachment_root.as_deref(),
-            0,
-            scrub,
-        )
-    }
-
-    pub(crate) fn path_only_reserved(
-        &self,
-        context_file: &str,
-        scrub: &dyn Fn(String) -> Result<String, DaemonError>,
-    ) -> Result<usize, DaemonError> {
-        Ok(claude_section_added_bytes(
-            &self.path_only_context(context_file, scrub)?,
-        ))
-    }
-
-    pub(crate) fn finish(
-        &self,
-        provider_run_id: &str,
-        mandatory_context: String,
-        context_file: &str,
-        scrub: &dyn Fn(String) -> Result<String, DaemonError>,
-    ) -> Result<String, DaemonError> {
-        append_claude_attachments_into_remaining_room(
-            provider_run_id,
-            mandatory_context,
-            &self.attachments,
-            context_file,
-            self.attachment_root.as_deref(),
-            scrub,
-        )
-    }
-}
-
 impl ProviderOutputClaudeNativeBridge<'_> {
-    pub(crate) fn prepare_managed_base_context(
+    pub fn managed_base_context(
         &mut self,
         session_id: &str,
+        context_file: &str,
         provider_run: &RuntimeProviderRun,
         prompt: &ClaudeNativePromptInjection<'_>,
-    ) -> Result<PreparedClaudeBaseContext, DaemonError> {
+    ) -> Result<String, DaemonError> {
         let (text, hidden, attachments) = match self.prompt_handoff {
             Some(policy) => policy.protect_inputs(
                 session_id,
@@ -189,11 +80,10 @@ impl ProviderOutputClaudeNativeBridge<'_> {
             crate::prompt_notes::split_for_provider(attachments, provider_run.agent_instance_id());
         let visible = redact_native_hidden_instructions(&text).trim().to_string();
         let native_hidden = extract_native_hidden_instructions(&text);
-        let attachment_root =
-            crate::provider::prompt_attachments::agent_attachment_root_for_run(provider_run);
+        let attachment_context = format_claude_attachment_context(&attachments, context_file);
         let origin_context =
             crate::prompt_assembly::agent_message_origin_context(prompt.origin_prompt_id);
-        let mandatory_base = if provider_run.provider() == "claude-headless" {
+        let hidden_context = if provider_run.provider() == "claude-headless" {
             let envelope = crate::prompt_assembly::PromptAssemblyService::from_env()?
                 .assemble_provider_turn(
                     provider_run,
@@ -206,6 +96,7 @@ impl ProviderOutputClaudeNativeBridge<'_> {
                 envelope.hidden_system_context,
                 origin_context,
                 native_hidden,
+                attachment_context,
                 notes_context.unwrap_or_default(),
             ])
         } else {
@@ -215,28 +106,13 @@ impl ProviderOutputClaudeNativeBridge<'_> {
                 crate::prompt_assembly::strip_prompt_manifest_entries(scheduled_hidden),
                 origin_context,
                 native_hidden,
+                attachment_context,
                 notes_context.unwrap_or_default(),
             ])
         };
-        Ok(PreparedClaudeBaseContext {
-            mandatory_base,
-            attachments,
-            attachment_root,
-        })
-    }
-
-    pub fn managed_base_context(
-        &mut self,
-        session_id: &str,
-        context_file: &str,
-        provider_run: &RuntimeProviderRun,
-        prompt: &ClaudeNativePromptInjection<'_>,
-    ) -> Result<String, DaemonError> {
-        let prepared = self.prepare_managed_base_context(session_id, provider_run, prompt)?;
-        let mandatory = prepared.mandatory_base();
-        prepared.finish(provider_run.id(), mandatory, context_file, &|text| {
-            self.scrub_context(session_id, text)
-        })
+        // MP-08 / MP-10 / MP-11: hook ACK rebuilds the original scheduled inputs.
+        // Fit optional lease replay again after adding current worker instructions.
+        crate::provider::fit_claude_native_hidden_context(provider_run.id(), hidden_context)
     }
 
     /// A `$name` typed in Claude's own composer reaches the kernel only as the

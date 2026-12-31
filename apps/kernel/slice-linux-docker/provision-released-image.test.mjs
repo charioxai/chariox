@@ -270,7 +270,6 @@ describe("a release bundle's image", { concurrency: 4 }, () => {
     const agentTriggerGateway = join(root, "agent-trigger-gateway")
     await mkdir(join(agentTriggerGateway, "agent-trigger-assets"), { recursive: true })
     await writeFile(join(agentTriggerGateway, "agent-trigger-main.mjs"), "export {}\n")
-    await writeFile(join(agentTriggerGateway, "workflow-publication-main.mjs"), "export {}\n")
     await writeFile(join(agentTriggerGateway, "agent-trigger-assets/viewer.js"), "export {}\n")
     const output = join(root, "bundle")
     await assemble({ platform: "linux-x64", version: "0.1.0", sourceCommit: commit, executables, sliceBuildContext: context, sliceImage,

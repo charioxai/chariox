@@ -1426,15 +1426,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
     ) -> Result<RemoteRuntimeProjectionOutcome, DaemonError> {
-        self.project_remote_runtime_projection_with_sequence(authority, event, None)
-    }
-
-    pub fn project_remote_runtime_projection_with_sequence(
-        &mut self,
-        authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
-        event: crate::transport::relay_peer::RelayPeerEvent,
-        projection_sequence: Option<u64>,
-    ) -> Result<RemoteRuntimeProjectionOutcome, DaemonError> {
         let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
             home_session_id,
             home_agent_id,
@@ -1969,61 +1960,30 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     );
                     let _ = crate::app::KernelSessionReadService::new(self.app)
                         .session_snapshot(session_id);
-                    let settled_at_ms =
-                        projected_settled_at_ms.unwrap_or_else(crate::session::unix_epoch_ms);
-                    let Some(completed) =
-                        self.app.prompt_owner_commit_projected_remote_completion(
-                            crate::app::prompt_state_owner::ProjectedRemoteCompletion {
-                                session_id,
-                                agent_id,
-                                expected_prompt_id: active_prompt.id(),
-                                leased_agent_id: &leased_agent_id,
-                                worker_provider_run_id: provider_run_id,
-                                settled_at_ms,
-                                provider_termination: projected_termination.clone(),
-                                failure: task_failure.clone(),
-                                projection_sequence,
-                            },
-                            |app, completed| {
-                                let cancelled = completed.status() == PromptStatus::Cancelled;
-                                record_projected_prompt_settlement_on(
-                                    app,
-                                    session_id,
-                                    agent_id,
-                                    completed,
-                                    &projected_provider_run_id,
-                                    settled_at_ms,
-                                    if cancelled {
-                                        None
-                                    } else {
-                                        projected_termination.clone()
-                                    },
-                                    if cancelled {
-                                        None
-                                    } else {
-                                        projected_failure.clone().or_else(|| {
-                                            Some(crate::provider::TurnOutcome::new(
-                                                crate::provider::TurnOutcomeKind::Other,
-                                                false,
-                                                message,
-                                            ))
-                                        })
-                                    },
-                                );
-                            },
-                        )?
-                    else {
-                        return Ok(outcome);
-                    };
-                    let cancelled = completed.status() == PromptStatus::Cancelled;
-                    if !cancelled {
-                        outcome.failure = task_failure;
-                        if outcome.failure.is_some() {
-                            let _ = self
-                                .app
-                                .agents()
-                                .mark_unexpected_provider_exit_error(agent_id, true);
-                        }
+                    self.record_projected_prompt_settlement(
+                        session_id,
+                        agent_id,
+                        &active_prompt,
+                        &projected_provider_run_id,
+                        projected_settled_at_ms.unwrap_or_else(crate::session::unix_epoch_ms),
+                        projected_termination.clone(),
+                        projected_failure.clone().or_else(|| {
+                            Some(crate::provider::TurnOutcome::new(
+                                crate::provider::TurnOutcomeKind::Other,
+                                false,
+                                message,
+                            ))
+                        }),
+                    );
+                    let completed = self
+                        .app
+                        .prompt_owner_complete_active_prompt_only(session_id, agent_id)?;
+                    outcome.failure = task_failure;
+                    if outcome.failure.is_some() {
+                        let _ = self
+                            .app
+                            .agents()
+                            .mark_unexpected_provider_exit_error(agent_id, true);
                     }
                     crate::transport::flow_control::clear_prompt_activity(
                         self.app,
@@ -2038,73 +1998,31 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 }
                 return Ok(outcome);
             }
-            let settled_at_ms =
-                projected_settled_at_ms.unwrap_or_else(crate::session::unix_epoch_ms);
-            let projected_task_failure = projected_failure.clone().or_else(|| {
-                projected_termination.as_ref().map(|termination| {
-                    crate::provider::TurnOutcome::new(
-                        crate::provider::TurnOutcomeKind::ProviderCrashed,
-                        true,
-                        &termination.reason,
-                    )
-                })
-            });
-            // Commit the prompt removal, unbound worker run, and RemotePromptSettlement in one
-            // durable store step before clearing in-memory prompt state (store first, memory
-            // second). If Stop already ended this turn or marked it Cancelling, Stop wins.
-            let Some(completed) = self.app.prompt_owner_commit_projected_remote_completion(
-                crate::app::prompt_state_owner::ProjectedRemoteCompletion {
-                    session_id,
-                    agent_id,
-                    expected_prompt_id: active_prompt.id(),
-                    leased_agent_id: &leased_agent_id,
-                    worker_provider_run_id: provider_run_id,
-                    settled_at_ms,
-                    provider_termination: if intentionally_cancelled {
-                        None
-                    } else {
-                        projected_termination.clone()
-                    },
-                    failure: if intentionally_cancelled {
-                        None
-                    } else {
-                        projected_task_failure.clone()
-                    },
-                    projection_sequence,
-                },
-                |app, completed| {
-                    let cancelled =
-                        intentionally_cancelled || completed.status() == PromptStatus::Cancelled;
-                    record_projected_prompt_settlement_on(
-                        app,
-                        session_id,
-                        agent_id,
-                        completed,
-                        &projected_provider_run_id,
-                        settled_at_ms,
-                        if cancelled {
-                            None
-                        } else {
-                            projected_termination.clone()
-                        },
-                        if cancelled {
-                            None
-                        } else {
-                            projected_failure.clone()
-                        },
-                    );
-                },
-            )?
-            else {
-                return Ok(outcome);
-            };
-            let cancelled =
-                intentionally_cancelled || completed.status() == PromptStatus::Cancelled;
-            if cancelled {
+            // Record durable prompt settlement before clearing the active prompt so readers
+            // observing the prompt end via lock-free prompt state already see its settlement row.
+            self.record_projected_prompt_settlement(
+                session_id,
+                agent_id,
+                &active_prompt,
+                &projected_provider_run_id,
+                projected_settled_at_ms.unwrap_or_else(crate::session::unix_epoch_ms),
+                projected_termination.clone(),
+                projected_failure.clone(),
+            );
+            // Completion is the worker's stop acknowledgement. Preserve the
+            // home cancellation intent instead of turning that receipt into success.
+            let completed = if intentionally_cancelled {
                 crate::app::workflow_runtime::cancel_workflow_prompt_from_runtime(
-                    self.app, session_id, &completed,
+                    self.app,
+                    session_id,
+                    &active_prompt,
                 )?;
-            }
+                self.app
+                    .prompt_owner_finalize_active_prompt_cancellation(session_id, agent_id)?
+            } else {
+                self.app
+                    .prompt_owner_complete_active_prompt_only(session_id, agent_id)?
+            };
             // A matching worker completion settles the same flow-control turn
             // started by native prompt projection. Clear it before publishing
             // the home snapshot, otherwise completed prompts remain WORKING.
@@ -2112,6 +2030,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 self.app,
                 &projected_provider_run_id,
             );
+            if let Ok(agent) = self.app.agents.get_agent(agent_id) {
+                if agent.remote_execution().is_some() {
+                    let _ = self
+                        .app
+                        .agents
+                        .set_remote_execution_active_worker_provider_run_id(agent_id, None);
+                }
+            }
             let _ =
                 crate::app::KernelSessionReadService::new(self.app).session_snapshot(session_id);
             if let Some(failure_message) = projected_failure
@@ -2122,9 +2048,15 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         .as_ref()
                         .map(|termination| termination.reason.as_str())
                 })
-                .filter(|_| !cancelled)
+                .filter(|_| !intentionally_cancelled)
             {
-                outcome.failure = projected_task_failure;
+                outcome.failure = Some(projected_failure.clone().unwrap_or_else(|| {
+                    crate::provider::TurnOutcome::new(
+                        crate::provider::TurnOutcomeKind::ProviderCrashed,
+                        true,
+                        failure_message,
+                    )
+                }));
                 let _ = self
                     .app
                     .agents()
@@ -2155,7 +2087,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         failed_provider.as_ref().map(Into::into),
                     )?;
                 }
-            } else if !cancelled {
+            } else if !intentionally_cancelled {
                 crate::app::workflow_runtime::complete_workflow_prompt_from_runtime(
                     self.app,
                     session_id,
@@ -2263,6 +2195,57 @@ impl<'a> RemoteLeaseRuntime<'a> {
         Ok(outcome)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserve explicit prompt identity and independent failure and termination evidence"
+    )]
+    fn record_projected_prompt_settlement(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &PromptQueueItem,
+        provider_run_id: &str,
+        settled_at_ms: u64,
+        provider_termination: Option<crate::provider::ProviderRunTermination>,
+        failure: Option<crate::provider::TurnOutcome>,
+    ) {
+        let settlement_status = if matches!(
+            prompt.status(),
+            PromptStatus::Cancelling | PromptStatus::Cancelled
+        ) {
+            crate::git_observer::CompletedTurnSettlementStatus::Cancelled
+        } else if provider_termination.is_some() || failure.is_some() {
+            crate::git_observer::CompletedTurnSettlementStatus::Failed
+        } else {
+            crate::git_observer::CompletedTurnSettlementStatus::Completed
+        };
+        self.app
+            .operational_history_store()
+            .record_prompt_settlement(
+                self.app.history_archive_enabled(),
+                session_id,
+                agent_id,
+                prompt.id(),
+                Some(provider_run_id),
+                settled_at_ms,
+                settlement_status.as_str(),
+                failure.as_ref(),
+            );
+        self.app
+            .completed_git_turn_snapshot_store()
+            .record_prompt_settlement_with_termination(
+                session_id,
+                agent_id,
+                provider_run_id,
+                prompt,
+                settled_at_ms,
+                Some(prompt.created_at_ms()),
+                settlement_status,
+                provider_termination,
+                failure,
+            );
+    }
+
     fn project_remote_native_prompt_started(
         &mut self,
         session_id: &str,
@@ -2308,54 +2291,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
         }
         Ok(())
     }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Preserve explicit prompt identity and independent failure and termination evidence"
-)]
-fn record_projected_prompt_settlement_on(
-    app: &crate::app::DaemonApp,
-    session_id: &str,
-    agent_id: &str,
-    prompt: &PromptQueueItem,
-    provider_run_id: &str,
-    settled_at_ms: u64,
-    provider_termination: Option<crate::provider::ProviderRunTermination>,
-    failure: Option<crate::provider::TurnOutcome>,
-) {
-    let settlement_status = if matches!(
-        prompt.status(),
-        PromptStatus::Cancelling | PromptStatus::Cancelled
-    ) {
-        crate::git_observer::CompletedTurnSettlementStatus::Cancelled
-    } else if provider_termination.is_some() || failure.is_some() {
-        crate::git_observer::CompletedTurnSettlementStatus::Failed
-    } else {
-        crate::git_observer::CompletedTurnSettlementStatus::Completed
-    };
-    app.operational_history_store().record_prompt_settlement(
-        app.history_archive_enabled(),
-        session_id,
-        agent_id,
-        prompt.id(),
-        Some(provider_run_id),
-        settled_at_ms,
-        settlement_status.as_str(),
-        failure.as_ref(),
-    );
-    app.completed_git_turn_snapshot_store()
-        .record_prompt_settlement_with_termination(
-            session_id,
-            agent_id,
-            provider_run_id,
-            prompt,
-            settled_at_ms,
-            Some(prompt.created_at_ms()),
-            settlement_status,
-            provider_termination,
-            failure,
-        );
 }
 
 fn leased_provider_requires_explicit_completion(

@@ -3,8 +3,7 @@
 // The shell's actions an agent may run (UI plan part C, C0). Each one is the function the person's button calls: the dock tile's opener,
 // the panel's pin, a window's minimize. Names, inputs and effects are the kernel's `shell-ui-actions.json`; the kernel checked the input
 // against its schema before the call arrives, so a handler reads it as declared.
-import { desktopAppsResource, noAgentsPanelFilters, ownerViewResource, placeKey, roomAppsResource, type AgentRef, type AgentsPanelChoices, type AppWindowMode, type CollaborationLevel, type DesktopApp, type ExtensionKind, type Navigator, type AgentsPanelGroup, type KernelId, type OffloadPolicy, type OutlineKernel, type OutlineProject, type OutlineRoom, type OwnerViewStatus, type PendingKernelRemoval, type RoomApp, type RoomChange, type UsageLimitAction } from "@chariox/terminal-domain"
-import { visitorPermissions } from "@chariox/terminal-domain/workflows"
+import { desktopAppsResource, noAgentsPanelFilters, visitorPermissions, ownerViewResource, placeKey, roomAppsResource, type AgentRef, type AgentsPanelChoices, type AppWindowMode, type CollaborationLevel, type DesktopApp, type ExtensionKind, type Navigator, type AgentsPanelGroup, type KernelId, type OffloadPolicy, type OutlineKernel, type OutlineProject, type OutlineRoom, type OwnerViewStatus, type PendingKernelRemoval, type RoomApp, type RoomChange, type UsageLimitAction } from "@chariox/terminal-domain"
 // Imported from its own module, not the package index: only the UI surface's chunks load the hub.
 import { UiActionFailure } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
 import { archivedRoomsResource, restoreArchivedRoom, type ArchivedRoom } from "@chariox/terminal-domain/dist/room/archived-rooms.js"
@@ -65,7 +64,6 @@ export interface ShellUiContext {
   readonly focusWindow: (windowId: string) => void
   /** `keep` with an index places the tile there, as dropping a dragged tile does. */
   readonly dock: { readonly kept: readonly string[]; readonly hidden: boolean; readonly revealed: boolean; keep(id: string, index?: number): void; remove(id: string): void; toggleHidden(): void; show(visible: boolean): void }
-  readonly prompt?: { readonly hidden: boolean; readonly compact: boolean; setHidden(hidden: boolean): boolean | void | Promise<boolean> }
   readonly panel: {
     readonly open: boolean
     readonly pinned: boolean
@@ -646,23 +644,6 @@ export function runShellUiAction(context: ShellUiContext, action: string, input:
       if (context.dock.hidden !== hidden) context.dock.toggleHidden()
       return { hidden }
     }
-    case "prompt.hide": {
-      const hidden = input.hidden === true
-      if (!context.prompt) fail("shell_not_ready", "The prompt area is not ready yet")
-      if (context.prompt.compact) fail("unavailable_on_phone", "Hiding the prompt area applies only to desktop screens; widen the window to use it")
-      if (context.prompt.hidden === hidden) return { hidden }
-      const settle = (actual: boolean | void) => {
-        if (hidden && actual === false) {
-          fail("floating_prompt_unavailable", "The prompt bar could not be hidden: this part of the page did not load. It is still on the screen.")
-        }
-        return { hidden: typeof actual === "boolean" ? actual : context.prompt!.hidden }
-      }
-      const actual = context.prompt.setHidden(hidden)
-      if (actual && typeof (actual as Promise<boolean>).then === "function") {
-        return (actual as Promise<boolean>).then(settle)
-      }
-      return settle(actual as boolean | void)
-    }
     case "panel.open": {
       context.panel.setOpen(input.open === true)
       return { open: input.open === true }
@@ -1217,11 +1198,10 @@ export function runShellUiAction(context: ShellUiContext, action: string, input:
     }
     case "agent.sub_agents": return namedPaneCommand(context, input, { kind: "subAgents", ...(typeof input.open === "boolean" ? { open: input.open } : {}) })
     case "agent.wait_cancel": {
-      const all = input.all === true
       const wakeId = text(input, "wake_id"), taskId = text(input, "task_id"), startedAtMs = typeof input.started_at_ms === "number" ? input.started_at_ms : undefined
-      if (!all && !wakeId && (!taskId || startedAtMs === undefined)) fail("invalid_input", "Provide all: true, wake_id, or both task_id and started_at_ms")
+      if (!wakeId && (!taskId || startedAtMs === undefined)) fail("invalid_input", "Provide either wake_id, or both task_id and started_at_ms")
       const { kernel, entry } = roomNamed(context, text(input, "machine"), required(input, "room"))
-      return runAgentPaneCommand(context, roomWindow(context, kernel, entry), { kind: "cancelWait", ...(all ? { all: true } : wakeId ? { wakeId } : { taskId, startedAtMs }) })
+      return runAgentPaneCommand(context, roomWindow(context, kernel, entry), { kind: "cancelWait", ...(wakeId ? { wakeId } : { taskId, startedAtMs }) })
     }
     case "room.offer": return namedPaneCommand(context, input, { kind: "offer", action: required(input, "action") as "copy" | "dismiss", ...(text(input, "notice") ? { notice: text(input, "notice")! } : {}) })
     case "pane.disclosure": return namedPaneCommand(context, input, { kind: "disclosure", action: required(input, "action") as "expand" | "collapse" | "toggle", ...(text(input, "target") ? { target: text(input, "target")! } : {}) })
@@ -1298,7 +1278,6 @@ export function shellUiControl(action: string, input: Input, focusedWindowId: st
     case "dock.keep": case "dock.remove": case "dock.reorder": return app ? `dock:${app}` : null
     case "extensions.open_app": return app ? `app:${app.trim()}` : "dock:apps"
     case "dock.hide": case "dock.show": return "bar:toggle-dock"
-    case "prompt.hide": return input.hidden === true ? "prompt:hide" : "prompt:show"
     case "desk.switch": case "desk.add": case "desk.previous": case "desk.next": case "desk.overview": case "desk.remove": return "bar:desk-overview"
     case "bar.fixed": return "bar:toggle-topbar"
     case "headers.show": return "bar:toggle-headers"
@@ -1402,7 +1381,6 @@ export function controlElement(root: ParentNode, control: string): HTMLElement |
     return firstElement(root, [`.system-bar [data-action="${escaped}"]`, `.phone-bar [data-action="${escaped}"]`])
   }
   const selector = kind === "window" ? `[data-window-id="${escaped}"]:not([hidden])`
-    : kind === "prompt" ? (id === "hide" ? '[data-action="hide-prompt-bar"]' : id === "show" ? '[data-action="show-prompt-bar"]' : null)
     : kind === "toast" ? (id === "undo-room-delete" ? '[data-action="undo-room-delete"]' : id === "undo-delete" ? '[data-action="undo-delete"]' : ".toast")
     : kind === "phone" ? (Object.prototype.hasOwnProperty.call(PHONE_CONTROL_SELECTORS, id) ? PHONE_CONTROL_SELECTORS[id]! : null)
     : kind === "panel" ? (Object.prototype.hasOwnProperty.call(PANEL_CONTROL_SELECTORS, id) ? PANEL_CONTROL_SELECTORS[id]! : null)

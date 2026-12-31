@@ -516,19 +516,11 @@ impl OwnedInbox {
         let kernel_id = runtime_state.provider_login_kernel_id();
         let user = caller_user_id(caller);
         let show_relink = runtime_state.can_read_workflow_relink_notice(caller);
-        let mut sessions = runtime_state
+        let sessions = runtime_state
             .list_inbox_session_snapshots()
             .into_iter()
             .filter(|session| runtime_state.acts_for_room_owner(session, &user))
             .collect::<Vec<_>>();
-        // A decision an agent holds is that agent's to do. The person's Inbox takes it when it
-        // reaches them, or while the panel its card stands in is hidden.
-        let held = runtime_state.cards_left_to_agents(sessions.iter());
-        for session in &mut sessions {
-            for id in &held {
-                session.remove_active_interaction(id);
-            }
-        }
         let kernel_wide = runtime_state.open_kernel_wide_inbox_interactions(&user);
         let room_owners = sessions
             .iter()

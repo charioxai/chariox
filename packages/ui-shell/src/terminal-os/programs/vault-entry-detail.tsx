@@ -10,7 +10,6 @@ import { Overlay } from "../overlay.js"
 import { Icon } from "../icon.js"
 import { SecretKeyInput } from "../secret-key-input.js"
 import { VaultUseEdit } from "./vault-use-edit.js"
-import { vaultUseDisplay } from "./vault-use-display.js"
 
 const activityColumns: readonly DataTableColumn<VaultActivity>[] = [
   { key: "at", label: "Time", width: "38%", numeric: true, sort: { value: event => event.at, defaultDirection: "descending" } },
@@ -37,7 +36,6 @@ export const VaultEntryDetail = memo(function VaultEntryDetail({ entry, model, k
   const open = useContext(DetailOpen)
   useEffect(() => { if (!open) reveal.release() }, [open])
   const fieldId = useId()
-  const usernameFieldId = useId()
   const field = useRef<HTMLInputElement>(null)
   const context = kernel.projects?.flatMap(project => project.rooms.map(room => ({ project, ...room }))).find(room => room.room.id === entry.roomId)
   const creator = context?.agents.find(agent => agent.id === entry.creator)?.name ?? entry.creator
@@ -68,26 +66,19 @@ export const VaultEntryDetail = memo(function VaultEntryDetail({ entry, model, k
     setDeleting(false)
     if (!outcome.ok) setNotice(outcome.message)
   }
-  const use = vaultUseDisplay(entry)
   return <div className="vault-entry-detail" data-vault-detail>
     <h2>{entry.name}</h2>
-    <dl><div><dt>Kind</dt><dd>{entry.kind === "Generated password" ? "Password" : entry.kind}{entry.editableUse && !changingUse ? <> <button type="button" className="button-inverted vault-change-use" data-vault-change-use disabled={busy || !connected} onClick={() => { reveal.release(); setChangingUse(true); setEditing(false); setNotice(null) }}>Change</button></> : null}</dd></div><div><dt>Use</dt><dd><span className="vault-use-value" data-vault-use-value title={use.title}>{use.text}</span></dd></div>{entry.paymentCard ? <><div><dt>Card</dt><dd>{[`${entry.paymentCard.brand ? `${entry.paymentCard.brand} ` : ""}ending ${entry.paymentCard.last4}`, `${String(entry.paymentCard.expiryMonth).padStart(2, "0")}/${String(entry.paymentCard.expiryYear % 100).padStart(2, "0")}`, ...(entry.paymentCard.name ? [entry.paymentCard.name] : [])].join(" · ")}</dd></div></> : null}{!entry.ownerCreated ? <div><dt>Used by agents as</dt><dd>{entry.uses.join(", ") || "—"}</dd></div> : null}<div><dt>Created by</dt><dd>{[creator ?? "Owner", entry.provider].filter(Boolean).join(" · ")}</dd></div>{entry.roomId ? <div><dt>Project / Room</dt><dd>{context ? `${context.project.name} / ${context.room.title}` : entry.roomId}</dd></div> : null}{entry.createdAt !== null ? <div><dt>Created</dt><dd>{dateAndClockTime(entry.createdAt)}</dd></div> : null}{entry.updatedAt !== null && entry.updatedAt !== entry.createdAt ? <div><dt>Updated</dt><dd>{dateAndClockTime(entry.updatedAt)}</dd></div> : null}</dl>
+    <dl><div><dt>Kind</dt><dd>{entry.kind === "Generated password" ? "Password" : entry.kind}{entry.editableUse && !changingUse ? <> <button type="button" className="button-inverted vault-change-use" data-vault-change-use disabled={busy || !connected} onClick={() => { reveal.release(); setChangingUse(true); setEditing(false); setNotice(null) }}>Change</button></> : null}</dd></div><div><dt>Use</dt><dd>{entry.usage ?? (entry.hosts.join(", ") || "—")}</dd></div>{entry.paymentCard ? <><div><dt>Card</dt><dd>{[`${entry.paymentCard.brand ? `${entry.paymentCard.brand} ` : ""}ending ${entry.paymentCard.last4}`, `${String(entry.paymentCard.expiryMonth).padStart(2, "0")}/${String(entry.paymentCard.expiryYear % 100).padStart(2, "0")}`, ...(entry.paymentCard.name ? [entry.paymentCard.name] : [])].join(" · ")}</dd></div></> : null}{!entry.ownerCreated ? <div><dt>Used by agents as</dt><dd>{entry.uses.join(", ") || "—"}</dd></div> : null}<div><dt>Created by</dt><dd>{[creator ?? "Owner", entry.provider].filter(Boolean).join(" · ")}</dd></div>{entry.roomId ? <div><dt>Project / Room</dt><dd>{context ? `${context.project.name} / ${context.room.title}` : entry.roomId}</dd></div> : null}{entry.createdAt !== null ? <div><dt>Created</dt><dd>{dateAndClockTime(entry.createdAt)}</dd></div> : null}{entry.updatedAt !== null && entry.updatedAt !== entry.createdAt ? <div><dt>Updated</dt><dd>{dateAndClockTime(entry.updatedAt)}</dd></div> : null}</dl>
     {changingUse ? <VaultUseEdit entry={entry} busy={busy} connected={connected} save={changeUse} cancel={() => setChangingUse(false)} /> : null}
-    {(entry.vaultKey || entry.ownerCreated) && !entry.paymentCard && !entry.wifiSsid ? <>
-      {reveal.visible && reveal.hasUsername && !editing ? <div className="vault-secret-line" data-vault-username-row>
-        <label htmlFor={usernameFieldId}>Username</label>
-        <div className="vault-value-field"><input ref={reveal.usernameField} id={usernameFieldId} className="ui-input" data-vault-saved-username type="text" aria-label="Saved username" readOnly autoComplete="off" /></div>
-        <button type="button" className="button-inverted" data-vault-copy-username aria-label="Copy saved username" disabled={busy || !connected} onClick={reveal.copyUsername}>{reveal.copiedUsername ? "Copied" : "Copy"}</button>
-      </div> : null}
-      <form className="vault-secret-line" data-vault-replace-form data-vault-editing={editing ? "true" : undefined} onSubmit={event => void replace(event)}>
-      <label htmlFor={fieldId}>{reveal.visible && reveal.hasUsername && !editing ? "Password" : "Saved value"}</label>
+    {(entry.vaultKey || entry.ownerCreated) && !entry.paymentCard && !entry.wifiSsid ? <form className="vault-secret-line" data-vault-replace-form data-vault-editing={editing ? "true" : undefined} onSubmit={event => void replace(event)}>
+      <label htmlFor={fieldId}>Saved value</label>
       <div className="vault-value-field">{editing ? <SecretKeyInput inputRef={field} id={fieldId} ariaLabel="Replacement value" autoComplete="new-password" required autoFocus disabled={busy || !connected} stripLineBreaks={entry.kind === "API key"} dataAttributes={{ "data-vault-replacement": "" }} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); cancelReplace() } }} /> : <input ref={reveal.field} id={fieldId} className="ui-input" data-vault-saved-value type={reveal.visible ? "text" : "password"} aria-label="Saved value" readOnly autoComplete="off" placeholder="••••••••••••••••" />}</div>
       <button type="button" className="window-action vault-reveal" data-vault-reveal aria-label={reveal.visible ? "Hide saved value" : "Show saved value"} aria-pressed={reveal.visible} data-tooltip={reveal.visible ? "Hide" : "Show"} disabled={busy || !connected || editing} onClick={reveal.toggle}><Icon name={reveal.visible ? "eye" : "eye-closed"} /></button>
       <button type="button" className="button-inverted" data-vault-copy aria-label="Copy saved value" disabled={busy || !connected || editing} onClick={reveal.copy}>{reveal.copied ? "Copied" : "Copy"}</button>
       <button type="button" className="button-inverted" data-vault-activity disabled={busy || !connected || editing} onClick={() => setShowingActivity(true)}>Activity</button>
       {editing ? <><button type="submit" className="button-inverted" disabled={busy || !connected}>Save</button><button type="button" className="button-secondary" data-vault-replace-cancel disabled={busy} onClick={cancelReplace}>Cancel</button></> : <button type="button" className="button-inverted" data-vault-replace disabled={busy || !connected} onClick={() => { reveal.release(); setEditing(true); setNotice(null) }}>Replace</button>}
     <button type="button" className="button-danger" data-vault-delete disabled={busy || !connected} onClick={() => { reveal.release(); setDeleting(true); setNotice(null) }}>Delete</button>
-    </form></> : <div className="vault-entry-actions"><button type="button" className="button-inverted" data-vault-activity disabled={busy || !connected} onClick={() => setShowingActivity(true)}>Activity</button><button type="button" className="button-danger" data-vault-delete disabled={busy || !connected} onClick={() => setDeleting(true)}>Delete</button></div>}
+    </form> : <div className="vault-entry-actions"><button type="button" className="button-inverted" data-vault-activity disabled={busy || !connected} onClick={() => setShowingActivity(true)}>Activity</button><button type="button" className="button-danger" data-vault-delete disabled={busy || !connected} onClick={() => setDeleting(true)}>Delete</button></div>}
     {notice || reveal.notice ? <p className="vault-action-notice" role="alert">{notice ?? reveal.notice}</p> : null}
     {reveal.retry ? <div className="vault-entry-actions"><button type="button" className="button-inverted" data-vault-reveal-retry disabled={busy || !connected || editing} onClick={reveal.retry.again}>Try again</button></div> : null}
     {showingActivity ? <Overlay label={`${entry.name} Activity`} className="app-popup work-editor-popup vault-activity-popup" layer="app-popup-layer" onClose={() => setShowingActivity(false)}><div className="app-popup-body" data-vault-value-activity><DataTable columns={activityColumns} rows={events} inventory={false} compact renderRow={(event, index) => <tr key={`${event.at}:${index}`}><td data-numeric="true">{dateAndClockTime(event.at)}</td><td>{event.event}</td></tr>} /></div></Overlay> : null}

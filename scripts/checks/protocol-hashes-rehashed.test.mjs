@@ -77,22 +77,3 @@ test('row 2025: an unnamed protocol_shapes test file is refused, including comme
   assert.match(redirected.text, /protocol_shapes\/orphan\.rs:1: protocol shape test file is not declared/)
   r.dispose()
 })
-
-test('row 2622: a stale or missing client-wire manifest is red and names both numbers and the renewal command', () => {
-  const manifest = 'apps/kernel/tests/client-wire/manifest.json'
-  const r = makeRepo({
-    ...files(1124, 486, { local: 1124, relayPeer: 486 }),
-    'apps/kernel/tests/client_wire.rs': '// test\n',
-    [manifest]: JSON.stringify({ local_protocol: 1117 }) + '\n',
-  })
-  const stale = r.run(check.name)
-  assert.equal(stale.status, 1)
-  assert.match(
-    stale.text,
-    /apps\/kernel\/tests\/client-wire\/manifest\.json:1: apps\/kernel\/tests\/client-wire\/manifest\.json records local_protocol 1117, but the code is at 1124; renew it with: CHARIOX_UPDATE_CLIENT_WIRE=1 cargo test --locked -p chariox-kernel --test client_wire/,
-  )
-
-  r.write(manifest, JSON.stringify({ local_protocol: 1124 }) + '\n')
-  assert.equal(r.run(check.name).status, 0)
-  r.dispose()
-})

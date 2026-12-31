@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { bannerContent, emptyBannerQueueState, reconcileBannerQueue } from "./notification-banner-state.js"
+import { bannerContent } from "./notification-banner-state.js"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 
 test("row 1079: machine card on kernel-access board names Chariox and not an external agent", () => {
@@ -163,23 +163,4 @@ test("row 2576: app_install notification uses Store display name (Sheets) instea
   assert.equal(content.originLabel, "Sheets · box-1")
   assert.equal(content.title, "Install Sheets?")
   assert.doesNotMatch(`${content.senderLabel} ${content.title}`, /Univer/i)
-})
-
-test("row 3113: a question that leaves the Inbox and returns raises one banner", () => {
-  const entry = {
-    key: "k1:held-question",
-    kernel: { id: "k1", name: "Laptop" },
-    card: {
-      kind: "needs_you",
-      id: "held-question",
-      roomId: "room-1",
-      snoozedUntilMs: null,
-      origin: { kind: "room_agent", label: "Helper", appId: null, appName: null, agentId: "a2", agentName: "Helper", roomTitle: "Try", itemTarget: null },
-      interaction: { id: "held-question", kind: "decision", title: "Which colour?", message: "Blue or green?", askerName: "Helper", requestedAtMs: 1_700_000_000_000, choices: [] },
-    },
-  } as unknown as InboxEntry
-  const options = { doNotDisturb: false }, loaded = new Set(["k1"])
-  let state = reconcileBannerQueue(emptyBannerQueueState(), [], loaded, options)
-  const queues = [[entry], [], [entry]].map(entries => (state = reconcileBannerQueue(state, entries, loaded, options)).queue)
-  assert.deepEqual(queues, [[entry.key], [], []], "hidden, shown again, hidden again")
 })

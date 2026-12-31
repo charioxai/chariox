@@ -3,15 +3,9 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 
-use crate::error::DaemonError;
-use crate::provider::prompt_attachments::{
-    format_file_attachment_reference, is_picture_attachment, resolve_local_attachment_path,
-    InlineTextBudget,
-};
 use crate::session::PromptAttachment;
 
-const CLAUDE_ATTACHMENT_HEADER: &str =
-    "The user included prompt attachments. Treat them as part of the current user request.";
+use super::CLAUDE_ATTACHMENT_CONTEXT_BYTES;
 
 pub fn join_claude_context(parts: impl IntoIterator<Item = String>) -> String {
     parts
@@ -22,84 +16,60 @@ pub fn join_claude_context(parts: impl IntoIterator<Item = String>) -> String {
         .join("\n\n")
 }
 
-/// Formats Claude native/headless prompt attachments, inlining only whole UTF-8 textual files
-/// that fit inside `max_section_bytes` (after the header and every path-only reference line) and
-/// the shared 64 KB budget. Any file that does not fit stays a path-only reference.
 pub fn format_claude_attachment_context(
     attachments: &[PromptAttachment],
     context_file: &str,
-    attachment_root: Option<&Path>,
-    max_section_bytes: usize,
 ) -> String {
-    format_claude_attachment_context_scrubbed(
-        attachments,
-        context_file,
-        attachment_root,
-        max_section_bytes,
-        &Ok,
+    if attachments.is_empty() {
+        return String::new();
+    }
+    let blocks = attachments
+        .iter()
+        .enumerate()
+        .map(|(index, attachment)| format_claude_attachment_block(attachment, index, context_file))
+        .collect::<Vec<_>>();
+    join_claude_context(
+        std::iter::once(
+            "The user included prompt attachments. Treat them as part of the current user request."
+                .to_string(),
+        )
+        .chain(blocks),
     )
-    .expect("infallible attachment formatter")
 }
 
-/// Like [`format_claude_attachment_context`], scrubbing each reference and candidate file body
-/// before measuring whether the whole file fits within `max_section_bytes`.
-pub(crate) fn format_claude_attachment_context_scrubbed(
-    attachments: &[PromptAttachment],
+fn format_claude_attachment_block(
+    attachment: &PromptAttachment,
+    index: usize,
     context_file: &str,
-    attachment_root: Option<&Path>,
-    max_section_bytes: usize,
-    scrub: &dyn Fn(String) -> Result<String, DaemonError>,
-) -> Result<String, DaemonError> {
-    if attachments.is_empty() {
-        return Ok(String::new());
+) -> String {
+    let display_name = attachment
+        .filename()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("attachment-{}", index + 1));
+    let attachment_path = materialize_claude_attachment_path(attachment, index, context_file);
+    let mut pieces = vec![
+        format!("Attachment {}: {display_name}", index + 1),
+        format!("MIME: {}", attachment.mime()),
+    ];
+    if let Some(path) = attachment_path.as_ref() {
+        pieces.push(format!("Path: {}", path.display()));
     }
-    let mut prepared = Vec::with_capacity(attachments.len());
-    for (index, attachment) in attachments.iter().enumerate() {
-        let resolved = match materialize_claude_attachment_path(attachment, index, context_file) {
-            Some(path) => PromptAttachment::new(
-                format!("file://{}", path.display()),
-                attachment.mime().to_string(),
-                attachment.filename().map(str::to_string),
-            ),
-            None => attachment.clone(),
-        };
-        let reference = scrub(format_file_attachment_reference(&resolved))?;
-        prepared.push((attachment, reference));
+    if let Some(text) = read_claude_text_attachment(attachment, attachment_path.as_deref()) {
+        pieces.extend(["".to_string(), "Content:".to_string(), "```".to_string()]);
+        pieces.push(text);
+        pieces.push("```".to_string());
+    } else if attachment_path.is_some() {
+        pieces.extend([
+            "".to_string(),
+            "The attachment is available on disk at the path above.".to_string(),
+        ]);
+    } else {
+        pieces.extend([
+            "".to_string(),
+            "The attachment content is not available to the Claude native bridge.".to_string(),
+        ]);
     }
-    let path_only_bytes = CLAUDE_ATTACHMENT_HEADER.len().saturating_add(
-        prepared
-            .iter()
-            .map(|(_, reference)| 2usize.saturating_add(reference.trim().len()))
-            .fold(0usize, usize::saturating_add),
-    );
-    let mut raw_budget = InlineTextBudget::new(attachment_root);
-    let mut remaining_section = max_section_bytes.saturating_sub(path_only_bytes);
-    let mut blocks = Vec::with_capacity(prepared.len());
-    for (attachment, reference) in prepared {
-        let mut probe = raw_budget.clone();
-        let inlined = if remaining_section >= 2 {
-            match probe.take_text(attachment) {
-                Some(raw) => {
-                    let clean = scrub(raw)?;
-                    (clean.len().saturating_add(2) <= remaining_section).then_some(clean)
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
-        match inlined {
-            Some(clean) => {
-                raw_budget = probe;
-                remaining_section = remaining_section.saturating_sub(clean.len().saturating_add(2));
-                blocks.push(format!("{reference}\n\n{clean}"));
-            }
-            None => blocks.push(reference),
-        }
-    }
-    Ok(join_claude_context(
-        std::iter::once(CLAUDE_ATTACHMENT_HEADER.to_string()).chain(blocks),
-    ))
+    pieces.join("\n")
 }
 
 pub fn format_claude_native_attachment_prompt_suffix(
@@ -109,7 +79,7 @@ pub fn format_claude_native_attachment_prompt_suffix(
     attachments
         .iter()
         .enumerate()
-        .filter(|(_, attachment)| is_picture_attachment(attachment))
+        .filter(|(_, attachment)| !attachment_is_textual(attachment.mime()))
         .filter_map(|(index, attachment)| {
             materialize_claude_attachment_path(attachment, index, context_file)
         })
@@ -139,7 +109,49 @@ fn materialize_claude_attachment_path(
 }
 
 fn local_attachment_path(url: &str) -> Option<PathBuf> {
-    resolve_local_attachment_path(url).map(PathBuf::from)
+    let path = url
+        .strip_prefix("file://localhost")
+        .or_else(|| url.strip_prefix("file://"))?;
+    if path.starts_with('/') {
+        Some(PathBuf::from(path))
+    } else {
+        None
+    }
+}
+
+fn read_claude_text_attachment(
+    attachment: &PromptAttachment,
+    attachment_path: Option<&Path>,
+) -> Option<String> {
+    if !attachment_is_textual(attachment.mime()) {
+        return None;
+    }
+    let bytes = if let Some(contents_base64) = attachment.contents_base64() {
+        base64::engine::general_purpose::STANDARD
+            .decode(contents_base64)
+            .ok()?
+    } else {
+        fs::read(attachment_path?).ok()?
+    };
+    if bytes.len() > CLAUDE_ATTACHMENT_CONTEXT_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn attachment_is_textual(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/javascript"
+                | "application/typescript"
+                | "application/xml"
+                | "application/yaml"
+                | "application/x-yaml"
+        )
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
 }
 
 fn claude_attachment_mention(path: &Path) -> String {

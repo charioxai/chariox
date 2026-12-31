@@ -70,7 +70,7 @@ test('row 1414: password capture records trusted origin metadata only, never lea
   assert.equal(dialog.origin, 'https://accounts.example.com:8443');
   assert.equal(dialog.document_id, 'doc-login');
   assert.equal(dialog.message, 'Save password for alice@example.com on accounts.example.com:8443 to Vault?');
-  assert.equal(dialog.default_prompt, 'accounts.example.com:8443');
+  assert.equal(dialog.default_prompt, 'accounts.example.com:8443 (alice@example.com)');
   assert.equal(JSON.stringify(pendingBeforeNav).includes(secret), false);
 
   // Simulate post-login navigation: execution contexts clear and document_id advances.
@@ -295,62 +295,5 @@ test('row 1414: passwords containing a middle dot or bullet character are accept
   const pending = owner.dialogDefaults.pending();
   assert.equal(pending.length, 1);
   assert.equal(capture.peek(pending[0].dialog_id, 't-1')?.password, dotPassword);
-  capture.clear();
-});
-
-test('row 2989: stored username is untruncated up to 512 chars, survives short password substring, and default_prompt stays site-only', () => {
-  const owner = makeOwner({ documentId: 'doc-long-user' });
-  const capture = new BrowserPasswordCapture(owner);
-  registerContext(capture, { origin: 'https://example.com' });
-
-  // 170-char username: default_prompt must remain strictly site-only (no clipped username prefix).
-  const user170 = `${'u'.repeat(158)}@example.com`;
-  assert.equal(user170.length, 170);
-  capture.observe({
-    method: 'Runtime.bindingCalled',
-    sessionId: 's-1',
-    params: {
-      name: passwordCaptureBinding,
-      executionContextId: 7,
-      payload: JSON.stringify({ username: user170, password: 'DemoPass!170' }),
-    },
-  });
-  let pending = owner.dialogDefaults.pending();
-  assert.equal(pending.length, 1);
-  assert.equal(pending[0].default_prompt, 'example.com');
-  assert.equal(capture.peek(pending[0].dialog_id, 't-1')?.username, user170);
-
-  // >200-char username (260 chars): stored username must not truncate at 200.
-  const user260 = `${'a'.repeat(248)}@example.com`;
-  assert.equal(user260.length, 260);
-  capture.observe({
-    method: 'Runtime.bindingCalled',
-    sessionId: 's-1',
-    params: {
-      name: passwordCaptureBinding,
-      executionContextId: 7,
-      payload: JSON.stringify({ username: user260, password: 'DemoPass!260' }),
-    },
-  });
-  pending = owner.dialogDefaults.pending();
-  assert.equal(pending[0].default_prompt, 'example.com');
-  assert.equal(capture.peek(pending[0].dialog_id, 't-1')?.username, user260);
-
-  // Short password ("ex") contained in username ("alex@example.com"): stored username is preserved
-  // while display message hides the username so password bytes never appear in public dialog state.
-  capture.observe({
-    method: 'Runtime.bindingCalled',
-    sessionId: 's-1',
-    params: {
-      name: passwordCaptureBinding,
-      executionContextId: 7,
-      payload: JSON.stringify({ username: 'alex@example.com', password: 'ex' }),
-    },
-  });
-  pending = owner.dialogDefaults.pending();
-  assert.equal(pending[0].default_prompt, 'example.com');
-  assert.equal(pending[0].message, 'Save password for example.com to Vault?');
-  assert.equal(capture.peek(pending[0].dialog_id, 't-1')?.username, 'alex@example.com');
-  assert.equal(capture.peek(pending[0].dialog_id, 't-1')?.password, 'ex');
   capture.clear();
 });

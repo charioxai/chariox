@@ -127,7 +127,7 @@ pub(crate) async fn projected_room_list_snapshot(
     super::room_list_sessions::recent_snapshot(snapshot)
 }
 
-pub(crate) async fn projected_room_list_full_snapshot(
+async fn projected_room_list_full_snapshot(
     runtime_state: &KernelRuntimeState,
     session_projection: &SessionStateProjectionStore,
     room_list_session_summaries: &RoomListSessionSummaryProjectionStore,
@@ -184,9 +184,7 @@ pub(crate) async fn projected_room_list_full_snapshot(
             .extend(agent_ids);
     }
     let runtime_sessions = runtime_sessions.unwrap_or_else(|| Arc::from([]));
-    let caller = RoomListCaller::new(caller_user_id, &config_projection).holding(
-        runtime_state.cards_left_to_agents(runtime_sessions.iter().map(|session| session.as_ref())),
-    );
+    let caller = RoomListCaller::new(caller_user_id, &config_projection);
     let mut snapshot = build_room_list_snapshot_from_cached_shared(
         runtime_sessions.as_ref(),
         session_revision,
@@ -258,15 +256,11 @@ pub(crate) async fn projected_room_list_full_snapshot(
             message: error.to_string(),
         })?;
     // Row 1134: the owner's assistants; their threads' Rooms are hidden, so never in `sessions`.
-    let (assistants, assistant_default_cleared_at_ms) =
-        if runtime_state.is_gateway_owner(caller_user_id) {
-            (
-                runtime_state.list_assistants(caller_user_id),
-                runtime_state.assistant_default_cleared_at_ms(caller_user_id)?,
-            )
-        } else {
-            (Vec::new(), None)
-        };
+    let assistants = if runtime_state.is_gateway_owner(caller_user_id) {
+        runtime_state.list_assistants(caller_user_id)
+    } else {
+        Vec::new()
+    };
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(snapshot.structural_version.as_bytes());
@@ -277,9 +271,6 @@ pub(crate) async fn projected_room_list_full_snapshot(
             message: error.to_string(),
         }
     })?);
-    if let Some(cleared_at_ms) = assistant_default_cleared_at_ms {
-        hasher.update(cleared_at_ms.to_le_bytes());
-    }
     hasher.update(serde_json::to_vec(&git_credentials).map_err(|error| {
         DaemonError::LocalTransport {
             operation: "project Room list Git credentials",
@@ -295,7 +286,6 @@ pub(crate) async fn projected_room_list_full_snapshot(
     snapshot.provider_accounts = accounts;
     snapshot.git_credentials = git_credentials;
     snapshot.assistants = assistants;
-    snapshot.assistant_default_cleared_at_ms = assistant_default_cleared_at_ms;
     Ok(snapshot)
 }
 

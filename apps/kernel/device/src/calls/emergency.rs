@@ -5,11 +5,117 @@
 //!
 //! An agent never dials an emergency number; the person's own call to one is never blocked. The SIM of the
 //! OnePlus 6 lists no emergency numbers (design 1029, B0 A6), so the kernel keeps its own list and adds the SIM's.
-//! The implementation lives in [`crate::phone_number`] so calls and texts share one rule.
 
-pub use crate::phone_number::{
-    emergency_dial_number, is_emergency_number, normalize_dial_number, BUILT_IN_EMERGENCY_NUMBERS,
-};
+/// Numbers that reach emergency services in the regions Chariox phones are used in.
+pub const BUILT_IN_EMERGENCY_NUMBERS: [&str; 5] = ["112", "110", "911", "999", "000"];
+
+const MAX_DIAL_CHARS: usize = 32;
+
+/// The number to dial as the modem gets it: digits with an optional leading `+`, and `*`/`#` for service codes.
+/// Spaces, dashes, dots and parentheses are dropped.
+pub fn normalize_dial_number(raw: &str) -> Result<String, String> {
+    let mut dial = String::with_capacity(raw.len());
+    for (index, ch) in raw.trim().chars().enumerate() {
+        match ch {
+            ' ' | '-' | '.' | '(' | ')' => {}
+            '+' if index == 0 => dial.push(ch),
+            '0'..='9' | '*' | '#' => dial.push(ch),
+            _ => return Err("a number may only contain digits, a leading +, * and #".to_string()),
+        }
+    }
+    let digits = dial.chars().filter(char::is_ascii_digit).count();
+    if digits == 0 {
+        return Err("a number needs at least one digit".to_string());
+    }
+    if dial.len() > MAX_DIAL_CHARS {
+        return Err(format!("a number has at most {MAX_DIAL_CHARS} characters"));
+    }
+    Ok(dial)
+}
+
+fn listed_match(candidate: &str, sim_numbers: &[String]) -> Option<String> {
+    if let Some(&built_in) = BUILT_IN_EMERGENCY_NUMBERS
+        .iter()
+        .find(|&&listed| listed == candidate)
+    {
+        return Some(built_in.to_string());
+    }
+    sim_numbers.iter().find_map(|listed| {
+        let normalized = normalize_dial_number(listed)
+            .map(|n| n.trim_start_matches('+').to_string())
+            .unwrap_or_else(|_| listed.trim().trim_start_matches('+').to_string());
+        (normalized == candidate).then_some(normalized)
+    })
+}
+
+/// Returns the single ITU-T E.164 country calling code length (1, 2, or 3 digits) for `body`
+/// (digits after `+` or `00`). Splitting at exactly one length prevents a 2-digit country code
+/// such as `+49` from being split as `+4` + `911` or `+495` + `110`.
+fn itu_country_calling_code_len(body: &str) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let first = *bytes.first()?;
+    if !matches!(first, b'1'..=b'9') {
+        return None;
+    }
+    if matches!(first, b'1' | b'7') {
+        return Some(1);
+    }
+    let second = *bytes.get(1)?;
+    if !second.is_ascii_digit() {
+        return None;
+    }
+    let cc2 = (first - b'0') * 10 + (second - b'0');
+    let is_two_digit = matches!(
+        cc2,
+        20 | 27
+            | 30..=34
+            | 36
+            | 39
+            | 40
+            | 41
+            | 43..=49
+            | 51..=58
+            | 60..=66
+            | 81
+            | 82
+            | 84
+            | 86
+            | 90..=95
+            | 98
+    );
+    if is_two_digit {
+        return Some(2);
+    }
+    let third = *bytes.get(2)?;
+    third.is_ascii_digit().then_some(3)
+}
+
+/// If `number` (normalized or raw, including spaces/dashes or an international country prefix
+/// like `+358112` or `00358112`) is an emergency number (built in or listed by the SIM),
+/// returns the short listed form the modem accepts without network registration
+/// (e.g. `"112"` for `"+358 112"`, `"5550198"` for `"00358 555-0198"`).
+pub fn emergency_dial_number(number: &str, sim_numbers: &[String]) -> Option<String> {
+    let normalized = normalize_dial_number(number).unwrap_or_else(|_| number.trim().to_string());
+    let plain = normalized.trim_start_matches('+');
+    if let Some(listed) = listed_match(plain, sim_numbers) {
+        return Some(listed);
+    }
+    let body = normalized
+        .strip_prefix('+')
+        .or_else(|| normalized.strip_prefix("00"))?;
+    let cc_len = itu_country_calling_code_len(body)?;
+    let rest = body.get(cc_len..)?;
+    if rest.is_empty() {
+        return None;
+    }
+    listed_match(rest, sim_numbers)
+}
+
+/// Whether `number` (normalized or raw, including spaces/dashes or an international country prefix
+/// like `+358112` or `00358112`) is an emergency number, built in or listed by the SIM.
+pub fn is_emergency_number(number: &str, sim_numbers: &[String]) -> bool {
+    emergency_dial_number(number, sim_numbers).is_some()
+}
 
 #[cfg(test)]
 mod tests {

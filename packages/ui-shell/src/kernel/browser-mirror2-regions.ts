@@ -33,8 +33,6 @@ export type Mirror2RegionSurface = {
   readonly composited?:boolean
   /** Optional rebindable MediaStreamTrackGenerator writable factory for worker-direct video writes. */
   readonly sinkFactory?:()=>WritableStream<VideoFrame>
-  /** Optional full CSS slot size [width, height] so the decode worker pads cropped frames off the main thread. */
-  readonly sinkSlotSize?: readonly [number, number]
   /** Optional compositor backpressure hook for high-density pushed region streams. */
   readonly beforeAck?:()=>Promise<void>|void
   /** Row 1363: the hole through which a film below the page shows, in place of this surface. */
@@ -69,8 +67,7 @@ export const regionNeverBinds = (error: unknown): boolean =>
 export const tabVideoIsOff = (error: unknown): boolean => error instanceof Error && /\btab_video_h264_off\b/.test(error.message)
 const hostNeverBinds = (error: unknown): boolean =>
   error instanceof Error && /\bnative_worker_native_codec_incompatible\b/.test(error.message)
-const MAX_REGION_DISPLAYS = 6
-type Entry = { abort: AbortController; slot: Mirror2RegionSlot; sequence: number; surface?: Mirror2RegionSurface; display?: RegionDisplay; film?: Mirror2FilmBelow; geometry?: Mirror2RegionGeometry; done: Promise<void>; retryAt: number; retired: boolean; presented: boolean; attaching?: boolean; leaseToken?: object; releasing?: Promise<void> }
+type Entry = { abort: AbortController; slot: Mirror2RegionSlot; sequence: number; surface?: Mirror2RegionSurface; display?: RegionDisplay; film?: Mirror2FilmBelow; geometry?: Mirror2RegionGeometry; done: Promise<void>; retryAt: number; retired: boolean; presented: boolean }
 
 function geometry(binding: Mirror2RegionBinding | undefined, entry: Entry, tab: BrowserBinding): Mirror2RegionGeometry {
   const offset = binding?.region_offset, [width, height] = entry.slot.size
@@ -86,10 +83,6 @@ export class Mirror2RegionConsumer {
   private entries = new Map<Mirror2RegionSlot, Entry>()
   private backoff = new Map<string, { until: number; delay: number; at: number; stale?: boolean; fastStale?: boolean; sequence?: number; signature?: string }>()
   private retiring = new Set<Promise<void>>()
-  private retiringByKey = new Map<string, Set<Promise<void>>>()
-  // Strict 6-display cap: every in-flight, active, or retiring display holds its token until remote close completes.
-  private reservedDisplays = new Set<object>()
-  private capacityWaiters = new Set<() => void>()
   private lastSlots: readonly Mirror2RegionSlot[] = []
   private retryTimer?: ReturnType<typeof setTimeout>
   private retryAt = Infinity
@@ -100,7 +93,7 @@ export class Mirror2RegionConsumer {
   private displayless = false
   private displaylessDocuments = new Set<string>()
   private motion: Mirror2VideoMotion
-  constructor(private tab: BrowserBinding, private attach: (binding: BrowserBinding, canvas: HTMLCanvasElement, presented: (binding?: Mirror2RegionBinding, presentation?:Mirror2RegionPresentation) => void, sinkFactory?: () => WritableStream<VideoFrame>, beforeAck?: () => Promise<void> | void, sinkSlotSize?: readonly [number, number]) => Promise<RegionDisplay>, private failure: (error: unknown) => void = () => {}, videoMoves: (moving: boolean) => void = () => {}) { this.motion = new Mirror2VideoMotion(videoMoves) }
+  constructor(private tab: BrowserBinding, private attach: (binding: BrowserBinding, canvas: HTMLCanvasElement, presented: (binding?: Mirror2RegionBinding, presentation?:Mirror2RegionPresentation) => void, sinkFactory?: () => WritableStream<VideoFrame>, beforeAck?: () => Promise<void> | void) => Promise<RegionDisplay>, private failure: (error: unknown) => void = () => {}, videoMoves: (moving: boolean) => void = () => {}) { this.motion = new Mirror2VideoMotion(videoMoves) }
   private backoffKey(slot: Mirror2RegionSlot): string { return `${slot.document_id}:${slot.region_id}` }
   private documentBlocked(slot: Mirror2RegionSlot): boolean { return this.displaylessDocuments.has(slot.document_id) }
   private slotSignature(slot: Mirror2RegionSlot): string {
@@ -180,88 +173,32 @@ export class Mirror2RegionConsumer {
     this.scheduleRetry()
   }
   private current(entry: Entry): boolean { return !this.closed && !entry.retired && this.entries.get(entry.slot) === entry }
-  private notifyCapacity(): void {
-    if (!this.capacityWaiters.size) return
-    const waiters = [...this.capacityWaiters]
-    this.capacityWaiters.clear()
-    for (const wake of waiters) wake()
-  }
-  private releaseLeaseToken(entry: Entry): void {
-    if (!entry.leaseToken) return
-    const deleted = this.reservedDisplays.delete(entry.leaseToken)
-    entry.leaseToken = undefined
-    if (deleted) this.notifyCapacity()
-  }
-  private trackRetiring(key: string, task: Promise<void>): void {
-    this.retiring.add(task)
-    let bucket = this.retiringByKey.get(key)
-    if (!bucket) { bucket = new Set(); this.retiringByKey.set(key, bucket) }
-    bucket.add(task)
-    const cleanup = () => {
-      this.retiring.delete(task)
-      const current = this.retiringByKey.get(key)
-      if (current) {
-        current.delete(task)
-        if (current.size === 0) this.retiringByKey.delete(key)
-      }
-    }
-    void task.then(cleanup, cleanup)
-  }
-  private waitForDisplaySlot(signal: AbortSignal): Promise<void> {
-    if (this.reservedDisplays.size < MAX_REGION_DISPLAYS || signal.aborted) return Promise.resolve()
-    return new Promise<void>(resolve => {
-      const onFree = () => {
-        signal.removeEventListener('abort', onAbort)
-        resolve()
-      }
-      const onAbort = () => {
-        this.capacityWaiters.delete(onFree)
-        resolve()
-      }
-      this.capacityWaiters.add(onFree)
-      signal.addEventListener('abort', onAbort, { once: true })
-    })
-  }
   private async run(entry: Entry): Promise<void> {
     const slot = entry.slot
-    const key = this.backoffKey(slot)
-    let shouldRetry = false
+    let attaching = false, shouldRetry = false
     let releasing: Promise<void> | undefined
     try {
-      // Wait only for a prior teardown of this SAME region (preventing surface/unsubscribe races),
-      // or for a free display slot if active + retiring displays are already at the 6-display cap.
-      while (true) {
-        const sameKey = this.retiringByKey.get(key)
-        if (sameKey && sameKey.size > 0) {
-          await Promise.allSettled([...sameKey])
-          if (!this.current(entry)) return
-          continue
-        }
-        if (this.reservedDisplays.size >= MAX_REGION_DISPLAYS) {
-          await this.waitForDisplaySlot(entry.abort.signal)
-          if (!this.current(entry)) return
-          continue
-        }
-        break
+      // A replacement never races an older iframe/video surface teardown or pending unsubscribe.
+      while (this.retiring.size > 0) {
+        await Promise.allSettled([...this.retiring])
+        if (!this.current(entry)) return
       }
-      // Recheck per-region backoff after any wait so continuous resize supersessions coalesce cleanly.
-      const wait = this.backoff.get(key)
+      // Recheck per-region backoff after awaiting retiring teardowns so continuous resize
+      // supersessions coalesce onto the latest geometry instead of bypassing backoff.
+      const wait = this.backoff.get(this.backoffKey(slot))
       if (wait && performance.now() < wait.until) {
         entry.retryAt = wait.until
         entry.retired = true
         this.scheduleRetry()
         return
       }
-      const token = {}
-      entry.leaseToken = token
-      this.reservedDisplays.add(token)
       entry.surface = await slot.open(entry.abort.signal)
       if (!this.current(entry)) return
       // Refresh sequence from the still-current slot right before attach (apply() mutates
       // slot.sequence in place during teardown/open), then pin entry.sequence for validation.
       entry.sequence = slot.sequence
       const target = { kind: 'region' as const, mirror_subscription_id: slot.mirror_subscription_id, document_id: slot.document_id, sequence: entry.sequence, region_id: slot.region_id }
-      entry.attaching = true
+      attaching = true
       entry.display = await this.attach({ ...this.tab, device_scale_factor: slot.device_scale_factor, target }, entry.surface.canvas, (binding,presentation) => {
         if (!this.current(entry)) return
         entry.presented = true
@@ -270,8 +207,8 @@ export class Mirror2RegionConsumer {
         entry.surface!.present(entry.surface!.canvas, entry.geometry,presentation)
         if (slot.video) this.motion.frame(slot, entry.geometry)
         entry.film?.presented()
-      }, entry.surface.sinkFactory, slot.device_scale_factor > 1 ? entry.surface.beforeAck : undefined, entry.surface.sinkSlotSize)
-      entry.attaching = false
+      }, entry.surface.sinkFactory, slot.device_scale_factor > 1 ? entry.surface.beforeAck : undefined)
+      attaching = false
       if (!this.current(entry)) return
       entry.geometry = geometry(entry.display.region, entry, this.tab)
       const { hole } = entry.surface, { film } = entry.display
@@ -282,26 +219,24 @@ export class Mirror2RegionConsumer {
       }
       else return // supplementary adapters may drive presentation directly
     } catch (error) {
-      const wasAttaching = entry.attaching === true
-      entry.attaching = false
       const current = this.current(entry)
       const aborted = entry.abort.signal.aborted && error instanceof Error && error.name === 'AbortError'
       // A local surface mode switch (e.g. unclipped worker-direct <video> clipped by scroll) reopens immediately without refusal backoff.
       if (!aborted && current && isLocalSurfaceReopen(error)) {
         entry.retryAt = 0
-      } else if (!aborted && (current || (wasAttaching && !this.closed))) {
+      } else if (!aborted && (current || (attaching && !this.closed))) {
         if (current) this.failure(error)
         if (hostNeverBinds(error)) this.displayless = true
         else if (regionNeverBinds(error)) {
           this.displaylessDocuments.add(slot.document_id)
           if (this.displaylessDocuments.size > 64) this.displaylessDocuments.delete(this.displaylessDocuments.values().next().value!)
         }
-        const prev = this.backoff.get(key)
+        const key = this.backoffKey(slot), prev = this.backoff.get(key)
         const stale = isStaleDisplayReference(error)
         const signature = this.slotSignature(slot)
         const latest = this.lastSlots.find(s => this.backoffKey(s) === key)
         const latestMoved = Boolean(latest && (latest !== slot || latest.sequence > entry.sequence || this.slotSignature(latest) !== signature))
-        const liveRetired = !wasAttaching && (stale || isPushPumpStopped(error))
+        const liveRetired = !attaching && (stale || isPushPumpStopped(error))
         const fastStale = liveRetired || (stale && (latestMoved || prev?.fastStale === true))
         const delay = fastStale
           ? (prev ? Math.min(prev.delay * 2, 1000) : 60)
@@ -313,10 +248,9 @@ export class Mirror2RegionConsumer {
         if (current) { entry.retryAt = until; shouldRetry = !this.displayless }
       }
       entry.retired = true
-      releasing = this.release(entry, { skipRemote: !wasAttaching && isStaleDisplayReference(error) })
+      releasing = this.release(entry, { skipRemote: !attaching && isStaleDisplayReference(error) })
       this.scheduleRetry()
     } finally {
-      entry.attaching = false
       if (!this.current(entry)) await (releasing ?? this.release(entry))
       if (shouldRetry && !this.closed && !this.displayless && this.entries.get(slot) === entry) this.scheduleRetry()
     }
@@ -344,33 +278,21 @@ export class Mirror2RegionConsumer {
     const display = entry.display; entry.display = undefined; entry.geometry = undefined
     // Stop presenting immediately, including while unsubscribe is in flight.
     const surface = entry.surface; entry.surface = undefined
-    const prior = entry.releasing
-    if (!display && !surface) {
-      if (prior) return prior
-      if (!entry.attaching) this.releaseLeaseToken(entry)
-      return Promise.resolve()
-    }
-    let task!: Promise<void>
-    task = (async () => {
-      try {
-        try { surface?.close(preserveFrame && entry.presented) } catch { /* surface teardown errors never block display close */ }
-        // The film stays below the page until the hole has left the screen.
-        await film
-        await display?.close(skipRemote ? { skipRemote: true } : undefined).catch(() => {})
-        await prior
-      } finally {
-        if (entry.releasing === task) entry.releasing = undefined
-        if (!entry.attaching && !entry.display && !entry.surface && !entry.releasing) this.releaseLeaseToken(entry)
-      }
+    if (!display && !surface) return Promise.resolve()
+    const task = (async () => {
+      try { surface?.close(preserveFrame && entry.presented) } catch { /* surface teardown errors never block display close */ }
+      // The film stays below the page until the hole has left the screen.
+      await film
+      await display?.close(skipRemote ? { skipRemote: true } : undefined).catch(() => {})
     })()
-    entry.releasing = task
-    this.trackRetiring(this.backoffKey(entry.slot), task)
+    this.retiring.add(task)
+    void task.then(() => { this.retiring.delete(task) }, () => { this.retiring.delete(task) })
     return task
   }
   private retire(entry: Entry, preserveFrame = false): void {
     entry.retired = true; entry.abort.abort()
     const done = this.release(entry, { preserveFrame }).then(() => entry.done).catch(error => this.failure(error))
-    this.trackRetiring(this.backoffKey(entry.slot), done)
+    this.retiring.add(done); void done.then(() => this.retiring.delete(done))
   }
   async close(preserveFrame = false): Promise<void> {
     this.closed = true

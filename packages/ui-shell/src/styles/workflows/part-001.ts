@@ -12,4 +12,4 @@ var(--page);overflow: hidden;}
 .workflow-run-controls button {display: inline-flex;width: calc(var(--px)*30);height: calc(var(--px)*28);align-items: center;justify-content: center;padding: 0;cursor: var(--cursor-pointer);}
 .workflow-run-controls button svg {width: var(--ap-text);height: var(--ap-text);fill: none;stroke: currentColor;stroke-linecap: round;stroke-linejoin: round;stroke-width: 2;}
 .workflow-run-controls button:disabled,
-.workflow-run-endpoint-menu > summary[aria-disabled="true"] {opacity: 0.45;cursor: var(--cursor-default);}`
+.workflow-run-endpoint-menu > summary[aria-disabled="true"] {opacity: 0.45;cursor: not-allowed;}`

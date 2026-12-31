@@ -27,7 +27,6 @@ async function gatewayFixture(scratch) {
   const gateway = join(scratch, "agent-trigger-gateway")
   await mkdir(join(gateway, "agent-trigger-assets"), { recursive: true })
   await writeFile(join(gateway, "agent-trigger-main.mjs"), "export {}\n")
-  await writeFile(join(gateway, "workflow-publication-main.mjs"), "export {}\n")
   await writeFile(join(gateway, "agent-trigger-assets/viewer.js"), "export {}\n")
   return gateway
 }
@@ -95,7 +94,6 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
     assert.ok(manifest.files.some(entry => entry.path === `share/chariox/apps/${file}`), `${file} is in the signed bundle`)
   }
   assert.ok(manifest.files.some(entry => entry.path === "share/chariox/agent-trigger-gateway/agent-trigger-main.mjs"), "agent-trigger-main.mjs is in the signed bundle")
-  assert.ok(manifest.files.some(entry => entry.path === "share/chariox/agent-trigger-gateway/workflow-publication-main.mjs"), "workflow-publication-main.mjs is in the signed bundle")
   assert.ok(manifest.files.some(entry => entry.path === "share/chariox/agent-trigger-gateway/agent-trigger-assets/viewer.js"), "viewer.js is in the signed bundle")
 })
 

@@ -35,21 +35,6 @@ pub struct RequestCredentialSecretArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RequestCredentialSecretUsernameArgs {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub placeholder: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    /// What happens when the person submits the card: `sign_in` if the agent signs in right away,
-    /// `save` if it only stores the entry in the Vault. Defaults to `save` when omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<crate::session::RuntimeInteractionSignInAction>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestCredentialSecretPromptArgs {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,10 +47,6 @@ pub struct RequestCredentialSecretPromptArgs {
     pub max_length: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_sec: Option<u64>,
-    /// Row 2989: for a site browser sign-in card, ask the person for both username and password
-    /// on one card and store them encrypted together as a `site_login` Vault entry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub username: Option<RequestCredentialSecretUsernameArgs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,25 +91,9 @@ pub struct SendSecretToTerminalArgs {
     pub append_newline: bool,
 }
 
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BrowserCredentialField {
-    #[default]
-    Password,
-    Username,
-}
-
-impl BrowserCredentialField {
-    pub fn is_password(&self) -> bool {
-        matches!(self, Self::Password)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasteSecretToSliceArgs {
     pub credential_id: String,
-    #[serde(default, skip_serializing_if = "BrowserCredentialField::is_password")]
-    pub field: BrowserCredentialField,
     #[serde(default)]
     pub submit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -495,7 +460,7 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
     let canonical = vec![
         RuntimeToolSpec {
             name: LIST_CREDENTIAL_HANDLES_TOOL.to_string(),
-            description: "List Chariox Vault credential handles (id, name/description, allowed hosts and uses) available to this runtime. Values are never returned; use a handle id or unique name with chariox.kernel_browser_paste_secret, chariox.vault.fill_field, chariox.vault.use_env, chariox.vault.write_file or chariox.http_request_with_credential.".to_string(),
+            description: "List Chariox credential handles available to this runtime. Values are never returned; use a handle id with http_request_with_credential when a request needs a secret.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {},
@@ -519,22 +484,7 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                             "placeholder": {"type": "string"},
                             "min_length": {"type": "integer", "minimum": 1},
                             "max_length": {"type": "integer", "minimum": 1},
-                            "timeout_sec": {"type": "integer", "minimum": 1},
-                            "username": {
-                                "type": "object",
-                                "description": "Optional site sign-in username field (only valid for site browser entries). Both username and password are stored encrypted together in the Vault.",
-                                "properties": {
-                                    "label": {"type": "string", "minLength": 1, "maxLength": 80},
-                                    "placeholder": {"type": "string", "maxLength": 120},
-                                    "value": {"type": "string", "maxLength": 512},
-                                    "action": {
-                                        "type": "string",
-                                        "enum": ["save", "sign_in"],
-                                        "description": "Set to sign_in when the agent will sign in right away after the person submits; set to save (or omit) when only saving to the Vault."
-                                    }
-                                },
-                                "additionalProperties": false
-                            }
+                            "timeout_sec": {"type": "integer", "minimum": 1}
                         },
                         "additionalProperties": false
                     },
@@ -597,12 +547,6 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                 "required": ["credential_id"],
                 "properties": {
                     "credential_id": {"type": "string"},
-                    "field": {
-                        "type": "string",
-                        "enum": ["password", "username"],
-                        "default": "password",
-                        "description": "Which value of a site_login entry to fill: password (default) or username (into an observed text/email input only)."
-                    },
                     "submit": {"type": "boolean", "description": "Submit the native containing browser form after filling. Defaults to false. For a separate Next/Sign in button, use false and click the observed button instead."},
                     "expected_host": {"type": "string", "description": "Optional expected current browser host. The paste fails before secret resolution if the browser is on a different host."},
                     "expected_url": {"type": "string", "description": "Optional expected current browser URL prefix. The paste fails before secret resolution if the browser URL does not start with this value."},
@@ -762,7 +706,7 @@ fn credential_creation_schema() -> Value {
             "use_binding": {
                 "type":"object", "required":["target"], "additionalProperties":false,
                 "properties":{
-                    "value_kind":{"type":"string","enum":["secret","payment_card","site_login"],"default":"secret"},
+                    "value_kind":{"type":"string","enum":["secret","payment_card"],"default":"secret"},
                     "target":{"oneOf":[
                         {"type":"object","required":["kind","origin"],"additionalProperties":false,
                             "properties":{"kind":{"const":"site"},"origin":{"type":"string","description":"One canonical HTTPS origin (HTTP only on loopback)"}}},

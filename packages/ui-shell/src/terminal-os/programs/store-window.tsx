@@ -15,7 +15,6 @@ import type { UninstallAppTarget, WatchReinstall } from "../uninstall-app-confir
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { useStore } from "../use-store.js"
 import { ensureStoreStyles } from "./store-styles.js"
-import "../press-styles.js"
 
 ensureStoreStyles()
 
@@ -239,7 +238,7 @@ export const StoreWindow = memo(function StoreWindow({
           </div>
         ) : selectedAppId ? (
           detailLoading && !detail ? (
-            <div className="store-empty" data-deferred-loading="true"><p>Loading App details…</p></div>
+            <div className="store-empty"><p>Loading App details…</p></div>
           ) : detail ? (
             <div className="store-detail" data-store-detail={detail.appId}>
               <div className="store-detail-top">
@@ -362,7 +361,7 @@ export const StoreWindow = memo(function StoreWindow({
                 <p>{notConfigured}</p>
               </div>
             ) : loading && apps.length === 0 ? (
-              <div className="store-empty" data-deferred-loading="true"><p>Loading Store…</p></div>
+              <div className="store-empty"><p>Loading Store…</p></div>
             ) : visibleApps.length === 0 ? (
               <div className="store-empty" data-store-empty>
                 <p>{filter === "installed" ? `No Store Apps installed on ${targetKernel.name} yet.` : "No matching Apps found."}</p>

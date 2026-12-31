@@ -51,7 +51,7 @@ impl KernelRuntimeOwnedState {
                 self.record_remote_dispatch_rejection_history(settlement)
             }
         };
-        if settlement.kind == RemotePromptEndingKind::TurnEnded && !settlement.ending_shown {
+        if settlement.kind == RemotePromptEndingKind::TurnEnded {
             self.show_remote_prompt_ending(settlement);
         }
         history
@@ -76,9 +76,7 @@ impl KernelRuntimeOwnedState {
         {
             return;
         }
-        let status = if prompt.status() == crate::session::PromptStatus::Cancelled {
-            crate::git_observer::CompletedTurnSettlementStatus::Cancelled
-        } else if settlement.failed() {
+        let status = if settlement.failed() {
             crate::git_observer::CompletedTurnSettlementStatus::Failed
         } else {
             crate::git_observer::CompletedTurnSettlementStatus::Completed
@@ -135,9 +133,7 @@ impl KernelRuntimeOwnedState {
             .archive
             .mode
             == crate::config::HistoryArchiveMode::External;
-        let status = if prompt.status() == crate::session::PromptStatus::Cancelled {
-            crate::git_observer::CompletedTurnSettlementStatus::Cancelled
-        } else if settlement.failed() {
+        let status = if settlement.failed() {
             crate::git_observer::CompletedTurnSettlementStatus::Failed
         } else {
             crate::git_observer::CompletedTurnSettlementStatus::Completed
@@ -431,151 +427,6 @@ impl KernelRuntimeState {
         self.retry_remote_prompt_settlement_inner(session_id, prompt_id, None);
     }
 
-    /// The stop and its receipt commit together. If another delivery already discharged
-    /// the stop, its durable sequence still proves this delivery may be acknowledged.
-    pub(super) fn save_projection_receipt(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        receipt: &ProjectionReceipt,
-    ) -> Result<(), DaemonError> {
-        let noted = self.note_completions_of_stopped_runs(session_id, agent_id, receipt)?;
-        if let Some(sequence) = receipt.sequence {
-            if receipt.accepted
-                || noted
-                || self.remote_projection_acknowledgement(&receipt.binding)? >= sequence
-            {
-                self.acknowledge_remote_projection(&receipt.binding, sequence)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn retry_stopped_projection(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        receipt: ProjectionReceipt,
-    ) {
-        self.retry_remote_prompt_settlement_after_projection_ack_failure(
-            session_id,
-            None,
-            DeferredProjectionRetry {
-                agent_id: agent_id.to_owned(),
-                receipt,
-                remote_dispatches: Vec::new(),
-                workflow_remote_dispatches: Vec::new(),
-            },
-        );
-    }
-
-    /// Keep a stopped receipt in the same finisher as a committed ending. Only a
-    /// committed ending can own a promoted successor.
-    pub(super) fn retry_remote_prompt_settlement_after_projection_ack_failure(
-        &self,
-        session_id: &str,
-        prompt_id: Option<&str>,
-        deferred: DeferredProjectionRetry,
-    ) {
-        let state = self.clone();
-        let (session_id, prompt_id) = (session_id.to_string(), prompt_id.map(str::to_owned));
-        let claim = if prompt_id.is_none() {
-            let receipt = &deferred.receipt;
-            let key = FinisherKey::Receipt(
-                receipt.binding.execution_lease_id.clone(),
-                receipt.worker_run.clone(),
-                receipt.sequence,
-            );
-            let Some(claim) =
-                SettlementFinisher::claim_key(&self.owned.remote_prompt_settlement_finishers, key)
-            else {
-                return;
-            };
-            Some(claim)
-        } else {
-            None
-        };
-        #[cfg(any(test, feature = "test-support"))]
-        let observed = self.owned.projection_retry_probe.observe(&deferred);
-        tokio::spawn(async move {
-            #[cfg(any(test, feature = "test-support"))]
-            let _observed = observed;
-            let _claim = claim;
-            let mut attempt = 0_u32;
-            loop {
-                attempt = attempt.saturating_add(1);
-                tokio::time::sleep(
-                    super::remote_prompt_claim_runtime::remote_prompt_recovery_delay(attempt),
-                )
-                .await;
-                if state
-                    .owned
-                    .kernel_stopping
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    return;
-                }
-                let result = match state.save_projection_receipt(
-                    &session_id,
-                    &deferred.agent_id,
-                    &deferred.receipt,
-                ) {
-                    Ok(()) => {
-                        let Some(id) = prompt_id.as_deref() else {
-                            return;
-                        };
-                        state.resume_remote_prompt_settlement(&session_id, id).await
-                    }
-                    Err(error) => Err(error),
-                };
-                match result {
-                    Ok(()) => {
-                        if deferred.workflow_remote_dispatches.is_empty()
-                            && deferred.remote_dispatches.is_empty()
-                        {
-                            if let Err(error) = state
-                                .resume_idle_agent_trigger_queue(&session_id, &deferred.agent_id)
-                            {
-                                crate::logging::warn_with_fields(
-                                    "durable_state.recovery",
-                                    "failed to resume idle agent queue after retried projection settlement",
-                                    serde_json::json!({
-                                        "session_id": session_id,
-                                        "agent_id": deferred.agent_id,
-                                        "prompt_id": prompt_id,
-                                        "error": error.to_string(),
-                                    }),
-                                );
-                            }
-                        } else {
-                            state.spawn_deferred_workflow_remote_prompt_dispatches(
-                                deferred.workflow_remote_dispatches,
-                            );
-                            for dispatch in deferred.remote_dispatches {
-                                state.spawn_remote_prompt_dispatch(dispatch);
-                            }
-                        }
-                        return;
-                    }
-                    Err(error) if attempt == 1 || attempt.is_multiple_of(12) => {
-                        crate::logging::warn_with_fields(
-                            "daemon.remote_prompt_dispatch",
-                            "a leased turn's committed ending could not acknowledge or finish yet; retrying",
-                            serde_json::json!({
-                                "session_id": session_id,
-                                "agent_id": deferred.agent_id,
-                                "prompt_id": prompt_id,
-                                "attempt": attempt,
-                                "error": error.to_string(),
-                            }),
-                        );
-                    }
-                    Err(_) => {}
-                }
-            }
-        });
-    }
-
     fn retry_remote_prompt_settlement_inner(
         &self,
         session_id: &str,
@@ -640,23 +491,6 @@ impl KernelRuntimeState {
         settlement: &RemotePromptSettlement,
     ) -> Result<(), DaemonError> {
         let owned = &self.owned;
-        // If a crash or transient write error fell between committing this settlement in
-        // `durable_state_store` and saving the projection acknowledgement in
-        // `operational_history_store`, restore the monotonic acknowledgement before finishing
-        // settlement or starting any successor/repeat.
-        if let (Some(sequence), Some(leased_agent_id)) = (
-            settlement.projection_sequence,
-            settlement.leased_agent_id.as_deref(),
-        ) {
-            if let Ok(agent) = owned.agent_store.get_agent(&settlement.agent_id) {
-                if let Some(binding) = agent
-                    .remote_execution()
-                    .filter(|binding| binding.leased_agent_id == leased_agent_id)
-                {
-                    self.acknowledge_remote_projection(binding, sequence)?;
-                }
-            }
-        }
         // Without operational history nothing durable tells whether the commit's own run
         // recorded the history; that run always does, so only a recorded history is resumed.
         owned.record_remote_prompt_ending_steps(
@@ -706,8 +540,6 @@ impl KernelRuntimeState {
         }
         let dispatches = owned.settle_remote_prompt_ending_workflow(settlement)?;
         self.spawn_workflow_prompt_dispatches(dispatches);
-        #[cfg(any(test, feature = "test-support"))]
-        finisher_pause::before_finish(settlement.prompt.id()).await;
         owned.finish_remote_prompt_record(settlement)
     }
 }
@@ -731,47 +563,19 @@ impl KernelRuntimeOwnedState {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct ProjectionReceipt {
-    pub binding: crate::agent::RemoteAgentBinding,
-    pub sequence: Option<u64>,
-    pub worker_run: String,
-    pub stopped_prompt_ids: Vec<String>,
-    pub accepted: bool,
-}
-
-/// Post-commit projection work held back while discharging a stopped-run note or storing the
-/// projection acknowledgement is retried.
-pub(super) struct DeferredProjectionRetry {
-    pub agent_id: String,
-    pub receipt: ProjectionReceipt,
-    pub remote_dispatches: Vec<crate::app::KernelRemotePromptDispatch>,
-    pub workflow_remote_dispatches: Vec<crate::app::KernelRemotePromptDispatch>,
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum FinisherKey {
-    Ending(String, String),
-    Receipt(String, String, Option<u64>),
-}
-
-pub type Finishers = Arc<std::sync::Mutex<BTreeSet<FinisherKey>>>;
-
 /// The one finisher of a record, released when it returns or is dropped.
 struct SettlementFinisher {
-    finishers: Finishers,
-    key: FinisherKey,
+    finishers: Arc<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>>,
+    key: (String, String),
 }
 
 impl SettlementFinisher {
-    fn claim(finishers: &Finishers, session_id: &str, prompt_id: &str) -> Option<Self> {
-        Self::claim_key(
-            finishers,
-            FinisherKey::Ending(session_id.to_owned(), prompt_id.to_owned()),
-        )
-    }
-
-    fn claim_key(finishers: &Finishers, key: FinisherKey) -> Option<Self> {
+    fn claim(
+        finishers: &Arc<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>>,
+        session_id: &str,
+        prompt_id: &str,
+    ) -> Option<Self> {
+        let key = (session_id.to_string(), prompt_id.to_string());
         finishers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -812,10 +616,7 @@ pub mod finisher_pause {
     use tokio::sync::Notify;
 
     type Pause = (String, Arc<Notify>, Arc<Notify>);
-    type AdmitPause = (String, Arc<std::sync::Condvar>, Arc<Mutex<(bool, bool)>>);
     static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
-    static FINISH_PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
-    static ADMIT_PAUSE: Mutex<Option<AdmitPause>> = Mutex::new(None);
 
     /// The next finisher of `prompt_id` notifies the first and waits for the second.
     pub fn pause_next(prompt_id: &str) -> (Arc<Notify>, Arc<Notify>) {
@@ -839,100 +640,5 @@ pub mod finisher_pause {
             reached.notify_one();
             release.notified().await;
         }
-    }
-
-    /// Pauses the finisher of `prompt_id` right before `finish_remote_prompt_record` deletes the
-    /// settlement record (after repeat queuing and failed-turn task settlement).
-    pub fn pause_before_finish(prompt_id: &str) -> (Arc<Notify>, Arc<Notify>) {
-        let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        *FINISH_PAUSE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
-            prompt_id.to_string(),
-            Arc::clone(&reached),
-            Arc::clone(&release),
-        ));
-        (reached, release)
-    }
-
-    pub async fn before_finish(prompt_id: &str) {
-        let paused = FINISH_PAUSE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take_if(|(paused, _, _)| paused == prompt_id);
-        if let Some((_, reached, release)) = paused {
-            reached.notify_one();
-            release.notified().await;
-        }
-    }
-
-    /// Pauses `repeats_unanswered_leased_turn` right after `admit_agent_task(&repeat)` and before
-    /// `submit_remote_prepared_prompt(&repeat)` stores the repeat in SQLite.
-    pub fn pause_after_admit(
-        prompt_id: &str,
-    ) -> (Arc<std::sync::Condvar>, Arc<Mutex<(bool, bool)>>) {
-        let cv = Arc::new(std::sync::Condvar::new());
-        let state = Arc::new(Mutex::new((false, false)));
-        *ADMIT_PAUSE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((prompt_id.to_string(), Arc::clone(&cv), Arc::clone(&state)));
-        (cv, state)
-    }
-
-    pub fn after_admit_before_store(prompt_id: &str) {
-        let paused = ADMIT_PAUSE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take_if(|(paused, _, _)| paused == prompt_id);
-        if let Some((_, cv, state)) = paused {
-            let mut guard = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.0 = true;
-            cv.notify_all();
-            let _ = cv.wait_timeout_while(guard, std::time::Duration::from_secs(10), |s| !s.1);
-        }
-    }
-}
-
-/// Count live retry tasks, including duplicates. This never schedules or gates a retry.
-#[cfg(any(test, feature = "test-support"))]
-type ProjectionRetryKey = (String, Option<u64>);
-
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Default)]
-pub struct ProjectionRetryProbe(Arc<std::sync::Mutex<Vec<ProjectionRetryKey>>>);
-
-#[cfg(any(test, feature = "test-support"))]
-impl ProjectionRetryProbe {
-    fn observe(&self, retry: &DeferredProjectionRetry) -> impl Drop {
-        struct Live(ProjectionRetryProbe, ProjectionRetryKey);
-        impl Drop for Live {
-            fn drop(&mut self) {
-                let mut live = self.0 .0.lock().unwrap();
-                let index = live.iter().position(|key| key == &self.1).unwrap();
-                live.swap_remove(index);
-            }
-        }
-        let key = (retry.agent_id.clone(), retry.receipt.sequence);
-        self.0.lock().unwrap().push(key.clone());
-        Live(self.clone(), key)
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn contains_sequenced(&self, agent: &str, sequence: u64) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(id, seq)| id == agent && *seq == Some(sequence))
     }
 }

@@ -3,7 +3,6 @@
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react"
 import { clientStorageChoiceKey, type ClientStorage } from "@chariox/terminal-domain"
-import { useTouchTapOnEnd } from "./dismiss-gesture.js"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
 import { phoneFloatingStyles } from "./phone-floating-styles.js"
@@ -94,10 +93,16 @@ const PhoneFloatingWindow = memo(function PhoneFloatingWindow({ name, storage, c
     setMode(current => current === "mini" || current === "full" ? "right" : current)
   }, [parkSequence])
 
-  // Activate tapped header buttons at the gesture's last event (cancelable touchend
-  // or native click), never inside pointerup where unmounting leaks click behind the panel.
+  // A fast tap just after docking can lose Chromium’s compatibility click. Handle
+  // taps on release and suppress that extra click only on the draggable header.
   const handle = useRef<HTMLElement>(null)
-  useTouchTapOnEnd(handle, true, () => moved.current, TAP_PX)
+  useLayoutEffect(() => {
+    const header = handle.current
+    if (!header) return
+    const down = (event: TouchEvent) => { if (event.cancelable) event.preventDefault() }
+    header.addEventListener("touchstart", down, { passive: false })
+    return () => header.removeEventListener("touchstart", down)
+  }, [])
 
   const restore = () => setMode("mini")
   const dismiss = () => {
@@ -119,7 +124,13 @@ const PhoneFloatingWindow = memo(function PhoneFloatingWindow({ name, storage, c
     const dx = event.clientX - start.x, dy = event.clientY - start.y
     const distance = Math.max(Math.abs(dx), Math.abs(dy))
     const flick = distance >= FLICK_PX && distance / Math.max(1, event.timeStamp - start.t) >= FLICK_PX_PER_MS
-    if (distance < DRAG_PX && !flick) return
+    if (distance < DRAG_PX && !flick) {
+      if (!moved.current && event.pointerType === "touch" && Math.hypot(dx, dy) < TAP_PX) {
+        const button = (event.target as Element).closest("button")
+        button?.click()
+      }
+      return
+    }
     dismissInner?.()
     moved.current = true
     if (Math.abs(dx) > Math.abs(dy)) {
@@ -160,10 +171,8 @@ const PhoneFloatingWindow = memo(function PhoneFloatingWindow({ name, storage, c
       <header ref={handle} data-floating-handle="" data-floating-tab={tab ? "" : undefined}
         onPointerDown={event => {
           if (!event.isPrimary || event.button !== 0 || drag.current) return
-          const doc = event.currentTarget.ownerDocument
-          const focused = doc.activeElement
-          const HtmlEl = doc.defaultView?.HTMLElement
-          if (event.pointerType === "touch" && HtmlEl && focused instanceof HtmlEl && event.currentTarget.contains(focused)) focused.blur()
+          const focused = event.currentTarget.ownerDocument.activeElement
+          if (event.pointerType === "touch" && focused instanceof HTMLElement && event.currentTarget.contains(focused)) focused.blur()
           moved.current = false
           drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, t: event.timeStamp }
           const target = (event.target as Element).closest("button") ?? event.currentTarget

@@ -12,7 +12,7 @@ export const notificationBannerStyles = `
 }
 .terminal-os .notification-banner-layer {
   position: fixed;
-  z-index: var(--z-toast);
+  z-index: calc(var(--z-toast) * 8);
   top: calc(var(--system-row-h) + var(--density-gap) * 1.25);
   right: calc(var(--density-gap) * 1.5);
   left: auto;

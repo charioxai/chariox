@@ -14,7 +14,6 @@ import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { Icon } from "./icon.js"
 import { RemoteJobPolicyOption } from "./remote-job-policy.js"
 import type { RoomFavorite, RoomRemoteJobs } from "./room-settings.js"
-import "./press-styles.js"
 
 const confirmWindowMs = 2200
 

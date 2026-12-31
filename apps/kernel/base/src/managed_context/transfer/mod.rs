@@ -39,7 +39,6 @@ pub const MAX_TRANSFER_CHUNK_BYTES: usize = 512 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 4096;
 const MAX_DESTINATION_BYTES: usize = 16 * 1024;
 const MAX_TRANSFER_TTL_MS: u64 = 30 * 60 * 1_000;
-const REPAIR_REQUIRED_MARKER: &str = "repair-required.json";
 pub const COMPLETED_TRANSFER_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 /// One import receipt holds a publication receipt per Project and 64 KiB for everything else.
 pub const fn max_import_receipt_bytes(projects: usize) -> usize {
@@ -134,7 +133,6 @@ pub struct ManagedContextTransferStore {
     root: PathBuf,
     state: Arc<Mutex<PersistedTransferState>>,
     active_imports: Arc<Mutex<HashSet<String>>>,
-    disabled_reason: Option<Arc<String>>,
 }
 
 impl ManagedContextTransferStore {
@@ -157,9 +155,6 @@ impl ManagedContextTransferStore {
     }
 
     pub fn has_incomplete_import(&self) -> bool {
-        if self.disabled_reason.is_some() {
-            return true;
-        }
         self.lock_state().entries.values().any(|entry| {
             matches!(
                 entry.phase,
@@ -171,19 +166,6 @@ impl ManagedContextTransferStore {
         })
     }
 
-    pub fn disabled_reason(&self) -> Option<&str> {
-        self.disabled_reason.as_deref().map(String::as_str)
-    }
-
-    fn ensure_enabled(&self) -> Result<(), DaemonError> {
-        if let Some(reason) = &self.disabled_reason {
-            return Err(transfer_error(format!(
-                "incoming managed context transfers are disabled until the damaged transfer list is repaired: {reason}"
-            )));
-        }
-        Ok(())
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub fn open(root: PathBuf) -> Result<Self, DaemonError> {
         Self::open_with_launch_recovery(root, None)
@@ -193,18 +175,12 @@ impl ManagedContextTransferStore {
         root: PathBuf,
         recovery: Option<&ManagedContextLaunchRecoveryBinding>,
     ) -> Result<Self, DaemonError> {
-        if let Some(reason) = read_repair_required_marker(&root) {
-            return Err(transfer_error(format!(
-                "incoming managed context transfers are disabled until the damaged transfer list is repaired: {reason}"
-            )));
-        }
         ensure_private_directory(&root)?;
         let state = rollback_storage::read_state(&root)?;
         let store = Self {
             root,
             state: Arc::new(Mutex::new(state)),
             active_imports: Arc::new(Mutex::new(HashSet::new())),
-            disabled_reason: None,
         };
         if store.lock_state().schema_version != TRANSFER_STATE_SCHEMA_VERSION {
             store.migrate_legacy_state(recovery)?;
@@ -225,144 +201,11 @@ impl ManagedContextTransferStore {
         Ok(store)
     }
 
-    /// Startup variant: when `allow_isolated_recovery` is true (an ordinary kernel with no
-    /// managed launch recovery binding), keep only the damaged transfer index file(s) beside,
-    /// leave any healthy sibling file and staging/archive files untouched, and disable incoming
-    /// transfer operations until isolated local repair runs.
-    pub fn open_for_startup(
-        root: PathBuf,
-        recovery: Option<&ManagedContextLaunchRecoveryBinding>,
-        allow_isolated_recovery: bool,
-    ) -> Result<Self, DaemonError> {
-        Self::open_for_startup_with_marker_writer(
-            root,
-            recovery,
-            allow_isolated_recovery,
-            write_repair_required_marker,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open_for_startup_with_marker_writer_for_test<F>(
-        root: PathBuf,
-        recovery: Option<&ManagedContextLaunchRecoveryBinding>,
-        allow_isolated_recovery: bool,
-        write_marker: F,
-    ) -> Result<Self, DaemonError>
-    where
-        F: Fn(&std::path::Path, &str) -> Result<(), DaemonError>,
-    {
-        Self::open_for_startup_with_marker_writer(
-            root,
-            recovery,
-            allow_isolated_recovery,
-            write_marker,
-        )
-    }
-
-    fn open_for_startup_with_marker_writer<F>(
-        root: PathBuf,
-        recovery: Option<&ManagedContextLaunchRecoveryBinding>,
-        allow_isolated_recovery: bool,
-        write_marker: F,
-    ) -> Result<Self, DaemonError>
-    where
-        F: Fn(&std::path::Path, &str) -> Result<(), DaemonError>,
-    {
-        if allow_isolated_recovery {
-            if let Some(reason) = read_repair_required_marker(&root) {
-                crate::logging::warn_with_fields(
-                    "daemon.managed_context_transfer",
-                    "The saved list of incoming transfers is still marked damaged; keeping incoming transfers disabled until it is repaired.",
-                    serde_json::json!({
-                        "root": root.display().to_string(),
-                        "error": reason,
-                    }),
-                );
-                return Ok(Self {
-                    root,
-                    state: Arc::new(Mutex::new(PersistedTransferState::default())),
-                    active_imports: Arc::new(Mutex::new(HashSet::new())),
-                    disabled_reason: Some(Arc::new(reason)),
-                });
-            }
-        }
-        match Self::open_with_launch_recovery(root.clone(), recovery) {
-            Ok(store) => Ok(store),
-            Err(error) if allow_isolated_recovery => {
-                let reason = error.to_string();
-                let mut kept_beside = Vec::new();
-                let mut marker_error: Option<String> = None;
-                if fs::symlink_metadata(&root).is_ok_and(|meta| !meta.is_dir()) {
-                    if let Some(backup) = keep_damaged_transfer_entry_beside(&root) {
-                        match write_marker(&root, &reason) {
-                            Ok(()) => kept_beside.push(backup.display().to_string()),
-                            Err(err) => {
-                                marker_error = Some(err.to_string());
-                                // Restore the blocking entry so the next startup cannot mistake
-                                // an empty directory for a fresh transfer store.
-                                let _ = fs::remove_dir(&root);
-                                let _ = fs::rename(&backup, &root);
-                            }
-                        }
-                    } else {
-                        marker_error = Some(
-                            "could not move blocking incoming transfer entry aside".to_string(),
-                        );
-                    }
-                } else {
-                    // Persist the repair marker before quarantining any damaged index so that if
-                    // marker persistence fails (e.g. full disk), the damaged index stays in place
-                    // and the next startup cannot treat the store as fresh.
-                    match write_marker(&root, &reason) {
-                        Ok(()) => {
-                            if !rollback_storage::state_file_is_readable(&root) {
-                                if let Some(backup) =
-                                    keep_damaged_transfer_entry_beside(&root.join("state.json"))
-                                {
-                                    kept_beside.push(backup.display().to_string());
-                                }
-                            }
-                            if !rollback_storage::owner_transfers_file_is_readable(&root) {
-                                if let Some(backup) = keep_damaged_transfer_entry_beside(
-                                    &root.join("owner-transfers.json"),
-                                ) {
-                                    kept_beside.push(backup.display().to_string());
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            marker_error = Some(err.to_string());
-                        }
-                    }
-                }
-                crate::logging::warn_with_fields(
-                    "daemon.managed_context_transfer",
-                    "The saved list of incoming transfers could not be read; disabled incoming transfers until it is repaired.",
-                    serde_json::json!({
-                        "root": root.display().to_string(),
-                        "kept_beside": kept_beside,
-                        "marker_error": marker_error,
-                        "error": reason,
-                    }),
-                );
-                Ok(Self {
-                    root,
-                    state: Arc::new(Mutex::new(PersistedTransferState::default())),
-                    active_imports: Arc::new(Mutex::new(HashSet::new())),
-                    disabled_reason: Some(Arc::new(reason)),
-                })
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     pub fn arm(
         &self,
         request: ArmManagedContextTransfer,
         now_ms: u64,
     ) -> Result<ArmedManagedContextTransfer, DaemonError> {
-        self.ensure_enabled()?;
         validate_arm_request(&request, now_ms)?;
         ensure_private_directory(&request.destination_parent)?;
         let canonical_destination_parent = fs::canonicalize(&request.destination_parent)
@@ -489,7 +332,6 @@ impl ManagedContextTransferStore {
         caller: &ManagedContextTransferCaller,
         now_ms: u64,
     ) -> Result<ManagedContextTransferStatus, DaemonError> {
-        self.ensure_enabled()?;
         let mut state = self.lock_state();
         let (result, changed) = {
             let entry = authorize_entry(&mut state, transfer_id, capability, caller, now_ms)?;
@@ -521,7 +363,6 @@ impl ManagedContextTransferStore {
         chunk: ManagedContextTransferChunk<'_>,
         now_ms: u64,
     ) -> Result<ManagedContextTransferStatus, DaemonError> {
-        self.ensure_enabled()?;
         let ManagedContextTransferChunk {
             offset,
             bytes,
@@ -607,7 +448,6 @@ impl ManagedContextTransferStore {
         caller: &ManagedContextTransferCaller,
         now_ms: u64,
     ) -> Result<ManagedContextImportClaim, DaemonError> {
-        self.ensure_enabled()?;
         let mut state = self.lock_state();
         {
             let entry = authorize_entry(&mut state, transfer_id, capability, caller, now_ms)?;
@@ -675,7 +515,6 @@ impl ManagedContextTransferStore {
     }
 
     pub fn release_import(&self, transfer_id: &str) -> Result<(), DaemonError> {
-        self.ensure_enabled()?;
         self.lock_active_imports().remove(transfer_id);
         Ok(())
     }
@@ -686,7 +525,6 @@ impl ManagedContextTransferStore {
         failure_code: &str,
         now_ms: u64,
     ) -> Result<(), DaemonError> {
-        self.ensure_enabled()?;
         if failure_code.is_empty() || failure_code.len() > 128 {
             return Err(transfer_error(
                 "managed context import failure code is invalid",
@@ -734,7 +572,6 @@ impl ManagedContextTransferStore {
         import_receipt_json: &str,
         now_ms: u64,
     ) -> Result<(), DaemonError> {
-        self.ensure_enabled()?;
         if import_receipt_json.is_empty() || import_receipt_json.len() > MAX_IMPORT_RECEIPT_BYTES {
             return Err(transfer_error(
                 "managed context import receipt size is invalid",
@@ -866,7 +703,6 @@ impl ManagedContextTransferStore {
         caller: &ManagedContextTransferCaller,
         now_ms: u64,
     ) -> Result<ManagedContextTransferStatus, DaemonError> {
-        self.ensure_enabled()?;
         let mut state = self.lock_state();
         let entry = authorize_entry(&mut state, transfer_id, capability, caller, now_ms)?;
         Ok(status(transfer_id, entry))
@@ -877,7 +713,6 @@ impl ManagedContextTransferStore {
         transfer_id: &str,
         receipt: &crate::managed_context::package::ManagedContextPackageImportReceipt,
     ) -> Result<crate::local::ManagedContextLaunchTarget, DaemonError> {
-        self.ensure_enabled()?;
         let state = self.lock_state();
         let entry = state
             .entries
@@ -894,7 +729,6 @@ impl ManagedContextTransferStore {
         context_id: &str,
         plan_digest: &str,
     ) -> Result<crate::local::ManagedContextLaunchTarget, DaemonError> {
-        self.ensure_enabled()?;
         let state = self.lock_state();
         let historical = self.owner_history(context_id)?;
         let Some(target) = state
@@ -931,7 +765,6 @@ impl ManagedContextTransferStore {
         realm: &str,
         target_key: &str,
     ) -> Result<(), DaemonError> {
-        self.ensure_enabled()?;
         let state = self.lock_state();
         let historical = self.owner_history(context_id)?;
         let authority = state
@@ -1032,7 +865,6 @@ impl ManagedContextTransferStore {
     }
 
     pub fn persist_locked(&self, state: &PersistedTransferState) -> Result<(), DaemonError> {
-        self.ensure_enabled()?;
         ensure_state_file_capacity(state)?;
         rollback_storage::persist_state(&self.root, state)
     }
@@ -1045,7 +877,6 @@ impl ManagedContextTransferStore {
         appended_offset: u64,
         archive: &std::fs::File,
     ) -> Result<(), DaemonError> {
-        self.ensure_enabled()?;
         let durable = rollback_storage::read_state(&self.root)?;
         if durable.schema_version != TRANSFER_STATE_SCHEMA_VERSION {
             return Err(transfer_error(
@@ -1436,60 +1267,4 @@ fn ready_import(
         source_kernel_id: entry.source_kernel_id.clone(),
         source_key_thumbprint: entry.source_key_thumbprint.clone(),
     }
-}
-
-fn keep_damaged_transfer_entry_beside(path: &std::path::Path) -> Option<PathBuf> {
-    if fs::symlink_metadata(path).is_err() {
-        return None;
-    }
-    let file_name = path.file_name()?.to_string_lossy();
-    let stamp = current_time_ms();
-    for attempt in 0..1000_u32 {
-        let candidate_name = if attempt == 0 {
-            format!("{file_name}.damaged-{stamp}")
-        } else {
-            format!("{file_name}.damaged-{stamp}-{attempt}")
-        };
-        let candidate = path.with_file_name(candidate_name);
-        if fs::symlink_metadata(&candidate).is_err() {
-            if fs::rename(path, &candidate).is_ok() {
-                return Some(candidate);
-            }
-            return None;
-        }
-    }
-    None
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedTransferRepairMarker {
-    reason: String,
-}
-
-fn read_repair_required_marker(root: &std::path::Path) -> Option<String> {
-    let path = root.join(REPAIR_REQUIRED_MARKER);
-    if fs::symlink_metadata(&path).is_err() {
-        return None;
-    }
-    match read_private_state_file(&path)
-        .ok()
-        .flatten()
-        .and_then(|bytes| serde_json::from_slice::<PersistedTransferRepairMarker>(&bytes).ok())
-    {
-        Some(marker) if !marker.reason.trim().is_empty() => Some(marker.reason),
-        _ => Some("incoming transfer repair marker is present but unreadable".to_string()),
-    }
-}
-
-fn write_repair_required_marker(root: &std::path::Path, reason: &str) -> Result<(), DaemonError> {
-    ensure_private_directory(root)?;
-    let marker = PersistedTransferRepairMarker {
-        reason: reason.to_string(),
-    };
-    let bytes = serde_json::to_vec(&marker).map_err(|error| {
-        transfer_error(format!(
-            "serialize managed context transfer repair marker: {error}"
-        ))
-    })?;
-    write_private_state_file(&root.join(REPAIR_REQUIRED_MARKER), &bytes)
 }

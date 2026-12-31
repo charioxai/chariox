@@ -123,14 +123,12 @@ impl OperationalHistoryStore {
             .map_err(failed)?;
         }
         transaction.commit().map_err(failed)?;
-        // Invalidate cached ranges before releasing the write lock so no subsequent insert
-        // can reuse a deleted rowid ahead of a cached table frontier.
-        self.rows_rewritten();
         // The write-ahead log still has the old pages.
         connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .map_err(failed)?;
         drop(connection);
+        self.rows_rewritten();
         Ok(prompts.len())
     }
 }

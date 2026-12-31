@@ -1309,61 +1309,12 @@ impl CallService {
         drop(self.audio_ops.lock().await);
     }
 
-    pub fn emergency_numbers(&self) -> Vec<String> {
+    pub(super) fn emergency_numbers(&self) -> Vec<String> {
         self.lock()
             .modem
             .as_ref()
             .map(|modem| modem.emergency_numbers.clone())
             .unwrap_or_default()
-    }
-
-    /// Resolves the SIM's home country (strictly from `sim_home_mcc`, else unambiguous `+`
-    /// calling code in `own_numbers`, never from the visited network) and the SIM's emergency
-    /// numbers. Used by SMS so calls and texts share one phone-number rule (row 3135).
-    pub async fn sim_home_country_and_emergency_numbers(
-        &self,
-    ) -> (Option<crate::phone_number::CountryDialRule>, Vec<String>) {
-        let mut emergency_numbers = self.emergency_numbers();
-        let modem = match self
-            .backend
-            .list_modems()
-            .await
-            .ok()
-            .and_then(|mut modems| {
-                modems
-                    .iter()
-                    .position(|modem| modem.voice_capable)
-                    .map(|idx| modems.remove(idx))
-                    .or_else(|| modems.into_iter().next())
-            }) {
-            Some(modem) => Some(modem),
-            None => self.lock().modem.clone(),
-        };
-        let Some(modem) = modem else {
-            return (None, emergency_numbers);
-        };
-        for number in modem.emergency_numbers {
-            if !emergency_numbers.contains(&number) {
-                emergency_numbers.push(number);
-            }
-        }
-        if emergency_numbers.is_empty() {
-            if let Some(sim_id) = modem.sim_id.as_deref() {
-                if let Ok(sim_numbers) = self.backend.list_sim_emergency_numbers(sim_id).await {
-                    emergency_numbers = sim_numbers;
-                }
-            }
-        }
-        let sim_home_mcc = if modem.sim_home_mcc.is_some() {
-            modem.sim_home_mcc.clone()
-        } else if let Some(sim_id) = modem.sim_id.as_deref() {
-            self.backend.read_sim_home_mcc(sim_id).await.ok().flatten()
-        } else {
-            None
-        };
-        let home =
-            crate::phone_number::resolve_home_country(sim_home_mcc.as_deref(), &modem.own_numbers);
-        (home, emergency_numbers)
     }
 
     pub fn emergency_dial_number(&self, number: &str) -> Option<String> {
@@ -1405,10 +1356,6 @@ impl CallService {
                     true,
                 )
             })?;
-        if let Some(short) = emergency::emergency_dial_number(number, &modem.emergency_numbers) {
-            let call = self.backend.create_and_start_call(modem_id, &short).await?;
-            return Ok((call, number.to_owned()));
-        }
         if !matches!(
             modem.state.as_str(),
             "registered" | "connecting" | "connected" | "disconnecting"
@@ -1419,14 +1366,11 @@ impl CallService {
                 true,
             ));
         }
-        let needs_country_qualification = source
-            == dial_country::DialSource::SavedContactWithoutCountryCode
+        if source == dial_country::DialSource::SavedContactWithoutCountryCode
             && dial_country::needs_abroad_qualification(number)
-            && (modem.is_roaming() || modem.network_operator_code.is_some());
-        if needs_country_qualification || number.starts_with("00") {
-            let sim_home_mcc = if !needs_country_qualification {
-                None
-            } else if modem.sim_home_mcc.is_some() {
+            && (modem.is_roaming() || modem.network_operator_code.is_some())
+        {
+            let sim_home_mcc = if modem.sim_home_mcc.is_some() {
                 modem.sim_home_mcc.clone()
             } else if let Some(sim_id) = modem.sim_id.as_deref() {
                 self.backend.read_sim_home_mcc(sim_id).await.ok().flatten()

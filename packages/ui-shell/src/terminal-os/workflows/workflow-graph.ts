@@ -3,7 +3,7 @@
 // The prototype's Flow canvas, projected from kernel ids and positions rather than sample members.
 import { MarkerType, type Edge, type Node } from "@xyflow/react"
 import type { WorkflowPromptNode } from "@chariox/terminal-domain"
-import { readAgentExtensionGrants } from "@chariox/terminal-domain/extensions"
+import { readAgentExtensionGrants } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { workflowNodeAgentName, workflowNodeCustomAlias, workflowNodeDisplayName } from "./workflow-node-name.js"
 

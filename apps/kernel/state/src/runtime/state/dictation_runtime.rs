@@ -67,10 +67,22 @@ impl KernelRuntimeState {
             command,
             DictationCommand::Transcribe { .. } | DictationCommand::TranscribePartial { .. }
         );
-        let provider = self.owned.dictation.selected_service();
+        let (provider, auto_selected) = if needs_resolution {
+            let initial_vault = self
+                .owned
+                .config_projection
+                .snapshot()
+                .user_config
+                .credential_vault;
+            self.owned
+                .dictation
+                .resolved_service(owner, Some(&initial_vault))
+        } else {
+            (self.owned.dictation.selected_service(), false)
+        };
         let remote = provider != crate::local::DictationProvider::Local;
         let _vault_unlock = if let DictationCommand::Transcribe { context, .. } = &command {
-            if remote {
+            if remote && !auto_selected {
                 if let Some(context) = context {
                     let session = self.owned.session_store.get_session(&context.session_id)?;
                     if !self.acts_for_room_owner(&session, owner) {
@@ -184,11 +196,12 @@ impl KernelRuntimeState {
         let done = self
             .owned
             .dictation
-            .handle_with_provider_hints_and_pcm(
+            .handle_with_resolution_hints_and_pcm(
                 owner,
                 command,
                 Some(config),
                 provider,
+                auto_selected,
                 from_device_screen,
                 hints,
                 pcm_override,
@@ -712,7 +725,7 @@ mod row_2557_open_phone_mic_tests {
         let first_partial = state
             .owned
             .dictation
-            .handle_with_provider_hints_and_pcm(
+            .handle_with_resolution_hints_and_pcm(
                 owner,
                 DictationCommand::TranscribePartial {
                     upload_id: "watermark-upload".into(),
@@ -720,6 +733,7 @@ mod row_2557_open_phone_mic_tests {
                 },
                 None,
                 crate::local::DictationProvider::Local,
+                false,
                 true,
                 Vec::new(),
                 Some(crate::dictation::DictationPcmOverride::Partial(

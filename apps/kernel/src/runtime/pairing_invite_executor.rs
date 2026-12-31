@@ -282,17 +282,8 @@ pub(crate) async fn execute_create_terminal_pairing_link_request(
     approved_by: Option<String>,
     request: CreateTerminalPairingLinkRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let config = config_projection.snapshot();
-    if crate::runtime::cloud_relay_control::cloud_relay_transport_selected(&config)
-        && !matches!(request.terminal_type, Some(TerminalType::Cli))
-    {
-        return Err(DaemonError::LocalTransport {
-            operation: "create terminal pairing link",
-            message: "This machine is in Chariox Cloud and needs no pairing link. Open Chariox in the other browser and sign in with the same account."
-                .to_string(),
-        });
-    }
     let terminal_type = request.terminal_type.unwrap_or(TerminalType::Cli);
+    let config = config_projection.snapshot();
     let relay_url = config
         .relay_url
         .clone()
@@ -958,110 +949,5 @@ mod self_host_invite_tests {
             .unwrap();
         assert_eq!(bound.public_key_thumbprint, Some(thumbprint));
         assert_eq!(bound.client_id, Some(pairing.terminal_id));
-    }
-
-    #[tokio::test]
-    async fn row_2960_cloud_refuses_browser_and_omitted_pairing_link_and_keeps_explicit_cli_and_self_hosted(
-    ) {
-        crate::test_support::isolated_env_test!();
-        let expected_refusal = "This machine is in Chariox Cloud and needs no pairing link. Open Chariox in the other browser and sign in with the same account.";
-        let root = crate::test_support::TestWorktree::new("row-2960-cloud-pairing-refusal");
-        std::env::set_var("CHARIOX_HOME", root.path().join("home"));
-
-        let mut cloud_config = crate::config::DaemonConfig::for_tests();
-        cloud_config.user_config.state.path =
-            Some(root.path().join("cloud-state.db").display().to_string());
-        cloud_config.relay_url = Some("wss://cloud-relay.example.test".into());
-        cloud_config.relay_token = Some("synthetic-cloud-relay-token".into());
-        cloud_config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
-            relay_url: "wss://cloud-relay.example.test".into(),
-            kernel_credential: Some("synthetic-kernel-credential".into()),
-            ..Default::default()
-        });
-        let cloud_app = crate::app::DaemonApp::bootstrap(cloud_config).unwrap();
-        let cloud_projection = cloud_app.config_projection_store();
-        let cloud_router = crate::runtime::router::CommandRouter::with_interactive_capacity(
-            std::sync::Arc::new(tokio::sync::Mutex::new(cloud_app)),
-            1,
-        );
-        let cloud_runtime = cloud_router.runtime_state();
-
-        for terminal_type in [None, Some(TerminalType::Web)] {
-            let err = execute_create_terminal_pairing_link_request(
-                &cloud_runtime,
-                &cloud_projection,
-                None,
-                CreateTerminalPairingLinkRequest {
-                    terminal_type,
-                    alias: None,
-                    expires_in_ms: None,
-                },
-            )
-            .await
-            .expect_err("Cloud machine must refuse browser and untyped pairing links");
-            assert!(
-                err.to_string().contains(expected_refusal),
-                "unexpected refusal for {terminal_type:?}: {err}"
-            );
-        }
-        assert!(
-            crate::config::DaemonConfig::client_pairing_entries().is_empty(),
-            "refused Cloud pairing link must not record a paired terminal"
-        );
-
-        let cli_created = execute_create_terminal_pairing_link_request(
-            &cloud_runtime,
-            &cloud_projection,
-            None,
-            CreateTerminalPairingLinkRequest {
-                terminal_type: Some(TerminalType::Cli),
-                alias: Some("cloud-cli".into()),
-                expires_in_ms: None,
-            },
-        )
-        .await
-        .expect("explicit CLI pairing link on Cloud must stay working");
-        assert!(matches!(
-            cli_created,
-            LocalDaemonResponse::TerminalPairingLinkCreated { pairing }
-                if pairing.terminal_type == TerminalType::Cli
-        ));
-
-        let mut self_hosted_config = crate::config::DaemonConfig::for_tests();
-        self_hosted_config.user_config.state.path = Some(
-            root.path()
-                .join("self-hosted-state.db")
-                .display()
-                .to_string(),
-        );
-        self_hosted_config.relay_url = Some("ws://operator-relay.example.test".into());
-        self_hosted_config.relay_token = Some("operator-test-token".into());
-        self_hosted_config.cloud_relay = None;
-        let self_hosted_app = crate::app::DaemonApp::bootstrap(self_hosted_config).unwrap();
-        let self_hosted_projection = self_hosted_app.config_projection_store();
-        let self_hosted_router = crate::runtime::router::CommandRouter::with_interactive_capacity(
-            std::sync::Arc::new(tokio::sync::Mutex::new(self_hosted_app)),
-            1,
-        );
-        let self_hosted_runtime = self_hosted_router.runtime_state();
-
-        for terminal_type in [Some(TerminalType::Web), None] {
-            let created = execute_create_terminal_pairing_link_request(
-                &self_hosted_runtime,
-                &self_hosted_projection,
-                None,
-                CreateTerminalPairingLinkRequest {
-                    terminal_type,
-                    alias: None,
-                    expires_in_ms: None,
-                },
-            )
-            .await
-            .expect("self-hosted machine must keep creating pairing links");
-            assert!(matches!(
-                created,
-                LocalDaemonResponse::TerminalPairingLinkCreated { .. }
-            ));
-        }
     }
 }

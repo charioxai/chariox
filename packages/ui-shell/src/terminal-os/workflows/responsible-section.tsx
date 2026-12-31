@@ -1,14 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { roomsOf, type KernelId, type KernelsState, type Navigator, type ResponsibleTarget, type RoomsState, type WorkflowResponsible } from "@chariox/terminal-domain"
-import { readWorkflowResponsible, responsibleRow, responsibleTargetOf } from "@chariox/terminal-domain/workflows"
+import { readWorkflowResponsible, responsibleRow, responsibleTargetOf, roomsOf, type KernelId, type KernelsState, type Navigator, type ResponsibleTarget, type RoomsState, type WorkflowResponsible } from "@chariox/terminal-domain"
 import type { RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { useOptimisticAction } from "../data/use-action.js"
 import { WorkflowResponsiblePicker, type ResponsiblePick } from "./workflow-responsible-picker.js"
-import type { WorkflowSession } from "../data/workflow-session.js"
+import type { WorkflowSession } from "./workflow-session.js"
 
 const emptyKernels: KernelsState = { byId: {}, order: [] }
 const emptyRooms: RoomsState = {}

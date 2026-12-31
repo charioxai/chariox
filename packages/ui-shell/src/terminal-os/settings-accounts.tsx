@@ -22,7 +22,6 @@ import { ProviderAccountsModel } from "@chariox/terminal-domain/dist/provider-ac
 import { ProviderAccountCopyModel } from "@chariox/terminal-domain/dist/provider-accounts/copy-model.js"
 
 import { Icon } from "./icon.js"
-import { outlineKernelIsConnected, outlineKernelIsConnecting, outlineKernelProtocol } from "./data/machine-tree-connectivity.js"
 import { useHalfMinuteNow } from "./minute-tick.js"
 import { Overlay } from "./overlay.js"
 import { ProviderIcon } from "./provider-icon.js"
@@ -31,7 +30,6 @@ import { ensureSettingsAccountsStyles } from "./settings-accounts-styles.js"
 import { sendUsageAlert, usageAlertLabel } from "./data/use-usage-alert.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useStore } from "./use-store.js"
-import "./press-styles.js"
 
 
 export type AccountsServices = {
@@ -79,7 +77,8 @@ type Dialog =
   | { readonly kind: "login"; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly preferredMethod?: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart; readonly begin: (method: string | null) => Promise<ProviderLoginStart> }
 
 /** A kernel older than the sign-in method choice, or one that reports no protocol, is not sent one. */
-const methodFor = (kernel: OutlineKernel, method: string | null) => kernelSupportsProviderLoginMethod(outlineKernelProtocol(kernel)) ? method : null
+const kernelProtocol = (kernel: OutlineKernel) => kernel.connectivity.state === "connected" ? kernel.connectivity.protocol : null
+const methodFor = (kernel: OutlineKernel, method: string | null) => kernelSupportsProviderLoginMethod(kernelProtocol(kernel)) ? method : null
 const providersFor = (_kernel: OutlineKernel) => providerAccountProviders()
 
 ensureSettingsAccountsStyles()
@@ -104,8 +103,8 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
   const phone = useCompact()
   const [copyList, setCopyList] = useState(false)
   const { notify } = services
-  const connected = outlineKernelIsConnected(kernel)
-  const connecting = outlineKernelIsConnecting(kernel)
+  const connected = kernel.connectivity.state === "connected"
+  const connecting = kernel.connectivity.state === "connecting" || kernel.connectivity.state === "unknown"
   const model = services.registry.forKernel(kernel.id, ProviderAccountsModel)
   const state = useStore(model.state)
   const copies = services.registry.copiesForKernel(kernel.id, ProviderAccountCopyModel)
@@ -136,7 +135,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
       else notify(`Unlock the Vault on ${offer.source_label} and try again.`)
     }
   }
-  const copyTargets = kernels.filter(entry => entry.id !== kernel.id && outlineKernelIsConnected(entry))
+  const copyTargets = kernels.filter(entry => entry.id !== kernel.id && entry.connectivity.state === "connected")
   const copyAccountTo = async (account: ProviderAccountView, targetKernelId: string) => {
     const target = kernels.find(entry => entry.id === targetKernelId)
     if (!target) return
@@ -319,7 +318,7 @@ const AccountRow = memo(function AccountRow({ account, connected, summary, fresh
 })
 
 const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, onClose, onStarted }: { readonly model: ProviderAccountsModel; readonly kernel: OutlineKernel; readonly provider: string; readonly onClose: () => void; readonly onStarted: (account: ProviderAccountIdentity, login: ProviderLoginStart, method: string) => void }) {
-  const connected = outlineKernelIsConnected(kernel)
+  const connected = kernel.connectivity.state === "connected"
   const supportedProviders = providersFor(kernel)
   const [provider, setProvider] = useState(initial)
   const [label, setLabel] = useState("")
@@ -396,20 +395,17 @@ const LoginDialog = memo(function LoginDialog({ model, account, method: initial,
   const [session, setSession] = useState<ProviderLoginSession | null>(null)
   const [startError, setStartError] = useState<string | null>(null)
   const ended = useRef(false)
-  const startInputs = useRef({ model, begin, method, initialLogin })
-  startInputs.current = { model, begin, method, initialLogin }
   useEffect(() => {
     if (!started) return
-    const { model: currentModel, begin: startLogin, method: chosenMethod, initialLogin: prestarted } = startInputs.current
     let live = true
     let following: ProviderLoginSession | null = null
     setSession(null)
     setStartError(null)
-    const start = attempt === 0 && prestarted ? Promise.resolve(prestarted) : startLogin(chosenMethod)
+    const start = attempt === 0 && initialLogin ? Promise.resolve(initialLogin) : begin(method)
     start.then(login => {
       // Closed before the kernel answered: the sign-in it started is ended, not left running.
-      if (!live) { if (login.login_id) void currentModel.cancelLogin(login.login_id).catch(failure => reportUiError("accounts.cancel-login", failure)); return }
-      following = new ProviderLoginSession(currentModel, login)
+      if (!live) { if (login.login_id) void model.cancelLogin(login.login_id).catch(failure => reportUiError("accounts.cancel-login", failure)); return }
+      following = new ProviderLoginSession(model, login)
       setSession(following)
     }).catch(failure => {
       if (!live) return
@@ -418,6 +414,7 @@ const LoginDialog = memo(function LoginDialog({ model, account, method: initial,
     })
     return () => { live = false; if (following && !ended.current) void following.cancel().catch(failure => reportUiError("accounts.cancel-login", failure)); following?.close() }
     // One sign-in per attempt: it starts when the method is settled or Retry begins a fresh code.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [started, attempt])
   const close = () => {
     if (ended.current) return

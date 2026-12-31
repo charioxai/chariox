@@ -155,70 +155,13 @@ export function useAppVisibility() {
   const areaAvailable = (area: string) =>
     areas.state === "data" && areas.data.some(row => row.area === area && row.availability.state === "available")
   const cameraAvailable = advertised?.camera ?? areaAvailable("camera")
-  // Never fall back to `areaAvailable("modem")`: Linux ModemManager reports the modem area available
-  // even on machines with no voice modem, which would flash Phone on then off when calls status settles.
   const phone = advertised?.phone
-    ?? (livePhone.state === "data" ? livePhone.data.voice_capable : false)
+    ?? (livePhone.state === "data" ? livePhone.data.voice_capable : undefined)
+    ?? areaAvailable("modem")
   const messages = advertised?.messages
     ?? (liveMessages.state === "data" ? liveMessages.data.sms_capable : false)
   return useCallback(
     (app: { readonly id: string }) => (app.id === "store" ? store : isAppVisibleForMachine(app, { phone, messages, camera: cameraAvailable })),
     [store, phone, messages, cameraAvailable],
   )
-}
-
-const GATED_APP_IDS = new Set(["phone", "messages", "camera", "store"])
-
-/**
- * Keeps already-painted Desktop and Dock icons in place when a capability-gated app (`phone`, `messages`,
- * `camera`, `store`) becomes visible after first paint on a fresh browser: late arrivals append at the end
- * until the next load (when remembered capabilities paint them in canonical order on frame 1). Switching
- * between two known machines resets to canonical order for the newly selected machine.
- */
-export function useStableVisibleOrder<T>(
-  items: readonly T[],
-  idOf: (item: T) => string,
-  userOrderKey?: string,
-): readonly T[] {
-  const machineId = useContext(SelectedMachineContext)?.kernel?.id ?? null
-  const stateRef = useRef<{
-    machineId: KernelId | null
-    userOrderKey: string | undefined
-    initial: Set<string>
-    late: string[]
-  } | null>(null)
-  const currentIds = items.map(idOf)
-  const switchedMachine = Boolean(
-    stateRef.current && stateRef.current.machineId !== null && machineId !== null && stateRef.current.machineId !== machineId,
-  )
-  const userReordered = Boolean(stateRef.current && stateRef.current.userOrderKey !== userOrderKey)
-  if (!stateRef.current || switchedMachine || userReordered) {
-    stateRef.current = { machineId, userOrderKey, initial: new Set(currentIds), late: [] }
-  } else {
-    if (stateRef.current.machineId === null && machineId !== null) stateRef.current.machineId = machineId
-    const { initial, late } = stateRef.current
-    for (const id of currentIds) {
-      if (!initial.has(id) && !late.includes(id)) {
-        if (GATED_APP_IDS.has(id)) late.push(id)
-        else initial.add(id)
-      }
-    }
-  }
-  const late = stateRef.current.late
-  if (late.length === 0) return items
-  const lateSet = new Set(late)
-  const head: T[] = []
-  const lateById = new Map<string, T>()
-  for (const item of items) {
-    const id = idOf(item)
-    if (lateSet.has(id)) lateById.set(id, item)
-    else head.push(item)
-  }
-  if (lateById.size === 0) return items
-  const tail: T[] = []
-  for (const id of late) {
-    const item = lateById.get(id)
-    if (item) tail.push(item)
-  }
-  return [...head, ...tail]
 }

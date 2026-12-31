@@ -135,13 +135,12 @@ export class VaultEntriesModel {
   }
 
   /** The caller owns this short-lived value; it never enters shared state. A failure says what the person can do next, never the wording of the transport. */
-  async reveal(id: string): Promise<{ readonly ok: true; readonly value: string; readonly username?: string } | VaultRevealFailure> {
+  async reveal(id: string): Promise<{ readonly ok: true; readonly value: string } | VaultRevealFailure> {
     try {
       await this.port.whenReady?.()
       const result = ownerVaultResult(await this.port.send(ownerVaultRequest({ action: "reveal", id })), "revealed")
       if (result.id !== id || typeof result.value !== "string") throw Error("Unconfirmed reveal")
-      const username = typeof result.username === "string" && result.username.length > 0 ? result.username : undefined
-      return username !== undefined ? { ok: true, value: result.value, username } : { ok: true, value: result.value }
+      return { ok: true, value: result.value }
     } catch (error) {
       const code = errorCode(error)
       if (code === "vault_locked") return { ok: false, reason: "locked", error }

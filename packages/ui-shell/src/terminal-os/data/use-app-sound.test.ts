@@ -5,8 +5,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { cleanup, renderHook } from "@testing-library/react"
 import type { FeedWatcher, KernelId, Navigator } from "@chariox/terminal-domain"
-import { playAppSound, type AppSoundTools } from "./app-sound-runtime.js"
-import { useAppSound } from "./use-app-sound.js"
+import { playAppSound, useAppSound, type AppSoundTools } from "./use-app-sound.js"
 
 function sound(load: (tools: AppSoundTools) => Promise<AppSoundTools> = async tools => tools) {
   const heard: string[] = []
@@ -68,7 +67,7 @@ test("a player that did not load is asked for again with the next frame", async 
   assert.deepEqual([tries, heard], [2, ["begins", "2"]])
 })
 
-test("a browser that cannot decode the sound does not offer to play it", async t => {
+test("a browser that cannot decode the sound does not offer to play it", t => {
   t.after(cleanup)
   const watched: string[] = []
   const navigator = { watchKernelFeed: (kernelId: string) => { watched.push(kernelId); return () => {} } } as unknown as Navigator
@@ -76,11 +75,9 @@ test("a browser that cannot decode the sound does not offer to play it", async t
   t.after(() => { if (before) Object.defineProperty(globalThis, "AudioDecoder", before); else Reflect.deleteProperty(globalThis, "AudioDecoder") })
   Reflect.deleteProperty(globalThis, "AudioDecoder")
   renderHook(() => useAppSound(navigator, "one\ntwo"))
-  await settled()
   assert.deepEqual(watched, [])
   Object.defineProperty(globalThis, "AudioDecoder", { configurable: true, value: class {} })
   renderHook(() => useAppSound(navigator, "one\ntwo"))
-  await settled()
   assert.deepEqual(watched, ["one", "two"])
 })
 

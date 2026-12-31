@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-10 / MP-11: one process-bound grant for the whole local kernel.
 import assert from "node:assert/strict"
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
@@ -53,17 +51,17 @@ test("--no-wait leaves the pending request with the kernel: exit 6 and no proces
   assert.deepEqual(pending.requests, [{ RequestKernelAccess: { term: "until_holder_exits", no_wait: true } }])
   assert.deepEqual(JSON.parse(pending.out), {
     status: "pending",
+    holder_pid: 4242,
     message: "Waiting for the owner.",
-    note: "Access is bound to your running agent session (if your agent exits, the request is withdrawn). Run chariox access status to check the decision.",
+    note: "Keep holder PID 4242 running while waiting for approval (if it exits, the request is withdrawn). Run chariox access status to check the decision.",
   })
   assert.equal(pending.exit, 6)
   const grant = { grant_id: "access-1", owner_user_id: "local", holder_pid: 4242, holder_executable: "/usr/bin/codex", term: "until_holder_exits" }
-  const expectedGrant = { grant_id: "access-1", owner_user_id: "local", holder_executable: "/usr/bin/codex", term: "until_holder_exits" }
   const standing = await run(["access", "request", "--until-exit", "--no-wait"], status("granted", { grant }))
-  assert.deepEqual(JSON.parse(standing.out), expectedGrant)
+  assert.deepEqual(JSON.parse(standing.out), grant)
   assert.equal(standing.exit, undefined)
   const following = await run(["access", "request", "--until-exit", "--no-wait"], status("granted", { grant, follows: 2 }))
-  assert.deepEqual(JSON.parse(following.out), { ...expectedGrant, follows: 2 })
+  assert.deepEqual(JSON.parse(following.out), { ...grant, follows: 2 })
   const empty = JSON.parse((await run(["access", "request", "--until-exit", "--no-wait"], status("granted", { grant, follows: 0 }))).out)
   assert.equal(empty.follows, 0)
   assert.match(empty.note, /follows nothing.*events subscribe --like/)
@@ -72,31 +70,31 @@ test("--no-wait leaves the pending request with the kernel: exit 6 and no proces
     { kernel_id: "k-rent", name: "gpu-box", reason: "owner's kernel covered by active access grant (no new approval needed)", via: "hosted", status: "online" },
   ]
   const covered = JSON.parse((await run(["access", "request", "--until-exit", "--no-wait"], status("granted", { grant, kernels }))).out)
-  assert.deepEqual(covered, { ...expectedGrant, kernels })
+  assert.deepEqual(covered, { ...grant, kernels })
 })
 
 test("access status asks the kernel about one holder identity and prints its state and reason", async () => {
   const granted = await run(["access", "status"], status("granted"))
   assert.deepEqual(granted.requests, [{ GetKernelAccessStatus: {} }])
-  assert.equal(granted.out, '{"status":"granted"}')
+  assert.equal(granted.out, '{"status":"granted","holder_pid":4242}')
   const kernels = [
     { kernel_id: "k-local", name: "mac", reason: "local kernel covered by active access grant", status: "online" },
     { kernel_id: "k-rent", name: "gpu-box", reason: "owner's kernel covered by active access grant (no new approval needed)", via: "hosted", status: "online" },
   ]
   const grantedWithKernels = JSON.parse((await run(["access", "status"], status("granted", { kernels }))).out)
-  assert.deepEqual(grantedWithKernels, { status: "granted", kernels })
+  assert.deepEqual(grantedWithKernels, { status: "granted", holder_pid: 4242, kernels })
   const followsNothing = JSON.parse((await run(["access", "status"], status("granted", { follows: 0 }))).out)
-  assert.deepEqual({ ...followsNothing, note: undefined }, { status: "granted", follows: 0, note: undefined })
+  assert.deepEqual({ ...followsNothing, note: undefined }, { status: "granted", holder_pid: 4242, follows: 0, note: undefined })
   assert.match(followsNothing.note, /follows nothing.*events subscribe --like <grant id>/)
   assert.equal(JSON.parse((await run(["access", "status"], status("granted", { follows: 3 }))).out).note, undefined)
   const named = await run(["access", "status", "--holder-pid", "4243"], status("not_requested"))
   assert.deepEqual(named.requests, [{ GetKernelAccessStatus: { holder_pid: 4243 } }])
-  assert.equal(named.out, '{"status":"not_requested"}')
+  assert.equal(named.out, '{"status":"not_requested","holder_pid":4242}')
   assert.equal(JSON.parse(named.out).kernels, undefined)
   const emptyKernels = await run(["access", "status"], status("not_requested", { kernels: [] }))
-  assert.equal(emptyKernels.out, '{"status":"not_requested"}')
+  assert.equal(emptyKernels.out, '{"status":"not_requested","holder_pid":4242}')
   const refused = await run(["access", "status"], status("ended", { reason: { code: "access_refused", message: "the user refused access" } }))
-  assert.deepEqual(JSON.parse(refused.out), { status: "ended", reason: "access_refused", message: "the user refused access" })
+  assert.deepEqual(JSON.parse(refused.out), { status: "ended", holder_pid: 4242, reason: "access_refused", message: "the user refused access" })
   // A pid outside the caller's chain is the kernel's refusal, never the caller's own grant.
   const outside = await run(["access", "status", "--holder-pid", "99999999"], { error: { code: "kernel_access_not_covered", message: "not covered", retryable: false } })
   assert.equal(outside.out, "")
@@ -247,18 +245,11 @@ test("C1030-3: access request --durable and access reattach send durable/reattac
     term: "until_holder_exits",
     durable_identity_id: "durable-1",
   }
-  const expectedReattachedGrant = {
-    grant_id: "access-9",
-    owner_user_id: "local",
-    holder_executable: "/usr/local/bin/runner",
-    term: "until_holder_exits",
-    durable_identity_id: "durable-1",
-  }
   const reattached = await run(["access", "reattach", "--holder-pid", "4242"], status("granted", { grant }))
   assert.deepEqual(reattached.requests, [{
     RequestKernelAccess: { holder_pid: 4242, term: "until_holder_exits", no_wait: true, durable: true, reattach_only: true },
   }])
-  assert.deepEqual(JSON.parse(reattached.out), expectedReattachedGrant)
+  assert.deepEqual(JSON.parse(reattached.out), grant)
   assert.equal(reattached.exit, undefined)
 
   const previousErr = process.stderr.write
@@ -420,21 +411,21 @@ test("row 1352: access request --no-wait fails cleanly instead of exiting 6 when
   }
 })
 
-test("access request --no-wait and access status warn that agent exit withdraws a pending request and refuse self-bound --no-wait", async () => {
+test("access request --no-wait and access status warn that holder exit withdraws a pending request and refuse self-bound --no-wait", async () => {
   const pendingReq = await run(["access", "request", "--until-exit", "--no-wait"], status("pending"))
   assert.equal(pendingReq.exit, 6)
-  const pendingReqJson = JSON.parse(pendingReq.out) as { status: string; note: string }
+  const pendingReqJson = JSON.parse(pendingReq.out) as { status: string; holder_pid: number; note: string }
   assert.equal(pendingReqJson.status, "pending")
-  assert.match(pendingReqJson.note, /running agent session.*withdrawn.*chariox access status/)
+  assert.match(pendingReqJson.note, /Keep holder PID 4242 running.*withdrawn.*chariox access status/)
 
   const pendingStatus = await run(["access", "status"], status("pending", {
     reason: { code: "kernel_access_pending", message: "Waiting for the owner. This request expires at 2026-12-21T10:00Z." },
   }))
   assert.equal(pendingStatus.exit, undefined)
-  const pendingStatusJson = JSON.parse(pendingStatus.out) as { status: string; note: string; reason: string }
+  const pendingStatusJson = JSON.parse(pendingStatus.out) as { status: string; holder_pid: number; note: string; reason: string }
   assert.equal(pendingStatusJson.status, "pending")
   assert.equal(pendingStatusJson.reason, "kernel_access_pending")
-  assert.match(pendingStatusJson.note, /running agent session.*withdrawn/)
+  assert.match(pendingStatusJson.note, /Keep holder PID 4242 running.*withdrawn/)
 
   const previousErr = process.stderr.write
   let stderr = ""
@@ -456,9 +447,9 @@ test("access request --no-wait and access status warn that agent exit withdraws 
       status("pending", { holder_pid: process.pid, holder_executable: "/usr/bin/codex" }),
     )
     assert.equal(samePidDifferentExecutable.exit, 6)
-    const nsPending = JSON.parse(samePidDifferentExecutable.out) as { status: string; note: string }
+    const nsPending = JSON.parse(samePidDifferentExecutable.out) as { status: string; holder_pid: number; note: string }
     assert.equal(nsPending.status, "pending")
-    assert.equal(Object.hasOwn(nsPending, "holder_pid"), false)
+    assert.equal(nsPending.holder_pid, process.pid)
     assert.match(nsPending.note, /withdrawn/)
 
     stderr = ""
@@ -473,29 +464,5 @@ test("access request --no-wait and access status warn that agent exit withdraws 
     assert.match(withdrawnErr.error.message, /withdrawn before the owner could approve/)
   } finally {
     process.stderr.write = previousErr
-  }
-})
-
-test("Row 3000: access request, status and reattach never emit holder_pid in stdout or notes", async () => {
-  const grant = {
-    grant_id: "access-3000",
-    owner_user_id: "local",
-    holder_pid: 98765,
-    holder_executable: "/usr/bin/codex",
-    term: "until_holder_exits",
-  }
-  const cases = [
-    await run(["access", "request", "--until-exit", "--no-wait"], status("pending", { holder_pid: 98765 })),
-    await run(["access", "request", "--until-exit", "--no-wait"], status("granted", { holder_pid: 98765, grant })),
-    await run(["access", "request", "--until-exit"], { response: { KernelAccessGranted: { grant } } }),
-    await run(["access", "status"], status("pending", { holder_pid: 98765 })),
-    await run(["access", "status"], status("granted", { holder_pid: 98765 })),
-    await run(["access", "status"], status("ended", { holder_pid: 98765 })),
-    await run(["access", "reattach"], status("granted", { holder_pid: 98765, grant })),
-  ]
-  for (const result of cases) {
-    const parsed = JSON.parse(result.out) as Record<string, unknown>
-    assert.equal(Object.hasOwn(parsed, "holder_pid"), false, `stdout must not include holder_pid: ${result.out}`)
-    assert.doesNotMatch(result.out, /holder_pid|\b98765\b/, `stdout must not expose the agent's own PID: ${result.out}`)
   }
 })

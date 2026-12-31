@@ -2,19 +2,6 @@ use super::DaemonApp;
 use crate::error::DaemonError;
 use crate::session::{PromptQueueItem, PromptStatus, PromptSubmissionOutcome, RuntimeSession};
 
-/// Inputs for committing a projected leased-turn ending atomically with its settlement record.
-pub struct ProjectedRemoteCompletion<'a> {
-    pub session_id: &'a str,
-    pub agent_id: &'a str,
-    pub expected_prompt_id: &'a str,
-    pub leased_agent_id: &'a str,
-    pub worker_provider_run_id: &'a str,
-    pub settled_at_ms: u64,
-    pub provider_termination: Option<crate::provider::ProviderRunTermination>,
-    pub failure: Option<crate::provider::TurnOutcome>,
-    pub projection_sequence: Option<u64>,
-}
-
 impl DaemonApp {
     fn prompt_source_attribution(
         &self,
@@ -198,115 +185,6 @@ impl DaemonApp {
                 session_id: session_id.to_string(),
             })?;
         self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
-        Ok(completed)
-    }
-
-    /// Commits a projected leased-turn ending atomically with its `RemotePromptSettlement`
-    /// record and unbound worker run (store first, memory second). Returns `Ok(None)` if Stop
-    /// or another settlement already removed `expected_prompt_id`. If Stop marked the turn
-    /// `Cancelling` before commit, cancellation wins: status becomes `Cancelled`, failure and
-    /// termination are dropped, and the agent is not put in `Error`.
-    pub fn prompt_owner_commit_projected_remote_completion(
-        &mut self,
-        commit: ProjectedRemoteCompletion<'_>,
-        record_settlement: impl FnOnce(&Self, &PromptQueueItem),
-    ) -> Result<Option<PromptQueueItem>, DaemonError> {
-        let ProjectedRemoteCompletion {
-            session_id,
-            agent_id,
-            expected_prompt_id,
-            leased_agent_id,
-            worker_provider_run_id,
-            settled_at_ms,
-            provider_termination,
-            failure,
-            projection_sequence,
-        } = commit;
-        let _writes = self.prompt_state_owner.lock_prompt_state_writes();
-        let mut sessions = self.sessions.write();
-        let session = sessions.get_session(session_id)?;
-        let is_ephemeral = sessions.is_ephemeral_session(session_id);
-        let completed = self.prompt_state_owner.complete_active_prompt_with_commit(
-            &session,
-            agent_id,
-            Some(expected_prompt_id),
-            |previous, queued| {
-                // Lock order: session -> prompt owner -> agent.
-                let mut agents = self.agents.write();
-                let agent = agents.get_agent(agent_id)?;
-                if agent.session_id() != session_id {
-                    return Err(DaemonError::AgentNotInSession {
-                        session_id: session_id.to_string(),
-                        agent_id: agent_id.to_string(),
-                    });
-                }
-                let cancelling = previous.status() == PromptStatus::Cancelling;
-                let mut ended = previous.clone();
-                ended.set_status(if cancelling {
-                    PromptStatus::Cancelled
-                } else {
-                    PromptStatus::Completed
-                });
-                let effective_termination = if cancelling {
-                    None
-                } else {
-                    provider_termination.clone()
-                };
-                let effective_failure = if cancelling { None } else { failure.clone() };
-                let record =
-                    crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::new(
-                        session_id,
-                        agent_id,
-                        ended,
-                        Some(leased_agent_id.to_string()),
-                        worker_provider_run_id,
-                        settled_at_ms,
-                        effective_termination,
-                        effective_failure,
-                        None,
-                    )
-                    .with_ending_shown()
-                    .with_projection_sequence(projection_sequence);
-                let mirrored = sessions.mirror_agent_prompt_state(
-                    session_id,
-                    agent_id,
-                    None,
-                    queued.clone(),
-                )?;
-                let committed = crate::durable_prompt_state::CommittedAgentFields {
-                    state: record.failed().then_some(crate::agent::AgentState::Error),
-                    worker_run: Some(crate::durable_prompt_state::CommittedWorkerRun::Unbound),
-                };
-                if !is_ephemeral {
-                    if let Err(error) = crate::durable_prompt_state::append_durable_prompt_state_event_with_remote_settlement(
-                        &self.durable_state,
-                        &mirrored,
-                        record,
-                        committed.clone(),
-                    ) {
-                        sessions.mirror_agent_prompt_state(
-                            session_id,
-                            agent_id,
-                            Some(previous.clone()),
-                            queued.clone(),
-                        )?;
-                        return Err(error);
-                    }
-                }
-                agents.apply_committed_agent_fields(agent_id, &committed)?;
-                Ok(())
-            },
-        )?;
-        drop(sessions);
-        drop(_writes);
-        if let Some(completed_prompt) = completed.as_ref() {
-            // Write history and completed-turn settlement directly after `sessions` and
-            // `prompt_state_owner` unlock (never under those locks, so slow history I/O cannot
-            // stall other Rooms) and before refreshing the lock-free session projection.
-            record_settlement(self, completed_prompt);
-            self.provider_process_projection.invalidate();
-            self.refresh_prompt_owner_session_projection(session_id)?;
-        }
         Ok(completed)
     }
 

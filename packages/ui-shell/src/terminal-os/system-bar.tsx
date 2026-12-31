@@ -6,9 +6,10 @@
 // "Open windows" menu.
 import { SteadyTitle } from "../design-system/SteadyTitle.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { Fragment, memo, useEffect, useRef, useState, type ReactNode } from "react"
+import { createPortal } from "react-dom"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
-import { loadSystemBarWindowsMenu, SystemBarWindowsMenu } from "./lazy-surfaces.js"
+import { useChoiceMenu } from "./use-choice-menu.js"
 
 import type { Desk, WindowFrame } from "@chariox/terminal-os-model"
 import { activeTabForFrame, observeWindowSwitcherOverflow, visibleDeskWindows } from "@chariox/terminal-os-model"
@@ -17,14 +18,13 @@ import type { ClientStorage, KernelId, Navigator, OutlineKernel } from "@chariox
 import { useOpenRoomActivities } from "./data/use-open-room-activities.js"
 import { ProviderUsage } from "./provider-usage.js"
 import { MachineChip } from "./machine-chip.js"
-import { observeMachineNameRoom } from "./machine-name-room.js"
 
 import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
 import { WindowIcon } from "./window-icon.js"
 import { windowTitle } from "./window-title.js"
 
-export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, isPoppedOut = () => false, navigator, storage, principal, kernels: outline, desk, onReveal, onClose, onDesks, onShortcuts, deskOverviewOpen, topBarAutoHide, onToggleTopBar, headersHidden, onToggleHeaders, fullscreen, onToggleFullscreen, dockHidden, onToggleDock, updateBadge, windowAudio, hiddenDeskAudio = false, topBarRight, topBarSlotContext }: {
+export const SystemBar = memo(function SystemBar({ clock, status, isPoppedOut = () => false, navigator, storage, principal, kernels: outline, desk, onReveal, onClose, onDesks, onShortcuts, deskOverviewOpen, topBarAutoHide, onToggleTopBar, headersHidden, onToggleHeaders, fullscreen, onToggleFullscreen, dockHidden, onToggleDock, updateBadge, windowAudio, hiddenDeskAudio = false, topBarRight, topBarSlotContext }: {
   /** Row 989: the waiting Software Update count of a machine, shown on its row of the machine menu. */
   readonly updateBadge?: ((id: KernelId) => number) | undefined
   /** Row 1264: whether a window on this desk is playing browser audio, with mute action. */
@@ -34,7 +34,6 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
   /** Who is using the screen (an agent's UI calls), beside the Desks button. */
   readonly clock: ReactNode
   readonly status?: ReactNode
-  readonly talkNotice?: ReactNode
   readonly isPoppedOut?: (frameId: string) => boolean
   /** Optional controls contributed at the far right of the top bar (after Fullscreen). */
   readonly topBarRight?: readonly TopBarExtensionItem[]
@@ -65,12 +64,9 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
 }) {
   const area = useRef<HTMLDivElement | null>(null)
   const strip = useRef<HTMLElement | null>(null)
-  const bar = useRef<HTMLElement | null>(null)
-  useLayoutEffect(() => bar.current ? observeMachineNameRoom(bar.current) : undefined, [])
   const [collapsed, setCollapsed] = useState(false)
   const activities = useOpenRoomActivities(navigator, desk)
   const [menuOpen, setMenuOpen] = useState(false)
-  useEffect(() => { if (collapsed) void loadSystemBarWindowsMenu() }, [collapsed])
   useEffect(() => {
     const areaNode = area.current, stripNode = strip.current
     const view = areaNode?.ownerDocument.defaultView
@@ -95,7 +91,8 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
     })
   }, [])
   const menuTrigger = useRef<HTMLButtonElement>(null)
-  const closeMenu = useCallback(() => setMenuOpen(false), [])
+  const menu = useRef<HTMLDivElement>(null)
+  useChoiceMenu(menuOpen ? menuTrigger.current : null, menu, () => setMenuOpen(false))
   const topBarAction = topBarAutoHide ? "Keep top bar fixed" : "Let top bar collapse"
   const headersAction = headersHidden ? "Show headers" : "Hide headers"
   const fullscreenAction = fullscreen ? "Exit full screen" : "Enter full screen"
@@ -106,7 +103,7 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
   const visibleWindows = desk ? visibleDeskWindows(desk) : []
   const openWindows = visibleWindows.map(frame => frame.id).join(" ")
   return (
-    <header ref={bar} className="system-bar" aria-label="System bar" data-provider-menu-open={providerMenuOpen ? "true" : undefined} {...cachedViewMarks("system-bar", true)}>
+    <header className="system-bar" aria-label="System bar" data-provider-menu-open={providerMenuOpen ? "true" : undefined} {...cachedViewMarks("system-bar", true)}>
       <span className="system-dock-slot"><ActionControl action="dock.hide"><button type="button" className="bar-button" data-action="toggle-dock" data-tooltip-shortcut="toggleDock" data-tooltip={dockAction} data-tooltip-placement="bottom" aria-label={dockAction} aria-expanded={!dockHidden} onClick={onToggleDock}><Icon name="panel" /></button></ActionControl></span>
       <div ref={area} className={`system-window-area${collapsed ? " collapsed" : ""}${menuOpen ? " open" : ""}`}>
         <nav ref={strip} className="system-window-strip" aria-label="Open windows">
@@ -131,12 +128,31 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
             )
           })}
         </nav>
-        <ActionControl action="window.focus"><button type="button" ref={menuTrigger} className={`bar-button window-overflow-button${menuOpen ? " active" : ""}`} data-action="window-switcher" aria-label="Open windows" aria-haspopup="menu" aria-expanded={menuOpen} onPointerEnter={() => { void loadSystemBarWindowsMenu() }} onFocus={() => { void loadSystemBarWindowsMenu() }} onClick={() => setMenuOpen(open => !open)}><Icon name="cascade" /></button></ActionControl>
-        {menuOpen && desk && menuTrigger.current ? (
-          <SystemBarWindowsMenu anchor={menuTrigger.current} desk={desk} visibleWindows={visibleWindows} activities={activities} isPoppedOut={isPoppedOut} onReveal={reveal} onCloseWindow={close} onClose={closeMenu} />
+        <ActionControl action="window.focus"><button type="button" ref={menuTrigger} className={`bar-button window-overflow-button${menuOpen ? " active" : ""}`} data-action="window-switcher" aria-label="Open windows" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen(open => !open)}><Icon name="cascade" /></button></ActionControl>
+        {menuOpen && desk ? createPortal(
+          <div ref={menu} className="provider-menu window-reference-menu" role="menu" aria-label="Open windows">
+            <div className="provider-account-list">
+              {visibleWindows.map(frame => {
+                const poppedOut = isPoppedOut(frame.id)
+                const focused = desk?.focusedWindowId === frame.id
+                const title = windowTitle(frame)
+                const tab = activeTabForFrame(frame)
+                const activity = activities[frame.id] ?? null
+                return (
+                  <div key={frame.id} className={`provider-account window-menu-reference${focused ? " active" : ""}`}>
+                    <ActionControl action="window.focus"><button type="button" role="menuitem" className="window-menu-reveal" data-reveal-window={frame.id} aria-label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}`} onClick={() => reveal(frame)}>
+                      <span className="provider-account-copy window-menu-copy"><WindowIcon tab={tab} /><span className="provider-account-name">{title}</span></span>
+                      <span className="provider-account-usage">{poppedOut ? "Browser tab" : focused ? "Focused" : frame.minimized ? "Minimized" : "Open"}</span>
+                    </button></ActionControl>
+                    <ActionControl action="window.close"><button type="button" role="menuitem" className="system-window-close" data-action="close-system-window" data-close-window={frame.id} aria-label={`Close ${title} window`} onClick={() => close(frame)}><Icon name="close" /></button></ActionControl>
+                  </div>
+                )
+              })}
+            </div>
+          </div>, menuTrigger.current!.closest(".shell")!
         ) : null}
       </div>
-      <div className="system-bar-notice-slot" data-reload-notice-slot="system-bar">{talkNotice}</div>
+      <div className="system-bar-notice-slot" data-reload-notice-slot="system-bar" />
       {status}
       <MachineChip navigator={navigator} kernels={outline} desk={desk} {...(updateBadge ? { updateBadge } : {})} />
       <ActionControl action="desk.overview"><button type="button" className={`bar-button desks-button${deskOverviewOpen ? " active" : ""}${hiddenDeskAudio ? " has-audio" : ""}`} data-action="desk-overview" data-hidden-desk-audio={hiddenDeskAudio ? "true" : undefined} data-tooltip-shortcut="deskOverview" data-tooltip-placement="bottom" data-tooltip={hiddenDeskAudio ? "Desks · Audio playing on another desk" : "Desks"} aria-label={hiddenDeskAudio ? "Desks, audio playing on another desk" : "Desks"} aria-pressed={deskOverviewOpen} onClick={onDesks}><Icon name="desks" />{hiddenDeskAudio ? <span className="desks-audio-dot" aria-hidden="true" /> : null}</button></ActionControl>

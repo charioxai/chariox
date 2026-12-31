@@ -172,36 +172,17 @@ impl CharioxCredentialRegistry {
             });
         }
         if let Some(previous) = previous {
-            let prev_binding = previous
+            let binding = previous
                 .metadata
                 .as_ref()
                 .and_then(|m| m.use_binding.as_ref());
-            let next_binding = credential
-                .metadata
-                .as_ref()
-                .and_then(|m| m.use_binding.as_ref());
-            // Row 2989: an existing password-only browser entry for the exact same site may
-            // upgrade in place to a SiteLogin (username + password) when the owner submits both.
-            // Any other site, extra use, non-browser use, or different source is refused.
-            let same_site_login_upgrade = matches!(
-                (prev_binding, next_binding),
-                (Some(prev), Some(next))
-                    if prev.value_kind == crate::config::VaultValueKind::Secret
-                        && next.value_kind == crate::config::VaultValueKind::SiteLogin
-                        && prev.target == next.target
-                        && matches!(prev.target, crate::config::VaultUseTarget::Site { .. })
-                        && prev.extra_targets.is_empty()
-                        && next.extra_targets.is_empty()
-                        && previous.source == credential.source
-                        && previous.injection == crate::config::UserCredentialInjectionConfig::Browser
-                        && credential.injection == crate::config::UserCredentialInjectionConfig::Browser
-                        && previous.allowed_uses == [crate::config::UserCredentialUse::Browser]
-                        && credential.allowed_uses == [crate::config::UserCredentialUse::Browser]
-            );
             if change == UseChange::Refused
-                && prev_binding.is_some()
-                && prev_binding != next_binding
-                && !same_site_login_upgrade
+                && binding.is_some()
+                && binding
+                    != credential
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.use_binding.as_ref())
             {
                 return Err(DaemonError::LocalTransport {
                     operation: "credential.upsert",
@@ -327,20 +308,6 @@ pub fn validate_credential_registration(
         .and_then(|m| m.use_binding.as_ref())
     {
         binding.validate()?;
-        if binding.value_kind == crate::config::VaultValueKind::SiteLogin
-            && (!matches!(binding.target, crate::config::VaultUseTarget::Site { .. })
-                || !binding.extra_targets.is_empty()
-                || credential.injection != crate::config::UserCredentialInjectionConfig::Browser
-                || credential.allowed_uses != [crate::config::UserCredentialUse::Browser])
-        {
-            return Err(DaemonError::LocalTransport {
-                operation: "credential.register",
-                message: format!(
-                    "credential `{}` is a site login and may only be used for browser sign-in on its site",
-                    credential.id
-                ),
-            });
-        }
         if let crate::config::VaultUseTarget::Site { origin } = &binding.target {
             let primary_is_http = matches!(
                 credential.injection,

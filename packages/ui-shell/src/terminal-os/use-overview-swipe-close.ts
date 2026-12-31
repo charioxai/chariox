@@ -168,9 +168,9 @@ export function useOverviewSwipeClose(
       const scrolled = Math.abs(readScrollLeft() - origin.scrollLeft) > SCROLL_CANCEL_PX
 
       if (origin.kind === "outside") {
-        if (event.touches.length === 0 && !origin.moved && !scrolled && Math.hypot(dx, dy) < TAP_SLOP_PX && event.cancelable) {
+        if (event.touches.length === 0 && !origin.moved && !scrolled && Math.hypot(dx, dy) < TAP_SLOP_PX) {
           swallowedRef.current = true
-          event.preventDefault()
+          if (event.cancelable) event.preventDefault()
           outsideRef.current()
         }
         return

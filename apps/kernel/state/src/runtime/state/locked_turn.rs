@@ -329,8 +329,7 @@ pub fn request_waits(request: &LocalDaemonRequest) -> bool {
         ),
         R::Store(store) => matches!(store, StoreRequest::Install { .. }),
         // Accounts, access, deleting for good, and work that later runs without the owner.
-        R::ExportDebugBundle(_)
-        | R::ApproveBrowserImport(_)
+        R::ApproveBrowserImport(_)
         | R::RegisterCredential(_)
         | R::UpsertCredential(_)
         | R::RemoveCredential(_)

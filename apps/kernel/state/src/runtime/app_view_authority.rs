@@ -11,13 +11,11 @@ use std::sync::{
 };
 
 type AgentGrantCheck = Arc<dyn Fn(&AgentService) -> bool + Send + Sync>;
-type LiveAuthorityGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 #[derive(Clone)]
 pub struct AppViewAuthority {
     agent: Option<(AgentServiceStore, AgentGrantCheck)>,
     browser: Option<AgentRunFence>,
     installation: Option<(Arc<AtomicU64>, u64)>,
-    live_guard: Option<LiveAuthorityGuard>,
 }
 impl AppViewAuthority {
     pub fn new(
@@ -59,18 +57,8 @@ impl AppViewAuthority {
             agent,
             browser,
             installation: retained_epoch,
-            live_guard: None,
         }
     }
-
-    /// Attaches a dynamic eligibility check evaluated outside `agent_store.read()` (used for
-    /// headless Assistant App views without an explicit grant so a live phone call or Room
-    /// share cancels waiting view calls immediately without introducing lock-order inversion).
-    pub fn with_live_guard(mut self, guard: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        self.live_guard = Some(Arc::new(guard));
-        self
-    }
-
     pub fn check(&self) -> Result<(), AppViewChannelError> {
         self.commit(|| Ok(()))
     }
@@ -103,11 +91,8 @@ impl AppViewAuthority {
         &self,
         call: impl FnOnce() -> Result<T, AppViewChannelError>,
     ) -> Result<T, AppViewChannelError> {
-        if self.is_cancelled() {
-            return Err(not_granted());
-        }
         let agents = self.agent.as_ref().map(|(store, _)| store.read());
-        if self.is_epoch_or_browser_cancelled() {
+        if self.is_cancelled() {
             return Err(not_granted());
         }
         if let (Some(agents), Some((_, check))) = (&agents, &self.agent) {
@@ -118,20 +103,12 @@ impl AppViewAuthority {
         call()
     }
 
-    fn is_epoch_or_browser_cancelled(&self) -> bool {
+    /// Lock-free installation and browser epochs cancel waits permanently, including after regrant.
+    pub fn is_cancelled(&self) -> bool {
         self.installation
             .as_ref()
             .is_some_and(|(epoch, revision)| epoch.load(Ordering::Acquire) != *revision)
             || self.browser.as_ref().is_some_and(|grant| grant.cancelled())
-    }
-
-    /// Lock-free installation and browser epochs (plus any live guard) cancel waits permanently.
-    pub fn is_cancelled(&self) -> bool {
-        self.is_epoch_or_browser_cancelled()
-            || self
-                .live_guard
-                .as_ref()
-                .is_some_and(|still_allowed| !still_allowed())
     }
     pub async fn cancelled(&self) {
         while !self.is_cancelled() {

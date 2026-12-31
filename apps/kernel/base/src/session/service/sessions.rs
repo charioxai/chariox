@@ -399,18 +399,6 @@ impl SessionService {
         Ok(session.clone())
     }
 
-    pub fn note_agent_output(
-        &mut self,
-        session_id: &str,
-        agent_id: &str,
-        sequence: Option<u64>,
-    ) -> Result<RuntimeSession, DaemonError> {
-        let session = self.get_session_mut_for_operation(session_id, "note agent output")?;
-        session.note_agent_output(agent_id, sequence);
-        session.touch();
-        Ok(session.clone())
-    }
-
     pub fn upsert_external_provider_import(
         &mut self,
         session_id: &str,

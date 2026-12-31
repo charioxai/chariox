@@ -348,17 +348,16 @@ impl DaemonApp {
         let context = self.history_event_context(entry);
         match self.operational_history.append_transcript(entry, context) {
             Ok(event) => {
-                let stored_sequence = (event.sequence > 0).then_some(event.sequence);
                 if is_unread_output_history_entry(entry) {
                     if let Some(agent_id) = entry.agent_id.as_deref() {
-                        let _ = self.sessions.note_agent_output(
+                        let _ = self.sessions.note_agent_output_sequence(
                             entry.session_id.as_str(),
                             agent_id,
-                            stored_sequence,
+                            event.sequence,
                         );
                     }
                 }
-                if self.history_archive_enabled() && stored_sequence.is_some() {
+                if self.history_archive_enabled() {
                     self.enqueue_history_archive_event(&event);
                 }
             }
@@ -412,7 +411,7 @@ impl DaemonApp {
         let context = self.history_event_context(&entry);
         let append = move || match operational_history.append_transcript(&entry, context) {
             Ok(event) => {
-                if archive_enabled && event.sequence > 0 {
+                if archive_enabled {
                     if let Err(error) = operational_history.enqueue_archive_events(&[event]) {
                         crate::logging::warn_with_fields(
                             "daemon.history",

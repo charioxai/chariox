@@ -3,9 +3,6 @@
 import type { captureNotice as createCaptureNotice } from "./capture-notice.js"
 import type { RegionOverlay } from "./region-overlay.js"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
-import { cancelScreenshotCapture, registerScreenshotCancel, screenshotCancelGeneration } from "./cancel-state.js"
-
-export { cancelScreenshotCapture }
 
 const mac=/Mac|iPhone|iPad/.test(navigator.platform)
 /** Cmd+Shift+S on macOS, Ctrl+Shift+S elsewhere (Super+S belongs to the OS, plain Cmd+S is Save). */
@@ -60,15 +57,14 @@ export function mountScreenshotCapture(deps: CaptureDeps): (()=>void) | undefine
     )
   }
   const arm=()=>{
-    // Escape, a window blur, a lock-screen cancel or unmounting while the overlay's code loads drops this arm.
+    // Escape, a window blur or unmounting while the overlay's code loads drops this arm.
     const version=++arming
-    const cancelVersion=screenshotCancelGeneration()
     Promise.all([regionCode(),ensureNotice()]).then(([{regionOverlay},loadedNotice])=>{
-      if(disposed||version!==arming||cancelVersion!==screenshotCancelGeneration())return
+      if(disposed||version!==arming)return
       region??=regionOverlay(deps,loadedNotice)
       // A capture that cannot start says so; a half-built overlay would block every later attempt without a word.
       try{region.open()}catch(error){region.clear();cannotStart(error instanceof Error ? error.message : "capture could not start")}
-    },error=>{if(!disposed&&version===arming&&cancelVersion===screenshotCancelGeneration())cannotStart(error instanceof Error ? error.message : "capture could not start")})
+    },error=>{if(!disposed&&version===arming)cannotStart(error instanceof Error ? error.message : "capture could not start")})
   }
   const keydown=(event: KeyboardEvent)=>{
     if(!event.isTrusted)return
@@ -122,10 +118,10 @@ export function mountScreenshotCapture(deps: CaptureDeps): (()=>void) | undefine
   const observer=new MutationObserver(records=>{if(hasRelevantMutation(records,document))hook()});observer.observe(document.documentElement,{childList:true,subtree:true})
   for(const type of rehook)document.addEventListener(type,onActivity,{capture:true,passive:true})
   hook()
-  armRequest=arm;registerScreenshotCancel(()=>{++arming;region?.cancel()});for(const listener of armListeners)listener()
+  armRequest=arm;for(const listener of armListeners)listener()
   window.addEventListener("keydown",keydown,true);window.addEventListener("blur",blur)
   return ()=>{
-    disposed=true;armRequest=null;registerScreenshotCancel(null);for(const listener of armListeners)listener()
+    disposed=true;armRequest=null;for(const listener of armListeners)listener()
     notice?.dispose();notice=null;++arming;region?.cancel();window.removeEventListener("keydown",keydown,true);window.removeEventListener("blur",blur)
     observer.disconnect();for(const type of rehook)document.removeEventListener(type,onActivity,true)
     for(const doc of Array.from(frames.keys()))unhook(doc)

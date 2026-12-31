@@ -29,22 +29,16 @@ fn owner_value(
         return Err(failure("Enter a value up to 64 KiB."));
     }
     let metadata = entry.metadata.get_or_insert_default();
-    match metadata
+    if metadata
         .use_binding
         .as_ref()
-        .map(|binding| binding.value_kind)
+        .is_none_or(|binding| binding.value_kind != VaultValueKind::PaymentCard)
     {
-        Some(VaultValueKind::PaymentCard) => {
-            let card = crate::config::PaymentCard::parse(value, crate::session::unix_epoch_ms())?;
-            metadata.payment_card = Some(card.summary());
-            Ok(card.canonical())
-        }
-        Some(VaultValueKind::SiteLogin) => {
-            let login = crate::config::SiteLogin::parse(value)?;
-            Ok(login.canonical())
-        }
-        _ => Ok(zeroize::Zeroizing::new(value.to_owned())),
+        return Ok(zeroize::Zeroizing::new(value.to_owned()));
     }
+    let card = crate::config::PaymentCard::parse(value, crate::session::unix_epoch_ms())?;
+    metadata.payment_card = Some(card.summary());
+    Ok(card.canonical())
 }
 
 /// The hosts, uses and injection a Kind gives an entry bound to `target`.
@@ -137,12 +131,6 @@ fn owner_kind(label: &str, use_binding: &VaultUseBinding) -> Result<VaultKind, D
     if (kind == VaultKind::PaymentCard) != (use_binding.value_kind == VaultValueKind::PaymentCard) {
         return Err(failure("Choose the matching kind for this use."));
     }
-    if use_binding.value_kind == VaultValueKind::SiteLogin
-        && (kind != VaultKind::Password
-            || !matches!(use_binding.target, VaultUseTarget::Site { .. }))
-    {
-        return Err(failure("Choose the matching kind for this use."));
-    }
     Ok(kind)
 }
 
@@ -190,11 +178,6 @@ fn rekinded_credential(
     label: &str,
     use_binding: VaultUseBinding,
 ) -> Result<UserCredentialConfig, DaemonError> {
-    if VaultKind::is_site_login(previous) {
-        return Err(failure(
-            "A site login keeps its Kind and Use: its saved value holds both username and password for its site. Create a new entry for another Kind or use.",
-        ));
-    }
     let current = VaultKind::of(previous)
         .filter(|_| VaultKind::made_by_owner(previous))
         .ok_or_else(|| {
@@ -355,37 +338,15 @@ impl KernelRuntimeState {
                     .vault_secret_for_dictation(key)?
                     .ok_or_else(|| failure("This entry has no saved value. Replace it first."))?;
                 service.record_vault_activity(&id, "Viewed by owner")?;
-                if VaultKind::is_site_login(&entry) {
-                    let login = crate::config::SiteLogin::parse(value.as_str())?;
-                    OwnerVaultResult::Revealed {
-                        id,
-                        value: VaultPassphrase::new(login.password()),
-                        username: Some(VaultPassphrase::new(login.username())),
-                    }
-                } else {
-                    OwnerVaultResult::Revealed {
-                        id,
-                        value: VaultPassphrase::new(value.as_str()),
-                        username: None,
-                    }
+                OwnerVaultResult::Revealed {
+                    id,
+                    value: VaultPassphrase::new(value.as_str()),
                 }
             }
             OwnerVaultRequest::Replace { id, value } => {
                 let previous = registered_entry(&registry, &id)?;
                 let mut entry = previous.clone();
-                let value = if VaultKind::is_site_login(&previous) {
-                    let existing_raw = service
-                        .vault_secret_for_dictation(vault_key(&previous)?)?
-                        .ok_or_else(|| {
-                            failure("This site login entry has no saved username; save username and password together.")
-                        })?;
-                    let existing_login = crate::config::SiteLogin::parse(existing_raw.as_str())?;
-                    existing_login
-                        .with_password(value.expose_secret())?
-                        .canonical()
-                } else {
-                    owner_value(&mut entry, value.expose_secret())?
-                };
+                let value = owner_value(&mut entry, value.expose_secret())?;
                 self.revoke_vault_observation_values(vault_key(&previous)?)
                     .await?;
                 entry.metadata.get_or_insert_default().updated_at_ms =

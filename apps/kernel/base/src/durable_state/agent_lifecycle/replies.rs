@@ -125,65 +125,6 @@ pub fn bind(
     Ok(())
 }
 
-/// Binds any unsettled reply requests of `original_task` onto an automatic repeat `repeat_task`.
-pub fn bind_repeat(
-    tx: &Transaction<'_>,
-    room: &str,
-    agent: &str,
-    original_task: &str,
-    repeat_task: &str,
-) -> Result<(), DaemonError> {
-    let mut query = tx
-        .prepare(
-            "SELECT i.sequence
-             FROM agent_inbox i
-             WHERE i.room_id=?1
-               AND i.agent_id=?2
-               AND json_valid(i.payload)
-               AND json_extract(i.payload,'$.reply_requested')=1
-               AND (
-                   'agent-event-' || i.agent_id || '-' || i.sequence = ?3
-                   OR EXISTS(
-                       SELECT 1 FROM agent_reply_turns l
-                       WHERE l.sequence=i.sequence AND l.task_id=?3 AND l.started_by_request=1
-                   )
-               )
-               AND NOT EXISTS(
-                   SELECT 1 FROM agent_source_occurrences o
-                   WHERE o.room_id=i.room_id
-                     AND o.source_id='agent-event-' || i.agent_id || '-' || i.sequence
-               )",
-        )
-        .map_err(sql)?;
-    let sequences = query
-        .query_map(params![room, agent, original_task], |row| {
-            row.get::<_, i64>(0)
-        })
-        .map_err(sql)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(sql)?;
-    drop(query);
-    for sequence in &sequences {
-        tx.execute(
-            "INSERT INTO agent_reply_turns VALUES(?1,?2,1)
-             ON CONFLICT(sequence) DO UPDATE SET task_id=excluded.task_id,started_by_request=1",
-            params![sequence, repeat_task],
-        )
-        .map_err(sql)?;
-        forget_turn_outcome(tx, *sequence)?;
-    }
-    if !sequences.is_empty() {
-        // The repeat task now owns these reply requests; suppress publishing a cancelled terminal
-        // outcome on the superseded original task so sweeps never report `source_lost` early.
-        tx.execute(
-            "UPDATE agent_tasks SET terminal_outcome_recorded=1 WHERE room_id=?1 AND task_id=?2",
-            params![room, original_task],
-        )
-        .map_err(sql)?;
-    }
-    Ok(())
-}
-
 fn request_source(event: &InboxEvent) -> String {
     format!("agent-event-{}-{}", event.agent_id, event.sequence)
 }
@@ -333,8 +274,6 @@ pub fn reconcile_event(tx: &Transaction<'_>, event: &InboxEvent) -> Result<(), D
     };
     let (success, answer) = if started_by_request && turn_succeeded {
         (true, answer.map(|value| decode(&value)).transpose()?)
-    } else if started_by_request && answer.is_some() {
-        (false, answer.map(|value| decode(&value)).transpose()?)
     } else {
         let (success, answer) =
             reader_turn_answer(tx, event, &task, prompt.as_deref(), turn_succeeded)?;

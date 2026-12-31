@@ -66,9 +66,9 @@ export const canStartTabDrag = (event: { readonly button: number; readonly ctrlK
 export function trackPointerDrag(pointerId: number, move: (event: PointerEvent) => void, finish: (event: { readonly type: string; readonly clientX?: number; readonly clientY?: number }) => void, target: Window): () => void {
   let active = true
   const removers: (() => void)[] = []
-  const listen = <E extends Event>(node: EventTarget, type: string, callback: (event: E) => void, capture = false) => {
-    node.addEventListener(type, callback as EventListener, capture)
-    removers.push(() => node.removeEventListener(type, callback as EventListener, capture))
+  const listen = <E extends Event>(node: EventTarget, type: string, callback: (event: E) => void) => {
+    node.addEventListener(type, callback as EventListener)
+    removers.push(() => node.removeEventListener(type, callback as EventListener))
   }
   const end = (event: { readonly type: string; readonly clientX?: number; readonly clientY?: number }) => {
     if (!active) return
@@ -86,6 +86,6 @@ export function trackPointerDrag(pointerId: number, move: (event: PointerEvent) 
   listen<PointerEvent>(target, "pointercancel", event => { if (event.pointerId === pointerId) cancel() })
   listen(target, "contextmenu", cancel)
   listen(target, "blur", cancel)
-  listen<KeyboardEvent>(target, "keydown", event => { if (event.key === "Escape") { event.preventDefault(); cancel() } }, true)
+  listen<KeyboardEvent>(target, "keydown", event => { if (event.key === "Escape") cancel() })
   return cancel
 }

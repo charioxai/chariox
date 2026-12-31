@@ -141,7 +141,6 @@ export class MirrorService {
     if(command.child_splice!==undefined&&(command.child_splice!==true||command.wire!==2))throw new Error('MP-08: mirror child-list negotiation');
     if(command.layout_delta!==undefined&&(command.layout_delta!==true||command.wire!==2))throw new Error('MP-08: mirror layout-delta negotiation');
     if(command.inline_initial_packet!==undefined&&(command.inline_initial_packet!==true||command.wire!==2))throw new Error('MP-08: mirror inline-initial-packet negotiation');
-    if(command.prefetch!==undefined&&typeof command.prefetch!=='boolean')throw new Error('MP-11: mirror prefetch negotiation');
     if(command.known_sheets!==undefined&&(command.wire!==2||!Array.isArray(command.known_sheets)||command.known_sheets.length>128||command.known_sheets.some(d=>typeof d!=='string'||!/^[a-f0-9]{24}$/.test(d))))throw new Error('MP-11: invalid mirror sheet dictionary');
     if(command.known_fonts!==undefined&&(command.wire!==2||!Array.isArray(command.known_fonts)||command.known_fonts.length>128||command.known_fonts.some(d=>typeof d!=='string'||!/^[a-f0-9]{24}$/.test(d))))throw new Error('MP-11: invalid mirror font dictionary');
     // VAUDIT S3 / AU-03: only the kernel names the owner (typed client commands cannot carry it), as for the desktop.

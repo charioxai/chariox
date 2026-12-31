@@ -10,13 +10,12 @@ export const appViewStyles = `
 .terminal-os .workspace-app-view .app-view-stage { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: transparent; }
 .terminal-os .workspace-app-view .app-view-frame { position: relative; flex: 1; min-height: 0; width: 100%; height: 100%; background: transparent; }
 .terminal-os .workspace-app-view .app-view-frame > iframe { background: transparent; }
-.terminal-os .workspace-app-view .app-view-frame-staged { position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: var(--z-behind); }
+.terminal-os .workspace-app-view .app-view-frame-staged { position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: calc(var(--z-raised) * -1); }
 /* What the App asks has a strip of its own above the page: the page begins below it while the question stands there, so nothing of the App is covered. On the phone it is a sheet. */
 .terminal-os .workspace-app-view .app-view-requests { flex: 0 0 auto; box-sizing: border-box; max-height: 50%; overflow: auto; border-bottom: var(--rule); background: var(--paper); }
 .terminal-os .workspace-app-view .app-view-drop-overlay { position: absolute; inset: 0; z-index: var(--z-dropdown); display: grid; place-items: center; background: color-mix(in srgb, var(--panel) 84%, transparent); border: calc(var(--density-pad-block) / 2) dashed var(--accent); color: var(--ink); font-weight: 500; }
 .terminal-os .workspace-app-view[data-state=failed] .app-view-frame,
 .terminal-os .workspace-app-view[data-state=blocked] .app-view-frame { display: none; }
-.terminal-os .workspace-app-view .app-view-failure-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--density-gap); }
 /* Keep alpha < 1 so Chromium never marks the opaque-origin App iframe occluded and throttles its rAF before first paint. */
 .terminal-os .workspace-app-view .app-view-loading-overlay { position: absolute; inset: 0; z-index: var(--z-raised); background: color-mix(in srgb, var(--panel) 99%, transparent); display: flex; flex-direction: column; }
 .terminal-os .workspace-app-view .app-view-progress { position: relative; width: min(calc(var(--density-row) * 5), 60%); height: calc(var(--density-pad-block) * 0.75); margin-top: var(--density-pad-block); border-radius: var(--tooltip-radius); background: var(--line); overflow: hidden; }
@@ -50,7 +49,7 @@ export const appViewStyles = `
 .terminal-os .app-view-agent-pane.placement-right { border-left: var(--rule); }
 .terminal-os .app-view-agent-pane.placement-left { border-right: var(--rule); }
 .terminal-os .app-view-agent-pane.placement-bottom { width: auto; max-width: none; min-height: calc(var(--density-row) * 4); max-height: calc(var(--density-row) * 40); border-top: var(--rule); }
-.terminal-os .app-view-agent-pane.placement-floating { position: absolute; right: var(--ap-gap); bottom: var(--ap-gap); z-index: var(--z-sidebar); max-width: calc(100% - var(--ap-gap) * 2); height: min(calc(var(--density-row) * 14), calc(100% - var(--ap-gap) * 2)); border: var(--rule); border-radius: var(--agent-pane-radius); box-shadow: var(--window-shadow); overflow: hidden; }
+.terminal-os .app-view-agent-pane.placement-floating { position: absolute; right: var(--ap-gap); bottom: var(--ap-gap); z-index: calc(var(--z-dropdown) + var(--z-overlay)); max-width: calc(100% - var(--ap-gap) * 2); height: min(calc(var(--density-row) * 14), calc(100% - var(--ap-gap) * 2)); border: var(--rule); border-radius: var(--agent-pane-radius); box-shadow: var(--window-shadow); overflow: hidden; }
 .terminal-os .app-view-agent-resizer { position: absolute; z-index: var(--z-raised); }
 .terminal-os .app-view-agent-pane.placement-right > .app-view-agent-resizer { top: 0; bottom: 0; left: calc(var(--density-pad-block) * -1); width: var(--density-gap); }
 .terminal-os .app-view-agent-pane.placement-left > .app-view-agent-resizer { top: 0; bottom: 0; right: calc(var(--density-pad-block) * -1); width: var(--density-gap); }
@@ -80,7 +79,7 @@ export const appViewStyles = `
 .terminal-os .app-view-agent-title .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); flex: 0 0 auto; color: var(--muted); }
 .terminal-os .app-view-agent-title > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .app-view-agent-actions { display: flex; flex: 0 0 auto; align-items: center; gap: calc(var(--density-pad-block) / 2); }
-.terminal-os .provider-menu.app-view-agent-menu { position: fixed; right: auto; z-index: var(--z-menu); width: auto; min-width: calc(var(--density-row) * 4); }
+.terminal-os .provider-menu.app-view-agent-menu { position: fixed; right: auto; z-index: calc(var(--z-dropdown) + var(--z-overlay) + var(--z-raised)); width: auto; min-width: calc(var(--density-row) * 4); }
 .terminal-os .provider-menu.app-view-agent-menu .agent-option-choice { position: relative; width: 100%; justify-content: center; padding-inline: calc(var(--density-pad-inline) * 2.5); text-align: center; }
 .terminal-os .provider-menu.app-view-agent-menu .agent-option-choice.selected::after { position: absolute; right: var(--density-pad-inline); }
 @media (max-width: 700px) {
@@ -100,7 +99,7 @@ export const appViewStyles = `
 .terminal-os .app-view-recovery-text { flex: 1 1 ${structure["size-200"]}; min-width: 0; }
 .terminal-os .app-connect-form { display: flex; flex-direction: column; flex: 1 0 100%; gap: var(--density-gap); }
 .terminal-os .app-view-recovery-actions { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; gap: calc(var(--density-pad-block) * 1.5); }
-.terminal-os .app-dev-mode-panel { position: absolute; right: var(--ap-gap); bottom: var(--density-row); z-index: var(--z-dropdown); width: min(calc(var(--room-panel-w) * 2 + var(--density-gap) * 10), calc(100% - var(--ap-gap) * 2)); max-height: min(calc(var(--density-row) * 15 + var(--ap-kind)), calc(100% - var(--ap-gap) * 4)); overflow: auto; display: flex; flex-direction: column; gap: var(--density-gap); padding: var(--ap-kind); border: var(--rule); border-radius: var(--agent-pane-radius); background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow); }
+.terminal-os .app-dev-mode-panel { position: absolute; right: var(--ap-gap); bottom: var(--density-row); z-index: calc(var(--z-dropdown) + var(--z-overlay) + var(--z-raised)); width: min(calc(var(--room-panel-w) * 2 + var(--density-gap) * 10), calc(100% - var(--ap-gap) * 2)); max-height: min(calc(var(--density-row) * 15 + var(--ap-kind)), calc(100% - var(--ap-gap) * 4)); overflow: auto; display: flex; flex-direction: column; gap: var(--density-gap); padding: var(--ap-kind); border: var(--rule); border-radius: var(--agent-pane-radius); background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow); }
 .terminal-os .app-dev-mode-row { display: flex; align-items: center; justify-content: space-between; gap: calc(var(--density-pad-block) * 1.5); flex-wrap: wrap; }
 .terminal-os .app-dev-mode-group { display: inline-flex; align-items: center; gap: var(--density-pad-block); }
 .terminal-os .app-dev-mode-meta { color: var(--muted); }
@@ -122,5 +121,5 @@ export const appViewStyles = `
 .terminal-os .window-body[data-app-view-panel][hidden],
 .terminal-os .tab-subwindow-column[data-app-view-panel][hidden],
 .terminal-os .tab-subwindow[data-app-view-panel][hidden],
-.terminal-os [data-put-away-tab][data-app-view-panel][hidden] { display: flex; position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: var(--z-behind); }
+.terminal-os [data-put-away-tab][data-app-view-panel][hidden] { display: flex; position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: calc(var(--z-raised) * -1); }
 `

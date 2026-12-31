@@ -155,8 +155,8 @@ fn dictation_service_change_during_vault_unlock_does_not_consume_the_recording()
 }
 
 #[test]
-fn row3142_dictation_request_stays_local_when_talk_key_is_saved() {
-    let root = crate::test_support::TestWorktree::new("dictation-r3142-runtime");
+fn row1360_dictation_request_auto_selects_openai_from_shared_voice_vault_key() {
+    let root = crate::test_support::TestWorktree::new("dictation-r1360-runtime");
     let path = root.path().join("vault.json");
     crate::secret::create_chariox_encrypted_vault_for_test(&path, "synthetic-passphrase").unwrap();
     crate::secret::unlock_chariox_encrypted_vault(
@@ -188,7 +188,7 @@ fn row3142_dictation_request_stays_local_when_talk_key_is_saved() {
         command: command.clone(),
     });
     let caller = crate::runtime::command::KernelCommand::from_local_request(
-        "dictation-r3142-status",
+        "dictation-r1360-status",
         None,
         None,
         &request,
@@ -199,12 +199,9 @@ fn row3142_dictation_request_stays_local_when_talk_key_is_saved() {
     else {
         panic!("alice status")
     };
-    assert_eq!(alice.service, DictationProvider::Local);
-    assert!(!alice.configured);
-    assert_eq!(
-        alice.key_state,
-        crate::local::DictationKeyState::NotRequired
-    );
+    assert_eq!(alice.service, DictationProvider::Openai);
+    assert!(alice.configured);
+    assert_eq!(alice.key_state, crate::local::DictationKeyState::Saved);
     let DictationResult::Status { status: bob } = harness
         .block_on_test_task(state.dictation_request(&caller, "bob", command, false))
         .unwrap()

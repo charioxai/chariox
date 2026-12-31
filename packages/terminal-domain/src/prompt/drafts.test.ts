@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { emptyPromptDraft, hasLargeDraftAttachments, holdUnsentPrompt, isExternalDraftAttachment, markUnsentPromptDispatched, PROMPT_UPLOAD_ATTACHMENT_PREFIX, promptDraftId, readPromptDraft, readUnacceptedPrompt, recoverUnsentPrompts, refuseUnsentPrompt, releaseUnsentPrompt, savePromptDraft, withoutExternalDraftAttachments, type PromptDraft } from "./drafts.js"
-import { storedDraftAttachmentUrls, storedDraftDestinations } from "./draft-blob-index.js"
+import { emptyPromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, promptDraftId, readPromptDraft, readUnacceptedPrompt, recoverUnsentPrompts, refuseUnsentPrompt, releaseUnsentPrompt, savePromptDraft, type PromptDraft } from "./drafts.js"
 import type { ClientStorage } from "../platform/client-storage.js"
 import type { KernelId } from "../platform/kernel-link.js"
 
@@ -148,28 +147,6 @@ test("MP-08/09/10/11 recovery leaves another person's destination and another ta
   recoverUnsentPrompts(m.storage, "person", new Set(["target", "other"]), "target")
   assert.equal(readPromptDraft(m.storage, "person", "target").text, "target")
   assert.equal(readPromptDraft(m.storage, "person", "other").text, "")
-})
-
-test("Row 3024 + Row 3036: external/large draft helpers classify stubs and pending-upload handles and track stored URLs", () => {
-  const small = { filename: "small.txt", url: "chariox-terminal://prompt-attachment/1/small.txt", mime: "text/plain", contents_base64: "aGk=" }
-  const big = { filename: "big.bin", url: "chariox-terminal://prompt-attachment/2/big.bin", mime: "application/octet-stream", contents_base64: "A".repeat(3_000_000) }
-  const stub = { filename: "big.bin", url: big.url, mime: big.mime }
-  const upload = { filename: "huge.bin", url: `${PROMPT_UPLOAD_ATTACHMENT_PREFIX}3/huge.bin`, mime: "application/octet-stream" }
-  assert.equal(hasLargeDraftAttachments({ text: "small", attachments: [small] }), false)
-  assert.equal(hasLargeDraftAttachments({ text: "big", attachments: [small, big] }), true)
-  assert.equal(hasLargeDraftAttachments({ text: "upload", attachments: [upload] }), true)
-  assert.equal(isExternalDraftAttachment(small), false)
-  assert.equal(isExternalDraftAttachment(stub), true)
-  assert.equal(isExternalDraftAttachment(upload), true)
-  const stored: PromptDraft = { text: "check this", attachments: [small, stub, upload] }
-  assert.deepEqual(withoutExternalDraftAttachments(stored).attachments.map(a => a.url), [small.url])
-
-  const m = memory()
-  assert.equal(savePromptDraft(m.storage, "person", "d1", stored).saved, true)
-  assert.deepEqual(storedDraftAttachmentUrls(m.storage, "person", "d1"), [small.url, stub.url, upload.url])
-  assert.equal(holdUnsentPrompt(m.storage, "person", { sendId: "s1", draftId: "d1", draft: stored }).saved, true)
-  assert.deepEqual(storedDraftDestinations(m.storage, "person"), ["d1"])
-  assert.deepEqual(storedDraftAttachmentUrls(m.storage, "person", "d1"), [small.url, stub.url, upload.url])
 })
 
 for (let seed = 1; seed <= 24; seed++) test(`MP-08/09/10/11 storage state machine seed ${seed}`, () => {

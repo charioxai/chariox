@@ -1,6 +1,7 @@
-//! When an account whose usage was used up can run again, stopped agents the
-//! kernel was to resume at the provider's reset are re-armed to try again
-//! silently (never claiming the reset succeeded before a try succeeds).
+//! When an account whose usage was used up can run again, everything parked on
+//! it goes on by itself: stopped agents the kernel was to resume at the
+//! provider's reset, and held workflow runs (the App event pump retries those
+//! as soon as admission stops refusing). Each Room hears of it once.
 
 use super::usage_limit_stop_transitions::StopEvent;
 use super::*;
@@ -55,6 +56,29 @@ impl KernelRuntimeOwnedState {
         watch.blocked = blocked_now;
         cleared
     }
+
+    /// Workflow runs whose entry is held on `account`, by Room.
+    fn held_entries_on(
+        &self,
+        account: &crate::account_profile::ProviderAccountProfile,
+    ) -> BTreeMap<String, usize> {
+        let mut held = BTreeMap::new();
+        for session in self.session_store.list_sessions() {
+            for run in session.workflow_runs() {
+                let Some(node) = run.node_runs().first() else {
+                    continue;
+                };
+                if run.status().is_terminal() || node.waiting_reason().is_none() {
+                    continue;
+                }
+                let on_account = node.waiting_account() == Some(account.label.as_str());
+                if on_account {
+                    *held.entry(session.id().to_string()).or_default() += 1;
+                }
+            }
+        }
+        held
+    }
 }
 
 impl KernelRuntimeState {
@@ -70,6 +94,7 @@ impl KernelRuntimeState {
         account: &crate::account_profile::ProviderAccountProfile,
         now_ms: u64,
     ) {
+        let mut resumed: BTreeMap<String, usize> = self.owned.held_entries_on(account);
         for agent in self.owned.agent_store.list_agents() {
             let Some(stop) = agent.usage_limit_stop().cloned() else {
                 continue;
@@ -96,7 +121,7 @@ impl KernelRuntimeState {
             if !stopped_on_account || !matches!(stop.state, UsageLimitStopState::Armed { .. }) {
                 continue;
             }
-            let _ = self
+            let moved = self
                 .apply_stop_event(
                     agent.id(),
                     &StopEvent::Reset {
@@ -105,6 +130,24 @@ impl KernelRuntimeState {
                     },
                 )
                 .await;
+            if matches!(moved, Ok(Some(_))) {
+                *resumed.entry(agent.session_id().to_string()).or_default() += 1;
+            }
+        }
+        for (session_id, count) in resumed {
+            self.owned.record_internal_notice(
+                &session_id,
+                None,
+                self.owned
+                    .attachment_store
+                    .list_session_attachment_ids(&session_id),
+                format!(
+                    "{} reset: {count} {} resume{} by itself.",
+                    account.label,
+                    if count == 1 { "item" } else { "items" },
+                    if count == 1 { "s" } else { "" },
+                ),
+            );
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Exact owner controls for retained tasks, waits and the events of a wait.
 use super::*;
-use crate::durable_state::agent_lifecycle::{ExecutionState, Operation, Outcome};
+use crate::durable_state::agent_lifecycle::{Operation, Outcome};
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -130,29 +130,14 @@ impl KernelRuntimeState {
                 unreachable!()
             };
             if was_live {
-                self.stop_cancelled_wait_source(&wakes[0], notice).await;
                 self.record_owner_cancelled_wait_if_closed(&wakes[0]);
-                if wakes[0].kind == "timer"
-                    && !crate::durable_state::agent_lifecycle::owner_wait_closed(&wakes[0])
-                {
-                    if let Ok(Some(owner_task)) =
-                        self.owned.durable_state_store.agent_task(&wakes[0].task_id)
-                    {
-                        if owner_task.state == ExecutionState::Done
-                            && owner_task.wait.is_none()
-                            && !self.owned.has_live_detached_timers(&owner_task)
-                        {
-                            self.owned.record_wait_cancelled(&owner_task);
-                        }
-                    }
-                }
+                self.stop_cancelled_wait_source(&wakes[0], notice).await;
             }
             return self.agent_cancellation_response(&request.session_id, &wakes[0].task_id);
         }
         let before_reg = store.agent_registration(&request.wake_id)?;
         let Outcome::OwnerFollowEnded {
             task: holder,
-            ended,
             closed,
         } = store.agent_lifecycle(Operation::EndOwnerFollow {
             registration: request.wake_id.clone(),
@@ -164,8 +149,9 @@ impl KernelRuntimeState {
         };
         if closed {
             self.owned.record_wait_cancelled(&holder);
-        }
-        if ended {
+            self.owned
+                .session_store
+                .clear_agent_unread_output(&holder.room_id, &holder.agent_id)?;
             let label = before_reg
                 .as_ref()
                 .map(|reg| reg.source_id.as_str())
@@ -180,11 +166,6 @@ impl KernelRuntimeState {
                     .list_session_attachment_ids(&holder.room_id),
                 notice,
             );
-        }
-        if closed {
-            self.owned
-                .session_store
-                .clear_agent_unread_output(&holder.room_id, &holder.agent_id)?;
         }
         self.end_peer_follow_on_other_kernel(&holder.agent_id, &request.wake_id)
             .await;
@@ -246,17 +227,9 @@ impl KernelRuntimeState {
         else {
             unreachable!()
         };
-        if task.state == ExecutionState::Waiting || !self.owned.has_live_detached_timers(&task) {
-            self.owned.record_wait_cancelled(&task);
-        }
-        let mut stopped_with_status = Vec::with_capacity(stopped.len());
+        self.owned.record_wait_cancelled(&task);
         for wake in &stopped {
-            let command_stopped = self.stop_cancelled_wait_source_only(wake).await;
-            stopped_with_status.push((wake, command_stopped));
-        }
-        if !stopped_with_status.is_empty() {
-            self.tell_agent_waits_cancelled(&stopped_with_status, notice)
-                .await;
+            self.stop_cancelled_wait_source(wake, notice).await;
         }
         self.owned
             .session_store
@@ -272,15 +245,6 @@ impl KernelRuntimeState {
         wake: &crate::durable_state::agent_lifecycle::AgentWake,
         notice: bool,
     ) {
-        let command_stopped = self.stop_cancelled_wait_source_only(wake).await;
-        self.tell_agent_waits_cancelled(&[(wake, command_stopped)], notice)
-            .await;
-    }
-
-    pub(crate) async fn stop_cancelled_wait_source_only(
-        &self,
-        wake: &crate::durable_state::agent_lifecycle::AgentWake,
-    ) -> bool {
         // Whether the command the wait was on was stopped, for what the agent is told.
         let mut command_stopped = false;
         let stopped = if wake.kind == "process" {
@@ -334,7 +298,21 @@ impl KernelRuntimeState {
             tracing::warn!(%error, wake = %wake.id, "cancelled wait source not stopped");
         }
         self.close_cards_following(wake);
-        if super::turn_start_waits::is_declared(wake) {
+        self.tell_agent_wait_cancelled(wake, command_stopped, notice)
+            .await;
+    }
+
+    /// Row 868: the agent learns at its next turn that the person ended its wait, and what of it
+    /// still runs is its to stop. A declared wait's commands that the kernel adopted at the end of
+    /// the same turn are stopped with it.
+    pub async fn tell_agent_wait_cancelled(
+        &self,
+        wake: &crate::durable_state::agent_lifecycle::AgentWake,
+        command_stopped: bool,
+        notice_needed: bool,
+    ) {
+        let declared = super::turn_start_waits::is_declared(wake);
+        if declared {
             let adopted = self
                 .owned
                 .durable_state_store
@@ -362,135 +340,52 @@ impl KernelRuntimeState {
                 }
             }
         }
-        command_stopped
-    }
-
-    /// Row 868 / Row 3046: the agent learns at its next turn that the person ended its wait(s),
-    /// and what of them still runs is its to stop. When one click stops multiple waits on the
-    /// same task, coalesce them into one inbox notice so the agent hears it once.
-    pub async fn tell_agent_wait_cancelled(
-        &self,
-        wake: &crate::durable_state::agent_lifecycle::AgentWake,
-        command_stopped: bool,
-        notice_needed: bool,
-    ) {
-        self.tell_agent_waits_cancelled(&[(wake, command_stopped)], notice_needed)
-            .await;
-    }
-
-    pub(crate) async fn tell_agent_waits_cancelled(
-        &self,
-        wakes: &[(&crate::durable_state::agent_lifecycle::AgentWake, bool)],
-        notice_needed: bool,
-    ) {
-        let Some(&(first, first_stopped)) = wakes.first() else {
-            return;
+        let what = match wake.kind.as_str() {
+            "process" | "terminal" | super::adopted_process_wake::KIND if command_stopped => {
+                "and the kernel stopped the command; do not start it again unless asked"
+            }
+            "process" | "terminal" | super::adopted_process_wake::KIND => {
+                "; the kernel did not stop its command: if it still runs and is yours, stop it"
+            }
+            _ if declared => "; if work you started for it still runs, stop it",
+            _ => "",
         };
-        let (source_id, occurrence_id, payload, notice) = if wakes.len() == 1 {
-            let declared = super::turn_start_waits::is_declared(first);
-            let what = match first.kind.as_str() {
-                "process" | "terminal" | super::adopted_process_wake::KIND if first_stopped => {
-                    "and the kernel stopped the command; do not start it again unless asked"
-                }
-                "process" | "terminal" | super::adopted_process_wake::KIND => {
-                    "; the kernel did not stop its command: if it still runs and is yours, stop it"
-                }
-                _ if declared => "; if work you started for it still runs, stop it",
-                _ => "",
-            };
-            let notice = format!("The person cancelled your wait on `{}` {what}", first.label)
-                .trim_end()
-                .replace(" ;", ";");
-            let payload = serde_json::json!({
-                "wait_work_id": first.task_id,
-                "wait": first.label,
-                "message": notice,
-            });
-            (
-                first.id.clone(),
-                "owner-cancelled".to_owned(),
-                payload,
-                notice,
-            )
-        } else {
-            let labels: Vec<&str> = wakes.iter().map(|(w, _)| w.label.as_str()).collect();
-            let listed = labels
-                .iter()
-                .map(|label| format!("`{label}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let any_cmd_stopped = wakes.iter().any(|(w, stopped)| {
-                *stopped
-                    && matches!(
-                        w.kind.as_str(),
-                        "process" | "terminal" | super::adopted_process_wake::KIND
-                    )
-            });
-            let any_cmd_unstopped = wakes.iter().any(|(w, stopped)| {
-                !*stopped
-                    && matches!(
-                        w.kind.as_str(),
-                        "process" | "terminal" | super::adopted_process_wake::KIND
-                    )
-            });
-            let any_declared = wakes
-                .iter()
-                .any(|(w, _)| super::turn_start_waits::is_declared(w));
-            let mut suffix = String::new();
-            if any_cmd_stopped {
-                suffix.push_str(
-                    " and the kernel stopped the commands; do not start them again unless asked",
-                );
-            }
-            if any_cmd_unstopped {
-                suffix.push_str(
-                    "; the kernel did not stop every command: if one still runs and is yours, stop it",
-                );
-            }
-            if any_declared {
-                suffix.push_str("; if work you started for them still runs, stop it");
-            }
-            let notice = format!("The person cancelled your waits on {listed}{suffix}");
-            let payload = serde_json::json!({
-                "wait_work_id": first.task_id,
-                "waits": labels,
-                "message": notice,
-            });
-            (
-                first.task_id.clone(),
-                format!("owner-cancelled-wait-{}", first.id),
-                payload,
-                notice,
-            )
-        };
-        // Row 868 + Row 3029: when the ledger settled the cancel (`notice_needed == true`), the
-        // passive `work_cancelled` notice waits in the inbox for the agent's next turn without
-        // starting one; physical wakes record it on supervisor exit confirmation instead.
+        let notice = format!("The person cancelled your wait on `{}` {what}", wake.label)
+            .trim_end()
+            .replace(" ;", ";");
+        // A yield on the wait gets the cancel receipt as its wake. Otherwise the receipt starts no
+        // turn, so the notice waits in the inbox as an owner's cancellation does: the agent's next
+        // turn carries it until the agent handles it. The cancel's transaction decided which, so a
+        // turn that starts meanwhile does not make the agent hear it twice or not at all.
         if notice_needed {
             if let Err(error) = self
                 .owned
                 .durable_state_store
                 .agent_lifecycle(Operation::Occur(
                     crate::durable_state::agent_lifecycle::occurrence(
-                        &first.room_id,
-                        &first.agent_id,
-                        &source_id,
-                        &occurrence_id,
+                        &wake.room_id,
+                        &wake.agent_id,
+                        &wake.id,
+                        "owner-cancelled",
                         "work_cancelled",
-                        payload,
+                        serde_json::json!({
+                            "wait_work_id": wake.task_id,
+                            "wait": wake.label,
+                            "message": notice,
+                        }),
                     ),
                 ))
             {
-                tracing::warn!(%error, source = %source_id, "the wait's cancel notice was not kept for the agent's next turn");
+                tracing::warn!(%error, wake = %wake.id, "the wait's cancel notice was not kept for the agent's next turn");
             }
         }
         self.owned.record_internal_notice_for_agent(
-            &first.room_id,
+            &wake.room_id,
             None,
-            Some(&first.agent_id),
+            Some(&wake.agent_id),
             self.owned
                 .attachment_store
-                .list_session_attachment_ids(&first.room_id),
+                .list_session_attachment_ids(&wake.room_id),
             notice,
         );
     }
