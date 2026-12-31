@@ -10737,3 +10737,92 @@ test('row 3159: click or key marks wheelDirty when a chariox-wheel="0" canvas is
     clearInterval(service.expiry);
   }
 });
+
+test('row 3184: wheel probe on html canvas reports wheel_kept false/true via observer without leaving window listeners', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const mkStyle = () => ({
+    display: 'block', visibility: 'visible', opacity: '1', position: 'static',
+    overflowX: 'visible', overflowY: 'visible', transform: 'none', perspective: 'none',
+    filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+    contain: 'none', willChange: 'auto', contentVisibility: 'visible', clipPath: 'none',
+    mixBlendMode: 'normal', isolation: 'auto', maskImage: 'none', webkitMaskImage: 'none',
+    zIndex: 'auto',
+  });
+  const rect = () => ({ x: 10, y: 20, left: 10, top: 20, right: 410, bottom: 320, width: 400, height: 300 });
+  const makeNode = (tag, extra = {}) => ({
+    nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], isConnected: true, assignedSlot: null,
+    clientLeft: 0, clientTop: 0, clientWidth: 400, clientHeight: 300, offsetWidth: 400, offsetHeight: 300,
+    getBoundingClientRect: rect, getClientRects: () => [rect()],
+    matches: () => false, hasAttribute: () => false, getAttribute: () => null,
+    _style: mkStyle(), ...extra,
+  });
+  const docEl = makeNode('html');
+  const body = makeNode('body');
+  const cv = makeNode('canvas');
+  const wheelListeners = new Set();
+  const doc = {
+    nodeType: 9, documentElement: docEl, body, childNodes: [docEl], visibilityState: 'visible',
+    readyState: 'complete', styleSheets: [], adoptedStyleSheets: [],
+    fonts: { status: 'loaded', size: 0, addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    querySelectorAll: () => [], getElementsByTagName: tag => tag === 'canvas' ? [cv] : [], getElementsByTagNameNS: () => [],
+    getSelection: () => null, addEventListener() {}, removeEventListener() {},
+  };
+  const win = {
+    document: doc, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0, devicePixelRatio: 1,
+    getComputedStyle: el => el._style ?? mkStyle(),
+    addEventListener(type, fn) { if (type === 'wheel') wheelListeners.add(fn); },
+    removeEventListener(type, fn) { if (type === 'wheel') wheelListeners.delete(fn); },
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    CSSStyleSheet: class {},
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 },
+    Element: class {}, HTMLIFrameElement: class {}, HTMLCanvasElement: class {}, HTMLVideoElement: class {},
+    HTMLInputElement: class {}, HTMLTextAreaElement: class {}, HTMLSelectElement: class {}, HTMLOptionElement: class {},
+    ShadowRoot: class {},
+    AbortController, Map, Set, WeakMap, WeakSet, Promise, queueMicrotask, performance,
+    setTimeout, clearTimeout, requestAnimationFrame: cb => setTimeout(() => cb(0), 0), cancelAnimationFrame: clearTimeout,
+  };
+  win.window = win; win.self = win; win.top = win; win.parent = win; doc.defaultView = win;
+  const link = (p, c) => { c.parentNode = p; c.ownerDocument = doc; p.childNodes.push(c); };
+  docEl.parentNode = doc; docEl.ownerDocument = doc;
+  link(docEl, body); link(body, cv);
+
+  runInNewContext('document.defaultView = window; ' + mirror2ObserverExpression('__m3184'), win);
+  const obs = win.__charioxMirror2.get('__m3184');
+  try {
+    obs.snapshot([]);
+    const canvasId = obs.idOfNode.call(cv);
+    assert.ok(canvasId, 'canvas node present in snapshot');
+    assert.equal(wheelListeners.size, 0, 'observer must NOT register a permanent wheel listener on window');
+
+    // 1) Listener lets go (defaultPrevented = false)
+    const pt1 = obs.point({ node_id: canvasId, x: 50, y: 50, wheel: true, probeWheel: true });
+    assert.equal(typeof pt1.probe_id, 'number', 'point with probeWheel returns numeric probe_id for HTML canvas');
+    assert.equal(wheelListeners.size, 1, 'temporary one-shot window wheel listener armed');
+    const ev1 = { target: cv, defaultPrevented: false, composedPath: () => [cv, body, docEl, doc, win] };
+    for (const fn of [...wheelListeners]) fn(ev1);
+    await Promise.resolve();
+    assert.equal(obs.finishWheelProbe(pt1.probe_id), false, 'un-prevented wheel reports wheel_kept === false');
+    assert.equal(wheelListeners.size, 0, 'window wheel listener cleaned up immediately after wheel');
+
+    // 2) Listener calls preventDefault() AFTER capture listener AND its microtask checkpoint run (Chrome's per-listener microtask checkpoint!)
+    const pt2 = obs.point({ node_id: canvasId, x: 50, y: 50, wheel: true, probeWheel: true });
+    const ev2 = { target: cv, defaultPrevented: false, composedPath: () => [cv, body, docEl, doc, win] };
+    for (const fn of [...wheelListeners]) fn(ev2);
+    await Promise.resolve(); // per-listener microtask checkpoint runs BEFORE target listener!
+    ev2.defaultPrevented = true; // target listener runs AFTER capture listener's microtask checkpoint
+    await Promise.resolve();
+    assert.equal(obs.finishWheelProbe(pt2.probe_id), true, 'finishWheelProbe reads defaultPrevented === true even when set after capture microtask checkpoint');
+    assert.equal(wheelListeners.size, 0);
+
+    // 3) Unfired wheel probe cleans up and returns null
+    const pt3 = obs.point({ node_id: canvasId, x: 50, y: 50, wheel: true, probeWheel: true });
+    assert.equal(obs.finishWheelProbe(pt3.probe_id), null, 'unfired probe returns null');
+    assert.equal(wheelListeners.size, 0, 'unfired probe still cleans up window listener');
+  } finally {
+    obs.dispose();
+  }
+});

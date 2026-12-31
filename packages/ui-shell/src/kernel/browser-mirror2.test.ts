@@ -1392,3 +1392,260 @@ test('row 3159: only kernel-verified chariox-wheel="0" canvas scrolls locally; u
     dom.window.close()
   }
 })
+
+test('row 3184: listened canvas wheel passthrough (within gesture, across gestures without double-scroll, keep every 2nd gesture, keep left half, real map, and clear on leave/click/key/drag/new-doc)', async () => {
+  const { JSDOM } = await import('jsdom')
+  const dom = new JSDOM('<!doctype html><div id="host"></div>', { url: 'http://localhost/' })
+  const host = dom.window.document.getElementById('host') as HTMLElement
+  const sent: Array<Record<string, unknown>> = []
+  let kernelY = 0
+  let nextScrollDecision: (action: Record<string, unknown>) => Promise<Record<string, unknown>> = async () => ({ accepted: true, wheel_kept: true })
+  const renderer = new BrowserMirror2Renderer(host, (action, _epoch, onWritten) => {
+    const copy = { ...(action as unknown as Record<string, unknown>) }
+    sent.push(copy)
+    onWritten?.()
+    if (copy.kind === 'scroll_to') {
+      kernelY = Number(copy.y ?? kernelY)
+      return Promise.resolve({ accepted: true })
+    }
+    if (copy.kind === 'scroll') return nextScrollDecision(copy)
+    return Promise.resolve({ accepted: true })
+  })
+  const iframe = renderer.frame
+  const innerDom = new JSDOM(
+    '<!doctype html><html><body style="margin:0">' +
+    '<div id="other" style="height:200px"></div>' +
+    '<canvas id="globe" chariox-wheel="1"></canvas>' +
+    '<canvas id="map" chariox-wheel="1"></canvas>' +
+    '</body></html>',
+    { url: 'http://localhost/', pretendToBeVisual: true },
+  )
+  const innerDoc = innerDom.window.document
+  const innerWin = innerDom.window
+  let scrollY = 0
+  const docScrollHeight = 6000
+  Object.defineProperty(innerWin, 'innerWidth', { value: 1000, configurable: true })
+  Object.defineProperty(innerWin, 'innerHeight', { value: 800, configurable: true })
+  Object.defineProperty(innerWin, 'scrollX', { get: () => 0, configurable: true })
+  Object.defineProperty(innerWin, 'scrollY', { get: () => scrollY, configurable: true })
+  innerWin.scrollTo = ((opts?: ScrollToOptions | number, y?: number) => {
+    const next = typeof opts === 'number' ? (y ?? scrollY) : (opts?.top ?? scrollY)
+    scrollY = Math.max(0, Math.min(Math.max(0, docScrollHeight - 800), next))
+  }) as typeof innerWin.scrollTo
+  Object.defineProperty(innerDoc, 'scrollingElement', { value: innerDoc.documentElement, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'scrollHeight', { get: () => docScrollHeight, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'clientHeight', { value: 800, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'scrollWidth', { value: 1000, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'clientWidth', { value: 1000, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'scrollTop', { get: () => scrollY, set: (v: number) => { scrollY = v }, configurable: true })
+  Object.defineProperty(iframe, 'contentDocument', { value: innerDoc, configurable: true })
+  Object.defineProperty(iframe, 'contentWindow', { value: innerWin, configurable: true })
+  Object.defineProperty(innerWin, 'frameElement', { value: iframe, configurable: true })
+
+  const other = innerDoc.getElementById('other')!
+  const globe = innerDoc.getElementById('globe')!
+  const map = innerDoc.getElementById('map')!
+  for (const el of [other, globe, map]) {
+    el.getBoundingClientRect = () => ({ left: 0, top: 0, right: 600, bottom: 400, width: 600, height: 400, x: 0, y: 0, toJSON() {} })
+  }
+
+  const r = renderer as unknown as {
+    doc: Document | null
+    documentId: string
+    sequence: number
+    dom: Map<string, Node>
+    ids: WeakMap<Node, string>
+    records: Map<string, Mirror2Record>
+    navigation: { painted: boolean }
+    wheel: { settle(): Element[]; tick(now?: number): void }
+    canvasWheelLetGo?: { nodeId: string; gestureAt: number; x: number; y: number } | null
+    enqueue(action: unknown): void
+    bind(doc: Document): void
+  }
+  r.doc = innerDoc
+  r.documentId = 'doc1'
+  r.sequence = 1
+  r.navigation.painted = true
+  r.dom.set('nOther', other); r.ids.set(other, 'nOther'); r.records.set('nOther', { id: 'nOther', parent: 'n2', kind: 'element', tag: 'div' })
+  r.dom.set('nGlobe', globe); r.ids.set(globe, 'nGlobe'); r.records.set('nGlobe', { id: 'nGlobe', parent: 'n2', kind: 'tile', tag: 'canvas', size: [600, 400], attrs: { 'chariox-wheel': '1' } })
+  r.dom.set('nMap', map); r.ids.set(map, 'nMap'); r.records.set('nMap', { id: 'nMap', parent: 'n2', kind: 'tile', tag: 'canvas', size: [600, 400], attrs: { 'chariox-wheel': '1' } })
+  r.bind(innerDoc)
+
+  const dispatchWheel = (targetEl: Element, init: { deltaY: number; clientX?: number; clientY?: number; ctrlKey?: boolean }) => {
+    const ev = new innerWin.Event('wheel', { bubbles: true, cancelable: true, composed: true }) as WheelEvent
+    Object.defineProperties(ev, {
+      deltaX: { value: 0 }, deltaY: { value: init.deltaY }, deltaMode: { value: 0 },
+      clientX: { value: init.clientX ?? 450 }, clientY: { value: init.clientY ?? 200 },
+      ctrlKey: { value: Boolean(init.ctrlKey) }, shiftKey: { value: false }, buttons: { value: 0 },
+    })
+    const chain: EventTarget[] = []
+    for (let n: Node | null = targetEl; n; n = n.parentNode) chain.push(n)
+    chain.push(innerWin)
+    ev.composedPath = () => chain
+    targetEl.dispatchEvent(ev)
+    return ev
+  }
+  const dispatchPointerMove = (targetEl: Element, clientX: number, clientY = 200) => {
+    const ev = new innerWin.Event('pointermove', { bubbles: true, cancelable: true })
+    Object.defineProperties(ev, { clientX: { value: clientX }, clientY: { value: clientY }, buttons: { value: 0 }, pointerType: { value: 'mouse' }, pointerId: { value: 1 } })
+    const chain: EventTarget[] = []
+    for (let n: Node | null = targetEl; n; n = n.parentNode) chain.push(n)
+    chain.push(innerWin)
+    ev.composedPath = () => chain
+    targetEl.dispatchEvent(ev)
+  }
+
+  const rafQueue: Array<FrameRequestCallback> = []
+  const origRaf = globalThis.requestAnimationFrame, origCaf = globalThis.cancelAnimationFrame
+  let rafId = 0
+  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafQueue.push(cb); return ++rafId }) as typeof requestAnimationFrame
+  globalThis.cancelAnimationFrame = (() => {}) as typeof cancelAnimationFrame
+  const drain = async () => {
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const endAt = performance.now() + 300
+    for (let i = 0; i < 6 && rafQueue.length; i++) {
+      const batch = rafQueue.splice(0, rafQueue.length)
+      r.wheel.tick(endAt)
+      for (const cb of batch) cb(endAt)
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+
+  try {
+    // 1) Within one gesture: tick 1 over listened canvas lets go (wheel_kept: false) -> tick 2 scrolls locally at once without another kernel scroll RPC and lands at exact total 240 (not 120, not 360).
+    nextScrollDecision = async (action) => {
+      kernelY += Number(action.delta_y ?? 0)
+      return { accepted: true, wheel_kept: false }
+    }
+    dispatchWheel(globe, { deltaY: 120, clientX: 450 })
+    await drain()
+    assert.equal(sent.filter(a => a.kind === 'scroll').length, 1, 'tick 1 of gesture 1 forwards to kernel')
+    assert.equal(kernelY, 120)
+    sent.length = 0
+    dispatchWheel(globe, { deltaY: 120, clientX: 450 })
+    await drain()
+    assert.equal(sent.filter(a => a.kind === 'scroll').length, 0, 'tick 2 in same gesture must scroll in viewer without forwarding wheel RPC')
+    assert.equal(scrollY, 240, `viewer must include tick 1 catch-up + tick 2 = 240, got ${scrollY}`)
+    assert.equal(kernelY, 240, `kernel must end at exact 240 (no dropped tick, no double scroll), got ${kernelY}`)
+
+    // 2) Across gestures (page lets go again): new gesture scrolls locally at once, holds scroll_to until probe returns, probes kernel with tick 1, and flushes absolute scroll_to without double-scrolling!
+    sent.length = 0
+    if (r.canvasWheelLetGo) r.canvasWheelLetGo.gestureAt = performance.now() - 1000
+    let resolveProbe!: (v: Record<string, unknown>) => void
+    nextScrollDecision = (action) => new Promise(resolve => {
+      resolveProbe = (reply) => {
+        if (reply.wheel_kept === false) kernelY += Number(action.delta_y ?? 0)
+        resolve(reply)
+      }
+    })
+    dispatchWheel(globe, { deltaY: 120, clientX: 450 })
+    await drain()
+    assert.equal(scrollY, 360, 'new gesture tick 1 on passthrough canvas scrolls locally at once')
+    assert.equal(sent.filter(a => a.kind === 'scroll').length, 1, 'new gesture tick 1 probes kernel beside local scroll')
+    assert.equal(sent.filter(a => a.kind === 'scroll_to').length, 0, 'scroll_to must be held back while probe is in flight')
+    // Tick 2 while probe is still in flight also scrolls locally at once
+    dispatchWheel(globe, { deltaY: 120, clientX: 450 })
+    await drain()
+    assert.equal(scrollY, 480, 'tick 2 while probe in flight scrolls locally at once')
+    assert.equal(sent.filter(a => a.kind === 'scroll_to').length, 0, 'scroll_to remains held back until probe resolves')
+    resolveProbe({ accepted: true, wheel_kept: false })
+    await drain()
+    assert.equal(scrollY, 480, 'viewer stays at 480')
+    assert.equal(kernelY, 480, 'kernel moved 240->360 via probe + 360->480 via absolute scroll_to = 480 (ZERO double scroll!)')
+
+    // 3) Canvas that keeps every second gesture: next gesture probes -> kernel returns wheel_kept: true -> NO scroll_to ever sent, mark cleared AT ONCE, viewer snaps back to 480, deferred ticks forwarded, and subsequent tick forwards directly!
+    sent.length = 0
+    if (r.canvasWheelLetGo) r.canvasWheelLetGo.gestureAt = performance.now() - 1000
+    nextScrollDecision = (action) => new Promise(resolve => {
+      resolveProbe = (reply) => {
+        if (reply.wheel_kept === false) kernelY += Number(action.delta_y ?? 0)
+        resolve(reply)
+      }
+    })
+    dispatchWheel(globe, { deltaY: 120, clientX: 450 })
+    await drain()
+    dispatchWheel(globe, { deltaY: 120, clientX: 450 })
+    await drain()
+    resolveProbe({ accepted: true, wheel_kept: true })
+    await drain()
+    assert.equal(sent.filter(a => a.kind === 'scroll_to').length, 0, 'kept probe must NEVER send scroll_to to kernel')
+    assert.equal(kernelY, 480, 'kernel scrollY must never move when page keeps the gesture')
+    assert.equal(scrollY, 480, 'viewer scrollY must restore back to 480 when page keeps the probe')
+    assert.deepEqual(
+      sent.filter(a => a.kind === 'scroll').map(a => a.delta_y),
+      [120, 120],
+      'page must receive both probe tick 1 and deferred tick 2 when keeping the gesture',
+    )
+    // Subsequent tick in this gesture forwards directly with zero local scroll
+    sent.length = 0
+    nextScrollDecision = async () => ({ accepted: true, wheel_kept: true })
+    dispatchWheel(globe, { deltaY: 120, clientX: 450 })
+    await drain()
+    assert.equal(scrollY, 480, 'after revocation, next tick must not scroll viewer locally')
+    assert.equal(sent.filter(a => a.kind === 'scroll').length, 1, 'after revocation, next tick forwards directly to page')
+
+    // 4) Canvas that keeps only in its left half: right half (x=450) lets go, then pointer moves to left half (x=100) -> even without waiting, left half probes, page keeps, mark cleared at once!
+    sent.length = 0
+    nextScrollDecision = async (action) => {
+      const x = Number(action.x ?? 450)
+      if (x < 300) return { accepted: true, wheel_kept: true }
+      kernelY += Number(action.delta_y ?? 0)
+      return { accepted: true, wheel_kept: false }
+    }
+    dispatchWheel(globe, { deltaY: 120, clientX: 450 })
+    await drain()
+    assert.equal(kernelY, 600)
+    dispatchPointerMove(globe, 100, 200)
+    sent.length = 0
+    dispatchWheel(globe, { deltaY: 120, clientX: 100 })
+    await drain()
+    assert.equal(kernelY, 600, 'left half kept the wheel so kernel must not scroll')
+    assert.equal(sent.filter(a => a.kind === 'scroll').length, 1, 'moving to left half must probe immediately')
+    assert.equal(sent.filter(a => a.kind === 'scroll_to').length, 0, 'kept left-half probe must not send scroll_to')
+
+    // 5) Real map (always keeps): never acquires passthrough mark, every tick forwards directly, scrollY never moves.
+    const yBeforeMap = scrollY
+    const kBeforeMap = kernelY
+    sent.length = 0
+    nextScrollDecision = async () => ({ accepted: true, wheel_kept: true })
+    dispatchWheel(map, { deltaY: -120, clientX: 300 })
+    dispatchWheel(map, { deltaY: -120, clientX: 300 })
+    await drain()
+    assert.equal(scrollY, yBeforeMap)
+    assert.equal(kernelY, kBeforeMap)
+    assert.ok(sent.filter(a => a.kind === 'scroll').length >= 1)
+
+    // 6) Leaving canvas, click, key, drag clear the passthrough mark immediately (next wheel forwards cold without optimistic local scroll).
+    const acquireLetGo = async () => {
+      nextScrollDecision = async (action) => { kernelY += Number(action.delta_y ?? 0); return { accepted: true, wheel_kept: false } }
+      dispatchWheel(globe, { deltaY: 120, clientX: 450 })
+      await drain()
+      // Sync viewer scroll to kernelY as packet would
+      scrollY = kernelY
+    }
+    for (const [label, trigger] of [
+      ['leave canvas via pointermove', () => dispatchPointerMove(other, 50, 50)],
+      ['click', () => r.enqueue({ kind: 'click', node_id: 'nGlobe', x: 50, y: 50 })],
+      ['key', () => r.enqueue({ kind: 'key', key: 'a' })],
+      ['drag', () => r.enqueue({ kind: 'drag', x: 10, y: 10, to_x: 60, to_y: 60 })],
+    ] as Array<[string, () => void]>) {
+      await acquireLetGo()
+      trigger()
+      await drain()
+      sent.length = 0
+      const yCheck: number = scrollY
+      nextScrollDecision = async () => ({ accepted: true, wheel_kept: true })
+      dispatchWheel(globe, { deltaY: 120, clientX: 450 })
+      await drain()
+      assert.equal(scrollY, yCheck, `after ${label}, mark must be gone so next wheel does not optimistically scroll locally`)
+      assert.equal(sent.filter(a => a.kind === 'scroll').length, 1, `after ${label}, next wheel must forward cold`)
+    }
+  } finally {
+    renderer.close()
+    globalThis.requestAnimationFrame = origRaf
+    globalThis.cancelAnimationFrame = origCaf
+    innerDom.window.close()
+    dom.window.close()
+  }
+})

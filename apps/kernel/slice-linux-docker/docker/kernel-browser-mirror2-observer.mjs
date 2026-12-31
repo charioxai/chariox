@@ -1105,7 +1105,57 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
+    let wheelProbeSeq = 0;
+    const wheelProbes = new Map();
+    const clearWheelProbes = () => {
+      for (const probe of wheelProbes.values()) {
+        if (probe.timer) { clearTimeout(probe.timer); probe.timer = 0; }
+        if (probe.listener) { window.removeEventListener('wheel', probe.listener, { capture: true }); probe.listener = null; }
+        probe.event = null;
+      }
+      wheelProbes.clear();
+    };
+    const armWheelProbe = nodeId => {
+      const targetNode = nodes.get(nodeId);
+      if (!targetNode || targetNode.nodeType !== 1 || targetNode.namespaceURI !== HTML || targetNode.localName !== 'canvas' || kindOf.get(nodeId) !== 'tile') return 0;
+      const probeId = ++wheelProbeSeq;
+      const probe = { targetNode, fired: false, event: null, timer: 0, listener: null };
+      const cleanup = () => {
+        if (probe.timer) { clearTimeout(probe.timer); probe.timer = 0; }
+        if (probe.listener) {
+          window.removeEventListener('wheel', probe.listener, { capture: true });
+          probe.listener = null;
+        }
+      };
+      probe.listener = event => {
+        cleanup();
+        const path = typeof event.composedPath === 'function' ? event.composedPath() : null;
+        if (event.target !== targetNode && !(Array.isArray(path) && path.includes(targetNode))) return;
+        probe.fired = true;
+        // Read event.defaultPrevented in finishWheelProbe() after Input.dispatchMouseEvent resolves,
+        // once every capture, target, and bubble listener across all worlds has finished.
+        probe.event = event;
+      };
+      window.addEventListener('wheel', probe.listener, { capture: true, passive: true, signal: listening.signal });
+      probe.timer = setTimeout(() => { cleanup(); probe.event = null; wheelProbes.delete(probeId); }, 10000);
+      wheelProbes.set(probeId, probe);
+      return probeId;
+    };
+    const finishWheelProbe = probeId => {
+      const probe = wheelProbes.get(probeId);
+      if (!probe) return null;
+      wheelProbes.delete(probeId);
+      if (probe.timer) { clearTimeout(probe.timer); probe.timer = 0; }
+      if (probe.listener) {
+        window.removeEventListener('wheel', probe.listener, { capture: true });
+        probe.listener = null;
+      }
+      if (!probe.fired) { probe.event = null; return null; }
+      const kept = probe.event?.defaultPrevented === true;
+      probe.event = null;
+      return kept;
+    };
+    const dispose = () => { clearWheelProbes(); cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -4098,7 +4148,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // frames: the viewer's earlier steps moved the node, and showing it again would take them back.
       const at = clip(node, x, y, request.wheel === true);
       if (!at) throw new Error('mirror2 offscreen node');
-      return { x: Math.floor(at.x), y: Math.floor(at.y), visible: document.visibilityState === 'visible' };
+      const probe_id = request.wheel === true && request.probeWheel === true ? armWheelProbe(request.node_id) : 0;
+      return { x: Math.floor(at.x), y: Math.floor(at.y), visible: document.visibilityState === 'visible', ...(probe_id ? { probe_id } : {}) };
     };
     // The viewer is scrolled ahead of the native page: bring the node into the native viewport and say where the page now is.
     const reveal = request => {
@@ -4729,6 +4780,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const node = nodes.get(id);
       return node?.isConnected && kindOf.get(id) === 'tile' && node.namespaceURI === HTML && node.localName === 'video' ? layersOver(node) : [];
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, waitBlockingSheets, waitPendingImports, wake: wakeWaiters, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, lossyRootNodes, applyConstructedSources, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, unheardCanvases, frameOrigin, activeForeign, opaqueBoxes, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, focusedNode, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, waitBlockingSheets, waitPendingImports, wake: wakeWaiters, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, lossyRootNodes, applyConstructedSources, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, unheardCanvases, frameOrigin, activeForeign, opaqueBoxes, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, finishWheelProbe, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, focusedNode, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
   }
 }
