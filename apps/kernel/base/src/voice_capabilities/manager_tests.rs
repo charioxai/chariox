@@ -15,8 +15,8 @@ use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
 use super::duplex::{
-    AgentToolInvoker, BoxFuture, DuplexAction, DuplexMark, ToolInvocationOutcome, TurnEnd,
-    DUPLEX_AGENT_TOOL_NAME,
+    AgentToolInvoker, BoxFuture, DuplexAction, DuplexGuidance, DuplexMark, ToolInvocationOutcome,
+    TurnEnd, DUPLEX_AGENT_TOOL_NAME,
 };
 use super::gemini_live::GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
 use super::manager::{
@@ -2437,6 +2437,485 @@ async fn row_2521_manager_numbers_readbacks_so_intervening_inband_reply_never_st
     assert!(
         direct_mark_pos > readback_text_pos && direct_mark_pos < direct_text_pos,
         "later direct reply must emit plain ResponseStarted before its transcript: {actions:?}"
+    );
+
+    manager
+        .stop_session(OWNER_A, &started.summary.session_id)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn row_2521_two_queued_pane_readbacks_preserve_both_ids_in_order() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+
+    let active_ready = Arc::new(Notify::new());
+    let active_ready_srv = Arc::clone(&active_ready);
+    let both_queued = Arc::new(Notify::new());
+    let both_queued_srv = Arc::clone(&both_queued);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _setup = next_ws_json(&mut ws).await;
+
+        // Active initial reply blocks both queued pane-stored readbacks.
+        ws.send(Message::Text(
+            json!({ "type": "response.created", "response": { "conversation_id": "conv_1" } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        active_ready_srv.notify_one();
+        both_queued_srv.notified().await;
+
+        // Finish the initial reply so queued readback #101 starts first.
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut seen_creates = Vec::new();
+        for transcript_text in ["First pane answer.", "Second pane answer."] {
+            let create = loop {
+                let frame = tokio::time::timeout(Duration::from_secs(3), next_ws_json(&mut ws))
+                    .await
+                    .expect("timed out waiting for queued response.create");
+                if frame["type"] == "response.create" {
+                    break frame;
+                }
+            };
+            let meta = create["response"]["metadata"].clone();
+            seen_creates.push(create);
+            for frame in [
+                json!({
+                    "type": "response.created",
+                    "response": { "conversation_id": "conv_1", "metadata": meta }
+                }),
+                json!({
+                    "type": "response.output_audio_transcript.done",
+                    "transcript": transcript_text
+                }),
+                json!({ "type": "response.done" }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            seen_creates.len(),
+            2,
+            "both queued pane-stored readbacks must produce their own response.create"
+        );
+
+        while let Some(frame) = ws.next().await {
+            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    });
+
+    let manager = DuplexSessionManager::with_test_config(static_resolver(), Some(ws_url), 2, 4);
+    let mut started = manager
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .unwrap();
+    let sid = started.summary.session_id.clone();
+
+    active_ready.notified().await;
+    loop {
+        let action = tokio::time::timeout(Duration::from_secs(3), started.actions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if action == mark(DuplexMark::ResponseStarted) {
+            break;
+        }
+    }
+
+    manager
+        .send_guidance(
+            OWNER_A,
+            &sid,
+            DuplexGuidance::new("Read answer one.")
+                .with_speak_now(true)
+                .with_readback_id(101),
+        )
+        .await
+        .unwrap();
+    manager
+        .send_guidance(
+            OWNER_A,
+            &sid,
+            DuplexGuidance::new("Read answer two.")
+                .with_speak_now(true)
+                .with_readback_id(102),
+        )
+        .await
+        .unwrap();
+    both_queued.notify_one();
+
+    let mut actions = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let action = tokio::time::timeout(Duration::from_secs(3), started.actions.recv())
+            .await
+            .expect("timed out waiting for second readback")
+            .unwrap();
+        let done = matches!(
+            &action,
+            DuplexAction::Transcript { text, .. } if text == "Second pane answer."
+        );
+        actions.push(action);
+        if done {
+            break;
+        }
+    }
+
+    let pos_101 = actions
+        .iter()
+        .position(|a| *a == mark(DuplexMark::ReadbackResponseStarted { readback_id: 101 }))
+        .expect("first queued readback must emit ReadbackResponseStarted { readback_id: 101 }");
+    let pos_102 = actions
+        .iter()
+        .position(|a| *a == mark(DuplexMark::ReadbackResponseStarted { readback_id: 102 }))
+        .expect("second queued readback must emit ReadbackResponseStarted { readback_id: 102 }");
+    assert!(
+        pos_101 < pos_102,
+        "queued readbacks must keep FIFO order: {actions:?}"
+    );
+
+    manager.stop_session(OWNER_A, &sid).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn row_2521_non_oob_provider_preserves_readback_id_when_guidance_arrives_while_busy() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+
+    let active_ready = Arc::new(Notify::new());
+    let active_ready_srv = Arc::clone(&active_ready);
+    let guidance_queued = Arc::new(Notify::new());
+    let guidance_queued_srv = Arc::clone(&guidance_queued);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _setup = next_ws_json(&mut ws).await;
+
+        // Active Gemini Live turn is underway (no side channel / supports_out_of_band == false).
+        ws.send(Message::Text(
+            json!({
+                "serverContent": {
+                    "outputTranscription": { "text": "Checking now." }
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        active_ready_srv.notify_one();
+        guidance_queued_srv.notified().await;
+
+        // Readback guidance must wait until the active turn finishes instead of firing into it.
+        let premature = tokio::time::timeout(Duration::from_millis(150), ws.next()).await;
+        assert!(
+            premature.is_err(),
+            "non-OOB provider must defer spoken guidance while a reply is active: {premature:?}"
+        );
+
+        // Finish the active turn; deferred readback guidance fires now.
+        ws.send(Message::Text(
+            json!({ "serverContent": { "turnComplete": true } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let guidance_frame = tokio::time::timeout(Duration::from_secs(3), next_ws_json(&mut ws))
+            .await
+            .expect("deferred guidance must flush after turnComplete");
+        assert!(
+            guidance_frame.get("clientContent").is_some(),
+            "expected Gemini clientContent guidance frame: {guidance_frame}"
+        );
+
+        // Gemini speaks the pane-stored readback.
+        for frame in [
+            json!({
+                "serverContent": {
+                    "outputTranscription": { "text": "Bench four lights are green." }
+                }
+            }),
+            json!({ "serverContent": { "turnComplete": true } }),
+        ] {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        while let Some(frame) = ws.next().await {
+            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    });
+
+    let manager = DuplexSessionManager::with_test_config(static_resolver(), Some(ws_url), 2, 4);
+    let mut started = manager
+        .start_session(base_request(
+            OWNER_A,
+            "gemini",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .unwrap();
+    let sid = started.summary.session_id.clone();
+
+    active_ready.notified().await;
+    loop {
+        let action = tokio::time::timeout(Duration::from_secs(3), started.actions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if action == mark(DuplexMark::ResponseStarted) {
+            break;
+        }
+    }
+
+    manager
+        .send_guidance(
+            OWNER_A,
+            &sid,
+            DuplexGuidance::new("Read bench four answer.")
+                .with_speak_now(true)
+                .with_readback_id(77),
+        )
+        .await
+        .unwrap();
+    guidance_queued.notify_one();
+
+    let mut actions = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let action = tokio::time::timeout(Duration::from_secs(3), started.actions.recv())
+            .await
+            .expect("timed out waiting for Gemini readback")
+            .unwrap();
+        let done = matches!(
+            &action,
+            DuplexAction::Transcript { text, .. } if text == "Bench four lights are green."
+        );
+        actions.push(action);
+        if done {
+            break;
+        }
+    }
+
+    let rb_pos = actions
+        .iter()
+        .position(|a| *a == mark(DuplexMark::ReadbackResponseStarted { readback_id: 77 }))
+        .expect("Gemini Live readback must emit ReadbackResponseStarted { readback_id: 77 }");
+    let text_pos = actions
+        .iter()
+        .position(|a| {
+            matches!(
+                a,
+                DuplexAction::Transcript { text, .. } if text == "Bench four lights are green."
+            )
+        })
+        .expect("readback transcript must arrive");
+    assert!(
+        rb_pos < text_pos,
+        "ReadbackResponseStarted must precede Gemini readback transcript: {actions:?}"
+    );
+
+    manager.stop_session(OWNER_A, &sid).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn row_2521_intervening_direct_reply_does_not_steal_readback_id() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _setup = next_ws_json(&mut ws).await;
+
+        // 1) Voice invokes ask_chariox_agent while idle; manager sends function_call_output + response.create(metadata).
+        ws.send(Message::Text(
+            json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "fc_race",
+                "name": "ask_chariox_agent",
+                "arguments": "{\"prompt\":\"Check bench lights\"}"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let tool_item = next_ws_json(&mut ws).await;
+        assert_eq!(tool_item["type"], "conversation.item.create");
+        let first_create = next_ws_json(&mut ws).await;
+        assert_eq!(first_create["type"], "response.create");
+        let first_meta = first_create["response"]["metadata"].clone();
+        assert!(
+            first_meta["chariox_readback_id"].is_string(),
+            "readback response.create must stamp response.metadata.chariox_readback_id: {first_create}"
+        );
+
+        // 2) Before processing our response.create, server-VAD starts an intervening direct reply
+        //    (NO chariox_readback_id metadata) and rejects our colliding response.create.
+        for frame in [
+            json!({ "type": "response.created", "response": { "conversation_id": "conv_1" } }),
+            json!({
+                "type": "error",
+                "error": {
+                    "code": "conversation_already_has_active_response",
+                    "message": "Conversation already has an active response"
+                }
+            }),
+            json!({
+                "type": "response.output_audio_transcript.done",
+                "transcript": "Sure, one moment."
+            }),
+            json!({ "type": "response.done" }),
+        ] {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        // 3) Manager retries response.create with the exact same metadata.chariox_readback_id.
+        let retry_create = tokio::time::timeout(Duration::from_secs(3), next_ws_json(&mut ws))
+            .await
+            .expect("manager must retry colliding readback response.create");
+        assert_eq!(retry_create["type"], "response.create");
+        assert_eq!(retry_create["response"]["metadata"], first_meta);
+
+        for frame in [
+            json!({
+                "type": "response.created",
+                "response": { "conversation_id": "conv_1", "metadata": first_meta }
+            }),
+            json!({
+                "type": "response.output_audio_transcript.done",
+                "transcript": "All bench lights are green."
+            }),
+            json!({ "type": "response.done" }),
+        ] {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        while let Some(frame) = ws.next().await {
+            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    });
+
+    let manager = DuplexSessionManager::with_test_config(static_resolver(), Some(ws_url), 2, 4);
+    let mut started = manager
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            None,
+            bridge_returning("All bench lights are green."),
+        ))
+        .await
+        .unwrap();
+
+    let mut actions = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let action = tokio::time::timeout(Duration::from_secs(3), started.actions.recv())
+            .await
+            .expect("timed out waiting for retried readback")
+            .unwrap();
+        let done = matches!(
+            &action,
+            DuplexAction::Transcript { text, .. } if text == "All bench lights are green."
+        );
+        actions.push(action);
+        if done {
+            break;
+        }
+    }
+
+    let tool_readback_id = actions
+        .iter()
+        .find_map(|action| match action {
+            DuplexAction::AgentToolCompleted {
+                call_id,
+                readback_id,
+                ..
+            } if call_id == "fc_race" => *readback_id,
+            _ => None,
+        })
+        .expect("tool completion must carry readback_id");
+    let direct_mark_pos = actions
+        .iter()
+        .position(|a| *a == mark(DuplexMark::ResponseStarted))
+        .expect("intervening direct reply must emit plain ResponseStarted");
+    let direct_text_pos = actions
+        .iter()
+        .position(|a| {
+            matches!(
+                a,
+                DuplexAction::Transcript { text, .. } if text == "Sure, one moment."
+            )
+        })
+        .expect("intervening direct transcript must arrive");
+    let readback_mark_pos = actions
+        .iter()
+        .position(|a| {
+            *a == mark(DuplexMark::ReadbackResponseStarted {
+                readback_id: tool_readback_id,
+            })
+        })
+        .expect("retried readback must emit ReadbackResponseStarted with its exact id");
+    let readback_text_pos = actions
+        .iter()
+        .position(|a| {
+            matches!(
+                a,
+                DuplexAction::Transcript { text, .. } if text == "All bench lights are green."
+            )
+        })
+        .expect("readback transcript must arrive");
+    assert!(
+        direct_mark_pos < direct_text_pos
+            && direct_text_pos < readback_mark_pos
+            && readback_mark_pos < readback_text_pos,
+        "intervening direct reply must mirror as ResponseStarted before ReadbackResponseStarted suppresses the actual readback: {actions:?}"
     );
 
     manager

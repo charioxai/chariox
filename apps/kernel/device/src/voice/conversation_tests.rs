@@ -3121,3 +3121,95 @@ fn row_2521_overlapping_stored_agent_readbacks_do_not_mirror_twice() {
         "overlapping and late numbered readbacks must stay suppressed while direct replies mirror once"
     );
 }
+
+#[test]
+fn row_2521_unexpected_or_replayed_readback_id_mirrors_instead_of_suppressing() {
+    let shared = Shared::new(
+        "conv-row-2521-unknown",
+        VoiceConversationTarget {
+            session_id: "sess-1".to_owned(),
+            agent_id: "agent-1".to_owned(),
+        },
+        "Home".to_owned(),
+        VoiceConversationEngine::Live {
+            provider_id: "openai".to_owned(),
+            stand_in: true,
+        },
+    );
+    let mut mirror = shared.history_mirror.subscribe();
+    let mut replies = super::TalkReplies::default();
+
+    // Only readback #10 is expected.
+    replies.apply(
+        &shared,
+        DuplexAction::AgentToolCompleted {
+            call_id: "call_10".to_owned(),
+            prompt: "Check logs".to_owned(),
+            reply: "No errors in logs.".to_owned(),
+            stored_in_pane: true,
+            readback_id: Some(10),
+        },
+    );
+
+    // An unexpected readback_id (#99) must NOT suppress mirroring.
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 99 }),
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Unexpected id still mirrors.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // Expected readback #10 suppresses ONCE.
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 10 }),
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "No errors in logs.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // Replaying already-consumed #10 must NOT suppress a later reply.
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 10 }),
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Replayed id mirrors too.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    let mut mirrored_voice = Vec::new();
+    while let Ok(event) = mirror.try_recv() {
+        if let VoiceConversationFeedEvent::Caption {
+            speaker: VoiceCaptionSpeaker::Voice,
+            text,
+            ..
+        } = event
+        {
+            mirrored_voice.push(text);
+        }
+    }
+    assert_eq!(
+        mirrored_voice,
+        vec![
+            "Unexpected id still mirrors.".to_owned(),
+            "Replayed id mirrors too.".to_owned(),
+        ],
+        "AgentReadbackState.pending_readbacks must suppress only expected, unconsumed readback IDs"
+    );
+}
