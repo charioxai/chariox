@@ -223,6 +223,8 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                 </ToolbarButton>
                 <ToolbarButton
                   data-action="toggle-assistants-panel"
+                  data-phone-service-menu={compact ? "" : undefined}
+                  data-phone-page-back={compact ? "" : undefined}
                   label="Hide assistants list"
                   aria-pressed="true"
                   data-tooltip="Hide assistants list"
@@ -324,7 +326,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                 <ToolbarButton
                   className="assistants-footer-icon-button"
                   data-action="toggle-assistants-panel"
-                  data-phone-page-back={compact ? "" : undefined}
+                  data-phone-service-menu={compact ? "" : undefined}
                   label="Show assistants list"
                   aria-pressed="false"
                   data-tooltip="Show assistants list"
@@ -432,7 +434,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
               <ToolbarButton
                 className="assistants-footer-icon-button"
                 data-action="toggle-assistants-panel"
-                data-phone-page-back={compact ? "" : undefined}
+                data-phone-service-menu={compact ? "" : undefined}
                 label="Show assistants list"
                 aria-pressed="false"
                 data-tooltip="Show assistants list"

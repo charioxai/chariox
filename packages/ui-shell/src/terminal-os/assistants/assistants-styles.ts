@@ -41,6 +41,7 @@ export const assistantsStyles = `
 .terminal-os .assistants-rename-form { display: inline-flex; min-width: 0; }
 .terminal-os .assistants-rename-input { width: calc(var(--density-row) * 5); max-width: 100%; min-width: 0; padding: 0 var(--density-pad-block); border: var(--rule); border-color: var(--accent); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); font: inherit; }
 @media (max-width: 700px) {
+  .terminal-os .shell > .phone-bar-host ~ .desktop .assistants-window [data-action="toggle-assistants-panel"] { display: none; }
   .terminal-os .shell .window-frame .assistants-window { padding-bottom: var(--phone-prompt-reserve, 4rem); grid-template-columns: minmax(0, 1fr); }
   .terminal-os .assistants-window > .assistants-panel { grid-column: 1 / -1; grid-row: 1; width: 100%; border-right: 0; }
   .terminal-os .assistants-window > .assistants-workspace { grid-column: 1 / -1; grid-row: 1; }

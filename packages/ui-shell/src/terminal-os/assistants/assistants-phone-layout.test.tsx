@@ -117,8 +117,9 @@ test("row 3259: at compact phone width Assistants shows thread alone first, togg
   assert.ok(shell.querySelector(".assistants-panel") === null, "list pane is hidden while viewing thread on phone")
   assert.ok(shell.querySelector(".assistants-workspace") !== null, "thread workspace is rendered")
   const showListBtn = shell.querySelector<HTMLButtonElement>("[data-action='toggle-assistants-panel']")
-  assert.ok(showListBtn !== null, "Show assistants list toggle is rendered in footer")
-  assert.equal(showListBtn.hasAttribute("data-phone-page-back"), true, "toggle hooks into phone bar Back navigation")
+  assert.ok(showListBtn !== null, "Show assistants list toggle is rendered")
+  assert.equal(showListBtn.hasAttribute("data-phone-service-menu"), true, "thread toggle hooks into phone bar top-left menu button")
+  assert.equal(showListBtn.hasAttribute("data-phone-page-back"), false, "thread view does not mark Show list as Back")
 
   // Open full-width list on phone
   await act(async () => { showListBtn.click() })
@@ -127,8 +128,18 @@ test("row 3259: at compact phone width Assistants shows thread alone first, togg
   assert.ok(shell.querySelector(".assistants-panel") !== null, "list pane renders on phone")
   assert.ok(shell.querySelector(".assistants-workspace") === null, "thread workspace does not sit side-by-side with list on phone")
   assert.ok(shell.querySelector(".inner-panel-width-splitter") === null, "desktop splitter is omitted on phone")
+  const hideListBtn = shell.querySelector<HTMLButtonElement>("[data-action='toggle-assistants-panel']")
+  assert.ok(hideListBtn !== null, "Hide assistants list toggle is rendered in list state")
+  assert.equal(hideListBtn.hasAttribute("data-phone-service-menu"), true, "list close toggle stays wired to the same phone bar top-left menu button")
+  assert.equal(hideListBtn.hasAttribute("data-phone-page-back"), true, "Back closes the open list back to the thread")
 
-  // Tapping an assistant row selects it and returns to full-width thread
+  // Tapping the same phone-bar menu hook again closes the list back to thread
+  await act(async () => { hideListBtn.click() })
+  assert.equal(shell.dataset.assistantsPanelOpen, "false", "same toggle closes the list back to full-width thread")
+
+  // Re-open and tap an assistant row to select it and return to thread
+  await act(async () => { shell.querySelector<HTMLButtonElement>("[data-action='toggle-assistants-panel']")!.click() })
+  assert.equal(shell.dataset.assistantsPanelOpen, "true")
   const secondRow = shell.querySelector<HTMLButtonElement>(`[data-assistant-item='${assistantKey(rows[1]!)}']`)!
   await act(async () => { secondRow.click() })
   assert.deepEqual(selected, [assistantKey(rows[1]!)])
@@ -145,15 +156,16 @@ test("row 3259: real Chromium boxes at 390x844 keep Assistants list, thread, and
   const css = [stylesheet, prototypeStyles, terminalOsStyles, materialStyles, phoneShellStyles, assistantsStyles, "body { margin: 0; }"].join("\n")
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
 
-  // 1. Phone 390x844 — thread view + footer
+  // 1. Phone 390x844 — thread view + footer (with PhoneBar owning the top-left menu trigger)
   await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style>
-    <div class="terminal-os" data-compact="true"><div class="shell" data-phone-window="true" style="width:390px;height:844px;">
-      <div class="window-frame" style="width:390px;height:844px;display:flex;flex-direction:column;">
+    <div class="terminal-os" data-compact="true"><div class="shell variant-a" data-phone-window="true" style="width:390px;height:844px;">
+      <div class="phone-bar-host" style="display:contents;"><div class="phone-controls"><button type="button" class="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu">M</button></div></div>
+      <div class="desktop"><div class="window-frame" style="width:390px;height:844px;display:flex;flex-direction:column;">
         <section class="room-shell assistants-window assistants-panel-hidden" data-assistants-window data-assistants-panel-open="false" style="flex:1;min-height:0;">
           <div class="room-workspace assistants-workspace"><div class="assistants-thread-host"><div class="agent-pane pane-active" style="padding:12px;">Assistant conversation body</div></div></div>
           <footer class="app-kernel-footer room-window-footer" data-assistants-footer>
             <div class="room-footer-context">
-              <button type="button" class="assistants-footer-icon-button" data-action="toggle-assistants-panel" aria-label="Show assistants list">L</button>
+              <button type="button" class="assistants-footer-icon-button" data-action="toggle-assistants-panel" data-phone-service-menu aria-label="Show assistants list">L</button>
               <div class="assistants-footer-identity">
                 <span class="room-footer-field" data-assistant-footer-name><span class="room-footer-value">Sage</span></span>
                 <span class="room-footer-field" data-assistant-footer-machine="k-1"><span class="room-footer-value">studio-box</span></span>
@@ -167,19 +179,23 @@ test("row 3259: real Chromium boxes at 390x844 keep Assistants list, thread, and
             </div>
           </footer>
         </section>
-      </div>
+      </div></div>
     </div></div>`)
 
   const threadMetrics = await page.evaluate(() => {
     const win = document.querySelector<HTMLElement>("[data-assistants-window]")!
     const ws = document.querySelector<HTMLElement>(".assistants-workspace")!.getBoundingClientRect()
     const footer = document.querySelector<HTMLElement>("[data-assistants-footer]")!
-    const buttons = [...footer.querySelectorAll<HTMLButtonElement>("button")].map(b => {
+    const dupToggle = footer.querySelector<HTMLButtonElement>("[data-action='toggle-assistants-panel']")!
+    const dupDisplay = getComputedStyle(dupToggle).display
+    const menuRect = document.querySelector<HTMLButtonElement>("[data-phone-window-menu]")!.getBoundingClientRect()
+    const buttons = [...footer.querySelectorAll<HTMLButtonElement>("button")].filter(b => getComputedStyle(b).display !== "none").map(b => {
       const r = b.getBoundingClientRect()
       return { action: b.dataset.action, w: r.width, h: r.height, left: r.left, right: r.right }
     })
-    return { wsWidth: ws.width, overflow: win.scrollWidth > win.clientWidth, footerOverflow: footer.scrollWidth > footer.clientWidth, buttons }
+    return { wsWidth: ws.width, overflow: win.scrollWidth > win.clientWidth, footerOverflow: footer.scrollWidth > footer.clientWidth, dupDisplay, menuRect: { x: menuRect.x, y: menuRect.y, w: menuRect.width, h: menuRect.height }, buttons }
   })
+  assert.equal(threadMetrics.dupDisplay, "none", "duplicate footer toggle is hidden when PhoneBar owns top-left menu trigger")
   assert.ok(threadMetrics.wsWidth >= 380, `phone thread workspace fills viewport width (got ${threadMetrics.wsWidth})`)
   assert.equal(threadMetrics.overflow, false, "no horizontal overflow in Assistants thread at 390px")
   assert.equal(threadMetrics.footerOverflow, false, "no horizontal overflow in Assistants footer at 390px")
@@ -188,17 +204,18 @@ test("row 3259: real Chromium boxes at 390x844 keep Assistants list, thread, and
     assert.ok(b.left >= 0 && b.right <= 390.5, `footer button ${b.action} stays inside 390px (${b.left}..${b.right})`)
   }
 
-  // 2. Phone 390x844 — list view
+  // 2. Phone 390x844 — list view (same top-left PhoneBar menu trigger closes list; no duplicate panel-head toggle)
   await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style>
-    <div class="terminal-os" data-compact="true"><div class="shell" data-phone-window="true" style="width:390px;height:844px;">
-      <div class="window-frame" style="width:390px;height:844px;display:flex;flex-direction:column;">
+    <div class="terminal-os" data-compact="true"><div class="shell variant-a" data-phone-window="true" style="width:390px;height:844px;">
+      <div class="phone-bar-host" style="display:contents;"><div class="phone-controls"><button type="button" class="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu">M</button></div></div>
+      <div class="desktop"><div class="window-frame" style="width:390px;height:844px;display:flex;flex-direction:column;">
         <section class="room-shell assistants-window" data-assistants-window data-assistants-panel-open="true" style="flex:1;min-height:0;">
           <aside class="inner-panel assistants-panel">
             <div class="inner-panel-head assistants-panel-head">
               <button type="button" class="assistants-machine-chip" data-assistants-window-machine-filter>All machines</button>
               <span class="inner-panel-head-actions">
                 <button type="button" data-action="create-assistant">+</button>
-                <button type="button" data-action="toggle-assistants-panel">P</button>
+                <button type="button" data-action="toggle-assistants-panel" data-phone-service-menu>P</button>
               </span>
             </div>
             <div class="assistants-panel-list">
@@ -206,19 +223,23 @@ test("row 3259: real Chromium boxes at 390x844 keep Assistants list, thread, and
             </div>
           </aside>
         </section>
-      </div>
+      </div></div>
     </div></div>`)
 
   const listMetrics = await page.evaluate(() => {
     const win = document.querySelector<HTMLElement>("[data-assistants-window]")!
     const panel = document.querySelector<HTMLElement>(".assistants-panel")!.getBoundingClientRect()
     const row = document.querySelector<HTMLElement>(".assistant-window-row")!.getBoundingClientRect()
-    const headBtns = [...document.querySelectorAll<HTMLButtonElement>(".assistants-panel-head button")].map(b => {
+    const dupDisplay = getComputedStyle(document.querySelector<HTMLButtonElement>("[data-action='toggle-assistants-panel']")!).display
+    const menuRect = document.querySelector<HTMLButtonElement>("[data-phone-window-menu]")!.getBoundingClientRect()
+    const headBtns = [...document.querySelectorAll<HTMLButtonElement>(".assistants-panel-head button")].filter(b => getComputedStyle(b).display !== "none").map(b => {
       const r = b.getBoundingClientRect()
       return { w: r.width, h: r.height, right: r.right }
     })
-    return { panelWidth: panel.width, rowWidth: row.width, rowHeight: row.height, overflow: win.scrollWidth > win.clientWidth, headBtns }
+    return { panelWidth: panel.width, rowWidth: row.width, rowHeight: row.height, overflow: win.scrollWidth > win.clientWidth, dupDisplay, menuRect: { x: menuRect.x, y: menuRect.y, w: menuRect.width, h: menuRect.height }, headBtns }
   })
+  assert.equal(listMetrics.dupDisplay, "none", "duplicate list-head toggle is hidden when PhoneBar owns top-left menu trigger")
+  assert.deepEqual(listMetrics.menuRect, threadMetrics.menuRect, "open and close use the exact same top-left button coordinates")
   assert.ok(listMetrics.panelWidth >= 380, `phone Assistants list fills viewport width (got ${listMetrics.panelWidth})`)
   assert.ok(listMetrics.rowWidth >= 340 && listMetrics.rowHeight >= 44, `assistant row full-width & >=44px tall (got ${listMetrics.rowWidth}x${listMetrics.rowHeight})`)
   assert.equal(listMetrics.overflow, false, "no horizontal overflow in Assistants list at 390px")
