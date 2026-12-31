@@ -648,7 +648,83 @@ impl KernelRuntimeState {
             });
         }
 
+        let workflow_catalog_continuation = if !force
+            && provider_run.state() == crate::provider::ProviderRunState::Running
+            && owned
+                .provider_run_terminal_diagnostic(provider_run_id)
+                .is_none()
+        {
+            if let (Some(workflow_run_id), Some(workflow_node_run_id)) = (
+                active_prompt.workflow_run_id(),
+                active_prompt.workflow_node_run_id(),
+            ) {
+                if !owned.workflow_prompt_has_completion_output(
+                    session_id,
+                    workflow_run_id,
+                    workflow_node_run_id,
+                    provider_run_id,
+                ) {
+                    owned.owed_catalog_continuation_for_workflow_turn(
+                        session_id,
+                        &agent_id,
+                        active_prompt.id(),
+                        provider_run_id,
+                        workflow_node_run_id,
+                    )
+                } else {
+                    super::provider_mcp_continuation_runtime::WorkflowCatalogContinuationDecision::None
+                }
+            } else {
+                super::provider_mcp_continuation_runtime::WorkflowCatalogContinuationDecision::None
+            }
+        } else {
+            super::provider_mcp_continuation_runtime::WorkflowCatalogContinuationDecision::None
+        };
+        if workflow_catalog_continuation
+            == super::provider_mcp_continuation_runtime::WorkflowCatalogContinuationDecision::LimitExceeded
+        {
+            owned.clear_pending_mcp_continuation(session_id, &agent_id, active_prompt.id());
+            if let Some(workflow_node_run_id) = active_prompt.workflow_node_run_id() {
+                owned.clear_workflow_catalog_no_new_tool_rounds(&[
+                    workflow_node_run_id.to_string(),
+                ]);
+            }
+            let reason =
+                super::provider_mcp_continuation_runtime::WORKFLOW_CATALOG_CONTINUATION_LIMIT_REASON;
+            let outcome = crate::provider::TurnOutcome::new(
+                crate::provider::TurnOutcomeKind::ProviderCrashed,
+                false,
+                reason,
+            );
+            let had_active_prompt = self
+                .fail_owned_provider_prompt_with_termination_if_matches(
+                    session_id,
+                    provider_run_id,
+                    reason,
+                    false,
+                    Some(active_prompt.id()),
+                    None,
+                    Some(outcome),
+                )
+                .await?;
+            return Ok(crate::app::ProviderRunExitSessionSummary {
+                had_active_prompt,
+                cancelled_prompt: false,
+                started_next_prompt: false,
+            });
+        }
+        let workflow_catalog_continuation_owed = workflow_catalog_continuation
+            == super::provider_mcp_continuation_runtime::WorkflowCatalogContinuationDecision::Owed;
+        let follow_up_already_used_before_reload = !active_prompt
+            .id()
+            .starts_with(crate::app::workflow_output_follow_up::FOLLOW_UP_PREFIX)
+            && super::provider_mcp_continuation_runtime::strip_catalog_continuation_prefixes(
+                active_prompt.id(),
+            )
+            .starts_with(crate::app::workflow_output_follow_up::FOLLOW_UP_PREFIX);
+
         if !force
+            && !workflow_catalog_continuation_owed
             && !requires_authoritative_turn_completion
             && (prompt_completed || settlement_pending)
         {
@@ -680,6 +756,8 @@ impl KernelRuntimeState {
             }
         }
         if !force
+            && !workflow_catalog_continuation_owed
+            && !follow_up_already_used_before_reload
             && provider_run.state() == crate::provider::ProviderRunState::Running
             && owned
                 .provider_run_terminal_diagnostic(provider_run_id)
@@ -764,8 +842,23 @@ impl KernelRuntimeState {
         // complete (for example, when a managed provider socket is replaced during recovery).
         // Keep this fact so the common completion path can create a replacement run for queued
         // work instead of leaving the queue parked behind the ended run.
-        let output_follow_up_exhausted =
-            owned.output_follow_up_exhausted(session_id, &active_prompt, Some(provider_run_id))?;
+        let output_follow_up_exhausted = !workflow_catalog_continuation_owed
+            && (owned.output_follow_up_exhausted(
+                session_id,
+                &active_prompt,
+                Some(provider_run_id),
+            )? || (follow_up_already_used_before_reload
+                && active_prompt
+                    .workflow_run_id()
+                    .zip(active_prompt.workflow_node_run_id())
+                    .is_some_and(|(workflow_run_id, workflow_node_run_id)| {
+                        !owned.workflow_prompt_has_completion_output(
+                            session_id,
+                            workflow_run_id,
+                            workflow_node_run_id,
+                            provider_run_id,
+                        )
+                    })));
         let task_settlement = if output_follow_up_exhausted {
             owned.end_failed_agent_task_with_reason(
                 session_id,
@@ -1150,24 +1243,44 @@ impl KernelRuntimeState {
         let session_id_for_continuation = session_id.to_string();
         let agent_id_for_continuation = agent_id.clone();
         let provider_run_id_for_continuation = provider_run_id.to_string();
+        let completed_prompt_id_for_continuation = completion.completion.completed.id().to_string();
         let continuation: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
             Box::pin(async move {
-                if let Err(error) = state
-                    .run_pending_mcp_continuation_after_completion(
-                        &session_id_for_continuation,
-                        &agent_id_for_continuation,
-                    )
-                    .await
-                {
-                    crate::logging::warn_with_fields(
-                        "daemon.provider",
-                        "pending MCP continuation failed",
-                        serde_json::json!({
-                            "session_id": session_id_for_continuation,
-                            "agent_id": agent_id_for_continuation,
-                            "error": error.to_string(),
-                        }),
-                    );
+                if state.is_shutting_down() {
+                    return;
+                }
+                let had_in_memory = state
+                    .owned
+                    .pending_mcp_continuations
+                    .write()
+                    .get(&agent_id_for_continuation)
+                    .is_some_and(|entry| entry.session_id == session_id_for_continuation);
+                if had_in_memory {
+                    if let Err(error) = state
+                        .run_pending_mcp_continuation_after_completion(
+                            &session_id_for_continuation,
+                            &agent_id_for_continuation,
+                        )
+                        .await
+                    {
+                        crate::logging::warn_with_fields(
+                            "daemon.provider",
+                            "pending MCP continuation failed",
+                            serde_json::json!({
+                                "session_id": session_id_for_continuation,
+                                "agent_id": agent_id_for_continuation,
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
+                } else if workflow_catalog_continuation_owed {
+                    state
+                        .continue_catalog_task_of_retired_loader(
+                            &session_id_for_continuation,
+                            &agent_id_for_continuation,
+                            &completed_prompt_id_for_continuation,
+                        )
+                        .await;
                 }
                 state.kick_pending_provider_reload(
                     &session_id_for_continuation,

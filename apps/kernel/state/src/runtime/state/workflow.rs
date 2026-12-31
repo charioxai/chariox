@@ -185,7 +185,12 @@ impl KernelRuntimeOwnedState {
                 || run.variant() != agent.effort()
                 || run.service_tier() != agent.service_tier()
         });
-        if fresh_context || profile_changed {
+        let reload_pending = self
+            .pending_provider_reloads
+            .write()
+            .get(agent_id)
+            .is_some_and(|entry| entry.session_id == session_id);
+        if fresh_context || profile_changed || reload_pending {
             if let Some(run) = existing_run.as_ref() {
                 let session = self.session_store.get_session(session_id)?;
                 let has_queued_prompt = run.agent_instance_id().is_some_and(|agent_id| {
@@ -308,6 +313,15 @@ impl KernelRuntimeOwnedState {
             run
         };
         self.provider_run_projection.update(run.clone());
+        if reload_pending {
+            let mut reloads = self.pending_provider_reloads.write();
+            if reloads
+                .get(agent_id)
+                .is_some_and(|entry| entry.session_id == session_id)
+            {
+                reloads.remove(agent_id);
+            }
+        }
         self.retain_pending_provider_launch_credentials(&provider_run_id, provider_credential_env);
         self.retain_pending_provider_launch_focus_generation(&provider_run_id, focus_generation);
         Ok((provider_run_id, retired_provider_run_id))

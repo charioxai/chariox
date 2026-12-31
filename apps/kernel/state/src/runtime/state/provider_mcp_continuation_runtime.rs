@@ -6,6 +6,29 @@ use super::*;
 /// start on a loaded host takes tens of seconds more; the continuation outlasts both.
 pub const PROVIDER_RELAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Maximum number of consecutive tool-catalog reload continuations that brought no
+/// new tool allowed for a single workflow step before the step fails instead of looping.
+/// Any round that brings at least one new tool resets this count to zero.
+pub const MAX_WORKFLOW_CATALOG_NO_NEW_TOOL_ROUNDS: usize = 3;
+
+pub const WORKFLOW_CATALOG_CONTINUATION_LIMIT_REASON: &str =
+    "Workflow step exceeded the maximum number of consecutive tool reload continuations without new tools (3).";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowCatalogContinuationDecision {
+    None,
+    Owed,
+    LimitExceeded,
+}
+
+pub fn strip_catalog_continuation_prefixes(prompt_id: &str) -> &str {
+    let mut remaining = prompt_id;
+    while let Some(rest) = remaining.strip_prefix("task-catalog:") {
+        remaining = rest;
+    }
+    remaining
+}
+
 impl KernelRuntimeState {
     pub fn runtime_catalog_signature_for_agent(
         &self,
@@ -254,6 +277,7 @@ impl KernelRuntimeState {
             self.remember_pending_provider_catalog_reload(session.id(), agent.id());
             return;
         };
+        let brought_new_tools = !added_runtime_tools.is_empty();
         self.remember_mcp_continuation_with_reason(
             session.id(),
             agent.id(),
@@ -261,6 +285,7 @@ impl KernelRuntimeState {
             prompt.prompt(),
             ProviderReloadReason::RuntimeToolCatalog,
             added_runtime_tools,
+            brought_new_tools,
         );
     }
 
@@ -270,6 +295,23 @@ impl KernelRuntimeState {
         agent_id: &str,
         mcp_name: &str,
         previous_prompt: &str,
+    ) {
+        self.remember_pending_mcp_continuation_with_new_tools(
+            session_id,
+            agent_id,
+            mcp_name,
+            previous_prompt,
+            true,
+        );
+    }
+
+    pub fn remember_pending_mcp_continuation_with_new_tools(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        mcp_name: &str,
+        previous_prompt: &str,
+        brought_new_tools: bool,
     ) {
         let label = format!("MCP `{mcp_name}`");
         // Providers cache MCP tool lists, so a grant refreshes the catalog even
@@ -292,6 +334,7 @@ impl KernelRuntimeState {
             previous_prompt,
             reload_reason,
             std::collections::BTreeSet::new(),
+            brought_new_tools,
         );
     }
 
@@ -317,6 +360,7 @@ impl KernelRuntimeState {
         previous_prompt: &str,
         added_runtime_tools: std::collections::BTreeSet<String>,
     ) {
+        let brought_new_tools = !added_runtime_tools.is_empty();
         self.remember_mcp_continuation_with_reason(
             session_id,
             agent_id,
@@ -324,6 +368,7 @@ impl KernelRuntimeState {
             previous_prompt,
             ProviderReloadReason::RuntimeToolCatalog,
             added_runtime_tools,
+            brought_new_tools,
         );
     }
 
@@ -383,6 +428,7 @@ impl KernelRuntimeState {
             let Some(removed) = removed else {
                 continue;
             };
+            self.owned.clear_armed_catalog_continuation(agent_id);
             self.owned.pending_mcp_continuations.note_changed();
             let used_newly_added_tool = removed.added_runtime_tools.contains(&key);
             if used_newly_added_tool {
@@ -434,6 +480,7 @@ impl KernelRuntimeState {
         previous_prompt: &str,
         reload_reason: ProviderReloadReason,
         added_runtime_tools: std::collections::BTreeSet<String>,
+        brought_new_tools: bool,
     ) {
         let source_prompt_id = self
             .owned
@@ -488,35 +535,59 @@ impl KernelRuntimeState {
                     })
             })
             .unwrap_or(0);
-        let mut pending = self.owned.pending_mcp_continuations.write();
-        if let Some(existing) = pending.get_mut(agent_id) {
-            // The first continuation owns the interrupted turn. Later grants in
-            // that turn only widen the reload cause, newly-added tools, and pre-loader cursors.
-            existing.reload_reason = reload_reason.merge(&existing.reload_reason);
-            existing.added_runtime_tools.extend(added_runtime_tools);
-            existing
-                .armed_provider_tool_keys
-                .extend(armed_provider_tool_keys);
-            existing.armed_provider_output_chars = existing
-                .armed_provider_output_chars
-                .max(armed_provider_output_chars);
-        } else {
-            pending.insert(
-                agent_id.to_string(),
-                PendingMcpContinuation {
-                    session_id: session_id.to_string(),
+        let (persisted_prompt_id, persisted_tool_keys, persisted_output_chars) = {
+            let mut pending = self.owned.pending_mcp_continuations.write();
+            if let Some(existing) = pending.get_mut(agent_id) {
+                // The first continuation owns the interrupted turn. Later grants in
+                // that turn only widen the reload cause, newly-added tools, and pre-loader cursors.
+                existing.reload_reason = reload_reason.merge(&existing.reload_reason);
+                existing.added_runtime_tools.extend(added_runtime_tools);
+                existing
+                    .armed_provider_tool_keys
+                    .extend(armed_provider_tool_keys);
+                existing.armed_provider_output_chars = existing
+                    .armed_provider_output_chars
+                    .max(armed_provider_output_chars);
+                (
+                    existing.source_prompt_id.clone(),
+                    existing.armed_provider_tool_keys.clone(),
+                    existing.armed_provider_output_chars,
+                )
+            } else {
+                let prompt_id_clone = source_prompt_id.clone();
+                let keys_clone = armed_provider_tool_keys.clone();
+                pending.insert(
+                    agent_id.to_string(),
+                    PendingMcpContinuation {
+                        session_id: session_id.to_string(),
+                        agent_id: agent_id.to_string(),
+                        source_prompt_id,
+                        mcp_name: mcp_name.to_string(),
+                        previous_prompt: previous_prompt.to_string(),
+                        reload_reason,
+                        added_runtime_tools,
+                        armed_provider_tool_keys,
+                        armed_provider_output_chars,
+                    },
+                );
+                (prompt_id_clone, keys_clone, armed_provider_output_chars)
+            }
+        };
+        if let (Some(source_prompt_id), Some(provider_run_id)) =
+            (persisted_prompt_id, provider_run_id)
+        {
+            self.owned.save_armed_catalog_continuation(
+                super::workflow_catalog_continuation_store::DurableArmedCatalogContinuation {
                     agent_id: agent_id.to_string(),
+                    session_id: session_id.to_string(),
                     source_prompt_id,
-                    mcp_name: mcp_name.to_string(),
-                    previous_prompt: previous_prompt.to_string(),
-                    reload_reason,
-                    added_runtime_tools,
-                    armed_provider_tool_keys,
-                    armed_provider_output_chars,
+                    provider_run_id,
+                    brought_new_tools,
+                    armed_provider_tool_keys: persisted_tool_keys,
+                    armed_provider_output_chars: persisted_output_chars,
                 },
             );
         }
-        drop(pending);
         self.owned.pending_mcp_continuations.note_changed();
         self.ensure_pending_mcp_continuation_poller(session_id, agent_id);
     }
@@ -590,11 +661,15 @@ impl KernelRuntimeState {
         PendingMcpContinuation,
         crate::runtime::state::pending_runtime_state::InFlightMcpContinuationGuard,
     )> {
-        self.owned.pending_mcp_continuations.take_into_in_flight(
+        let taken = self.owned.pending_mcp_continuations.take_into_in_flight(
             session_id,
             agent_id,
             crate::session::unix_epoch_ms(),
-        )
+        );
+        if taken.is_some() {
+            self.owned.clear_armed_catalog_continuation(agent_id);
+        }
+        taken
     }
 
     pub async fn run_pending_mcp_continuation_after_completion(
@@ -710,6 +785,17 @@ impl KernelRuntimeState {
                 }
             }
         }
+        if self.owned.config_projection.snapshot().room_agent_tools {
+            if let Some(source_prompt_id) = continuation.source_prompt_id.as_deref() {
+                if self.cancel_inactive_workflow_catalog_continuation(
+                    &continuation.session_id,
+                    &continuation.agent_id,
+                    source_prompt_id,
+                )? {
+                    return Ok(());
+                }
+            }
+        }
         let previous_provider_run_id = self
             .owned
             .provider_store
@@ -731,18 +817,40 @@ impl KernelRuntimeState {
             Ok(Some(context)) => context,
             Ok(None) => return Ok(()),
             Err(error) => {
-                self.report_lost_catalog_continuation(&continuation, previous_provider_run_id);
+                if !self.fail_workflow_catalog_continuation_if_bound(
+                    &continuation.session_id,
+                    &continuation.agent_id,
+                    continuation.source_prompt_id.as_deref(),
+                    previous_provider_run_id.as_deref(),
+                    &error.to_string(),
+                ) {
+                    self.report_lost_catalog_continuation(&continuation, previous_provider_run_id);
+                }
                 return Err(error);
             }
         };
         if self.owned.config_projection.snapshot().room_agent_tools {
-            return state
+            let session_id_for_failure = continuation.session_id.clone();
+            let agent_id_for_failure = continuation.agent_id.clone();
+            let source_prompt_id_for_failure = continuation.source_prompt_id.clone();
+            let previous_run_for_failure = previous_provider_run_id.clone();
+            let result = state
                 .dispatch_catalog_task_continuation(
                     continuation,
                     previous_provider_run_id,
                     hidden_system_context,
                 )
                 .await;
+            if let Err(error) = &result {
+                let _ = self.fail_workflow_catalog_continuation_if_bound(
+                    &session_id_for_failure,
+                    &agent_id_for_failure,
+                    source_prompt_id_for_failure.as_deref(),
+                    previous_run_for_failure.as_deref(),
+                    &error.to_string(),
+                );
+            }
+            return result;
         }
         let prompt = crate::session::PromptQueueItem::new(
             format!(
@@ -866,16 +974,42 @@ impl KernelRuntimeState {
     ) -> Result<(), DaemonError> {
         let deadline = tokio::time::Instant::now() + PROVIDER_RELAUNCH_WAIT;
         loop {
-            let ready = self
+            if let Some(failure) = self
+                .owned
+                .pending_mcp_continuations
+                .take_relaunch_failure(agent_id)
+            {
+                return Err(DaemonError::LocalTransport {
+                    operation: "wait_for_mcp_provider_relaunch",
+                    message: failure,
+                });
+            }
+            if let Some(run) = self
                 .owned
                 .provider_store
                 .get_run_for_agent(session_id, agent_id)
-                .is_some_and(|run| {
-                    run.state() == crate::provider::ProviderRunState::Running
-                        && previous_provider_run_id.is_none_or(|previous| run.id() != previous)
-                });
-            if ready {
-                return Ok(());
+            {
+                let is_new_run =
+                    previous_provider_run_id.is_none_or(|previous| run.id() != previous);
+                if is_new_run {
+                    if run.state() == crate::provider::ProviderRunState::Running {
+                        return Ok(());
+                    }
+                    if run.state() == crate::provider::ProviderRunState::Ended {
+                        let detail = self
+                            .owned
+                            .provider_run_terminal_diagnostic(run.id())
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "provider relaunch ended before becoming ready for agent `{agent_id}`"
+                                )
+                            });
+                        return Err(DaemonError::LocalTransport {
+                            operation: "wait_for_mcp_provider_relaunch",
+                            message: detail,
+                        });
+                    }
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(DaemonError::LocalTransport {

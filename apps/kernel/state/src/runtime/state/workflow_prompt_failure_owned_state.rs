@@ -274,6 +274,27 @@ impl KernelRuntimeOwnedState {
         )
     }
 
+    /// Ends a workflow node run whose catalog reload continuation failed (relaunch or
+    /// continuation dispatch failure), advancing the workflow queue so the step never stalls.
+    pub fn workflow_fail_catalog_continuation_node_run(
+        &self,
+        session_id: &str,
+        workflow_run_id: &str,
+        workflow_node_run_id: &str,
+        provider_run_id: Option<&str>,
+        message: &str,
+    ) -> Result<WorkflowPromptDispatches, DaemonError> {
+        self.workflow_fail_node_run_transition(
+            session_id,
+            workflow_run_id,
+            workflow_node_run_id,
+            provider_run_id,
+            crate::session::WorkflowFailureKind::ProviderFailure,
+            message,
+        )?;
+        Ok(self.workflow_maybe_start_next_queued_prompt(session_id))
+    }
+
     fn workflow_fail_prompt_transition(
         &self,
         session_id: &str,
@@ -287,6 +308,25 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(false);
         };
+        self.workflow_fail_node_run_transition(
+            session_id,
+            workflow_run_id,
+            workflow_node_run_id,
+            provider_run_id,
+            kind,
+            message,
+        )
+    }
+
+    fn workflow_fail_node_run_transition(
+        &self,
+        session_id: &str,
+        workflow_run_id: &str,
+        workflow_node_run_id: &str,
+        provider_run_id: Option<&str>,
+        kind: crate::session::WorkflowFailureKind,
+        message: &str,
+    ) -> Result<bool, DaemonError> {
         // MP-08/MP-10: a native startup abort can report a dispatch failure
         // after the user's pause/stop committed. Acknowledge that settled
         // interrupt just as the cancellation path does; retain resumable state.

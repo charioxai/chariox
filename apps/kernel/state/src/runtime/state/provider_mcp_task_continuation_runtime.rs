@@ -25,6 +25,20 @@ impl KernelRuntimeState {
                 "catalog continuation home-owned task intent is missing",
             ));
         };
+        if let Some((workflow_run_id, workflow_node_run_id)) = self
+            .owned
+            .durable_state_store
+            .agent_task_workflow(&task.task_id)?
+        {
+            if !self.owned.workflow_step_is_active(
+                &continuation.session_id,
+                &workflow_run_id,
+                &workflow_node_run_id,
+            )? {
+                self.owned.cancel_working_workflow_catalog_task(&task)?;
+                return Ok(());
+            }
+        }
         // The Claude Stop hook ends a turn without the managed settlement, so the
         // loader turn's task may still be unsettled when its idle agent gets here.
         if task.state == crate::durable_state::agent_lifecycle::ExecutionState::Working {
@@ -199,12 +213,118 @@ impl KernelRuntimeState {
             return;
         };
         if let Err(error) = self.continue_catalog_task_after_restart(task, owed).await {
+            let _ = self.fail_workflow_catalog_continuation_if_bound(
+                &task.room_id,
+                &task.agent_id,
+                Some(owed.source_prompt()),
+                task.provider_run_id.as_deref(),
+                &error.to_string(),
+            );
             crate::logging::warn_with_fields(
                 "durable_state.recovery",
                 "a catalog continuation could not go on after the restart",
                 serde_json::json!({"room_id": task.room_id, "agent_id": task.agent_id,
                     "task_id": task.task_id, "error": error.to_string()}),
             );
+        }
+    }
+
+    pub fn cancel_inactive_workflow_catalog_continuation(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        source_prompt_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let Some(task) = self.owned.durable_state_store.agent_turn_task(
+            session_id,
+            agent_id,
+            source_prompt_id,
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some((workflow_run_id, workflow_node_run_id)) = self
+            .owned
+            .durable_state_store
+            .agent_task_workflow(&task.task_id)?
+        else {
+            return Ok(false);
+        };
+        if self.owned.workflow_step_is_active(
+            session_id,
+            &workflow_run_id,
+            &workflow_node_run_id,
+        )? {
+            return Ok(false);
+        }
+        self.owned.cancel_working_workflow_catalog_task(&task)?;
+        Ok(true)
+    }
+
+    pub fn fail_workflow_catalog_continuation_if_bound(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        source_prompt_id: Option<&str>,
+        provider_run_id: Option<&str>,
+        reason: &str,
+    ) -> bool {
+        let Some(source_prompt_id) = source_prompt_id else {
+            return false;
+        };
+        let task = self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(session_id), Some(agent_id))
+            .ok()
+            .and_then(|tasks| {
+                let continuation_id = format!("task-catalog:{source_prompt_id}");
+                tasks.into_iter().find(|task| {
+                    task.prompt_id == source_prompt_id
+                        || task.prompt_id == continuation_id
+                        || task.pending_prompt_id.as_deref() == Some(continuation_id.as_str())
+                })
+            });
+        let Some(task) = task else {
+            return false;
+        };
+        let Ok(Some((workflow_run_id, workflow_node_run_id))) = self
+            .owned
+            .durable_state_store
+            .agent_task_workflow(&task.task_id)
+        else {
+            return false;
+        };
+        let redacted = crate::secret_redaction::redact_secrets(reason);
+        let _ = crate::durable_state::agent_lifecycle::end_failed_turn(
+            &self.owned.durable_state_store,
+            &task,
+            redacted.clone().into_owned(),
+        );
+        match self.owned.workflow_fail_catalog_continuation_node_run(
+            session_id,
+            &workflow_run_id,
+            &workflow_node_run_id,
+            provider_run_id,
+            redacted.as_ref(),
+        ) {
+            Ok(dispatches) => {
+                self.spawn_workflow_prompt_dispatches(dispatches);
+                true
+            }
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.workflow",
+                    "failed to fail workflow step after catalog continuation error",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "workflow_run_id": workflow_run_id,
+                        "workflow_node_run_id": workflow_node_run_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                false
+            }
         }
     }
 
@@ -249,9 +369,31 @@ impl KernelRuntimeState {
         {
             return Ok(());
         }
+        if let Some((workflow_run_id, workflow_node_run_id)) = self
+            .owned
+            .durable_state_store
+            .agent_task_workflow(&task.task_id)?
+        {
+            if !self.owned.workflow_step_is_active(
+                &task.room_id,
+                &workflow_run_id,
+                &workflow_node_run_id,
+            )? {
+                self.owned.cancel_working_workflow_catalog_task(task)?;
+                return Ok(());
+            }
+        }
         let reason = ProviderReloadReason::RuntimeToolCatalog;
         // The person's request is the turn's first prompt row; a steer into it comes later.
-        let request = started(source).and_then(|event| event.content.clone());
+        let request = started(source)
+            .or_else(|| {
+                let root =
+                    super::provider_mcp_continuation_runtime::strip_catalog_continuation_prefixes(
+                        source,
+                    );
+                (root != source).then(|| started(root)).flatten()
+            })
+            .and_then(|event| event.content.clone());
         let continuation = PendingMcpContinuation {
             session_id: task.room_id.clone(),
             agent_id: task.agent_id.clone(),
@@ -410,6 +552,154 @@ impl KernelRuntimeOwnedState {
             .is_some_and(|task| {
                 task.state == crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
             }))
+    }
+
+    pub fn workflow_step_is_active(
+        &self,
+        session_id: &str,
+        workflow_run_id: &str,
+        workflow_node_run_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        let Some(run) = session.workflow_run(workflow_run_id) else {
+            return Ok(false);
+        };
+        if !matches!(
+            run.status(),
+            crate::session::WorkflowRunStatus::Created
+                | crate::session::WorkflowRunStatus::Running
+                | crate::session::WorkflowRunStatus::Waiting
+                | crate::session::WorkflowRunStatus::Completing
+        ) {
+            return Ok(false);
+        }
+        Ok(run.node_runs().iter().any(|node| {
+            node.id() == workflow_node_run_id
+                && matches!(
+                    node.status(),
+                    crate::session::WorkflowNodeRunStatus::Created
+                        | crate::session::WorkflowNodeRunStatus::Ready
+                        | crate::session::WorkflowNodeRunStatus::BlockedOnWorkspaceClaim
+                        | crate::session::WorkflowNodeRunStatus::Running
+                        | crate::session::WorkflowNodeRunStatus::Waiting
+                )
+        }))
+    }
+
+    fn cancel_working_workflow_catalog_task(
+        &self,
+        task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
+    ) -> Result<(), DaemonError> {
+        if task.state != crate::durable_state::agent_lifecycle::ExecutionState::Working {
+            return Ok(());
+        }
+        self.durable_state_store
+            .agent_lifecycle(task.recorded_cancel_initiator().cancel_task(
+                task.task_id.clone(),
+                task.owner_user_id.clone(),
+                task.revision,
+            ))?;
+        Ok(())
+    }
+
+    /// Withdraws any pending in-memory or durable owed catalog continuations belonging to
+    /// `workflow_run_id` when the run is stopped or paused between turn end and relaunch.
+    pub fn withdraw_workflow_catalog_continuations(
+        &self,
+        session_id: &str,
+        workflow_run_id: &str,
+        agent_ids: &[String],
+    ) -> Result<(), DaemonError> {
+        let mut matching_node_runs = Vec::new();
+        for agent_id in agent_ids {
+            let mut matching_prompts = std::collections::BTreeSet::new();
+            let mut withdrew_catalog_work = false;
+            let tasks = self
+                .durable_state_store
+                .agent_tasks(Some(session_id), Some(agent_id))?;
+            for task in tasks {
+                let Some((run_id, node_run_id)) = self
+                    .durable_state_store
+                    .agent_task_workflow(&task.task_id)?
+                else {
+                    continue;
+                };
+                if run_id != workflow_run_id {
+                    continue;
+                }
+                matching_node_runs.push(node_run_id);
+                matching_prompts.insert(task.task_id.clone());
+                let mut cursor = task.prompt_id.as_str();
+                loop {
+                    matching_prompts.insert(cursor.to_string());
+                    let Some(stripped) = cursor.strip_prefix("task-catalog:") else {
+                        break;
+                    };
+                    cursor = stripped;
+                }
+                if let Some(pending) = task.pending_prompt_id.as_ref() {
+                    matching_prompts.insert(pending.clone());
+                }
+                if OwedCatalogContinuation::of(&task).is_some() {
+                    self.cancel_working_workflow_catalog_task(&task)?;
+                    withdrew_catalog_work = true;
+                }
+            }
+            if !matching_prompts.is_empty() {
+                let removed = {
+                    let mut pending = self.pending_mcp_continuations.write();
+                    let matches = pending.get(agent_id).is_some_and(|entry| {
+                        entry.session_id == session_id
+                            && entry
+                                .source_prompt_id
+                                .as_ref()
+                                .is_some_and(|prompt_id| matching_prompts.contains(prompt_id))
+                    });
+                    if matches {
+                        pending.remove(agent_id)
+                    } else {
+                        None
+                    }
+                };
+                if self
+                    .load_armed_catalog_continuation(agent_id)
+                    .is_some_and(|record| {
+                        record.session_id == session_id
+                            && matching_prompts.contains(&record.source_prompt_id)
+                    })
+                {
+                    self.clear_armed_catalog_continuation(agent_id);
+                    withdrew_catalog_work = true;
+                }
+                let reload_reason = if let Some(entry) = removed {
+                    self.pending_mcp_continuations.note_changed();
+                    withdrew_catalog_work = true;
+                    Some(entry.reload_reason)
+                } else if withdrew_catalog_work {
+                    Some(ProviderReloadReason::RuntimeToolCatalog)
+                } else {
+                    None
+                };
+                if let Some(reason) = reload_reason {
+                    let mut reloads = self.pending_provider_reloads.write();
+                    let merged = reloads.get(agent_id).map_or_else(
+                        || reason.clone(),
+                        |previous| reason.clone().merge(&previous.reason),
+                    );
+                    reloads.insert(
+                        agent_id.to_string(),
+                        PendingProviderReload {
+                            provisional_meta_activation: false,
+                            session_id: session_id.to_string(),
+                            agent_id: agent_id.to_string(),
+                            reason: merged,
+                        },
+                    );
+                }
+            }
+        }
+        self.clear_workflow_catalog_no_new_tool_rounds(&matching_node_runs);
+        Ok(())
     }
 
     /// Cancels the task of `room`'s `agent` whose owed continuation `owes` matches, as a

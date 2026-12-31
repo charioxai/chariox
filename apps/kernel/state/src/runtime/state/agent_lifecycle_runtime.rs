@@ -434,6 +434,7 @@ impl KernelRuntimeOwnedState {
                 None
             }
         }?;
+        self.clear_armed_catalog_continuation(agent);
         self.pending_mcp_continuations.note_changed();
         let mut reloads = self.pending_provider_reloads.write();
         let reason = reloads.get(agent).map_or_else(
@@ -460,6 +461,87 @@ impl KernelRuntimeOwnedState {
             }),
         );
         Some(reason)
+    }
+
+    pub fn clear_pending_mcp_continuation(&self, room: &str, agent: &str, prompt_id: &str) {
+        let removed = {
+            let mut pending = self.pending_mcp_continuations.write();
+            let matches = pending.get(agent).is_some_and(|entry| {
+                entry.session_id == room && entry.source_prompt_id.as_deref() == Some(prompt_id)
+            });
+            if matches {
+                pending.remove(agent).is_some()
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.pending_mcp_continuations.note_changed();
+        }
+        if self
+            .load_armed_catalog_continuation(agent)
+            .is_some_and(|record| record.session_id == room && record.source_prompt_id == prompt_id)
+        {
+            self.clear_armed_catalog_continuation(agent);
+        }
+    }
+
+    /// Checks whether a workflow step's ended turn has an owed tool-catalog reload continuation
+    /// armed for this exact `(room, agent, prompt_id, provider_run_id)` and stopped for reload.
+    /// Reads durable state so a kernel restart or hot reload between loader call and turn
+    /// settlement still recognizes the owed continuation.
+    pub fn owed_catalog_continuation_for_workflow_turn(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt_id: &str,
+        provider_run_id: &str,
+        workflow_node_run_id: &str,
+    ) -> super::provider_mcp_continuation_runtime::WorkflowCatalogContinuationDecision {
+        use super::provider_mcp_continuation_runtime::{
+            WorkflowCatalogContinuationDecision, MAX_WORKFLOW_CATALOG_NO_NEW_TOOL_ROUNDS,
+        };
+        let continuation_id = format!("task-catalog:{prompt_id}");
+        if let Ok(Some(task)) = self
+            .durable_state_store
+            .agent_turn_task(room, agent, prompt_id)
+        {
+            if task.state == ExecutionState::Working
+                && task.wait.is_none()
+                && task.pending_prompt_id.as_deref() == Some(continuation_id.as_str())
+                && task.provider_run_id.as_deref() == Some(provider_run_id)
+            {
+                return WorkflowCatalogContinuationDecision::Owed;
+            }
+        }
+        let Some(record) = self.load_armed_catalog_continuation(agent) else {
+            return WorkflowCatalogContinuationDecision::None;
+        };
+        if record.session_id != room
+            || record.source_prompt_id != prompt_id
+            || record.provider_run_id != provider_run_id
+        {
+            return WorkflowCatalogContinuationDecision::None;
+        }
+        if self.source_prompt_completed_without_reload_handoff(
+            room,
+            agent,
+            prompt_id,
+            Some(provider_run_id),
+            &record.armed_provider_tool_keys,
+            record.armed_provider_output_chars,
+        ) {
+            return WorkflowCatalogContinuationDecision::None;
+        }
+        if !self.record_workflow_catalog_round(
+            workflow_node_run_id,
+            prompt_id,
+            record.brought_new_tools,
+            MAX_WORKFLOW_CATALOG_NO_NEW_TOOL_ROUNDS,
+        ) {
+            return WorkflowCatalogContinuationDecision::LimitExceeded;
+        }
+        WorkflowCatalogContinuationDecision::Owed
     }
 
     /// A Working turn whose end did not reach the ledger. A recorded
@@ -646,19 +728,32 @@ impl KernelRuntimeOwnedState {
         prompt: &str,
         run: &str,
     ) -> Result<Option<AgentTaskExecution>, DaemonError> {
-        let armed = self
-            .pending_mcp_continuations
-            .write()
-            .get(agent)
-            .filter(|pending| {
-                pending.session_id == room && pending.source_prompt_id.as_deref() == Some(prompt)
-            })
-            .map(|pending| {
-                (
-                    pending.armed_provider_tool_keys.clone(),
-                    pending.armed_provider_output_chars,
-                )
-            });
+        let armed = if let Some(record) = self.load_armed_catalog_continuation(agent) {
+            if record.session_id != room
+                || record.source_prompt_id != prompt
+                || record.provider_run_id != run
+            {
+                return Ok(None);
+            }
+            Some((
+                record.armed_provider_tool_keys,
+                record.armed_provider_output_chars,
+            ))
+        } else {
+            self.pending_mcp_continuations
+                .write()
+                .get(agent)
+                .filter(|pending| {
+                    pending.session_id == room
+                        && pending.source_prompt_id.as_deref() == Some(prompt)
+                })
+                .map(|pending| {
+                    (
+                        pending.armed_provider_tool_keys.clone(),
+                        pending.armed_provider_output_chars,
+                    )
+                })
+        };
         let Some((armed_provider_tool_keys, armed_provider_output_chars)) = armed else {
             return Ok(None);
         };
@@ -677,8 +772,9 @@ impl KernelRuntimeOwnedState {
             self.downgrade_mcp_continuation_to_idle_reload(room, agent, prompt);
             return Ok(None);
         }
-        self.prepare_catalog_continuation(room, agent, prompt, run)
-            .map(Some)
+        let task = self.prepare_catalog_continuation(room, agent, prompt, run)?;
+        self.clear_armed_catalog_continuation(agent);
+        Ok(Some(task))
     }
     pub fn settle_agent_task_answered_by(
         &self,

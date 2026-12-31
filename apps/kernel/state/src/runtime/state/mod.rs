@@ -1275,6 +1275,7 @@ pub mod workflow_source_request_runtime_state;
 use workflow_prompt_dispatches::*;
 pub mod outside_agent_notification;
 pub mod room_workflow_control_runtime_state;
+pub mod workflow_catalog_continuation_store;
 pub mod workflow_gate_inputs;
 pub mod workflow_gate_runtime;
 pub mod workflow_notification_grants;
