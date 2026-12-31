@@ -327,16 +327,28 @@ impl ProviderOutputFanout {
         }
         let mut prompt_metadata =
             self.active_prompt_transcript_metadata_for_agent(session_id, agent_id);
-        if let (TerminalOutputKind::ProviderOutput, Some(agent_id)) = (&kind, agent_id) {
-            // Row 1248: read aloud as it is written.
-            self.voice_replies.publish_for_prompt(
-                session_id,
-                agent_id,
-                prompt_metadata.prompt_id.as_deref(),
-                merge_key.as_deref(),
-                &delta_bytes,
-                replaces,
-            );
+        if let Some(agent_id) = agent_id {
+            match kind {
+                TerminalOutputKind::ProviderOutput => {
+                    // Row 1248: read aloud as it is written.
+                    self.voice_replies.publish_for_prompt(
+                        session_id,
+                        agent_id,
+                        prompt_metadata.prompt_id.as_deref(),
+                        merge_key.as_deref(),
+                        &delta_bytes,
+                        replaces,
+                    );
+                }
+                TerminalOutputKind::ProviderTool => {
+                    self.voice_replies.publish_block_boundary_for_prompt(
+                        session_id,
+                        agent_id,
+                        prompt_metadata.prompt_id.as_deref(),
+                    );
+                }
+                _ => {}
+            }
         }
         let recipient_attachment_ids = if kind == TerminalOutputKind::ProviderTerminal {
             self.agent_owner_recipient_attachment_ids(agent_id, recipient_attachment_ids)

@@ -442,10 +442,23 @@ fn stream_coverage(streamed: &[String], final_reply: &str, raw: &str) -> StreamC
     if spoken == target {
         return StreamCoverage::Complete;
     }
+    // Pre-tool sentences belong to earlier blocks while `completed_prompt_answer` returns only
+    // the latest block: if the streamed transcript already ends with the final block, everything
+    // was spoken once in order.
+    if spoken
+        .strip_suffix(&target)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(char::is_whitespace))
+    {
+        return StreamCoverage::Complete;
+    }
     // Speech is budgeted per sentence. The tool result has one budget for the whole turn.
     if spoken.len() > target.len() {
-        let full = prepare_spoken_text(raw, usize::MAX);
-        if spoken == normalize_spoken_whitespace(&full.text) {
+        let full = normalize_spoken_whitespace(&prepare_spoken_text(raw, usize::MAX).text);
+        if spoken == full
+            || spoken
+                .strip_suffix(&full)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(char::is_whitespace))
+        {
             return StreamCoverage::Complete;
         }
     }
@@ -605,6 +618,11 @@ impl PromptTheAgent {
                                             on_sentence.as_ref(),
                                             &mut streamed_sentences,
                                         ),
+                                        ReplySignal::BlockBoundary => emit_spoken_sentences(
+                                            splitter.flush_finished_sentences(),
+                                            on_sentence.as_ref(),
+                                            &mut streamed_sentences,
+                                        ),
                                         ReplySignal::TurnComplete => emit_spoken_sentences(
                                             splitter.finish_turn(),
                                             on_sentence.as_ref(),
@@ -654,6 +672,11 @@ impl PromptTheAgent {
                                     match piece.signal {
                                         ReplySignal::Chunk => emit_spoken_sentences(
                                             splitter.pieces(&piece),
+                                            on_sentence.as_ref(),
+                                            &mut streamed_sentences,
+                                        ),
+                                        ReplySignal::BlockBoundary => emit_spoken_sentences(
+                                            splitter.flush_finished_sentences(),
                                             on_sentence.as_ref(),
                                             &mut streamed_sentences,
                                         ),
@@ -721,6 +744,11 @@ impl PromptTheAgent {
                             match piece.signal {
                                 ReplySignal::Chunk => emit_spoken_sentences(
                                     splitter.pieces(&piece),
+                                    on_sentence.as_ref(),
+                                    &mut streamed_sentences,
+                                ),
+                                ReplySignal::BlockBoundary => emit_spoken_sentences(
+                                    splitter.flush_finished_sentences(),
                                     on_sentence.as_ref(),
                                     &mut streamed_sentences,
                                 ),
@@ -1214,5 +1242,125 @@ mod tests {
                 || !outcome.streamed_all,
             "Prompt 2's actual answer must be spoken: emitted={emitted:?}, outcome={outcome:?}"
         );
+    }
+
+    #[test]
+    fn ask_streaming_block_boundary_flushes_pre_tool_sentence_and_cancel_stops_cleanly() {
+        let (harness, session_id, agent_id, provider_run_id, attachment_id, invoker) =
+            setup_prompt_harness();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let fut = invoker.ask_streaming(
+            &session_id,
+            &agent_id,
+            "Check Friday afternoon on my calendar.",
+            Some(tx),
+        );
+        tokio::pin!(fut);
+
+        // Wait until the prompt is active and ask_streaming is parked on select!.
+        let mut prompt_id = None;
+        for _ in 0..200 {
+            assert!(harness
+                .block_on(async {
+                    let p = poll_once(&mut fut);
+                    tokio::task::yield_now().await;
+                    p
+                })
+                .is_pending());
+            prompt_id = harness.with_app(|app| {
+                app.sessions().get_session(&session_id).ok().and_then(|s| {
+                    s.active_prompt_for_agent(&agent_id)
+                        .map(|p| p.id().to_owned())
+                })
+            });
+            if prompt_id.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let prompt_id = prompt_id.expect("prompt must become active");
+
+        // Pre-tool sentence without trailing space arrives, then a tool starts (BlockBoundary).
+        write_agent_text(
+            &harness,
+            &session_id,
+            &provider_run_id,
+            &agent_id,
+            "I'm looking at your Friday.",
+        );
+        harness
+            .runtime_state()
+            .voice_service()
+            .replies()
+            .publish_block_boundary_for_prompt(&session_id, &agent_id, Some(&prompt_id));
+
+        let mut got_pre_tool = false;
+        for _ in 0..100 {
+            let _ = harness.block_on(async {
+                let p = poll_once(&mut fut);
+                tokio::task::yield_now().await;
+                p
+            });
+            if let Ok(sentence) = rx.try_recv() {
+                assert_eq!(sentence, "I'm looking at your Friday.");
+                got_pre_tool = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            got_pre_tool,
+            "pre-tool sentence must stream immediately on BlockBoundary before turn ends"
+        );
+
+        // Unsaid post-tool fragment arrives, then caller stops / hangs up (CancelActivePrompt).
+        write_agent_text(
+            &harness,
+            &session_id,
+            &provider_run_id,
+            &agent_id,
+            "Unsaid tail after hangup",
+        );
+        harness
+            .dispatch(LocalDaemonRequest::CancelActivePrompt(
+                CancelActivePromptRequest {
+                    session_id: session_id.clone(),
+                    attachment_id: attachment_id.clone(),
+                    target_agent_id: Some(agent_id.clone()),
+                    expected_prompt_id: None,
+                    expected_stop_ends: None,
+                },
+            ))
+            .unwrap();
+
+        let _outcome = harness.block_on(fut).unwrap();
+        let mut remaining = Vec::new();
+        while let Ok(sentence) = rx.try_recv() {
+            remaining.push(sentence);
+        }
+        assert!(
+            !remaining.iter().any(|s| s == "I'm looking at your Friday."),
+            "pre-tool sentence must not be repeated when the turn stops: {remaining:?}"
+        );
+        assert!(
+            !remaining.iter().any(|s| s == "Unsaid tail after hangup"),
+            "cancelled tail must not be spoken as a streamed sentence: {remaining:?}"
+        );
+    }
+
+    #[test]
+    fn stream_coverage_treats_pre_tool_sentence_plus_final_block_as_complete() {
+        let streamed = vec![
+            "I'm looking at your Friday.".to_owned(),
+            "You have a design review at 2.".to_owned(),
+        ];
+        assert!(matches!(
+            stream_coverage(
+                &streamed,
+                "You have a design review at 2.",
+                "You have a design review at 2."
+            ),
+            StreamCoverage::Complete
+        ));
     }
 }
