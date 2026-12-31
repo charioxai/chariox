@@ -95,6 +95,15 @@ impl KernelRuntimeState {
         );
         let mut description =
             session_agent_description(session, requester, agent, effective, activity, state);
+        let waiting_messages = self
+            .owned
+            .durable_state_store
+            .agent_queued_message_count(session.id(), agent.id())?;
+        if waiting_messages > 0 {
+            let existing = description["queued_prompt_count"].as_u64().unwrap_or(0);
+            description["queued_prompt_count"] =
+                serde_json::json!(existing + waiting_messages as u64);
+        }
         // A restart drops the live turn cache. Prefer the recorded settlement in both cases.
         if let Some(reason) = failure.as_ref().and_then(|failure| failure.reason()) {
             description["failure_reason"] = reason.into();

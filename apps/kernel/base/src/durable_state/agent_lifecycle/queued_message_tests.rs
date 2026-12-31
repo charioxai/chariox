@@ -504,3 +504,43 @@ fn row2987_delayed_urgent_message_notifies_sender_when_delivered_or_read() {
     assert_eq!(race_notices.len(), 1, "{race_notices:?}");
     assert_eq!(race_notices[0].payload["delivery"], "read_in_inbox");
 }
+
+#[test]
+fn pending_inbox_recipients_and_queued_count_track_unread_waiting_messages() {
+    let f = Fixture::new();
+    f.begin("p");
+    assert_eq!(f.store.agent_queued_message_count(ROOM, AGENT).unwrap(), 0);
+    assert!(
+        !f.store
+            .agent_pending_inbox_recipients()
+            .unwrap()
+            .contains(&(ROOM.into(), AGENT.into())),
+        "no unread waiting messages yet"
+    );
+
+    let first = message(&f, "wait-1", false, false);
+    let second = message(&f, "wait-2", false, false);
+    assert_eq!(f.store.agent_queued_message_count(ROOM, AGENT).unwrap(), 2);
+    assert!(
+        f.store
+            .agent_pending_inbox_recipients()
+            .unwrap()
+            .contains(&(ROOM.into(), AGENT.into())),
+        "pending_inbox_recipients must include unread waiting messages so turn-end sweeps deliver them"
+    );
+
+    f.apply(Operation::MarkShown {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequences: vec![first.sequence, second.sequence],
+        reader: None,
+    });
+    assert_eq!(f.store.agent_queued_message_count(ROOM, AGENT).unwrap(), 0);
+    assert!(
+        !f.store
+            .agent_pending_inbox_recipients()
+            .unwrap()
+            .contains(&(ROOM.into(), AGENT.into())),
+        "once shown, waiting messages are no longer returned as pending recipients"
+    );
+}

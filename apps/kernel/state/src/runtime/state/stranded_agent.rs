@@ -69,6 +69,33 @@ impl KernelRuntimeOwnedState {
         Ok(self.what_arms_agent(room, agent)?.is_none())
     }
 
+    /// Whether a provider usage limit or reached agent deadline is holding new turns back.
+    fn agent_holds_for_limit(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        if self
+            .agent_store
+            .get_agent(agent)
+            .ok()
+            .is_some_and(|instance| instance.usage_limit_wait().is_some())
+        {
+            return Ok(Some("waiting for a provider usage limit".into()));
+        }
+        if self
+            .durable_state_store
+            .agent_deadline(room, agent)?
+            .is_some_and(|deadline| {
+                deadline.state == crate::local::AgentDeadlineState::Reached
+                    || deadline.deadline_ms <= crate::session::unix_epoch_ms()
+            })
+        {
+            return Ok(Some("the agent limit was reached".into()));
+        }
+        Ok(None)
+    }
+
     /// What would start a turn of `agent` by itself, named; `None` when nothing would.
     pub fn what_arms_agent(&self, room: &str, agent: &str) -> Result<Option<String>, DaemonError> {
         let session = self.session_store.get_session(room)?;
@@ -85,13 +112,19 @@ impl KernelRuntimeOwnedState {
         {
             return Ok(Some("a prompt is queued".into()));
         }
+        if let Some(reason) = self.agent_holds_for_limit(room, agent)? {
+            return Ok(Some(reason));
+        }
         let store = &self.durable_state_store;
         let tasks = store.agent_tasks(Some(room), Some(agent))?;
         if let Some(task) = tasks.iter().find(|task| {
             matches!(
                 task.state,
-                ExecutionState::Working | ExecutionState::Waiting | ExecutionState::Blocked
-            )
+                ExecutionState::Working | ExecutionState::Waiting
+            ) || (task.state == ExecutionState::Blocked
+                && (task.owner_action
+                    == Some(crate::durable_state::agent_lifecycle::TaskOwnerAction::Question)
+                    || self.task_usage_wait(task).is_some()))
         }) {
             return Ok(Some(format!(
                 "its work (work_id {}) is {:?}",
@@ -124,9 +157,65 @@ impl KernelRuntimeOwnedState {
             }))
     }
 
-    /// Cell 4: a message waits for its recipient's next turn, and an idle agent with nothing armed
-    /// has none coming. Its queued messages are released, so the next delivery starts its turn
-    /// with them. True when any were.
+    /// Whether `agent` is resting and should start a turn when a normal (non-urgent) message
+    /// arrives or waits after a turn ends: no turn is running, no prompt is queued, no task is
+    /// actively working, no present owner question or active limit is holding it, and the owner
+    /// did not stop it. A live timer or running-program wait, or an old stale blocked task with
+    /// nothing armed, does not hold a normal message back — live waits stay intact while the
+    /// message's turn runs.
+    pub fn agent_is_resting_for_message(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<bool, DaemonError> {
+        let session = self.session_store.get_session(room)?;
+        if self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .is_some()
+        {
+            return Ok(false);
+        }
+        if session
+            .queued_prompts_for_agent(agent)
+            .is_some_and(|queued| !queued.is_empty())
+        {
+            return Ok(false);
+        }
+        if self.agent_holds_for_limit(room, agent)?.is_some() {
+            return Ok(false);
+        }
+        let store = &self.durable_state_store;
+        let tasks = store.agent_tasks(Some(room), Some(agent))?;
+        if tasks.iter().any(|task| {
+            task.state == ExecutionState::Working
+                || (task.state == ExecutionState::Blocked
+                    && (task.owner_action
+                        == Some(crate::durable_state::agent_lifecycle::TaskOwnerAction::Question)
+                        || self.task_usage_wait(task).is_some()))
+        }) {
+            return Ok(false);
+        }
+        if tasks.last().is_some_and(|task| task.stopped_by_owner()) {
+            return Ok(false);
+        }
+        if store
+            .agent_wakes(Some(room), Some(agent))?
+            .iter()
+            .any(|wake| {
+                wake.kind == super::interaction_wake::KIND
+                    && matches!(wake.state.as_str(), "starting" | "running")
+            })
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Cell 4: releases the oldest waiting non-urgent message when `agent` is resting (including
+    /// with a timer, running-program wait, or old stale blocked task), so the next delivery starts
+    /// a turn that batches consecutive waiting messages up to the inline limit without flipping
+    /// overflow messages to `urgent`. True when one was released.
     pub fn release_queued_for_stranded(
         &self,
         room: &str,
@@ -134,21 +223,23 @@ impl KernelRuntimeOwnedState {
     ) -> Result<bool, DaemonError> {
         let store = &self.durable_state_store;
         let queued = store.agent_queued_messages(room, Some(agent))?;
-        if queued.is_empty() || !self.agent_has_nothing_armed(room, agent)? {
+        if queued.is_empty() || !self.agent_is_resting_for_message(room, agent)? {
             return Ok(false);
         }
-        let mut released = false;
-        for event in queued {
-            // The recipient read it, or the person cancelled it, since the look.
-            released |= store
-                .agent_lifecycle(Operation::ReleaseQueuedMessage {
-                    room: room.into(),
-                    agent: agent.into(),
-                    sequence: event.sequence,
-                })
-                .is_ok();
+        if store
+            .agent_work_delivery_front(room, agent, None)?
+            .is_some()
+        {
+            return Ok(false);
         }
-        Ok(released)
+        let first = &queued[0];
+        Ok(store
+            .agent_lifecycle(Operation::ReleaseQueuedMessage {
+                room: room.into(),
+                agent: agent.into(),
+                sequence: first.sequence,
+            })
+            .is_ok())
     }
 
     /// The provider process of `run` and the processes of its own the kernel tracks.
