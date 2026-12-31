@@ -74,6 +74,36 @@ fn local_daemon_protocol_unreadable_credential_shape_is_versioned() {
             "unreadable": [{ "id": "owner-1", "name": "Mail password", "message": "One sentence." }]
         } })
     );
+    // Its removal answers with the same three fields in the place of the entry.
+    let removed = LocalDaemonResponse::CredentialRemoved {
+        credential: crate::credential::RemovedCredential::Unreadable(
+            crate::credential::UnreadableCredential {
+                id: "owner-1".into(),
+                name: "Mail password".into(),
+                message: "One sentence.".into(),
+            },
+        ),
+        path: "/aside/owner-1.yaml".into(),
+    };
+    let removed_value = serde_json::to_value(&removed).unwrap();
+    assert_eq!(
+        removed_value,
+        serde_json::json!({ "CredentialRemoved": {
+            "credential": { "id": "owner-1", "name": "Mail password", "message": "One sentence." },
+            "path": "/aside/owner-1.yaml"
+        } })
+    );
+    assert_eq!(
+        serde_json::from_value::<LocalDaemonResponse>(removed_value).unwrap(),
+        removed
+    );
+    let replace = serde_json::json!({ "OwnerVault": {
+        "action": "replace_unreadable", "id": "owner-1", "name": "Mail password",
+        "kind": "Password",
+        "use_binding": { "target": { "kind": "site", "origin": "https://example.org" }, "value_kind": "secret" }
+    } });
+    let request: LocalDaemonRequest = serde_json::from_value(replace.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&request).unwrap(), replace);
     // An answer without the field reads as one with no unreadable entry.
     let LocalDaemonResponse::CredentialsListed { unreadable, .. } =
         serde_json::from_value(serde_json::json!({ "CredentialsListed": { "credentials": [] } }))

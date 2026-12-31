@@ -190,6 +190,12 @@ pub async fn execute_set_provider_account_credential_request(
     let stored = runtime_state
         .provider_account_profile_registry()
         .with_registered_login(&owner_user_id, &provider, &profile.profile_id, || {
+            let _aside = crate::provider::set_aside_unreadable_account_entry(
+                &owner_user_id,
+                &provider,
+                &profile.profile_id,
+                request.overwrite,
+            )?;
             crate::provider::store_provider_account_credential(
                 &config,
                 &owner_user_id,

@@ -313,6 +313,22 @@ fn store_account_secret(
     })
 }
 
+/// A sign-in the owner starts again takes the place of an entry that cannot be read. Drop the
+/// answer once the new login is stored: without one the old file goes back to its place.
+pub fn set_aside_unreadable_account_entry(
+    owner_user_id: &str,
+    provider: &str,
+    profile_id: &str,
+    overwrite: bool,
+) -> Result<Option<crate::credential::SetAsideEntry>, DaemonError> {
+    if !overwrite {
+        return Ok(None);
+    }
+    crate::credential::CharioxCredentialRegistry::user()?.set_aside_unreadable(
+        &provider_account_credential_id(owner_user_id, provider, profile_id),
+    )
+}
+
 /// Removes the account's Vault credential and its record, as an undone transfer leaves none.
 pub fn remove_provider_account_credential(
     config: &DaemonConfig,

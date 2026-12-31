@@ -103,9 +103,10 @@ pub use account_credential::{
     claude_setup_token_expiry_status, launch_uses_vault_credential, provider_account_credential_id,
     provider_account_credential_issued_at_ms, provider_account_credential_registered,
     remove_provider_account_credential, resolve_provider_account_credentials,
-    resolve_provider_account_credentials_for_launch, store_provider_account_credential,
-    store_provider_account_credential_with_issued_at, validate_provider_account_credential_input,
-    verify_account_login, ClaudeSetupTokenExpiryStatus, CLAUDE_OAUTH_TOKEN_ENV,
+    resolve_provider_account_credentials_for_launch, set_aside_unreadable_account_entry,
+    store_provider_account_credential, store_provider_account_credential_with_issued_at,
+    validate_provider_account_credential_input, verify_account_login, ClaudeSetupTokenExpiryStatus,
+    CLAUDE_OAUTH_TOKEN_ENV,
 };
 pub use antigravity::{
     antigravity_acp_login_args, antigravity_acp_profile_env, antigravity_provider_catalog_cached,

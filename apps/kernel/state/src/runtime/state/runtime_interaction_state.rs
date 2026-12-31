@@ -957,11 +957,17 @@ impl KernelRuntimeState {
         // resolution and any rollback: nothing else can change the entry in between, so taking a refused
         // answer back never undoes another operation's update.
         let vault_guard = self.vault_observation_mutation_guard().await;
-        let undo = super::room_secret_observation::lifecycle::VaultEntryRollback::capture(
+        let replaced = super::room_secret_observation::lifecycle::replaced_unreadable(
+            &registry,
+            &credential_to_store.id,
+            request.overwrite,
+        )?;
+        let mut undo = super::room_secret_observation::lifecycle::VaultEntryRollback::capture(
             &service,
             &registry,
             &credential_to_store,
         )?;
+        undo.replaced = replaced;
         let upsert_result = self
             .upsert_vault_credential_locked(
                 &service,

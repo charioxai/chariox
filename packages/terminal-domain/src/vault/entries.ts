@@ -24,7 +24,7 @@ export interface VaultEntry {
   readonly roomId: string | null
   readonly createdAt: number | null
   readonly updatedAt: number | null
-  /** The kernel's sentence about an entry it cannot read: only its name is known, and nobody can open, change or delete it. */
+  /** The kernel's sentence about an entry it cannot read: only its name is known, so nobody can open it. The owner, or an agent the owner asks, can delete or replace it. */
   readonly unreadable?: string
 }
 

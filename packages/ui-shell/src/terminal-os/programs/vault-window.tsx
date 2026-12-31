@@ -14,6 +14,7 @@ import { VaultNewSecret } from "./vault-new-secret.js"
 import { useKernelVaultUnlock } from "../use-kernel-vault-unlock.js"
 import { VaultSecretTable, type VaultEntryAction } from "./vault-secret-table.js"
 import { VaultEntryDetail } from "./vault-entry-detail.js"
+import { VaultUnreadableDetail } from "./vault-unreadable-detail.js"
 import { vaultStyles } from "./vault-styles.js"
 import { inventoryTableStyles } from "../table-styles.js"
 
@@ -112,7 +113,7 @@ const VaultKernelView = memo(function VaultKernelView({ vaults, kernel, kernels,
             if (outcome.id) select(previous => ({ id: outcome.id!, action: "details", sequence: (previous?.sequence ?? 0) + 1 }))
           }
           return outcome
-        }} /> : null} entries={shown} kernel={kernel} expanded={expanded?.id ?? null} choose={(id, action) => select(previous => action === "details" && previous?.id === id ? null : { id, action, sequence: (previous?.sequence ?? 0) + 1 })} detail={entry => <VaultEntryDetail key={`${entry.id}:${openedAs.current.get(entry.id) ?? 0}`} entry={entry} model={entries} kernel={kernel} initialAction={expanded?.id === entry.id ? expanded.action : "details"} busy={Boolean(inventory.busy)} connected={deskActive} onLocked={ask} />} />
+        }} /> : null} entries={shown} kernel={kernel} expanded={expanded?.id ?? null} choose={(id, action) => select(previous => action === "details" && previous?.id === id ? null : { id, action, sequence: (previous?.sequence ?? 0) + 1 })} detail={entry => entry.unreadable ? <VaultUnreadableDetail key={`${entry.id}:${openedAs.current.get(entry.id) ?? 0}`} entry={entry} model={entries} action={expanded?.id === entry.id && expanded.action === "replace" ? "replace" : "delete"} busy={Boolean(inventory.busy)} connected={deskActive} close={() => select(null)} /> : <VaultEntryDetail key={`${entry.id}:${openedAs.current.get(entry.id) ?? 0}`} entry={entry} model={entries} kernel={kernel} initialAction={expanded?.id === entry.id ? expanded.action : "details"} busy={Boolean(inventory.busy)} connected={deskActive} onLocked={ask} />} />
         {!shown.length && inventory.received ? <p className="vault-empty">{search ? "No matching secrets." : "No secrets yet."}</p> : null}
       </section>
     </div>}

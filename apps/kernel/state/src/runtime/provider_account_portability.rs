@@ -256,7 +256,7 @@ pub fn mark_context_transfer(
     registry: &ProviderAccountProfileRegistry,
     vault: &crate::config::UserCredentialVaultConfig,
     profiles: &mut [ProviderAccountProfile],
-) -> Result<(), DaemonError> {
+) {
     let sealable = vault_can_be_sealed(vault);
     for profile in profiles {
         let source = registry
@@ -266,7 +266,12 @@ pub fn mark_context_transfer(
             owner,
             &profile.provider,
             &source,
-        )?;
+        );
+        // One account whose Vault entry cannot be read never hides the others: only it cannot move.
+        let Ok(uses_vault) = uses_vault else {
+            profile.context_transfer = ProviderAccountContextTransfer::Unavailable;
+            continue;
+        };
         if profile.provider == "claude" {
             if !uses_vault || !sealable {
                 profile.context_transfer = ProviderAccountContextTransfer::Unavailable;
@@ -275,7 +280,6 @@ pub fn mark_context_transfer(
             profile.context_transfer = ProviderAccountContextTransfer::Unavailable;
         }
     }
-    Ok(())
 }
 
 pub fn error(message: impl Into<String>) -> DaemonError {

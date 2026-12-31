@@ -87,6 +87,17 @@ export class VaultEntriesModel {
     }, error => changeFailure(error, "replace the value"))
   }
 
+  /** A new entry in the place, and under the id, of one the machine cannot read; its old file is set aside there. */
+  async replaceUnreadable(id: string, secret: NewVaultSecret): Promise<VaultChange> {
+    const { name, kind, usage, variable } = secret
+    let use_binding: ReturnType<typeof vaultUseBinding>
+    try { use_binding = vaultUseBinding(kind, usage, variable) } catch (error) { return { ok: false, message: error instanceof Error ? error.message : "Enter one exact use." } }
+    return this.change(id, async () => {
+      const result = ownerVaultResult(await this.port.send(ownerVaultRequest({ action: "replace_unreadable", id, name, kind, use_binding, ...(secret.generate ? {} : { value: secret.value }) })), "saved")
+      if (result.id !== id) throw Error("Unconfirmed replacement")
+    }, error => paymentCardRefusal(error) ?? signInRefusal(error) ?? changeFailure(error, "replace the secret"))
+  }
+
   /** Changes the entry's Kind and Use in place: the kernel keeps its id and value and answers a value that cannot serve the new Kind with the reason. */
   async update(id: string, change: VaultKindUse): Promise<VaultChange> {
     let use_binding
@@ -171,6 +182,11 @@ export class VaultEntriesModel {
 const kindChangeRefusal = (error: unknown): string | null => {
   const message = error instanceof Error ? error.message : ""
   return /A [\w ]+ keeps its Kind and Use: [^.]+\. Create a new entry for another Kind or use\.|An entry cannot become a [\w ]+: it needs its own kind of value\. Create a new entry\.|Only entries made in the Vault window can change their Kind and Use\.|Choose the matching kind for this use\./.exec(message)?.[0] ?? null
+}
+
+const signInRefusal = (error: unknown): string | null => {
+  const sentence = "This entry is an account's sign-in. Sign in to the account again to replace it."
+  return error instanceof Error && error.message.includes(sentence) ? sentence : null
 }
 
 const errorCode = (error: unknown): unknown => error !== null && typeof error === "object" && "code" in error ? error.code : null

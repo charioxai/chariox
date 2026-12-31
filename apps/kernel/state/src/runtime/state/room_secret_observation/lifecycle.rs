@@ -144,6 +144,8 @@ impl KernelRuntimeState {
         credential: crate::config::UserCredentialConfig,
     ) -> Result<(crate::config::UserCredentialConfig, std::path::PathBuf), DaemonError> {
         let _guard = self.vault_observation_mutation_guard().await;
+        // The request names the entry it replaces; one that cannot be read goes aside.
+        let _aside = registry.set_aside_unreadable(&credential.id)?;
         registry.validate_upsert(&credential)?;
         if let Some(previous) = registry.get(&credential.id)? {
             if previous.source != credential.source {
@@ -159,14 +161,21 @@ impl KernelRuntimeState {
         &self,
         registry: &crate::credential::CharioxCredentialRegistry,
         id: &str,
-    ) -> Result<(crate::config::UserCredentialConfig, std::path::PathBuf), DaemonError> {
+    ) -> Result<(crate::credential::RemovedCredential, std::path::PathBuf), DaemonError> {
+        use crate::credential::RemovedCredential;
         let _guard = self.vault_observation_mutation_guard().await;
+        if let Some(aside) = registry.set_aside_unreadable(id)? {
+            self.revoke_vault_observation_values(id).await?;
+            let (entry, path) = aside.keep();
+            return Ok((RemovedCredential::Unreadable(entry), path));
+        }
         if let Some(credential) = registry.get(id)? {
             if let crate::config::UserCredentialSourceConfig::Vault { key } = credential.source {
                 self.revoke_vault_observation_values(&key).await?;
             }
         }
-        registry.remove(id)
+        let (credential, path) = registry.remove(id)?;
+        Ok((RemovedCredential::Readable(Box::new(credential)), path))
     }
 
     pub async fn upsert_observed_vault_credential(
@@ -178,6 +187,7 @@ impl KernelRuntimeState {
         overwrite: bool,
     ) -> Result<crate::secret::VaultCredentialUpsertResult, DaemonError> {
         let _guard = self.vault_observation_mutation_guard().await;
+        let _aside = replaced_unreadable(registry, &credential.id, overwrite)?;
         self.upsert_vault_credential_locked(service, registry, credential, secret, overwrite)
             .await
     }
@@ -463,6 +473,20 @@ fn take_post_password_protection_failure() -> Result<(), DaemonError> {
     Ok(())
 }
 
+/// The entry `overwrite` replaces, set aside when it cannot be read. Without `overwrite` it stays
+/// and the write is refused, as for every other entry.
+pub(crate) fn replaced_unreadable(
+    registry: &crate::credential::CharioxCredentialRegistry,
+    id: &str,
+    overwrite: bool,
+) -> Result<Option<crate::credential::SetAsideEntry>, DaemonError> {
+    if overwrite {
+        registry.set_aside_unreadable(id)
+    } else {
+        Ok(None)
+    }
+}
+
 /// Snapshot of what the Vault and credential registry held for an entry before a write, so any
 /// post-write failure (observation protection, resource registration, or concurrent card close)
 /// restores prior bytes and metadata atomically under the Vault lifecycle lock.
@@ -473,6 +497,8 @@ pub(crate) struct VaultEntryRollback {
     vault_key: Option<String>,
     previous_entry: Option<crate::config::UserCredentialConfig>,
     previous_value: Option<zeroize::Zeroizing<String>>,
+    /// The unreadable entry this write replaces: it goes back once the new one is gone again.
+    pub(crate) replaced: Option<crate::credential::SetAsideEntry>,
 }
 
 impl VaultEntryRollback {
@@ -496,6 +522,7 @@ impl VaultEntryRollback {
             vault_key,
             previous_entry: registry.get(&credential.id)?,
             previous_value,
+            replaced: None,
         })
     }
 

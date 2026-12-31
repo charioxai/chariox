@@ -204,8 +204,8 @@ export async function executeCredentialCommand(
   }
   if (!action || action === "list" || action === "ls") {
     const response = await deps.client.send(listCredentialsRequest())
-    const credentials = expectVariant<{ credentials: Array<Record<string, unknown>> }>(response, "CredentialsListed").credentials
-    if (credentials.length === 0) {
+    const { credentials, unreadable = [] } = expectVariant<{ credentials: Array<Record<string, unknown>>; unreadable?: Array<{ id: string; name: string }> }>(response, "CredentialsListed")
+    if (credentials.length === 0 && unreadable.length === 0) {
       return { ok: true, message: "no credential handles configured" }
     }
     return {
@@ -219,6 +219,7 @@ export async function executeCredentialCommand(
           const uses = Array.isArray(credential.allowed_uses) ? credential.allowed_uses.join(",") : "any"
           return `${id}\t${source}\t${uses || "any"}`
         })
+        .concat(unreadable.map(entry => `${entry.id}\tcannot be read\t${entry.name}`))
         .join("\n"),
       format: "table",
     }

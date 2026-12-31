@@ -9,17 +9,23 @@ use super::*;
 pub struct EntryName {
     pub id: String,
     pub description: Option<String>,
+    /// This entry exists and its kernel cannot read it.
+    pub unreadable: bool,
 }
 
 pub fn resolve_entry_ref(entries: &[EntryName], reference: &str) -> Result<String, DaemonError> {
-    if entries.iter().any(|entry| entry.id == reference) {
-        return Ok(reference.to_string());
+    if let Some(entry) = entries.iter().find(|entry| entry.id == reference) {
+        return if entry.unreadable {
+            Err(unreadable(reference))
+        } else {
+            Ok(reference.to_string())
+        };
     }
     let needle = reference.trim().to_lowercase();
     if needle.is_empty() {
         return Ok(reference.to_string());
     }
-    let named: Vec<&str> = entries
+    let named: Vec<&EntryName> = entries
         .iter()
         .filter(|entry| {
             entry
@@ -27,32 +33,67 @@ pub fn resolve_entry_ref(entries: &[EntryName], reference: &str) -> Result<Strin
                 .as_deref()
                 .is_some_and(|d| d.trim().to_lowercase() == needle)
         })
-        .map(|entry| entry.id.as_str())
         .collect();
     match named.as_slice() {
         [] => Ok(reference.to_string()),
-        [id] => Ok((*id).to_string()),
-        ids => Err(error(format!(
+        [entry] if entry.unreadable => Err(unreadable(&entry.id)),
+        [entry] => Ok(entry.id.clone()),
+        entries => Err(error(format!(
             "more than one Vault entry is described as `{}`: {}; name one by credential_id",
             reference.trim(),
-            ids.join(", ")
+            entries
+                .iter()
+                .map(|entry| if entry.unreadable {
+                    format!("{} (cannot be read)", entry.id)
+                } else {
+                    entry.id.clone()
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
         ))),
     }
 }
 
+fn unreadable(id: &str) -> DaemonError {
+    error(format!(
+        "Chariox cannot read the Vault entry `{id}`. It was left as it is. On the owner's word it can be removed or replaced."
+    ))
+}
+
+/// The `chariox.list_credential_handles` answer of this kernel; `unreadable` is there only when an
+/// entry cannot be read.
+pub fn listing(
+    service: &crate::secret::RuntimeSecretService,
+) -> Result<serde_json::Value, DaemonError> {
+    let unreadable = crate::credential::CharioxCredentialRegistry::user()?
+        .inventory()?
+        .unreadable;
+    let mut payload = serde_json::json!({ "credentials": service.list_handles() });
+    if !unreadable.is_empty() {
+        payload["unreadable"] = serde_json::json!(unreadable);
+    }
+    Ok(payload)
+}
+
 /// The names in a `chariox.list_credential_handles` answer.
 pub fn entries_from_listing(payload: &serde_json::Value) -> Vec<EntryName> {
-    payload["credentials"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            Some(EntryName {
-                id: item["id"].as_str()?.to_string(),
-                description: item["description"].as_str().map(str::to_string),
+    let read = |list: &str, name: &str, unreadable: bool| {
+        payload[list]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                Some(EntryName {
+                    id: item["id"].as_str()?.to_string(),
+                    description: item[name].as_str().map(str::to_string),
+                    unreadable,
+                })
             })
-        })
-        .collect()
+            .collect::<Vec<_>>()
+    };
+    let mut entries = read("credentials", "description", false);
+    entries.extend(read("unreadable", "name", true));
+    entries
 }
 
 /// The entries without one id, such as a copy that already carries its source's label.
@@ -63,6 +104,7 @@ pub fn without(entries: &[EntryName], id: &str) -> Vec<EntryName> {
         .map(|entry| EntryName {
             id: entry.id.clone(),
             description: entry.description.clone(),
+            unreadable: entry.unreadable,
         })
         .collect()
 }
@@ -94,14 +136,18 @@ impl KernelRuntimeState {
         home: Option<&crate::transport::relay_peer::RemoteExtensionInvocationContext>,
     ) -> Result<Vec<EntryName>, DaemonError> {
         let Some(home) = home else {
-            return Ok(crate::credential::CharioxCredentialRegistry::user()?
-                .list()?
-                .into_iter()
-                .map(|entry| EntryName {
-                    id: entry.id,
-                    description: entry.description,
-                })
-                .collect());
+            let inventory = crate::credential::CharioxCredentialRegistry::user()?.inventory()?;
+            let readable = inventory.credentials.into_iter().map(|entry| EntryName {
+                id: entry.id,
+                description: entry.description,
+                unreadable: false,
+            });
+            let unreadable = inventory.unreadable.into_iter().map(|entry| EntryName {
+                id: entry.id,
+                description: Some(entry.name),
+                unreadable: true,
+            });
+            return Ok(readable.chain(unreadable).collect());
         };
         let listed = self
             .forward_vault_tool_to_home(
@@ -122,7 +168,29 @@ mod tests {
         EntryName {
             id: id.into(),
             description: description.map(str::to_string),
+            unreadable: false,
         }
+    }
+
+    /// Row 3274: a name that also fits an entry this kernel cannot read never means the other one.
+    #[test]
+    fn a_name_that_fits_an_unreadable_entry_is_refused() {
+        let listing = serde_json::json!({
+            "credentials": [
+                {"id": "good", "description": "Mail password"},
+                {"id": "other", "description": "Other"}],
+            "unreadable": [{"id": "damaged", "name": "Mail password", "message": "One sentence."}]});
+        let entries = entries_from_listing(&listing);
+        let refused = |entries: &[EntryName], name: &str| {
+            resolve_entry_ref(entries, name).unwrap_err().to_string()
+        };
+        let both = refused(&entries, "mail password");
+        assert!(both.contains("good, damaged (cannot be read)"), "{both}");
+        assert_eq!(resolve_entry_ref(&entries, "good").unwrap(), "good");
+        assert_eq!(resolve_entry_ref(&entries, "other").unwrap(), "other");
+        assert!(refused(&entries, "damaged").contains("cannot read"));
+        let alone = without(&entries, "good");
+        assert!(refused(&alone, "Mail password").contains("cannot read the Vault entry `damaged`"));
     }
 
     #[test]

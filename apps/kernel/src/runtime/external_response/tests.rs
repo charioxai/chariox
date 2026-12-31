@@ -307,7 +307,9 @@ fn secret_responses() -> Vec<LocalDaemonResponse> {
             path: path.clone(),
         },
         LocalDaemonResponse::CredentialRemoved {
-            credential: credential.clone(),
+            credential: crate::credential::RemovedCredential::Readable(Box::new(
+                credential.clone(),
+            )),
             path: path.clone(),
         },
         LocalDaemonResponse::Credential {

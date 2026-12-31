@@ -61,6 +61,43 @@ pub struct UnreadableCredential {
     pub message: String,
 }
 
+/// An unreadable entry on its way out. Dropped without `keep`, it goes back to its place, unless a
+/// new entry stands there by now: a change that fails halfway leaves the entry as it was.
+#[derive(Debug)]
+pub struct SetAsideEntry {
+    entry: UnreadableCredential,
+    from: PathBuf,
+    to: PathBuf,
+    kept: bool,
+}
+
+impl SetAsideEntry {
+    /// The entry and where its file is now.
+    pub fn keep(mut self) -> (UnreadableCredential, PathBuf) {
+        self.kept = true;
+        (self.entry.clone(), self.to.clone())
+    }
+}
+
+impl Drop for SetAsideEntry {
+    fn drop(&mut self) {
+        if self.kept || fs::symlink_metadata(&self.from).is_ok() {
+            return;
+        }
+        if let Err(error) = fs::rename(&self.to, &self.from) {
+            tracing::error!(%error, id = self.entry.id, "a Vault entry could not be put back");
+        }
+    }
+}
+
+/// The entry a removal took away. Both forms carry its `id`, which is all a client reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RemovedCredential {
+    Readable(Box<UserCredentialConfig>),
+    Unreadable(UnreadableCredential),
+}
+
 /// Every entry of the folder, the readable ones and those this kernel cannot read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CredentialInventory {
@@ -315,6 +352,47 @@ impl CharioxCredentialRegistry {
         let credential = Self::read_yaml(&path).map_err(|_| unreadable_entry(id))?;
         fs::remove_file(&path).map_err(io_error("credential.remove"))?;
         Ok((credential, path))
+    }
+
+    /// The entry `id` when it exists and cannot be read.
+    pub fn unreadable(&self, id: &str) -> Result<Option<UnreadableCredential>, DaemonError> {
+        Ok(self
+            .inventory()?
+            .unreadable
+            .into_iter()
+            .find(|entry| entry.id == id))
+    }
+
+    /// Moves the file of an entry that cannot be read into the Vault's folder, with its rights and
+    /// every byte, so that a mistake can be undone; nothing deletes it there, and the value stays in
+    /// the Vault. `None` when `id` can be read or does not exist. Only a request that names the
+    /// entry, from the owner or an agent the owner asked, comes here; `remove` and every write refuse.
+    pub fn set_aside_unreadable(&self, id: &str) -> Result<Option<SetAsideEntry>, DaemonError> {
+        const OPERATION: &str = "credential.remove";
+        let Some(entry) = self.unreadable(id)? else {
+            return Ok(None);
+        };
+        let folder = self.set_aside_folder();
+        ensure_private_dir(&folder, OPERATION)?;
+        // The id is the name of a file found in the folder, so neither path can lead elsewhere.
+        let from = self.root.join(format!("{}.yaml", entry.id));
+        let stamp = crate::session::unix_epoch_ms();
+        let to = (0..)
+            .map(|again| folder.join(format!("{}.{}.yaml", entry.id, stamp + again)))
+            .find(|to| fs::symlink_metadata(to).is_err())
+            .unwrap_or_else(|| folder.join(&entry.id));
+        fs::rename(&from, &to).map_err(io_error(OPERATION))?;
+        Ok(Some(SetAsideEntry {
+            entry,
+            from,
+            to,
+            kept: false,
+        }))
+    }
+
+    /// Beside the Vault file: `credentials` holds entries only, and a copy of it takes no others.
+    fn set_aside_folder(&self) -> PathBuf {
+        self.root.with_file_name("vault").join("set-aside")
     }
 
     pub fn get(&self, id: &str) -> Result<Option<UserCredentialConfig>, DaemonError> {
@@ -823,8 +901,51 @@ mod unreadable_entry_tests {
         }
     }
 
+    /// On the owner's word an unreadable entry goes, alone, and every byte of it can come back.
     #[test]
-    fn an_unreadable_entry_and_its_value_are_never_overwritten_or_deleted() {
+    fn an_unreadable_entry_is_set_aside_by_its_id() {
+        let (_root, registry) = folder("credential-unreadable-aside");
+        for id in ["good-one", "missing"] {
+            assert!(registry.set_aside_unreadable(id).unwrap().is_none(), "{id}");
+        }
+        for (id, contents) in DAMAGED {
+            let path = registry.path_for(id).unwrap();
+            // A change that failed puts it back.
+            drop(registry.set_aside_unreadable(id).unwrap().unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+            let aside = registry.set_aside_unreadable(id).unwrap().unwrap();
+            assert!(registry.get(id).unwrap().is_none());
+            registry.upsert(entry(id, id)).unwrap();
+            // The new entry stands, and the old text lies in the Vault's folder.
+            let (_, kept) = aside.keep();
+            assert!(registry.get(id).unwrap().is_some());
+            assert_eq!(fs::read_to_string(&kept).unwrap(), contents);
+            assert_eq!(kept.parent().unwrap(), registry.set_aside_folder());
+        }
+        let inventory = registry.inventory().unwrap();
+        assert_eq!(inventory.credentials.len(), 5);
+        assert!(inventory.unreadable.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_set_aside_entry_keeps_its_rights() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_root, registry) = folder("credential-unreadable-rights");
+        let path = registry.path_for("empty").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, kept) = registry
+            .set_aside_unreadable("empty")
+            .unwrap()
+            .unwrap()
+            .keep();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&kept), 0o600);
+        assert_eq!(mode(&registry.set_aside_folder()), 0o700);
+    }
+
+    #[test]
+    fn an_unreadable_entry_and_its_value_are_never_overwritten_or_deleted_unasked() {
         let (_root, registry) = folder("credential-unreadable-kept");
         for (id, _) in DAMAGED {
             assert!(registry.upsert(entry(id, id)).is_err());

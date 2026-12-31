@@ -315,7 +315,7 @@ pub enum LocalDaemonResponse {
     ScriptsListed { scripts: Vec<CharioxScriptMetadata>, },
     CredentialRegistered { credential: UserCredentialConfig, path: PathBuf, },
     CredentialUpserted { credential: UserCredentialConfig, path: PathBuf, },
-    CredentialRemoved { credential: UserCredentialConfig, path: PathBuf, },
+    CredentialRemoved { credential: crate::credential::RemovedCredential, path: PathBuf, },
     Credential { credential: UserCredentialConfig, },
     CredentialsListed {
         credentials: Vec<UserCredentialConfig>,

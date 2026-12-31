@@ -591,6 +591,16 @@ pub enum OwnerVaultRequest {
         id: String,
         value: VaultPassphrase,
     },
+    /// A new entry in the place and under the id of one this kernel cannot read, whose old file is
+    /// set aside; without a `value` the kernel generates a password.
+    ReplaceUnreadable {
+        id: String,
+        name: String,
+        kind: String,
+        use_binding: crate::config::VaultUseBinding,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<VaultPassphrase>,
+    },
     /// Changes the entry's Kind and Use in place: same id and value.
     Update {
         id: String,

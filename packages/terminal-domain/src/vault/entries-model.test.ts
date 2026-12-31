@@ -35,6 +35,21 @@ test("Row 3274: an entry the machine cannot read is named beside the others and 
   assert.throws(() => vaultEntries({ CredentialsListed: { credentials: [], unreadable: [{ id: "x" }] } }))
 })
 
+test("Row 3274: an entry the machine cannot read is replaced under its own id", async () => {
+  const requests: unknown[] = []
+  let answer: () => Record<string, unknown> = () => reply("saved", { id: "owner-3" })
+  const model = new VaultEntriesModel({ send: async request => { requests.push(request); return answer() } })
+  const secret = { name: "Mail password", kind: "Password", usage: "https://example.org", variable: "" }
+  assert.deepEqual(await model.replaceUnreadable("owner-3", { ...secret, generate: false, value: "new" }), { ok: true })
+  assert.deepEqual(await model.replaceUnreadable("owner-3", { ...secret, generate: true }), { ok: true })
+  const use_binding = { target: { kind: "site", origin: "https://example.org" }, value_kind: "secret" }
+  const request = { action: "replace_unreadable", id: "owner-3", name: "Mail password", kind: "Password", use_binding }
+  assert.deepEqual(requests, [{ OwnerVault: { ...request, value: "new" } }, { OwnerVault: request }])
+  const sentence = "This entry is an account's sign-in. Sign in to the account again to replace it."
+  answer = () => { throw Error(`owner vault: ${sentence}`) }
+  assert.deepEqual(await model.replaceUnreadable("owner-3", { ...secret, generate: true }), { ok: false, message: sentence })
+})
+
 test("reordered reports preserve rows and failed background reads retain the last inventory", async () => {
   let response = listed("one", "two", owner.id), fail = false
   const model = new VaultEntriesModel({ send: async request => {

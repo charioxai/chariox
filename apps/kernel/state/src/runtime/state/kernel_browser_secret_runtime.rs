@@ -357,14 +357,7 @@ impl KernelRuntimeState {
             .await?;
         check_authority()?;
         let service = self.home_runtime_secret_service()?;
-        let entries: Vec<super::vault_command::entry_ref::EntryName> = service
-            .list_handles()
-            .into_iter()
-            .map(|handle| super::vault_command::entry_ref::EntryName {
-                id: handle.id,
-                description: handle.description,
-            })
-            .collect();
+        let entries = self.vault_entry_names(None).await?;
         let requested_ref = args.credential_id.clone();
         args.credential_id =
             super::vault_command::entry_ref::resolve_entry_ref(&entries, &args.credential_id)?;
