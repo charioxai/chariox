@@ -418,6 +418,10 @@ def start(command):
     loopback = LoopbackBootstrapCoordinator(loopback_target)
     browser = probe = listener = unwatch = watcher = None
     browser_via_loopback = False
+    browser_watch_id = None
+    kernel_watch_id = None
+    check_source_id = None
+    expected_recovery_pids = set()
     if use_atspi:
         _ensure_atspi()
     else:
@@ -428,6 +432,26 @@ def start(command):
     serves_own_page = _serves_own_page()
     needs_ticket_refresh = serves_own_page and not _is_loopback_http_url(url)
     recovery = Gtk.Button(label="Return to Chariox", halign=Gtk.Align.CENTER)
+
+    def _clear_browser_watch():
+        nonlocal browser_watch_id
+        if browser_watch_id is not None:
+            GLib.source_remove(browser_watch_id)
+            browser_watch_id = None
+
+    def _clear_kernel_watch():
+        nonlocal kernel_watch_id
+        if kernel_watch_id is not None:
+            GLib.source_remove(kernel_watch_id)
+            kernel_watch_id = None
+
+    def _on_browser_exit(pid, _status):
+        nonlocal browser_watch_id
+        browser_watch_id = None
+        if pid in expected_recovery_pids:
+            expected_recovery_pids.discard(pid)
+            return
+        Gtk.main_quit()
 
     def refresh_url_if_needed():
         nonlocal url, needs_ticket_refresh, endpoint, launched_kernel
@@ -466,7 +490,34 @@ def start(command):
         loopback.reset()
         next_try = 0
 
-    screen.set_recover_page(lambda: manual(None))
+    def recover_browser():
+        """Relaunches only Chromium under ScreenGuard's active cover without quitting kiosk-start."""
+        nonlocal next_try, probe, browser, retry_failures, needs_ticket_refresh, browser_via_loopback
+        nonlocal ready_since, deadline, watcher, unwatch, listener, check_source_id
+        if browser is not None:
+            expected_recovery_pids.add(browser.pid)
+        _clear_browser_watch()
+        _clear_kernel_watch()
+        if unwatch:
+            unwatch()
+            unwatch = None
+        listener = None
+        stop(probe)
+        stop(browser)
+        browser = probe = None
+        retry_failures = 0
+        needs_ticket_refresh = True
+        browser_via_loopback = False
+        ready_since = 0
+        deadline = 0
+        loopback.reset()
+        next_try = 0
+        if not use_atspi and watcher is None:
+            watcher = ToplevelWatcher(url)
+        if check_source_id is None:
+            check_source_id = GLib.timeout_add(200, advance)
+
+    screen.set_recover_page(recover_browser)
 
     panel = None
 
@@ -500,10 +551,11 @@ def start(command):
     gesture = wifi_gesture(window, show)
 
     def check():
-        nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener, unwatch, retry_failures, needs_ticket_refresh, browser_via_loopback
+        nonlocal browser, probe, next_try, deadline, ready_since, offline_at, listener, unwatch, retry_failures, needs_ticket_refresh, browser_via_loopback, window, watcher, browser_watch_id, kernel_watch_id, check_source_id
         now = time.monotonic()
         if browser:
             if browser.poll() is not None:
+                check_source_id = None
                 Gtk.main_quit()  # kiosk-session owns crash counting and relaunch.
                 return False
             if use_atspi:
@@ -512,7 +564,7 @@ def start(command):
                 except GLib.Error:  # Frame replacement during redirects invalidates accessible objects.
                     status = None
             else:
-                status = watcher.browser_status()
+                status = watcher.browser_status() if watcher is not None else None
             if status:
                 # A background reconnect must never redirect password keystrokes to Chromium.
                 if panel and panel.entry is not None:
@@ -524,18 +576,23 @@ def start(command):
                         unwatch = watch_wifi(browser.pid, url, covers)
                     if watcher is not None:
                         watcher.close()
-                    window.destroy()
+                        watcher = None
+                    if window is not None:
+                        window.destroy()
+                        window = None
                     if use_atspi:
                         listener = sign_in_control(browser.pid, url, covers)
-                    GLib.child_watch_add(browser.pid, lambda pid, status: Gtk.main_quit())
-                    if endpoint:
-                        GLib.timeout_add_seconds(_KERNEL_WATCH_SECS, watch_kernel)
+                    _clear_browser_watch()
+                    browser_watch_id = GLib.child_watch_add(browser.pid, _on_browser_exit)
+                    if endpoint and kernel_watch_id is None:
+                        kernel_watch_id = GLib.timeout_add_seconds(_KERNEL_WATCH_SECS, watch_kernel)
+                    check_source_id = None
                     return False
             else:
                 ready_since = 0
             # A blocked first redirect never reaches the interactive page that
             # installs the normal return bar. Keep the error behind the cover.
-            if status is False and not browser_via_loopback and offline_at is not None and not recovery.get_parent():
+            if status is False and not browser_via_loopback and offline_at is not None and window is not None and not recovery.get_parent():
                 recovery.connect("clicked", manual)
                 box.add(recovery)
                 recovery.show()
@@ -586,7 +643,7 @@ def start(command):
                                           "%{http_code} %{size_download} %{content_type}", "--", probe_url], stdout=subprocess.PIPE)
         # A successful probe followed by a slow login is still loading. Keep the
         # original deadline across automatic probe retries and failed navigations.
-        if offline_at is not None and now >= offline_at and not browser:
+        if offline_at is not None and now >= offline_at and not browser and window is not None:
             show_offline(box, manual, show)
             if panel:
                 box.hide()
@@ -595,25 +652,33 @@ def start(command):
         return True
 
     def watch_kernel():
+        nonlocal kernel_watch_id
         # A loaded page never reconnects to a restarted kernel: it holds the old port and session. kiosk-session
         # relaunches us at once with a fresh launch and port, so the screen is live again within seconds.
         if browser is None or browser.poll() is not None:
+            kernel_watch_id = None
             return False
         if _kernel_replaced(launched_kernel, _endpoint_identity(endpoint)):
             stop(browser)
+            kernel_watch_id = None
             Gtk.main_quit()
             return False
         return True
 
     def advance():
+        nonlocal check_source_id
         # PyGObject logs callback exceptions and otherwise leaves the UI stuck forever.
         try:
-            return check()
+            keep = check()
+            if not keep:
+                check_source_id = None
+            return keep
         except Exception:
+            check_source_id = None
             Gtk.main_quit()
             raise
 
-    GLib.timeout_add(200, advance)
+    check_source_id = GLib.timeout_add(200, advance)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: sys.exit(0))
     try:
         Gtk.main()
