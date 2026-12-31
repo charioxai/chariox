@@ -206,9 +206,41 @@ struct Inner {
     settings: Settings,
     utterances: UtteranceStore,
     cancel_generations: HashMap<String, u64>,
+    next_run_id: u64,
+    active_cancels: HashMap<u64, (String, crate::calls::piper_worker::SynthesisCancel)>,
     /// Why the locked phone spoke with its own voice, once the person was told.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     own_voice_told: Option<String>,
+}
+
+/// Removes an active synthesis handle only when the blocking synthesis task actually finishes.
+struct ActiveRunCleanup {
+    service: Arc<VoiceService>,
+    run_id: u64,
+}
+
+impl Drop for ActiveRunCleanup {
+    fn drop(&mut self) {
+        self.service.lock().active_cancels.remove(&self.run_id);
+    }
+}
+
+/// Cancels an accepted synthesis handle immediately if its awaiting future is dropped early
+/// (for example when a voice conversation pauses or turns are cancelled before `cancel_speak`).
+struct CancelOnFutureDrop(Option<crate::calls::piper_worker::SynthesisCancel>);
+
+impl CancelOnFutureDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnFutureDrop {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel.cancel();
+        }
+    }
 }
 
 /// Kernel-owned text-to-speech service for local Piper and optional cloud voice providers.
@@ -289,6 +321,8 @@ impl VoiceService {
                 settings,
                 utterances: UtteranceStore::default(),
                 cancel_generations: HashMap::new(),
+                next_run_id: 1,
+                active_cancels: HashMap::new(),
                 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
                 own_voice_told: None,
             }),
@@ -371,7 +405,7 @@ impl VoiceService {
             .catalog
             .runtime
             .as_ref()
-            .map_or(0, |runtime| runtime.archive.size_bytes);
+            .map_or(0, |runtime| runtime.total_size_bytes());
         let ready = self.model_ready_for(&active_voice);
         let model = if ready {
             VoiceModelState::Ready
@@ -468,7 +502,7 @@ impl VoiceService {
         }
 
         let total_bytes = (if need_runtime {
-            runtime.archive.size_bytes
+            runtime.total_size_bytes()
         } else {
             0
         }) + (if need_model {
@@ -836,8 +870,8 @@ impl VoiceService {
             )
         })?;
 
-        {
-            let inner = self.lock();
+        let local_run = {
+            let mut inner = self.lock();
             let current_generation = inner.cancel_generations.get(owner).copied().unwrap_or(0);
             if current_generation != start_generation {
                 return Err(refuse(
@@ -855,20 +889,44 @@ impl VoiceService {
                     true,
                 ));
             }
-        }
+            if provider == VoiceProvider::Local {
+                self.model_use.fetch_add(1, Ordering::SeqCst);
+                let run_id = inner.next_run_id;
+                inner.next_run_id = inner.next_run_id.wrapping_add(1);
+                let cancel = crate::calls::piper_worker::SynthesisCancel::new();
+                inner
+                    .active_cancels
+                    .insert(run_id, (owner.to_string(), cancel.clone()));
+                Some((run_id, cancel))
+            } else {
+                None
+            }
+        };
 
-        if provider == VoiceProvider::Local {
-            self.model_use.fetch_add(1, Ordering::SeqCst);
-        }
-
+        let mut cancel_on_drop = local_run
+            .as_ref()
+            .map(|(_, cancel)| CancelOnFutureDrop(Some(cancel.clone())));
         let service = self.clone();
         let spoken_for_engine = summary.text.clone();
         let key_handle = vault_key(owner, provider);
         let attempt = tokio::task::spawn_blocking(move || {
-            if provider == VoiceProvider::Local {
-                return service
-                    .engine
-                    .synthesize(&service.dir, &active_voice, &spoken_for_engine);
+            if let Some((run_id, cancel)) = local_run {
+                let _cleanup = ActiveRunCleanup {
+                    service: service.clone(),
+                    run_id,
+                };
+                if cancel.is_cancelled() {
+                    return Err(refuse(
+                        "voice_cancelled",
+                        "Speech synthesis was cancelled.",
+                        false,
+                    ));
+                }
+                return crate::calls::piper_worker::with_synthesis_cancel(cancel, || {
+                    service
+                        .engine
+                        .synthesize(&service.dir, &active_voice, &spoken_for_engine)
+                });
             }
             let key = read_key(
                 vault.as_ref(),
@@ -890,6 +948,9 @@ impl VoiceService {
             )
         })
         .await;
+        if let Some(guard) = cancel_on_drop.as_mut() {
+            guard.disarm();
+        }
 
         if provider == VoiceProvider::Local {
             self.release_model_when_idle();
@@ -951,6 +1012,11 @@ impl VoiceService {
                 .entry(owner.to_string())
                 .or_insert(0);
             *entry = entry.wrapping_add(1);
+            for (entry_owner, cancel) in inner.active_cancels.values() {
+                if entry_owner == owner {
+                    cancel.cancel();
+                }
+            }
         }
         inner.utterances.cancel(owner, utterance_id)
     }
@@ -997,7 +1063,14 @@ impl VoiceService {
             let unused = || model_use.load(Ordering::SeqCst) == latest;
             if rest.is_over(unused).await {
                 // Stopping the voice waits for its process, so it never holds up other work.
-                let _ = tokio::task::spawn_blocking(move || engine.release()).await;
+                // Re-check inside the blocking task so a new speech started while scheduling
+                // is never disturbed.
+                let _ = tokio::task::spawn_blocking(move || {
+                    if model_use.load(Ordering::SeqCst) == latest {
+                        engine.release();
+                    }
+                })
+                .await;
             }
         });
     }
@@ -1012,7 +1085,7 @@ fn run_download(
     let mut base_received = 0_u64;
     if !runtime.is_installed(dir) {
         download::download_and_install_runtime(runtime, dir, received, base_received)?;
-        base_received += runtime.archive.size_bytes;
+        base_received += runtime.total_size_bytes();
     }
     download::download_voice_model(voice, dir, received, base_received)
 }

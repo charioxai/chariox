@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -14,11 +15,13 @@ use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use tar::{Archive, EntryType};
 
-use super::catalog::{FileSpec, RuntimeSpec, VoiceSpec};
+use super::catalog::{FileSpec, RuntimeKind, RuntimeSpec, VoiceSpec};
+use crate::runtime::bounded_process::BoundedChildExt as _;
 
 const CHUNK_BYTES: usize = 64 * 1024;
-/// Hard ceiling on total decompressed bytes extracted from a runtime tarball.
+/// Hard ceiling on total decompressed bytes extracted from runtime archive(s).
 pub const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+const GPL_3_OR_LATER_TEXT: &str = include_str!("../../../../../LICENSES/GPL-3.0-or-later.txt");
 
 fn download_lock(dest: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
@@ -169,24 +172,61 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Downloads, checksum-verifies, and safely extracts the Piper runtime into `<dir>/runtime/`.
+/// Downloads, checksum-verifies, and safely extracts the out-of-process voice runtime
+/// (and any companion data archive, plus GPL-3.0-or-later notice and source offer) into
+/// `<dir>/runtime/`.
 pub fn download_and_install_runtime(
     runtime: &RuntimeSpec,
     dir: &Path,
     received: &AtomicU64,
-    base_received: u64,
+    mut base_received: u64,
 ) -> Result<(), String> {
     let archive_path = dir.join(&runtime.archive.file_name);
     download_file(&runtime.archive, &archive_path, received, base_received)?;
+    base_received += runtime.archive.size_bytes;
+
+    let extra_path = if let Some(extra) = &runtime.extra_archive {
+        let path = dir.join(&extra.file_name);
+        if let Err(err) = download_file(extra, &path, received, base_received) {
+            let _ = fs::remove_file(&archive_path);
+            return Err(err);
+        }
+        Some(path)
+    } else {
+        None
+    };
+
     let target_dir = RuntimeSpec::runtime_dir(dir);
-    let result = extract_tar_gz_safely(&archive_path, &target_dir, Some(&runtime.archive.sha256));
+    let mut archives = vec![archive_path.as_path()];
+    if let Some(extra) = extra_path.as_deref() {
+        archives.push(extra);
+    }
+    let marker = runtime.installed_marker_value();
+    let result = extract_runtime_archives_with_limit(
+        &archives,
+        &target_dir,
+        Some(&marker),
+        Some(runtime),
+        MAX_EXTRACTED_BYTES,
+    );
     let _ = fs::remove_file(&archive_path);
+    if let Some(extra) = extra_path {
+        let _ = fs::remove_file(&extra);
+    }
     result?;
     if !runtime.executable_path(dir).is_file() {
         return Err(
-            "The downloaded voice runtime archive did not contain the Piper executable."
+            "The downloaded voice runtime archive did not contain the voice synthesis executable."
                 .to_string(),
         );
+    }
+    if let Some(data_dir) = runtime.data_dir_path(dir) {
+        if !data_dir.is_dir() {
+            return Err(
+                "The downloaded voice runtime archive did not contain its pronunciation data directory."
+                    .to_string(),
+            );
+        }
     }
     Ok(())
 }
@@ -238,6 +278,38 @@ pub fn extract_tar_gz_with_limit(
     installed_marker_sha256: Option<&str>,
     max_extracted_bytes: u64,
 ) -> Result<(), String> {
+    extract_runtime_archives_with_limit(
+        &[archive_path],
+        target_dir,
+        installed_marker_sha256,
+        None,
+        max_extracted_bytes,
+    )
+}
+
+/// Safely extracts a `.tar.bz2` archive into a staging directory and atomically installs
+/// it at `target_dir`.
+pub fn extract_tar_bz2_safely(
+    archive_path: &Path,
+    target_dir: &Path,
+    installed_marker_sha256: Option<&str>,
+) -> Result<(), String> {
+    extract_runtime_archives_with_limit(
+        &[archive_path],
+        target_dir,
+        installed_marker_sha256,
+        None,
+        MAX_EXTRACTED_BYTES,
+    )
+}
+
+fn extract_runtime_archives_with_limit(
+    archives: &[&Path],
+    target_dir: &Path,
+    installed_marker_sha256: Option<&str>,
+    gpl_notice_runtime: Option<&RuntimeSpec>,
+    max_extracted_bytes: u64,
+) -> Result<(), String> {
     let parent = target_dir
         .parent()
         .ok_or_else(|| "cannot resolve runtime parent directory".to_string())?;
@@ -249,11 +321,127 @@ pub fn extract_tar_gz_with_limit(
         .map_err(|error| format!("cannot create staging directory: {error}"))?;
     let mut staging_guard = DirCleanupGuard::new(staging.clone());
 
+    let mut total_extracted: u64 = 0;
+    for archive_path in archives {
+        extract_one_archive_into_staging(
+            archive_path,
+            &staging,
+            &mut total_extracted,
+            max_extracted_bytes,
+        )?;
+    }
+
+    if let Some(runtime) = gpl_notice_runtime {
+        write_runtime_gpl_notices(&staging, runtime)?;
+    }
+
+    if let Some(sha256) = installed_marker_sha256 {
+        fs::write(staging.join(".installed-sha256"), format!("{sha256}\n"))
+            .map_err(|error| format!("cannot write runtime install marker: {error}"))?;
+    }
+
+    install_staging_dir(&staging, target_dir)?;
+    staging_guard.disarm();
+    Ok(())
+}
+
+fn write_runtime_gpl_notices(staging: &Path, runtime: &RuntimeSpec) -> Result<(), String> {
+    fs::write(
+        staging.join("COPYING.GPL-3.0-or-later.txt"),
+        GPL_3_OR_LATER_TEXT,
+    )
+    .map_err(|error| format!("cannot write GPL licence notice beside voice runtime: {error}"))?;
+    let offer = match runtime.kind {
+        RuntimeKind::Piper => format!(
+            "Out-of-process voice runtime: {id}\n\
+             Components:\n\
+             - rhasspy/piper 2023.11.14-2 (MIT): https://github.com/rhasspy/piper/tree/2023.11.14-2\n\
+             - rhasspy/piper-phonemize (MIT): https://github.com/rhasspy/piper-phonemize\n\
+             - espeak-ng and espeak-ng-data (GPL-3.0-or-later): https://github.com/rhasspy/espeak-ng and https://github.com/espeak-ng/espeak-ng\n\
+             - onnxruntime (MIT): https://github.com/microsoft/onnxruntime\n\
+             \n\
+             Licence text: COPYING.GPL-3.0-or-later.txt in this directory.\n\
+             Written offer: Corresponding source code for the GPL-3.0-or-later components\n\
+             is available from the upstream source repositories above and upon written request\n\
+             for at least three years from distribution (see https://github.com/charioxai/chariox).\n",
+            id = runtime.id,
+        ),
+        RuntimeKind::SherpaOnnx => format!(
+            "Out-of-process voice runtime: {id}\n\
+             Components:\n\
+             - k2-fsa/sherpa-onnx v1.13.8 (Apache-2.0): https://github.com/k2-fsa/sherpa-onnx/tree/v1.13.8\n\
+             - espeak-ng (GPL-3.0-or-later, commit ed530aa113046142eb5115cf2fc9157854d0ffe1): https://github.com/csukuangfj/espeak-ng/archive/ed530aa113046142eb5115cf2fc9157854d0ffe1.zip\n\
+             - espeak-ng-data (GPL-3.0-or-later, sha256 4135ccf82e1f40613491c0874d4945ae9e9c7840933d8e25a6f9e003d9ebf533): https://github.com/espeak-ng/espeak-ng\n\
+             - piper-phonemize (MIT, commit f3ff95afc03640bc1399e113e83361192a2fafb4): https://github.com/csukuangfj/piper-phonemize/archive/f3ff95afc03640bc1399e113e83361192a2fafb4.zip\n\
+             - onnxruntime (MIT): https://github.com/microsoft/onnxruntime\n\
+             \n\
+             Licence text: COPYING.GPL-3.0-or-later.txt in this directory.\n\
+             Written offer: Corresponding source code for the GPL-3.0-or-later components\n\
+             is available from the upstream source archives above and upon written request\n\
+             for at least three years from distribution (see https://github.com/charioxai/chariox).\n",
+            id = runtime.id,
+        ),
+    };
+    fs::write(staging.join("THIRD_PARTY_SOURCE_OFFER.txt"), offer)
+        .map_err(|error| format!("cannot write source offer beside voice runtime: {error}"))?;
+    Ok(())
+}
+
+fn is_bz2_archive(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".tar.bz2") || name.ends_with(".tbz2"))
+}
+
+fn extract_one_archive_into_staging(
+    archive_path: &Path,
+    staging: &Path,
+    total_extracted: &mut u64,
+    max_extracted_bytes: u64,
+) -> Result<(), String> {
+    if is_bz2_archive(archive_path) {
+        let mut child = crate::process_spawn::command("bzip2")
+            .arg("-dc")
+            .arg("--")
+            .arg(archive_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("cannot decompress bzip2 voice archive: {error}"))?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.bounded_wait();
+            return Err("cannot read decompressed bzip2 voice archive stream".to_string());
+        };
+        let extract_result =
+            extract_tar_reader_into_staging(stdout, staging, total_extracted, max_extracted_bytes);
+        if extract_result.is_err() && child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+        }
+        let status = child
+            .bounded_wait()
+            .map_err(|error| format!("cannot wait for bzip2 voice decompression: {error}"))?;
+        extract_result?;
+        if !status.success() {
+            return Err("corrupt bzip2 voice archive: decompression failed".to_string());
+        }
+        return Ok(());
+    }
+
     let file =
         File::open(archive_path).map_err(|error| format!("cannot open voice archive: {error}"))?;
     let decoder = GzDecoder::new(file);
-    let mut archive = Archive::new(decoder);
-    let mut total_extracted: u64 = 0;
+    extract_tar_reader_into_staging(decoder, staging, total_extracted, max_extracted_bytes)
+}
+
+fn extract_tar_reader_into_staging<R: Read>(
+    reader: R,
+    staging: &Path,
+    total_extracted: &mut u64,
+    max_extracted_bytes: u64,
+) -> Result<(), String> {
+    let mut archive = Archive::new(reader);
 
     let entries = archive
         .entries()
@@ -273,7 +461,7 @@ pub fn extract_tar_gz_with_limit(
                 if rel_path.as_os_str().is_empty() {
                     continue;
                 }
-                ensure_no_symlink_ancestors(&staging, &rel_path)?;
+                ensure_no_symlink_ancestors(staging, &rel_path)?;
                 let dest = staging.join(&rel_path);
                 fs::create_dir_all(&dest)
                     .map_err(|error| format!("cannot create extracted directory: {error}"))?;
@@ -284,12 +472,12 @@ pub fn extract_tar_gz_with_limit(
                 }
                 if let Some(parent_rel) = rel_path.parent() {
                     if !parent_rel.as_os_str().is_empty() {
-                        ensure_no_symlink_ancestors(&staging, parent_rel)?;
+                        ensure_no_symlink_ancestors(staging, parent_rel)?;
                         fs::create_dir_all(staging.join(parent_rel))
                             .map_err(|error| format!("cannot create parent directory: {error}"))?;
                     }
                 }
-                ensure_no_symlink_ancestors(&staging, &rel_path)?;
+                ensure_no_symlink_ancestors(staging, &rel_path)?;
                 let dest = staging.join(&rel_path);
                 let mut out = File::create(&dest)
                     .map_err(|error| format!("cannot create extracted file: {error}"))?;
@@ -301,8 +489,8 @@ pub fn extract_tar_gz_with_limit(
                     if count == 0 {
                         break;
                     }
-                    total_extracted = total_extracted.saturating_add(count as u64);
-                    if total_extracted > max_extracted_bytes {
+                    *total_extracted = total_extracted.saturating_add(count as u64);
+                    if *total_extracted > max_extracted_bytes {
                         return Err(
                             "The voice archive exceeded the maximum extracted size and was rejected."
                                 .to_string(),
@@ -325,12 +513,12 @@ pub fn extract_tar_gz_with_limit(
                 validate_relative_symlink(&rel_path, &link_target)?;
                 if let Some(parent_rel) = rel_path.parent() {
                     if !parent_rel.as_os_str().is_empty() {
-                        ensure_no_symlink_ancestors(&staging, parent_rel)?;
+                        ensure_no_symlink_ancestors(staging, parent_rel)?;
                         fs::create_dir_all(staging.join(parent_rel))
                             .map_err(|error| format!("cannot create parent directory: {error}"))?;
                     }
                 }
-                ensure_no_symlink_ancestors(&staging, &rel_path)?;
+                ensure_no_symlink_ancestors(staging, &rel_path)?;
                 let dest = staging.join(&rel_path);
                 create_symlink(&link_target, &dest)?;
             }
@@ -352,14 +540,6 @@ pub fn extract_tar_gz_with_limit(
             }
         }
     }
-
-    if let Some(sha256) = installed_marker_sha256 {
-        fs::write(staging.join(".installed-sha256"), format!("{sha256}\n"))
-            .map_err(|error| format!("cannot write runtime install marker: {error}"))?;
-    }
-
-    install_staging_dir(&staging, target_dir)?;
-    staging_guard.disarm();
     Ok(())
 }
 

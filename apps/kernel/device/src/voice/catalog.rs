@@ -1,4 +1,6 @@
-//! Pinned Piper runtime archives and Public Domain voice models.
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Pinned out-of-process local voice runtime archives and Public Domain voice models.
 //!
 //! All entries pin immutable upstream revisions by exact byte size and SHA-256.
 //! Piper runs strictly out-of-process for licence isolation (`libespeak-ng` is
@@ -20,77 +22,117 @@ impl FileSpec {
     }
 }
 
-/// Pinned standalone Piper runtime archive for one host OS/architecture.
+/// How the downloaded out-of-process voice runtime binary is invoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeKind {
+    /// Standalone `rhasspy/piper --json-input` process (Linux x86_64/aarch64 and phone).
+    Piper,
+    /// Standalone `sherpa-onnx-offline-tts` process paired with `espeak-ng-data` (macOS).
+    SherpaOnnx,
+}
+
+/// Pinned standalone out-of-process TTS runtime archive(s) for one host OS/architecture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeSpec {
     pub id: String,
+    pub kind: RuntimeKind,
     pub archive: FileSpec,
+    /// Optional companion archive extracted alongside `archive` (e.g. `espeak-ng-data.tar.bz2`).
+    pub extra_archive: Option<FileSpec>,
     pub executable_relpath: String,
     pub library_relpath: String,
+    pub data_dir_relpath: Option<String>,
+}
+
+fn espeak_ng_data_archive() -> FileSpec {
+    FileSpec {
+        file_name: "espeak-ng-data.tar.bz2".to_string(),
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/espeak-ng-data.tar.bz2".to_string(),
+        sha256: "4135ccf82e1f40613491c0874d4945ae9e9c7840933d8e25a6f9e003d9ebf533".to_string(),
+        size_bytes: 7_252_012,
+    }
 }
 
 impl RuntimeSpec {
-    /// Returns the pinned `rhasspy/piper` release `2023.11.14-2` archive for `(os, arch)`.
+    /// Returns the pinned out-of-process voice runtime archive(s) for `(os, arch)`.
+    ///
+    /// Linux uses `rhasspy/piper` `2023.11.14-2`; macOS uses native `k2-fsa/sherpa-onnx`
+    /// `v1.13.8` (`sherpa-onnx-offline-tts`) + `espeak-ng-data.tar.bz2` because upstream
+    /// `piper_macos_aarch64.tar.gz` ships an `x86_64` binary without its required dylibs
+    /// (row 2203). Both run strictly out-of-process and are never linked into `chariox-kernel`.
     pub fn for_target(os: &str, arch: &str) -> Option<Self> {
-        let (id, file_name, url, size_bytes, sha256) = match (os, arch) {
-            (
-                "linux",
-                "x86_64",
-            ) => (
-                "piper-2023.11.14-2-linux-x86_64",
-                "piper_linux_x86_64.tar.gz",
-                "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz",
-                26_460_462,
-                "a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992",
-            ),
-            (
-                "linux",
-                "aarch64",
-            ) => (
-                "piper-2023.11.14-2-linux-aarch64",
-                "piper_linux_aarch64.tar.gz",
-                "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_aarch64.tar.gz",
-                26_004_717,
-                "fea0fd2d87c54dbc7078d0f878289f404bd4d6eea6e7444a77835d1537ab88eb",
-            ),
-            (
-                "macos",
-                "aarch64",
-            ) => (
-                "piper-2023.11.14-2-macos-aarch64",
-                "piper_macos_aarch64.tar.gz",
-                "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_macos_aarch64.tar.gz",
-                19_146_957,
-                "6b1eb03b3735946cb35216e063e7eebcc33a6bbf5dd96ec0217959bf1cdcb0cc",
-            ),
-            (
-                "macos",
-                "x86_64",
-            ) => (
-                "piper-2023.11.14-2-macos-x64",
-                "piper_macos_x64.tar.gz",
-                "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_macos_x64.tar.gz",
-                19_146_927,
-                "ced85c0a3df13945b1e623b878a48fdc2854d5c485b4b67f62857cf551deaf8b",
-            ),
-            _ => return None,
-        };
-        Some(Self {
-            id: id.to_string(),
-            archive: FileSpec {
-                file_name: file_name.to_string(),
-                url: url.to_string(),
-                sha256: sha256.to_string(),
-                size_bytes,
-            },
-            executable_relpath: "piper/piper".to_string(),
-            library_relpath: "piper".to_string(),
-        })
+        match (os, arch) {
+            ("linux", "x86_64") => Some(Self {
+                id: "piper-2023.11.14-2-linux-x86_64".to_string(),
+                kind: RuntimeKind::Piper,
+                archive: FileSpec {
+                    file_name: "piper_linux_x86_64.tar.gz".to_string(),
+                    url: "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz".to_string(),
+                    sha256: "a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992".to_string(),
+                    size_bytes: 26_460_462,
+                },
+                extra_archive: None,
+                executable_relpath: "piper/piper".to_string(),
+                library_relpath: "piper".to_string(),
+                data_dir_relpath: None,
+            }),
+            ("linux", "aarch64") => Some(Self {
+                id: "piper-2023.11.14-2-linux-aarch64".to_string(),
+                kind: RuntimeKind::Piper,
+                archive: FileSpec {
+                    file_name: "piper_linux_aarch64.tar.gz".to_string(),
+                    url: "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_aarch64.tar.gz".to_string(),
+                    sha256: "fea0fd2d87c54dbc7078d0f878289f404bd4d6eea6e7444a77835d1537ab88eb".to_string(),
+                    size_bytes: 26_004_717,
+                },
+                extra_archive: None,
+                executable_relpath: "piper/piper".to_string(),
+                library_relpath: "piper".to_string(),
+                data_dir_relpath: None,
+            }),
+            ("macos", "aarch64") => Some(Self {
+                id: "sherpa-onnx-v1.13.8-osx-arm64".to_string(),
+                kind: RuntimeKind::SherpaOnnx,
+                archive: FileSpec {
+                    file_name: "sherpa-onnx-v1.13.8-osx-arm64-shared.tar.bz2".to_string(),
+                    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-osx-arm64-shared.tar.bz2".to_string(),
+                    sha256: "b10e5c7e2c30ea03de9c442655d14860d9edc475c6251d58a8f5f06e913a1d56".to_string(),
+                    size_bytes: 20_314_448,
+                },
+                extra_archive: Some(espeak_ng_data_archive()),
+                executable_relpath: "sherpa-onnx-v1.13.8-osx-arm64-shared/bin/sherpa-onnx-offline-tts".to_string(),
+                library_relpath: "sherpa-onnx-v1.13.8-osx-arm64-shared/lib".to_string(),
+                data_dir_relpath: Some("espeak-ng-data".to_string()),
+            }),
+            ("macos", "x86_64") => Some(Self {
+                id: "sherpa-onnx-v1.13.8-osx-x64".to_string(),
+                kind: RuntimeKind::SherpaOnnx,
+                archive: FileSpec {
+                    file_name: "sherpa-onnx-v1.13.8-osx-x64-shared.tar.bz2".to_string(),
+                    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-osx-x64-shared.tar.bz2".to_string(),
+                    sha256: "54aad64acee9d2d596535a6080d6f22602a720af5460e1d50461b1e1b06bee40".to_string(),
+                    size_bytes: 22_846_038,
+                },
+                extra_archive: Some(espeak_ng_data_archive()),
+                executable_relpath: "sherpa-onnx-v1.13.8-osx-x64-shared/bin/sherpa-onnx-offline-tts".to_string(),
+                library_relpath: "sherpa-onnx-v1.13.8-osx-x64-shared/lib".to_string(),
+                data_dir_relpath: Some("espeak-ng-data".to_string()),
+            }),
+            _ => None,
+        }
     }
 
-    /// Returns the pinned Piper runtime for the current host platform, if supported.
+    /// Returns the pinned runtime for the current host platform, if supported.
     pub fn for_host() -> Option<Self> {
         Self::for_target(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    pub fn total_size_bytes(&self) -> u64 {
+        self.archive.size_bytes
+            + self
+                .extra_archive
+                .as_ref()
+                .map_or(0, |extra| extra.size_bytes)
     }
 
     pub fn runtime_dir(dir: &Path) -> PathBuf {
@@ -105,17 +147,35 @@ impl RuntimeSpec {
         Self::runtime_dir(dir).join(&self.library_relpath)
     }
 
+    pub fn data_dir_path(&self, dir: &Path) -> Option<PathBuf> {
+        self.data_dir_relpath
+            .as_ref()
+            .map(|rel| Self::runtime_dir(dir).join(rel))
+    }
+
     pub fn installed_marker_path(dir: &Path) -> PathBuf {
         Self::runtime_dir(dir).join(".installed-sha256")
     }
 
-    /// Returns whether the runtime has been verified and extracted cleanly.
+    pub fn installed_marker_value(&self) -> String {
+        match &self.extra_archive {
+            Some(extra) => format!("{}+{}", self.archive.sha256, extra.sha256),
+            None => self.archive.sha256.clone(),
+        }
+    }
+
+    /// Returns whether the runtime (and any companion data archive) has been verified and extracted cleanly.
     pub fn is_installed(&self, dir: &Path) -> bool {
         if !self.executable_path(dir).is_file() {
             return false;
         }
+        if let Some(data_dir) = self.data_dir_path(dir) {
+            if !data_dir.is_dir() {
+                return false;
+            }
+        }
         std::fs::read_to_string(Self::installed_marker_path(dir))
-            .is_ok_and(|marker| marker.trim() == self.archive.sha256)
+            .is_ok_and(|marker| marker.trim() == self.installed_marker_value())
     }
 }
 
