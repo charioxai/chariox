@@ -835,3 +835,12 @@ test('the notification picker carries an optional workflow choice and only the k
   assert.deepEqual(request({ includeWorkflows: false }), {});
   assert.throws(() => request({ includeWorkflows: 'yes' }), { code: 'INVALID_AGENT_PICK' });
 });
+
+test('notification picker forwards only bounded field coordinates', () => {
+  const request = anchor => validateReservedCall('chariox.ui.pickAgent', { includeWorkflows: true, anchor }).input;
+  const anchor = { left: 0.3, right: 0.7, top: 0.1, bottom: 0.2 };
+  assert.deepEqual(request({ ...anchor, unknown: 1 }), { includeWorkflows: true, anchor });
+  for (const bad of [null, {}, { ...anchor, left: -1 }, { ...anchor, bottom: 1.1 }, { ...anchor, top: 0.8 }]) {
+    assert.throws(() => request(bad), { code: 'INVALID_AGENT_PICK' });
+  }
+});

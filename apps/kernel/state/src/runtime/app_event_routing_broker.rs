@@ -205,10 +205,53 @@ impl AppEventRoutingBroker {
         }
         let run = call(&host, &scope, &request.method, request.params, &callers);
         match tokio::time::timeout_at(deadline, run).await {
-            Ok(result) => result.map_err(|failure| error(failure.code(), failure.retryable())),
+            Ok(result) => result,
             Err(_) => Err(error("APP_OPERATION_STOPPED", false)),
         }
     }
+}
+
+impl From<RoutingError> for RemoteError {
+    fn from(failure: RoutingError) -> Self {
+        error(failure.code(), failure.retryable())
+    }
+}
+
+pub async fn recipient_actor(
+    state: &KernelRuntimeState,
+    callers: &[Value],
+    target: &Value,
+) -> Result<Acting, RemoteError> {
+    let approved = state.app_control().approved_operations();
+    let actor = Acting::of(callers, approved)?;
+    // A person's call, their prior approval and the agent's own watch keep their usual rules.
+    let Acting::Agent(id) = &actor else {
+        return Ok(actor);
+    };
+    if target["kind"] == "agent" && target["agentId"].as_str().is_none_or(|named| named == id) {
+        return Ok(actor);
+    }
+    let named = Acting::for_recipient(callers, approved, target)?;
+    if matches!(named, Acting::Approved(_)) {
+        super::app_host_broker::refuse_for_a_guest(state, callers).await?;
+        // A remote check can outlive the admitted call.
+        return Ok(Acting::for_recipient(callers, approved, target)?);
+    }
+    if callers.len() > 1
+        && callers.iter().any(|caller| {
+            caller["kind"] == "agent"
+                && caller["operation_id"]
+                    .as_str()
+                    .is_some_and(|op| approved.names(op, target))
+        })
+    {
+        return Err(RemoteError {
+            code: "APP_BUSY".into(),
+            message: "Other calls are running. Try these notifications one at a time.".into(),
+            retryable: Some(true),
+        });
+    }
+    Ok(actor)
 }
 
 async fn call(
@@ -217,7 +260,7 @@ async fn call(
     method: &str,
     params: Value,
     callers: &[Value],
-) -> Result<Value, RoutingError> {
+) -> Result<Value, RemoteError> {
     let state = &host.state;
     let approved = state.app_control().approved_operations();
     match method {
@@ -292,11 +335,12 @@ async fn call(
             let target = state
                 .app_routing_bind_agent(
                     scope,
-                    &Acting::for_recipient(
+                    &recipient_actor(
+                        state,
                         callers,
-                        approved,
                         &json!({"kind":"agent","agentId":input.agent_id}),
-                    )?,
+                    )
+                    .await?,
                     input.event,
                     input.agent_id,
                 )
@@ -308,14 +352,15 @@ async fn call(
             let target = state
                 .app_routing_bind_workflow(
                     scope,
-                    &Acting::for_recipient(
+                    &recipient_actor(
+                        state,
                         callers,
-                        approved,
                         &json!({
                             "kind":"workflow", "sessionId":input.session_id,
                             "publicationRef":input.publication_ref, "queueRef":input.queue_ref
                         }),
-                    )?,
+                    )
+                    .await?,
                     input.event,
                     input.session_id,
                     input.publication_ref,
@@ -339,7 +384,7 @@ async fn call(
             let targets = state.app_routing_list_targets(scope).await?;
             Ok(json!({"targets": targets.iter().map(target_json).collect::<Vec<_>>()}))
         }
-        _ => Err(RoutingError::InvalidArgument),
+        _ => Err(RoutingError::InvalidArgument.into()),
     }
 }
 
@@ -374,6 +419,7 @@ fn connection(view: &ConnectionView) -> Value {
 
 fn target_json(view: &TargetView) -> Value {
     json!({
+        "agentLabel": view.agent_label,
         "automationId": view.automation_id,
         "event": view.event,
         "kind": view.kind,

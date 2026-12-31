@@ -268,7 +268,7 @@ const published = (count: number) => ({
   },
 }) as unknown as Navigator
 
-async function recipients(count: number) {
+async function recipients(count: number, anchor?: object) {
   const selected: unknown[] = []
   const call = createAppChromeBridge({
     onSetFooter: () => {}, onSetAgentPane: () => {},
@@ -277,7 +277,7 @@ async function recipients(count: number) {
       return null
     },
   }).wrapCall(async () => { throw new Error("picker left the window") })
-  await call("chariox.ui.pickAgent", { includeWorkflows: true })
+  await call("chariox.ui.pickAgent", { includeWorkflows: true, anchor })
   await settle()
   return selected
 }
@@ -306,4 +306,14 @@ test("recipient search starts at ten and narrows across groups", async () => {
   click('[data-recipient="assistant"]')
   await settle()
   assert.equal((chosen[0] as AppPickedAgent).id, "a-ada")
+})
+
+test("the notification list attaches to the field and grows towards the available space", async () => {
+  await recipients(1, { left: 0.1, right: 0.6, top: 0.7, bottom: 0.8 })
+  const menu = document.querySelector<HTMLElement>("[data-agent-picker]")!
+  assert.equal(menu.dataset.anchor, "above")
+  assert.equal(menu.style.getPropertyValue("--field-left"), "10%")
+  cleanup()
+  await recipients(1, { left: 0.2, right: 0.7, top: 0.1, bottom: 0.2 })
+  assert.equal(document.querySelector<HTMLElement>("[data-agent-picker]")!.dataset.anchor, "below")
 })

@@ -550,6 +550,20 @@ async fn targets() {
     assert_eq!(workflow.kind, "workflow");
     let listed = state.app_routing_list_targets(&scope).await.unwrap();
     assert_eq!(listed.len(), 2);
+    let known = listed
+        .iter()
+        .find(|entry| entry.automation_id == bound.automation_id)
+        .unwrap();
+    assert_eq!(
+        known.agent_label,
+        Some(state.app_prompt_agent_label(&agent))
+    );
+    assert!(listed
+        .iter()
+        .find(|entry| entry.kind == "workflow")
+        .unwrap()
+        .agent_label
+        .is_none());
 
     // An agent ends only its own target; a person ends any.
     assert_eq!(

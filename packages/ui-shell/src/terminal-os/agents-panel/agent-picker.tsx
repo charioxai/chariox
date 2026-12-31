@@ -14,6 +14,7 @@ import { useHeadStyle } from "../head-style.js"
 import { DelayedLoadingMark } from "../programs/files/delayed-loading-mark.js"
 import type { AppKnownAgent, AppPickedAgent, AppRecipient } from "../programs/app-view-chrome-bridge.js"
 import { useStore } from "../use-store.js"
+import { useRecipientAnchor } from "./recipient-anchor.js"
 import { NotificationRecipients } from "./notification-recipients.js"
 import { AgentsPanel, type AgentsPanelPlace } from "./agents-panel.js"
 
@@ -71,6 +72,7 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
 }) {
   useHeadStyle("agent-picker", agentPickerStyles)
   const dialog = useRef<HTMLDivElement>(null)
+  useRecipientAnchor(dialog, known?.anchor)
   const everyone = usePersonAgents(navigator)
   const assistantsState = useStore(navigator.assistants)
   const kernels = useStore(navigator.kernels)
@@ -156,8 +158,8 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   }, [])
   return (
     <>
-      <div className="agent-picker-scrim" data-agent-picker-scrim onClick={() => done(null)} />
-      <div ref={dialog} className="agents-panel agent-picker" role="dialog" aria-modal="true" tabIndex={-1} aria-label={known?.includeWorkflows ? `Choose a recipient for ${appName}` : `Choose an agent for ${appName}`} data-agent-picker data-width="compact" {...(agents?.groups.machines.length ?? 0) > 1 ? {} : { "data-one-machine": "" }} {...phone ? { "data-phone-start-panel": "" } : {}}>
+      <div className="agent-picker-scrim" data-field-picker={known?.anchor ? "" : undefined} data-agent-picker-scrim onClick={() => done(null)} />
+      <div ref={dialog} className={known?.anchor ? "recipient-menu" : "agents-panel agent-picker"} role="dialog" aria-modal="true" tabIndex={-1} aria-label={known?.includeWorkflows ? `Choose a recipient for ${appName}` : `Choose an agent for ${appName}`} data-agent-picker data-width="compact" {...(agents?.groups.machines.length ?? 0) > 1 ? {} : { "data-one-machine": "" }} {...phone ? { "data-phone-start-panel": "" } : {}}>
         {save.state === "failed" ? <p role="alert" className="agent-picker-error">Your choice couldn’t be saved. Try again.</p> : null}
         {save.state === "apart" ? <p role="alert" className="agent-picker-error">{`${appName}’s machine isn’t connected to your account, so it can’t reach ${save.machine}. Connect it first, or choose an agent on its own machine.`}</p> : null}
         {agents === null || looking ? <DelayedLoadingMark /> : known?.includeWorkflows ? (

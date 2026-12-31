@@ -324,6 +324,13 @@ function parsePickAgentInput(input) {
     throw coded('INVALID_AGENT_PICK', 'includeWorkflows must be a boolean');
   }
   const options = input.includeWorkflows ? { includeWorkflows: true } : {};
+  if (input.includeWorkflows && input.anchor !== undefined) {
+    const { left, right, top, bottom } = plain(input.anchor) ? input.anchor : {};
+    if (![left, right, top, bottom].every(n => Number.isFinite(n) && n >= 0 && n <= 1) || left >= right || top >= bottom) {
+      throw coded('INVALID_AGENT_PICK', 'Choose a field inside the App window');
+    }
+    options.anchor = { left, right, top, bottom };
+  }
   if (input.id === undefined && input.machineId === undefined) return options;
   if (!known(input.id) || (input.machineId !== undefined && !known(input.machineId))) {
     throw coded('INVALID_AGENT_PICK', 'pickAgent needs the id of the agent, and machineId when it is on another machine');

@@ -326,3 +326,84 @@ async fn an_app_page_opens_a_link_for_the_owners_words_and_never_for_a_guests() 
     );
     assert!(!opened.exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_notifications_retry_when_another_call_is_in_flight() {
+    use crate::runtime::app_event_routing_broker::recipient_actor;
+    crate::test_support::isolated_env_test!();
+    let ViewFixture {
+        state,
+        agent,
+        _cleanup,
+        ..
+    } = prepare_with_turn(Mode::ToolEcho, true);
+    owned_by_alice(&state);
+    let operations = state.app_control().approved_operations();
+    let caller = json!({"kind":"agent","id":agent.id(),"operation_id":"send"});
+    let target = json!({"kind":"agent","agentId":"other"});
+    let _held = operations
+        .recipient(
+            "send",
+            "create_subscription_for_others",
+            &json!({"target":target}),
+        )
+        .unwrap();
+    let peer = json!({"kind":"agent","id":agent.id(),"operation_id":"reading"});
+    let error = recipient_actor(&state, &[caller.clone(), peer], &target)
+        .await
+        .unwrap_err();
+    assert_eq!(error.retryable, Some(true));
+    assert!(error.message.contains("one at a time"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_notifications_to_an_agent_require_owner_words() {
+    crate::test_support::isolated_env_test!();
+    check_notification(json!({"kind":"agent","agentId":"other"})).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_notifications_to_a_workflow_require_owner_words() {
+    crate::test_support::isolated_env_test!();
+    check_notification(json!({"kind":"workflow","sessionId":"garden","publicationRef":"check"}))
+        .await;
+}
+
+async fn check_notification(target: Value) {
+    use crate::runtime::{app_event_routing_broker::recipient_actor, state::Acting};
+    let ViewFixture {
+        state,
+        agent,
+        _cleanup,
+        ..
+    } = prepare_with_turn(Mode::ToolEcho, true);
+    owned_by_alice(&state);
+    let operations = state.app_control().approved_operations();
+    let caller = json!({"kind":"agent","id":agent.id(),"operation_id":"send"});
+    let one = std::slice::from_ref(&caller);
+    let _held = operations
+        .recipient(
+            "send",
+            "update_subscription_for_others",
+            &json!({"target":target}),
+        )
+        .unwrap();
+    assert_eq!(
+        recipient_actor(&state, one, &target).await.unwrap(),
+        Acting::Approved(agent.id().into())
+    );
+    a_guest_writes(&state, &agent);
+    let own = json!({"kind":"agent","agentId":agent.id()});
+    assert_eq!(
+        recipient_actor(&state, one, &own).await.unwrap(),
+        Acting::Agent(agent.id().into())
+    );
+    let err = recipient_actor(&state, one, &target).await.unwrap_err();
+    assert_eq!(err.message, REFUSAL);
+    assert_eq!(err.retryable, Some(false));
+    let _yes = operations.approve("send");
+    assert_eq!(
+        recipient_actor(&state, one, &target).await.unwrap(),
+        Acting::Approved(agent.id().into())
+    );
+}

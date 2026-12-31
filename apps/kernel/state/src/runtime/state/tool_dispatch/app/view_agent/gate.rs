@@ -310,11 +310,8 @@ impl KernelRuntimeState {
     ) -> Result<(), ViewError> {
         let waits =
             crate::runtime::action_facts::waits_while_locked(&context.facts.action_facts(name));
-        if !(waits || self.input_names_an_agent(input)) {
-            return Ok(());
-        }
         tokio::select! {
-            held = self.hold_until_unlocked(agent.session_id(), agent.id()) => held
+            held = self.hold_app_action_until_unlocked(agent.session_id(), agent.id(), name, input, waits) => held
                 .map_err(|error| failure("phone_locked", error.to_string())),
             never = self.keep_bound_view_leased(context) => match never {},
         }

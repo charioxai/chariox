@@ -55,12 +55,16 @@ impl Drop for RecipientCall {
     }
 }
 
+pub(crate) fn schedules_for_others(action: &str) -> bool {
+    matches!(
+        action,
+        "create_subscription_for_others" | "update_subscription_for_others"
+    )
+}
+
 impl ApprovedOperations {
     pub fn recipient(&self, operation: &str, action: &str, input: &Value) -> Option<RecipientCall> {
-        if !matches!(
-            action,
-            "create_subscription_for_others" | "update_subscription_for_others"
-        ) {
+        if !schedules_for_others(action) {
             return None;
         }
         let recipient = Recipient::parse(input.get("target")?)?;

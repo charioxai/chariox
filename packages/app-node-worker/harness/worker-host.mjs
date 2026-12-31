@@ -991,6 +991,7 @@ function mapTarget(t) {
     event: String(t.event),
     kind: String(t.kind),
     agentId: t.agentId == null ? null : String(t.agentId),
+    ...(t.agentLabel ? { agentLabel: String(t.agentLabel) } : {}),
     state: String(t.state),
   };
 }

@@ -2,7 +2,7 @@ import type { AppError } from './index.js';
 export interface RouteSpec { routeId: string; event: string; repository: string; sourceEventType: string; sourceEventVersion: number }
 export interface Route extends RouteSpec { active: boolean; pending: bigint; delivered: bigint; failed: bigint; expired: bigint }
 export interface ConnectionState { generatorId: string; connectionId: string | null; status: string; maxRoutes: number; routes: number }
-export interface Target { automationId: string; event: string; kind: 'agent' | 'workflow'; agentId: string | null; state: string }
+export interface Target { automationId: string; event: string; kind: 'agent' | 'workflow'; agentId: string | null; agentLabel?: string; state: string }
 export interface FilterRuleSpec { ruleId: string; repository: string; sourceEvent: string; sourceEventVersion: number; targetEvent: string; filter: string; enabled: boolean; attestationRef: string | null }
 export interface FilterRule { ruleId: string; routeId: string; sourceEvent: string; targetEvent: string; enabled: boolean }
 type ImportPromise<T> = Promise<T>;

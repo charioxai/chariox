@@ -54,11 +54,13 @@ export interface AppKnownAgent {
   readonly id?: string
   readonly machineId?: string
   readonly includeWorkflows?: boolean
+  readonly anchor?: Readonly<{ left: number; right: number; top: number; bottom: number }>
 }
 
 function knownAgent(input: unknown): AppKnownAgent | undefined {
   const { id, machineId, includeWorkflows } = (input ?? {}) as Record<string, unknown>
-  const options = includeWorkflows === true ? { includeWorkflows: true } : undefined
+  const anchor = (input as AppKnownAgent | undefined)?.anchor
+  const options = includeWorkflows === true ? { includeWorkflows: true, ...(anchor ? { anchor } : {}) } : undefined
   if (typeof id !== "string" || !id) return options
   return { ...options, id, ...(typeof machineId === "string" && machineId ? { machineId } : {}) }
 }
