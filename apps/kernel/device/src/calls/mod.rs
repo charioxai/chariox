@@ -1325,6 +1325,37 @@ impl CallService {
         self.emergency_dial_number(number).is_some()
     }
 
+    /// Resolves the SIM's home country strictly from `sim_home_mcc`, else an unambiguous `+`
+    /// calling code in the modem's own numbers (never from the visited foreign network).
+    pub async fn sim_home_country(&self) -> Option<dial_country::CountryDialRule> {
+        let modem = match self
+            .backend
+            .list_modems()
+            .await
+            .ok()
+            .and_then(|mut modems| {
+                modems
+                    .iter()
+                    .position(|modem| modem.voice_capable)
+                    .map(|idx| modems.remove(idx))
+                    .or_else(|| modems.into_iter().next())
+            }) {
+            Some(modem) => Some(modem),
+            None => self.lock().modem.clone(),
+        }?;
+        let sim_home_mcc = if modem.sim_home_mcc.is_some() {
+            modem.sim_home_mcc.clone()
+        } else if let Some(sim_id) = modem.sim_id.as_deref() {
+            self.backend.read_sim_home_mcc(sim_id).await.ok().flatten()
+        } else {
+            None
+        };
+        if let Some(mcc) = sim_home_mcc.as_deref().and_then(dial_country::extract_mcc) {
+            return dial_country::country_for_mcc(mcc);
+        }
+        dial_country::country_from_own_numbers(&modem.own_numbers)
+    }
+
     async fn dial(
         &self,
         modem_id: &str,

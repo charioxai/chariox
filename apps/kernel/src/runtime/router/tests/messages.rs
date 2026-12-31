@@ -3554,3 +3554,144 @@ fn row_2759_ambiguous_and_near_contact_return_ordinary_button_choice_while_fault
     );
     assert!(rig.backend.sent_messages().is_empty());
 }
+
+#[test]
+fn row2759_contact_saved_without_country_code_qualifies_with_sim_home_country_and_guards_unknown_paid_emergency(
+) {
+    let rig = SendPreviewRig::new_local();
+    assert_eq!(rig.agent_texts(), AgentSwitch::Allow);
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    modem.simulate_network_context(Vec::new(), Some("24405"), Some("24405"), Some("home"));
+
+    rig.harness
+        .runtime_state()
+        .change_person_contacts(|_| {
+            Ok(vec![
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "pekka-nat".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Pekka National Test".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "040 1234567".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "sanna-00".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Sanna Intl Test".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "00358 40 7654321".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "paid-nat".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Helpline Paid Test".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "0600 555 010".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "emg-112".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Emergency Desk Test".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "112".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+            ])
+        })
+        .unwrap();
+
+    // 1. "040 1234567" with a Finnish SIM (244) is sent once to +358401234567.
+    let sent = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Pekka National Test", "body": "Hei Pekka" }),
+        )
+        .expect("national contact number with Finnish SIM must send");
+    assert_eq!(sent.payload["kind"], "sent", "got {:?}", sent.payload);
+    assert_eq!(sent.payload["message"]["peer"], "+358401234567");
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+    assert_eq!(rig.backend.sent_messages()[0].1, "+358401234567");
+
+    // 1b. "00358 40 7654321" converts 00 -> + and sends once to +358407654321.
+    let sent_00 = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Sanna Intl Test", "body": "Hei Sanna" }),
+        )
+        .expect("00-prefixed contact number must convert to + and send");
+    assert_eq!(sent_00.payload["kind"], "sent", "got {:?}", sent_00.payload);
+    assert_eq!(sent_00.payload["message"]["peer"], "+358407654321");
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+
+    // 2. National paid number ("0600 555 010" -> +358600555010) raises the approval card and sends nothing.
+    let paid = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Helpline Paid Test", "body": "Question" }),
+        )
+        .expect("national paid number must return approval_requested card");
+    assert_eq!(
+        paid.payload["kind"], "approval_requested",
+        "paid national contact must require approval card: {:?}",
+        paid.payload
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+
+    // 3. 112 stays refused as emergency.
+    let emg_err = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Emergency Desk Test", "body": "Test" }),
+        )
+        .expect_err("112 contact must stay refused");
+    assert!(
+        emg_err.to_string().contains("emergency")
+            && emg_err.to_string().contains("Nothing was sent"),
+        "{emg_err}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+
+    // 4. Home country unknown: ordinary answer (ok=true, sent=false) naming the person and saved
+    //    number and asking for a new try with the full number; nothing is sent.
+    modem.simulate_network_context(Vec::new(), None, None, None);
+    let unknown = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "Pekka National Test", "body": "Hei again" }),
+        )
+        .expect("unknown home country must return ordinary non-error answer");
+    assert!(unknown.ok);
+    assert_eq!(unknown.payload["sent"], false);
+    assert_eq!(
+        unknown.payload["code"],
+        "messages_contact_needs_country_code"
+    );
+    let status = unknown.payload["status"].as_str().unwrap_or("");
+    assert!(
+        status.contains("Pekka National Test")
+            && status.contains("040 1234567")
+            && status.contains("Nothing was sent")
+            && status.contains("full number"),
+        "unexpected unknown-country status: {status}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+}

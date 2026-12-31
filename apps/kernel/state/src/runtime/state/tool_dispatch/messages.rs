@@ -157,7 +157,9 @@ impl KernelRuntimeState {
             }) if name == MESSAGES_SEND
                 && matches!(
                     code.as_str(),
-                    "messages_contact_unclear" | "messages_contact_not_found"
+                    "messages_contact_unclear"
+                        | "messages_contact_not_found"
+                        | "messages_contact_needs_country_code"
                 ) =>
             {
                 self.authorize_current_external_response()?;

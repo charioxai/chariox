@@ -325,7 +325,7 @@ pub fn has_contact_saved_without_country_code(
 
 /// Formats a normalized plain-digit national number into `+<cc><nsn>` for `home`, or returns `None`
 /// when the digits do not fit `home`'s numbering plan (so the caller dials the number as saved).
-fn format_with_home_country(digits: &str, home: CountryDialRule) -> Option<String> {
+pub fn format_with_home_country(digits: &str, home: CountryDialRule) -> Option<String> {
     let cc = home.calling_code;
     let in_nsn_range = |s: &str| (home.min_nsn_len..=home.max_nsn_len).contains(&s.len());
 

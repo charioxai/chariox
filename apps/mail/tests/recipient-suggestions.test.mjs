@@ -553,8 +553,8 @@ test('mail_draft refuses ambiguous multi-email, duplicate-name, and cc/bcc names
   assert.match(alRes.message, /Nothing was drafted/);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 1);
 
-  // 6. Non-exact whole-token match in a capped (>50) book must return RECIPIENT_NEAR_MATCH instead
-  //    of silently auto-drafting when a sibling past the 50-contact scan cap could be missed.
+  // 6. Whole-token first-name match in a 50+ contact book auto-drafts when the first search
+  //    covers the whole book (fewer than its 20-result cap) and finds one unique person.
   const largeBook = Array.from({ length: 50 }, (_, idx) => ({
     name: `Filler Contact ${idx + 1}`,
     emails: [{ address: `filler${idx + 1}@example.test` }],
@@ -576,11 +576,39 @@ test('mail_draft refuses ambiguous multi-email, duplicate-name, and cc/bcc names
     subject: 'Hello',
     textBody: 'Quick note.',
   });
-  assert.equal(aliceRes.drafted, false);
-  assert.equal(aliceRes.code, 'RECIPIENT_NEAR_MATCH');
-  assert.match(aliceRes.message, /Alice Jones/);
-  assert.match(aliceRes.message, /Nothing was drafted/);
-  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 1);
+  assert.deepEqual(aliceRes.sendSnapshot.to, ['alice.jones@example.test']);
+  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 2);
+
+  // 6b. When direct search hits its 20-result limit (so another matching person could be truncated),
+  //     a non-exact whole-token match still asks via RECIPIENT_NEAR_MATCH rather than auto-drafting.
+  const cappedSearchActions = new MailActions({
+    db,
+    log: { write() {} },
+    contacts: {
+      search: async (query) => {
+        if (!query) return largeBook;
+        return [
+          { name: 'Alice Jones', emails: [{ address: 'alice.jones@example.test' }], otherNames: [] },
+          ...Array.from({ length: 19 }, (_, idx) => ({
+            name: `No-Email Alice ${idx + 1}`,
+            emails: [],
+            otherNames: [],
+          })),
+        ];
+      },
+    },
+  });
+  const cappedAlice = await cappedSearchActions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Alice'],
+    subject: 'Hello',
+    textBody: 'Quick note.',
+  });
+  assert.equal(cappedAlice.drafted, false);
+  assert.equal(cappedAlice.code, 'RECIPIENT_NEAR_MATCH');
+  assert.match(cappedAlice.message, /Alice Jones/);
+  assert.match(cappedAlice.message, /Nothing was drafted/);
+  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 2);
 });
 
 test('M2755: second request after near match (cancel, changed name, existing draftId version fence, and 50+ contact cap)', async (t) => {
@@ -698,8 +726,8 @@ test('M2755: second request after near match (cancel, changed name, existing dra
     'stale v1 snapshot for Aino must be refused after draft recipient changed to Veikko',
   );
 
-  // M3a (Second request in a 50-entry capped book): after Alice -> RECIPIENT_NEAR_MATCH,
-  // changed single-token Bob also returns RECIPIENT_NEAR_MATCH, then exact Bob Smith drafts only to Bob.
+  // M3a (50-entry book with unique first names): single-token Alice and Bob each match one person
+  // under the 20-result direct search limit and draft directly, matching Texts and Calls.
   const largeBook = [
     { name: 'Alice Jones', emails: [{ address: 'alice.jones@example.test' }], otherNames: [] },
     { name: 'Bob Smith', emails: [{ address: 'bob.smith@example.test' }], otherNames: [] },
@@ -727,20 +755,15 @@ test('M2755: second request after near match (cancel, changed name, existing dra
     subject: 'Hello',
     textBody: 'Note 1.',
   });
-  assert.equal(m3Alice.drafted, false);
-  assert.equal(m3Alice.code, 'RECIPIENT_NEAR_MATCH');
-  assert.match(m3Alice.message, /Alice Jones/);
+  assert.deepEqual(m3Alice.sendSnapshot.to, ['alice.jones@example.test']);
   const m3Bob = await largeBookActions.mailDraft({
     accountId: 'acc-1',
     to: ['Bob'],
     subject: 'Hello',
     textBody: 'Note 2.',
   });
-  assert.equal(m3Bob.drafted, false);
-  assert.equal(m3Bob.code, 'RECIPIENT_NEAR_MATCH');
-  assert.match(m3Bob.message, /Bob Smith/);
-  assert.doesNotMatch(m3Bob.message, /Alice Jones/);
-  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, draftsBeforeM3);
+  assert.deepEqual(m3Bob.sendSnapshot.to, ['bob.smith@example.test']);
+  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, draftsBeforeM3 + 2);
 
   const bobExact = await largeBookActions.mailDraft({
     accountId: 'acc-1',
@@ -749,7 +772,7 @@ test('M2755: second request after near match (cancel, changed name, existing dra
     textBody: 'Note 2.',
   });
   assert.deepEqual(bobExact.sendSnapshot.to, ['bob.smith@example.test']);
-  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, draftsBeforeM3 + 1);
+  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, draftsBeforeM3 + 3);
 
   // M3b (52-entry book with punctuation-variant duplicate across #10 and #52):
   // Direct search finds #52 ("Aino Korhonen"), and merging the book catches #10 ("Aino, Korhonen")

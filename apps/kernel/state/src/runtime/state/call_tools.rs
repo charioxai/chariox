@@ -816,31 +816,74 @@ impl KernelRuntimeState {
             },
         )
         .await
+        .map(|(number, _)| number)
     }
 
     /// The number an agent's text message goes to when the person gave a contact name instead of an E.164 number.
     /// Requires an exact (or accent-folded) match for automatic sending; a single non-exact near match refuses
     /// with the nearest saved contact name and "Nothing was sent." so SMS never silently texts the wrong person.
+    /// Qualifies a single saved national number (>= 7 digits) with the SIM's home country and converts `00...`
+    /// to `+...`; leaves numbers under 7 digits as saved; when the home country is unknown, returns a clear
+    /// non-fatal choice answer naming the contact and saved number.
     pub(crate) async fn number_to_text(&self, said: &str) -> Result<String, DaemonError> {
-        self.resolve_contact_phone(
-            said,
-            ContactPhonePolicy {
+        let (saved, contact_name) = self
+            .resolve_contact_phone(
+                said,
+                ContactPhonePolicy {
+                    operation: "messages",
+                    code_prefix: "messages",
+                    nothing_done: "Nothing was sent.",
+                    retry_verb: "text again",
+                    allow_single_near_auto: false,
+                    ask_with_buttons: true,
+                },
+            )
+            .await?;
+        let Some(person_name) = contact_name else {
+            return Ok(saved);
+        };
+        let normalized = crate::calls::emergency::normalize_dial_number(&saved)
+            .unwrap_or_else(|_| saved.trim().to_owned());
+        if normalized.starts_with('+')
+            || normalized.len() < 7
+            || self.is_emergency_call_number(&normalized)
+        {
+            return Ok(normalized);
+        }
+        if let Some(rest) = normalized.strip_prefix("00") {
+            if !rest.is_empty()
+                && !rest.starts_with('0')
+                && rest.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Ok(format!("+{rest}"));
+            }
+        }
+        if normalized.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(home) = self.calls().sim_home_country().await {
+                if let Some(full) =
+                    crate::calls::dial_country::format_with_home_country(&normalized, home)
+                {
+                    return Ok(full);
+                }
+            }
+            return Err(DaemonError::RelayTransport {
                 operation: "messages",
-                code_prefix: "messages",
-                nothing_done: "Nothing was sent.",
-                retry_verb: "text again",
-                allow_single_near_auto: false,
-                ask_with_buttons: true,
-            },
-        )
-        .await
+                code: "messages_contact_needs_country_code".to_string(),
+                message: format!(
+                    "Found {person_name} ({}) in contacts, but the phone's home country code is unknown. Nothing was sent. Ask the person for the full number with country code, then text again with that full number.",
+                    saved.trim()
+                ),
+                retryable: false,
+            });
+        }
+        Ok(saved)
     }
 
     async fn resolve_contact_phone(
         &self,
         said: &str,
         policy: ContactPhonePolicy,
-    ) -> Result<String, DaemonError> {
+    ) -> Result<(String, Option<String>), DaemonError> {
         let ContactPhonePolicy {
             operation,
             code_prefix,
@@ -850,7 +893,7 @@ impl KernelRuntimeState {
             ask_with_buttons,
         } = policy;
         if crate::calls::emergency::normalize_dial_number(said).is_ok() {
-            return Ok(said.to_owned());
+            return Ok((said.to_owned(), None));
         }
         let refuse_phone = |code: String, message: String| DaemonError::RelayTransport {
             operation,
@@ -887,7 +930,9 @@ impl KernelRuntimeState {
                     && distinct_contacts.len() == 1
                     && near.len() == 1
                 {
-                    return Ok(near.remove(0).number);
+                    let matched = near.remove(0);
+                    let name = matched.exact_name().to_owned();
+                    return Ok((matched.number, Some(name)));
                 }
                 let (code, message) = if distinct_contacts.len() == 1 && near.len() == 1 {
                     let call_with = if contacts.as_deref().is_some_and(|c| {
@@ -942,7 +987,11 @@ impl KernelRuntimeState {
                 };
                 Err(refuse_phone(code, message))
             }
-            1 => Ok(found.remove(0).number),
+            1 => {
+                let matched = found.remove(0);
+                let name = matched.exact_name().to_owned();
+                Ok((matched.number, Some(name)))
+            }
             _ => {
                 let ask = if ask_with_buttons {
                     "Ask with clickable choices (only the numbers, using your question tool; plain text only if no buttons exist)"

@@ -917,7 +917,8 @@ export class MailActions {
       return { ok: false, outcome: recipientNotFoundOutcome(said) };
     }
 
-    const people = await this.#searchContactsStrict(query, 20);
+    const DIRECT_SEARCH_LIMIT = 20;
+    const people = await this.#searchContactsStrict(query, DIRECT_SEARCH_LIMIT);
     const withEmail = (list) =>
       (list ?? [])
         .map((p) => ({
@@ -985,7 +986,7 @@ export class MailActions {
       if (near.length > 1) {
         return { ok: false, outcome: recipientAmbiguousOutcome(said, near) };
       }
-      if (isWholeTokenMatch && all.length < BOOK_SCAN_LIMIT) {
+      if (isWholeTokenMatch && people.length < DIRECT_SEARCH_LIMIT) {
         return formatSingleContactEmail(said, hit);
       }
       return { ok: false, outcome: recipientNearMatchOutcome(said, hit) };
