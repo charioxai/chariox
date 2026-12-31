@@ -157,6 +157,9 @@ const WHEEL_REFRESH_MS = 1000;
 const WHEEL_RECHECK_MS = 2000;
 // Row 1106: cap subtree wheel listener targets resolved per document so a pathological page with hundreds of listeners stays bounded.
 const MAX_WHEEL_TARGETS = 64;
+// Row 3277: demote a non-passive wheel listener target after consecutive un-prevented wheel events so non-canceling observers keep local 60fps scroll.
+const WHEEL_DEMOTE_THRESHOLD = 2;
+const createWheelProbe = () => ({ pagePrevented: false, pageDemoted: false, pageUnprevented: 0, activeNodes: new Set(), passiveNodes: new Set(), unpreventedCounts: new Map() });
 const isActiveWheelListener = listener => (listener.type === 'wheel' || listener.type === 'mousewheel') && !listener.passive;
 const sameIdSet = (a, b) => a.size === b.size && [...a].every(id => b.has(id));
 // Y3-C1a + Row 1106: detect non-passive wheel/mousewheel listeners across the main world's global and document tree.
@@ -1309,7 +1312,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, inkStills: new Set(), dormantInkStills: new Set(), fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, inkStills: new Set(), dormantInkStills: new Set(), fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set(), wheelProbe: createWheelProbe() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -1841,7 +1844,7 @@ export class Mirror2 {
       // Observer copy numbers start at a random value in each document.
       stream.snapshotCopy = undefined;
       stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
-      stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
+      stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set(); stream.wheelProbe = createWheelProbe();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false; stream.inkStills = new Set(); stream.dormantInkStills = new Set(); stream.videoReadyGen = 0; stream.videoStills = new Set(); stream.unreadableStills = new Map();
       stream.deferredFrames?.clear(); stream.scrollDirY = 0; stream.scrollDirX = 0; stream.lastScrollPos = null; stream.lastElementScrollPos?.clear(); stream.scrollRebalancePending = false;
@@ -2348,7 +2351,7 @@ export class Mirror2 {
     const ownRootScroll = !reset && stream.ownScrolls.get(null) === JSON.stringify(rawScroll);
     const rootScrollMovedFromOwn = !reset && stream.ownScrolls.has(null) && !ownRootScroll;
     const headerScroll = ownRootScroll && stream.ownRootTarget ? stream.ownRootTarget : rawScroll;
-    const header = { snapshot_complete: source?.snapshot_complete === true, ...(stream.viewportFirst ? { snapshot_viewport_complete: source?.snapshot_viewport_complete === true } : {}), font_failures: source?.font_failures ?? [], scroll: headerScroll, focused: source?.focused ?? null, focus_visible: source?.focus_visible === true, selection: source?.selection ?? null, fragment: source?.fragment ?? null, page_wheel: stream.pageWheel === true, media_playing: this.mediaPlaying(stream, source), ...(stream.layoutDelta ? { css_width: size.width, css_height: size.height } : {}) }, sent = Object.fromEntries(Object.entries(header).map(([name, value]) => [name, JSON.stringify(value)]));
+    const header = { snapshot_complete: source?.snapshot_complete === true, ...(stream.viewportFirst ? { snapshot_viewport_complete: source?.snapshot_viewport_complete === true } : {}), font_failures: source?.font_failures ?? [], scroll: headerScroll, focused: source?.focused ?? null, focus_visible: source?.focus_visible === true, selection: source?.selection ?? null, fragment: source?.fragment ?? null, page_wheel: this.effectivePageWheel(stream), media_playing: this.mediaPlaying(stream, source), ...(stream.layoutDelta ? { css_width: size.width, css_height: size.height } : {}) }, sent = Object.fromEntries(Object.entries(header).map(([name, value]) => [name, JSON.stringify(value)]));
     const packetUrl = mirrorPacketUrl((typeof world?.frame?.url === 'string' && world.frame.url) || tab.url);
     const packet = reset ? { wire: 2, subscription_id: command.subscription_id, tab_id: tab.tab_id, generation: command.generation, document_id: tab.document_id,
       ...(packetUrl ? { url: packetUrl } : {}),
@@ -2499,6 +2502,86 @@ export class Mirror2 {
       || now - (stream.movedAt ?? 0) < QUIET_MS
       || now - (stream.scrollInputAt ?? 0) < QUIET_MS;
   }
+  wheelProbeOf(stream) { return stream.wheelProbe ??= createWheelProbe(); }
+  effectivePageWheel(stream) { return stream.pageWheel === true && !stream.wheelProbe?.pageDemoted; }
+  effectiveWheelNodes(stream) {
+    if (this.effectivePageWheel(stream)) return new Set();
+    const passive = stream.wheelProbe?.passiveNodes;
+    if (!passive?.size) return stream.wheelNodes ?? new Set();
+    const out = new Set();
+    for (const id of stream.wheelNodes ?? []) if (!passive.has(id)) out.add(id);
+    return out;
+  }
+  rearmWheelProbe(stream) {
+    const probe = stream.wheelProbe;
+    if (!probe) return false;
+    const hadDemoted = probe.pageDemoted || probe.passiveNodes.size > 0;
+    probe.pageDemoted = false;
+    probe.pageUnprevented = 0;
+    probe.passiveNodes.clear();
+    probe.unpreventedCounts.clear();
+    return hadDemoted;
+  }
+  updateWheelTargets(stream, next) {
+    const probe = this.wheelProbeOf(stream);
+    const prevEffPage = this.effectivePageWheel(stream);
+    const prevEffNodes = new Set(this.effectiveWheelNodes(stream));
+    if (next.page !== (stream.pageWheel === true)) {
+      probe.pagePrevented = false;
+      probe.pageDemoted = false;
+      probe.pageUnprevented = 0;
+    }
+    for (const id of [...probe.activeNodes]) if (!next.nodes.has(id)) probe.activeNodes.delete(id);
+    for (const id of [...probe.passiveNodes]) if (!next.nodes.has(id)) probe.passiveNodes.delete(id);
+    for (const id of [...probe.unpreventedCounts.keys()]) if (!next.nodes.has(id)) probe.unpreventedCounts.delete(id);
+    stream.pageWheel = next.page;
+    stream.wheelNodes = next.nodes;
+    return this.effectivePageWheel(stream) !== prevEffPage || !sameIdSet(this.effectiveWheelNodes(stream), prevEffNodes);
+  }
+  recordWheelOutcomes(stream, outcomes) {
+    if (!Array.isArray(outcomes) || !outcomes.length) return;
+    const hasPage = stream.pageWheel === true;
+    const nodes = stream.wheelNodes;
+    if (!hasPage && !nodes?.size) return;
+    const probe = this.wheelProbeOf(stream);
+    for (const outcome of outcomes) {
+      if (!outcome || typeof outcome.prevented !== 'boolean') continue;
+      const ids = Array.isArray(outcome.ids) ? outcome.ids : [];
+      if (outcome.prevented) {
+        let matchedInner = null;
+        if (nodes?.size) {
+          for (const id of ids) {
+            if (nodes.has(id)) { matchedInner = id; break; }
+          }
+        }
+        if (matchedInner) {
+          probe.activeNodes.add(matchedInner);
+          probe.passiveNodes.delete(matchedInner);
+          probe.unpreventedCounts.delete(matchedInner);
+        }
+        if (hasPage && !matchedInner) {
+          probe.pagePrevented = true;
+          probe.pageDemoted = false;
+          probe.pageUnprevented = 0;
+        }
+      } else {
+        if (hasPage && !probe.pagePrevented && !probe.pageDemoted) {
+          probe.pageUnprevented += 1;
+          if (probe.pageUnprevented >= WHEEL_DEMOTE_THRESHOLD) probe.pageDemoted = true;
+        }
+        if (nodes?.size) {
+          const seen = new Set();
+          for (const id of ids) {
+            if (!nodes.has(id) || seen.has(id) || probe.activeNodes.has(id) || probe.passiveNodes.has(id)) continue;
+            seen.add(id);
+            const count = (probe.unpreventedCounts.get(id) ?? 0) + 1;
+            probe.unpreventedCounts.set(id, count);
+            if (count >= WHEEL_DEMOTE_THRESHOLD) probe.passiveNodes.add(id);
+          }
+        }
+      }
+    }
+  }
   // The viewer's own scroll position coming back is not news to that viewer.
   // Y3-C1a: whether the page takes the wheel is asked on a snapshot, after the page's script changed its DOM (a library sets
   // itself up) at most once a second, and otherwise every WHEEL_RECHECK_MS (a listener added or removed by a timer).
@@ -2508,28 +2591,28 @@ export class Mirror2 {
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
     // A busy renderer that does not answer keeps the last answer.
     const next = await pageWheelTargets(world).catch(() => null);
-    if (next) { stream.pageWheel = next.page; stream.wheelNodes = next.nodes; }
+    if (next) this.updateWheelTargets(stream, next);
   }
   // Off the critical path, so DOMDebugger.getEventListeners stalls neither clicks and keys nor a first copy.
   // A new copy (`reset`) numbers its nodes again: the last answer's nodes no longer hold.
   askWheelBackground(stream, world, reset = false) {
     const since = Date.now() - (stream.wheelAt ?? 0);
-    if (reset) stream.wheelNodes = new Set();
+    if (reset) {
+      stream.wheelNodes = new Set();
+      const probe = this.wheelProbeOf(stream);
+      probe.activeNodes.clear(); probe.passiveNodes.clear(); probe.unpreventedCounts.clear();
+    }
     else if (stream.wheelPending || this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
-    const prevPage = stream.pageWheel === true;
-    const prevNodes = stream.wheelNodes ?? new Set();
     const asked = stream.wheelPending = pageWheelTargets(world).then(next => {
       if (stream.world !== world || stream.wheelPending !== asked) return;
-      stream.pageWheel = next.page;
-      stream.wheelNodes = next.nodes;
-      if (next.page !== prevPage || !sameIdSet(next.nodes, prevNodes)) this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
+      if (this.updateWheelTargets(stream, next)) this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
     }, () => {}).finally(() => { if (stream.wheelPending === asked) stream.wheelPending = null; });
   }
   wheelNodeOpsDue(stream) {
     const eligible = stream.wheelEligible ?? new Set();
     const sent = stream.sentWheelNodes ?? new Set();
-    const desired = stream.pageWheel === true ? null : stream.wheelNodes;
+    const desired = this.effectivePageWheel(stream) ? null : this.effectiveWheelNodes(stream);
     if (desired) for (const id of desired) if (eligible.has(id) && !sent.has(id)) return true;
     for (const id of sent) if (!desired?.has(id)) return true;
     return false;
@@ -2538,7 +2621,7 @@ export class Mirror2 {
   applyWheelAttrs(stream, reset, nodes, ops) {
     const eligible = reset ? (stream.wheelEligible = new Set()) : (stream.wheelEligible ??= new Set());
     const sent = reset ? (stream.sentWheelNodes = new Set()) : (stream.sentWheelNodes ??= new Set());
-    const desired = stream.pageWheel === true ? new Set() : (stream.wheelNodes ?? new Set());
+    const desired = this.effectivePageWheel(stream) ? new Set() : this.effectiveWheelNodes(stream);
     const trackRecords = records => {
       if (!records) return;
       for (const record of records) {
@@ -2593,7 +2676,7 @@ export class Mirror2 {
     const ownRoot = stream.ownScrolls.get(null) === rawKey;
     if (stream.ownScrolls.has(null) && !ownRoot) return false;
     const scroll = ownRoot ? stream.sentScroll : source.scroll;
-    return !source.ops?.length && !source.sheets?.length && !this.wheelNodeOpsDue(stream) && JSON.stringify(source.snapshot_complete === true) === stream.header?.snapshot_complete && (!stream.viewportFirst || JSON.stringify(source.snapshot_viewport_complete === true) === stream.header?.snapshot_viewport_complete) && JSON.stringify(source.font_failures ?? []) === stream.header?.font_failures && JSON.stringify(scroll) === stream.header?.scroll && JSON.stringify(source.focused) === stream.header.focused && JSON.stringify(source.focus_visible === true) === stream.header.focus_visible && JSON.stringify(source.selection) === stream.header.selection && JSON.stringify(source.fragment ?? null) === stream.header.fragment && JSON.stringify(stream.pageWheel === true) === stream.header.page_wheel && JSON.stringify(this.mediaPlaying(stream, source)) === stream.header.media_playing;
+    return !source.ops?.length && !source.sheets?.length && !this.wheelNodeOpsDue(stream) && JSON.stringify(source.snapshot_complete === true) === stream.header?.snapshot_complete && (!stream.viewportFirst || JSON.stringify(source.snapshot_viewport_complete === true) === stream.header?.snapshot_viewport_complete) && JSON.stringify(source.font_failures ?? []) === stream.header?.font_failures && JSON.stringify(scroll) === stream.header?.scroll && JSON.stringify(source.focused) === stream.header.focused && JSON.stringify(source.focus_visible === true) === stream.header.focus_visible && JSON.stringify(source.selection) === stream.header.selection && JSON.stringify(source.fragment ?? null) === stream.header.fragment && JSON.stringify(this.effectivePageWheel(stream)) === stream.header.page_wheel && JSON.stringify(this.mediaPlaying(stream, source)) === stream.header.media_playing;
   }
   // A document that keeps streaming never has an empty credit: its font bytes, which fence the viewer's handover, travel with the DOM chunks.
   fontsDue(stream) { if (stream.fontRequirements !== true) return false; for (const entry of stream.resources.values()) if (entry.kind === 'font' && !entry.sent) return true; return false; }
@@ -2730,7 +2813,7 @@ export class Mirror2 {
   // Short burst hold so user click/key echoes never queue behind background continuation or image backfill.
   inputBurst(stream) { return Date.now() - (stream.inputAt ?? 0) < 250; }
   refinePending(stream) { for (const entry of stream.resources.values()) if (entry.previewed && !entry.sent) return true; return false; }
-  merge(a, b) { const lossy = [...(a.lossy_roots ?? []), ...(b.lossy_roots ?? [])]; const videoReadyGen = Math.max(Number.isInteger(a.video_ready_gen) ? a.video_ready_gen : 0, Number.isInteger(b.video_ready_gen) ? b.video_ready_gen : 0); return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(lossy.length ? { lossy_roots: [...new Map(lossy).entries()] } : {}), ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}), ...(videoReadyGen > 0 ? { video_ready_gen: videoReadyGen } : {}) }; }
+  merge(a, b) { const lossy = [...(a.lossy_roots ?? []), ...(b.lossy_roots ?? [])]; const videoReadyGen = Math.max(Number.isInteger(a.video_ready_gen) ? a.video_ready_gen : 0, Number.isInteger(b.video_ready_gen) ? b.video_ready_gen : 0); const wheelOutcomes = [...(a.wheel_outcomes ?? []), ...(b.wheel_outcomes ?? [])]; return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(lossy.length ? { lossy_roots: [...new Map(lossy).entries()] } : {}), ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}), ...(videoReadyGen > 0 ? { video_ready_gen: videoReadyGen } : {}), ...(wheelOutcomes.length ? { wheel_outcomes: wheelOutcomes } : {}) }; }
   // Unattached foreign frames are opaque regions (masked captures only).
   opaque(records, ids) {
     for (const record of records) if (record.foreign) { delete record.foreign; if (ids.includes(record.id)) { record.kind = 'tile'; record.reason = 'cross_origin_frame'; } }
@@ -2740,6 +2823,7 @@ export class Mirror2 {
   register(stream, source) {
     for (const descriptor of source?.resources ?? []) if (!stream.resources.has(descriptor.key)) stream.resources.set(descriptor.key, { ...descriptor, state: 'new', tries: 0, sent: false });
     if (opsMayNeedFontGlyphs(source?.ops)) stream.fontsDirty = true;
+    if (source?.wheel_outcomes?.length) this.recordWheelOutcomes(stream, source.wheel_outcomes);
   }
   // A font sent as a subset follows the document: once the page shows a character the subset lacks, the face is cut again
   // and sent again under its key (the viewer styles the new bytes in place). Checked after DOM changes, at most once per
@@ -3770,7 +3854,10 @@ export class Mirror2 {
     const inputNow = Date.now();
     // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
     // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
-    if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = inputNow;
+    if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) {
+      stream.inputAt = inputNow;
+      if (this.rearmWheelProbe(stream) && stream.world) this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {});
+    }
     else if (action.kind === 'scroll' || action.kind === 'scroll_to') stream.scrollInputAt = inputNow;
     // Scroll inputs use scrollTilesPending (SETTLE_MS) instead of 24 ms inputTilesDue so wheel
     // glides over pages with unbacked <video>/<canvas> tiles do not flood PNG stills mid-scroll;

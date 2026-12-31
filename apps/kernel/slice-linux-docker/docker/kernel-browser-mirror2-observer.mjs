@@ -1150,7 +1150,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
+    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; wheelOutcomes = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -1203,6 +1203,25 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             wake();
           };
           root.defaultView?.addEventListener('scroll', event => recordScrollTarget(event.target), { capture: true, passive: true, signal: listening.signal });
+          if (root === document && window === window.top) {
+            // Row 3277: observe whether forwarded wheel events are actually prevented after all main-world listeners run.
+            root.defaultView?.addEventListener('wheel', event => {
+              if (event.ctrlKey) return;
+              const ids = [];
+              const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+              for (const node of path) {
+                if (node?.nodeType !== 1) continue;
+                const id = mirrored(node);
+                if (id) ids.push(id);
+              }
+              queueMicrotask(() => {
+                if (!snapshotted) return;
+                wheelOutcomes.push({ prevented: event.defaultPrevented === true, ids });
+                if (wheelOutcomes.length > 16) wheelOutcomes.shift();
+                wake();
+              });
+            }, { capture: true, passive: true, signal: listening.signal });
+          }
           root.defaultView?.addEventListener('hashchange', onHashChange, { passive: true, signal: listening.signal });
           const markPictureOnResize = () => {
             if (!pictureImages.size) return;
@@ -2862,6 +2881,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // The viewer keeps such a Tab warm. A video or audio is an opaque tile, so only those are looked at.
     let reportedPlaying = false;
     let videoReadyGen = 0, reportedVideoReadyGen = 0;
+    let wheelOutcomes = [];
     const mediaPlaying = () => { for (const id of opaque) { const node = nodes.get(id); if (node?.isConnected && node.namespaceURI === HTML && (node.localName === 'video' || node.localName === 'audio') && !node.paused && !node.ended && node.readyState > 2) return true; } return false; };
     // The room the page's own scrollbar takes beside each document, measured, and the axes whose bar the page itself hides. The
     // viewer gives its copy exactly this room; a document that was never named has neither.
@@ -3137,14 +3157,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const take = () => {
       const resources = newResources, sheets = pendingSheets;
       const lossy_roots = pendingLossyRoots.size ? [...pendingLossyRoots].map(id => [id, nodes.get(id)?.nodeType === 9 ? 1 : 0]) : undefined;
-      newResources = []; pendingSheets = []; pendingLossyRoots.clear();
-      return { resources, sheets, ...(lossy_roots ? { lossy_roots } : {}) };
+      const wheel_outcomes = wheelOutcomes.length ? wheelOutcomes : undefined;
+      newResources = []; pendingSheets = []; pendingLossyRoots.clear(); wheelOutcomes = [];
+      return { resources, sheets, ...(lossy_roots ? { lossy_roots } : {}), ...(wheel_outcomes ? { wheel_outcomes } : {}) };
     };
     const resetTargets = () => { targets = new Set(); return true; };
     // Full snapshot: forget every id. Resource keys stay stable per document.
     const snapshot = (known = [], options = {}) => {
       retained = new Set(known); viewportFirst = options.viewport_first === true; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
-      observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
+      observer.disconnect(); records = []; wheelOutcomes = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
       clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; cancelFrameWake(); clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
       for (const key of Object.keys(dirty)) dirty[key].clear();
@@ -4789,7 +4810,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return continuation.hasInBand?.() ?? true;
     };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || videoReadyGen !== reportedVideoReadyGen || complete() !== reportedComplete || (reportedBlockingSheets && !blockingSheetsPending()) || (reportedPendingImports && !importsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || (records.length > 0 && !frameCoalescing()) || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => wheelOutcomes.length > 0 || guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || videoReadyGen !== reportedVideoReadyGen || complete() !== reportedComplete || (reportedBlockingSheets && !blockingSheetsPending()) || (reportedPendingImports && !importsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || (records.length > 0 && !frameCoalescing()) || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. Non-input DOM mutations

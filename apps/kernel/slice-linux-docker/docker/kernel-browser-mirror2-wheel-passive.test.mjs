@@ -1,0 +1,347 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { Mirror2 } from './kernel-browser-mirror2.mjs';
+import { MirrorService } from './kernel-browser-mirror.mjs';
+import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
+
+function makeHarness({ globalListeners = [], docListeners = [], resolveMap = new Map() } = {}) {
+  let evalHandler = null;
+  let seq = 0;
+  const tab = { tab_id: 't1', target_id: 'T1', document_id: 'D1', url: 'https://example.test/' };
+  const connection = {
+    isOpen: () => true,
+    async send(method, params) {
+      if (method === 'Runtime.evaluate') {
+        if (params.expression === 'globalThis') return { result: { objectId: 'obj:global' } };
+        if (params.expression === 'document') return { result: { objectId: 'obj:doc' } };
+        if (evalHandler) return { result: { value: await evalHandler(params.expression) } };
+        return { result: { value: null } };
+      }
+      if (method === 'DOMDebugger.getEventListeners') {
+        if (params.objectId === 'obj:global') return { listeners: globalListeners };
+        if (params.objectId === 'obj:doc') return { listeners: docListeners };
+        return { listeners: [] };
+      }
+      if (method === 'DOM.resolveNode') {
+        const nodeId = resolveMap.get(params.backendNodeId);
+        return nodeId ? { object: { objectId: `obj:node:${nodeId}` } } : { object: {} };
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        const id = params.objectId?.replace('obj:node:', '') ?? null;
+        return { result: { value: id } };
+      }
+      if (method === 'Runtime.releaseObjectGroup') return {};
+      return {};
+    },
+  };
+  const world = { connection, sessionId: 'S1', contextId: 1, frame: { id: 'F1', loaderId: 'D1', url: tab.url }, ref: 'm' };
+  const service = new MirrorService({
+    generation: 1,
+    protection: { targets: [], values: [] },
+    scales: new Map([['t1', 1]]),
+    pageSize: () => ({ width: 1280, height: 800 }),
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T1', 'D1']]),
+      whenDocumentMoves: () => ({ promise: new Promise(() => {}), cancel() {} }),
+    },
+    tabs: new Map([['t1', tab]]),
+    displays: new Map(),
+  });
+  const mirror = service.v2;
+  const stream = {
+    id: 'sub1',
+    wire: 2,
+    tab_id: 't1',
+    document_id: 'D1',
+    policy: { targets: [], values: [] },
+    world,
+    issued: 0,
+    acked: 0,
+    resetAt: 0,
+    fallback: null,
+    resources: new Map(),
+    attrSequence: new Map(),
+    clickSequence: new Map(),
+    introduced: new Map(),
+    identity: new Map(),
+    ownScrolls: new Map(),
+    ownRootTarget: null,
+    reconciledScrolls: new Map(),
+    frames: new Map(),
+    frameSlots: new Map(),
+    deferredFrames: new Map(),
+    frameSlot: 0,
+    tileKeys: '',
+    tilesAt: 0,
+    inputAt: 0,
+    scrollInputAt: 0,
+    wheelAt: 0,
+    pageWheel: false,
+    wheelNodes: new Set(),
+    sentWheelNodes: new Set(),
+    wheelEligible: new Set(['n1', 'n2', 'n5', 'n6']),
+    hurry: 0,
+    chain: Promise.resolve(),
+    header: {
+      snapshot_complete: 'true',
+      font_failures: '[]',
+      scroll: '[0,0]',
+      focused: 'null',
+      focus_visible: 'false',
+      selection: 'null',
+      fragment: 'null',
+      page_wheel: 'false',
+      media_playing: 'false',
+    },
+  };
+  mirror.service.streams.set('sub1', stream);
+  return {
+    mirror,
+    stream,
+    world,
+    tab,
+    setEval(fn) { evalHandler = fn; },
+    nextSeq: () => ++seq,
+  };
+}
+
+test('non-canceling subtree wheel listener demotes chariox-wheel after 2 un-prevented ticks and re-arms on click', async () => {
+  const { mirror, stream, world } = makeHarness({
+    docListeners: [{ type: 'wheel', passive: false, backendNodeId: 100 }],
+    resolveMap: new Map([[100, 'n5']]),
+  });
+
+  await mirror.askWheel(stream, world);
+  assert.equal(stream.pageWheel, false);
+  assert.deepEqual([...stream.wheelNodes], ['n5']);
+
+  // First packet applies chariox-wheel="1" on n5.
+  const firstOps = mirror.applyWheelAttrs(stream, false, null, []);
+  assert.deepEqual(firstOps, [{ op: 'attr', id: 'n5', name: 'chariox-wheel', value: '1' }]);
+
+  // Tick 1 (un-prevented): still keeps chariox-wheel="1" until 2 consecutive un-prevented ticks.
+  mirror.register(stream, { resources: [], ops: [], wheel_outcomes: [{ prevented: false, ids: ['n9', 'n5', 'n2'] }] });
+  assert.equal(mirror.wheelNodeOpsDue(stream), false);
+
+  // Tick 2 (un-prevented): demotes n5 out of effective wheel targets so local 60fps scroll takes over.
+  mirror.register(stream, { resources: [], ops: [], wheel_outcomes: [{ prevented: false, ids: ['n9', 'n5', 'n2'] }] });
+  assert.equal(mirror.wheelNodeOpsDue(stream), true, 'demoting a non-canceling wheel target must emit attr removal');
+  const clearOps = mirror.applyWheelAttrs(stream, false, null, []);
+  assert.deepEqual(clearOps, [{ op: 'attr', id: 'n5', name: 'chariox-wheel', value: null }]);
+
+  // Background re-poll finding the same non-passive listener must keep n5 demoted.
+  stream.wheelAt = 0;
+  await mirror.askWheel(stream, world);
+  assert.equal(mirror.wheelNodeOpsDue(stream), false, 're-polling the same listener must not re-enable demoted target');
+
+  // Discrete click (e.g. opening a nav dropdown) re-arms n5 so the next wheel tick runs the dropdown-close observer.
+  mirror.rearmWheelProbe(stream);
+  assert.equal(mirror.wheelNodeOpsDue(stream), true, 'click/key must re-arm demoted wheel observer');
+  const rearmOps = mirror.applyWheelAttrs(stream, false, null, []);
+  assert.deepEqual(rearmOps, [{ op: 'attr', id: 'n5', name: 'chariox-wheel', value: '1' }]);
+});
+
+test('canceling nested descendant wheel listener stays active while non-canceling ancestor demotes', async () => {
+  const { mirror, stream, world } = makeHarness({
+    docListeners: [
+      { type: 'wheel', passive: false, backendNodeId: 100 }, // #main (n5)
+      { type: 'wheel', passive: false, backendNodeId: 101 }, // #map (n6)
+    ],
+    resolveMap: new Map([[100, 'n5'], [101, 'n6']]),
+  });
+
+  await mirror.askWheel(stream, world);
+  mirror.applyWheelAttrs(stream, false, null, []);
+  assert.deepEqual([...stream.sentWheelNodes].sort(), ['n5', 'n6']);
+
+  // Wheel over #map (innermost n6, ancestor n5) is prevented -> marks n6 active, leaves n5 unconfirmed.
+  mirror.register(stream, { resources: [], ops: [], wheel_outcomes: [{ prevented: true, ids: ['n6', 'n5', 'n2'] }] });
+
+  // Later wheel over #main outside #map (only n5 in path) is un-prevented twice -> demotes n5 only.
+  mirror.register(stream, {
+    resources: [],
+    ops: [],
+    wheel_outcomes: [
+      { prevented: false, ids: ['n9', 'n5', 'n2'] },
+      { prevented: false, ids: ['n9', 'n5', 'n2'] },
+    ],
+  });
+  const delta = mirror.applyWheelAttrs(stream, false, null, []);
+  assert.deepEqual(delta, [{ op: 'attr', id: 'n5', name: 'chariox-wheel', value: null }]);
+  assert.deepEqual([...stream.sentWheelNodes], ['n6'], 'canceling #map target must remain active');
+
+  // Even if #map later sees un-prevented events, a confirmed canceling target is not demoted.
+  mirror.register(stream, {
+    resources: [],
+    ops: [],
+    wheel_outcomes: [
+      { prevented: false, ids: ['n6', 'n5', 'n2'] },
+      { prevented: false, ids: ['n6', 'n5', 'n2'] },
+    ],
+  });
+  assert.equal(mirror.wheelNodeOpsDue(stream), false, 'confirmed active target must never demote');
+});
+
+test('page-level wheel listener demotes page_wheel when un-prevented and stays active when prevented', async () => {
+  const { mirror, stream, world } = makeHarness({
+    globalListeners: [{ type: 'wheel', passive: false }],
+  });
+
+  await mirror.askWheel(stream, world);
+  assert.equal(mirror.effectivePageWheel(stream), true);
+
+  // Two un-prevented ticks demote page_wheel to false.
+  mirror.register(stream, {
+    resources: [],
+    ops: [],
+    wheel_outcomes: [
+      { prevented: false, ids: ['n2'] },
+      { prevented: false, ids: ['n2'] },
+    ],
+  });
+  assert.equal(mirror.effectivePageWheel(stream), false);
+
+  // Re-arm restores page_wheel, and a prevented tick pins it active.
+  mirror.rearmWheelProbe(stream);
+  assert.equal(mirror.effectivePageWheel(stream), true);
+  mirror.register(stream, { resources: [], ops: [], wheel_outcomes: [{ prevented: true, ids: ['n2'] }] });
+  mirror.register(stream, {
+    resources: [],
+    ops: [],
+    wheel_outcomes: [
+      { prevented: false, ids: ['n2'] },
+      { prevented: false, ids: ['n2'] },
+    ],
+  });
+  assert.equal(mirror.effectivePageWheel(stream), true, 'confirmed page-level wheel hijacker must stay active');
+});
+
+test('observer captures wheel defaultPrevented in microtask even with stopPropagation or late bubble preventDefault, and ignores ctrlKey', async () => {
+  const listeners = new Map();
+  const addListener = (bucket, type, fn, opts) => {
+    const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
+    const key = `${bucket}:${type}:${capture ? 'cap' : 'bub'}`;
+    if (!listeners.has(key)) listeners.set(key, []);
+    listeners.get(key).push(fn);
+  };
+  const el = (tag, parent = null) => {
+    const node = {
+      nodeType: 1,
+      namespaceURI: 'http://www.w3.org/1999/xhtml',
+      localName: tag,
+      tagName: tag.toUpperCase(),
+      attributes: [],
+      childNodes: [],
+      parentNode: parent,
+      parentElement: parent?.nodeType === 1 ? parent : null,
+      isConnected: true,
+      baseURI: 'https://example.test/',
+      getAttribute: () => null,
+      hasAttribute: () => false,
+      matches: () => false,
+      getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, width: 100, height: 100, right: 100, bottom: 100 }),
+      getClientRects: () => [{ left: 0, top: 0, width: 100, height: 100 }],
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    if (parent) parent.childNodes.push(node);
+    return node;
+  };
+  const doc = {
+    nodeType: 9,
+    documentElement: null,
+    body: null,
+    head: null,
+    title: 'wheel test',
+    readyState: 'complete',
+    compatMode: 'CSS1Compat',
+    baseURI: 'https://example.test/',
+    location: { href: 'https://example.test/', hash: '' },
+    childNodes: [],
+    styleSheets: [],
+    adoptedStyleSheets: [],
+    fonts: { size: 0, addEventListener() {}, [Symbol.iterator]: function* () {} },
+    activeElement: null,
+    hasFocus: () => true,
+    getSelection: () => null,
+    getElementsByTagName: () => [],
+    querySelectorAll: () => [],
+    addEventListener(type, fn, opts) { addListener('doc', type, fn, opts); },
+    removeEventListener() {},
+    getRootNode() { return doc; },
+  };
+  const html = el('html', doc);
+  const body = el('body', html);
+  const main = el('div', body);
+  doc.documentElement = html;
+  doc.body = body;
+  doc.activeElement = body;
+  doc.getElementsByTagName = () => [html, body, main];
+  const win = {
+    document: doc,
+    innerWidth: 1280,
+    innerHeight: 800,
+    scrollX: 0,
+    scrollY: 0,
+    devicePixelRatio: 1,
+    location: doc.location,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', overflowX: 'visible', overflowY: 'visible', position: 'static', transform: 'none', filter: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', backdropFilter: 'none', perspective: 'none', willChange: 'auto', contain: 'none', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener(type, fn, opts) { addListener('win', type, fn, opts); },
+    removeEventListener() {},
+    visualViewport: { addEventListener() {}, removeEventListener() {} },
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    URL,
+    setTimeout: () => 0,
+    clearTimeout() {},
+    queueMicrotask,
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 },
+  };
+  win.top = win;
+  win.window = win;
+  win.globalThis = win;
+  doc.defaultView = win;
+  for (const n of [html, body, main]) {
+    n.ownerDocument = doc;
+    n.getRootNode = () => doc;
+  }
+
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  obs.snapshot([]);
+  const mainId = obs.idOfNode.call(main);
+  assert.ok(mainId, 'main element must have a mirrored id');
+
+  const dispatchWheel = ({ preventInBubble = false, ctrlKey = false } = {}) => {
+    const ev = {
+      type: 'wheel',
+      ctrlKey,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      composedPath: () => [main, body, html, doc, win],
+    };
+    for (const fn of listeners.get('win:wheel:cap') ?? []) fn(ev);
+    if (preventInBubble) ev.preventDefault();
+    for (const fn of listeners.get('win:wheel:bub') ?? []) fn(ev);
+  };
+
+  dispatchWheel({ preventInBubble: false });
+  dispatchWheel({ preventInBubble: true });
+  dispatchWheel({ preventInBubble: false, ctrlKey: true }); // ignored
+  await Promise.resolve();
+
+  const drained = obs.drain();
+  assert.ok(Array.isArray(drained.wheel_outcomes), 'observer drain must report wheel_outcomes');
+  assert.equal(drained.wheel_outcomes.length, 2, 'ctrlKey wheel event must be ignored');
+  assert.equal(drained.wheel_outcomes[0].prevented, false);
+  assert.ok(drained.wheel_outcomes[0].ids.includes(mainId));
+  assert.equal(drained.wheel_outcomes[1].prevented, true);
+  assert.ok(drained.wheel_outcomes[1].ids.includes(mainId));
+  obs.dispose();
+});
