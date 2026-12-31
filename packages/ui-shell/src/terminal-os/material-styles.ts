@@ -87,8 +87,9 @@ export const materialStyles = materialThemes + materialSurfaces + `
 }
 .terminal-os .shell .prompt-bar { backdrop-filter: none; }
 .terminal-os .shell.variant-a .provider-menu {
-  background: var(--lens);
-  backdrop-filter: var(--frost);
+  background: var(--tint, var(--panel));
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   box-shadow: var(--glass-menu-shadow) !important;
 }
 .terminal-os .shell .prompt-bar .prompt-box:focus-within { border-color: var(--accent); }

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Row 2989: shared dialog surfaces must be 100% opaque at rest across desktop and phone widths in every theme.
+// Row 2989 / 3089: shared dialogs, menus, lists, and sheets must be 100% opaque at rest across desktop and phone widths in every theme.
 import assert from "node:assert/strict"
 import test from "node:test"
 import { JSDOM } from "jsdom"
@@ -9,6 +9,7 @@ import { materialStyles } from "./material-styles.js"
 import { phoneMaterial } from "./phone-material.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { prototypeStyles } from "./prototype-styles.js"
+import { simUnlockStyles } from "./sim-unlock-sheet.js"
 
 interface ParsedRule {
   readonly selectorText: string
@@ -83,7 +84,7 @@ function assertOpaqueColor(resolved: string, context: string): void {
   assert.match(resolved, /^#[0-9a-f]{6}$/i, `${context}: background must resolve to an opaque theme hex colour, got ${resolved}`)
 }
 
-test("row 2989: shared dialog surface has 100% opaque theme background and opacity 1 at rest at 1440, 390 and 320 in every light and dark theme", () => {
+test("row 2989 / 3089: shared dialogs, menus, lists and sheets have 100% opaque theme background and opacity 1 at rest at 1440, 390 and 320 in every light and dark theme", () => {
   assert.ok(themes.length >= 10, "expected all built-in themes")
   const viewports = [1440, 390, 320] as const
 
@@ -98,17 +99,26 @@ test("row 2989: shared dialog surface has 100% opaque theme background and opaci
           <div class="shell variant-a">
             <div class="shell-overlay app-popup-layer"${phone ? ' data-has-phone-sheet="true"' : ""}>
               <div id="signin-dialog" class="app-popup work-editor-popup" role="dialog" aria-modal="true"${phone ? " data-phone-sheet" : ""}>Sign in</div>
+              <div id="sim-unlock-sheet" class="sim-unlock-popup"${phone ? " data-phone-sheet" : ""}>SIM PIN</div>
+              <div id="generic-sheet" data-phone-sheet>Sheet</div>
             </div>
             <section id="inline-dialog" class="workspace-file-viewer" role="dialog" aria-modal="true">Viewer</section>
             <dialog id="shell-modal" class="ds-modal" open${phone ? ' data-has-phone-sheet="true"' : ""}>Modal</dialog>
+            <div id="provider-menu" class="provider-menu" role="menu">Menu</div>
+            <div id="flyout-menu" class="session-flyout-panel" role="menu">Flyout</div>
+            <div id="listbox" role="listbox">Option</div>
+            <div id="sub-agents" class="sub-agents-popup">Sub-agents</div>
+            <div id="desk-popover" class="desk-arrangement-popover">Desk</div>
+            <div id="phone-model-sheet" class="phone-model-sheet"${phone ? " data-phone-sheet" : ""}>Models</div>
+            <div id="phone-room-menu" class="phone-room-menu"${phone ? " data-phone-sheet" : ""}>Room menu</div>
           </div>
           <dialog id="root-modal" class="ds-modal" open${phone ? ' data-has-phone-sheet="true"' : ""}>Root Modal</dialog>
         </div>
       </body></html>`).window
 
       const cssChunks = phone
-        ? [prototypeStyles, materialStyles, phoneMaterial, phoneWorkSheetStyles]
-        : [prototypeStyles, materialStyles]
+        ? [prototypeStyles, materialStyles, simUnlockStyles, phoneMaterial, phoneWorkSheetStyles]
+        : [prototypeStyles, materialStyles, simUnlockStyles]
       const rules = cssChunks.flatMap(chunk => activeRulesForWidth(chunk, document, width))
 
       // Collect theme CSS custom properties declared on .terminal-os[data-look]
@@ -131,7 +141,22 @@ test("row 2989: shared dialog surface has 100% opaque theme background and opaci
         }
       }
 
-      for (const id of ["signin-dialog", "inline-dialog", "shell-modal", "root-modal"] as const) {
+      const ids = [
+        "signin-dialog",
+        "inline-dialog",
+        "shell-modal",
+        "root-modal",
+        "provider-menu",
+        "flyout-menu",
+        "listbox",
+        "sub-agents",
+        "desk-popover",
+        "phone-model-sheet",
+        "phone-room-menu",
+        "sim-unlock-sheet",
+        "generic-sheet",
+      ] as const
+      for (const id of ids) {
         const el = document.getElementById(id)!
         let bg = ""
         let opacity = "1"
@@ -151,7 +176,7 @@ test("row 2989: shared dialog surface has 100% opaque theme background and opaci
         const ctx = `${theme.id} (${theme.base}) @ ${width}px #${id}`
         assertOpaqueColor(resolvedBg, ctx)
         assert.equal(Number(opacity), 1, `${ctx}: opacity at rest must be 1`)
-        assert.equal(resolveVar(backdrop, vars), "none", `${ctx}: solid dialog must not rely on backdrop-filter`)
+        assert.equal(resolveVar(backdrop, vars), "none", `${ctx}: solid surface must not rely on backdrop-filter`)
       }
     }
   }
