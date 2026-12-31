@@ -321,6 +321,7 @@ export class Mirror2Wheel {
       return d > 0 ? max > 0 && at < max && max - at <= 1 : d < 0 ? at > 0 && at <= 1 : false
     }
     const chainable = Boolean(topDoc && containsDoc(topDoc, startTarget.ownerDocument))
+    let boundaryScroller: { el: Element; dx: number; dy: number } | null = null
     for (let target: Element | null = startTarget, depth = 0; target && depth < 64; depth++) {
       for (let el: Element | null = target; el;) {
         if (root(el)) { el = flatParent(el); continue }
@@ -345,6 +346,10 @@ export class Mirror2Wheel {
           if (sx && subpixelEdge(el, 'x', dx) || sy && subpixelEdge(el, 'y', dy)) return 'native'
           if (sx && can(el, 'x', dx) || sy && can(el, 'y', dy)) {
             return dx && !sx || dy && !sy || (style.scrollSnapType || 'none').trim().toLowerCase() !== 'none' ? 'native' : { el, dx, dy }
+          }
+          const [emx, emy] = limit(el)
+          if ((!boundaryScroller || !this.glides.has(boundaryScroller.el) && this.glides.has(el)) && (dx !== 0 && sx && emx > 0.5 || dy !== 0 && sy && emy > 0.5)) {
+            boundaryScroller = { el, dx: sx && emx > 0.5 ? dx : 0, dy: sy && emy > 0.5 ? dy : 0 }
           }
         }
         // Top-layer elements (:modal, :popover-open) use the viewport as their containing block, skipping DOM ancestors.
@@ -394,6 +399,7 @@ export class Mirror2Wheel {
       // flooding the kernel with non-coalescable wheel barriers. Only an unscrollable document forwards to 'page'.
       const [mx, my] = limit(top)
       if (dx !== 0 && !hiddenX && mx > 0.5 || dy !== 0 && !hiddenY && my > 0.5) return this.glides.has(top) ? { el: top, dx: hiddenX ? 0 : dx, dy: hiddenY ? 0 : dy } : 'native'
+      if (boundaryScroller) return this.glides.has(boundaryScroller.el) ? boundaryScroller : 'native'
       return 'page'
     }
     return 'page'
