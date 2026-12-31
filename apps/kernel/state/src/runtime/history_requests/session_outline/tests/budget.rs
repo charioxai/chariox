@@ -1362,3 +1362,150 @@ async fn row3127_single_agent_overflow_strips_previews_before_dropping_turns_and
         agent.turns[0].blobs[0].summary.len()
     );
 }
+
+fn prompt_event_with_image(
+    agent_id: &str,
+    turn_id: &str,
+    sequence: u64,
+    text: &str,
+    image_path: &std::path::Path,
+) -> HistoryEvent {
+    let mut entry = SessionHistoryEntry::user_prompt("session-1", "attachment-1", agent_id, text);
+    entry
+        .attachments
+        .push(crate::history::SessionHistoryPromptAttachment {
+            url: format!("file://{}", image_path.display()),
+            mime: "image/png".to_string(),
+            filename: image_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string),
+            preview_url: None,
+            size_bytes: std::fs::metadata(image_path).ok().map(|meta| meta.len()),
+            contents_base64: None,
+        });
+    let mut event = HistoryEvent::transcript(sequence, &entry, turn_context(agent_id, turn_id));
+    event.timestamp_ms = 10_000 + sequence;
+    event
+}
+
+#[tokio::test]
+async fn row3127_live_refresh_with_large_image_attachment_keeps_joining_turn() {
+    let (dir, store) = temp_store("row3127-live-refresh-large-image");
+    let big_image = dir.join("big-photo.png");
+    std::fs::write(&big_image, vec![0x89u8; 700 * 1024]).expect("write 700 KB image");
+    let small_image = dir.join("small-photo.png");
+    std::fs::write(&small_image, vec![0x89u8; 1024]).expect("write 1 KB image");
+
+    // Turn 1: ordinary earlier turn already visible on screen.
+    store
+        .append_many(&[
+            prompt_event("agent-1", "turn-1", 1, "first question"),
+            output_event("agent-1", "turn-1", 2, "ans-1", "first answer"),
+        ])
+        .expect("append turn 1");
+
+    // Turn 2: prompt carrying a 700 KB picture (~933 KB base64 preview_url > 768 KiB budget).
+    store
+        .append_many(&[
+            prompt_event_with_image("agent-1", "turn-2-pic", 3, "check this photo", &big_image),
+            output_event("agent-1", "turn-2-pic", 4, "ans-2", "saw the photo"),
+        ])
+        .expect("append turn 2 with 700 KB image");
+
+    let refresh_1 = execute_session_history_outline_request(
+        store.clone(),
+        GetSessionHistoryOutlineRequest {
+            session_id: "session-1".to_string(),
+            agent_ids: Some(vec!["agent-1".to_string()]),
+            latest_prompt_count: Some(2),
+            cursor: None,
+            after_sequence: None,
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("refresh after 700 KB image succeeds");
+    assert!(
+        serialized_len(&refresh_1) <= outline_budget::OUTLINE_REPLY_BUDGET_BYTES,
+        "refresh 1 must fit under outline budget (got {})",
+        serialized_len(&refresh_1)
+    );
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents: agents_1, ..
+    } = refresh_1
+    else {
+        panic!("expected SessionHistoryOutline");
+    };
+    let turn_ids_1: Vec<&str> = agents_1[0]
+        .turns
+        .iter()
+        .map(|turn| turn.turn_id.as_str())
+        .collect();
+    assert_eq!(
+        turn_ids_1,
+        vec!["turn-1", "turn-2-pic"],
+        "refresh with 700 KB image must strip the attachment preview instead of dropping the joining turn"
+    );
+
+    // Turn 3: one more prompt after the 700 KB picture turn, carrying a small 1 KB picture.
+    store
+        .append_many(&[
+            prompt_event_with_image(
+                "agent-1",
+                "turn-3-next",
+                5,
+                "follow-up question",
+                &small_image,
+            ),
+            output_event("agent-1", "turn-3-next", 6, "ans-3", "follow-up answer"),
+        ])
+        .expect("append turn 3");
+
+    let refresh_2 = execute_session_history_outline_request(
+        store.clone(),
+        GetSessionHistoryOutlineRequest {
+            session_id: "session-1".to_string(),
+            agent_ids: Some(vec!["agent-1".to_string()]),
+            latest_prompt_count: Some(2),
+            cursor: None,
+            after_sequence: None,
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("refresh after follow-up prompt succeeds");
+    assert!(
+        serialized_len(&refresh_2) <= outline_budget::OUTLINE_REPLY_BUDGET_BYTES,
+        "refresh 2 must fit under outline budget (got {})",
+        serialized_len(&refresh_2)
+    );
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents: agents_2, ..
+    } = refresh_2
+    else {
+        panic!("expected SessionHistoryOutline");
+    };
+    let turn_ids_2: Vec<&str> = agents_2[0]
+        .turns
+        .iter()
+        .map(|turn| turn.turn_id.as_str())
+        .collect();
+    assert_eq!(
+        turn_ids_2,
+        vec!["turn-2-pic", "turn-3-next"],
+        "refresh after 700 KB image turn must keep the joining picture turn alongside the new turn"
+    );
+    assert!(
+        agents_2[0].turns[0].user_prompt.entry.attachments[0]
+            .preview_url
+            .is_none(),
+        "older turn's oversized attachment preview must be stripped first"
+    );
+    assert!(
+        agents_2[0].turns[1].user_prompt.entry.attachments[0]
+            .preview_url
+            .is_some(),
+        "newest turn's small attachment preview must remain intact when stripping the older turn suffices"
+    );
+}

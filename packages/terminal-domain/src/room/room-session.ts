@@ -240,10 +240,28 @@ const readPausesMs = [2_000, 4_000, 8_000, 16_000, 30_000]
 const attachTurns = 4
 
 type OutlineFit = typeof import("./history-outline-fit.js")
-let outlineFit: OutlineFit | null = null
-let outlineFitLoading: Promise<OutlineFit> | null = null
-const loadOutlineFit = (): Promise<OutlineFit> =>
-  outlineFit ? Promise.resolve(outlineFit) : (outlineFitLoading ??= import("./history-outline-fit.js").then(module => (outlineFit = module)))
+function createOutlineFitLoader(importer: () => Promise<OutlineFit> = () => import("./history-outline-fit.js")) {
+  let loaded: OutlineFit | null = null
+  let loading: Promise<OutlineFit> | null = null
+  return {
+    current: (): OutlineFit | null => loaded,
+    load: (): Promise<OutlineFit> => {
+      if (loaded) return Promise.resolve(loaded)
+      if (!loading) {
+        const pending = importer().then(
+          module => (loaded = module),
+          error => {
+            if (loading === pending) loading = null
+            throw error
+          },
+        )
+        loading = pending
+      }
+      return loading
+    },
+  }
+}
+const sharedOutlineFit = createOutlineFitLoader()
 
 export function startRoomSession(deps: {
   readonly kernelId: KernelId
@@ -262,7 +280,9 @@ export function startRoomSession(deps: {
   readonly preferredAgentId?: string
   readonly schedule?: (run: () => void, delayMs: number) => () => void
   readonly now?: () => number
+  readonly importOutlineFit?: () => Promise<OutlineFit>
 }): RoomSession {
+  const outlineFitLoader = deps.importOutlineFit ? createOutlineFitLoader(deps.importOutlineFit) : sharedOutlineFit
   const changeSetup = async (shown: RoomState["setup"], send: () => Promise<unknown>) => {
     const before = state.get().setup
     set({ setup: shown })
@@ -444,7 +464,7 @@ export function startRoomSession(deps: {
         throw new Error("The machine returned history outside this Room.")
       }
       const previous = transcripts[agent.agent_id]
-      transcripts[agent.agent_id] = mergeTranscript(previous, agent, older)
+      transcripts[agent.agent_id] = mergeTranscript(previous, agent, older, outlineFitLoader.current())
       if (!older) {
         if (agent.delta_cursor) latestOutlineBases.set(agent.agent_id, agent)
         else latestOutlineBases.delete(agent.agent_id)
@@ -536,10 +556,13 @@ export function startRoomSession(deps: {
       let failed = false
       let tooLarge = false
       // A long stripe can fill the relay reply with blobs alone. Its rows load their own content as needed.
-      void loadOutlineFit().then(() => active.send<Record<string, unknown>>(
+      const outlineFitReady = outlineFitLoader.load()
+      outlineFitReady.catch(() => {})
+      void active.send<Record<string, unknown>>(
         getSessionHistoryOutlineRequest(deps.roomId, [id], 2, null, false),
         { timeoutMs: followedHistoryTimeoutMs },
-      )).then(response => {
+      ).then(async response => {
+        await outlineFitReady
         if (followedReads.get(id) !== read || !followed.has(id) || memberAgentIds.has(id)) return
         const outline = parseSessionHistoryOutlineResponse(response)
         if (outline.agents?.length !== 1 || outline.agents[0]?.agent_id !== id) throw new Error("The machine did not return this agent's history.")
@@ -547,7 +570,7 @@ export function startRoomSession(deps: {
       }).catch(error => {
         if (followedReads.get(id) !== read || !followed.has(id)) return
         console.warn("Could not read followed agent history:", reason(error))
-        tooLarge = outlineFit?.isReplyTooLargeError(error) ?? false
+        tooLarge = outlineFitLoader.current()?.isReplyTooLargeError(error) ?? false
         failed = !tooLarge
       }).finally(() => {
         if (followedReads.get(id) !== read) return
@@ -668,7 +691,8 @@ export function startRoomSession(deps: {
     for (const [event, raw] of waiting) if (current(epoch) && !applyEmbedded(raw, event)) void refresh()
   }
   const attachView = async (epoch: number) => {
-    await loadOutlineFit()
+    const outlineFitReady = outlineFitLoader.load()
+    outlineFitReady.catch(() => {})
     const active = link!
     for (const retired of retiredAttachments) await active.unwatchSession(deps.roomId, retired).catch(() => {})
     if (attachedBefore && await roomEnded(active, deps.roomId)) throw new RoomEnded()
@@ -679,6 +703,11 @@ export function startRoomSession(deps: {
     const attachment = record(payload?.attachment)
     const id = text(attachment?.id)
     if (!id || (attachment?.session_id !== undefined && attachment.session_id !== deps.roomId)) throw new Error("The machine did not attach this Room. Retry opening it.")
+    if (!current(epoch)) { await detachFromSession(active, id).catch(() => {}); return }
+    try { await outlineFitReady } catch (error) {
+      await detachFromSession(active, id).catch(() => {})
+      throw error
+    }
     if (!current(epoch)) { await detachFromSession(active, id).catch(() => {}); return }
     const attachedHistory = payload?.history !== undefined ? parseSessionHistoryOutlineResponse(record(payload.history) ?? {}) : { agents: [] }
     attachmentId = id
@@ -779,7 +808,7 @@ export function startRoomSession(deps: {
         ? linkStatusError(linkStatus)
         : reason(error)
       set({ phase: status === "ready" && !away ? "failed" : "offline", error: errorText })
-      if (outlineFit?.isReplyTooLargeError(error)) return
+      if (outlineFitLoader.current()?.isReplyTooLargeError(error)) return
       if (away || status === "unreachable" || (status === "access-expired" && linkStatus?.issuer !== "local")) retryLink()
       else if (status === "ready") {
         readAllowedAt = now() + readPausesMs[Math.min(readPauses++, readPausesMs.length - 1)]!
@@ -893,7 +922,7 @@ export function startRoomSession(deps: {
             partialFailureOnly: boolean,
             firstResponse?: Record<string, unknown> | null,
           ) => {
-            const fit = await loadOutlineFit()
+            const fit = await outlineFitLoader.load()
             return fit.runOutlinePartsLoad({
               initialAsked,
               preferredAgentId: deps.preferredAgentId,
@@ -939,7 +968,8 @@ export function startRoomSession(deps: {
             if (!failing) set({ phase: "ready", error: null })
             return
           }
-          const earlyKnown = outlineFit ? outlineFit.prioritizeOutlineAgentIds(known, deps.preferredAgentId) : known
+          const earlyFit = outlineFitLoader.current()
+          const earlyKnown = earlyFit ? earlyFit.prioritizeOutlineAgentIds(known, deps.preferredAgentId) : known
           const early = what.history && earlyKnown.length > 0 ? active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, earlyKnown, 2, null, true, {})) : null
           const interactionsAtRead = interactionRevision
           const readOrder = nextRoomStateReadOrder()
@@ -1237,8 +1267,10 @@ export function startRoomSession(deps: {
     const epoch = generation
     updateTranscript(agentId, { paging: true, error: null })
     try {
-      await loadOutlineFit()
+      const outlineFitReady = outlineFitLoader.load()
+      outlineFitReady.catch(() => {})
       const response = await link!.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, [agentId], 4, before.cursor, memberAgentIds.has(agentId)))
+      await outlineFitReady
       if (current(epoch)) merge(parseSessionHistoryOutlineResponse(response), [agentId], true)
     } catch (error) {
       if (current(epoch)) {
@@ -1710,7 +1742,7 @@ function agentsWithFinishedJobs(transcripts: Readonly<Record<string, RoomTranscr
   return affected
 }
 
-function mergeTranscript(previous: RoomTranscript | undefined, agent: SessionHistoryOutlineAgent, older: boolean): RoomTranscript {
+function mergeTranscript(previous: RoomTranscript | undefined, agent: SessionHistoryOutlineAgent, older: boolean, fit: OutlineFit | null): RoomTranscript {
   // An outline agent entry whose turns field is absent carries no turn replacement: keep previous turns rather than wiping them.
   if (agent.turns === undefined && previous !== undefined) return previous
   // A disjoint latest page may have skipped arbitrarily many turns while this
@@ -1722,13 +1754,13 @@ function mergeTranscript(previous: RoomTranscript | undefined, agent: SessionHis
     for (const turn of agent.turns) {
       if (previousTurnIds.has(turn.turn_id)) { contiguous = true; break }
     }
-    if (contiguous && outlineFit && !outlineFit.isSplitTailContiguous(previous.turns, agent)) {
+    if (contiguous && fit && !fit.isSplitTailContiguous(previous.turns, agent)) {
       contiguous = false
     }
   }
   const retained = contiguous ? previous : undefined
-  const sorted = outlineFit
-    ? outlineFit.mergeOutlineTurns(retained?.turns ?? [], agent, older)
+  const sorted = fit
+    ? fit.mergeOutlineTurns(retained?.turns ?? [], agent, older)
     : (() => {
       const turns = new Map((retained?.turns ?? []).map(turn => [turn.turn_id, turn]))
       for (const turn of agent.turns ?? []) turns.set(turn.turn_id, turn)
@@ -1747,8 +1779,8 @@ function mergeTranscript(previous: RoomTranscript | undefined, agent: SessionHis
   )
   const cursor = older || rebased || !retained || retained.turns.length === 0
     ? agent.next_cursor ?? null
-    : outlineFit
-      ? outlineFit.resolveMergedOutlineCursor(retained.turns, retained.cursor, agent) ?? null
+    : fit
+      ? fit.resolveMergedOutlineCursor(retained.turns, retained.cursor, agent) ?? null
       : retained.cursor
   return { turns: sorted, ...(notices.length ? { notices } : {}), cursor, revision, blobs, loadingBlobs: previous?.loadingBlobs ?? [], blobErrors: previous?.blobErrors ?? {}, error: null, paging: previous?.paging ?? false }
 }

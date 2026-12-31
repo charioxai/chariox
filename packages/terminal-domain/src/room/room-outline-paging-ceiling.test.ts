@@ -1141,3 +1141,107 @@ test("row3127: small <=6-agent Room fetches idle omitted agent listed in remaini
   assert.deepEqual(fetched, [["a2"]])
   assert.deepEqual(room.state.get().transcripts.a2?.turns.map(turn => turn.turn_id), ["t2"])
 })
+
+test("row3127: attachView sends AttachSessionView at once while history-outline-fit is still loading", async t => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1146 }
+  let releaseFit!: () => void
+  const fitGate = new Promise<void>(resolve => { releaseFit = resolve })
+  let attachSentBeforeFit = false
+  link.answer = request => {
+    if ("AttachSessionView" in request) {
+      attachSentBeforeFit = true
+      return {
+        SessionViewAttached: {
+          attachment: { id: "att-1", session_id: "r1" },
+          state: sessionState(),
+          history: {
+            SessionHistoryOutline: {
+              agents: [{
+                agent_id: "a1",
+                turns: [{ turn_id: "t1", started_at_ms: 10, lifecycle: "completed", user_prompt: makeEntry(10, "user_prompt", "p1"), summary: makeEntry(11, "provider_output", "a1"), entries: [], blobs: [] }],
+                next_cursor: null,
+              }],
+            },
+          },
+        },
+      }
+    }
+    return {}
+  }
+
+  const room = startRoomSession({
+    kernelId: link.kernelId,
+    roomId: "r1",
+    openKernelLink: () => link,
+    acknowledge: async () => ({ acknowledged: true }),
+    now: () => 0,
+    importOutlineFit: async () => {
+      await fitGate
+      return import("./history-outline-fit.js")
+    },
+  })
+  t.after(() => room.close())
+  await settle()
+
+  assert.equal(attachSentBeforeFit, true, "AttachSessionView must be sent in parallel without waiting for history-outline-fit.js")
+  releaseFit()
+  await settle()
+  assert.equal(room.state.get().phase, "ready")
+  assert.deepEqual(room.state.get().transcripts.a1?.turns.map(turn => turn.turn_id), ["t1"])
+})
+
+test("row3127: failed history-outline-fit download clears cached promise so automatic retry opens the Room", async t => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1146 }
+  const scheduled: (() => void)[] = []
+  let importAttempts = 0
+  let attachCount = 0
+  link.answer = request => {
+    if ("AttachSessionView" in request) {
+      attachCount += 1
+      return {
+        SessionViewAttached: {
+          attachment: { id: `att-${attachCount}`, session_id: "r1" },
+          state: sessionState(),
+          history: {
+            SessionHistoryOutline: {
+              agents: [{
+                agent_id: "a1",
+                turns: [{ turn_id: "t1", started_at_ms: 10, lifecycle: "completed", user_prompt: makeEntry(10, "user_prompt", "p1"), summary: makeEntry(11, "provider_output", "a1"), entries: [], blobs: [] }],
+                next_cursor: null,
+              }],
+            },
+          },
+        },
+      }
+    }
+    return {}
+  }
+
+  const room = startRoomSession({
+    kernelId: link.kernelId,
+    roomId: "r1",
+    openKernelLink: () => link,
+    acknowledge: async () => ({ acknowledged: true }),
+    schedule: run => { scheduled.push(run); return () => {} },
+    now: () => 0,
+    importOutlineFit: async () => {
+      importAttempts += 1
+      if (importAttempts === 1) throw new Error("Failed to fetch dynamically imported module")
+      return import("./history-outline-fit.js")
+    },
+  })
+  t.after(() => room.close())
+  await settle()
+
+  assert.equal(importAttempts, 1)
+  assert.equal(room.state.get().phase, "failed")
+  assert.ok(scheduled.length > 0, "automatic retry timer must be scheduled after transient module fetch failure")
+
+  scheduled.shift()!()
+  await settle()
+  assert.equal(importAttempts, 2, "retry must re-attempt downloading history-outline-fit.js instead of reusing the rejected promise")
+  assert.equal(room.state.get().phase, "ready", "Room must open once history-outline-fit.js succeeds on retry")
+  assert.deepEqual(room.state.get().transcripts.a1?.turns.map(turn => turn.turn_id), ["t1"])
+})

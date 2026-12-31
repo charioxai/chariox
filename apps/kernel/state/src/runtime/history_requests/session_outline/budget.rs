@@ -290,11 +290,26 @@ pub fn fit_single_agent_to_budget(
     }
 
     // Pass 3: on a 2-turn live refresh, trim the joining turn (`turns[0]`) first so the newest
-    // turn stays whole; only if that still exceeds budget, drop the joining turn.
+    // turn stays whole; before dropping the joining turn, strip oversized inline attachment
+    // previews/payloads (older turn first, then newest) so a large picture never resets the page.
     if preserve_joining_turn && agent.turns.len() == 2 {
         split_oldest_turn_to_budget(agent, budget_bytes)?;
         if json_byte_len(agent)? <= budget_bytes {
             return Ok(true);
+        }
+        if strip_turn_attachments(&mut agent.turns[0]) {
+            agent.delta_cursor = None;
+            agent.turn_deltas = None;
+            if json_byte_len(agent)? <= budget_bytes {
+                return Ok(true);
+            }
+        }
+        if strip_turn_attachments(&mut agent.turns[1]) {
+            agent.delta_cursor = None;
+            agent.turn_deltas = None;
+            if json_byte_len(agent)? <= budget_bytes {
+                return Ok(true);
+            }
         }
         drop_oldest_turn(agent);
         if json_byte_len(agent)? <= budget_bytes {
@@ -458,13 +473,7 @@ fn shrink_oversized_single_agent_fields(
     // Strip oversized inline attachment previews/payloads if still over budget.
     if json_byte_len(agent)? > budget_bytes {
         if let Some(turn) = agent.turns.first_mut() {
-            strip_oversized_attachments(&mut turn.user_prompt, &mut turn.blobs);
-            for entry in &mut turn.entries {
-                strip_oversized_attachments(entry, &mut turn.blobs);
-            }
-            if let Some(summary) = turn.summary.as_mut() {
-                strip_oversized_attachments(summary, &mut turn.blobs);
-            }
+            strip_turn_attachments(turn);
         }
     }
 
@@ -542,10 +551,25 @@ fn shrink_oversized_single_agent_fields(
     Ok(())
 }
 
+fn strip_turn_attachments(turn: &mut SessionHistoryOutlineTurn) -> bool {
+    let mut stripped = strip_oversized_attachments(&mut turn.user_prompt, &mut turn.blobs);
+    for entry in &mut turn.entries {
+        if strip_oversized_attachments(entry, &mut turn.blobs) {
+            stripped = true;
+        }
+    }
+    if let Some(summary) = turn.summary.as_mut() {
+        if strip_oversized_attachments(summary, &mut turn.blobs) {
+            stripped = true;
+        }
+    }
+    stripped
+}
+
 fn strip_oversized_attachments(
     row: &mut SessionHistoryPageEntry,
     blobs: &mut Vec<SessionHistoryOutlineBlob>,
-) {
+) -> bool {
     let mut stripped = false;
     for attachment in &mut row.entry.attachments {
         if attachment.preview_url.take().is_some() {
@@ -558,6 +582,7 @@ fn strip_oversized_attachments(
     if stripped {
         ensure_truncated_row_blob(blobs, row);
     }
+    stripped
 }
 
 fn truncate_page_entry_text(
