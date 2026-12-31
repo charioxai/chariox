@@ -109,19 +109,21 @@ export class Mirror2RegionSlots {
     if (node) { this.restoreCanvas(node as HTMLElement); releasePatch(node as Element) }
   }
   suspendForScroll(target: Node, settleMs = SCROLL_SETTLE_MS): void {
-    const affected: { id: string; video: boolean }[] = []
+    const affected: { id: string; uncompositedVideo: boolean }[] = []
     for (const id of this.ids) {
       const node = this.context.node(id)
       if (node && node.nodeType === 1 && scrollAffects(target, node as Element, this.context.owner)) {
-        affected.push({ id, video: (node as Element).localName === 'video' })
+        const slot = this.slots.get(id)
+        const uncompositedVideo = (node as Element).localName === 'video' && (!slot || slot.composited === null)
+        affected.push({ id, uncompositedVideo })
       }
     }
     if (!affected.length) return
     let changed = false
-    for (const { id, video } of affected) {
-      // Keep <video> slots live during scroll so playback continues without teardown/re-subscribe;
-      // still defer synchronous compositedSize() layout reads until scroll settles.
-      if (video) this.scrollDeferLayout.add(id)
+    for (const { id, uncompositedVideo } of affected) {
+      // Keep uncomposited <video> slots live during scroll so playback continues without teardown/re-subscribe;
+      // composited videos and non-videos still suspend on scroll, while uncomposited videos defer layout reads.
+      if (uncompositedVideo) this.scrollDeferLayout.add(id)
       else if (!this.scrollSuspended.has(id)) { this.scrollSuspended.add(id); changed = true }
     }
     this.scrollSettleDue = false

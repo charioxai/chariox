@@ -236,7 +236,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   Object.assign(stream,{regionScreencast:true,fullElementPlacement,regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCropRevision:()=>cropRevision,regionCurrent:lease.isCurrent,...(typeof lease.publishCurrent==='function'?{regionFrameCurrent:usedDirect&&lease.publishBeside||lease.publishCurrent}:{}),regionWindow:{isCurrent:()=>source.valid()}});
   // Row 1218 Fix 4/6 & Row 3241 C2: follow crop-origin translations and partial viewport/scroller clips in-place
   // synchronously during scroll reconciliation so scrolling videos never retire and reconnect.
-  const moveRegionCropSync=now=>{
+  const moveRegionCropSync=(now,movedAt=0)=>{
    const nr=now?.rect,nb=now?.box;
    if(!nr)return false;
    if(fullElementPlacement){
@@ -246,7 +246,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
     if(!next)return false;
     if(!usedDirect){
      if(typeof source.moveCrop!=='function')return false;
-     source.moveCrop(next);
+     source.moveCrop(next,movedAt);
     }
     updateCropOrigin(next.left,next.top,next.clipped);
     stream.regionOffset={x:0,y:0};
@@ -293,14 +293,14 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    if(![newElement.x,newElement.y,newOffset.x,newOffset.y].every(v=>Number.isFinite(v)&&v>=0))return false;
    if(Math.abs((newElement.x+newOffset.x)-placement.x)>1/motion+1e-6||Math.abs((newElement.y+newOffset.y)-placement.y)>1/motion+1e-6)return false;
    if(typeof source.moveCrop==='function'){
-    source.moveCrop({left:newLeft,top:newTop});
+    source.moveCrop({left:newLeft,top:newTop},movedAt);
    }else return false;
    updateCropOrigin(newLeft,newTop);
    stream.regionOffset=newOffset;
    return true;
   };
   stream.moveRegionCropSync=moveRegionCropSync;
-  stream.moveRegionCrop=async now=>moveRegionCropSync(now);
+  stream.moveRegionCrop=async(now,movedAt=0)=>moveRegionCropSync(now,movedAt);
   const close=stream.close.bind(stream);
   let closing;
   stream.close=()=>closing??=(async()=>{
@@ -325,7 +325,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
 export class ScreencastRegionCapture {
  constructor({shared,tab,scale,policy,rect,allowed,validateCurrent,timing=()=>{},exact=null}){
   Object.assign(this,{shared,tab,scale,policy,rect,allowed,validateCurrent,timing,exactCapture:exact});
-  this.region={css_width:rect.width/scale,css_height:rect.height/scale};this.listeners=new Set();this.closed=false;
+  this.region={css_width:rect.width/scale,css_height:rect.height/scale};this.listeners=new Set();this.closed=false;this.minSerial=0;this.minCapturedAt=0;
  }
  get source(){return this.shared.source;}
  // The page session the display credit path reads layout from (as a native region's capture carries it).
@@ -334,9 +334,26 @@ export class ScreencastRegionCapture {
  get regionRevision(){return this.source.regionRevision;}
  get changedAt(){return this.source.changedAt;}
  // The crop in the encoder's terms (device pixels): PortableEncoder.encode(..., {crop}) crops the shared image after decoding.
- moveCrop(next){
-  this.rect={...this.rect,left:next.left,top:next.top,
-   ...(next.clipped?{clipped:true,cropWidth:next.cropWidth,cropHeight:next.cropHeight,dstX:next.dstX,dstY:next.dstY}:{clipped:false,cropWidth:this.rect.width,cropHeight:this.rect.height,dstX:0,dstY:0})};
+ // Fence any pre-scroll cached or in-flight screencast frames so post-scroll crop coordinates never read pre-scroll pixels.
+ moveCrop(next,fenceAt=0){
+  const prev=this.rect;
+  const nextRect={...prev,left:next.left,top:next.top,
+   ...(next.clipped?{clipped:true,cropWidth:next.cropWidth,cropHeight:next.cropHeight,dstX:next.dstX,dstY:next.dstY}:{clipped:false,cropWidth:prev.width,cropHeight:prev.height,dstX:0,dstY:0})};
+  const changed=nextRect.left!==prev.left||nextRect.top!==prev.top||Boolean(nextRect.clipped)!==Boolean(prev.clipped)||
+   (nextRect.cropWidth??prev.width)!==(prev.cropWidth??prev.width)||(nextRect.cropHeight??prev.height)!==(prev.cropHeight??prev.height)||
+   (nextRect.dstX??0)!==(prev.dstX??0)||(nextRect.dstY??0)!==(prev.dstY??0);
+  this.rect=nextRect;
+  if(!changed)return;
+  const curSerial=Number(this.source?.latest?.serial??this.source?.serial??0);
+  if(Number.isFinite(curSerial)&&curSerial>this.minSerial)this.minSerial=curSerial;
+  const fenceTime=Number.isFinite(fenceAt)&&fenceAt>0?fenceAt:(typeof this.source?.now==='function'?this.source.now():0);
+  if(Number.isFinite(fenceTime)&&fenceTime>this.minCapturedAt)this.minCapturedAt=fenceTime;
+ }
+ admitsFrame(frame){
+  if(!frame)return false;
+  if(this.minSerial>0&&Number.isFinite(frame.serial)&&frame.serial<=this.minSerial)return false;
+  if(this.minCapturedAt>0&&Number.isFinite(frame.capturedAt)&&frame.capturedAt<this.minCapturedAt)return false;
+  return true;
  }
  crop(frame){
   if(!frame)return frame;
@@ -349,11 +366,15 @@ export class ScreencastRegionCapture {
   if(this.closed)throw Error('MD-DISPLAY: region source closed');
   await this.shared.ready;
   if(!this.valid())throw Error('MD-DISPLAY: compositor policy fenced');
-  this.off=this.source.subscribe(frame=>{if(this.valid())for(const listener of this.listeners)listener(this.crop(frame));});
+  this.off=this.source.subscribe(frame=>{if(this.valid()&&this.admitsFrame(frame))for(const listener of this.listeners)listener(this.crop(frame));});
   return this;
  }
  subscribe(fn){this.listeners.add(fn);return()=>this.listeners.delete(fn);}
- sample(after=-1){return this.valid()?this.crop(this.source.sample(after)):null;}
+ sample(after=-1){
+  if(!this.valid())return null;
+  const frame=this.source.sample(Math.max(after,this.minSerial));
+  return this.admitsFrame(frame)?this.crop(frame):null;
+ }
  valid(){return !this.closed&&!this.source.closed&&!this.source.fenced&&this.allowed(this.policy);}
  wake(){this.source.wake?.();}
  pause(){this.source.pause?.();}

@@ -109,7 +109,11 @@ export class Mirror2Regions {
   prepareScroll(stream, scrollerId = null) {
     const watch = new Set();
     for (const lease of this.leases.values()) {
-      if (lease.mirror_subscription_id !== stream.id || !lease.isAlive() || !lease.hasDisplay?.()) continue;
+      if (!lease.isAlive() || !lease.hasDisplay?.()) continue;
+      if (lease.mirror_subscription_id !== stream.id) {
+        if (lease.tab_id === stream.tab_id) lease.markMoved?.();
+        continue;
+      }
       if (!regionInSubtree(stream, scrollerId, lease.region_id)) continue;
       if (lease.region_id.includes(':') || !lease.isScrollPinned?.()) lease.endDirectLease?.();
       else lease.markMoved?.();
@@ -433,7 +437,7 @@ export class Mirror2Regions {
             verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=leaseMoved;
             return true;
           }
-          if(now.composited===measured.composited&&same(now.viewport,measured.viewport)&&typeof display?.moveRegionCropSync==='function'&&display.moveRegionCropSync(now)===true){
+          if(now.composited===measured.composited&&same(now.viewport,measured.viewport)&&typeof display?.moveRegionCropSync==='function'&&display.moveRegionCropSync(now,movedAt)===true){
             measured=now;
             const nextOrigin=pageOriginOf(box.page_origin);
             if(nextOrigin)sampledOrigin=nextOrigin;

@@ -1958,3 +1958,103 @@ test('Row 3241 C2: screencast <video> inside scrolling box updates partial crop 
     for (const s of [...h.host.displays.values()]) await s.close();
   }
 });
+
+test('Row 3241 C2: ScreencastRegionCapture.moveCrop fences pre-scroll cached and in-flight frames from post-scroll crop coordinates', async () => {
+  const { ScreencastRegionCapture } = await import('./kernel-browser-screencast-region.mjs');
+  const listeners = new Set();
+  const sharedSource = {
+    closed: false,
+    fenced: false,
+    serial: 0,
+    latest: null,
+    now: () => 2000,
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    sample(after = -1) { return this.latest && this.latest.serial > after ? this.latest : null; },
+    emit(frame) {
+      this.serial = frame.serial;
+      this.latest = frame;
+      for (const fn of listeners) fn(frame);
+    },
+  };
+  const cap = new ScreencastRegionCapture({
+    shared: { ready: Promise.resolve(), source: sharedSource, release: () => {} },
+    tab: { tab_id: 'tab-1' },
+    scale: 1,
+    policy: {},
+    rect: { left: 20, top: 200, width: 400, height: 224, cropWidth: 400, cropHeight: 224, dstX: 0, dstY: 0, clipped: false },
+    allowed: () => true,
+  });
+  await cap.start();
+  const delivered = [];
+  cap.subscribe(f => delivered.push(f));
+  try {
+    // 1) Pre-scroll frame at t=1000 (serial 1) is delivered with pre-scroll crop y=200.
+    sharedSource.emit({ serial: 1, capturedAt: 1000, data_base64: 'PRE1', width: 800, height: 600 });
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].crop.y, 200);
+    assert.equal(cap.sample(0)?.data_base64, 'PRE1');
+
+    // 2) Scroll moves crop synchronously to y=80 at movedAt=2000 before Chrome emits a post-scroll frame.
+    cap.moveCrop({ left: 20, top: 80, clipped: false }, 2000);
+    // Cached pre-scroll frame (serial 1) must NEVER be returned with the new post-scroll crop y=80.
+    assert.equal(cap.sample(-1), null, 'cached pre-scroll frame must be fenced after moveCrop');
+    // In-flight pre-scroll CDP frame (serial 2, capturedAt=1990 < 2000) must ALSO be dropped.
+    sharedSource.emit({ serial: 2, capturedAt: 1990, data_base64: 'PRE2', width: 800, height: 600 });
+    assert.equal(delivered.length, 1, 'in-flight pre-scroll frame must not be emitted at post-scroll crop');
+    assert.equal(cap.sample(-1), null, 'sample() must fence in-flight pre-scroll frame');
+
+    // 3) First post-scroll frame (serial 3, capturedAt=2005 >= 2000) IS delivered with post-scroll crop y=80.
+    sharedSource.emit({ serial: 3, capturedAt: 2005, data_base64: 'POST', width: 800, height: 600 });
+    assert.equal(delivered.length, 2);
+    assert.equal(delivered[1].data_base64, 'POST');
+    assert.equal(delivered[1].crop.y, 80);
+    assert.equal(cap.sample(2)?.data_base64, 'POST');
+  } finally {
+    await cap.close();
+  }
+});
+
+test('Row 3241 C2: prepareScroll marks a second viewer lease on the same tab moved so publishCurrent revalidates immediately', async () => {
+  const h = makeRegionHarness({
+    viewport: { width: 800, height: 600 },
+    box: [20, 100, 400, 224],
+  });
+  const streamB = {
+    ...h.stream,
+    id: 'm2',
+    scope: 'scope-2',
+    chain: Promise.resolve(),
+    introduced: new Map([['doc', 1], ['n1', 1]]),
+    identity: new Map(),
+    attrSequence: new Map(),
+  };
+  h.regions.mirror.service.streams.set('m2', streamB);
+  const origRequire = h.regions.mirror.service.require;
+  h.regions.mirror.service.require = (id, scope, generation) => {
+    if (id === 'm2' && scope === 'scope-2' && generation === h.host.generation) return streamB;
+    return origRequire(id, scope, generation);
+  };
+  h.regions.record(h.stream, { reset: true, nodes: [{ id: 'doc', parent: null, kind: 'document' }, { id: 'n1', parent: 'doc', kind: 'tile', tag: 'video' }] });
+  h.regions.record(streamB, { reset: true, nodes: [{ id: 'doc', parent: null, kind: 'document' }, { id: 'n1', parent: 'doc', kind: 'tile', tag: 'video' }] });
+
+  let regionBoxCalls = 0;
+  const origRegionBox = h.regions.mirror.regionBox;
+  h.regions.mirror.regionBox = async (...args) => { regionBoxCalls++; return origRegionBox(...args); };
+
+  const leaseB = await h.regions.resolve({ mirror_subscription_id: 'm2', generation: 1, document_id: 'doc-1', sequence: 1, region_id: 'n1' }, 'scope-2');
+  const displayB = { subscription_id: 'disp-b', observed_by: 'scope-2', tab_id: 'tab-1', sequence: 1, hasShownFrame: true, parked: false, endLease() {} };
+  leaseB.attachDisplay(displayB);
+  try {
+    const before = regionBoxCalls;
+    assert.equal(await leaseB.publishCurrent(), true);
+    assert.equal(regionBoxCalls, before, 'steady viewer B uses cache before any scroll');
+
+    // Viewer A scrolls the shared tab -> viewer B must immediately revalidate on its next publishCurrent().
+    h.regions.prepareScroll(h.stream, null);
+    assert.equal(leaseB.isSteady(), false, 'prepareScroll by viewer A must mark viewer B lease moved');
+    assert.equal(await leaseB.publishCurrent(), true);
+    assert.equal(regionBoxCalls, before + 1, 'viewer B must revalidate immediately via regionBox instead of waiting 250 ms');
+  } finally {
+    await leaseB.close();
+  }
+});

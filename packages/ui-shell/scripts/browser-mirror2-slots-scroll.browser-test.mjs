@@ -116,7 +116,9 @@ test('Row 3241 C2: suspendForScroll keeps <video> slots alive during document an
     box.append(inner)
     const docVideo = doc.createElement('video')
     docVideo.style.cssText = 'display:block;width:240px;height:140px'
-    doc.body.append(box, docVideo)
+    const compVideo = doc.createElement('video')
+    compVideo.style.cssText = 'display:block;width:240px;height:140px;transform:scale(1.1)'
+    doc.body.append(box, docVideo, compVideo)
 
     let boxVideoRectCalls = 0
     let docVideoRectCalls = 0
@@ -125,12 +127,13 @@ test('Row 3241 C2: suspendForScroll keeps <video> slots alive during document an
     boxVideo.getBoundingClientRect = () => { boxVideoRectCalls++; return origBoxRect() }
     docVideo.getBoundingClientRect = () => { docVideoRectCalls++; return origDocRect() }
 
-    const map = new Map([['vbox', boxVideo], ['cbox', boxCanvas], ['vdoc', docVideo]])
-    const rev = new Map([[boxVideo, 'vbox'], [boxCanvas, 'cbox'], [docVideo, 'vdoc']])
+    const map = new Map([['vbox', boxVideo], ['cbox', boxCanvas], ['vdoc', docVideo], ['vcomp', compVideo]])
+    const rev = new Map([[boxVideo, 'vbox'], [boxCanvas, 'cbox'], [docVideo, 'vdoc'], [compVideo, 'vcomp']])
     const rec = new Map([
       ['vbox', { id: 'vbox', kind: 'tile', tag: 'video', parent: 'n0', size: [240, 140] }],
       ['cbox', { id: 'cbox', kind: 'tile', tag: 'canvas', parent: 'n0', size: [120, 60] }],
       ['vdoc', { id: 'vdoc', kind: 'tile', tag: 'video', parent: 'n0', size: [240, 140] }],
+      ['vcomp', { id: 'vcomp', kind: 'tile', tag: 'video', parent: 'n0', size: [240, 140] }],
     ])
     let latest = []
     let latestSlots = []
@@ -146,15 +149,16 @@ test('Row 3241 C2: suspendForScroll keeps <video> slots alive during document an
     slots.add('vbox')
     slots.add('cbox')
     slots.add('vdoc')
+    slots.add('vcomp')
     const pkt = (sequence, reset, ops = []) => ({
       wire: 2, subscription_id: 'sub1', tab_id: 't', generation: 1, document_id: 'd1',
       device_scale_factor: 2, sequence, reset, ops,
     })
     slots.apply(pkt(1, true))
-    for (let i = 0; i < 60 && latest.length < 3; i++) await new Promise(resolve => requestAnimationFrame(resolve))
+    for (let i = 0; i < 60 && latest.length < 4; i++) await new Promise(resolve => requestAnimationFrame(resolve))
     const before = [...latest]
 
-    // 1) Scrolling the inner box must keep vbox & vdoc alive while suspending cbox.
+    // 1) Scrolling the inner box must keep vbox & vdoc & vcomp alive while suspending cbox.
     boxVideoRectCalls = 0
     docVideoRectCalls = 0
     slots.suspendForScroll(box, 120)
@@ -164,7 +168,7 @@ test('Row 3241 C2: suspendForScroll keeps <video> slots alive during document an
     }
     const boxVideoRectCallsDuringScroll = boxVideoRectCalls
 
-    // 2) Scrolling the root document must keep BOTH videos alive while deferring layout reads.
+    // 2) Scrolling the root document must keep uncomposited videos alive while suspending composited vcomp.
     docVideoRectCalls = 0
     slots.suspendForScroll(doc, 80)
     const duringDocScroll = [...latest]
@@ -172,7 +176,7 @@ test('Row 3241 C2: suspendForScroll keeps <video> slots alive during document an
     slots.apply(pkt(6, false, [{ op: 'attr', id: 'vdoc', name: 'style', value: 'transform:scale(1.25)' }]))
     const docVideoRectCallsDuringScroll = docVideoRectCalls
 
-    // 3) Once scroll settles, deferred compositedSize refresh runs and cbox resumes.
+    // 3) Once scroll settles, deferred compositedSize refresh runs and cbox + vcomp resume.
     await new Promise(resolve => setTimeout(resolve, 140))
     const afterSettle = [...latest]
     const vdocCompositedAfterSettle = latestSlots.find(s => s.region_id === 'vdoc')?.composited ?? null
@@ -189,11 +193,11 @@ test('Row 3241 C2: suspendForScroll keeps <video> slots alive during document an
   })
 
   await page.close()
-  assert.deepEqual(out.before, ['cbox', 'vbox', 'vdoc'])
-  assert.deepEqual(out.duringBoxScroll, ['vbox', 'vdoc'], 'scrolling box must keep videos alive and only suspend canvas')
-  assert.deepEqual(out.duringDocScroll, ['vbox', 'vdoc'], 'document scroll must keep videos alive')
+  assert.deepEqual(out.before, ['cbox', 'vbox', 'vcomp', 'vdoc'])
+  assert.deepEqual(out.duringBoxScroll, ['vbox', 'vcomp', 'vdoc'], 'scrolling box must keep videos alive and only suspend canvas')
+  assert.deepEqual(out.duringDocScroll, ['vbox', 'vdoc'], 'document scroll must keep uncomposited videos alive and suspend composited video')
   assert.equal(out.boxVideoRectCallsDuringScroll, 0, 'scrolling box must defer compositedSize reads for video')
   assert.equal(out.docVideoRectCallsDuringScroll, 0, 'document scroll must defer compositedSize reads for video')
-  assert.deepEqual(out.afterSettle, ['cbox', 'vbox', 'vdoc'], 'canvas must resume after scroll settles')
+  assert.deepEqual(out.afterSettle, ['cbox', 'vbox', 'vcomp', 'vdoc'], 'canvas and composited video must resume after scroll settles')
   assert.ok(out.vdocCompositedAfterSettle !== null, 'deferred transform on video must refresh after scroll settles')
 })
