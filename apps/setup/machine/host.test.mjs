@@ -267,7 +267,7 @@ test("chariox-setup --browser brings only the Browser and says when it could not
 })
 test("the administrator's step runs the root installer's own files, last, and shows what it loads", async t => {
   const s = await steps(t, "exit 0"), log = join(s.dir, "calls")
-  const text = { ...files, "install-browser-dependencies.sh": `echo packages >>${log}; echo noise`, "install-root.sh": `echo "root $* $(ls "$(dirname "$0")" | wc -l)" >>${log}; echo noise; echo "Chrome for the Browser: 99 of 198 MB" >&3` }
+  const text = { ...files, "install-browser-dependencies.sh": `echo packages >>${log}; echo noise`, "install-root.sh": `echo "root $* $(ls "$(dirname "$0")" | wc -l | tr -d '[:space:]')" >>${log}; echo noise; echo "Chrome for the Browser: 99 of 198 MB" >&3` }
   const args = ["apt-get", "-", "kim", s.profiles, "", "", "600"], given = change => BROWSER_FILES.map(name => ({ ...text, ...change })[name])
   const good = s.run(PREPARE, [...args, ...given()])
   assert.equal(good.status, 0, good.stderr)
