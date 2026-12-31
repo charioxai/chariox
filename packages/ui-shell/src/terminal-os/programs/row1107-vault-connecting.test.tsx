@@ -145,7 +145,7 @@ function mountVault(t: test.TestContext) {
     dom.window.close()
     Object.assign(globalThis, prev)
   })
-  return { host, sent, render, setConnectivity, setOffline }
+  return { host, doc, entries, sent, render, setConnectivity, setOffline }
 }
 
 test("Row 1107 Gap 2: Vault actions stay enabled while connecting and queue through whenKernelReady", async t => {
@@ -202,4 +202,19 @@ test("Row 1107 Gap 2: Vault entry mutations queue while reconnecting and fail cl
   await settle()
   assert.equal(v.sent.length, 0, "offline Delete is never sent")
   assert.match(v.host.querySelector("[role=alert]")?.textContent ?? "", /Could not reach home\. Try again when it is back\./)
+})
+
+test("Row 3274: Replace of an entry the machine cannot read stays open in the window, and so does Delete", async t => {
+  const v = mountVault(t)
+  const [readable] = v.entries.state.get().entries
+  v.entries.show([readable!, { ...readable!, id: "damaged", name: "Mail password", unreadable: "One sentence." }])
+  await v.render()
+  const press = (selector: string) => act(async () => { v.doc.querySelector<HTMLElement>(selector)!.click() })
+  for (const [action, wanted, other] of [["replace", "[data-vault-new-form]", "[data-vault-delete-form]"], ["delete", "[data-vault-delete-form]", "[data-vault-new-form]"]] as const) {
+    await press("[data-vault-menu=damaged]")
+    await press(`[data-vault-entry-action=${action}]`)
+    await settle()
+    assert.equal(v.host.querySelectorAll(wanted).length, 1, `${action} shows its own form`)
+    assert.equal(v.host.querySelectorAll(other).length, 0, `${action} shows only its own form`)
+  }
 })

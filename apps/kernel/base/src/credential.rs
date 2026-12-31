@@ -372,10 +372,19 @@ impl CharioxCredentialRegistry {
         let Some(entry) = self.unreadable(id)? else {
             return Ok(None);
         };
-        let folder = self.set_aside_folder();
-        ensure_private_dir(&folder, OPERATION)?;
         // The id is the name of a file found in the folder, so neither path can lead elsewhere.
         let from = self.root.join(format!("{}.yaml", entry.id));
+        // Only what the file says makes it unreadable: one that the disk does not give out just now
+        // may hold a good entry and stays where it is.
+        let bytes = fs::read(&from).map_err(io_error(OPERATION))?;
+        if String::from_utf8(bytes).is_ok_and(|text| Self::parse_yaml(&from, &text).is_ok()) {
+            return Err(DaemonError::LocalTransport {
+                operation: OPERATION,
+                message: format!("The Vault entry `{id}` can be read again. Try once more."),
+            });
+        }
+        let folder = self.set_aside_folder();
+        ensure_private_dir(&folder, OPERATION)?;
         let stamp = crate::session::unix_epoch_ms();
         let to = (0..)
             .map(|again| folder.join(format!("{}.{}.yaml", entry.id, stamp + again)))
@@ -497,8 +506,12 @@ impl CharioxCredentialRegistry {
 
     fn read_yaml(path: &Path) -> Result<UserCredentialConfig, DaemonError> {
         let contents = fs::read_to_string(path).map_err(io_error("credential.read"))?;
+        Self::parse_yaml(path, &contents)
+    }
+
+    fn parse_yaml(path: &Path, contents: &str) -> Result<UserCredentialConfig, DaemonError> {
         let credential =
-            serde_yaml::from_str::<UserCredentialConfig>(&contents).map_err(|error| {
+            serde_yaml::from_str::<UserCredentialConfig>(contents).map_err(|error| {
                 DaemonError::LocalTransport {
                     operation: "credential.read",
                     message: format!("failed to parse credential `{}`: {error}", path.display()),
@@ -926,6 +939,19 @@ mod unreadable_entry_tests {
         let inventory = registry.inventory().unwrap();
         assert_eq!(inventory.credentials.len(), 5);
         assert!(inventory.unreadable.is_empty());
+    }
+
+    /// What cannot be opened just now may be a good entry: it is named, and it stays in its place.
+    #[test]
+    fn an_entry_that_cannot_be_opened_is_not_set_aside() {
+        let (_root, registry) = folder("credential-unopened-kept");
+        // A folder in the file's place fails to open for every user, root included.
+        let path = registry.path_for("unopened").unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(registry.unreadable("unopened").unwrap().is_some());
+        assert!(registry.set_aside_unreadable("unopened").is_err());
+        assert!(path.exists());
+        assert!(!registry.set_aside_folder().exists());
     }
 
     #[cfg(unix)]

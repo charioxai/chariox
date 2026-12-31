@@ -103,6 +103,7 @@ export const vaultStyles = `
   .terminal-os [data-vault-table] > tbody > tr.vault-detail-row > td, .terminal-os [data-vault-table] > tbody > .vault-new-row > td { display: block; }
   .terminal-os .vault-phone-meta { display: block; color: var(--muted); font-weight: 400; margin-top: calc(var(--density-pad-block) / 2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .terminal-os [data-vault-table] > tbody > tr[data-vault-unreadable] > .vault-unreadable { display: none; }
+  .terminal-os [data-vault-table] > tbody > tr[data-vault-unreadable] > th { font-weight: 600; }
   .terminal-os [data-vault-unreadable] .vault-phone-meta { overflow: visible; white-space: normal; }
   .terminal-os [data-vault-table] [data-vault-menu] { position: relative; }
   .terminal-os [data-vault-table] [data-vault-menu]::after { content: ""; position: absolute; inset: calc(var(--density-pad-block) * -1); }

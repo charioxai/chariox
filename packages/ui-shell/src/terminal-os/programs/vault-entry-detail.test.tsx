@@ -8,7 +8,7 @@ import { JSDOM } from "jsdom"
 import type { OutlineKernel, VaultEntriesModel, VaultEntry } from "@chariox/terminal-domain"
 import { vaultEntries, vaultUseBinding } from "@chariox/terminal-domain/vault"
 import { VaultEntryDetail } from "./vault-entry-detail.js"
-import { VaultSecretTable } from "./vault-secret-table.js"
+import { VaultSecretTable, type VaultEntryAction } from "./vault-secret-table.js"
 import { VaultUnreadableDetail } from "./vault-unreadable-detail.js"
 import { vaultStyles } from "./vault-styles.js"
 
@@ -421,7 +421,7 @@ test("Row 3274: an entry the machine cannot read shows its name and one sentence
     replaceUnreadable: async (id: string, secret: unknown) => { requests.push(["replace", id, secret]); return { ok: true } },
     refresh: async () => {},
   } as unknown as VaultEntriesModel
-  const show = (expanded: string | null, wanted: "replace" | "delete") => act(async () => root.render(<VaultSecretTable entries={entries} kernel={{ id: "kernel", projects: [] } as unknown as OutlineKernel} expanded={expanded} choose={(_, chosen) => { action = chosen }} close={() => {}} detail={entry => <VaultUnreadableDetail key={wanted} entry={entry} model={model} action={wanted} busy={false} close={() => { closed += 1 }} />} />))
+  const show = (expanded: string | null, wanted: VaultEntryAction) => act(async () => root.render(<VaultSecretTable entries={entries} kernel={{ id: "kernel", projects: [] } as unknown as OutlineKernel} expanded={expanded} choose={(_, chosen) => { action = chosen }} close={() => {}} detail={entry => <VaultUnreadableDetail key={wanted} entry={entry} model={model} initialAction={wanted} busy={false} close={() => { closed += 1 }} />} />))
   await show(null, "delete")
   const row = doc.querySelector("[data-vault-unreadable=damaged]")!
   assert.equal(row.querySelector("th span")!.textContent, "Mail password")
@@ -448,4 +448,10 @@ test("Row 3274: an entry the machine cannot read shows its name and one sentence
 
   await show("damaged", "replace")
   assert.equal(doc.querySelector<HTMLInputElement>("[data-vault-new-form] input[name=name]")!.value, "Mail password")
+
+  // A row that opens again after the Vault was locked and unlocked offers both and starts neither.
+  await show("damaged", "details")
+  assert.equal(doc.querySelectorAll("[data-vault-new-form], [data-vault-delete-form]").length, 0)
+  await press("[data-vault-detail] [data-vault-delete]")
+  assert.equal(doc.querySelectorAll("[data-vault-delete-form]").length, 1)
 })

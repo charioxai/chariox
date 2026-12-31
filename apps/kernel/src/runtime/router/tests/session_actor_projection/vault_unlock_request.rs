@@ -1426,6 +1426,36 @@ async fn an_unreadable_account_entry_leaves_the_room_and_account_lists() {
             assert!(answer.contains(id.as_str()), "{request} without {id}");
         }
     }
+
+    // The person removes the damaged account; its file goes aside and the other account stays.
+    fixture
+        .send(
+            serde_json::from_value(serde_json::json!({ "RemoveProviderAccountProfile": {
+                "provider": "claude", "account_profile": ids[0] } }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(!path.exists());
+    let folder = path
+        .parent()
+        .unwrap()
+        .with_file_name("vault")
+        .join("set-aside");
+    let kept = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(kept, ["id: cut"]);
+    let left = fixture
+        .send(
+            serde_json::from_value(serde_json::json!({ "ListProviderAccountProfiles": {} }))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let left = serde_json::to_string(&left).unwrap();
+    assert!(!left.contains(ids[0].as_str()) && left.contains(ids[1].as_str()));
 }
 
 // MP-08 / MP-10 / MP-11: owner operations use the real admission/router path.
