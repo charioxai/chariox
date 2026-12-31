@@ -466,6 +466,7 @@ export function createSettingsController({
         }
         if (started?.status === 'failed' || !started?.flow_id) {
           stopOAuthPoll();
+          statusMsg.textContent = '';
           errBox.textContent = describeOAuthErrorCode(started?.error_code, providerId);
           return;
         }
@@ -520,13 +521,16 @@ export function createSettingsController({
                   waitForServer(accountId, email);
                   callbacks.onAccountsChanged?.({ added: true, accountId });
                 } catch (regErr) {
+                  statusMsg.textContent = '';
                   errBox.textContent = regErr?.message || 'Sign-in succeeded, but saving the mail account failed.';
                 }
               } else if (flow.binding_status === 'denied') {
                 stopOAuthPoll();
+                statusMsg.textContent = '';
                 errBox.textContent = 'Account connection was cancelled; nothing was saved.';
               } else if (flow.binding_status === 'failed') {
                 stopOAuthPoll();
+                statusMsg.textContent = '';
                 errBox.textContent = 'Sign-in succeeded, but connecting the account failed. Try again.';
               }
             }
@@ -537,6 +541,7 @@ export function createSettingsController({
       } catch (err) {
         if (thisAttempt !== attempt) return;
         stopOAuthPoll();
+        statusMsg.textContent = '';
         errBox.textContent = describeOAuthErrorCode(err?.code, providerId);
       }
     });
