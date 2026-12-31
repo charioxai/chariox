@@ -499,15 +499,31 @@ export function unpackObserverSheets(payload) {
   return payload;
 }
 
-// A large stylesheet text travels once per snapshot epoch (pages repeat the same
-// sheet across shadow roots/links); records and ops reference it by digest.
+// A large stylesheet (or any >=128 B sheet repeated across shadow roots/links) travels
+// once per snapshot epoch; records and ops reference it by digest.
 export const sheetDigest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
+const SHEET_DEDUPE_MIN_BYTES = 2048;
+const SHEET_REPEATED_DEDUPE_MIN_BYTES = 128;
 export function dedupeMirrorSheets(packet, sent) {
+  const counts = new Map();
+  const count = text => {
+    if (typeof text === 'string' && text.length >= SHEET_REPEATED_DEDUPE_MIN_BYTES && text.length < SHEET_DEDUPE_MIN_BYTES) {
+      counts.set(text, (counts.get(text) ?? 0) + 1);
+    }
+  };
+  const countRecord = r => { count(r.css); if (r.adopted) for (const text of r.adopted) count(text); };
+  for (const r of packet.nodes ?? []) countRecord(r);
+  for (const op of packet.ops ?? []) {
+    if (op.op === 'children') for (const r of op.nodes) countRecord(r);
+    else if (op.op === 'css') count(op.css);
+    else if (op.op === 'adopted') for (const text of op.sheets) count(text);
+  }
   const sheets = {}, digests = new Map();
   const ref = text => {
-    if (typeof text !== 'string' || text.length < 2048) return null;
+    if (typeof text !== 'string' || text.length < SHEET_REPEATED_DEDUPE_MIN_BYTES) return null;
     let digest = digests.get(text);
     if (digest === undefined) { digest = sheetDigest(text); digests.set(text, digest); }
+    if (text.length < SHEET_DEDUPE_MIN_BYTES && (counts.get(text) ?? 0) < 2 && !sent.has(digest)) return null;
     if (!sent.has(digest)) { sent.add(digest); sheets[digest] = text; }
     return digest;
   };
@@ -2834,6 +2850,12 @@ export class Mirror2 {
     const frameUrl = resolvedFrames.has(entry.url) ? entry.url : unhashedUrl;
     const frameId = resolvedFrames.get(frameUrl);
     if (frameId) try { const reply = await world.connection.send('Page.getResourceContent', { frameId, url: frameUrl }, world.sessionId); body = reply.base64Encoded ? Buffer.from(reply.content, 'base64') : Buffer.from(reply.content, 'utf8'); } catch { body = null; }
+    // Row 3230: when the page's own request is still in flight (e.g. queued behind many lazy
+    // catalog thumbnails) and Chromium has not buffered bytes yet, never start a duplicate live
+    // Network.loadNetworkResource download; stay waiting until the page's request settles.
+    if (!body && stillInFlight) {
+      return { body: undefined, pendingUntil: 0, provisional: true, provisionalSettled: settledNow };
+    }
     const out = body ?? await this.cached(world, entry.url).catch(() => null);
     return { body: out, pendingUntil: 0, provisional: stillInFlight, provisionalSettled: stillInFlight ? settledNow : 0 };
   }

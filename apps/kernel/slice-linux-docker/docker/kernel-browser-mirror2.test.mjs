@@ -10198,3 +10198,86 @@ test('a failed credit without changes, or on a page that is leaving, asks for no
   leaving.now = false; host.browser.documentIdsByTarget.set('T', 'D2'); mirror.received(stream, { turn: 3, ops: [{ op: 'text', id: 'n2', text: 'b' }] }, 0, false); mirror.creditFailed(stream);
   assert.equal(stream.resetAt, 1, 'a new document starts with a snapshot anyway');
 });
+
+test('Row 3230: expired in-flight image without buffered bytes never falls back to Network.loadNetworkResource', async () => {
+  const bodies = new BrowserResponseBodies();
+  const obs = (method, params) => bodies.observe({ sessionId: 'S', method, params });
+  const slowPhoto = 'https://catalog.example/services/img/item-1';
+  const fullJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+  let getResourceContentCalls = 0;
+  let loadNetworkResourceCalls = 0;
+  const world = {
+    sessionId: 'S', ref: 'm', frame: { id: 'F', loaderId: 'D1' }, documentId: 'D1',
+    connection: {
+      async send(method) {
+        if (method === 'Network.getResponseBody') return { body: fullJpeg.toString('base64'), base64Encoded: true };
+        if (method === 'Page.getResourceContent') {
+          getResourceContentCalls++;
+          throw new Error('No resource with given URL found');
+        }
+        if (method === 'Network.loadNetworkResource') {
+          loadNetworkResourceCalls++;
+          return { resource: { success: false } };
+        }
+        if (method === 'Page.getResourceTree') {
+          return { frameTree: { frame: { id: 'F' }, resources: [{ url: slowPhoto }], childFrames: [] } };
+        }
+        throw new Error(`unexpected CDP method ${method}`);
+      },
+    },
+  };
+  const mirror = new Mirror2({ host: { browser: { responseBodies: bodies, documentIdsByTarget: new Map([['T', 'D1']]) }, tabs: new Map([['t', { target_id: 'T' }]]) } });
+  mirror.evaluate = async (_w, expr) => expr.includes('nearImages') ? { near: [['r1', 180, 180, 32400]], all: ['r1'] } : expr.includes('loaded(') ? [] : 0;
+  const stream = {
+    tab_id: 't', document_id: 'D1', issued: 1, movedAt: 0, loadedCount: 0, pageScroll: '0,0',
+    frameSlots: new Map(),
+    resources: new Map([['r1', { key: 'r1', kind: 'image', url: slowPhoto, state: 'new', tries: 0 }]]),
+  };
+
+  // Queued in-flight request: started > 4s ago, no response headers received yet (or Page.getResourceContent empty).
+  obs('Network.requestWillBeSent', { requestId: 'req-q1', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: slowPhoto, method: 'GET' } });
+  const reqEntry = [...bodies.requests.values()].find(e => e.requestId === 'req-q1');
+  reqEntry.startedAt = Date.now() - 10_000;
+
+  const whileInFlight = await mirror.materialize(world, stream, null, 1);
+  assert.equal(whileInFlight.length, 0, 'queued in-flight image with no buffered bytes must stay waiting');
+  assert.equal(loadNetworkResourceCalls, 0, 'must never issue duplicate Network.loadNetworkResource while request is in flight');
+  assert.equal(stream.resources.get('r1').state, 'waiting');
+  assert.equal(stream.resources.get('r1').tries, 0, 'waiting on an in-flight image must not burn failure tries');
+  assert.ok(getResourceContentCalls <= 1);
+
+  // Once the real page request finishes, materialize delivers the full bytes via Network.getResponseBody.
+  obs('Network.responseReceived', { requestId: 'req-q1', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: slowPhoto, status: 200, mimeType: 'image/jpeg' } });
+  obs('Network.loadingFinished', { requestId: 'req-q1' });
+  const afterFinish = await mirror.materialize(world, stream, null, 2);
+  assert.equal(afterFinish.length, 1, 'completed in-flight image must materialize immediately after loadingFinished');
+  assert.equal(Buffer.from(afterFinish[0].data_base64, 'base64').equals(fullJpeg), true);
+  assert.equal(loadNetworkResourceCalls, 0);
+});
+
+test('Row 3230: repeated sub-2KB component adoptedStyleSheets deduplicate across shadow roots', () => {
+  const repeated = '.tile-card{display:flex;flex-direction:column;border-radius:6px;padding:8px;background:#666;color:#fff}.tile-title{font-size:14px;line-height:1.3;margin-top:6px}';
+  const single = '.only-once{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;padding:16px;margin:0 auto;max-width:1200px;background:#fafafa;border:1px solid #eee}';
+  assert.ok(repeated.length >= 128 && repeated.length < 2048);
+  assert.ok(single.length >= 128 && single.length < 2048);
+  const sent = new Set();
+  const packet = {
+    nodes: [
+      { id: 'n1', kind: 'shadow', adopted: [repeated, single, '.tiny{}'] },
+      { id: 'n2', kind: 'shadow', adopted: [repeated] },
+      { id: 'n3', kind: 'shadow', adopted: [repeated] },
+    ],
+  };
+  dedupeMirrorSheets(packet, sent);
+  const digest = packet.nodes[0].adopted[0]?.ref;
+  assert.match(digest ?? '', /^[a-f0-9]{24}$/, 'repeated sub-2KB adopted sheet must travel as a digest ref');
+  assert.deepEqual(Object.keys(packet.sheets ?? {}), [digest]);
+  assert.deepEqual(packet.nodes[0].adopted, [{ ref: digest }, single, '.tiny{}']);
+  assert.deepEqual(packet.nodes[1].adopted, [{ ref: digest }]);
+  assert.deepEqual(packet.nodes[2].adopted, [{ ref: digest }]);
+  // Subsequent scroll delta carrying newly-mounted cards reuses the same digest without resending CSS text.
+  const delta = { ops: [{ op: 'children', id: 'n9', children: ['n10'], nodes: [{ id: 'n10', kind: 'shadow', adopted: [repeated] }] }] };
+  dedupeMirrorSheets(delta, sent);
+  assert.equal(delta.sheets, undefined);
+  assert.deepEqual(delta.ops[0].nodes[0].adopted, [{ ref: digest }]);
+});

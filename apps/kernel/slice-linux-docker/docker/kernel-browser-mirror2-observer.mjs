@@ -1908,7 +1908,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const packRepeatedSheets = payload => {
       const counts = new Map();
-      const count = text => { if (typeof text === 'string' && text.length >= 2048) counts.set(text, (counts.get(text) ?? 0) + 1); };
+      const count = text => { if (typeof text === 'string' && text.length >= 128) counts.set(text, (counts.get(text) ?? 0) + 1); };
       const countRecord = r => { count(r.css); if (r.adopted) for (const t of r.adopted) count(t); };
       for (const r of payload.nodes ?? []) countRecord(r);
       for (const op of payload.ops ?? []) {
@@ -1918,7 +1918,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       const table = [], index = new Map();
       const intern = text => {
-        if (typeof text !== 'string' || text.length < 2048 || (counts.get(text) ?? 0) < 2) return -1;
+        if (typeof text !== 'string' || text.length < 128 || (counts.get(text) ?? 0) < 2) return -1;
         let idx = index.get(text);
         if (idx === undefined) { idx = table.length; index.set(text, idx); table.push(text); }
         return idx;
