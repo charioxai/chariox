@@ -23,6 +23,31 @@ const stallWatchIdleMs = 450
 const stallFallbackTickMs = 16
 const contentScrollBlockSelector = "[data-room-terminal-screen], [data-room-terminal], .xterm"
 
+/** Custom bubbling event used by a Room's side-by-side Mirror2 Browser pane to hand unconsumed horizontal swipes to the strip. */
+export const stripWheelForwardEvent = "chariox-strip-wheel"
+
+export interface ForwardedStripWheel {
+  readonly dx: number
+  readonly dy: number
+  readonly deltaMode: number
+  readonly shiftKey: boolean
+  readonly ctrlKey: boolean
+  readonly at: number
+  readonly blockedByContent?: boolean
+}
+
+export function forwardStripWheel(target: Element | null, sample: ForwardedStripWheel): boolean {
+  if (!target) return false
+  const view = target.ownerDocument.defaultView
+  if (!view) return false
+  const event = new view.CustomEvent<ForwardedStripWheel>(stripWheelForwardEvent, {
+    bubbles: true,
+    cancelable: true,
+    detail: sample,
+  })
+  return !target.dispatchEvent(event)
+}
+
 function wheelDeltaPx(value: number, deltaMode: number, pageSize: number): number {
   if (!Number.isFinite(value)) return 0
   if (deltaMode === 1) return value * lineDeltaPx
@@ -95,6 +120,49 @@ export function useStripWheel(strip: RoomStrip, scrollOverview: (delta: number) 
       }
       scheduleStallTick(tick)
     }
+    const stepWheel = (
+      target: HTMLElement | null,
+      rawDx: number,
+      rawDy: number,
+      deltaMode: number,
+      shiftKey: boolean,
+      at: number,
+      alreadyBlocked: boolean,
+      current: RoomStrip,
+    ) => {
+      const paneWidth = targetPaneWidth(target, current)
+      // Shift turns the vertical wheel sideways; some browsers do it before the event, some leave it to the scroll.
+      const shiftHorizontal = shiftKey && rawDx === 0
+      const dx = wheelDeltaPx(shiftHorizontal ? rawDy : rawDx, deltaMode, paneWidth)
+      const dy = shiftHorizontal ? 0 : wheelDeltaPx(rawDy, deltaMode, current.size.height || paneWidth)
+      const blockedByContent = Boolean(
+        alreadyBlocked
+        || target?.closest(contentScrollBlockSelector)
+        || hasNestedHorizontalScroller(target, element, node => view.getComputedStyle(node).overflowX),
+      )
+      const now = view.performance.now()
+      const stalled = gesture?.phase === "switched" && (
+        (lastAliveFrameAt > 0 && now - lastAliveFrameAt >= stallThresholdMs)
+        || (lastStallEndedAt > 0 && now - lastStallEndedAt <= stallGraceMs)
+      )
+      const step = advanceWheelGesture(gesture, {
+        dx,
+        dy,
+        at,
+        paneWidth,
+        shiftKey,
+        blockedByContent,
+        stalled,
+      })
+      gesture = step.gesture
+      if (gesture.phase === "switched") {
+        if (stalled) { lastAliveFrameAt = now; lastStallEndedAt = 0 }
+        startStallWatch(now)
+      } else {
+        stopStallWatch()
+      }
+      return step
+    }
     const wheel = (event: WheelEvent) => {
       const { strip: current, scrollOverview: scrolled } = latest.current
       if (event.ctrlKey) {
@@ -111,38 +179,25 @@ export function useStripWheel(strip: RoomStrip, scrollOverview: (delta: number) 
       // With a single pane in the Room there are no neighbouring panes to switch to.
       if (stripPanes(current.layout).length <= 1) return
       const target = event.target instanceof view.HTMLElement ? event.target : (event.target as Node | null)?.parentElement ?? null
-      const paneWidth = targetPaneWidth(target, current)
-      // Shift turns the vertical wheel sideways; some browsers do it before the event, some leave it to the scroll.
-      const shiftHorizontal = event.shiftKey && event.deltaX === 0
-      const dx = wheelDeltaPx(shiftHorizontal ? event.deltaY : event.deltaX, event.deltaMode, paneWidth)
-      const dy = shiftHorizontal ? 0 : wheelDeltaPx(event.deltaY, event.deltaMode, current.size.height || paneWidth)
-      const blockedByContent = Boolean(
-        event.defaultPrevented
-        || target?.closest(contentScrollBlockSelector)
-        || hasNestedHorizontalScroller(target, element, node => view.getComputedStyle(node).overflowX),
-      )
-      const now = view.performance.now()
-      const stalled = gesture?.phase === "switched" && (
-        (lastAliveFrameAt > 0 && now - lastAliveFrameAt >= stallThresholdMs)
-        || (lastStallEndedAt > 0 && now - lastStallEndedAt <= stallGraceMs)
-      )
-      const step = advanceWheelGesture(gesture, {
-        dx,
-        dy,
-        at: event.timeStamp,
-        paneWidth,
-        shiftKey: event.shiftKey,
-        blockedByContent,
-        stalled,
-      })
-      gesture = step.gesture
-      if (gesture.phase === "switched") {
-        if (stalled) { lastAliveFrameAt = now; lastStallEndedAt = 0 }
-        startStallWatch(now)
-      } else {
-        stopStallWatch()
-      }
+      const step = stepWheel(target, event.deltaX, event.deltaY, event.deltaMode, event.shiftKey, event.timeStamp, event.defaultPrevented, current)
       if (step.preventDefault) event.preventDefault()
+      if (step.navigate !== 0) current.scroll(step.navigate)
+    }
+    const forwarded = (event: Event) => {
+      const detail = (event as CustomEvent<ForwardedStripWheel>).detail
+      if (!detail || detail.ctrlKey) return
+      const { strip: current, scrollOverview: scrolled } = latest.current
+      pinch = 0
+      if (current.overview) {
+        if (detail.blockedByContent) return
+        event.preventDefault()
+        scrolled(detail.dx || detail.dy)
+        return
+      }
+      if (stripPanes(current.layout).length <= 1) return
+      const target = event.target instanceof view.HTMLElement ? event.target : (event.target as Node | null)?.parentElement ?? null
+      const step = stepWheel(target, detail.dx, detail.dy, detail.deltaMode, detail.shiftKey, detail.at, detail.blockedByContent === true, current)
+      if (step.preventDefault || step.navigate !== 0) event.preventDefault()
       if (step.navigate !== 0) current.scroll(step.navigate)
     }
     let touch: { readonly x: number; readonly y: number } | null = null
@@ -175,13 +230,15 @@ export function useStripWheel(strip: RoomStrip, scrollOverview: (delta: number) 
       else if (scale > 1.2 && current.overview) current.leaveOverview()
     }
     element.addEventListener("wheel", wheel, { passive: false })
+    element.addEventListener(stripWheelForwardEvent, forwarded)
     element.addEventListener("touchstart", start, { passive: true })
     element.addEventListener("touchmove", move, { passive: true })
     element.addEventListener("touchend", end, { passive: true })
     element.addEventListener("gesturechange", gestureChange)
     return () => {
       stopStallWatch()
-      element.removeEventListener("wheel", wheel); element.removeEventListener("touchstart", start); element.removeEventListener("touchmove", move)
+      element.removeEventListener("wheel", wheel); element.removeEventListener(stripWheelForwardEvent, forwarded)
+      element.removeEventListener("touchstart", start); element.removeEventListener("touchmove", move)
       element.removeEventListener("touchend", end); element.removeEventListener("gesturechange", gestureChange)
     }
   }, [])
