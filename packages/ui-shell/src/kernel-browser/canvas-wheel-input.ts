@@ -9,14 +9,25 @@ export function bindBrowserCanvasWheel(canvas: HTMLCanvasElement, send: (input: 
   const wheel = new WheelScrollAccumulator()
   const onWheel = (event: WheelEvent) => {
     if (!event.isTrusted || event.ctrlKey) return
+    const shiftHorizontal = event.shiftKey && !event.deltaX
+    const rawDx = shiftHorizontal ? event.deltaY : event.deltaX
+    const rawDy = shiftHorizontal ? 0 : event.deltaY
+    // Row 3289: inside an embedded Browser card in a Room strip, let clearly horizontal swipes
+    // pass to the Room strip instead of swallowing them on the video canvas.
+    if (
+      (event.shiftKey || (Math.abs(rawDx) >= 2 * Math.abs(rawDy) && Math.abs(rawDx) > 0))
+      && canvas.closest(".interaction-browser-region")
+      && canvas.closest(".room-strip")
+    ) {
+      return
+    }
     const bounds = canvas.getBoundingClientRect()
     const page = viewport()
     if (!page) return
     const point = browserInputPoint(bounds, event.clientX, event.clientY, page)
     if (!point) return
     event.preventDefault()
-    const shiftHorizontal = event.shiftKey && !event.deltaX
-    const delta = wheel.take(shiftHorizontal ? event.deltaY : event.deltaX, shiftHorizontal ? 0 : event.deltaY, event.deltaMode, page)
+    const delta = wheel.take(rawDx, rawDy, event.deltaMode, page)
     if (delta) send({kind:"scroll",...point,...delta})
   }
   canvas.addEventListener("wheel", onWheel, {passive:false})

@@ -7,7 +7,6 @@ import {
   advanceWheelGesture,
   hasNestedHorizontalScroller,
   wheelGestureIdleMs,
-  wheelSwitchCooldownMs,
   wheelSwitchThreshold,
   type WheelGesture,
   type WheelSample,
@@ -169,20 +168,21 @@ test("Row 1258: a deliberate horizontal swipe switches exactly one pane and igno
   assert.equal(res.tile, 1)
 })
 
-test("Row 1258: a second deliberate swipe works only after gesture ends AND cooldown passes", () => {
+test("Row 1258 + 3289: same-gesture continuation is ignored, while a second deliberate swipe after a gap switches cleanly", () => {
   const first: WheelSample[] = [
     { at: 0, dx: 80, dy: 0, paneWidth: 560 },
     { at: 16, dx: 80, dy: 0, paneWidth: 560 }, // switches at t=16
   ]
-  // Too soon: idle ended (240ms > 220ms) but cooldown (350ms) has not elapsed (256 - 16 = 240 < 350)
-  const duringCooldown: WheelSample[] = [
+  // Immediate same-gesture continuation (no gap, no fall, same direction) must NOT switch a second time.
+  const sameGestureContinuation: WheelSample[] = [
     ...first,
-    { at: 16 + wheelGestureIdleMs + 20, dx: 160, dy: 0, paneWidth: 560 },
+    { at: 32, dx: 80, dy: 0, paneWidth: 560 },
+    { at: 48, dx: 60, dy: 0, paneWidth: 560 },
   ]
-  assert.deepEqual(runSamples(duringCooldown).switches, [1])
+  assert.deepEqual(runSamples(sameGestureContinuation).switches, [1])
 
-  // After both idle gap AND cooldown pass, a second deliberate swipe switches cleanly (either direction)
-  const secondAt = 16 + Math.max(wheelGestureIdleMs, wheelSwitchCooldownMs) + 30
+  // After the idle gap passes, a second deliberate swipe switches cleanly (either direction).
+  const secondAt = 16 + wheelGestureIdleMs + 20
   const twoSwipes: WheelSample[] = [
     ...first,
     { at: secondAt, dx: -80, dy: 0, paneWidth: 560 },
@@ -248,4 +248,169 @@ test("Row 1258: decaying momentum never skips a pane across 500 randomized timin
     const res = runSamples(samples, 2)
     assert.deepEqual(res.switches, [direction], `run ${run} (paneWidth=${paneWidth}) must switch exactly once`)
   }
+})
+
+/**
+ * Synthetic macOS-modeled horizontal trackpad swipe + exponential inertial run-out.
+ * Built from documented 60/120 Hz macOS wheel inertia behaviour (no raw Row 1258 recording remains on disk).
+ */
+function macSwipeWithRunout(
+  startAt: number,
+  direction: -1 | 1,
+  options: { readonly paneWidth?: number; readonly activeDeltas?: readonly number[]; readonly tailStart?: number; readonly tailDecay?: number; readonly tailDurationMs?: number; readonly frameMs?: number } = {},
+): WheelSample[] {
+  const paneWidth = options.paneWidth ?? 560
+  const frameMs = options.frameMs ?? 16
+  const activeDeltas = options.activeDeltas ?? [26, 48, 66, 58]
+  const tailDecay = options.tailDecay ?? 0.84
+  const tailDurationMs = options.tailDurationMs ?? 1400
+  const samples: WheelSample[] = []
+  let at = startAt
+  for (const mag of activeDeltas) {
+    samples.push({ at, dx: direction * mag, dy: 1, paneWidth })
+    at += frameMs
+  }
+  let mag = options.tailStart ?? (activeDeltas[activeDeltas.length - 1]! * 0.78)
+  const endAt = startAt + tailDurationMs
+  let step = 0
+  while (at <= endAt && mag >= 1) {
+    samples.push({ at, dx: direction * Math.round(mag), dy: 0, paneWidth })
+    step += 1
+    // Real macOS inertia stretches tick intervals from 16 ms to 60–95 ms near the end of the tail.
+    const dt = mag > 8 ? frameMs : mag > 3 ? 32 : Math.min(90, 40 + step * 3)
+    at += dt
+    mag *= tailDecay
+  }
+  return samples
+}
+
+/** Merge a second swipe starting at `nextStartAt` by truncating the previous swipe's run-out at `nextStartAt`. */
+function spliceSwipes(swipes: ReadonlyArray<{ readonly startAt: number; readonly samples: readonly WheelSample[] }>): WheelSample[] {
+  const out: WheelSample[] = []
+  for (let i = 0; i < swipes.length; i += 1) {
+    const nextStart = swipes[i + 1]?.startAt ?? Infinity
+    for (const sample of swipes[i]!.samples) {
+      if (sample.at < nextStart) out.push(sample)
+    }
+  }
+  return out
+}
+
+test("Row 3289: a single fast or slow Mac-modeled swipe with a 1.5s run-out switches strictly once", () => {
+  const fastRight = macSwipeWithRunout(0, 1, { activeDeltas: [42, 74, 92, 80], tailStart: 64, tailDecay: 0.86, tailDurationMs: 1500 })
+  assert.deepEqual(runSamples(fastRight, 0, 12).switches, [1])
+
+  const fastLeft = macSwipeWithRunout(0, -1, { activeDeltas: [40, 70, 88, 76], tailStart: 60, tailDecay: 0.86, tailDurationMs: 1500 })
+  assert.deepEqual(runSamples(fastLeft, 5, 12).switches, [-1])
+
+  // Slow deliberate swipe (~15 px per 16 ms frame) + decaying tail -> switches once.
+  const slowRight = macSwipeWithRunout(0, 1, {
+    activeDeltas: [14, 15, 16, 16, 16, 16, 16, 16, 16, 15],
+    tailStart: 12,
+    tailDecay: 0.78,
+    tailDurationMs: 900,
+  })
+  assert.deepEqual(runSamples(slowRight, 0, 12).switches, [1])
+})
+
+test("Row 3289: 2, 3, and 10 quick consecutive swipes during ongoing Mac run-out switch every pane in both directions", () => {
+  for (const direction of [1, -1] as const) {
+    const start = direction === 1 ? 0 : 12
+    for (const count of [2, 3, 10]) {
+      const planned = Array.from({ length: count }, (_, index) => {
+        const startAt = index * 220
+        return {
+          startAt,
+          samples: macSwipeWithRunout(startAt, direction, { activeDeltas: [28, 48, 62, 54], tailStart: 40, tailDecay: 0.76, tailDurationMs: 1400 }),
+        }
+      })
+      const res = runSamples(spliceSwipes(planned), start, 12)
+      assert.equal(res.switches.length, count, `${count} quick swipes (dir=${direction}) must switch ${count} panes, got ${res.switches.length}`)
+      assert.ok(res.switches.every(step => step === direction))
+      assert.equal(res.tile, start + direction * count)
+    }
+  }
+})
+
+test("Row 3289: quick consecutive slow swipes during slow run-out each switch one pane", () => {
+  const planned = [0, 340, 680].map(startAt => ({
+    startAt,
+    samples: macSwipeWithRunout(startAt, 1, {
+      activeDeltas: [14, 16, 16, 16, 16, 16, 16, 16, 16, 14],
+      tailStart: 10,
+      tailDecay: 0.65,
+      tailDurationMs: 700,
+    }),
+  }))
+  const res = runSamples(spliceSwipes(planned), 0, 5)
+  assert.deepEqual(res.switches, [1, 1, 1])
+  assert.equal(res.tile, 3)
+})
+
+test("Row 3289: immediate back-and-forth reversals during run-out switch without waiting, while a 2px lift bounce is ignored", () => {
+  // Forward swipe switches at t=32, then 48ms later (mid-run-out) user immediately swipes back, then forward, then back.
+  const backAndForth = spliceSwipes([
+    { startAt: 0, samples: macSwipeWithRunout(0, 1, { activeDeltas: [45, 60, 55] }) },
+    { startAt: 96, samples: macSwipeWithRunout(96, -1, { activeDeltas: [45, 60, 55] }) },
+    { startAt: 200, samples: macSwipeWithRunout(200, 1, { activeDeltas: [45, 60, 55] }) },
+    { startAt: 310, samples: macSwipeWithRunout(310, -1, { activeDeltas: [45, 60, 55] }) },
+  ])
+  const res = runSamples(backAndForth, 1, 5)
+  assert.deepEqual(res.switches, [1, -1, 1, -1])
+  assert.equal(res.tile, 1)
+
+  // A tiny 2px opposite bounce during run-out must NOT reopen into a second forward switch.
+  const tinyBounce: WheelSample[] = [
+    { at: 0, dx: 55, dy: 0, paneWidth: 560 },
+    { at: 16, dx: 65, dy: 0, paneWidth: 560 },
+    { at: 32, dx: 40, dy: 0, paneWidth: 560 }, // switches +1
+    { at: 48, dx: -2, dy: 0, paneWidth: 560 }, // 2px finger-lift bounce
+    { at: 64, dx: 30, dy: 0, paneWidth: 560 },
+    { at: 80, dx: 20, dy: 0, paneWidth: 560 },
+  ]
+  assert.deepEqual(runSamples(tinyBounce, 1, 5).switches, [1])
+})
+
+test("Row 3289: a second swipe after a short quiet gap (150ms) switches immediately without a 350ms cooldown trap", () => {
+  const samples: WheelSample[] = [
+    { at: 0, dx: 80, dy: 0, paneWidth: 560 },
+    { at: 16, dx: 80, dy: 0, paneWidth: 560 }, // switches +1 at t=16
+    // Quiet 150ms gap -> new swipe must count immediately (no 350ms cooldown lock).
+    { at: 166, dx: 80, dy: 0, paneWidth: 560 },
+    { at: 182, dx: 80, dy: 0, paneWidth: 560 }, // switches +1 at t=182
+  ]
+  assert.deepEqual(runSamples(samples, 0, 5).switches, [1, 1])
+})
+
+test("Row 3289: ordinary mouse wheel (vertical stays native; Shift+wheel rapid clicks step once per click)", () => {
+  // Ordinary vertical mouse wheel (deltaY = 120) never switches and never calls preventDefault, even right after a horizontal switch.
+  const switchThenVertical: WheelSample[] = [
+    { at: 0, dx: 80, dy: 0, paneWidth: 560 },
+    { at: 16, dx: 80, dy: 0, paneWidth: 560 }, // switches +1
+    { at: 48, dx: 0, dy: 120, paneWidth: 560 },
+    { at: 96, dx: 0, dy: 120, paneWidth: 560 },
+    { at: 144, dx: 0, dy: -120, paneWidth: 560 },
+  ]
+  const verticalRes = runSamples(switchThenVertical, 0, 5)
+  assert.deepEqual(verticalRes.switches, [1])
+  assert.deepEqual(verticalRes.prevented.slice(2), [false, false, false])
+
+  // Ordinary mouse wheel with Shift held: 3 clicks 180ms apart -> 3 panes, plus immediate reverse click -> back.
+  const shiftClicks: WheelSample[] = [
+    { at: 0, dx: 120, dy: 0, paneWidth: 560, shiftKey: true },
+    { at: 180, dx: 120, dy: 0, paneWidth: 560, shiftKey: true },
+    { at: 360, dx: 120, dy: 0, paneWidth: 560, shiftKey: true },
+    { at: 420, dx: -120, dy: 0, paneWidth: 560, shiftKey: true },
+  ]
+  assert.deepEqual(runSamples(shiftClicks, 0, 5).switches, [1, 1, 1, -1])
+})
+
+test("Row 3289: one continuous steady drag without falling speed never double-switches", () => {
+  const steadyDrag: WheelSample[] = Array.from({ length: 25 }, (_, i) => ({
+    at: i * 16,
+    dx: 22,
+    dy: 0,
+    paneWidth: 560,
+  }))
+  assert.deepEqual(runSamples(steadyDrag, 0, 5).switches, [1])
 })

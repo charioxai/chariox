@@ -19,6 +19,8 @@ import { useActionFailureNotice } from "./data/data-context.js"
 import { ensureInteractionBrowserRegionStyles } from "./interaction-browser-region-styles.js"
 import { setBrowserRegionSnapshot, useBrowserCommands } from "./ui-actions/browser-commands.js"
 import { reportUiError } from "./ui-error.js"
+import { forwardStripWheel } from "./use-strip-wheel.js"
+import { wheelGestureIdleMs } from "@chariox/terminal-os-model/dist/room-canvas-wheel.js"
 
 ensureInteractionBrowserRegionStyles()
 
@@ -175,6 +177,16 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
   useEffect(() => {
     const element = host.current!
     const frames = new Map<HTMLIFrameElement, () => void>()
+    let lastCropPanXAt = -Infinity
+    const toParentTimestamp = (event: WheelEvent, sourceView: Window | null, parentView: Window | null) => {
+      if (!sourceView || !parentView || sourceView === parentView) return event.timeStamp
+      const srcOrigin = sourceView.performance?.timeOrigin
+      const dstOrigin = parentView.performance?.timeOrigin
+      if (Number.isFinite(srcOrigin) && Number.isFinite(dstOrigin) && srcOrigin !== dstOrigin) {
+        return srcOrigin + event.timeStamp - dstOrigin
+      }
+      return event.timeStamp
+    }
     const moveCrop = (event: WheelEvent) => {
       if (event.ctrlKey) return
       const unitX = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientWidth : 1
@@ -186,6 +198,11 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
       const canX = dx > 0 ? element.scrollLeft < maxX - 1 : dx < 0 ? element.scrollLeft > 1 : false
       const canY = dy > 0 ? element.scrollTop < maxY - 1 : dy < 0 ? element.scrollTop > 1 : false
       if (!canX && !canY) return
+      if (canX) {
+        const target = event.currentTarget
+        const sourceView = target && typeof (target as Window).document === "object" ? (target as Window) : element.ownerDocument.defaultView
+        lastCropPanXAt = toParentTimestamp(event, sourceView, element.ownerDocument.defaultView)
+      }
       const x = Math.max(0, Math.min(maxX, element.scrollLeft + dx * unitX))
       const y = Math.max(0, Math.min(maxY, element.scrollTop + dy * unitY))
       event.preventDefault(); event.stopImmediatePropagation()
@@ -201,21 +218,51 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
       return canX || canY
     }
     // Row 655 + 953: once the crop reaches its scroll limit, wheel reaches the mirrored page or video canvas
-    // underneath; if the page itself is also at its limit, contain the wheel inside the card.
+    // underneath; if the page itself is also at its limit, contain vertical wheel inside the card, while
+    // forwarding unconsumed horizontal Room swipes to the enclosing PaneStrip (Row 3289).
     const contain = (event: WheelEvent) => {
       if (event.defaultPrevented || event.ctrlKey) return
       const target = event.currentTarget
       const doc = target && typeof (target as Window).document === "object" ? (target as Window).document : null
-      if (doc && (event.deltaMode !== 0 || (event.shiftKey && !event.deltaX))) {
-        const dx = event.deltaX || (event.shiftKey ? event.deltaY : 0)
-        const dy = event.shiftKey && !event.deltaX ? 0 : event.deltaY
-        const view = doc.defaultView
+      const shiftHorizontal = event.shiftKey && !event.deltaX
+      const dx = shiftHorizontal ? event.deltaY : event.deltaX
+      const dy = shiftHorizontal ? 0 : event.deltaY
+      const view = doc?.defaultView ?? element.ownerDocument.defaultView
+      if (doc && (event.deltaMode !== 0 || shiftHorizontal)) {
         const root = doc.scrollingElement
         const start = event.target as Node | null
         for (let cur: Element | null = start?.nodeType === 1 ? start as Element : start?.parentElement ?? null; cur; cur = cur.parentElement ?? ((cur.getRootNode() as ShadowRoot).host ?? null)) {
           if (hasScrollRoom(cur, dx, dy, cur === root, view)) return
         }
         if (root && hasScrollRoom(root, dx, dy, true, view)) return
+      }
+      const horizontalIntent = event.shiftKey || (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 0)
+      if (horizontalIntent && regionRoot.current?.closest(".room-strip")) {
+        const parentAt = toParentTimestamp(event, doc?.defaultView ?? null, element.ownerDocument.defaultView)
+        if (parentAt - lastCropPanXAt < wheelGestureIdleMs) {
+          lastCropPanXAt = parentAt
+          event.preventDefault()
+          return
+        }
+        if (doc) {
+          const root = doc.scrollingElement ?? doc.documentElement
+          const start = event.target as Node | null
+          for (let cur: Element | null = start?.nodeType === 1 ? start as Element : start?.parentElement ?? null; cur; cur = cur.parentElement ?? ((cur.getRootNode() as ShadowRoot).host ?? null)) {
+            if (hasScrollRoom(cur, dx, 0, cur === root, view)) return
+          }
+          if (root && hasScrollRoom(root, dx, 0, true, view)) return
+        }
+        event.preventDefault()
+        event.stopPropagation()
+        forwardStripWheel(regionRoot.current, {
+          dx: event.deltaX,
+          dy: event.deltaY,
+          deltaMode: event.deltaMode,
+          shiftKey: event.shiftKey,
+          ctrlKey: event.ctrlKey,
+          at: parentAt,
+        })
+        return
       }
       event.preventDefault()
     }
