@@ -1930,3 +1930,123 @@ async fn r3150_wait_for_wake_with_handoff_during_voice_verification_preserves_tr
         "mid-verification pre_roll plus live audio must arrive intact and in order"
     );
 }
+
+#[tokio::test]
+async fn row_3150_rejected_wake_verify_drain_does_not_skew_worker_offset_for_next_wake() {
+    // Regression: audio drained from `recorder` during a rejected wake's owner-voice
+    // verification is NOT sent to `worker.stdin`. `stream_bytes_sent` must stay strictly
+    // worker-relative so a subsequent accepted wake's `trigger.end_offset` slices only post-wake-2
+    // audio from `sent_tail`, never stale pre-wake audio.
+    let monitor = Arc::new(ScriptedSourceMonitor::new("mic-offset", &["mic-offset"]));
+    let (mut rec_tx, rec_rx) = tokio::io::duplex(65_536);
+    monitor.push_recorder(rec_rx);
+
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let (w_in_tx, mut w_in_rx) = tokio::io::duplex(65_536);
+    let (mut w_out_tx, w_out_rx) = tokio::io::duplex(16_384);
+    let w_closed = Arc::new(AtomicBool::new(false));
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w_in_tx),
+        stdout: w_out_rx,
+        stdin_closed: Arc::clone(&w_closed),
+    });
+
+    // Wake 1: NotSure (drains follow-up audio from recorder) -> AnotherVoice (rejected).
+    // Wake 2: Fits immediately (accepted).
+    let voice: Arc<dyn CallerVoiceCheck> = ScriptedVoice::new([
+        VoiceMatch::NotSure,
+        VoiceMatch::AnotherVoice,
+        VoiceMatch::Fits,
+    ]);
+
+    let monitor_task = Arc::clone(&monitor);
+    let factory_task = Arc::clone(&factory);
+    let wake_task = tokio::spawn(async move {
+        let mut pinned = None;
+        wait_for_wake_with_handoff(
+            &mut pinned,
+            monitor_task.as_ref(),
+            factory_task.as_ref(),
+            voice,
+            fast_timings(),
+            || true,
+            |_| {},
+            std::future::pending::<()>(),
+        )
+        .await
+    });
+
+    // Track exact byte count received by worker stdin.
+    let (worker_bytes_tx, mut worker_bytes_rx) = tokio::sync::watch::channel(0usize);
+    let drain_stdin = tokio::spawn(async move {
+        let mut sink = [0u8; 4096];
+        let mut total = 0usize;
+        while let Ok(n) = w_in_rx.read(&mut sink).await {
+            if n == 0 {
+                break;
+            }
+            total += n;
+            let _ = worker_bytes_tx.send(total);
+        }
+        total
+    });
+
+    w_out_tx.write_all(&READY_FRAME).await.unwrap();
+
+    // 1. Send 1,280 B of wake-1 audio (0x11) into worker stdin.
+    let wake1_audio = vec![0x11u8; 1_280];
+    rec_tx.write_all(&wake1_audio).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let _ = worker_bytes_rx.wait_for(|&n| n >= 1_280).await;
+    })
+    .await
+    .expect("worker must receive wake-1 audio");
+
+    // 2. Emit wake-1 trigger (end_offset = 1_280), then feed identifiable verify-drain bytes (0x22)
+    // that verify_wake_owner_voice drains from recorder during NotSure follow-up (never sent to KWS).
+    let trigger1 = vec![0x11u8; 1_280];
+    w_out_tx
+        .write_all(&make_heard_frame_with_meta_at(1_280, 1, 5, 420, &trigger1))
+        .await
+        .unwrap();
+    // Loud non-zero PCM matching fast_timings().extra_voice_bytes (1_280 B) so
+    // verify_wake_owner_voice drains exactly this chunk during NotSure follow-up (never sent to KWS).
+    let verify_drain = voice_tone_pcm(1_280, 440.0, 4_000.0);
+    rec_tx.write_all(&verify_drain).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 3. After wake-1 rejection, send wake-2 audio (0x33, 1_280 B) + post-wake-2 audio (0x77, 640 B).
+    // Worker stdin receives wake1 (1_280) + wake2 (1_280) + post_wake2 (640) = 3_200 B.
+    let wake2_audio = vec![0x33u8; 1_280];
+    let post_wake2_audio = vec![0x77u8; 640];
+    rec_tx.write_all(&wake2_audio).await.unwrap();
+    rec_tx.write_all(&post_wake2_audio).await.unwrap();
+    let expected_worker_total = wake1_audio.len() + wake2_audio.len() + post_wake2_audio.len();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let _ = worker_bytes_rx
+            .wait_for(|&n| n >= expected_worker_total)
+            .await;
+    })
+    .await
+    .expect("worker must receive wake-2 and post-wake-2 bytes");
+
+    // 4. Emit wake-2 trigger with worker-relative end_offset = 2_560 (right before post_wake2_audio).
+    let trigger2 = vec![0x33u8; 1_280];
+    w_out_tx
+        .write_all(&make_heard_frame_with_meta_at(2_560, 1, 5, 420, &trigger2))
+        .await
+        .unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(3), wake_task)
+        .await
+        .expect("second wake must complete")
+        .unwrap();
+    let WakeOutcome::Woke { pre_roll, .. } = outcome else {
+        panic!("expected WakeOutcome::Woke for second trigger");
+    };
+    let _ = drain_stdin.await;
+    assert_eq!(
+        pre_roll, post_wake2_audio,
+        "post-wake-2 pre_roll must contain strictly post-wake-2 audio (0x77), not stale pre-wake bytes"
+    );
+}
