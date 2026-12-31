@@ -18,7 +18,6 @@ import { newestCursor } from '../kernel-browser/page-cursor.js'
 import { browserHistoryEvent, historyShortcut } from '../kernel-browser/history-shortcut.js'
 import { mirrorChordKey, mirrorPageShortcut } from '../kernel-browser/page-shortcuts.js'
 import { browserTabShortcut, browserTabShortcutEvent } from '../kernel-browser/tab-strip-keys.js'
-import { mirrorWheelHandoffEvent, type MirrorWheelHandoffDetail } from '../kernel-browser/mirror-wheel-handoff.js'
 import { supportsPointerCursor } from '../kernel-browser/mirror-policy.js'
 import { focusBeyond, isPaneKey, leavePageByPaneKey, pageKeyExit } from '../kernel-browser/page-key-exit.js'
 import { getCurrentMirrorKeyboardTarget, isPhoneFieldDictating, isPhoneKeyboardActive, notifyBrowserHardwareKey, notifyBrowserKeyboardContextChange, notifyBrowserKeyboardFocus, notifyBrowserKeyboardTap, type BrowserDictationKey, type BrowserKeyboardTarget } from '../kernel-browser/phone-keyboard-sink.js'
@@ -2787,15 +2786,6 @@ export class BrowserMirror2Renderer {
       if (!forward && hit && !wheel.ctrlKey && (doc === this.doc && this.pageWheel || subtreeWheel(event))) {
         forwardStep(hit)
         return
-      }
-      if (!forward && !wheel.defaultPrevented && wheel.isTrusted && !wheel.ctrlKey) {
-        const CustomEventCtor = this.container.ownerDocument.defaultView?.CustomEvent ?? CustomEvent
-        const handoff = new CustomEventCtor<MirrorWheelHandoffDetail>(mirrorWheelHandoffEvent, {
-          bubbles: true,
-          cancelable: true,
-          detail: { event: wheel, doc },
-        })
-        if (!this.container.dispatchEvent(handoff)) return
       }
       if (!forward) {
         const hitTarget = target(event)

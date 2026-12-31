@@ -14,14 +14,11 @@ import { watchCardPopups, type CardPopup } from "../kernel-browser/card-popup-fo
 import { holdRoomBrowserLink } from "./room-browser-link.js"
 import { useCardForeground } from "./card-foreground.js"
 import { keepCardForeground } from "../kernel-browser/foreground-claim.js"
-import { mirrorWheelHandoffEvent, type MirrorWheelHandoffDetail } from "../kernel-browser/mirror-wheel-handoff.js"
 import { ActionControl } from "./action-control.js"
 import { useActionFailureNotice } from "./data/data-context.js"
 import { ensureInteractionBrowserRegionStyles } from "./interaction-browser-region-styles.js"
 import { setBrowserRegionSnapshot, useBrowserCommands } from "./ui-actions/browser-commands.js"
 import { reportUiError } from "./ui-error.js"
-import { forwardStripWheel } from "./use-strip-wheel.js"
-import { wheelHorizontalDominance } from "@chariox/terminal-os-model/dist/room-canvas-wheel.js"
 
 ensureInteractionBrowserRegionStyles()
 
@@ -91,59 +88,6 @@ export function shownDocument(region: RoomBrowserRegion, live: LiveDocument | nu
 export function shownOrigin(region: RoomBrowserRegion, popup: { readonly url: string } | null): string {
   if (popup) { try { const origin = new URL(popup.url).origin; if (origin !== "null") return origin } catch { /* the card's page */ } }
   return region.origin === "null" ? "Local page" : region.origin
-}
-
-/**
- * Whether an unconsumed wheel event on an embedded Browser card may be handed to the enclosing Room strip:
- * requires real user input (`isTrusted`), a multi-pane Room (`data-panes > 1`), clearly horizontal intent
- * (`|dx| >= 2 * |dy|` or `Shift + wheel`), and zero horizontal overflow on both the card crop and any
- * mirrored page / inner scroller under the pointer (so scrollable pages keep the swipe, including at edges).
- */
-export function canForwardBrowserCardWheel(params: {
-  readonly isTrusted: boolean
-  readonly dx: number
-  readonly dy: number
-  readonly shiftKey: boolean
-  readonly ctrlKey: boolean
-  readonly cropOverflowX: boolean
-  readonly docOverflowX: boolean
-  readonly stripPaneCount: number
-}): boolean {
-  if (!params.isTrusted || params.ctrlKey || params.stripPaneCount <= 1) return false
-  if (params.cropOverflowX || params.docOverflowX) return false
-  const absDx = Math.abs(params.dx)
-  if (absDx <= 0) return false
-  return params.shiftKey || absDx >= wheelHorizontalDominance * Math.abs(params.dy)
-}
-
-function isScrollableOverflow(value: string | undefined): boolean {
-  return value === "auto" || value === "scroll" || value === "overlay"
-}
-
-/**
- * Whether `start` sits inside a mirrored document (or enclosing same-origin nested iframe / Shadow DOM host)
- * that overflows horizontally — even when already at its scroll edge.
- */
-export function hasDocumentHorizontalOverflow(startDoc: Document, start: Node | null, stopDoc: Document | null): boolean {
-  let curDoc: Document | null = startDoc
-  let curNode: Node | null = start
-  while (curDoc && curDoc !== stopDoc) {
-    const curView: Window | null = curDoc.defaultView
-    const root = curDoc.scrollingElement ?? curDoc.documentElement
-    if (root && root.scrollWidth - root.clientWidth > 1) return true
-    let cur: Element | null = curNode?.nodeType === 1 ? curNode as Element : curNode?.parentElement ?? null
-    while (cur) {
-      if (cur !== root && curView && (cur.localName === "input" || isScrollableOverflow(curView.getComputedStyle(cur).overflowX)) && cur.scrollWidth - cur.clientWidth > 1) {
-        return true
-      }
-      cur = cur.parentElement ?? ((cur.getRootNode() as ShadowRoot).host ?? null)
-    }
-    let frameEl: Element | null = null
-    try { frameEl = curView?.frameElement ?? null } catch { frameEl = null }
-    curNode = frameEl
-    curDoc = frameEl?.ownerDocument ?? null
-  }
-  return false
 }
 
 export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({ region, roomBinding, browser, onOpenFullTab }: { readonly roomBinding?:RoomBrowserBinding; readonly region: RoomBrowserRegion; readonly browser: InteractionBrowser; readonly onOpenFullTab: (tabId: string) => void }) {
@@ -231,15 +175,6 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
   useEffect(() => {
     const element = host.current!
     const frames = new Map<HTMLIFrameElement, () => void>()
-    const toParentTimestamp = (event: WheelEvent, sourceView: Window | null, parentView: Window | null) => {
-      if (!sourceView || !parentView || sourceView === parentView) return event.timeStamp
-      const srcOrigin = sourceView.performance?.timeOrigin
-      const dstOrigin = parentView.performance?.timeOrigin
-      if (Number.isFinite(srcOrigin) && Number.isFinite(dstOrigin) && srcOrigin !== dstOrigin) {
-        return srcOrigin + event.timeStamp - dstOrigin
-      }
-      return event.timeStamp
-    }
     const moveCrop = (event: WheelEvent) => {
       if (event.ctrlKey) return
       const unitX = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientWidth : 1
@@ -256,68 +191,25 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
       event.preventDefault(); event.stopImmediatePropagation()
       element.scrollTo(x, y)
     }
+    const scrollableOverflow = (value: string | undefined) => value === "auto" || value === "scroll" || value === "overlay"
     const hasScrollRoom = (scroller: Element, dx: number, dy: number, isRoot: boolean, view: Window | null) => {
       const style = !isRoot && view ? view.getComputedStyle(scroller) : null
-      const allowX = isRoot || isScrollableOverflow(style?.overflowX)
-      const allowY = isRoot || isScrollableOverflow(style?.overflowY)
+      const allowX = isRoot || scrollableOverflow(style?.overflowX)
+      const allowY = isRoot || scrollableOverflow(style?.overflowY)
       const canX = allowX && (dx > 0 ? scroller.scrollLeft < scroller.scrollWidth - scroller.clientWidth - 0.5 : dx < 0 ? scroller.scrollLeft > 0.5 : false)
       const canY = allowY && (dy > 0 ? scroller.scrollTop < scroller.scrollHeight - scroller.clientHeight - 0.5 : dy < 0 ? scroller.scrollTop > 0.5 : false)
       return canX || canY
     }
-    const tryForwardMirroredWheel = (event: WheelEvent, doc: Document): boolean => {
-      const shiftHorizontal = event.shiftKey && !event.deltaX
-      const dx = shiftHorizontal ? event.deltaY : event.deltaX
-      const dy = shiftHorizontal ? 0 : event.deltaY
-      const strip = regionRoot.current?.closest<HTMLElement>(".room-strip") ?? null
-      const stripPaneCount = strip ? Number(strip.dataset.panes ?? "0") : 0
-      const cropOverflowX = element.scrollWidth - element.clientWidth > 1
-      const docOverflowX = hasDocumentHorizontalOverflow(doc, event.target as Node | null, element.ownerDocument)
-      if (!canForwardBrowserCardWheel({
-        isTrusted: event.isTrusted,
-        dx,
-        dy,
-        shiftKey: event.shiftKey,
-        ctrlKey: event.ctrlKey,
-        cropOverflowX,
-        docOverflowX,
-        stripPaneCount,
-      })) return false
-      const parentAt = toParentTimestamp(event, doc.defaultView, element.ownerDocument.defaultView)
-      const handled = forwardStripWheel(regionRoot.current, {
-        dx: event.deltaX,
-        dy: event.deltaY,
-        deltaMode: event.deltaMode,
-        shiftKey: event.shiftKey,
-        ctrlKey: event.ctrlKey,
-        at: parentAt,
-      })
-      if (handled) {
-        event.preventDefault()
-        event.stopPropagation()
-      }
-      return handled
-    }
-    const onMirrorWheelHandoff = (event: Event) => {
-      const detail = (event as CustomEvent<MirrorWheelHandoffDetail>).detail
-      if (!detail || detail.event.defaultPrevented || detail.event.ctrlKey) return
-      if (tryForwardMirroredWheel(detail.event, detail.doc)) {
-        event.preventDefault()
-      }
-    }
     // Row 655 + 953: once the crop reaches its scroll limit, wheel reaches the mirrored page or video canvas
-    // underneath; if the page itself is also at its limit, contain vertical/diagonal wheel inside the card, while
-    // forwarding trusted clearly horizontal Room swipes from a mirrored iframe to a multi-pane Room strip when
-    // nothing in the card overflows horizontally (Row 3289). Video cards stay unchanged because their remote DOM
-    // overflow is unknown.
+    // underneath; if the page itself is also at its limit, contain the wheel inside the card.
     const contain = (event: WheelEvent) => {
       if (event.defaultPrevented || event.ctrlKey) return
       const target = event.currentTarget
       const doc = target && typeof (target as Window).document === "object" ? (target as Window).document : null
-      const shiftHorizontal = event.shiftKey && !event.deltaX
-      const dx = shiftHorizontal ? event.deltaY : event.deltaX
-      const dy = shiftHorizontal ? 0 : event.deltaY
-      const view = doc?.defaultView ?? element.ownerDocument.defaultView
-      if (doc && (event.deltaMode !== 0 || shiftHorizontal)) {
+      if (doc && (event.deltaMode !== 0 || (event.shiftKey && !event.deltaX))) {
+        const dx = event.deltaX || (event.shiftKey ? event.deltaY : 0)
+        const dy = event.shiftKey && !event.deltaX ? 0 : event.deltaY
+        const view = doc.defaultView
         const root = doc.scrollingElement
         const start = event.target as Node | null
         for (let cur: Element | null = start?.nodeType === 1 ? start as Element : start?.parentElement ?? null; cur; cur = cur.parentElement ?? ((cur.getRootNode() as ShadowRoot).host ?? null)) {
@@ -325,12 +217,10 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
         }
         if (root && hasScrollRoom(root, dx, dy, true, view)) return
       }
-      if (doc && tryForwardMirroredWheel(event, doc)) return
       event.preventDefault()
     }
     element.addEventListener("wheel", moveCrop, { capture: true, passive: false })
     element.addEventListener("wheel", contain, { passive: false })
-    element.addEventListener(mirrorWheelHandoffEvent, onMirrorWheelHandoff)
     const docObservers = new Map<Document, MutationObserver>()
     const collectFrames = (scope: ParentNode, seen: Set<HTMLIFrameElement>, seenDocs: Set<Document>) => {
       for (const frame of Array.from(scope.querySelectorAll("iframe"))) {
@@ -395,7 +285,6 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
       docObservers.clear()
       element.removeEventListener("wheel", moveCrop, true)
       element.removeEventListener("wheel", contain, false)
-      element.removeEventListener(mirrorWheelHandoffEvent, onMirrorWheelHandoff)
       for (const release of frames.values()) release()
       frames.clear()
     }
