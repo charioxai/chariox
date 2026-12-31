@@ -1259,8 +1259,20 @@ async fn mcp_rpc(
     let response = crate::transport::mcp_server::handle_json_rpc_value(router, auth_token, payload)
         .await
         .expect("MCP JSON-RPC call should succeed");
+    assert_eq!(response.status(), hyper::StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    serde_json::from_slice(&bytes).expect("MCP JSON-RPC response must be JSON")
+    let text = String::from_utf8(bytes.to_vec()).expect("MCP response must be UTF-8");
+    if let Some(last_data) = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .last()
+    {
+        serde_json::from_str(last_data)
+            .unwrap_or_else(|err| panic!("MCP SSE data must be JSON ({err}): {text}"))
+    } else {
+        serde_json::from_str(&text)
+            .unwrap_or_else(|err| panic!("MCP JSON-RPC response must be JSON ({err}): {text}"))
+    }
 }
 
 /// Row 3147 Case 5 (1): a question whose Assistant provider run is just starting while an App is
@@ -1376,12 +1388,16 @@ fn row_3147_case5_starting_question_survives_app_install_and_answers_once() {
         app.providers_mut().insert_run_for_test(running.clone());
         app.update_provider_run_projection(running);
         let crate::session::PromptSubmissionOutcome::Started { prompt } = app
-            .submit_prompt(
+            .prompt_owner_submit_prepared_prompt(
                 &session_id,
-                &attachment_id,
-                Some(&assistant_id),
-                "answer once while app installs",
-                Vec::new(),
+                crate::session::PromptQueueItem::new(
+                    "prompt-r3147-case5-once",
+                    &attachment_id,
+                    &assistant_id,
+                    "answer once while app installs",
+                    crate::session::PromptStatus::Queued,
+                ),
+                false,
             )
             .unwrap()
         else {
