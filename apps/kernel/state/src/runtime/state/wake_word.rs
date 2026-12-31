@@ -15,7 +15,7 @@ use tokio::io::AsyncRead;
 
 use super::press_to_talk::{
     listening_result_reason, log_talk_end, stop_source_to_end_reason, FinishJob, FinishSource,
-    FinishableAudio, FinishedTurn, CAPTURE_CLOSE_TIMEOUT,
+    FinishableAudio, FinishedTurn, LiveMicHandoff, MicCoordinator, CAPTURE_CLOSE_TIMEOUT,
 };
 use super::KernelRuntimeState;
 use crate::calls::caller_voice::CallerVoiceCheck;
@@ -23,9 +23,10 @@ use crate::device::{DeviceServices, TalkKeySignal, TalkStopSource};
 use crate::local::{LockTalk, LockTalkState};
 use crate::voice::press_to_talk::{record_pinned, ListenEndReason};
 use crate::voice::wake_word::{
-    failed_listen_spoken_for_language, refused_voice_spoken_for_language, wait_for_wake, BoxFuture,
-    KwsModelPaths, PreRollAudio, PrefixedVoiceCheck, ProcessKwsWorkerFactory, WakeOutcome,
-    WakePauseReason, WakeSourceMonitor, WakeTimings, KWS_ZH_EN_3M_TOTAL_BYTES,
+    failed_listen_spoken_for_language, refused_voice_spoken_for_language,
+    wait_for_wake_with_handoff, BoxFuture, KwsModelPaths, PreRollAudio, PrefixedVoiceCheck,
+    ProcessKwsWorkerFactory, WakeOutcome, WakePauseReason, WakeSourceMonitor, WakeTimings,
+    KWS_ZH_EN_3M_TOTAL_BYTES,
 };
 
 /// Re-check interval while paused waiting for voice print / Assistant / wake-word model.
@@ -66,22 +67,25 @@ impl KernelRuntimeState {
     /// Background wake-word loop run alongside `listen_to_presses`.
     pub(super) async fn listen_for_hey_phone(
         &self,
-        mic_owner: &tokio::sync::Mutex<()>,
+        mic: &MicCoordinator,
         finish_tx: &super::press_to_talk::TalkFinishSender,
     ) {
         let device = self.device_services_arc();
         let mut hey_phone = device.subscribe_hey_phone_changes();
         let mut locked = device.subscribe_lock_changes();
         let mut signal = device.subscribe_talk_signal();
+        let mut press_listening = mic.subscribe_press_listening();
         let mut pinned_source: Option<String> = None;
 
         loop {
             let _ = *hey_phone.borrow_and_update();
             let _ = *locked.borrow_and_update();
             let sig_now = *signal.borrow_and_update();
-            let press_active = sig_now.pending_press(device.taken_talk_press()).is_some();
+            let press_active = *press_listening.borrow_and_update()
+                || sig_now.pending_press(device.taken_talk_press()).is_some();
 
             if !device.hey_phone_while_locked() {
+                mic.clear_handoff();
                 pinned_source = None;
                 device.set_hey_phone_status(None);
                 if hey_phone.changed().await.is_err() {
@@ -206,6 +210,9 @@ impl KernelRuntimeState {
             };
 
             if !device.is_locked() || self.owned.calls.call_open() || press_active {
+                if !device.is_locked() || self.owned.calls.call_open() {
+                    mic.clear_handoff();
+                }
                 // Event 980122 (a): "Hey phone" never claims or clears the Talk display here;
                 // it only clears a talk that it claimed and showed itself after waking.
                 let has_print = owner_voice
@@ -223,6 +230,7 @@ impl KernelRuntimeState {
                     changed = hey_phone.changed() => if changed.is_err() { return; },
                     changed = locked.changed() => if changed.is_err() { return; },
                     changed = signal.changed() => if changed.is_err() { return; },
+                    changed = press_listening.changed() => if changed.is_err() { return; },
                     () = tokio::time::sleep(PAUSE_RECHECK) => {}
                 }
                 continue;
@@ -311,13 +319,20 @@ impl KernelRuntimeState {
                         }
                         continue;
                     }
+                    changed = press_listening.wait_for(|active| *active) => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     () = self.call_opens() => continue,
-                    guard = mic_owner.lock() => guard,
+                    guard = mic.lock() => guard,
                 }
             };
             if !device.is_locked()
                 || !device.hey_phone_while_locked()
                 || self.owned.calls.call_open()
+                || *press_listening.borrow_and_update()
                 || signal
                     .borrow()
                     .pending_press(device.taken_talk_press())
@@ -326,6 +341,9 @@ impl KernelRuntimeState {
                 drop(mic_guard);
                 continue;
             }
+            // No double-press owns the microphone now; drop any unclaimed handoff before opening a
+            // fresh wake-word stream.
+            mic.clear_handoff();
             let hey_phone_turned_off = async {
                 loop {
                     if !device.hey_phone_while_locked() {
@@ -340,6 +358,7 @@ impl KernelRuntimeState {
             let wake_base = *signal.borrow_and_update();
             let wake_base_press = wake_base.newest_press.unwrap_or(0);
             let wake_base_stop = wake_base.ended_up_to;
+            let mut handoff_signal = signal.clone();
 
             let outcome = tokio::select! {
                 biased;
@@ -357,7 +376,7 @@ impl KernelRuntimeState {
                     WakeOutcome::Stopped
                 }
                 changed = signal.wait_for(|s| {
-                    s.pending_press(wake_base_press).is_some() || s.ended_up_to > wake_base_stop
+                    s.ended_up_to > wake_base_stop && s.pending_press(wake_base_press).is_none()
                 }) => {
                     if changed.is_err() {
                         return;
@@ -365,7 +384,7 @@ impl KernelRuntimeState {
                     WakeOutcome::Stopped
                 }
                 () = self.call_opens() => WakeOutcome::Stopped,
-                woke = wait_for_wake(
+                woke = wait_for_wake_with_handoff(
                     &mut pinned_source,
                     &monitor,
                     &worker_factory,
@@ -373,6 +392,11 @@ impl KernelRuntimeState {
                     WakeTimings::default(),
                     move || lock_device.is_locked(),
                     move |status| status_device.set_hey_phone_status(status),
+                    async move {
+                        let _ = handoff_signal
+                            .wait_for(|s| s.pending_press(wake_base_press).is_some())
+                            .await;
+                    },
                 ) => woke,
             };
 
@@ -385,6 +409,21 @@ impl KernelRuntimeState {
                 used_follow_up: _,
             } = outcome
             else {
+                if let WakeOutcome::HandedOff { recorder, pre_roll } = outcome {
+                    if device.is_locked()
+                        && device.talks_while_locked()
+                        && !self.owned.calls.call_open()
+                    {
+                        if let Some(pressed_ms) = signal.borrow().pending_press(wake_base_press) {
+                            mic.store_handoff(LiveMicHandoff {
+                                pressed_ms,
+                                handed_at: Instant::now(),
+                                recorder,
+                                pre_roll,
+                            });
+                        }
+                    }
+                }
                 drop(mic_guard);
                 continue;
             };
@@ -1296,10 +1335,10 @@ mod tests {
             .expect("enable Hey phone");
         assert!(device.hey_phone_while_locked());
 
-        let mic_owner = Arc::new(tokio::sync::Mutex::new(()));
+        let mic = Arc::new(crate::runtime::state::press_to_talk::MicCoordinator::new());
         let (finish_tx, _finish_rx) = tokio::sync::mpsc::unbounded_channel();
         let loop_state = Arc::clone(&state);
-        let loop_mic = Arc::clone(&mic_owner);
+        let loop_mic = Arc::clone(&mic);
         let task = tokio::spawn(async move {
             loop_state.listen_for_hey_phone(&loop_mic, &finish_tx).await;
         });

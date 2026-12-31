@@ -525,6 +525,108 @@ pub(super) enum TalkFocus {
     Remote(crate::local::LockTalkAgent),
 }
 
+/// Maximum age of a handed-off live wake-word recorder before double-press ignores it and opens a
+/// fresh `pw-record` stream instead.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+const LIVE_MIC_HANDOFF_MAX_AGE: Duration = Duration::from_secs(2);
+
+/// Already-open `pw-record` stream and short trailing PCM handed from `"Hey phone"` straight into
+/// locked double-press so the first syllable is never lost to PipeWire teardown and cold re-open.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub(super) struct LiveMicHandoff {
+    pub(super) pressed_ms: u64,
+    pub(super) handed_at: Instant,
+    pub(super) recorder: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    pub(super) pre_roll: Vec<u8>,
+}
+
+/// Coordinates single microphone ownership, zero-gap live recorder handoff from `"Hey phone"` to
+/// locked double-press, and Half-1 listening arbitration so `"Hey phone"` never races to re-open
+/// the microphone before `talk_on_lock_screen` claims a handed-off stream.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub(super) struct MicCoordinator {
+    owner: tokio::sync::Mutex<()>,
+    handoff: StdMutex<Option<LiveMicHandoff>>,
+    press_listening: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl MicCoordinator {
+    pub(super) fn new() -> Self {
+        let (press_listening, _) = tokio::sync::watch::channel(false);
+        Self {
+            owner: tokio::sync::Mutex::new(()),
+            handoff: StdMutex::new(None),
+            press_listening,
+        }
+    }
+
+    pub(super) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.owner.lock().await
+    }
+
+    pub(super) fn subscribe_press_listening(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.press_listening.subscribe()
+    }
+
+    pub(super) fn begin_press_listening(&self, pressed_ms: u64) -> PressListeningGuard<'_> {
+        let _ = self.press_listening.send_replace(true);
+        PressListeningGuard {
+            mic: self,
+            pressed_ms,
+        }
+    }
+
+    pub(super) fn store_handoff(&self, handoff: LiveMicHandoff) {
+        let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(handoff);
+    }
+
+    pub(super) fn take_handoff_for_press(
+        &self,
+        pressed_ms: u64,
+    ) -> Option<(Box<dyn tokio::io::AsyncRead + Send + Unpin>, Vec<u8>)> {
+        let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        let handoff = slot.take()?;
+        if handoff.pressed_ms == pressed_ms
+            && handoff.handed_at.elapsed() < LIVE_MIC_HANDOFF_MAX_AGE
+        {
+            Some((handoff.recorder, handoff.pre_roll))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn clear_handoff_up_to(&self, pressed_ms: u64) {
+        let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|handoff| handoff.pressed_ms <= pressed_ms)
+        {
+            *slot = None;
+        }
+    }
+
+    pub(super) fn clear_handoff(&self) {
+        let mut slot = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub(super) struct PressListeningGuard<'a> {
+    mic: &'a MicCoordinator,
+    pressed_ms: u64,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl Drop for PressListeningGuard<'_> {
+    fn drop(&mut self) {
+        self.mic.clear_handoff_up_to(self.pressed_ms);
+        let _ = self.mic.press_listening.send_replace(false);
+    }
+}
+
 impl KernelRuntimeState {
     /// The phone stops listening when the key handler takes the press back (one more press, a dark screen), on a
     /// tap, when a call comes, and when the phone is unlocked: outside the lock screen nothing would say that it records.
@@ -535,16 +637,17 @@ impl KernelRuntimeState {
         // Publish inactive talk state at kernel startup so any stale `chariox-kiosk-talk-state`
         // left from a previous run or crash is cleared immediately.
         self.device_services().report_kiosk_talk_state(false, None);
-        // Single microphone owner shared across double-press / Talk and "Hey phone" so the two
-        // listeners never open competing pw-record streams or overlap spoken notices.
-        let mic_owner = tokio::sync::Mutex::new(());
+        // Single microphone coordinator shared across double-press / Talk and "Hey phone" so the
+        // two listeners never open competing pw-record streams and locked double-press can reuse
+        // "Hey phone"'s already-open stream with zero teardown/re-open gap.
+        let mic = MicCoordinator::new();
         // Single FIFO finish queue shared by double-press and "Hey phone": slots are taken the
-        // instant LISTENING ends (after recorder and mic_owner are dropped), so Talk 2 takes the
+        // instant LISTENING ends (after recorder and mic lock are dropped), so Talk 2 takes the
         // microphone and screen at once while Talk 1's words still finish and deliver in order.
         let (finish_tx, finish_rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::join!(
-            self.listen_to_presses(&mic_owner, &finish_tx),
-            self.listen_for_hey_phone(&mic_owner, &finish_tx),
+            self.listen_to_presses(&mic, &finish_tx),
+            self.listen_for_hey_phone(&mic, &finish_tx),
             self.run_finish_worker(finish_rx),
             self.load_speech_while_locked()
         );
@@ -1018,11 +1121,7 @@ impl KernelRuntimeState {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn listen_to_presses(
-        &self,
-        mic_owner: &tokio::sync::Mutex<()>,
-        finish_tx: &TalkFinishSender,
-    ) {
+    async fn listen_to_presses(&self, mic: &MicCoordinator, finish_tx: &TalkFinishSender) {
         let device = self.device_services();
         let mut signal = device.subscribe_talk_signal();
         let mut last_taken = device.taken_talk_press();
@@ -1034,6 +1133,7 @@ impl KernelRuntimeState {
                 if is_fresh(pressed_ms) {
                     let owner = self.kernel_owner_user_id();
                     if self.owned.calls.call_open() {
+                        mic.clear_handoff_up_to(pressed_ms);
                         log_talk_end("listening", "double_press", "call_open", Duration::ZERO);
                         let Some(re_pressed) = self
                             .show_press_notice(
@@ -1055,6 +1155,7 @@ impl KernelRuntimeState {
                         continue;
                     }
                     if self.voice_conversations().has_live_conversation(&owner) {
+                        mic.clear_handoff_up_to(pressed_ms);
                         log_talk_end(
                             "listening",
                             "double_press",
@@ -1083,6 +1184,7 @@ impl KernelRuntimeState {
                     // Row 2429: the kernel decides whether the phone was unlocked at press 1,
                     // never the page.
                     let started_unlocked = !device.is_locked();
+                    let listening_guard = mic.begin_press_listening(pressed_ms);
                     let talk_owner = device.claim_talk_display();
                     device.report_kiosk_talk_state_for(talk_owner, true, Some(pressed_ms));
                     let read_aloud_pause = self.voice_conversations().suspend_read_aloud(&owner);
@@ -1092,7 +1194,8 @@ impl KernelRuntimeState {
                     let exit = if started_unlocked {
                         self.talk_while_unlocked(
                             read_aloud_pause,
-                            mic_owner,
+                            mic,
+                            listening_guard,
                             finish_tx,
                             talk_owner,
                             pressed_ms,
@@ -1101,7 +1204,8 @@ impl KernelRuntimeState {
                     } else {
                         self.talk_on_lock_screen(
                             read_aloud_pause,
-                            mic_owner,
+                            mic,
+                            listening_guard,
                             finish_tx,
                             talk_owner,
                             pressed_ms,
@@ -1122,6 +1226,7 @@ impl KernelRuntimeState {
                         continue;
                     }
                 } else {
+                    mic.clear_handoff_up_to(pressed_ms);
                     // Stale press: report inactive for that press without clobbering a newer talk.
                     device.report_kiosk_talk_state(false, Some(pressed_ms));
                 }
@@ -1171,7 +1276,8 @@ impl KernelRuntimeState {
     async fn talk_on_lock_screen(
         &self,
         read_aloud_pause: crate::voice::conversation::ReadAloudPause,
-        mic_owner: &tokio::sync::Mutex<()>,
+        mic: &MicCoordinator,
+        listening_guard: PressListeningGuard<'_>,
         finish_tx: &TalkFinishSender,
         talk_owner: TalkDisplayToken,
         pressed_ms: u64,
@@ -1262,7 +1368,7 @@ impl KernelRuntimeState {
             // Bounded microphone-lock acquisition (`cal1` 1023255 Line 3): cancel cleanly before
             // opening the microphone if a call, stop, or newer press arrives first.
             let mic_guard = {
-                let wait_mic = tokio::time::timeout(MIC_LOCK_WAIT, mic_owner.lock());
+                let wait_mic = tokio::time::timeout(MIC_LOCK_WAIT, mic.lock());
                 tokio::pin!(wait_mic);
                 loop {
                     let sig = *signal.borrow_and_update();
@@ -1293,10 +1399,12 @@ impl KernelRuntimeState {
                     }
                 }
             };
+            let handoff = mic.take_handoff_for_press(pressed_ms);
             let capture = self.capture_manual_talk(
                 &name,
                 true,
                 voice,
+                handoff,
                 stop_rx,
                 Arc::clone(&external_end_reason),
                 talk_owner,
@@ -1381,6 +1489,7 @@ impl KernelRuntimeState {
                 }
             };
             drop(mic_guard);
+            drop(listening_guard);
             let Some((captured, end_kind, seen_ended)) = res else {
                 device.clear_talk_for(talk_owner);
                 return TurnExit::Ended;
@@ -1752,7 +1861,8 @@ impl KernelRuntimeState {
     async fn talk_while_unlocked(
         &self,
         read_aloud_pause: crate::voice::conversation::ReadAloudPause,
-        mic_owner: &tokio::sync::Mutex<()>,
+        mic: &MicCoordinator,
+        listening_guard: PressListeningGuard<'_>,
         finish_tx: &TalkFinishSender,
         talk_owner: TalkDisplayToken,
         pressed_ms: u64,
@@ -1810,7 +1920,7 @@ impl KernelRuntimeState {
         // Half 1 (LISTENING): drops recorder + `_mic_guard` before returning `(source, end_kind, seen_ended)`.
         let (source, end_kind, seen_ended_up_to) = {
             let mic_guard = {
-                let wait_mic = tokio::time::timeout(MIC_LOCK_WAIT, mic_owner.lock());
+                let wait_mic = tokio::time::timeout(MIC_LOCK_WAIT, mic.lock());
                 tokio::pin!(wait_mic);
                 loop {
                     let sig = *signal.borrow_and_update();
@@ -1845,12 +1955,14 @@ impl KernelRuntimeState {
                     }
                 }
             };
+            mic.clear_handoff_up_to(pressed_ms);
             let outcome = race_unlocked_listen(
                 async {
                     let _mic_guard = mic_guard;
                     self.capture_manual_talk(
                         &name,
                         false,
+                        None,
                         None,
                         stop_rx,
                         Arc::clone(&external_end_reason),
@@ -1866,6 +1978,7 @@ impl KernelRuntimeState {
                 &external_end_reason,
             )
             .await;
+            drop(listening_guard);
             match outcome {
                 UnlockedListenOutcome::Finished {
                     heard,
@@ -2121,16 +2234,19 @@ impl KernelRuntimeState {
     /// Half 1 (LISTENING) for manual-stop double-press (locked or unlocked): captures PCM & live
     /// preview and drops `pw-record` before returning `FinishSource`.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[allow(clippy::too_many_arguments)]
     async fn capture_manual_talk(
         &self,
         agent: &str,
         locked_start: bool,
         voice: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
+        handoff: Option<(Box<dyn tokio::io::AsyncRead + Send + Unpin>, Vec<u8>)>,
         finish_rx: tokio::sync::oneshot::Receiver<()>,
         external_end_reason: Arc<StdMutex<Option<ListenEndReason>>>,
         talk_owner: TalkDisplayToken,
     ) -> FinishSource {
         use crate::voice::press_to_talk::{capture_manual_stop, record};
+        use crate::voice::wake_word::PreRollAudio;
         let device = self.device_services();
         let named = |talk| LockTalk {
             agent: agent.to_owned(),
@@ -2149,11 +2265,24 @@ impl KernelRuntimeState {
         if !has_model {
             return FinishSource::Ready(named(LockTalk::new(LockTalkState::NoSpeechModel)));
         }
-        let Some(Ok(recorder)) = device
-            .sound_tool("pw-record")
-            .map(|(recorder, runtime_dir)| record(&recorder, &runtime_dir))
-        else {
-            return FinishSource::Ready(named(LockTalk::new(LockTalkState::NoMicrophone)));
+        let audio: Box<dyn tokio::io::AsyncRead + Send + Unpin> = match handoff {
+            Some((recorder, pre_roll)) => {
+                crate::logging::info_with_fields(
+                    "voice.press_to_talk",
+                    "reused live wake-word microphone for locked double-press",
+                    serde_json::json!({ "pre_roll_bytes": pre_roll.len() }),
+                );
+                Box::new(PreRollAudio::new(pre_roll, recorder))
+            }
+            None => {
+                let Some(Ok(recorder)) = device
+                    .sound_tool("pw-record")
+                    .map(|(recorder, runtime_dir)| record(&recorder, &runtime_dir))
+                else {
+                    return FinishSource::Ready(named(LockTalk::new(LockTalkState::NoMicrophone)));
+                };
+                Box::new(recorder)
+            }
         };
         let owner = self.kernel_owner_user_id();
         let owner_filter = locked_start
@@ -2184,7 +2313,7 @@ impl KernelRuntimeState {
         };
         FinishSource::Manual(Box::new(
             capture_manual_stop(
-                FinishableAudio::new(recorder, finish_rx),
+                FinishableAudio::new(audio, finish_rx),
                 transcriber,
                 voice,
                 owner_filter,
@@ -3711,18 +3840,26 @@ mod row_2557_finishable_audio_tests {
             worker_state.run_finish_worker(finish_rx).await;
         });
 
-        let mic_owner = Arc::new(tokio::sync::Mutex::new(()));
+        let mic = Arc::new(super::MicCoordinator::new());
         let talk_owner = device.claim_talk_display();
         let turn_state = Arc::clone(&f.state);
-        let turn_mic = Arc::clone(&mic_owner);
+        let turn_mic = Arc::clone(&mic);
         let turn_tx = finish_tx.clone();
         let turn_owner_id = f.owner.clone();
         let turn = tokio::spawn(async move {
             let pause = turn_state
                 .voice_conversations()
                 .suspend_read_aloud(&turn_owner_id);
+            let listening_guard = turn_mic.begin_press_listening(1_000);
             turn_state
-                .talk_on_lock_screen(pause, &turn_mic, &turn_tx, talk_owner, 1_000)
+                .talk_on_lock_screen(
+                    pause,
+                    &turn_mic,
+                    listening_guard,
+                    &turn_tx,
+                    talk_owner,
+                    1_000,
+                )
                 .await;
         });
 
@@ -4478,5 +4615,136 @@ mod row_2557_finishable_audio_tests {
 
         ptt_task.abort();
         watch_task.abort();
+    }
+
+    #[tokio::test]
+    async fn r3150_mic_coordinator_handoff_matches_press_and_clears_stale_or_unclaimed() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        struct DropCounterReader {
+            inner: tokio::io::DuplexStream,
+            drops: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl tokio::io::AsyncRead for DropCounterReader {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl Drop for DropCounterReader {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let mic = super::MicCoordinator::new();
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // 1. Matching press claims the live recorder + pre_roll intact and empties the slot.
+        let (mut tx1, rx1) = tokio::io::duplex(256);
+        tx1.write_all(b"live").await.unwrap();
+        drop(tx1);
+        mic.store_handoff(super::LiveMicHandoff {
+            pressed_ms: 100,
+            handed_at: std::time::Instant::now(),
+            recorder: Box::new(DropCounterReader {
+                inner: rx1,
+                drops: Arc::clone(&drops),
+            }),
+            pre_roll: b"pre-".to_vec(),
+        });
+        let (mut rec, pre) = mic
+            .take_handoff_for_press(100)
+            .expect("matching press must claim live handoff");
+        assert_eq!(pre, b"pre-");
+        let mut live = Vec::new();
+        rec.read_to_end(&mut live).await.unwrap();
+        assert_eq!(live, b"live");
+        drop(rec);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(mic.take_handoff_for_press(100).is_none());
+
+        // 2. Mismatched press drops the stale recorder immediately instead of leaking it.
+        let (_tx2, rx2) = tokio::io::duplex(64);
+        mic.store_handoff(super::LiveMicHandoff {
+            pressed_ms: 200,
+            handed_at: std::time::Instant::now(),
+            recorder: Box::new(DropCounterReader {
+                inner: rx2,
+                drops: Arc::clone(&drops),
+            }),
+            pre_roll: Vec::new(),
+        });
+        assert!(mic.take_handoff_for_press(201).is_none());
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 3. Expired handoff (> LIVE_MIC_HANDOFF_MAX_AGE) is rejected and dropped.
+        let (_tx3, rx3) = tokio::io::duplex(64);
+        mic.store_handoff(super::LiveMicHandoff {
+            pressed_ms: 300,
+            handed_at: std::time::Instant::now()
+                .checked_sub(super::LIVE_MIC_HANDOFF_MAX_AGE + Duration::from_secs(1))
+                .expect("instant subtraction"),
+            recorder: Box::new(DropCounterReader {
+                inner: rx3,
+                drops: Arc::clone(&drops),
+            }),
+            pre_roll: Vec::new(),
+        });
+        assert!(mic.take_handoff_for_press(300).is_none());
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // 4. PressListeningGuard sets press_listening=true, clears unclaimed <= pressed_ms on drop,
+        //    and preserves any handoff already stored for a newer press N2 > N1.
+        let sub = mic.subscribe_press_listening();
+        assert!(!*sub.borrow());
+        let (_tx4, rx4) = tokio::io::duplex(64);
+        {
+            let _guard = mic.begin_press_listening(400);
+            assert!(*sub.borrow());
+            mic.store_handoff(super::LiveMicHandoff {
+                pressed_ms: 400,
+                handed_at: std::time::Instant::now(),
+                recorder: Box::new(DropCounterReader {
+                    inner: rx4,
+                    drops: Arc::clone(&drops),
+                }),
+                pre_roll: Vec::new(),
+            });
+        }
+        assert!(!*sub.borrow());
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "dropping PressListeningGuard must drop unclaimed handoff <= pressed_ms"
+        );
+
+        let (_tx5, rx5) = tokio::io::duplex(64);
+        {
+            let _guard = mic.begin_press_listening(500);
+            mic.store_handoff(super::LiveMicHandoff {
+                pressed_ms: 505,
+                handed_at: std::time::Instant::now(),
+                recorder: Box::new(DropCounterReader {
+                    inner: rx5,
+                    drops: Arc::clone(&drops),
+                }),
+                pre_roll: Vec::new(),
+            });
+        }
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "dropping PressListeningGuard(500) must NOT drop handoff for newer press 505"
+        );
+        assert!(mic.take_handoff_for_press(505).is_some());
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 5);
     }
 }
