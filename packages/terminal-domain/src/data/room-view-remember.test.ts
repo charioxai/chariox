@@ -62,3 +62,19 @@ test("row 2815: remembering a Room never serializes a hydrated long answer or re
   assert.deepEqual(kept?.transcripts.child?.blobs, {})
   assert.deepEqual({ answers, outlines }, { answers: 0, outlines: 1 })
 })
+
+test("row 2815: trimming counts escaped names, separators and the changed cursor at the exact Room limit", () => {
+  const name = 'reader"\\'
+  const turn = (index: number, text: string) => ({ turn_id: String(index), started_at_ms: index, lifecycle: "completed", entries: [{ entry_index: index, entry: { kind: "provider_output", text } }] })
+  const fields = { revision: "", paging: false, loadingBlobs: [], blobs: {}, blobErrors: {}, error: null }
+  const short = { ...fields, cursor: null, turns: [turn(1, "short")] }
+  const page = (extra: number) => ({ title: "Room", agents: [], transcripts: { short, [name]: { ...fields, cursor: { before_sequence: 4 }, turns: [turn(4, "older"), turn(5, "middle"), turn(6, "x".repeat(extra))] } } })
+  const atLimit = roomViewResource.maxBytes - JSON.stringify(page(0)).length
+  assert.deepEqual(roomViewResource.sanitize(page(atLimit)), page(atLimit))
+  const kept = roomViewResource.sanitize(page(atLimit + 1))!
+  assert.ok(JSON.stringify(kept).length <= roomViewResource.maxBytes)
+  assert.deepEqual(kept.transcripts.short, short)
+  assert.deepEqual(kept.transcripts[name]?.turns.map(turn => turn.turn_id), ["5", "6"])
+  assert.equal(kept.transcripts[name]?.cursor, null)
+  assert.equal(kept.transcripts[name]?.partial, true)
+})
