@@ -1180,3 +1180,340 @@ async fn row_2502_sudo_caller_and_target_gateway_on_behalf_of_rules_inner() {
         }
     }
 }
+
+#[test]
+fn row_3136_agent_slice_repair_authorizes_callers_before_starting_or_joining() {
+    run_large_stack(
+        row_3136_agent_slice_repair_authorizes_callers_before_starting_or_joining_inner,
+    );
+}
+
+async fn row_3136_agent_slice_repair_authorizes_callers_before_starting_or_joining_inner() {
+    let home = crate::test_support::TestWorktree::new("slice-repair-agent-auth");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        user_id: "owner-user".to_string(),
+        realm_id: "realm-1".to_string(),
+        ..Default::default()
+    });
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+
+    let (
+        room_id,
+        owner_run_id,
+        owner_token,
+        guest_works_token,
+        guest_turn_id,
+        guest_turn_token,
+        non_owner_token,
+        archived_agent_id,
+        archived_token,
+        leased_token,
+    ) = {
+        let mut guard = app.lock().await;
+        let (owner_session, owner_agent) = crate::app::KernelSessionService::new(&mut guard)
+            .create_session(home.session_request().with_owner_user_id("owner-user"))
+            .unwrap();
+        let owner_room_id = owner_session.id().to_string();
+        let owner_run = launch_test_provider(
+            &mut guard,
+            &owner_room_id,
+            owner_agent.id(),
+            "dev-stub",
+            "dev-stub",
+            "model",
+        );
+        let owner_run_id = owner_run.id().to_string();
+        let owner_token = owner_run.runtime_mcp_auth_token().unwrap().to_string();
+
+        let (session, _room_default_agent) = crate::app::KernelSessionService::new(&mut guard)
+            .create_session(home.session_request().with_owner_user_id("owner-user"))
+            .unwrap();
+        let room_id = session.id().to_string();
+
+        let mut guest_works_req = crate::agent::CreateAgentRequest::new(&room_id, "dev-stub")
+            .with_owner_user_id("owner-user");
+        guest_works_req.works_for_a_guest = true;
+        let guest_works_agent = guard.spawn_agent(guest_works_req).unwrap();
+        let guest_works_run = launch_test_provider(
+            &mut guard,
+            &room_id,
+            guest_works_agent.id(),
+            "dev-stub",
+            "dev-stub",
+            "model",
+        );
+        let guest_works_token = guest_works_run
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_string();
+
+        let guest_turn_agent = guard
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&room_id, "dev-stub")
+                    .with_owner_user_id("owner-user"),
+            )
+            .unwrap();
+        let guest_turn_run = launch_test_provider(
+            &mut guard,
+            &room_id,
+            guest_turn_agent.id(),
+            "dev-stub",
+            "dev-stub",
+            "model",
+        );
+        let guest_turn_token = guest_turn_run.runtime_mcp_auth_token().unwrap().to_string();
+
+        let non_owner_agent = guard
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&room_id, "dev-stub")
+                    .with_owner_user_id("guest-user"),
+            )
+            .unwrap();
+        let non_owner_run = launch_test_provider(
+            &mut guard,
+            &room_id,
+            non_owner_agent.id(),
+            "dev-stub",
+            "dev-stub",
+            "model",
+        );
+        let non_owner_token = non_owner_run.runtime_mcp_auth_token().unwrap().to_string();
+
+        let archived_agent = guard
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&room_id, "dev-stub")
+                    .with_owner_user_id("owner-user"),
+            )
+            .unwrap();
+        let archived_run = launch_test_provider(
+            &mut guard,
+            &room_id,
+            archived_agent.id(),
+            "dev-stub",
+            "dev-stub",
+            "model",
+        );
+        let archived_token = archived_run.runtime_mcp_auth_token().unwrap().to_string();
+
+        let mut lease_runtime = crate::app::RemoteLeaseRuntime::new(&mut guard);
+        let lease = lease_runtime
+            .create_execution_lease(
+                "other-home-kernel",
+                "other-home-session",
+                "other-home-agent",
+                false,
+                "owner-user",
+            )
+            .unwrap();
+        let leased = lease_runtime
+            .create_leased_agent(
+                &lease.id,
+                "dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(home.path().display().to_string()),
+                None,
+            )
+            .unwrap();
+        let leased_run = launch_test_provider(
+            &mut guard,
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            "dev-stub",
+            "dev-stub",
+            "model",
+        );
+        let leased_token = leased_run.runtime_mcp_auth_token().unwrap().to_string();
+
+        (
+            room_id,
+            owner_run_id,
+            owner_token,
+            guest_works_token,
+            guest_turn_agent.id().to_string(),
+            guest_turn_token,
+            non_owner_token,
+            archived_agent.id().to_string(),
+            archived_token,
+            leased_token,
+        )
+    };
+    assert_eq!(
+        router
+            .runtime_state()
+            .owned
+            .provider_store
+            .get_run(&owner_run_id)
+            .expect("owner run present")
+            .state(),
+        crate::provider::ProviderRunState::Running,
+        "owner agent run must remain Running in its own Room"
+    );
+
+    // Mark `guest_turn_agent` as answering a guest turn.
+    let attach_req = LocalDaemonRequest::AttachToSession(crate::local::AttachToSessionRequest {
+        session_id: room_id.clone(),
+        client_id: "slice-repair-auth-cli".into(),
+        capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+    });
+    let mut attach_cmd = KernelCommand::from_local_request("attach-auth", None, None, &attach_req);
+    attach_cmd.caller = router
+        .local_terminal_caller(KernelCommandSource::LocalIpc, "owner-terminal")
+        .await;
+    let LocalDaemonResponse::SessionAttached { attachment } = router
+        .dispatch(attach_cmd, attach_req)
+        .await
+        .expect("attach client")
+    else {
+        panic!("expected SessionAttached");
+    };
+    {
+        let mut guard = app.lock().await;
+        let prompt = crate::session::PromptQueueItem::new(
+            "guest-repair-prompt",
+            attachment.id(),
+            &guest_turn_id,
+            "guest question",
+            crate::session::PromptStatus::Queued,
+        );
+        let outcome = guard
+            .prompt_owner_submit_prepared_prompt(&room_id, prompt, false)
+            .expect("start active prompt on owner agent");
+        assert!(matches!(
+            outcome,
+            crate::session::PromptSubmissionOutcome::Started { .. }
+        ));
+    }
+    router
+        .runtime_state()
+        .note_someone_writes(
+            &room_id,
+            &guest_turn_id,
+            Ok((crate::session::PromptWriter::Guest, None)),
+        )
+        .expect("mark guest turn");
+    assert!(router
+        .runtime_state()
+        .agent_sends_for_a_guest(&guest_turn_id));
+
+    // Archive `archived_agent` in the live agent store.
+    router
+        .runtime_state()
+        .owned
+        .agent_store
+        .archive_agent(
+            &archived_agent_id,
+            true,
+            &mut router.runtime_state().owned.session_store.write(),
+        )
+        .expect("archive owner agent");
+
+    let denied_callers = [
+        ("works-for-guest", guest_works_token.as_str()),
+        ("answering-guest-turn", guest_turn_token.as_str()),
+        ("non-owner-agent", non_owner_token.as_str()),
+        ("archived-owner-agent", archived_token.as_str()),
+        ("leased-from-other-kernel", leased_token.as_str()),
+    ];
+
+    // 1. Before starting a repair: every unauthorized caller is refused by `slice.authorize`,
+    //    while the owner's own live agent on this kernel passes authorization.
+    for (label, token) in denied_callers {
+        let err = router
+            .runtime_state()
+            .agent_repair_machine_slices(token, serde_json::json!({}))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{label} must be refused before starting repair"))
+            .to_string();
+        assert!(
+            err.contains("slice.authorize"),
+            "{label} must fail with slice.authorize before starting, got: {err}"
+        );
+    }
+    if let Err(err) = router
+        .runtime_state()
+        .agent_repair_machine_slices(&owner_token, serde_json::json!({}))
+        .await
+    {
+        let text = err.to_string();
+        assert!(
+            !text.contains("slice.authorize"),
+            "owner live agent must pass slice.authorize before starting, got: {text}"
+        );
+    }
+
+    // 2. While an owner repair is in flight: unauthorized callers are refused immediately
+    //    WITHOUT joining the in-flight repair, while the owner's own live agent joins cleanly.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let flight = router.runtime_state().slice_repair_flight.clone();
+    let entered_bg = Arc::clone(&entered);
+    let release_bg = Arc::clone(&release);
+    let held_flight = tokio::spawn(async move {
+        flight
+            .run_or_join(move || async move {
+                entered_bg.notify_one();
+                release_bg.notified().await;
+                Ok(crate::runtime::state::slice_repair::SliceRepairOutcome {
+                    machine: "slice-repair-agent-auth".into(),
+                    status: "repaired".into(),
+                    detail: "Slices are ready on this machine.".into(),
+                })
+            })
+            .await
+    });
+    entered.notified().await;
+
+    for (label, token) in denied_callers {
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            router
+                .runtime_state()
+                .agent_repair_machine_slices(token, serde_json::json!({})),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{label} must fail immediately instead of joining held repair"));
+        let err = outcome
+            .err()
+            .unwrap_or_else(|| panic!("{label} must be refused before joining repair"))
+            .to_string();
+        assert!(
+            err.contains("slice.authorize"),
+            "{label} must fail with slice.authorize before joining, got: {err}"
+        );
+    }
+
+    // Owner's own live agent on this kernel joins the held repair and succeeds with no card.
+    let owner_state = router.runtime_state();
+    let owner_tok = owner_token.clone();
+    let owner_join = tokio::spawn(async move {
+        owner_state
+            .agent_repair_machine_slices(&owner_tok, serde_json::json!({}))
+            .await
+    });
+    // Wait until `owner_join` has passed async authorization/vault context lookup and is parked
+    // inside `slice_repair_flight.run_or_join` before releasing the held flight.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !owner_join.is_finished(),
+        "owner live agent must wait on the in-flight repair instead of failing early"
+    );
+    release.notify_one();
+
+    let held_res = held_flight.await.unwrap().expect("held flight succeeds");
+    assert_eq!(held_res.status, "repaired");
+    let owner_res = owner_join
+        .await
+        .unwrap()
+        .expect("owner live agent on this kernel must join and succeed with no card");
+    assert!(owner_res.ok);
+    assert_eq!(owner_res.payload["status"], "repaired");
+}

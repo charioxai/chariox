@@ -60,7 +60,8 @@ async function mountNewRoom(
   options?: {
     restored?: Parameters<typeof NewRoom>[0]["restored"]
     requestKernel?: (kernelId: KernelId, request: unknown) => Promise<unknown>
-    onBegin?: (kernel: KernelId) => void
+    onBegin?: (kernel: KernelId, draft?: Parameters<Parameters<typeof NewRoom>[0]["begin"]>[3]) => void
+    extraKernels?: Readonly<Record<string, { readonly name: string; readonly launch: KernelLaunch }>>
   },
 ) {
   const previousRegistry = registeredProviders()
@@ -71,8 +72,20 @@ async function mountNewRoom(
   })
 
   const k1Entry = { id: "k1" as KernelId, name: "studio", link: { state: "ready" as const, protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" as const } }
-  const kState = { byId: { k1: k1Entry }, order: ["k1" as KernelId] }
-  const launchState = { byKernel: { k1: launch } }
+  const extraEntries = Object.entries(options?.extraKernels ?? {}).map(([id, cfg]) => [
+    id,
+    { id: id as KernelId, name: cfg.name, link: { state: "ready" as const, protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" as const } },
+  ] as const)
+  const kState = {
+    byId: { k1: k1Entry, ...Object.fromEntries(extraEntries) },
+    order: ["k1" as KernelId, ...extraEntries.map(([id]) => id as KernelId)],
+  }
+  const launchState = {
+    byKernel: {
+      k1: launch,
+      ...Object.fromEntries(Object.entries(options?.extraKernels ?? {}).map(([id, cfg]) => [id, cfg.launch])),
+    },
+  }
   const readyDir = { state: "ready" as const }
   const fakeNav = {
     kernels: { get: () => kState, subscribe: () => () => {} },
@@ -113,7 +126,7 @@ async function mountNewRoom(
           preferred={"k1" as KernelId}
           initialPicks={initialPicks}
           restored={options?.restored ?? null}
-          begin={kernel => { options?.onBegin?.(kernel) }}
+          begin={(kernel, _options, _projectName, draft) => { options?.onBegin?.(kernel, draft) }}
           close={() => { closed += 1 }}
           openAccounts={kernelId => { openedAccounts.push(kernelId) }}
         />
@@ -285,4 +298,76 @@ test("row 3136: New Room Repair catches Error responses, clears Repairing state,
   assert.equal(repairBtn.disabled, false, "Repair button must re-enable after Error response")
   assert.equal(repairBtn.textContent, "Repair", "Repair label must clear from Repairing…")
   assert.deepEqual(begun, [], "room creation must not continue on refusal")
+})
+
+test("row 3136: changing machine, name, or folder while Repair is in flight clears the notice without auto-creating", async t => {
+  const readyLaunch = makeLaunch({
+    catalog: {
+      ...makeLaunch().catalog!,
+      accounts: [account("claude", "claude-1", "claude-1", true, "authenticated")],
+    },
+  })
+  const restored = {
+    kernel: "k1" as KernelId,
+    picks: { project: "existing:p1", worktree: "existing:/w1", provider: "claude-p", model: "claude-haiku-5-5", slice: "new-headless" },
+    alias: "my-room",
+    agentName: "helper",
+    sliceRepairNeeded: true,
+  }
+
+  for (const mutation of ["machine", "name", "folder"] as const) {
+    await t.test(`changed ${mutation} while repair is held`, async st => {
+      let resolveRepair: ((reply: unknown) => void) | null = null
+      const begun: Array<{ kernel: KernelId; alias: string; directory?: string }> = []
+      await mountNewRoom(st, readyLaunch, undefined, {
+        restored,
+        extraKernels: mutation === "machine" ? { k2: { name: "workstation", launch: readyLaunch } } : undefined,
+        requestKernel: () => new Promise(resolve => { resolveRepair = resolve }),
+        onBegin: (kernel, draft) => { begun.push({ kernel, alias: draft?.alias ?? "", directory: draft?.directory }) },
+      })
+
+      const repairBtn = document.querySelector<HTMLButtonElement>('.new-room-popup [data-slice-action="repair"]')!
+      await act(async () => { repairBtn.click() })
+      assert.ok(resolveRepair, "repair request must be in flight")
+
+      if (mutation === "machine") {
+        const machineRow = document.querySelector<HTMLButtonElement>('.new-room-popup [data-row="machine"]')!
+        await act(async () => { machineRow.click() })
+        const k2Choice = document.querySelector<HTMLButtonElement>('[data-new-room-choices] [data-value="k2"]')!
+        await act(async () => { k2Choice.click() })
+      } else if (mutation === "name") {
+        const aliasRow = document.querySelector<HTMLElement>('.new-room-popup [data-row="alias"]')!
+        await act(async () => { aliasRow.click() })
+        const input = document.querySelector<HTMLInputElement>('.new-room-popup [data-row="alias"] input')!
+        await act(async () => {
+          const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")!.set!
+          setter.call(input, "other-room")
+          input.dispatchEvent(new window.Event("input", { bubbles: true }))
+        })
+        await act(async () => {
+          input.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+        })
+      } else {
+        const workspaceRow = document.querySelector<HTMLElement>('.new-room-popup [data-row="workspace"]')!
+        await act(async () => { workspaceRow.click() })
+        const input = document.querySelector<HTMLInputElement>('.new-room-popup [data-row="workspace"] input')!
+        await act(async () => {
+          const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")!.set!
+          setter.call(input, "/w2")
+          input.dispatchEvent(new window.Event("input", { bubbles: true }))
+        })
+        await act(async () => {
+          input.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+        })
+      }
+
+      await act(async () => {
+        resolveRepair!({ MachineSlicesRepaired: { machine: "studio", status: "repaired", detail: "Slices are ready on this machine." } })
+        await new Promise(resolve => setTimeout(resolve, 0))
+      })
+
+      assert.deepEqual(begun, [], `must not auto-create when ${mutation} changed during repair`)
+      assert.equal(document.querySelector('.new-room-popup [data-new-room-status="slice-repair"]'), null, "repair notice must clear after repair succeeds")
+    })
+  }
 })
