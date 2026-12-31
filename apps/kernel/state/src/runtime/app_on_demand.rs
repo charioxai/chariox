@@ -59,64 +59,273 @@ fn unavailable_with_message(message: impl Into<String>) -> DaemonError {
 fn unavailable() -> DaemonError {
     unavailable_with_message("The App is not running")
 }
-fn memory_pressure_unavailable() -> DaemonError {
-    unavailable_with_message(
-        "Not enough free memory to start the App right now. Close another App or try again.",
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppStartAction {
+    Retry,
+    Start,
+    UpdateMachine,
+    UpdateApp,
+    OpenAppsSettings,
 }
-fn user_stopped_unavailable() -> DaemonError {
-    unavailable_with_message("The App is stopped. Start it in Settings to use it.")
-}
-fn authority_unavailable() -> DaemonError {
-    unavailable_with_message(
-        "This App cannot run because its installation is inactive or its publisher is not trusted.",
-    )
-}
-fn format_app_start_failure(failure: Option<&str>, deferred: bool) -> String {
-    let detail = failure.map(str::trim).filter(|value| !value.is_empty());
-    match detail {
-        Some(
-            code @ ("app_install_package_incompatible_contract"
-            | "app_install_package_incompatible_contract_app_older"
-            | "app_install_package_incompatible_contract_app_newer"),
-        ) => super::store::app_install_failure_reason(code).into(),
-        Some("app_worker_exited") => {
-            if deferred {
-                "The App stopped unexpectedly and is waiting a moment before restarting. Try again."
-                    .into()
-            } else {
-                "The App failed to start because its process exited unexpectedly.".into()
-            }
+impl AppStartAction {
+    pub(crate) const fn view_error_code(self) -> &'static str {
+        match self {
+            Self::Retry => "APP_START_RETRY",
+            Self::Start => "APP_START_STOPPED",
+            Self::UpdateMachine => "APP_START_UPDATE_MACHINE",
+            Self::UpdateApp => "APP_UPDATE_REQUIRED",
+            Self::OpenAppsSettings => "APP_START_OPEN_SETTINGS",
         }
-        Some("app_worker_memory_limit") => "The App ran out of memory while starting.".into(),
-        Some("app_lifecycle_authority") => {
-            "This App cannot run because its publisher is not trusted.".into()
-        }
-        Some(reason) if reason.contains("memory") => {
-            format!("The App ran out of memory while starting ({reason}).")
-        }
-        Some(reason) if reason.contains("timeout") || reason.contains("deadline") => {
-            "The App took too long to start. Try again.".into()
-        }
-        Some(reason) if reason.contains("node") || reason.contains("runtime") => {
-            "The App runtime on this machine could not start this App.".into()
-        }
-        Some(reason) => format!("The App failed to start ({reason})."),
-        None if deferred => {
-            "The App stopped unexpectedly and is waiting a moment before restarting. Try again."
-                .into()
-        }
-        None => "The App failed to start. Try again.".into(),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppStartOutcome {
+    /// One short plain sentence for the person on the page; the button states the next step.
+    page_sentence: &'static str,
+    /// Plain words with the next step for agents and CLI.
+    agent_message: std::borrow::Cow<'static, str>,
+    action: AppStartAction,
+}
+
+pub(crate) fn is_view_start_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "APP_START_RETRY"
+            | "APP_START_STOPPED"
+            | "APP_START_UPDATE_MACHINE"
+            | "APP_UPDATE_REQUIRED"
+            | "APP_START_OPEN_SETTINGS"
+    )
+}
+
+pub(crate) fn view_start_error(raw_code: &str) -> (&'static str, &'static str) {
+    let outcome = classify_app_start_failure(Some(raw_code), false);
+    (outcome.action.view_error_code(), outcome.page_sentence)
 }
 
 const ACTIVE_CONTRACT_FAILURE: &str = "app_install_package_incompatible_contract";
 
-fn app_needs_update_error() -> DaemonError {
+fn classify_app_start_failure(failure: Option<&str>, deferred: bool) -> AppStartOutcome {
+    use std::borrow::Cow;
+    let detail = failure.map(str::trim).filter(|value| !value.is_empty());
+    match detail {
+        Some(
+            "app_install_package_incompatible_contract"
+            | "app_install_package_incompatible_contract_app_older"
+            | "app_update_required",
+        ) => AppStartOutcome {
+            page_sentence: "This App needs an update to run on this version of Chariox.",
+            agent_message: Cow::Borrowed("This App needs an update for this version of Chariox. Update it from the Store, then try again."),
+            action: AppStartAction::UpdateApp,
+        },
+        Some("app_install_node_package_requires_rebuild") => AppStartOutcome {
+            page_sentence: "This App needs an update to run on this version of Chariox.",
+            agent_message: Cow::Borrowed("This App was built for an older App format. Update it from the Store, then try again."),
+            action: AppStartAction::UpdateApp,
+        },
+        Some("app_install_node_configured_unusable") => AppStartOutcome {
+            page_sentence: "The Node.js configured on this machine cannot run this App.",
+            agent_message: Cow::Borrowed(
+                "Chariox is set to use a Node.js that is gone from this machine or not accepted. Install Node.js 22 or newer with this machine's package manager, then reinstall Chariox.",
+            ),
+            action: AppStartAction::Retry,
+        },
+        Some(
+            "app_install_package_incompatible_contract_app_newer"
+            | "app_install_package_incompatible_protocol"
+            | "app_install_package_incompatible_sdk"
+            | "app_install_package_unsupported_feature",
+        ) => AppStartOutcome {
+            page_sentence: "Chariox on this machine needs an update to run this App.",
+            agent_message: Cow::Borrowed("Chariox on this machine needs an update to run this App. Update Chariox on this machine, then try again."),
+            action: AppStartAction::UpdateMachine,
+        },
+        Some("app_aot_incompatible") => AppStartOutcome {
+            page_sentence: "This App needs to be prepared again on this machine.",
+            agent_message: Cow::Borrowed("This App's cached code does not match this machine. Try starting it again."),
+            action: AppStartAction::Retry,
+        },
+        Some("app_wasm_runtime") => AppStartOutcome {
+            page_sentence: "This machine could not load Chariox's App runner.",
+            agent_message: Cow::Borrowed("Chariox could not start its App runner on this machine. Check this machine's Chariox installation, then try again."),
+            action: AppStartAction::Retry,
+        },
+        Some("app_wasm_containment") => AppStartOutcome {
+            page_sentence: "This machine cannot run this App safely.",
+            agent_message: Cow::Borrowed("This machine cannot start this App inside its sandbox. Try running it on another machine."),
+            action: AppStartAction::Retry,
+        },
+        Some("app_install_node_runtime_unavailable") => AppStartOutcome {
+            page_sentence: "This machine needs Node.js 22 or newer to run this App.",
+            agent_message: Cow::Borrowed("This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then restart Chariox."),
+            action: AppStartAction::Retry,
+        },
+        Some("app_worker_exited") if deferred => AppStartOutcome {
+            page_sentence: "The App exited unexpectedly and is waiting to restart.",
+            agent_message: Cow::Borrowed("The App exited unexpectedly and is waiting a moment before restarting. Try again."),
+            action: AppStartAction::Retry,
+        },
+        Some("app_worker_exited") => AppStartOutcome {
+            page_sentence: "The App exited unexpectedly while starting.",
+            agent_message: Cow::Borrowed("The App exited unexpectedly while starting. Try starting it again."),
+            action: AppStartAction::Retry,
+        },
+        Some("app_worker_memory_limit" | "app_lifecycle_live_limit") => AppStartOutcome {
+            page_sentence: "There is not enough free memory on this machine.",
+            agent_message: Cow::Borrowed("There is not enough free memory on this machine to start the App. Close another App and try again."),
+            action: AppStartAction::Retry,
+        },
+        Some(
+            "app_lifecycle_authority"
+            | "app_install_publisher_revoked"
+            | "app_install_publisher_not_enrolled"
+            | "app_install_package_untrusted_publisher",
+        ) => AppStartOutcome {
+            page_sentence: "This App's publisher is not trusted on this machine.",
+            agent_message: Cow::Borrowed("This App cannot start because its publisher is not trusted on this machine. Check its publisher in Settings."),
+            action: AppStartAction::OpenAppsSettings,
+        },
+        Some("app_lifecycle_stopped") => AppStartOutcome {
+            page_sentence: "The App is stopped.",
+            agent_message: Cow::Borrowed("The App is stopped. Start it to use it."),
+            action: AppStartAction::Start,
+        },
+        Some("app_lifecycle_busy" | "app_aot_busy" | "app_lifecycle_restart_deferred") => {
+            AppStartOutcome {
+                page_sentence: "This machine is busy starting Apps right now.",
+                agent_message: Cow::Borrowed("This machine is busy starting Apps right now. Wait a moment and try again."),
+                action: AppStartAction::Retry,
+            }
+        }
+        Some("app_lifecycle_registration_cancelled") => AppStartOutcome {
+            page_sentence: "Starting the App was interrupted.",
+            agent_message: Cow::Borrowed("Starting the App was interrupted before it finished. Try again."),
+            action: AppStartAction::Retry,
+        },
+        Some(
+            "app_lifecycle_storage"
+            | "app_aot_store"
+            | "app_install_storage"
+            | "app_install_package_io"
+            | "app_install_insufficient_storage"
+            | "app_wasm_migration_snapshot",
+        ) => AppStartOutcome {
+            page_sentence: "Chariox could not read this App's files on this machine.",
+            agent_message: Cow::Borrowed("Chariox could not read the App's files. Check disk space and file permissions on this machine, then try again."),
+            action: AppStartAction::Retry,
+        },
+        Some("app_aot_compile" | "app_aot_integrity" | "app_aot_limit") => AppStartOutcome {
+            page_sentence: "This App needs an update or reinstall from the Store.",
+            agent_message: Cow::Borrowed("This App's files could not be loaded on this machine. Update or reinstall the App from the Store."),
+            action: AppStartAction::UpdateApp,
+        },
+        Some(reason) if reason.starts_with("app_update_migration_failed") => AppStartOutcome {
+            page_sentence: "This App could not finish updating its saved data.",
+            agent_message: Cow::Borrowed("This App could not finish updating its saved data. Check for an update in the Store, then try again."),
+            action: AppStartAction::UpdateApp,
+        },
+        Some(reason) if reason.starts_with("app_install_package_") => AppStartOutcome {
+            page_sentence: "This App needs an update or reinstall from the Store.",
+            agent_message: Cow::Borrowed("This App's files could not be loaded on this machine. Update or reinstall the App from the Store."),
+            action: AppStartAction::UpdateApp,
+        },
+        Some(
+            "app_lifecycle_deadline"
+            | "app_lifecycle_registration_deadline"
+            | "app_worker_deadline"
+            | "app_operation_deadline"
+            | "app_view_handoff_timeout",
+        ) => AppStartOutcome {
+            page_sentence: "The App took too long to start.",
+            agent_message: Cow::Borrowed("The App took too long to start. Try again when this machine is less busy."),
+            action: AppStartAction::Retry,
+        },
+        Some(reason) if reason.starts_with("app_lifecycle_deadline_") => AppStartOutcome {
+            page_sentence: "The App took too long to start.",
+            agent_message: Cow::Borrowed("The App took too long to start. Try again when this machine is less busy."),
+            action: AppStartAction::Retry,
+        },
+        Some(_) if deferred => AppStartOutcome {
+            page_sentence: "The App stopped unexpectedly and is waiting to restart.",
+            agent_message: Cow::Borrowed("The App stopped unexpectedly and is waiting a moment before restarting. Try again."),
+            action: AppStartAction::Retry,
+        },
+        None if deferred => AppStartOutcome {
+            page_sentence: "The App stopped unexpectedly and is waiting to restart.",
+            agent_message: Cow::Borrowed("The App stopped unexpectedly and is waiting a moment before restarting. Try again."),
+            action: AppStartAction::Retry,
+        },
+        _ => AppStartOutcome {
+            page_sentence: "The App did not finish starting.",
+            agent_message: Cow::Borrowed("The App did not finish starting. Try starting it again, or check the App's worker status."),
+            action: AppStartAction::Retry,
+        },
+    }
+}
+
+fn app_start_failure_error(
+    failure: Option<&str>,
+    deferred: bool,
+    explicit_person: bool,
+) -> DaemonError {
+    let outcome = classify_app_start_failure(failure, deferred);
+    let raw_code = failure
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("app_start_failed");
+    tracing::warn!(
+        failure_code = raw_code,
+        action = outcome.action.view_error_code(),
+        explicit_person,
+        deferred,
+        "app on-demand start failed"
+    );
+    if explicit_person {
+        DaemonError::RelayTransport {
+            operation: "app.tools",
+            code: outcome.action.view_error_code().into(),
+            message: outcome.page_sentence.into(),
+            retryable: matches!(outcome.action, AppStartAction::Retry),
+        }
+    } else {
+        let agent_code =
+            if outcome.action == AppStartAction::UpdateApp && raw_code == ACTIVE_CONTRACT_FAILURE {
+                "app_update_required"
+            } else {
+                raw_code
+            };
+        DaemonError::RelayTransport {
+            operation: "app.tools",
+            code: agent_code.into(),
+            message: outcome.agent_message.into(),
+            retryable: matches!(outcome.action, AppStartAction::Retry),
+        }
+    }
+}
+
+fn memory_pressure_unavailable(explicit_person: bool) -> DaemonError {
+    app_start_failure_error(Some("app_lifecycle_live_limit"), false, explicit_person)
+}
+fn user_stopped_unavailable(explicit_person: bool) -> DaemonError {
+    app_start_failure_error(Some("app_lifecycle_stopped"), false, explicit_person)
+}
+fn authority_unavailable(explicit_person: bool) -> DaemonError {
+    app_start_failure_error(Some("app_lifecycle_authority"), false, explicit_person)
+}
+fn app_needs_update_error(explicit_person: bool) -> DaemonError {
     DaemonError::RelayTransport {
         operation: "app.tools",
-        code: "app_update_required".into(),
-        message: "This App needs an update for this version of Chariox. Update it from the Store, then try again.".into(),
+        code: if explicit_person {
+            AppStartAction::UpdateApp.view_error_code().into()
+        } else {
+            "app_update_required".into()
+        },
+        message: if explicit_person {
+            "This App needs an update to run on this version of Chariox.".into()
+        } else {
+            "This App needs an update for this version of Chariox. Update it from the Store, then try again.".into()
+        },
         retryable: false,
     }
 }
@@ -153,7 +362,7 @@ impl OnDemandApps<'_> {
                 if let Some(current) = self.app_worker_status(owner, installation).await {
                     if !current.desired_running {
                         control.forget_app_dormant(owner, installation);
-                        return Err(user_stopped_unavailable());
+                        return Err(user_stopped_unavailable(explicit_person));
                     }
                     if current.phase == WorkerPhase::Failed {
                         restart_failed_explicitly = true;
@@ -175,21 +384,22 @@ impl OnDemandApps<'_> {
                     .app_needs_update(owner, installation, status.as_ref())
                     .await
             {
-                return Err(app_needs_update_error());
+                return Err(app_needs_update_error(explicit_person));
             }
             let now_ms = crate::session::unix_epoch_ms();
             if let Some(ref current) = status {
                 if !current.desired_running {
-                    return Err(user_stopped_unavailable());
+                    return Err(user_stopped_unavailable(explicit_person));
                 }
                 if current.phase == WorkerPhase::Failed {
                     if explicit_person {
                         restart_failed_explicitly = true;
                     } else if !starts_on_demand(Some(current), now_ms) {
-                        return Err(unavailable_with_message(format_app_start_failure(
+                        return Err(app_start_failure_error(
                             current.failure.as_deref(),
                             !current.is_quarantined(),
-                        )));
+                            explicit_person,
+                        ));
                     }
                 }
             } else if !explicit_person {
@@ -197,8 +407,12 @@ impl OnDemandApps<'_> {
             } else {
                 match self.app_start_gate(owner, installation).await {
                     Some(StartGate::Allowed) => {}
-                    Some(StartGate::UserStopped) => return Err(user_stopped_unavailable()),
-                    Some(StartGate::Refused) | None => return Err(authority_unavailable()),
+                    Some(StartGate::UserStopped) => {
+                        return Err(user_stopped_unavailable(explicit_person))
+                    }
+                    Some(StartGate::Refused) | None => {
+                        return Err(authority_unavailable(explicit_person))
+                    }
                     Some(StartGate::RestartDeferred | StartGate::Quarantined) => {
                         restart_failed_explicitly = true;
                     }
@@ -213,8 +427,10 @@ impl OnDemandApps<'_> {
                 return Ok(lease);
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(unavailable_with_message(
-                    "The App took too long to start. Try again.",
+                return Err(app_start_failure_error(
+                    Some("app_lifecycle_deadline"),
+                    false,
+                    explicit_person,
                 ));
             }
             if started_attempt.is_none() {
@@ -269,22 +485,22 @@ impl OnDemandApps<'_> {
                                 .await;
                             let draining = control.lifecycle().has_pending_idle_stop();
                             if !queued && !eviction_queued && !draining {
-                                return Err(memory_pressure_unavailable());
+                                return Err(memory_pressure_unavailable(explicit_person));
                             }
                             eviction_queued = queued || draining;
                         }
                     }
                     Err(LifecycleError::IncompatibleContract) => {
                         control.forget_app_dormant(owner, installation);
-                        return Err(app_needs_update_error());
+                        return Err(app_needs_update_error(explicit_person));
                     }
                     Err(LifecycleError::Stopped) => {
                         control.forget_app_dormant(owner, installation);
-                        return Err(user_stopped_unavailable());
+                        return Err(user_stopped_unavailable(explicit_person));
                     }
                     Err(LifecycleError::Authority) => {
                         control.forget_app_dormant(owner, installation);
-                        return Err(authority_unavailable());
+                        return Err(authority_unavailable(explicit_person));
                     }
                     Err(
                         error @ (LifecycleError::RestartDeferred | LifecycleError::Quarantined),
@@ -292,19 +508,21 @@ impl OnDemandApps<'_> {
                         let status = self.app_worker_status(owner, installation).await;
                         let failure = status.as_ref().and_then(|s| s.failure.as_deref());
                         if failure == Some(ACTIVE_CONTRACT_FAILURE) {
-                            return Err(app_needs_update_error());
+                            return Err(app_needs_update_error(explicit_person));
                         }
-                        return Err(unavailable_with_message(format_app_start_failure(
+                        return Err(app_start_failure_error(
                             failure,
                             matches!(error, LifecycleError::RestartDeferred),
-                        )));
+                            explicit_person,
+                        ));
                     }
                     Err(other) => {
                         control.forget_app_dormant(owner, installation);
-                        return Err(unavailable_with_message(format_app_start_failure(
+                        return Err(app_start_failure_error(
                             Some(&other.to_string()),
                             false,
-                        )));
+                            explicit_person,
+                        ));
                     }
                 }
             } else if !control.lifecycle().has_pending_owner(owner, installation) {
@@ -314,7 +532,7 @@ impl OnDemandApps<'_> {
                 if let Some(status) = self.app_worker_status(owner, installation).await {
                     if !status.desired_running {
                         control.forget_app_dormant(owner, installation);
-                        return Err(user_stopped_unavailable());
+                        return Err(user_stopped_unavailable(explicit_person));
                     }
                     if status.phase == WorkerPhase::Failed
                         && started_attempt
@@ -326,12 +544,13 @@ impl OnDemandApps<'_> {
                             .app_needs_update(owner, installation, Some(&status))
                             .await
                         {
-                            return Err(app_needs_update_error());
+                            return Err(app_needs_update_error(explicit_person));
                         }
-                        return Err(unavailable_with_message(format_app_start_failure(
+                        return Err(app_start_failure_error(
                             status.failure.as_deref(),
                             false,
-                        )));
+                            explicit_person,
+                        ));
                     }
                 }
             }
@@ -770,8 +989,12 @@ fn starts_on_demand(
 
 #[cfg(test)]
 mod on_demand_tests {
-    use super::{format_app_start_failure, starts_on_demand};
+    use super::{
+        app_start_failure_error, classify_app_start_failure, starts_on_demand, view_start_error,
+        AppStartAction,
+    };
     use crate::durable_state::app_worker_lifecycle::{WorkerPhase, WorkerStatus};
+    use crate::error::DaemonError;
 
     fn status(phase: WorkerPhase, desired_running: bool, failures: u32) -> WorkerStatus {
         WorkerStatus {
@@ -818,32 +1041,335 @@ mod on_demand_tests {
             u64::MAX / 2
         ));
         assert!(!starts_on_demand(None, now_after_backoff));
-        assert!(format_app_start_failure(Some("app_worker_exited"), false)
+        assert!(classify_app_start_failure(Some("app_worker_exited"), false)
+            .agent_message
             .contains("exited unexpectedly"));
         assert!(
-            format_app_start_failure(Some("app_worker_memory_limit"), false).contains("memory")
+            classify_app_start_failure(Some("app_worker_memory_limit"), false)
+                .page_sentence
+                .contains("memory")
+        );
+    }
+
+    #[test]
+    fn row_2978_person_gets_one_short_plain_sentence_and_action_while_agent_keeps_exact_code() {
+        let codes = [
+            "app_lifecycle_registration",
+            "app_lifecycle_registration_cancelled",
+            "app_lifecycle_registration_deadline",
+            "app_lifecycle_health",
+            "app_lifecycle_startup",
+            "app_lifecycle_preparation",
+            "app_lifecycle_storage",
+            "app_lifecycle_busy",
+            "app_lifecycle_live_limit",
+            "app_lifecycle_stopped",
+            "app_lifecycle_quarantined",
+            "app_lifecycle_restart_deferred",
+            "app_lifecycle_authority",
+            "app_lifecycle_notification",
+            "app_lifecycle_notification_not_dispatched",
+            "app_lifecycle_supervisor",
+            "app_lifecycle_deadline",
+            "app_lifecycle_deadline_claim",
+            "app_lifecycle_deadline_prepare",
+            "app_lifecycle_deadline_commit",
+            "app_worker_exited",
+            "app_worker_memory_limit",
+            "app_worker_custom_memory_oom",
+            "app_wasm_runtime",
+            "app_wasm_containment",
+            "app_wasm_migration_snapshot",
+            "app_aot_busy",
+            "app_aot_limit",
+            "app_aot_store",
+            "app_aot_compile",
+            "app_aot_integrity",
+            "app_aot_incompatible",
+            "app_install_node_runtime_unavailable",
+            "app_install_node_configured_unusable",
+            "app_install_package_incompatible_contract",
+            "app_install_package_incompatible_contract_app_older",
+            "app_install_package_incompatible_contract_app_newer",
+            "app_install_node_package_requires_rebuild",
+            "app_update_migration_failed_BAD_ROW",
+            "app_lifecycle_unknown_future_code",
+        ];
+        for code in codes {
+            for deferred in [false, true] {
+                let outcome = classify_app_start_failure(Some(code), deferred);
+                for text in [outcome.page_sentence, outcome.agent_message.as_ref()] {
+                    assert!(
+                        !text.contains(code)
+                            && !text.contains("app_lifecycle_")
+                            && !text.contains("app_worker_")
+                            && !text.contains("app_wasm_")
+                            && !text.contains("app_aot_")
+                            && !text.contains("app_install_")
+                            && !text.contains("app_update_")
+                            && !text.contains('(')
+                            && !text.contains("App runtime")
+                            && !text.contains("isolate")
+                            && !text.contains("set up properly"),
+                        "jargon or internal code leaked for {code} (deferred={deferred}): {text}"
+                    );
+                }
+                // Page copy stays one short sentence (button carries the next step).
+                assert!(
+                    outcome.page_sentence.matches(". ").count() == 0,
+                    "page_sentence must stay one short sentence for {code}: {}",
+                    outcome.page_sentence
+                );
+                // Agent copy keeps the next step.
+                assert!(
+                    outcome.agent_message.contains("Try")
+                        || outcome.agent_message.contains("Update")
+                        || outcome.agent_message.contains("Start")
+                        || outcome.agent_message.contains("Settings")
+                        || outcome.agent_message.contains("Store")
+                        || outcome.agent_message.contains("Install")
+                        || outcome.agent_message.contains("Close")
+                        || outcome.agent_message.contains("Wait")
+                        || outcome.agent_message.contains("Check"),
+                    "missing next step in agent_message for {code} (deferred={deferred}): {}",
+                    outcome.agent_message
+                );
+            }
+        }
+
+        // Person gets the structured action code and one short sentence; never guesses an update for an unknown fault.
+        match app_start_failure_error(Some("app_lifecycle_registration"), false, true) {
+            DaemonError::RelayTransport { code, message, .. } => {
+                assert_eq!(code, "APP_START_RETRY");
+                assert_eq!(message, "The App did not finish starting.");
+            }
+            other => panic!("expected RelayTransport for person, got {other:?}"),
+        }
+        assert_eq!(
+            view_start_error("app_lifecycle_unknown_future_code"),
+            ("APP_START_RETRY", "The App did not finish starting.")
+        );
+        assert_eq!(
+            view_start_error("app_lifecycle_stopped"),
+            ("APP_START_STOPPED", "The App is stopped.")
+        );
+        assert_eq!(
+            view_start_error("app_lifecycle_authority"),
+            (
+                "APP_START_OPEN_SETTINGS",
+                "This App's publisher is not trusted on this machine."
+            )
+        );
+        assert_eq!(
+            view_start_error("app_install_package_incompatible_contract_app_newer"),
+            (
+                "APP_START_UPDATE_MACHINE",
+                "Chariox on this machine needs an update to run this App."
+            )
+        );
+        assert_eq!(
+            classify_app_start_failure(
+                Some("app_install_package_incompatible_contract_app_older"),
+                false
+            )
+            .action,
+            AppStartAction::UpdateApp
+        );
+
+        // Agent keeps the exact internal failure code in RelayTransport.code while the sentence stays plain.
+        match app_start_failure_error(Some("app_lifecycle_registration"), false, false) {
+            DaemonError::RelayTransport { code, message, .. } => {
+                assert_eq!(code, "app_lifecycle_registration");
+                assert!(!message.contains("app_lifecycle_registration"));
+                assert!(message.contains("Try starting it again"));
+            }
+            other => panic!("expected RelayTransport for agent, got {other:?}"),
+        }
+        match app_start_failure_error(Some("app_worker_exited"), false, false) {
+            DaemonError::RelayTransport { code, message, .. } => {
+                assert_eq!(code, "app_worker_exited");
+                assert!(message.contains("exited unexpectedly"));
+            }
+            other => panic!("expected RelayTransport for agent, got {other:?}"),
+        }
+        match app_start_failure_error(
+            Some("app_install_package_incompatible_contract"),
+            false,
+            false,
+        ) {
+            DaemonError::RelayTransport { code, message, .. } => {
+                assert_eq!(code, "app_update_required");
+                assert!(message.contains("Update it from the Store"));
+            }
+            other => panic!("expected RelayTransport for agent, got {other:?}"),
+        }
+        match app_start_failure_error(Some("app_install_node_runtime_unavailable"), false, false) {
+            DaemonError::RelayTransport { code, message, .. } => {
+                assert_eq!(code, "app_install_node_runtime_unavailable");
+                assert!(message.contains("Install Node.js 22"));
+            }
+            other => panic!("expected RelayTransport for agent, got {other:?}"),
+        }
+
+        // Wire projection via map_kernel_error keeps the structured action code and plain
+        // one-sentence message for the person, and preserves the exact internal code for agents.
+        let person_mapped = crate::transport::kernel_protocol::map_kernel_error(
+            &app_start_failure_error(Some("app_lifecycle_registration"), false, true),
+        );
+        assert_eq!(person_mapped.code, "APP_START_RETRY");
+        assert_eq!(person_mapped.message, "The App did not finish starting.");
+        let stopped_mapped = crate::transport::kernel_protocol::map_kernel_error(
+            &app_start_failure_error(Some("app_lifecycle_stopped"), false, true),
+        );
+        assert_eq!(stopped_mapped.code, "APP_START_STOPPED");
+        assert_eq!(stopped_mapped.message, "The App is stopped.");
+        let authority_mapped = crate::transport::kernel_protocol::map_kernel_error(
+            &app_start_failure_error(Some("app_lifecycle_authority"), false, true),
+        );
+        assert_eq!(authority_mapped.code, "APP_START_OPEN_SETTINGS");
+        assert_eq!(
+            authority_mapped.message,
+            "This App's publisher is not trusted on this machine."
+        );
+        let machine_update_mapped =
+            crate::transport::kernel_protocol::map_kernel_error(&app_start_failure_error(
+                Some("app_install_package_incompatible_contract_app_newer"),
+                false,
+                true,
+            ));
+        assert_eq!(machine_update_mapped.code, "APP_START_UPDATE_MACHINE");
+        assert_eq!(
+            machine_update_mapped.message,
+            "Chariox on this machine needs an update to run this App."
+        );
+        let agent_mapped = crate::transport::kernel_protocol::map_kernel_error(
+            &app_start_failure_error(Some("app_lifecycle_registration"), false, false),
+        );
+        assert!(
+            agent_mapped.message.contains("app_lifecycle_registration"),
+            "agent wire error must preserve exact internal failure code: {}",
+            agent_mapped.message
         );
     }
 
     #[test]
     fn row_2412_start_failure_distinguishes_older_and_newer_app_contract() {
+        let contract = |code: &str| {
+            let action = classify_app_start_failure(Some(code), false).action;
+            let expected = if code.ends_with("_app_newer") {
+                AppStartAction::UpdateMachine
+            } else {
+                AppStartAction::UpdateApp
+            };
+            assert_eq!(action, expected);
+            super::super::store::app_install_failure_reason(code)
+        };
         assert_eq!(
-            format_app_start_failure(
-                Some("app_install_package_incompatible_contract_app_older"),
-                false
-            ),
+            contract("app_install_package_incompatible_contract_app_older"),
             "This App needs an update before it works with this version of Chariox."
         );
         assert_eq!(
-            format_app_start_failure(
-                Some("app_install_package_incompatible_contract_app_newer"),
-                false
-            ),
+            contract("app_install_package_incompatible_contract_app_newer"),
             "This App needs a newer version of Chariox. Update Chariox before installing it."
         );
         assert_eq!(
-            format_app_start_failure(Some("app_install_package_incompatible_contract"), false),
+            contract("app_install_package_incompatible_contract"),
             "This App isn't compatible with this version of Chariox. Update Chariox or choose a compatible App version."
         );
+    }
+
+    #[test]
+    fn app_wasm_runtime_never_claims_machine_needs_update() {
+        let outcome = classify_app_start_failure(Some("app_wasm_runtime"), false);
+        assert_eq!(outcome.action, AppStartAction::Retry);
+        assert!(!outcome.page_sentence.contains("needs an update"));
+        assert!(!outcome.agent_message.contains("needs an update"));
+    }
+
+    #[test]
+    fn app_wasm_containment_never_claims_machine_needs_update() {
+        let outcome = classify_app_start_failure(Some("app_wasm_containment"), false);
+        assert_eq!(outcome.action, AppStartAction::Retry);
+        assert!(!outcome.page_sentence.contains("needs an update"));
+        assert!(!outcome.agent_message.contains("needs an update"));
+    }
+
+    #[test]
+    fn app_install_node_configured_unusable_never_claims_machine_needs_update() {
+        let outcome =
+            classify_app_start_failure(Some("app_install_node_configured_unusable"), false);
+        assert_eq!(outcome.action, AppStartAction::Retry);
+        assert!(!outcome.page_sentence.contains("needs an update"));
+        assert!(!outcome.agent_message.contains("needs an update"));
+    }
+
+    #[test]
+    fn app_aot_incompatible_never_claims_machine_needs_update() {
+        let outcome = classify_app_start_failure(Some("app_aot_incompatible"), false);
+        assert_eq!(outcome.action, AppStartAction::Retry);
+        assert!(!outcome.page_sentence.contains("needs an update"));
+        assert!(!outcome.agent_message.contains("needs an update"));
+    }
+
+    #[test]
+    fn node_or_runtime_substring_never_claims_machine_needs_update() {
+        for code in ["custom_node_fault", "custom_runtime_fault"] {
+            let outcome = classify_app_start_failure(Some(code), false);
+            assert_eq!(outcome.action, AppStartAction::Retry);
+            assert!(!outcome.page_sentence.contains("needs an update"));
+            assert!(!outcome.agent_message.contains("needs an update"));
+        }
+    }
+
+    #[test]
+    fn arbitrary_error_words_fall_through_to_generic_retry() {
+        for code in [
+            "custom_memory_fault",
+            "custom_timeout_fault",
+            "custom_deadline_fault",
+            "app_worker_custom_memory_oom",
+        ] {
+            let outcome = classify_app_start_failure(Some(code), false);
+            assert_eq!(outcome.action, AppStartAction::Retry);
+            assert_eq!(
+                outcome.page_sentence, "The App did not finish starting.",
+                "word-substring match leaked for {code}"
+            );
+        }
+        for code in [
+            "app_lifecycle_deadline",
+            "app_lifecycle_registration_deadline",
+            "app_lifecycle_deadline_prepare",
+            "app_worker_deadline",
+            "app_operation_deadline",
+        ] {
+            let outcome = classify_app_start_failure(Some(code), false);
+            assert_eq!(outcome.action, AppStartAction::Retry);
+            assert_eq!(outcome.page_sentence, "The App took too long to start.");
+        }
+    }
+
+    #[test]
+    fn older_kernel_contract_or_version_mismatch_keeps_machine_update_sentence() {
+        for code in [
+            "app_install_package_incompatible_contract_app_newer",
+            "app_install_package_incompatible_protocol",
+            "app_install_package_incompatible_sdk",
+            "app_install_package_unsupported_feature",
+        ] {
+            let outcome = classify_app_start_failure(Some(code), false);
+            assert_eq!(outcome.action, AppStartAction::UpdateMachine);
+            assert_eq!(
+                outcome.page_sentence,
+                "Chariox on this machine needs an update to run this App."
+            );
+            assert_eq!(
+                view_start_error(code),
+                (
+                    "APP_START_UPDATE_MACHINE",
+                    "Chariox on this machine needs an update to run this App."
+                )
+            );
+        }
     }
 }

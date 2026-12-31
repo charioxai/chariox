@@ -436,6 +436,37 @@ impl RoomSecretObservations {
         Ok(())
     }
 
+    /// Row 2989: resolves a `SiteLogin` username for browser insertion; when the username and
+    /// password are the same text, protects both the value and browser target in `scope` before
+    /// insertion (just like a password fill), while keeping distinct usernames readable.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_and_protect_browser_username_fill(
+        &self,
+        scope: &str,
+        service: &crate::secret::RuntimeSecretService,
+        credential_id: &str,
+        target_url: &str,
+        target_id: &str,
+        document_id: &str,
+        node_ref: &str,
+    ) -> Result<zeroize::Zeroizing<String>, DaemonError> {
+        let login = service.browser_site_login_for_target_url(credential_id, target_url)?;
+        if login.username() == login.password() {
+            self.register_credential_source(scope, service.credential_vault_key(credential_id)?)?;
+            self.register_target(
+                scope,
+                login.password(),
+                serde_json::json!({
+                    "kind": "browser",
+                    "target_id": target_id,
+                    "document_id": document_id,
+                    "node_ref": node_ref,
+                }),
+            )?;
+        }
+        Ok(zeroize::Zeroizing::new(login.username().to_owned()))
+    }
+
     /// Remove this key's provenance. Another key owning the same bytes keeps
     /// the value and target protection; the last removal undoes the capture.
     pub fn drop_value(
@@ -901,6 +932,7 @@ pub fn command_secret(command: &Command) -> Option<&str> {
                 crate::runtime::browser_controller_action::BrowserLocatorAction::Fill {
                     text,
                     expected_document_url: Some(_),
+                    username_target: false,
                     ..
                 },
             ..
@@ -910,6 +942,7 @@ pub fn command_secret(command: &Command) -> Option<&str> {
                 crate::runtime::browser_controller_action::BrowserLocatorAction::Fill {
                     text,
                     expected_document_url: Some(_),
+                    username_target: false,
                     ..
                 },
             ..

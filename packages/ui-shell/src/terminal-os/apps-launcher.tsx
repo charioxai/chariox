@@ -12,7 +12,8 @@ import { desktopAppsResource, type DesktopApp, type OutlineKernel } from "@chari
 import { useResource } from "./data/use-resource.js"
 import type { MachineAppEntry } from "./machine-apps.js"
 import { launcherApps, removableFromDock, settingsApp, type DockApp } from "./dock-apps.js"
-import { AppTile, InstalledAppIcon, TileBadge, TileMenu, dockMenuId, tileLabel, type DockMenu } from "./dock.js"
+import { AppTile, InstalledAppIcon, TileBadge, dockMenuId, tileLabel, type DockMenu } from "./dock.js"
+import { TileMenu } from "./tile-menu.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
 import { useCompact } from "./use-compact.js"
@@ -20,6 +21,7 @@ import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
 import { overviewStyles } from "./overview-styles.js"
 import { installOverviewStyles } from "./shell-sheets.js"
+import "./press-styles.js"
 
 function toLauncherEntry(kernel: OutlineKernel, app: DesktopApp): MachineAppEntry {
   return {

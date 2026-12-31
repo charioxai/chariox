@@ -39,6 +39,10 @@ enum ToolCommand {
         url: Option<String>,
         path: String,
     },
+    Rest {
+        tab_id: String,
+        generation: u64,
+    },
     /// Until the text, the node or the URL part shows, or `timeout_ms` (at most 30000) passes.
     Wait {
         tab_id: String,
@@ -59,7 +63,10 @@ enum ToolCommand {
         input: AgentInput,
     },
     /// Open a URL with an explicit `new_tab` preference (agent-only; terminal `open` always creates a tab).
-    Open { url: String, new_tab: bool },
+    Open {
+        url: String,
+        new_tab: bool,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -85,7 +92,7 @@ pub fn handles(arguments: &serde_json::Value) -> bool {
         Some("screenshot") => ["node_ref", "clip", "full_page"]
             .iter()
             .any(|key| command.get(key).is_some()),
-        Some("save" | "wait") => true,
+        Some("save" | "wait" | "rest") => true,
         Some("input") => {
             command["input"]["kind"] == "move"
                 || (command["input"]["kind"] == "scroll"
@@ -150,6 +157,11 @@ pub fn params(arguments: serde_json::Value) -> Result<serde_json::Value, DaemonE
                 .is_some_and(|clip| clip.width == 0 || clip.height == 0)
             {
                 return Err(invalid("clip width and height must be at least 1"));
+            }
+        }
+        ToolCommand::Rest { tab_id, generation } => {
+            if !observed_tab(tab_id, *generation) {
+                return Err(invalid("rest needs tab_id and generation"));
             }
         }
         ToolCommand::Wait {
@@ -310,6 +322,23 @@ mod tests {
         assert!(!handles(
             &json!({"document_id":"doc","command":{"op":"input","tab_id":"t","generation":1,"input":{"kind":"scroll","x":1,"y":2,"delta_x":0,"delta_y":5}}})
         ));
+    }
+
+    #[test]
+    fn row2704_rest_names_a_live_tab_and_never_chooses_another_turn() {
+        let rest = json!({"command":{"op":"rest","tab_id":"t","generation":1}});
+        assert!(handles(&rest));
+        assert_eq!(
+            params(rest).unwrap(),
+            json!({"op":"rest","tab_id":"t","generation":1,"focused_agent":true})
+        );
+        for bad in [
+            json!({"op":"rest","tab_id":"","generation":1}),
+            json!({"op":"rest","tab_id":"t","generation":0}),
+            json!({"op":"rest","tab_id":"t","generation":1,"_agent_turn":"other"}),
+        ] {
+            assert!(params(json!({"command":bad})).is_err());
+        }
     }
 
     #[test]

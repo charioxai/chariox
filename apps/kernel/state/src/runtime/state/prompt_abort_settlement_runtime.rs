@@ -471,7 +471,10 @@ impl KernelRuntimeState {
             self.owned
                 .attachment_store
                 .list_session_attachment_ids(&dispatch.session_id),
-            format!("Could not finish stopping the provider: {error}"),
+            format!(
+                "Could not finish stopping the provider: {}",
+                crate::error::person_error_message(error)
+            ),
         );
         crate::logging::warn_with_fields(
             "daemon.prompt_cancellation",

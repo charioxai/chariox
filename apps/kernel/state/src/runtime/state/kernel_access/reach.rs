@@ -69,6 +69,7 @@ pub fn reach_need(request: &LocalDaemonRequest) -> ReachNeed {
                 | LocalDaemonRequest::StartProviderLogin(_)
                 | LocalDaemonRequest::StartSliceProviderLogin(_)
                 | LocalDaemonRequest::SendProviderLoginVaultEntry(_)
+                | LocalDaemonRequest::ExportDebugBundle(_)
         )
     {
         return ReachNeed::Owner;

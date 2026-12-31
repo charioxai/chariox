@@ -291,11 +291,13 @@ pub(crate) async fn assistants(
     let result = match request {
         Request::List => Result_::Listed {
             assistants: runtime_state.list_assistants(&owner),
+            default_cleared_at_ms: runtime_state.assistant_default_cleared_at_ms(&owner)?,
         },
         Request::Create {
             name,
             choices,
             make_default,
+            after_ms,
         } => {
             let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
             let assistant = create_assistant(
@@ -309,7 +311,7 @@ pub(crate) async fn assistants(
             .await?;
             if make_default {
                 runtime_state
-                    .set_default_assistant(&owner, &assistant)
+                    .set_default_assistant(&owner, &assistant, after_ms)
                     .await?;
             }
             let assistant = assistant_by_id(&runtime_state, &owner, &assistant)?;
@@ -319,9 +321,12 @@ pub(crate) async fn assistants(
             );
             Result_::Created { assistant }
         }
-        Request::EnsureDefault { choices } => {
+        Request::EnsureDefault { choices, after_ms } => {
             let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
-            match runtime_state.default_or_first_assistant(&owner).await? {
+            match runtime_state
+                .default_or_first_assistant(&owner, after_ms)
+                .await?
+            {
                 Some(assistant) => {
                     runtime_state.spawn_assistant_provider_prewarm(
                         &assistant.thread.session_id,
@@ -343,7 +348,7 @@ pub(crate) async fn assistants(
                     )
                     .await?;
                     runtime_state
-                        .set_default_assistant(&owner, &assistant)
+                        .set_default_assistant(&owner, &assistant, after_ms)
                         .await?;
                     let assistant = assistant_by_id(&runtime_state, &owner, &assistant)?;
                     runtime_state.spawn_assistant_provider_prewarm(
@@ -357,10 +362,28 @@ pub(crate) async fn assistants(
                 }
             }
         }
-        Request::SetDefault { assistant_id } => {
+        Request::SetDefault {
+            assistant_id,
+            after_ms,
+        } => {
             let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
             runtime_state
-                .set_default_assistant(&owner, &assistant_id)
+                .set_default_assistant(&owner, &assistant_id, after_ms)
+                .await?
+        }
+        Request::ClearDefault {
+            assistant_id,
+            after_ms,
+            sync_cleared_at_ms,
+        } => {
+            let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
+            runtime_state
+                .clear_default_assistant(
+                    &owner,
+                    assistant_id.as_deref(),
+                    after_ms,
+                    sync_cleared_at_ms,
+                )
                 .await?
         }
         Request::Rename { assistant_id, name } => {

@@ -6,6 +6,7 @@ pub use skill_ack::completed_native_skill_tool;
 #[cfg(any(test, feature = "test-support"))]
 pub use skill_ack::completed_skill_tool;
 pub use skill_ack::SkillToolDeliveryAcknowledgement;
+pub mod prompt_attachments;
 pub mod skill_delivery;
 pub mod skill_inventory;
 pub mod switch_turn;
@@ -48,8 +49,8 @@ pub use descriptors::{
     deserialize_optional_provider_harness, deserialize_provider_harness,
     lease_account_uses_tracked_copy, provider_default_rank, provider_descriptor,
     provider_descriptor_for_launch_id, provider_descriptor_for_launch_id_in,
-    resolve_provider_executable, AccountUsageRead, ProviderDescriptor, ANTIGRAVITY, CLAUDE, CODEX,
-    OPENCODE, PROVIDERS, PROVIDER_IDS,
+    resolve_provider_executable, AccountUsageRead, ProviderDescriptor, ProviderLoginMethod,
+    ANTIGRAVITY, CLAUDE, CODEX, OPENCODE, PROVIDERS, PROVIDER_IDS,
 };
 mod credential_environment;
 #[cfg(any(test, feature = "test-support"))]
@@ -149,8 +150,9 @@ pub use claude_runtime::claude_runtime_tool_wait_pending;
 pub use claude_runtime::turn_after_a_stopped_one;
 pub use claude_runtime::ClaudeRuntimeState;
 pub use claude_runtime::{
-    begin_claude_runtime_tool_wait, finished_background_task, BackgroundTaskEnd,
-    ClaudeRuntimeToolWait,
+    begin_claude_runtime_tool_wait, claude_user_turn_origin, finished_background_task,
+    is_claude_task_notification_envelope, BackgroundTaskEnd, ClaudeRuntimeToolWait,
+    ClaudeUserTurnOrigin,
 };
 pub use claude_runtime::{
     bounded_result, bounded_result_images, ended_task_of_result, ends_background_commands,
@@ -180,7 +182,7 @@ pub use codex_runtime::{hand_over_codex_turn, CodexHandover};
 pub use command_catalog::provider_command_catalogs_from;
 pub use command_catalog::{
     default_provider_command_catalogs, ProviderCommandCatalog, ProviderCommandCatalogDiscovery,
-    ProviderCommandCatalogSource, ProviderCommandDescriptor,
+    ProviderCommandCatalogSource, ProviderCommandDescriptor, ProviderLoginMethodEntry,
 };
 pub use credential_environment::ProviderCredentialEnvironment;
 pub use external_observation::{
@@ -675,6 +677,9 @@ pub use opencode_runtime::{
     assert_native_non_retryability as assert_opencode_native_non_retryability,
     build_question_interaction as build_opencode_question_interaction,
 };
+
+#[cfg(test)]
+mod row3039_attachment_tests;
 
 #[cfg(test)]
 mod tests {

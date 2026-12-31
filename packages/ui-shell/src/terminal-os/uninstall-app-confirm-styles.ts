@@ -4,7 +4,8 @@
 // Stacks above overlays (including the Apps launcher and carried panels) using only design tokens.
 // On phones it sits as a short bottom sheet hugging its content with no Back row and side-by-side actions.
 export const uninstallAppConfirmStyles = `
-.terminal-os .uninstall-app-popup-layer { z-index: calc(var(--z-toast) * 5 + var(--z-dropdown) + var(--z-sidebar)); inset: 0; }
+.terminal-os .uninstall-app-popup-layer { z-index: var(--z-sheet); inset: 0; }
+@media (max-width: 700px) { .terminal-os .shell > .shell-overlay.uninstall-app-popup-layer:not([inert]):not([data-under-sheet]) { z-index: var(--z-menu); } }
 .terminal-os .uninstall-app-popup { width: min(calc(var(--density-gap) * 52.5), calc(100vw - var(--density-gap) * 4)); }
 .terminal-os .uninstall-app-popup .app-popup-body { display: grid; gap: calc(var(--density-gap) * 1.25); padding: calc(var(--density-gap) * 2); }
 .terminal-os .uninstall-app-popup .uninstall-app-title { margin: 0; font-weight: 600; }

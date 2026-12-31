@@ -21,4 +21,9 @@ export const notificationMenuStyles = `
 .terminal-os .notification-source-row:disabled { opacity: 1; color: var(--ink); }
 .terminal-os .notification-source-row > span:first-child { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .notification-source-location { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); white-space: nowrap; }
+@media (max-width: 700px) {
+  .terminal-os .notification-source-menu .notification-source-search { min-height: var(--touch-target); }
+  .terminal-os .agent-trigger-menu :is(input:not([type=checkbox]), select, summary, button),
+  .terminal-os .agent-trigger-menu .ui-input.ui-input.ui-input { height: auto; min-height: var(--touch-target); }
+}
 `

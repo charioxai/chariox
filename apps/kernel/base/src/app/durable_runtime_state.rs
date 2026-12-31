@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+#[cfg(test)]
+mod reopened_room_tests;
 mod replay;
 pub use replay::check_durable_replay;
 #[cfg(test)]
@@ -258,6 +260,13 @@ impl DaemonApp {
                 continue;
             };
             if agent.matches_usage_limit_profile(&stop.provider, &stop.account_profile) {
+                if agent.usage_limit_auto_resuming()
+                    && agent.state() == crate::agent::AgentState::Error
+                {
+                    self.agents
+                        .set_agent_state(agent.id(), crate::agent::AgentState::Idle)?;
+                    updated_rooms.insert(agent.session_id().to_string());
+                }
                 continue;
             }
             self.agents
@@ -752,10 +761,11 @@ impl DaemonApp {
             .map(|session| session.id().to_string())
             .collect::<Vec<_>>();
         let mut repaired_session_focus_count = 0usize;
-        let mut reconciled_runtime_state = false;
         for session_id in session_ids {
             // Live Working status is projected from active turns; clear any stale
-            // stored Working/processing flag restored from disk before focus repair.
+            // stored Working/processing flag restored from disk in memory before focus
+            // repair without forcing a full synchronous startup snapshot for this alone
+            // (row 2902). Any real recovery or subsequent snapshot persists the cleared flags.
             let focused_agent_id = self
                 .sessions
                 .get_session(&session_id)
@@ -780,7 +790,6 @@ impl DaemonApp {
                     session.set_agents(self.agents.get_session_agents(&session_id));
                     self.update_session_projection(session);
                 }
-                reconciled_runtime_state = true;
             }
             if self
                 .agents
@@ -796,6 +805,7 @@ impl DaemonApp {
         }
 
         let sessions = self.sessions.read().store().list();
+        let mut reconciled_runtime_state = false;
         let settling_runs = self
             .durable_state
             .pending_remote_prompt_settlements()?
@@ -1867,6 +1877,141 @@ mod tests {
                 .active_saved_state_for_slice(&slice.id)
                 .expect("state lookup should work"),
             Some(state)
+        );
+    }
+
+    #[test]
+    fn row_2902_stale_working_flag_alone_does_not_force_startup_snapshot() {
+        let root = crate::test_support::TestWorktree::new("row-2902-stale-working");
+        let state_path = root.path().join("state.db");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_path.display().to_string());
+
+        let snapshot_count = || -> i64 {
+            let conn = rusqlite::Connection::open(&state_path).expect("state db should open");
+            conn.query_row("SELECT COUNT(*) FROM durable_state_snapshots", [], |row| {
+                row.get(0)
+            })
+            .expect("snapshot count query should succeed")
+        };
+
+        let (session_id, focused_id, unfocused_id) = {
+            let app = DaemonApp::bootstrap(config.clone()).expect("initial boot should succeed");
+            let session = app
+                .sessions_mut()
+                .create_session(crate::session::CreateSessionRequest::new(
+                    "workspace-2902",
+                    "worktree-2902",
+                ))
+                .expect("session should create");
+            let session_id = session.id().to_string();
+            let (focused, unfocused) = {
+                let mut sessions = app.sessions_mut();
+                // Each parentless create focuses the new agent; create the unfocused agent first
+                // so `focused` is the Room's focused agent before saving the snapshot.
+                let mut unfocused_req = crate::agent::CreateAgentRequest::new(&session_id, "codex");
+                unfocused_req.alias = Some("agent-unfocused".to_string());
+                let unfocused = app
+                    .agents()
+                    .create_agent(unfocused_req, &mut sessions)
+                    .expect("unfocused agent should create");
+                let mut focused_req = crate::agent::CreateAgentRequest::new(&session_id, "codex");
+                focused_req.alias = Some("agent-focused".to_string());
+                let focused = app
+                    .agents()
+                    .create_agent(focused_req, &mut sessions)
+                    .expect("focused agent should create");
+                (focused, unfocused)
+            };
+            assert_eq!(
+                app.sessions()
+                    .get_session(&session_id)
+                    .expect("session should exist")
+                    .focused_agent_id(),
+                Some(focused.id()),
+                "intended focused agent must hold Room focus before saving snapshot"
+            );
+            for id in [focused.id(), unfocused.id()] {
+                app.agents()
+                    .set_agent_state(id, crate::agent::AgentState::Working)
+                    .expect("stale Working should set");
+                app.agents()
+                    .set_agent_processing(id, true)
+                    .expect("stale processing should set");
+            }
+            app.save_durable_state_snapshot()
+                .expect("snapshot with stale Working should persist");
+            (
+                session_id,
+                focused.id().to_string(),
+                unfocused.id().to_string(),
+            )
+        };
+
+        let before = snapshot_count();
+        assert_eq!(before, 1);
+
+        // First and second restart with stale Working/processing alone: both agents are cleared in
+        // memory and in the Room projection before Rooms open, without forcing a full startup save.
+        for restart in ["first", "second"] {
+            let app = DaemonApp::bootstrap(config.clone())
+                .expect("restart from stale Working snapshot should succeed");
+            let restored_focused = app
+                .agents()
+                .get_agent(&focused_id)
+                .expect("focused agent should restore");
+            let restored_unfocused = app
+                .agents()
+                .get_agent(&unfocused_id)
+                .expect("unfocused agent should restore");
+            assert_eq!(
+                restored_focused.state(),
+                crate::agent::AgentState::Focused,
+                "{restart} restart must clear stale Working on focused agent"
+            );
+            assert!(!restored_focused.is_processing());
+            assert_eq!(
+                restored_unfocused.state(),
+                crate::agent::AgentState::Idle,
+                "{restart} restart must clear stale Working on unfocused agent"
+            );
+            assert!(!restored_unfocused.is_processing());
+            let projected = app
+                .session_state_projection_store()
+                .get(&session_id)
+                .expect("session projection should exist");
+            let projected_ids: std::collections::BTreeSet<_> =
+                projected.agents().iter().map(|agent| agent.id()).collect();
+            assert_eq!(
+                projected_ids,
+                std::collections::BTreeSet::from([focused_id.as_str(), unfocused_id.as_str()]),
+                "{restart} restart projection must include both agents"
+            );
+            assert!(projected.agents().iter().all(|agent| {
+                agent.state() != crate::agent::AgentState::Working && !agent.is_processing()
+            }));
+            assert_eq!(
+                snapshot_count(),
+                before,
+                "{restart} restart must not write a full startup snapshot for stale Working alone"
+            );
+        }
+
+        // Control: genuine session reconciliation (e.g. clearing a stale active provider run) still
+        // writes a recovery snapshot on restart.
+        {
+            let app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let mut session = app.sessions().get_session(&session_id).unwrap();
+            session.set_active_provider_run(Some("stale-run-2902".to_string()));
+            app.sessions_mut().restore_session(session);
+            app.save_durable_state_snapshot().unwrap();
+        }
+        let before_reconcile = snapshot_count();
+        let _reconciled = DaemonApp::bootstrap(config).unwrap();
+        assert_eq!(
+            snapshot_count(),
+            before_reconcile + 1,
+            "genuine session reconciliation must still persist a recovery snapshot"
         );
     }
 

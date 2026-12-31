@@ -944,6 +944,102 @@ async fn lost_urgent_steer_reply_is_reconciled_from_the_worker_receipt() {
     );
 }
 
+#[test]
+fn row2597_leased_steer_race_against_sweep_delivers_once_without_error_or_hang() {
+    run_test(leased_steer_race_against_sweep_delivers_once_without_error_or_hang);
+}
+
+/// Row 2597: concurrent leased steer delivery (direct caller vs background sweep) must deliver
+/// the urgent message to the worker once, return the true state without failing the loser or
+/// hanging, and keep a second urgent message from failing behind an uncertain first steer.
+async fn leased_steer_race_against_sweep_delivers_once_without_error_or_hang() {
+    let _tools = with_room_tools();
+    let mut fixture = LiveWorker::start().await;
+    let (room, leased, running) = start_busy_leased_turn(&mut fixture).await;
+    let store = store(&fixture).await;
+    let first = urgent_message(&store, &room, &leased, "row2597-leased-race-1");
+
+    let (reached, release) = fixture
+        .home
+        .runtime_state
+        .in_flight_inbox_deliveries
+        .pause_next_attempt(Some(first.sequence));
+    let home_runtime = fixture.home.runtime_state.clone();
+    let room_clone = room.clone();
+    let leased_clone = leased.clone();
+    let direct = tokio::spawn(async move {
+        home_runtime
+            .deliver_agent_inbox_with_outcome(&room_clone, &leased_clone)
+            .await
+    });
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), reached)
+            .await
+            .expect("leased steer caller reaches admission")
+            .expect("reached sequence"),
+        first.sequence
+    );
+
+    // Background sweep wins durable admission and steers the worker once.
+    fixture
+        .home
+        .runtime_state
+        .sweep_agent_lifecycle()
+        .await
+        .expect("sweep succeeds");
+    let _ = release.send(());
+
+    let direct_outcome = tokio::time::timeout(Duration::from_secs(5), direct)
+        .await
+        .expect("loser must not hang")
+        .expect("direct join");
+    let first_event = eventually("first leased steer settles", || {
+        store
+            .agent_inbox(&room, &leased, 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.sequence == first.sequence && is_delivered(&event.state))
+    })
+    .await;
+    let notices: Vec<String> = fixture
+        .home
+        .runtime_state
+        .owned
+        .operational_history_store
+        .load_session_history_entries(&room, Some(&leased))
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.kind == crate::history::SessionHistoryEntryKind::Notice)
+        .map(|entry| entry.text)
+        .collect();
+
+    fixture
+        .worker
+        .app
+        .lock()
+        .await
+        .teardown_provider_processes(Some("managed-dev-stub"), true)
+        .unwrap();
+    fixture.stop().await;
+
+    assert!(
+        direct_outcome.is_ok(),
+        "leased steer racing the background sweep must not fail: {direct_outcome:?}"
+    );
+    assert!(is_delivered(&first_event.state), "{first_event:?}");
+    assert_eq!(
+        first_event.target_prompt_id.as_deref(),
+        Some(running.as_str())
+    );
+    assert!(
+        !notices
+            .iter()
+            .any(|text| text.contains("delivery is already admitted")),
+        "no false already-admitted notice: {notices:?}"
+    );
+}
+
 fn binding_leased_agent_id(projected: &str) -> String {
     projected
         .strip_prefix("leased:")
@@ -2864,3 +2960,236 @@ async fn placed_agent_jobs() {
 }
 
 mod taxonomy_popup;
+
+#[test]
+fn row3053_leased_provider_error_keeps_reply_wait_alive_and_delivers_once_after_resume() {
+    run_test(leased_provider_error_keeps_reply_wait_alive_and_delivers_once_after_resume);
+}
+
+async fn leased_provider_error_keeps_reply_wait_alive_and_delivers_once_after_resume() {
+    let _tools = with_room_tools();
+    let mut fixture = LiveWorker::start().await;
+    let room = fixture.rooms[0].clone();
+    let (child, _) = spawn_leased(&mut fixture, &room, "native-tui-idle").await;
+    let parent = local_agent(&fixture, &room, &child).await;
+    let store = store(&fixture).await;
+    let owner = fixture
+        .home
+        .runtime_state
+        .owned
+        .session_store
+        .get_session(&room)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    let Outcome::Task(parent_task) = store
+        .agent_lifecycle(Operation::Begin {
+            owner,
+            room: room.clone(),
+            agent: parent.clone(),
+            prompt: "a10-delegator-turn".into(),
+            run: None,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("delegator task admitted")
+    };
+    let task = parent_task.task_id;
+
+    let mut request = ledger::occurrence(
+        &room,
+        &child,
+        &parent,
+        "row3053-leased-reply",
+        "message",
+        json!({"message": "return the verified worker result"}),
+    );
+    request.reply_requested = true;
+    request.urgent = true;
+    let Outcome::Event(request) = store
+        .agent_lifecycle(Operation::Send {
+            task: task.clone(),
+            prompt: "a10-delegator-turn".into(),
+            event: request,
+        })
+        .unwrap()
+    else {
+        panic!("requested reply admitted");
+    };
+    let reply_source = format!("agent-event-{child}-{}", request.sequence);
+
+    fixture
+        .home
+        .runtime_state
+        .deliver_agent_inbox_for_test(&room, &child)
+        .await
+        .unwrap();
+    eventually("leased delivery accepted", || {
+        store
+            .agent_event_for_prompt(&room, &child, &reply_source)
+            .unwrap()
+            .filter(|event| is_delivered(&event.state))
+    })
+    .await;
+    leased_run(&fixture, &room, &child).await;
+
+    // Fail the running turn on the real worker kernel with a provider error.
+    let worker_run = eventually("worker running provider run", || {
+        fixture
+            .worker
+            .runtime_state
+            .owned
+            .provider_store
+            .list_runs()
+            .into_iter()
+            .find(|run| run.state() == crate::provider::ProviderRunState::Running)
+    })
+    .await;
+    let ended = fixture
+        .worker
+        .runtime_state
+        .fail_owned_provider_prompt_with_termination_if_matches(
+            worker_run.session_id(),
+            worker_run.id(),
+            "Verification Required",
+            false,
+            None,
+            None,
+            Some(crate::provider::TurnOutcome::new(
+                crate::provider::TurnOutcomeKind::Other,
+                false,
+                "Verification Required",
+            )),
+        )
+        .await
+        .unwrap();
+    assert!(ended, "worker run had an active prompt to fail");
+
+    // Wait for home to finish settling the failed remote turn (including telling waiters).
+    eventually("home settles failed leased turn", || {
+        let state = store.agent_task(&reply_source).ok().flatten()?.state;
+        let settlement_done = !fixture
+            .home
+            .runtime_state
+            .owned
+            .agent_has_pending_remote_prompt_settlement(&room, &child)
+            .unwrap_or(true);
+        (settlement_done
+            && matches!(
+                state,
+                ledger::ExecutionState::Blocked | ledger::ExecutionState::Cancelled
+            ))
+        .then_some(state)
+    })
+    .await;
+    fixture
+        .home
+        .runtime_state
+        .sweep_agent_lifecycle()
+        .await
+        .unwrap();
+
+    let parent_events = store.agent_inbox(&room, &parent, 0).unwrap();
+    assert!(
+        parent_events.iter().all(|event| {
+            event.kind != "source_lost"
+                && event.payload["public_answer"]["kind"] != "delegate_gone"
+        }),
+        "waiting agent on home must not read gone when leased worker stops on provider error: {parent_events:?}"
+    );
+    let stopped_notices: Vec<_> = parent_events
+        .iter()
+        .filter(|event| event.kind == "message_turn_failed" && event.source_id == child)
+        .collect();
+    assert_eq!(
+        stopped_notices.len(),
+        1,
+        "waiting agent must learn leased agent stopped with reason and can be resumed: {parent_events:?}"
+    );
+    let notice_text = stopped_notices[0].payload["note"]
+        .as_str()
+        .or_else(|| stopped_notices[0].payload["summary"].as_str())
+        .unwrap_or_default();
+    assert!(
+        notice_text.contains("stopped")
+            && notice_text.contains("Verification Required")
+            && notice_text.contains("resumed")
+            && !notice_text.to_lowercase().contains("gone")
+            && !notice_text.contains('\n'),
+        "unexpected stopped notice text: {notice_text:?}"
+    );
+    let leased_task = store.agent_task(&reply_source).unwrap().unwrap();
+    assert_eq!(
+        leased_task.state,
+        ledger::ExecutionState::Blocked,
+        "failed leased reply task must stay Blocked for agent resume"
+    );
+
+    // Resume the leased agent via the real `agent resume` path on home.
+    let agent_b = fixture
+        .home
+        .runtime_state
+        .owned
+        .agent_store
+        .get_agent(&child)
+        .unwrap();
+    fixture
+        .home
+        .runtime_state
+        .resolve_blocked_task_command(
+            &agent_b,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        )
+        .await
+        .expect("agent resume must succeed for leased agent");
+
+    leased_run(&fixture, &room, &child).await;
+    fixture
+        .home
+        .runtime_state
+        .record_leased_answer_for_test(&room, &child, "resumed worker findings")
+        .unwrap();
+    let remote = binding(&fixture, &child).await;
+    complete_worker_turn(&fixture.worker, &remote.leased_agent_id).await;
+
+    let replies = eventually("resumed leased reply delivered once", || {
+        let events: Vec<_> = store
+            .agent_inbox(&room, &parent, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.source_id == reply_source)
+            .collect();
+        (!events.is_empty()).then_some(events)
+    })
+    .await;
+    fixture
+        .home
+        .runtime_state
+        .sweep_agent_lifecycle()
+        .await
+        .unwrap();
+    let all_replies: Vec<_> = store
+        .agent_inbox(&room, &parent, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.source_id == reply_source)
+        .collect();
+    fixture
+        .worker
+        .app
+        .lock()
+        .await
+        .teardown_provider_processes(Some("managed-dev-stub"), true)
+        .unwrap();
+    fixture.stop().await;
+
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(all_replies.len(), 1, "{all_replies:?}");
+    assert_eq!(all_replies[0].kind, "source_completed");
+    assert_eq!(
+        all_replies[0].payload["public_answer"]["excerpt"],
+        "resumed worker findings"
+    );
+}

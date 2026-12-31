@@ -9,13 +9,11 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use base64::Engine as _;
 use serde_json::json;
 
 use crate::error::DaemonError;
 use crate::prompt_assembly::PromptEnvelope;
 use crate::provider::ProviderLaunchResult;
-use crate::session::PromptAttachment;
 
 pub const ANTIGRAVITY_STEER_HOOK_DIR_ENV: &str = "CHARIOX_ANTIGRAVITY_STEER_HOOK_DIR";
 pub const ANTIGRAVITY_STEER_HOOK_PREFIX: &str = "chariox-antigravity-steer-";
@@ -184,8 +182,10 @@ impl AntigravitySteerChannel {
         &mut self,
         provider_run_id: &str,
         envelope: &PromptEnvelope,
+        attachment_root: Option<&Path>,
     ) -> Result<(), DaemonError> {
-        let (user_message, system_message) = format_steer_payload(provider_run_id, envelope)?;
+        let (user_message, system_message) =
+            format_steer_payload(provider_run_id, envelope, attachment_root)?;
         let pending_dir = self.pending_dir();
         if !pending_dir.is_dir() {
             return Err(DaemonError::ProviderProtocol {
@@ -203,18 +203,6 @@ impl AntigravitySteerChannel {
                 operation: "antigravity_steer",
                 message: "active Antigravity turn is already settling before steering delivery"
                     .to_string(),
-            }
-            .steer_not_submitted(true));
-        }
-
-        let continuation_paused = self.continuation_paused_path();
-        if continuation_paused.exists() {
-            return Err(DaemonError::ProviderProtocol {
-                provider_run_id: provider_run_id.to_string(),
-                operation: "antigravity_steer",
-                message:
-                    "active Antigravity turn is paused on a background continuation and cannot claim steering right now"
-                        .to_string(),
             }
             .steer_not_submitted(true));
         }
@@ -246,17 +234,19 @@ impl AntigravitySteerChannel {
             .steer_not_submitted(true));
         }
 
-        // Dekker fence: if Stop published stop-allowed or continuation-paused concurrently, try
-        // to retract our file. Retraction succeeding means Stop did not claim it; NotFound means
-        // Stop already claimed it.
-        if is_fresh_stop_allowed(provider_run_id, &stop_allowed) || continuation_paused.exists() {
+        // Dekker fence: if a final Stop published stop-allowed concurrently, try to retract our
+        // file. Retraction succeeding means Stop did not claim it; NotFound means Stop already
+        // claimed it. Mid-turn `continuation-paused` is intentionally allowed: `PreInvocation`
+        // (or `Stop` / unclaimed-steer continuation) claims `pending/` as soon as the background
+        // command finishes, while `continuation-paused` stays on disk for stall accounting.
+        if is_fresh_stop_allowed(provider_run_id, &stop_allowed) {
             match fs::remove_file(&final_path) {
                 Ok(()) => {
                     return Err(DaemonError::ProviderProtocol {
                         provider_run_id: provider_run_id.to_string(),
                         operation: "antigravity_steer",
                         message:
-                            "active Antigravity turn paused or settled before steering could be injected"
+                            "active Antigravity turn settled before steering could be injected"
                                 .to_string(),
                     }
                     .steer_not_submitted(true));
@@ -547,16 +537,18 @@ fn is_fresh_stop_allowed(provider_run_id: &str, stop_allowed: &Path) -> bool {
 fn format_steer_payload(
     provider_run_id: &str,
     envelope: &PromptEnvelope,
+    attachment_root: Option<&Path>,
 ) -> Result<(String, Option<String>), DaemonError> {
     let mut user_sections = Vec::new();
     if !envelope.visible_user_prompt.is_empty() {
         user_sections.push(envelope.visible_user_prompt.clone());
     }
 
+    let mut budget = crate::provider::prompt_attachments::InlineTextBudget::new(attachment_root);
     for attachment in &envelope.attachments {
-        let mime = attachment.mime();
         if attachment.contents_base64().is_some()
-            && (mime.starts_with("image/") || mime.starts_with("audio/"))
+            && (crate::provider::prompt_attachments::is_picture_attachment(attachment)
+                || crate::provider::prompt_attachments::is_audio_attachment(attachment))
         {
             return Err(DaemonError::ProviderProtocol {
                 provider_run_id: provider_run_id.to_string(),
@@ -565,39 +557,17 @@ fn format_steer_payload(
             }
             .steer_not_submitted(true));
         }
-        user_sections.push(format_steer_attachment(attachment));
+        let inline_text = budget.take_text(attachment);
+        user_sections.push(
+            crate::provider::prompt_attachments::format_file_attachment_with_inline_text(
+                attachment,
+                inline_text.as_deref(),
+            ),
+        );
     }
 
     let user_message = user_sections.join("\n\n");
     let turn_context = envelope.hidden_turn_context();
     let system_message = (!turn_context.is_empty()).then(|| turn_context.to_string());
     Ok((user_message, system_message))
-}
-
-fn format_steer_attachment(attachment: &PromptAttachment) -> String {
-    let label = attachment
-        .filename()
-        .map(str::to_string)
-        .unwrap_or_else(|| attachment.url().to_string());
-    let mime = attachment.mime();
-    if let Some(data) = attachment.contents_base64() {
-        if mime.starts_with("text/")
-            || matches!(
-                mime,
-                "application/json"
-                    | "application/javascript"
-                    | "application/typescript"
-                    | "application/xml"
-                    | "application/yaml"
-                    | "application/x-yaml"
-            )
-        {
-            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-                if let Ok(text) = String::from_utf8(bytes) {
-                    return format!("Attachment {label} ({mime}):\n{text}");
-                }
-            }
-        }
-    }
-    format!("Attachment: {label} ({mime}) at {}", attachment.url())
 }

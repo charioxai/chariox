@@ -5,98 +5,28 @@ import { responsibleStyles } from "../responsible-styles.js"
 
 export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   direction: ltr;
-
   --xy-edge-stroke-default: var(--line);
-  --xy-edge-stroke-width-default: 1;
-  --xy-edge-stroke-selected-default: var(--muted);
-
-  --xy-connectionline-stroke-default: var(--line);
-  --xy-connectionline-stroke-width-default: 1;
-
-  --xy-attribution-background-color-default: color-mix(in srgb, var(--panel) 50%, transparent);
-
-  --xy-minimap-background-color-default: var(--paper);
-  --xy-minimap-mask-background-color-default: color-mix(in srgb, var(--paper) 60%, transparent);
-  --xy-minimap-mask-stroke-color-default: transparent;
-  --xy-minimap-mask-stroke-width-default: 1;
-  --xy-minimap-node-background-color-default: var(--accent-soft);
-  --xy-minimap-node-stroke-color-default: transparent;
-  --xy-minimap-node-stroke-width-default: 2;
-
-  --xy-background-color-default: transparent;
-  --xy-background-pattern-dots-color-default: var(--muted);
-  --xy-background-pattern-lines-color-default: var(--line);
-  --xy-background-pattern-cross-color-default: var(--line);
-  background-color: var(--xy-background-color, var(--xy-background-color-default));
-  --xy-node-color-default: inherit;
-  --xy-node-border-default: var(--rule);
-  --xy-node-background-color-default: var(--panel);
-  --xy-node-group-background-color-default: color-mix(in srgb, var(--paper) 25%, transparent);
-  --xy-node-boxshadow-hover-default: 0 var(--size-1) var(--size-4) var(--size-1) color-mix(in srgb, var(--ink) 8%, transparent);
-  --xy-node-boxshadow-selected-default: 0 0 0 calc(var(--px) * 0.5) var(--ink);
-  --xy-node-border-radius-default: calc(var(--px) * 3);
-
-  --xy-handle-background-color-default: var(--ink);
-  --xy-handle-border-color-default: var(--panel);
-
-  --xy-selection-background-color-default: color-mix(in srgb, var(--accent) 8%, transparent);
-  --xy-selection-border-default: var(--size-1) dotted color-mix(in srgb, var(--accent) 80%, transparent);
-
-  --xy-controls-button-background-color-default: var(--panel);
-  --xy-controls-button-background-color-hover-default: var(--surface-hover);
-  --xy-controls-button-color-default: inherit;
-  --xy-controls-button-color-hover-default: inherit;
-  --xy-controls-button-border-color-default: var(--line);
-  --xy-controls-box-shadow-default: 0 0 var(--size-2) var(--size-1) color-mix(in srgb, var(--ink) 8%, transparent);
-
-  --xy-edge-label-background-color-default: var(--panel);
-  --xy-edge-label-color-default: inherit;
-  --xy-resize-background-color-default: var(--accent);
+  background-color: transparent;
 }
 .terminal-os .react-flow.dark {
-  --xy-edge-stroke-default: var(--line);
-  --xy-edge-stroke-width-default: 1;
-  --xy-edge-stroke-selected-default: var(--muted);
-
-  --xy-connectionline-stroke-default: var(--line);
-  --xy-connectionline-stroke-width-default: 1;
-
-  --xy-attribution-background-color-default: color-mix(in srgb, var(--muted) 25%, transparent);
-
-  --xy-minimap-background-color-default: var(--paper);
-  --xy-minimap-mask-background-color-default: color-mix(in srgb, var(--paper) 60%, transparent);
-  --xy-minimap-mask-stroke-color-default: transparent;
-  --xy-minimap-mask-stroke-width-default: 1;
-  --xy-minimap-node-background-color-default: var(--accent-soft);
-  --xy-minimap-node-stroke-color-default: transparent;
-  --xy-minimap-node-stroke-width-default: 2;
-
-  --xy-background-color-default: var(--desktop);
-  --xy-background-pattern-dots-color-default: var(--muted);
-  --xy-background-pattern-lines-color-default: var(--line);
-  --xy-background-pattern-cross-color-default: var(--line);
-  --xy-node-color-default: var(--ink);
-  --xy-node-border-default: var(--rule);
-  --xy-node-background-color-default: var(--panel);
-  --xy-node-group-background-color-default: color-mix(in srgb, var(--paper) 25%, transparent);
-  --xy-node-boxshadow-hover-default: 0 var(--size-1) var(--size-4) var(--size-1) color-mix(in srgb, var(--ink) 8%, transparent);
-  --xy-node-boxshadow-selected-default: 0 0 0 calc(var(--px) * 0.5) var(--muted);
-
-  --xy-handle-background-color-default: var(--muted);
-  --xy-handle-border-color-default: var(--panel);
-
-  --xy-selection-background-color-default: color-mix(in srgb, var(--accent) 8%, transparent);
-  --xy-selection-border-default: var(--size-1) dotted color-mix(in srgb, var(--accent) 80%, transparent);
-
-  --xy-controls-button-background-color-default: var(--panel);
-  --xy-controls-button-background-color-hover-default: var(--surface-hover);
-  --xy-controls-button-color-default: var(--ink);
-  --xy-controls-button-color-hover-default: var(--ink);
-  --xy-controls-button-border-color-default: var(--line);
-  --xy-controls-box-shadow-default: 0 0 var(--size-2) var(--size-1) color-mix(in srgb, var(--ink) 8%, transparent);
-
-  --xy-edge-label-background-color-default: var(--panel);
-  --xy-edge-label-color-default: var(--ink);
+  background-color: var(--desktop);
+}
+.terminal-os .react-flow.dark .react-flow__attribution {
+  background: color-mix(in srgb, var(--muted) 25%, transparent);
+}
+.terminal-os .react-flow.dark .react-flow__handle {
+  background-color: var(--muted);
+}
+.terminal-os .react-flow.dark .react-flow__node-input,
+.terminal-os .react-flow.dark .react-flow__node-default,
+.terminal-os .react-flow.dark .react-flow__node-output,
+.terminal-os .react-flow.dark .react-flow__node-group,
+.terminal-os .react-flow.dark .react-flow__controls-button,
+.terminal-os .react-flow.dark .react-flow__controls-button:hover {
+  color: var(--ink);
+}
+.terminal-os .react-flow.dark .react-flow__edge-text {
+  fill: var(--ink);
 }
 @keyframes dashdraw {
   from {
@@ -261,9 +191,9 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
 }
 .terminal-os .react-flow__background {
-  background-color: var(--xy-background-color-props, var(--xy-background-color, var(--xy-background-color-default)));
+  background-color: transparent;
   pointer-events: none;
-  z-index: -1;
+  z-index: var(--z-behind);
 }
 .terminal-os .react-flow__container {
   position: absolute;
@@ -273,7 +203,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   left: 0;
 }
 .terminal-os .react-flow__pane {
-  z-index: 1;
+  z-index: var(--z-raised);
 }
 .terminal-os .react-flow__pane.draggable {
     cursor: var(--cursor-grab);
@@ -286,26 +216,26 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   }
 .terminal-os .react-flow__viewport {
   transform-origin: 0 0;
-  z-index: 2;
+  z-index: var(--z-lifted);
   pointer-events: none;
 }
 .terminal-os .react-flow__renderer {
-  z-index: 4;
+  z-index: var(--z-overlay);
 }
 .terminal-os .react-flow__selection {
-  z-index: 6;
+  z-index: var(--z-sidebar);
 }
 .terminal-os .react-flow__nodesselection-rect:focus, .terminal-os .react-flow__nodesselection-rect:focus-visible {
   outline: none;
 }
 .terminal-os .react-flow__edge-path {
-  stroke: var(--xy-edge-stroke, var(--xy-edge-stroke-default));
-  stroke-width: var(--xy-edge-stroke-width, var(--xy-edge-stroke-width-default));
+  stroke: var(--line);
+  stroke-width: 1;
   fill: none;
 }
 .terminal-os .react-flow__connection-path {
-  stroke: var(--xy-connectionline-stroke, var(--xy-connectionline-stroke-default));
-  stroke-width: var(--xy-connectionline-stroke-width, var(--xy-connectionline-stroke-width-default));
+  stroke: var(--line);
+  stroke-width: 1;
   fill: none;
 }
 .terminal-os .react-flow .react-flow__edges {
@@ -333,7 +263,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
     outline: none;
   }
 .terminal-os .react-flow__edge.selected .react-flow__edge-path, .terminal-os .react-flow__edge.selectable:focus .react-flow__edge-path, .terminal-os .react-flow__edge.selectable:focus-visible .react-flow__edge-path {
-    stroke: var(--xy-edge-stroke-selected, var(--xy-edge-stroke-selected-default));
+    stroke: var(--muted);
   }
 .terminal-os .react-flow__edge-textwrapper {
     pointer-events: all;
@@ -345,10 +275,10 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
             user-select: none;
   }
 .terminal-os .react-flow__arrowhead polyline {
-  stroke: var(--xy-edge-stroke, var(--xy-edge-stroke-default));
+  stroke: var(--line);
 }
 .terminal-os .react-flow__arrowhead polyline.arrowclosed {
-  fill: var(--xy-edge-stroke, var(--xy-edge-stroke-default));
+  fill: var(--line);
 }
 .terminal-os .react-flow__connection {
   pointer-events: none;
@@ -358,7 +288,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
     animation: dashdraw calc(var(--ms) * 500) linear infinite;
   }
 .terminal-os svg.react-flow__connectionline {
-  z-index: 1001;
+  z-index: var(--z-dropdown);
   overflow: visible;
   position: absolute;
 }
@@ -387,7 +317,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
       cursor: var(--cursor-grabbing);
     }
 .terminal-os .react-flow__nodesselection {
-  z-index: 3;
+  z-index: var(--z-lifted);
   transform-origin: left top;
   pointer-events: none;
 }
@@ -403,8 +333,8 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   min-height: var(--size-5);
   width: var(--size-6);
   height: var(--size-6);
-  background-color: var(--xy-handle-background-color, var(--xy-handle-background-color-default));
-  border: var(--line-1) solid var(--xy-handle-border-color, var(--xy-handle-border-color-default));
+  background-color: var(--ink);
+  border: var(--line-1) solid var(--panel);
   border-radius: 100%;
 }
 .terminal-os .react-flow__handle.connectingfrom {
@@ -412,7 +342,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   }
 .terminal-os .react-flow__handle.connectionindicator {
     pointer-events: all;
-    cursor: crosshair;
+    cursor: var(--cursor-crosshair);
   }
 .terminal-os .react-flow__handle-bottom {
     top: auto;
@@ -436,7 +366,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
     transform: translate(50%, -50%);
   }
 .terminal-os .react-flow__edgeupdater {
-  cursor: move;
+  cursor: var(--cursor-move);
   pointer-events: all;
 }
 .terminal-os .react-flow__pane.selection .react-flow__panel {
@@ -444,7 +374,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 }
 .terminal-os .react-flow__panel {
   position: absolute;
-  z-index: 5;
+  z-index: var(--z-sidebar);
   margin: calc(var(--px) * 15);
 }
 .terminal-os .react-flow__panel.top {
@@ -468,7 +398,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
       transform: translateY(-15px) translateY(-50%);
     }
 .terminal-os .react-flow__attribution {
-  background: var(--xy-attribution-background-color, var(--xy-attribution-background-color-default));
+  background: color-mix(in srgb, var(--panel) 50%, transparent);
   padding: var(--size-2) var(--size-3);
   margin: 0;
 }
@@ -498,64 +428,34 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
           user-select: none;
 }
 .terminal-os .react-flow__minimap {
-  background: var(
-    --xy-minimap-background-color-props,
-    var(--xy-minimap-background-color, var(--xy-minimap-background-color-default))
-  );
+  background: var(--paper);
 }
 .terminal-os .react-flow__minimap-svg {
     display: block;
   }
 .terminal-os .react-flow__minimap-mask {
-    fill: var(
-      --xy-minimap-mask-background-color-props,
-      var(--xy-minimap-mask-background-color, var(--xy-minimap-mask-background-color-default))
-    );
-    stroke: var(
-      --xy-minimap-mask-stroke-color-props,
-      var(--xy-minimap-mask-stroke-color, var(--xy-minimap-mask-stroke-color-default))
-    );
-    stroke-width: var(
-      --xy-minimap-mask-stroke-width-props,
-      var(--xy-minimap-mask-stroke-width, var(--xy-minimap-mask-stroke-width-default))
-    );
+    fill: color-mix(in srgb, var(--paper) 60%, transparent);
+    stroke: transparent;
+    stroke-width: 1;
   }
 .terminal-os .react-flow__minimap-node {
-    fill: var(
-      --xy-minimap-node-background-color-props,
-      var(--xy-minimap-node-background-color, var(--xy-minimap-node-background-color-default))
-    );
-    stroke: var(
-      --xy-minimap-node-stroke-color-props,
-      var(--xy-minimap-node-stroke-color, var(--xy-minimap-node-stroke-color-default))
-    );
-    stroke-width: var(
-      --xy-minimap-node-stroke-width-props,
-      var(--xy-minimap-node-stroke-width, var(--xy-minimap-node-stroke-width-default))
-    );
+    fill: var(--accent-soft);
+    stroke: transparent;
+    stroke-width: 2;
   }
 .terminal-os .react-flow__background-pattern.dots {
-    fill: var(
-      --xy-background-pattern-color-props,
-      var(--xy-background-pattern-color, var(--xy-background-pattern-dots-color-default))
-    );
+    fill: var(--muted);
   }
 .terminal-os .react-flow__background-pattern.lines {
-    stroke: var(
-      --xy-background-pattern-color-props,
-      var(--xy-background-pattern-color, var(--xy-background-pattern-lines-color-default))
-    );
+    stroke: var(--line);
   }
 .terminal-os .react-flow__background-pattern.cross {
-    stroke: var(
-      --xy-background-pattern-color-props,
-      var(--xy-background-pattern-color, var(--xy-background-pattern-cross-color-default))
-    );
+    stroke: var(--line);
   }
 .terminal-os .react-flow__controls {
   display: flex;
   flex-direction: column;
-  box-shadow: var(--xy-controls-box-shadow, var(--xy-controls-box-shadow-default));
+  box-shadow: var(--window-shadow);
 }
 .terminal-os .react-flow__controls.horizontal {
     flex-direction: row;
@@ -568,16 +468,9 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
     width: var(--size-26);
     padding: var(--size-4);
     border: none;
-    background: var(--xy-controls-button-background-color, var(--xy-controls-button-background-color-default));
-    border-bottom: var(--line-1) solid
-      var(
-        --xy-controls-button-border-color-props,
-        var(--xy-controls-button-border-color, var(--xy-controls-button-border-color-default))
-      );
-    color: var(
-      --xy-controls-button-color-props,
-      var(--xy-controls-button-color, var(--xy-controls-button-color-default))
-    );
+    background: var(--panel);
+    border-bottom: var(--line-1) solid var(--line);
+    color: inherit;
     cursor: var(--cursor-pointer);
     -webkit-user-select: none;
        -moz-user-select: none;
@@ -597,38 +490,32 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   }
 .terminal-os .react-flow__node-input, .terminal-os .react-flow__node-default, .terminal-os .react-flow__node-output, .terminal-os .react-flow__node-group {
   padding: var(--size-10);
-  border-radius: var(--xy-node-border-radius, var(--xy-node-border-radius-default));
+  border-radius: var(--size-3);
   width: calc(var(--px) * 150);
-  color: var(--xy-node-color, var(--xy-node-color-default));
+  color: inherit;
   text-align: center;
-  border: var(--xy-node-border, var(--xy-node-border-default));
-  background-color: var(--xy-node-background-color, var(--xy-node-background-color-default));
+  border: var(--rule);
+  background-color: var(--panel);
 }
 .terminal-os .react-flow__node-input.selectable:hover, .terminal-os .react-flow__node-default.selectable:hover, .terminal-os .react-flow__node-output.selectable:hover, .terminal-os .react-flow__node-group.selectable:hover {
-      box-shadow: var(--xy-node-boxshadow-hover, var(--xy-node-boxshadow-hover-default));
+      box-shadow: var(--window-shadow);
     }
 .terminal-os .react-flow__node-input.selectable.selected, .terminal-os .react-flow__node-input.selectable:focus, .terminal-os .react-flow__node-input.selectable:focus-visible, .terminal-os .react-flow__node-default.selectable.selected, .terminal-os .react-flow__node-default.selectable:focus, .terminal-os .react-flow__node-default.selectable:focus-visible, .terminal-os .react-flow__node-output.selectable.selected, .terminal-os .react-flow__node-output.selectable:focus, .terminal-os .react-flow__node-output.selectable:focus-visible, .terminal-os .react-flow__node-group.selectable.selected, .terminal-os .react-flow__node-group.selectable:focus, .terminal-os .react-flow__node-group.selectable:focus-visible {
-      box-shadow: var(--xy-node-boxshadow-selected, var(--xy-node-boxshadow-selected-default));
+      outline: calc(var(--px) * 0.5) solid var(--ink);
     }
 .terminal-os .react-flow__node-group {
-  background-color: var(--xy-node-group-background-color, var(--xy-node-group-background-color-default));
+  background-color: color-mix(in srgb, var(--paper) 25%, transparent);
 }
 .terminal-os .react-flow__nodesselection-rect, .terminal-os .react-flow__selection {
-  background: var(--xy-selection-background-color, var(--xy-selection-background-color-default));
-  border: var(--xy-selection-border, var(--xy-selection-border-default));
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border: var(--size-1) dotted color-mix(in srgb, var(--accent) 80%, transparent);
 }
 .terminal-os .react-flow__nodesselection-rect:focus, .terminal-os .react-flow__nodesselection-rect:focus-visible, .terminal-os .react-flow__selection:focus, .terminal-os .react-flow__selection:focus-visible {
     outline: none;
   }
 .terminal-os .react-flow__controls-button:hover {
-      background: var(
-        --xy-controls-button-background-color-hover-props,
-        var(--xy-controls-button-background-color-hover, var(--xy-controls-button-background-color-hover-default))
-      );
-      color: var(
-        --xy-controls-button-color-hover-props,
-        var(--xy-controls-button-color-hover, var(--xy-controls-button-color-hover-default))
-      );
+      background: var(--surface-hover);
+      color: inherit;
     }
 .terminal-os .react-flow__controls-button:disabled {
       pointer-events: none;
@@ -641,11 +528,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   }
 .terminal-os .react-flow__controls.horizontal .react-flow__controls-button {
     border-bottom: none;
-    border-right: var(--line-1) solid
-      var(
-        --xy-controls-button-border-color-props,
-        var(--xy-controls-button-border-color, var(--xy-controls-button-border-color-default))
-      );
+    border-right: var(--line-1) solid var(--line);
   }
 .terminal-os .react-flow__controls.horizontal .react-flow__controls-button:last-child {
     border-right: none;
@@ -654,23 +537,23 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   position: absolute;
 }
 .terminal-os .react-flow__resize-control.left, .terminal-os .react-flow__resize-control.right {
-  cursor: ew-resize;
+  cursor: var(--cursor-ew-resize);
 }
 .terminal-os .react-flow__resize-control.top, .terminal-os .react-flow__resize-control.bottom {
   cursor: var(--cursor-ns-resize);
 }
 .terminal-os .react-flow__resize-control.top.left, .terminal-os .react-flow__resize-control.bottom.right {
-  cursor: nwse-resize;
+  cursor: var(--cursor-nwse-resize);
 }
 .terminal-os .react-flow__resize-control.bottom.left, .terminal-os .react-flow__resize-control.top.right {
-  cursor: nesw-resize;
+  cursor: var(--cursor-nesw-resize);
 }
 .terminal-os .react-flow__resize-control.handle {
   width: var(--size-5);
   height: var(--size-5);
   border: var(--line-1) solid var(--panel);
   border-radius: calc(var(--px) * 1);
-  background-color: var(--xy-resize-background-color, var(--xy-resize-background-color-default));
+  background-color: var(--accent);
   translate: -50% -50%;
 }
 .terminal-os .react-flow__resize-control.handle.left {
@@ -702,7 +585,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   left: 100%;
 }
 .terminal-os .react-flow__resize-control.line {
-  border-color: var(--xy-resize-background-color, var(--xy-resize-background-color-default));
+  border-color: var(--accent);
   border-width: 0;
   border-style: solid;
 }
@@ -735,10 +618,10 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   top: 100%;
 }
 .terminal-os .react-flow__edge-textbg {
-  fill: var(--xy-edge-label-background-color, var(--xy-edge-label-background-color-default));
+  fill: var(--panel);
 }
 .terminal-os .react-flow__edge-text {
-  fill: var(--xy-edge-label-color, var(--xy-edge-label-color-default));
+  fill: inherit;
 }
 .terminal-os .workflow-stage {
   display: block;
@@ -1183,7 +1066,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 }
 .terminal-os .workflow-flow-edge-hit {
   position: absolute;
-  z-index: 4;
+  z-index: var(--z-overlay);
   top: 54%;
   left: 27%;
   width: var(--size-14);
@@ -1204,7 +1087,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 }
 .terminal-os .workflow-canvas-node {
   position: absolute;
-  z-index: 3;
+  z-index: var(--z-lifted);
   display: flex;
   width: calc(var(--px) * 120);
   min-height: calc(var(--px) * 58);
@@ -1254,7 +1137,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 }
 .terminal-os .workflow-canvas-settings, .terminal-os .workflow-canvas-add {
   position: absolute;
-  z-index: 5;
+  z-index: var(--z-sidebar);
   display: inline-flex;
   width: var(--density-row);
   height: var(--density-row);
@@ -1289,7 +1172,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 }
 .terminal-os .workflow-canvas-controls {
   position: absolute;
-  z-index: 5;
+  z-index: var(--z-sidebar);
   bottom: calc(var(--density-gap) + var(--density-pad-block) / 2);
   left: calc(var(--density-gap) + var(--density-pad-block) / 2);
   display: grid;
@@ -1324,7 +1207,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 .terminal-os .workflow-canvas-shell[data-has-inspector="true"] > .workflow-react-flow { width: auto; right: min(var(--workflow-settings-width), 45%); }
 .terminal-os .workflow-settings-tabs {
   position: sticky;
-  z-index: 2;
+  z-index: var(--z-lifted);
   top: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1345,7 +1228,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 .terminal-os .workflow-inspector-body > .workflow-settings > .workflow-settings-tabs::before {
   content: "";
   position: absolute;
-  z-index: calc(var(--z-raised) * -1);
+  z-index: var(--z-behind);
   inset: calc(var(--density-gap) * 1.5) calc(var(--density-gap) * 1.5) 0;
   border-radius: var(--density-radius);
   background: color-mix(in srgb, var(--ink) 6%, var(--paper));
@@ -1754,7 +1637,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   border-radius: var(--density-radius);
   background: color-mix(in srgb, var(--desktop) 70%, var(--panel));
   color: var(--ink);
-  font-family: "SFMono-Regular", Consolas, monospace;
+  font-family: var(--mono-font);
   line-height: 1.5;
   white-space: pre-wrap;
 }
@@ -1823,7 +1706,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   border-top: var(--rule);
   background: var(--panel);
   color: var(--ink);
-  font-family: "SFMono-Regular", Consolas, monospace;
+  font-family: var(--mono-font);
 }
 .terminal-os .workflow-console-body > header, .terminal-os .workflow-console-row {
   display: grid;
@@ -1897,7 +1780,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 }
 .terminal-os .workflow-canvas-add {
   position: absolute;
-  z-index: 2;
+  z-index: var(--z-lifted);
   top: calc(var(--density-gap) + var(--density-pad-block) / 2);
   left: calc(var(--density-gap) + var(--density-pad-block) / 2);
   display: grid;
@@ -1923,7 +1806,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   color: color-mix(in srgb, var(--ink) 68%, var(--muted));
 }
 .terminal-os .window-card.room-menu-open {
-  z-index: 12;
+  z-index: var(--z-sidebar);
 }
 @media (max-width: 760px) {
   .terminal-os .workflow-command-bar {

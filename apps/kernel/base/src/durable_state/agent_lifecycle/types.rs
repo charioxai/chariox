@@ -893,6 +893,11 @@ pub enum Operation {
         request_id: String,
         answer: String,
     },
+    /// Human-readable display label for a peer follow registration (row 3025).
+    SetRegistrationLabel {
+        registration_id: String,
+        label: String,
+    },
     /// An agent of another kernel follows `agent` of `room` here; an older generation of the
     /// same subscription changes nothing.
     FollowPeer {
@@ -942,6 +947,12 @@ pub enum Operation {
         sequence: u64,
         now: u64,
     },
+    BindReplyRepeat {
+        room: String,
+        agent: String,
+        original_task: String,
+        repeat_task: String,
+    },
     Send {
         task: String,
         prompt: String,
@@ -959,6 +970,20 @@ pub enum Operation {
         work: Option<String>,
         /// Last sequence the wake covers. Every other pending row up to it
         /// that the wake may deliver joins the lead row's prompt and receipt.
+        through: u64,
+    },
+    /// Non-failing delivery admission used by concurrent runtime callers: returns a typed
+    /// `Outcome::Attempt` when another caller already admitted the row or an earlier row must
+    /// settle first, instead of turning contention into an error.
+    TryAttempt {
+        room: String,
+        agent: String,
+        sequence: u64,
+        prompt: String,
+        target: Option<String>,
+        run: Option<String>,
+        now: u64,
+        work: Option<String>,
         through: u64,
     },
     Expire {
@@ -985,6 +1010,13 @@ pub enum Operation {
         agent: String,
         sequence: u64,
         now: u64,
+    },
+    /// Marks a delayed urgent message so the sender receives a `message_delivered` notice once the
+    /// recipient accepts or reads it (or immediately if it already arrived in the meantime).
+    MarkDeliveryNotice {
+        room: String,
+        agent: String,
+        sequence: u64,
     },
     /// The person sends a queued message now: it becomes urgent, so it starts its recipient's
     /// turn or steers the running one.
@@ -1371,12 +1403,29 @@ pub struct CutBatch {
     pub admitted: Vec<InboxEvent>,
 }
 
+/// Typed result of `Operation::TryAttempt`, separating a newly admitted delivery from a
+/// concurrent admission race so runtime callers never surface contention as a failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    Admitted(InboxEvent),
+    /// Another caller already moved this row out of `pending`.
+    AlreadyAdmitted(InboxEvent),
+    /// Another row for this recipient must settle first (`in_flight` is true when an earlier
+    /// delivery is currently `submitting` or `uncertain`).
+    EarlierMustSettle {
+        in_flight: bool,
+    },
+    /// An owner Resume/correction continuation owns the next turn for this task.
+    ContinuationPending,
+}
+
 #[derive(Debug)]
 pub enum Outcome {
     Deadline(Option<crate::local::AgentDeadline>),
     LeasedProcess(Option<super::LeasedProcessReceipt>),
     Task(AgentTaskExecution),
     Event(InboxEvent),
+    Attempt(AttemptOutcome),
     /// A failed start settled the lead and any siblings sharing its prompt; `failure` is the
     /// highest-attempt start failure among rows that returned to `pending` (none if every row
     /// retired).
@@ -1393,17 +1442,18 @@ pub enum Outcome {
     },
     Swept(Vec<AgentTaskExecution>),
     Wakes(Vec<AgentWake>),
-    /// The wakes an owner's cancel ended, and how the agent hears of it, decided in the cancel's
-    /// own transaction: `notice` when no yield waits on them (a notice at its next turn); else the
-    /// cancel receipt is the waiting yield's wake.
+    /// The wakes an owner's cancel ended, and whether the runtime should record a passive
+    /// `work_cancelled` notice for the agent's next turn (`true` whenever the cancel settled in
+    /// this transaction; `false` while a physical process/job waits for supervisor exit).
     OwnerCancelled {
         wakes: Vec<AgentWake>,
         notice: bool,
     },
-    /// Exact result of `Operation::EndOwnerFollow`: `closed` is `true` iff this transaction closed
-    /// the waiting task quietly.
+    /// Exact result of `Operation::EndOwnerFollow`: `ended` is `true` iff this transaction ended
+    /// a live registration, and `closed` is `true` iff it closed the waiting task quietly.
     OwnerFollowEnded {
         task: AgentTaskExecution,
+        ended: bool,
         closed: bool,
     },
     PeerFollowed(super::peer_follows::PeerFollowed),

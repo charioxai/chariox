@@ -33,6 +33,9 @@ pub enum VaultValueKind {
     #[default]
     Secret,
     PaymentCard,
+    /// Row 2989: a site username + password stored together encrypted in the Vault.
+    /// Single-use, browser-only, bound to one exact site origin.
+    SiteLogin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +284,22 @@ impl VaultUseBinding {
                     });
                 }
                 return self.target.validate();
+            }
+            (VaultUseTarget::Site { .. }, VaultValueKind::SiteLogin) => {
+                if !self.extra_targets.is_empty() {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "vault_use_binding",
+                        message: "site logins belong to one site and cannot list additional uses"
+                            .into(),
+                    });
+                }
+                return self.target.validate();
+            }
+            (_, VaultValueKind::SiteLogin) => {
+                return Err(DaemonError::LocalTransport {
+                    operation: "vault_use_binding",
+                    message: "site logins can only be bound to a site".into(),
+                });
             }
             (VaultUseTarget::AnySite, VaultValueKind::Secret) => return Err(invalid()),
             (target, VaultValueKind::Secret) => target.validate()?,

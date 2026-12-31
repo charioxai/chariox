@@ -901,6 +901,7 @@ impl OperationalHistoryStore {
         let worker_projector = Arc::clone(&public_history_projector);
         let committed_revision = Arc::<AtomicU64>::default();
         let worker_revision = Arc::clone(&committed_revision);
+        let next_sequence = Arc::new(AtomicU64::new(max_sequence + 1));
         let writer_worker = thread::Builder::new()
             .name("chariox-history-writer".to_string())
             // MP-08 / MP-10 / MP-11: joined messages are re-projected here.
@@ -928,7 +929,7 @@ impl OperationalHistoryStore {
             public_history_lock: Default::default(),
             read_connections: Arc::new(read_connections),
             next_read_connection: Arc::new(AtomicU64::new(0)),
-            next_sequence: Arc::new(AtomicU64::new(max_sequence + 1)),
+            next_sequence,
             committed_revision,
             range_cache: Arc::default(),
             checkpoint_in_progress: Arc::new(AtomicBool::new(false)),
@@ -1045,6 +1046,9 @@ impl OperationalHistoryStore {
         context: HistoryEventTurnContext,
     ) -> Result<HistoryEvent, DaemonError> {
         entry.validate_for_history_append("append operational history transcript")?;
+        if !self.capture_enabled() {
+            return Ok(HistoryEvent::transcript(0, entry, context));
+        }
         let sequence = self.reserve_sequence();
         let event = HistoryEvent::transcript(sequence, entry, context);
         self.append(&event)?;
@@ -1060,6 +1064,12 @@ impl OperationalHistoryStore {
         }
         for (entry, _) in &entries {
             entry.validate_for_history_append("append operational history transcripts")?;
+        }
+        if !self.capture_enabled() {
+            return Ok(entries
+                .into_iter()
+                .map(|(entry, context)| HistoryEvent::transcript(0, entry, context))
+                .collect());
         }
         let events = entries
             .into_iter()
@@ -1252,6 +1262,11 @@ impl OperationalHistoryStore {
         metadata: BTreeMap<String, serde_json::Value>,
         context: HistoryEventTurnContext,
     ) -> Result<HistoryEvent, DaemonError> {
+        if !self.capture_enabled() {
+            return Ok(HistoryEvent::operational(
+                0, kind, role, content, metadata, context,
+            ));
+        }
         let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
         let event = HistoryEvent::operational(sequence, kind, role, content, metadata, context);
         self.append(&event)?;
@@ -1313,11 +1328,10 @@ impl OperationalHistoryStore {
         status: &str,
         failure: Option<&crate::provider::TurnOutcome>,
     ) -> Result<PromptSettlementWrite, DaemonError> {
-        let written = if self.capture_enabled() {
-            PromptSettlementWrite::Written
-        } else {
-            PromptSettlementWrite::Skipped
-        };
+        if !self.capture_enabled() {
+            return Ok(PromptSettlementWrite::Skipped);
+        }
+        let written = PromptSettlementWrite::Written;
         let mut metadata = BTreeMap::from([
             (
                 PROMPT_SETTLED_AT_MS_METADATA_KEY.to_string(),
@@ -1614,7 +1628,9 @@ fn commit_operational_history_batch(
                 let _ = request.response.send(Ok(()));
             }
         }
-        Err(error) => send_operational_history_batch_error(batch, error.to_string()),
+        Err(error) => {
+            send_operational_history_batch_error(batch, error.to_string());
+        }
     }
 }
 

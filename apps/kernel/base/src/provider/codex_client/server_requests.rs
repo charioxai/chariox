@@ -357,6 +357,7 @@ impl CodexClient {
                 reply: None,
                 withdrawn: false,
                 files: Vec::new(),
+                site_login: false,
             }
         })
     }
@@ -682,6 +683,7 @@ mod tests {
             reply: None,
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         };
         assert_eq!(
             CodexClient::codex_v2_approval_decision(&resolution),

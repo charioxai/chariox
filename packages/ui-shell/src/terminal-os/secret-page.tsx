@@ -16,9 +16,9 @@ import { loadShellFonts } from "./fonts.js"
 import { InteractionCards } from "./lazy-surfaces.js"
 import type { InteractionActions } from "./interaction-stripes.js"
 import { Overlay } from "./overlay.js"
-import { createPasskeyHub, type PasskeyHub } from "./passkey-hub.js"
+import { createPasskeyHub, type PasskeyHub } from "./data/passkey-hub.js"
 import { SecretKeyInput } from "./secret-key-input.js"
-import { terminalOsStyles } from "./styles.js"
+import { mountShellSheets } from "./shell-sheets.js"
 import { paintLook } from "./theme-paint.js"
 import { reportUiError } from "./ui-error.js"
 import { useStore } from "./use-store.js"
@@ -37,9 +37,8 @@ export type SecretPageOptions = {
 export function startSecretPage(document: Document, options: SecretPageOptions): () => void {
   const app = document.getElementById("app")
   if (!app) throw new Error("The Chariox document has no #app element to mount the secret page in")
-  const style = document.createElement("style")
-  style.textContent = terminalOsStyles
-  document.head.append(style)
+  // Not a copy: rules that come after the page has opened (press-ready.ts) must still reach it.
+  const unmountSheets = mountShellSheets(document)
   loadShellFonts(document.fonts)
   const root = document.createElement("div")
   root.className = "terminal-os"
@@ -59,7 +58,7 @@ export function startSecretPage(document: Document, options: SecretPageOptions):
   document.querySelector("[data-terminal-loading-delay]")?.remove()
   const reactRoot = createRoot(shell)
   flushSync(() => reactRoot.render(<SecretPage {...options} />))
-  return () => { reactRoot.unmount(); root.remove(); style.remove() }
+  return () => { reactRoot.unmount(); root.remove(); unmountSheets() }
 }
 
 type Sending = "idle" | "sending" | "done" | "failed"
@@ -107,7 +106,7 @@ const SecretPage = memo(function SecretPage({ navigator, kernelId, interactionId
   // A Room card stays while its Room shows it, also after an answer the kernel asked again for (a wrong passphrase);
   // "Answered" only once this page answered it and the Room no longer holds it.
   if (!entry && roomCard !== null && roomCard !== "absent") {
-    return <RoomCard linked={roomCard} answer={async (linked, choiceId, reply) => { await answerLinkedRoomCard(linked, choiceId, reply); setAnsweredHere(true) }} />
+    return <RoomCard linked={roomCard} answer={async (linked, choiceId, reply, username) => { await answerLinkedRoomCard(linked, choiceId, reply, username); setAnsweredHere(true) }} />
   }
   if (!entry && answeredHere && roomCard === "absent") {
     return <Card label="Answered" quiet><p className="interaction-message">Your answer reached {machine}. You can close this page.</p></Card>
@@ -161,9 +160,9 @@ function useLinkedRoomCard(navigator: Navigator, kernelId: KernelId, interaction
 }
 
 /** A Room card answered from its link, drawn as its Room draws it, as the Room shows it now. */
-const RoomCard = memo(function RoomCard({ linked, answer }: { readonly linked: LinkedRoomCard; readonly answer: (linked: LinkedRoomCard, choiceId: string, reply?: string) => Promise<void> }) {
+const RoomCard = memo(function RoomCard({ linked, answer }: { readonly linked: LinkedRoomCard; readonly answer: (linked: LinkedRoomCard, choiceId: string, reply?: string, username?: string) => Promise<void> }) {
   const actions = useMemo<InteractionActions>(() => ({
-    answer: (_card, choiceId, reply) => answer(linked, choiceId, reply),
+    answer: (_card, choiceId, reply, _files, username) => answer(linked, choiceId, reply, username),
     sudo: async () => { throw new Error("A sudo window is changed in its Room.") },
     // This page shows no passkey prompt: a choice that needs the passkey says so on the card.
     passkey: () => false,

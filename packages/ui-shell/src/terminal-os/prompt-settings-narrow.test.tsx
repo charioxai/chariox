@@ -34,7 +34,7 @@ function fastModel(kernel: FakeKernel, model: string) {
   kernel.agentSettings = { model, effort: "medium", service_tier: "priority" }
   kernel.catalogFor = () => {
     const reply = kernel.catalogReply()
-    const codex = reply.ClientCatalogSnapshot.snapshot.provider_catalog.all.find((entry: { id: string }) => entry.id === "codex")
+    const codex = reply.ClientCatalogSnapshot.snapshot.provider_catalog.all.find((entry: { id: string }) => entry.id === "codex")!
     codex.models[model] = { ...codex.models["demo-model"], id: model, name: model, variants: { medium: {} } }
     // Every model of the fixture has the fast speed, also the one a new Room starts with.
     for (const provider of reply.ClientCatalogSnapshot.snapshot.provider_catalog.all) for (const entry of Object.values(provider.models) as Record<string, unknown>[]) entry.service_tiers = [{ id: "priority", name: "Fast" }]

@@ -181,7 +181,7 @@ for (const borrowed of [false, true]) test(`Send now recovers an expired ${borro
 
 for (const outcome of ["delivered", "cancelled"]) test(`a deferred queue notice clears when its exact prompt is ${outcome}`, async () => {
   const h = harness()
-  const room = (ids: string[], active = false) => ({ SessionState: { session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: ids.map(id => ({ id, prompt: id })), ...(ids.length > 0 || active ? { active_prompt: { id: active ? "q" : "running-now", status: "running" } } : {}) } } } } })
+  const room = (ids: string[], active = false) => recordedSessionStateReply({ session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: ids.map(id => ({ id, prompt: id })), ...(ids.length > 0 || active ? { active_prompt: { id: active ? "q" : "running-now", status: "running" } } : {}) } } } })
   h.snapshot(room(["q", "other"]).SessionState)
   h.held(room(["q", "other"]))
   h.failNextQueue(Object.assign(new KernelRefusal("The provider cannot steer during this step."), { code: "prompt_steer_rejected" }))
@@ -239,7 +239,7 @@ test("Send now keeps a structured transport error unconfirmed even while its blo
 
 for (const outcome of ["delivered", "cancelled"]) test(`a deferred queue notice stays cleared when ${outcome} arrives during confirmation`, async () => {
   const h = harness()
-  const room = (queued: boolean) => ({ SessionState: { session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: queued ? [{ id: "q", prompt: "q" }] : [], ...(queued ? { active_prompt: { id: "running-now", status: "running" } } : outcome === "delivered" ? { active_prompt: { id: "q", status: "running" } } : {}) } } } } })
+  const room = (queued: boolean) => recordedSessionStateReply({ session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: queued ? [{ id: "q", prompt: "q" }] : [], ...(queued ? { active_prompt: { id: "running-now", status: "running" } } : outcome === "delivered" ? { active_prompt: { id: "q", status: "running" } } : {}) } } } })
   h.held(room(true))
   h.snapshot(room(true).SessionState)
   h.failNextQueue(Object.assign(new KernelRefusal("current step cannot steer"), { code: "prompt_steer_rejected" }))
@@ -490,7 +490,7 @@ test("WT-07 a link whose first connection failed is replaced by the next send", 
       kernelId: "k" as KernelId, status: own, onStatus: () => () => {}, onEvent: () => () => {}, watchRoomList: async () => {}, watchResources: async () => [],
     watchSession: async () => {}, unwatchSession: async () => {},
       close: async () => { closed.push(name) },
-      async send<T>() { if (own().state === "unreachable") throw new Error("could not reach the relay"); return { SessionState: { session: { id: "r", agents: [{ id: "a" }] } } } as T },
+      async send<T>() { if (own().state === "unreachable") throw new Error("could not reach the relay"); return recordedSessionStateReply({ session: { id: "r", agents: [{ id: "a" }] } }) as T },
     }
   }
   const service = startPromptService(open, noRooms)
@@ -637,7 +637,7 @@ test("O2 a refused setting goes back to what the agent has and says so in produc
 // with "applies after this turn" until the turn is over.
 test("O3 a setting taken while the agent's turn runs is marked as applying after this turn", async () => {
   const h = harness()
-  const working = { SessionState: { session: { id: "r", agents: [{ id: "a", provider: "claude-headless", model: "haiku", effort: "low" }] }, agent_activity: { a: { status: "working", active_prompt_count: 1, active_turn: { prompt_id: "p1" } } } } }
+  const working = recordedSessionStateReply({ session: { id: "r", agents: [{ id: "a", provider: "claude-headless", model: "haiku", effort: "low" }] }, agent_activity: { a: { status: "working", active_prompt_count: 1, active_turn: { prompt_id: "p1" } } } })
   h.held(working)
   h.snapshot(working.SessionState)
   await h.service.configuration(agent)
@@ -645,7 +645,7 @@ test("O3 a setting taken while the agent's turn runs is marked as applying after
   await h.service.updateProfile(agent, { model: "sonnet" })
   assert.equal(h.service.appliesAfterTurn(agent, "model"), true, "the model applies after the running turn")
   assert.equal(h.service.appliesAfterTurn(agent, "effort"), false, "an untouched setting is not marked")
-  h.held({ SessionState: { ...working.SessionState, agent_activity: { a: { status: "idle", active_prompt_count: 0 } } } })
+  h.held(recordedSessionStateReply({ replaceSession: working.SessionState.session, agent_activity: { a: { status: "idle", active_prompt_count: 0 } } }))
   await h.service.updateProfile(agent, { effort: "medium" })
   assert.equal(h.service.appliesAfterTurn(agent, "effort"), false, "a setting taken while the agent is idle applies at once")
   assert.equal(h.service.appliesAfterTurn(agent, "model"), false, "the turn is over: nothing is marked any more")
@@ -1257,7 +1257,7 @@ for (const reconnect of [false, true]) test(`MP-08 closing cancels an unresolved
 test("configuration snapshots read all loaded agents synchronously and retain their last values", async () => {
   const h = harness()
   const session = { id: "r", worktree_id: "/repo", agent_defaults: { execution_mode: "plan", permission_level: "required" }, agents: [{ id: "a", provider: "codex", model: "one", account_profile: "work", effort: "high" }, { id: "other", provider: "claude", model: "two", effort: "low", execution_mode_override: "build", permission_level_override: "yolo" }] }
-  h.held({ SessionState: { session } })
+  h.held(recordedSessionStateReply({ replaceSession: session }))
   const other = { ...agent, agentId: "other" }
   assert.equal(h.service.configurationSnapshot(agent)?.model, "one")
   assert.equal(h.service.configurationSnapshot(agent)?.mode, "plan")
@@ -1272,7 +1272,7 @@ test("configuration snapshots read all loaded agents synchronously and retain th
 
 test("Pause goal is available only for this agent's active unpaused goal", async () => {
   const h = harness()
-  const state = (tasks: unknown[]) => h.held({ SessionState: { session: { id: "r", agent_work: tasks } } })
+  const state = (tasks: unknown[]) => h.held(recordedSessionStateReply({ session: { id: "r", agent_work: tasks } }))
   for (const taskState of ["working", "waiting", "blocked", "done", "cancelled"]) {
     state([{ agent_id: "a", state: taskState, goal: { paused: false } }])
     assert.equal(h.service.hasActiveGoal(agent), ["working", "waiting", "blocked"].includes(taskState))
@@ -1717,7 +1717,7 @@ test("a hide whose Room update arrives before its answer settles on that update,
   let held: Record<string, unknown> | null = null
   let changed: (kernelId: KernelId, roomId: string) => void = () => {}
   const service = startPromptService(h.open, { held: () => held ? { state: held, attachmentId: "view-attachment", stateReadOrder: 0 } : null, onChange: listener => { changed = listener; return () => {} } })
-  const room = (hidden: boolean) => ({ SessionState: { session: { id: "r", agents: [{ id: "a", provider: "codex", model: "gpt-0-demo", hidden }] } } })
+  const room = (hidden: boolean) => recordedSessionStateReply({ session: { id: "r", agents: [{ id: "a", provider: "codex", model: "gpt-0-demo", hidden }] } })
   const key = JSON.stringify(["k", "r", "a"])
   held = room(false)
   h.answer({ AgentHidden: { session: { id: "r" }, agent: { id: "a", hidden: true } } })
@@ -1779,7 +1779,7 @@ function hideReconciliationHarness() {
       if ("GetSessionState" in request) {
         const gate = readGate; readGate = null
         if (gate) await gate
-        return { SessionState: { session: { id: "r", agents: [{ id: "a", hidden, provider: "codex", model: "m" }] } } } as T
+        return recordedSessionStateReply({ session: { id: "r", agents: [{ id: "a", hidden, provider: "codex", model: "m" }] } }) as T
       }
       if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: "view", session_id: "r" } } } as T
       return {} as T

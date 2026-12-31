@@ -27,7 +27,7 @@ const DEFAULT_CLAUDE_TURN_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 mod events;
 mod handover;
 mod hook_receipts;
-mod input;
+pub(crate) mod input;
 mod model_usage;
 mod plan_exit;
 pub mod process;
@@ -41,7 +41,10 @@ mod runtime_tool_wait;
 mod session_restart;
 mod state;
 mod task_notification;
-pub use task_notification::{finished_background_task, BackgroundTaskEnd};
+pub use task_notification::{
+    claude_user_turn_origin, finished_background_task, is_claude_task_notification_envelope,
+    BackgroundTaskEnd, ClaudeUserTurnOrigin,
+};
 mod tool_transcript;
 pub use tool_transcript::{
     bounded_result, bounded_result_images, ended_task_of_result, ends_background_commands,
@@ -328,12 +331,13 @@ pub fn submit_claude_prompt(
     let input = private_prompt
         .as_ref()
         .map_or(envelope.visible_user_prompt.as_str(), |p| p.as_str());
+    let attachment_root = crate::provider::prompt_attachments::agent_attachment_root_for_run(run);
     let message = json!({
         "type": "user",
         "uuid": new_claude_session_id(),
         "message": {
             "role": "user",
-            "content": claude_user_content(input, &envelope.attachments)
+            "content": claude_user_content(input, &envelope.attachments, attachment_root.as_deref())
         }
     });
     write_json_line(&mut state.stdin, &message)?;
@@ -3537,21 +3541,39 @@ done
     }
 
     #[test]
-    fn user_content_includes_text_attachment_contents() {
-        let attachment = PromptAttachment::new(
+    fn user_content_inlines_small_text_attachment_and_keeps_over_64kb_as_place_only() {
+        let small = PromptAttachment::new(
             "artifact://note",
             "text/plain",
             Some("note.txt".to_string()),
         )
         .with_contents_base64(base64::engine::general_purpose::STANDARD.encode("attached marker"));
+        let large_body = format!("LARGE_BODY\n{}", "X".repeat(64 * 1024));
+        let large = PromptAttachment::new(
+            "artifact://large",
+            "text/plain",
+            Some("large.txt".to_string()),
+        )
+        .with_contents_base64(base64::engine::general_purpose::STANDARD.encode(&large_body));
 
-        let content = claude_user_content("read this", &[attachment]);
+        let content = claude_user_content("read this", &[small, large], None);
 
         assert_eq!(content[0]["text"], "read this");
-        assert!(content[1]["text"]
+        let small_text = content[1]["text"]
             .as_str()
-            .expect("attachment should render as text")
-            .contains("attached marker"));
+            .expect("small text attachment should render");
+        assert!(small_text.contains("attached marker"));
+        assert!(small_text.contains("note.txt"));
+        assert!(small_text.contains("text/plain"));
+        assert!(small_text.contains("15 bytes"));
+        assert!(small_text.contains("artifact://note"));
+
+        let large_text = content[2]["text"]
+            .as_str()
+            .expect("large text attachment should render as place reference");
+        assert!(!large_text.contains("LARGE_BODY"));
+        assert!(large_text.contains("large.txt"));
+        assert!(large_text.contains(&large_body.len().to_string()));
     }
 
     #[test]
@@ -3563,7 +3585,7 @@ done
         )
         .with_contents_base64(base64::engine::general_purpose::STANDARD.encode([0, 1, 2]));
 
-        let content = claude_user_content("", &[attachment]);
+        let content = claude_user_content("", &[attachment], None);
 
         assert_eq!(content.len(), 1);
         assert!(content[0]["text"]

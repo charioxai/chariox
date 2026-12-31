@@ -497,3 +497,61 @@ async fn row2534_uncertain_send_reconciles_after_signal_and_restart_and_stays_un
     // Neither restart nor reconciliation ever resent any message by itself.
     assert_eq!(backend.sent_messages().len(), 3);
 }
+
+#[test]
+fn row3135_normalize_e164_accepts_00_and_dots_and_refuses_short_or_emergency() {
+    assert_eq!(
+        normalize::normalize_e164("0034 600 555 019").unwrap(),
+        "+34600555019"
+    );
+    assert_eq!(
+        normalize::normalize_e164("0049.152.0000.1111").unwrap(),
+        "+4915200001111"
+    );
+    assert_eq!(
+        normalize::normalize_e164("+34.600.555.019").unwrap(),
+        "+34600555019"
+    );
+    assert_eq!(
+        normalize::normalize_inbound_peer("0034 600 555 019").unwrap(),
+        ("+34600555019".to_string(), true)
+    );
+    assert_eq!(
+        normalize::normalize_inbound_peer("00358 112").unwrap(),
+        ("00358 112".to_string(), false)
+    );
+
+    // Emergency numbers, short codes, service codes, and 000-prefixed strings are never rewritten.
+    for refused in [
+        "112",
+        "911",
+        "000",
+        "00358112",
+        "0001234567",
+        "1004",
+        "001004",
+        "*100#",
+        "040 555 0101",
+    ] {
+        assert!(
+            normalize::normalize_e164(refused).is_err(),
+            "`{refused}` must be refused by normalize_e164"
+        );
+    }
+
+    // Contact rules saved with `00` normalize to the same canonical `+` peer.
+    let validated = validate_rules(MessagesRules {
+        default_rule: SmsRule::default(),
+        contact_rules: vec![SmsContactRule {
+            peer: "0034 600 555 019".into(),
+            mode: SmsAutoReplyMode::AutoReply,
+            instruction: String::new(),
+        }],
+        default_agent: Some(crate::local::MessagesAgentRef {
+            agent_id: "agent-1".into(),
+            session_id: "session-1".into(),
+        }),
+    })
+    .unwrap();
+    assert_eq!(validated.contact_rules[0].peer, "+34600555019");
+}

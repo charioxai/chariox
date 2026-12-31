@@ -18,7 +18,8 @@ pub use super::runtime_interactions::{
     RuntimeInteractionBrowserVerificationResult, RuntimeInteractionChoice,
     RuntimeInteractionChoiceStyle, RuntimeInteractionCustomChoice, RuntimeInteractionInputKind,
     RuntimeInteractionKind, RuntimeInteractionLevel, RuntimeInteractionSecretRequest,
-    RuntimeInteractionSubject, RuntimeInteractionView, RuntimeProviderLogin,
+    RuntimeInteractionSignInAction, RuntimeInteractionSubject, RuntimeInteractionUsernameField,
+    RuntimeInteractionView, RuntimeProviderLogin,
 };
 pub use super::runtime_session::{
     AgentSubscriptionError, RuntimeSession, SessionCollaborationAgentCounts,

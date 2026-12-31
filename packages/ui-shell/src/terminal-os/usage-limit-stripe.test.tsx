@@ -12,7 +12,9 @@ import { localTime } from "./local-time.js"
 import { selectAgentPaneNotices } from "./data/person-notices.js"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { mount } from "./shell-test-support.js"
+import { terminalOsStyles } from "./styles.js"
 import { UsageLimitStripe } from "./usage-limit-stripe.js"
+import { paneStyles } from "./pane-styles.js"
 
 test("a usage stop with one button stays on one line; one that asks for a choice may wrap", async t => {
   const dom = new JSDOM('<!doctype html><main class="terminal-os"><div id="app"></div></main>')
@@ -36,6 +38,11 @@ test("a usage stop with one button stays on one line; one that asks for a choice
   const asking = await show({ state: "asking" })
   assert.equal(asking.choice, "true")
   assert.ok(asking.buttons > 1)
+
+  // At phone width (<= 440px container), armed and declined usage-limit stripes must wrap their reset time and stack their button so the full reset time is readable without tapping.
+  const narrowBlock = terminalOsStyles.match(/@container\s*\(max-width:\s*440px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? ""
+  assert.match(narrowBlock, /\[data-usage-limit-stripe\]/, "narrow container stacks [data-usage-limit-stripe] actions onto a second row")
+  assert.match(narrowBlock, /\[data-usage-limit-stripe\]\s+\.work-copy[\s\S]*white-space:\s*normal/, "narrow container wraps [data-usage-limit-stripe] .work-copy so reset time is never cut")
 })
 
 test("the agent pane leaves out turn_failed_* notices while keeping other notices, Notification Center, and pop-ups", () => {
@@ -113,4 +120,48 @@ test("row 3003: usage card shows Resume when declined or asking, and dispatches 
     const resumeReq = shell.kernel.requests.find(req => Boolean((req.UpdateAgentConfig as { usage_limit?: unknown } | undefined)?.usage_limit)) as { UpdateAgentConfig?: { usage_limit?: unknown } } | undefined
     assert.deepEqual(resumeReq?.UpdateAgentConfig?.usage_limit, { action: "resume_when_back" })
   }
+})
+
+test("row 2979: armed usage-limit agent is not Error in header or Room summary; asking shows 'Usage over'; narrow multi-choice card stacks buttons full width", async t => {
+  // 1) Armed ("goes on by itself"): no Error label, no error dot, no "error" in Room summary
+  {
+    const shell = await mount(t)
+    const resetAtMs = Date.now() + 3_600_000
+    shell.kernel.lastCompletedTurnOutcome = { kind: "usage_limit", retryable: false, reason: "Usage is over on Work Pro." }
+    shell.kernel.usageLimitStop = { prompt_id: "p1", provider: "claude", account_profile: "work", account_label: "Work Pro", stopped_at_ms: 1, resumes_at_ms: resetAtMs, state: { state: "armed", at_ms: resetAtMs } }
+    await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+    await shell.openRoom()
+    const head = shell.doc.querySelector(".agent-head")?.textContent ?? ""
+    assert.doesNotMatch(head, /Error|Usage over/, "armed agent header must not say Error or Usage over")
+    assert.equal(shell.doc.querySelector(".agent-head .agent-dot.error"), null, "armed agent header must not show red error dot")
+    const summary = shell.doc.querySelector(".room-agent-summary")?.textContent ?? ""
+    assert.doesNotMatch(summary, /\berror\b/i, "armed agent must not be counted as an error in the Room bottom line")
+    const actions = shell.doc.querySelector<HTMLElement>("[data-usage-limit-card='armed'] .ap-usage-actions")
+    assert.ok(actions, "armed card renders Cancel action")
+    assert.equal(actions.dataset.usageChoices, undefined, "single Cancel button does not force full-width multi-choice stack")
+  }
+
+  // 2) Asking (person must choose): header says "Usage over" instead of "Error", and narrow multi-choice buttons stretch full width
+  {
+    const shell = await mount(t)
+    shell.kernel.lastCompletedTurnOutcome = { kind: "usage_limit", retryable: false, reason: "Usage is over on Work Pro." }
+    shell.kernel.usageLimitStop = { prompt_id: "p1", provider: "claude", account_profile: "work", account_label: "Work Pro", stopped_at_ms: 1, state: { state: "asking" } }
+    await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+    await shell.openRoom()
+    const headLabel = shell.doc.querySelector(".agent-head .agent-dot-labeled")
+    assert.ok(headLabel, "asking agent header shows a status label")
+    assert.equal(headLabel.textContent, "Usage over", "asking usage-limit header must say 'Usage over', not 'Error'")
+  }
+
+  // 3) Narrow 390px multi-choice CSS contract: buttons stack full-width instead of ragged widths
+  assert.match(
+    paneStyles,
+    /@container\s*\(max-width:\s*440px\)\s*\{[^}]*\.ap-error-final\[data-usage-limit-card\]\s*>\s*\.ap-usage-actions\[data-usage-choices="multi"\][^}]*flex-direction:\s*column[^}]*align-items:\s*stretch/,
+    "narrow multi-choice usage card must stack choices cleanly in one column",
+  )
+  assert.match(
+    paneStyles,
+    /\.ap-error-final\[data-usage-limit-card\]\s*>\s*\.ap-usage-actions\[data-usage-choices="multi"\]\s+\.ap-btn\s*\{[^}]*width:\s*100%/,
+    "narrow multi-choice usage card buttons must span full card width",
+  )
 })

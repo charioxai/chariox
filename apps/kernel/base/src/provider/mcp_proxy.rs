@@ -887,11 +887,19 @@ function handle(message) {
             0,
             "the MCP process must be released after its last provider run ends"
         );
+        // The kernel kills and reaps the isolation wrapper; the child inside dies
+        // from its parent-death signal a moment later, so wait for it to be gone.
         #[cfg(unix)]
-        assert!(
-            !crate::runtime::process_health::process_running(_child_pid),
-            "the released MCP child must be killed and reaped"
-        );
+        {
+            let gone_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while crate::runtime::process_health::process_running(_child_pid) {
+                assert!(
+                    std::time::Instant::now() < gone_deadline,
+                    "the released MCP child must be killed and reaped"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         let _ = std::fs::remove_file(start_file);
         let _ = std::fs::remove_file(pid_file);
     }

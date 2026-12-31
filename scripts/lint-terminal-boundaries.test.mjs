@@ -1,8 +1,19 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
+import { existsSync } from "node:fs"
+import { rm, writeFile } from "node:fs/promises"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
 import test from "node:test"
 import { connectionErrors, connectionReads, violations } from "./lint-terminal-boundaries.mjs"
+
+const execFileAsync = promisify(execFile)
+const scriptsDir = dirname(fileURLToPath(import.meta.url))
+const repoRoot = join(scriptsDir, "..")
+const scriptPath = join(scriptsDir, "lint-terminal-boundaries.mjs")
 
 test("shared terminal packages reach the page and services through platform ports", () => {
   const cases = [
@@ -33,14 +44,23 @@ test("a window does not read the connection to a machine", () => {
   }
 })
 
-test("the list of known connection reads only shrinks", () => {
+test("terminal-connection-branch baseline is gone and any planted violation fails directly", async (t) => {
+  assert.equal(existsSync(join(scriptsDir, "terminal-connection-branch.baseline")), false, "empty baseline file must be deleted")
   const file = "packages/ui-shell/src/terminal-os/window.tsx"
-  const known = count => new Map([[`${file} .connectivity`, count]])
   const read = "kernel.connectivity\n"
-  assert.deepEqual(connectionErrors([[file, read]], known(1)), [])
-  assert.deepEqual(connectionErrors([[file, read + read]], known(2)), [])
-  assert.match(connectionErrors([[file, read]], new Map())[0], /window\.tsx:1:1 connection-branch: 1 reads of \.connectivity, 0 known/)
-  assert.match(connectionErrors([[file, read + read]], known(1))[0], /window\.tsx:1:1, .*window\.tsx:2:1 connection-branch: 2 reads of \.connectivity, 1 known/)
-  assert.match(connectionErrors([[file, read]], known(2))[0], /1 reads left; lower the number/)
-  assert.match(connectionErrors([[file, ""]], known(1))[0], /0 reads left; delete the line/)
+  assert.match(connectionErrors([[file, read]])[0], /window\.tsx:1:1 connection-branch: 1 reads of \.connectivity/)
+  assert.match(connectionErrors([[file, read + read]])[0], /window\.tsx:1:1, .*window\.tsx:2:1 connection-branch: 2 reads of \.connectivity/)
+  assert.deepEqual(connectionErrors([[file, "const ok = 1\n"]]), [])
+
+  const planted = join(repoRoot, "packages", "ui-shell", "src", "terminal-os", "__planted-connection-violation.tsx")
+  t.after(() => rm(planted, { force: true }))
+  await writeFile(planted, "export const bad = (kernel: { connectivity: { state: string } }) => kernel.connectivity.state\n")
+  await assert.rejects(
+    execFileAsync(process.execPath, [scriptPath, join(repoRoot, "packages", "ui-shell", "src", "terminal-os")]),
+    (error) => {
+      assert.equal(error.code, 1)
+      assert.match(error.stderr, /__planted-connection-violation\.tsx:1:\d+ connection-branch/)
+      return true
+    },
+  )
 })

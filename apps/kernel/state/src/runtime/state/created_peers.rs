@@ -5,7 +5,6 @@ use super::*;
 use crate::durable_state::agent_lifecycle::created_peers::CreatedPeer;
 use crate::durable_state::agent_lifecycle::{Operation, Outcome};
 use crate::error::DaemonError;
-use crate::session::SessionStatus;
 
 impl KernelRuntimeState {
     /// Whether this call wrote the link: an earlier attempt of the same spawn may have, and its
@@ -31,28 +30,11 @@ impl KernelRuntimeState {
             .map(|_| ())
     }
 
-    /// Whether the creator is gone for good: its room ended or was deleted, or the agent was
-    /// deleted. An agent that merely is not in memory yet counts as present until its deletion
-    /// is durable, so a restart never deletes the peers of an agent that is still there.
+    /// Whether the creator is permanently deleted: its Room was deleted while active, or the
+    /// creator agent itself was deleted. Closing or archiving a Room (or an unreachable kernel)
+    /// does not delete the peers it started in other Rooms.
     pub fn created_peer_creator_ended(&self, link: &CreatedPeer) -> bool {
-        match self.owned.session_store.get_session(&link.creator_room) {
-            Err(DaemonError::SessionNotFound { .. }) => return true,
-            Err(_) => return false,
-            Ok(session) if session.status() == SessionStatus::Ended => return true,
-            Ok(_) => {}
-        }
-        if self
-            .owned
-            .agent_store
-            .get_agent(&link.creator_agent)
-            .is_ok()
-        {
-            return false;
-        }
-        self.owned
-            .durable_state_store
-            .agent_deletion_recorded(&link.creator_agent)
-            .unwrap_or(false)
+        self.creator_permanently_deleted(Some(&link.creator_room), &link.creator_agent, None)
     }
 
     pub fn agent(&self, agent_id: &str) -> Option<crate::agent::AgentInstance> {

@@ -828,6 +828,19 @@ impl KernelRuntimeState {
         if !owned.config_projection.snapshot().room_agent_tools {
             return Ok(false);
         }
+        let repeat_id = format!("{TURN_REPEAT_PREFIX}{}", completed.id());
+        let session = owned.session_store.get_session(session_id)?;
+        let (active, queued) = owned.prompt_state_owner.state_parts(&session, agent_id);
+        // Check before the failed turn's task state: on restart after `end_failed_agent_task`
+        // already blocked `completed` (before the settlement record was deleted), the repeat is
+        // already queued and must not also emit a "stopped, send again" notice.
+        if active
+            .iter()
+            .chain(&queued)
+            .any(|prompt| prompt.id() == repeat_id)
+        {
+            return Ok(true);
+        }
         owned.ensure_agent_task(session_id, agent_id, completed, Some(run))?;
         // An ending that is finished twice repeats its turn once.
         if owned
@@ -836,16 +849,6 @@ impl KernelRuntimeState {
             .is_none_or(|task| task.state != ExecutionState::Working || task.goal.is_some())
         {
             return Ok(false);
-        }
-        let repeat_id = format!("{TURN_REPEAT_PREFIX}{}", completed.id());
-        let session = owned.session_store.get_session(session_id)?;
-        let (active, queued) = owned.prompt_state_owner.state_parts(&session, agent_id);
-        if active
-            .iter()
-            .chain(&queued)
-            .any(|prompt| prompt.id() == repeat_id)
-        {
-            return Ok(true);
         }
         // The next message goes on instead, and the person reads that this one stopped.
         if active.is_some() || !queued.is_empty() {
@@ -863,12 +866,22 @@ impl KernelRuntimeState {
             self.interrupted_request_again(&agent, completed, repeat_id.clone(), None)?;
         repeat.force_queue = true;
         owned.admit_agent_task(&repeat)?;
+        #[cfg(any(test, feature = "test-support"))]
+        super::remote_prompt_ending_runtime::finisher_pause::after_admit_before_store(
+            completed.id(),
+        );
         let waits = owned.submit_remote_prepared_prompt(&repeat);
         if !matches!(waits, Ok(Some(_))) {
             owned.withdraw_agent_task(&repeat_id)?;
             // `None`: the agent works on this machine by now.
             return waits.map(|_| false);
         }
+        owned.durable_state_store.agent_bind_reply_repeat(
+            session_id,
+            agent_id,
+            completed.id(),
+            &repeat_id,
+        )?;
         crate::logging::info_with_fields(
             "daemon.remote_prompt_dispatch",
             "a leased turn's provider stopped answering; the home sends the request again",

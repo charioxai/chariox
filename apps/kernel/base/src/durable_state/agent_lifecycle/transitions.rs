@@ -55,16 +55,7 @@ pub fn registration_by_id(
 fn end_registration(
     tx: &Transaction<'_>,
     holder: &AgentTaskExecution,
-    reg: Registration,
-) -> Result<(), DaemonError> {
-    end_registration_with_cancel(tx, holder, reg, false)
-}
-
-fn end_registration_with_cancel(
-    tx: &Transaction<'_>,
-    holder: &AgentTaskExecution,
     mut reg: Registration,
-    owner_cancelled: bool,
 ) -> Result<(), DaemonError> {
     reg.live = false;
     tx.execute(
@@ -77,10 +68,6 @@ fn end_registration_with_cancel(
         .as_ref()
         .is_some_and(|w| w.registration_ids.contains(&reg.id))
     {
-        let mut payload = serde_json::json!({"task_id":holder.task_id,"registration_id":reg.id});
-        if owner_cancelled {
-            payload["owner_cancelled"] = true.into();
-        }
         event(
             tx,
             occurrence(
@@ -89,7 +76,7 @@ fn end_registration_with_cancel(
                 &reg.source_id,
                 &format!("unsubscribe-{}-{}", reg.id, holder.revision),
                 "source_lost",
-                payload,
+                serde_json::json!({"task_id":holder.task_id,"registration_id":reg.id}),
             ),
         )?;
     }
@@ -601,9 +588,21 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             if !(reg.peer && reg.obligation_id.is_none()) && !is_delegate_wait {
                 return Err(error("only a follow of another agent can be ended alone"));
             }
+            let mut ended = false;
             let mut closed = false;
             if reg.live {
-                end_registration_with_cancel(tx, &holder, reg.clone(), true)?;
+                ended = true;
+                // Row 3029: the owner ending a follow or delegate wait never starts a turn by
+                // itself. Mark the registration dead without emitting a wakeable `source_lost`,
+                // close the wait quietly if nothing live remains, and record a passive
+                // `work_cancelled` notice for the agent's next turn.
+                let mut dead = reg.clone();
+                dead.live = false;
+                tx.execute(
+                    "UPDATE agent_registrations SET payload=?2 WHERE id=?1",
+                    params![dead.id, encode(&dead)?],
+                )
+                .map_err(sql)?;
                 if let Some(oid) = reg.obligation_id.as_deref().filter(|_| is_delegate_wait) {
                     if let Some(obligation) = holder.obligations.iter_mut().find(|o| o.id == oid) {
                         obligation.status = "cancelled".into();
@@ -617,27 +616,26 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     holder.revision += 1;
                     save(tx, &holder)?;
                 }
-                if closed {
-                    let notice = format!("The person cancelled your wait on `{}`", reg.source_id);
-                    event(
-                        tx,
-                        occurrence(
-                            &holder.room_id,
-                            &holder.agent_id,
-                            &reg.id,
-                            "owner-cancelled",
-                            "work_cancelled",
-                            serde_json::json!({
-                                "wait_work_id": holder.task_id,
-                                "wait": reg.source_id,
-                                "message": notice,
-                            }),
-                        ),
-                    )?;
-                }
+                let notice = format!("The person cancelled your wait on `{}`", reg.source_id);
+                event(
+                    tx,
+                    occurrence(
+                        &holder.room_id,
+                        &holder.agent_id,
+                        &reg.id,
+                        "owner-cancelled",
+                        "work_cancelled",
+                        serde_json::json!({
+                            "wait_work_id": holder.task_id,
+                            "wait": reg.source_id,
+                            "message": notice,
+                        }),
+                    ),
+                )?;
             }
             Ok(Outcome::OwnerFollowEnded {
                 task: holder,
+                ended,
                 closed,
             })
         }
@@ -1015,15 +1013,12 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             t.revision += 1;
             save(tx, &t)?;
             if correction {
+                // Move outcome_turn_prompt_id onto the correction prompt first so any wait this
+                // turn handled stays open for the correction (row 1854), while unrelated settled
+                // waits close at this turn's end instead of waiting behind the correction (row 777).
                 super::settled_waits::handling_goes_on(tx, &t)?;
-            } else {
-                super::settled_waits::finish_agent_waits(
-                    tx,
-                    &t.room_id,
-                    &t.agent_id,
-                    &t.prompt_id,
-                )?;
             }
+            super::settled_waits::finish_agent_waits(tx, &t.room_id, &t.agent_id, &t.prompt_id)?;
             Ok(Outcome::Settled {
                 task: t,
                 correction,
@@ -1031,12 +1026,15 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         }
         op @ (Operation::Send { .. }
         | Operation::WithdrawReply { .. }
+        | Operation::BindReplyRepeat { .. }
         | Operation::Occur(_)
         | Operation::Attempt { .. }
+        | Operation::TryAttempt { .. }
         | Operation::Expire { .. }
         | Operation::MarkShown { .. }
         | Operation::MarkRead { .. }
         | Operation::Defer { .. }
+        | Operation::MarkDeliveryNotice { .. }
         | Operation::ReleaseQueuedMessage { .. }
         | Operation::CancelQueuedMessage { .. }
         | Operation::BindSubmission { .. }
@@ -1098,6 +1096,18 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             tx.execute(
                 "INSERT OR IGNORE INTO peer_agent_requests VALUES(?1,?2,?3)",
                 params![kernel, request_id, answer],
+            )
+            .map_err(sql)?;
+            Ok(Outcome::Saved)
+        }
+        Operation::SetRegistrationLabel {
+            registration_id,
+            label,
+        } => {
+            tx.execute(
+                "INSERT INTO agent_registration_labels(registration_id,label) VALUES(?1,?2) \
+                 ON CONFLICT(registration_id) DO UPDATE SET label=excluded.label",
+                params![registration_id, label],
             )
             .map_err(sql)?;
             Ok(Outcome::Saved)

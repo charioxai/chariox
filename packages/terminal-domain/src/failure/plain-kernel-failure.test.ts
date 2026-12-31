@@ -97,3 +97,8 @@ test("row 2579 busy local browser backpressure keeps plain wording after strippi
     assert.equal(plainFailureText(new Error(raw), "Could not load skills."), words, raw)
   }
 })
+
+test("non-upload disk-full failures keep their own wording without leaking file-upload phrasing", () => {
+  assert.equal(plainKernelFailure("Disk full"), "Disk full")
+  assert.equal(plainFailureText(new Error("Disk full"), "Could not save."), "Disk full")
+})

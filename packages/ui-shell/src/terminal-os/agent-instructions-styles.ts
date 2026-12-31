@@ -4,7 +4,8 @@
 // the Delete agent question. Every line keeps its place, so nothing moves while the text loads, grows too long or is saved.
 export const agentInstructionsStyles = `
 .terminal-os .agent-instructions-value { min-width: 0; max-width: calc(var(--density-gap) * 20); overflow: hidden; text-overflow: ellipsis; }
-.terminal-os .agent-instructions-layer { z-index: calc(var(--z-toast) * 5 + var(--z-dropdown) + var(--z-sidebar)); inset: 0; }
+.terminal-os .agent-instructions-layer { z-index: var(--z-sheet); inset: 0; }
+@media (max-width: 700px) { .terminal-os .shell > .shell-overlay.agent-instructions-layer:not([inert]):not([data-under-sheet]) { z-index: var(--z-menu); } }
 .terminal-os .ui-textarea.agent-instructions-text { resize: none; }
 .terminal-os .agent-instructions-popup small { color: var(--muted); }
 .terminal-os .agent-instructions-state { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--density-gap); min-height: 2lh; }

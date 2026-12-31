@@ -19,6 +19,7 @@ import { DisplayPanel } from "./display-panel.js"
 import { MobilePanel } from "./mobile-panel.js"
 import { PowerPanel } from "./power-panel.js"
 import { SoundPanel } from "./sound-panel.js"
+import "../press-styles.js"
 
 const panelTitles: Readonly<Record<DeviceSettingsSection, string>> = {
   wifi: "Wi-Fi",

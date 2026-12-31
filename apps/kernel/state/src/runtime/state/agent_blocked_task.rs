@@ -39,7 +39,7 @@ impl KernelRuntimeOwnedState {
             match stop.state {
                 crate::agent::UsageLimitStopState::Armed { at_ms } => format!(
                     "Nothing to do: it goes on by itself at {}.",
-                    super::usage_limit_runtime::clock(at_ms)
+                    super::usage_limit_runtime::clock(at_ms, self.owner_time_zone().as_deref())
                 ),
                 _ => "Nothing to do: the person decides when usage is back.".to_owned(),
             }

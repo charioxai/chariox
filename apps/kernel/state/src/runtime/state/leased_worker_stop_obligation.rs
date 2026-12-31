@@ -225,16 +225,28 @@ impl KernelRuntimeState {
     }
 
     pub fn discharge_worker_stop(&self, run: UnstoppedWorkerRun) -> Result<(), DaemonError> {
+        self.discharge_worker_stop_with_projection_ack(run, None)
+    }
+
+    pub(super) fn discharge_worker_stop_with_projection_ack(
+        &self,
+        run: UnstoppedWorkerRun,
+        projection_sequence: Option<u64>,
+    ) -> Result<(), DaemonError> {
+        let mutation = match projection_sequence {
+            Some(sequence) => WorkerStopMutation::DischargeWithProjectionAck { run, sequence },
+            None => WorkerStopMutation::Discharge(run),
+        };
         self.owned
             .durable_state_store
-            .agent_lifecycle(Operation::WorkerStop(WorkerStopMutation::Discharge(run)))
+            .agent_lifecycle(Operation::WorkerStop(mutation))
             .map(|_| ())
     }
 
     /// The home turn the worker run belonged to is no longer active: the
     /// obligation is stored before the home settles it, and a crash in between
     /// leaves a turn that is still being recovered.
-    fn home_turn_is_settled(&self, run: &UnstoppedWorkerRun) -> bool {
+    pub(crate) fn home_turn_is_settled(&self, run: &UnstoppedWorkerRun) -> bool {
         let Ok(session) = self.owned.session_store.get_session(&run.room_id) else {
             return true;
         };

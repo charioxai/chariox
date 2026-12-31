@@ -68,25 +68,15 @@ impl KernelRuntimeState {
                 "This machine is not connected; reconnect and try again.",
             ));
         }
-        let discovery = crate::transport::relay_discovery::metadata_discovery_config(&config)
-            .await
-            .map_err(|_| {
-                failure(
-                    "vault_entry_copy_unavailable",
-                    "Machine discovery is unavailable over the connection; try again.",
-                )
-            })?;
-        let peer = crate::transport::relay_discovery::get_live_kernel(
-            &discovery,
-            &binding.target_kernel_id,
-        )
-        .await
-        .map_err(|_| {
-            failure(
-                "vault_entry_copy_unavailable",
-                "The target machine is not currently reachable over the connection.",
-            )
-        })?;
+        let peer =
+            crate::transport::relay_discovery::find_live_kernel(&config, &binding.target_kernel_id)
+                .await
+                .map_err(|_| {
+                    failure(
+                        "vault_entry_copy_unavailable",
+                        "The target machine is not currently reachable over the connection.",
+                    )
+                })?;
         if peer.public_key != enrolled.relay_public_key
             || peer.kernel_id != binding.target_kernel_id
             || crate::runtime::terminal_pairings::public_key_thumbprint(&peer.public_key)

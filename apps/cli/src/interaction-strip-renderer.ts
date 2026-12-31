@@ -11,6 +11,7 @@ import type {
   AgentInstance,
   RuntimeInteraction,
 } from "./cli-types.js"
+import { formatCommandApprovalLines, parseCommandApproval } from "@chariox/kernel-client/command-approval"
 import { providerLoginLines } from "@chariox/kernel-client/provider-login-projection"
 import { customChoiceLine } from "./interaction-custom-choice-render.js"
 import type { ProviderLoginStripState } from "./provider-login-interaction-controller.js"
@@ -158,7 +159,9 @@ function renderInteractionStrip(
     const timeoutSuffix = interaction.timeout_sec
       ? ` • timeout ${interaction.timeout_sec}s`
       : ""
-    messageLine.content = `${interaction.message}${interaction.provider_login ? "\n" + providerLoginLines(interaction.provider_login).join("\n") : ""}${timeoutSuffix}`
+    const commandApproval = interaction.kind === "permission" ? parseCommandApproval(interaction.message) : null
+    const messageBody = commandApproval ? formatCommandApprovalLines(commandApproval) : interaction.message
+    messageLine.content = `${messageBody}${interaction.provider_login ? "\n" + providerLoginLines(interaction.provider_login).join("\n") : ""}${timeoutSuffix}`
     box.add(titleLine)
     box.add(messageLine)
     renderInteractionChoices(options, box, interaction, focused)

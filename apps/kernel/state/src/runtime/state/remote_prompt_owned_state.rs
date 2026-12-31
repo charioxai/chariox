@@ -83,6 +83,7 @@ impl KernelRuntimeOwnedState {
         };
         let waiting_for_memory = matches!(delivery, RemotePromptDelivery::WaitingForMemory(_));
         let activity_mutation = self.begin_managed_activity_mutation();
+        let _writes = self.prompt_state_owner.lock_prompt_state_writes();
         let mut sessions = self.session_store.write();
         let session = sessions.get_session(&dispatch.session_id)?;
         let mut binding_changed = None;
@@ -200,6 +201,7 @@ impl KernelRuntimeOwnedState {
         // Recording activity samples session state; never do it while holding
         // the session write lock or the nested ownership locks.
         drop(sessions);
+        drop(_writes);
         if settled.is_some() {
             activity_mutation.record();
             if let Some(worker_run_id) = delivered_run_id {
@@ -406,14 +408,75 @@ impl KernelRuntimeOwnedState {
         };
         let sudo_deferred = self.sudo_work_defers(&session, &target_agent_id, prompt.id());
         let _admission = self.begin_managed_activity_admission()?;
-        let outcome = self
-            .prompt_state_owner
-            .submit_prepared_prompt_with_queue_policy(
-                &session,
-                prompt,
-                prepared.force_queue,
-                allow_queue,
-            )?;
+        let activity_mutation = self.begin_managed_activity_mutation();
+        let prompt_sent_at_ms = crate::session::unix_epoch_ms();
+        // Store first, memory second: persist the updated `(active, queued)` state to SQLite
+        // before exposing it in `prompt_state_owner`, so a fenced writer or crash can never leave
+        // a prompt visible in memory without being durable on disk.
+        let _writes = self.prompt_state_owner.lock_prompt_state_writes();
+        let mut sessions = self.session_store.write();
+        let session = sessions.get_session(&session_id)?;
+        let prev_active = session.active_prompt_for_agent(&target_agent_id).cloned();
+        let prev_queued = session
+            .queued_prompts_for_agent(&target_agent_id)
+            .cloned()
+            .unwrap_or_default();
+        let is_ephemeral = sessions.is_ephemeral_session(&session_id);
+        let mut committed_session = None;
+        let (outcome, replayed) = self.prompt_state_owner.submit_prepared_prompt_with_commit(
+            &session,
+            prompt,
+            prepared.force_queue,
+            allow_queue,
+            |next_active, next_queued, ended_turn, outcome| {
+                let outcome_agent_id = match outcome {
+                    crate::session::PromptSubmissionOutcome::Started { prompt }
+                    | crate::session::PromptSubmissionOutcome::Queued { prompt } => {
+                        prompt.target_agent_id()
+                    }
+                };
+                let mut mirrored = sessions.mirror_agent_prompt_state(
+                    &session_id,
+                    outcome_agent_id,
+                    next_active.cloned(),
+                    next_queued.clone(),
+                )?;
+                let _ = sessions.note_session_activity(&session_id, prompt_sent_at_ms);
+                if let crate::session::PromptSubmissionOutcome::Started { .. } = outcome {
+                    let mut agents = self.agent_store.write();
+                    let _ = agents.note_prompt_sent_at(outcome_agent_id, prompt_sent_at_ms);
+                    let _ =
+                        sessions.note_prompt_sent(&session_id, outcome_agent_id, prompt_sent_at_ms);
+                    mirrored = sessions.get_session(&session_id)?;
+                }
+                if !is_ephemeral {
+                    let payload =
+                        crate::durable_prompt_state::DurablePromptStateEventPayload::capture_parts(
+                            &mirrored,
+                            outcome_agent_id,
+                            next_active.cloned(),
+                            next_queued.clone(),
+                            ended_turn.cloned(),
+                        );
+                    if let Err(error) = crate::durable_prompt_state::append_prompt_state_payload(
+                        &self.durable_state_store,
+                        payload,
+                    ) {
+                        let _ = sessions.mirror_agent_prompt_state(
+                            &session_id,
+                            outcome_agent_id,
+                            prev_active.clone(),
+                            prev_queued.clone(),
+                        );
+                        return Err(error);
+                    }
+                }
+                committed_session = Some(mirrored);
+                Ok(())
+            },
+        )?;
+        drop(sessions);
+        drop(_writes);
         self.note_sudo_deferred_prompt(sudo_deferred, &outcome, &session_id, &target_agent_id);
         let outcome_agent_id = match &outcome {
             crate::session::PromptSubmissionOutcome::Started { prompt }
@@ -421,11 +484,21 @@ impl KernelRuntimeOwnedState {
                 prompt.target_agent_id().to_string()
             }
         };
-        let prompt_sent_at_ms = crate::session::unix_epoch_ms();
-        if let crate::session::PromptSubmissionOutcome::Started { .. } = &outcome {
-            self.note_started_prompt_sent_at(&session_id, &outcome_agent_id, prompt_sent_at_ms)?;
+        if !replayed {
+            let committed = match committed_session {
+                Some(session) => session,
+                None => self.session_store.get_session(&session_id)?,
+            };
+            self.finish_prompt_owner_agent_state_commit(
+                &committed,
+                &outcome_agent_id,
+                false,
+                activity_mutation,
+                true,
+            )?;
+        } else {
+            drop(activity_mutation);
         }
-        self.mirror_prompt_owner_agent_state(&session_id, &outcome_agent_id)?;
         let remote_dispatch = match &outcome {
             crate::session::PromptSubmissionOutcome::Started { prompt } => {
                 self.append_started_user_prompt_history(
@@ -638,6 +711,7 @@ impl KernelRuntimeOwnedState {
     ) -> Result<crate::durable_state::remote_prompt_settlements::RemotePromptSettlement, DaemonError>
     {
         let activity_mutation = self.begin_managed_activity_mutation();
+        let _writes = self.prompt_state_owner.lock_prompt_state_writes();
         let mut sessions = self.session_store.write();
         let session = sessions.get_session(session_id)?;
         let mut settlement = None;
@@ -669,8 +743,14 @@ impl KernelRuntimeOwnedState {
                             message: "remote binding changed before completion settled".into(),
                         });
                     }
+                    let cancelling =
+                        previous.status() == crate::session::PromptStatus::Cancelling;
                     let mut ended = previous.clone();
-                    ended.set_status(crate::session::PromptStatus::Completed);
+                    ended.set_status(if cancelling {
+                        crate::session::PromptStatus::Cancelled
+                    } else {
+                        crate::session::PromptStatus::Completed
+                    });
                     let record = crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::new(
                         session_id,
                         agent_id,
@@ -680,9 +760,17 @@ impl KernelRuntimeOwnedState {
                             .map(|binding| binding.leased_agent_id.clone()),
                         remote_provider_run_id,
                         crate::session::unix_epoch_ms(),
-                        provider_termination.clone(),
-                        failure.clone(),
-                        diagnostic.map(str::to_string),
+                        if cancelling {
+                            None
+                        } else {
+                            provider_termination.clone()
+                        },
+                        if cancelling { None } else { failure.clone() },
+                        if cancelling {
+                            None
+                        } else {
+                            diagnostic.map(str::to_string)
+                        },
                     );
                     let mirrored = sessions.mirror_agent_prompt_state(
                         session_id,
@@ -728,6 +816,7 @@ impl KernelRuntimeOwnedState {
         let _ = sessions.note_session_activity(session_id, crate::session::unix_epoch_ms())?;
         // Recording activity samples session state: never under the session write lock.
         drop(sessions);
+        drop(_writes);
         activity_mutation.record();
         Ok(settlement)
     }

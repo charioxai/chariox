@@ -3,7 +3,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { RoomTerminalSummary } from "@chariox/kernel-client/room-terminal-types"
-import { RoomTerminalList } from "./room-terminal-list.js"
+import { RoomTerminalList } from "./data/room-terminal-list.js"
 
 const terminal = (id: string, driver: RoomTerminalSummary["driver"] = { state: "free" }): RoomTerminalSummary => ({
   terminal_id: id, scope: "room", session_id: "room", title: id, program: "zsh", working_directory: "/work", cols: 80, rows: 24,

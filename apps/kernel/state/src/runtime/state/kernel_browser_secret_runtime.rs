@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MD-5: user-domain scope over the Room Vault/observation implementation.
 use super::kernel_browser_runtime::{host_error, PASTE};
 use super::*;
@@ -16,6 +18,8 @@ pub struct PasteArgs {
     document_id: String,
     node_ref: String,
     #[serde(default)]
+    field: crate::transport::runtime_tools::BrowserCredentialField,
+    #[serde(default)]
     submit: bool,
     /// A saved payment card fills one checkout field per insertion.
     #[serde(default)]
@@ -27,8 +31,8 @@ pub struct PasteArgs {
 pub fn paste_spec() -> RuntimeToolSpec {
     RuntimeToolSpec {
         name: PASTE.into(),
-        description: "MD-5: insert a Vault credential into an observed editable text field in a user-domain tab. Use tab/generation/document_id/node_ref from a fresh snapshot. Secret bytes never enter tool arguments/results. TOTP handles compute a current code at insertion; backup_codes consumes an unused code. A saved payment card fills one checkout field per call: set card_field and describe the payment in payment {merchant, amount, currency} on every call. The owner approves each payment once; then every field of that card for that payment at that site fills as often as the checkout needs (retries, reloads) until your turn ends or 15 minutes pass. Another site, merchant, amount or currency asks the owner again. For saved cards submit must be false: use the observed checkout button to pay after filling. A payment submits once; if its result is uncertain, inspect the receipt before starting another payment. Default submit=false; use ordinary input to click a separate sign-in button. With submit=true the field's native form is submitted and the result carries submitted:{navigated,url,title}: a form that navigates is a successful submit, so continue from that page and do not paste again.".into(),
-        input_schema: json!({"type":"object","properties":{"credential_id":{"type":"string"},"tab_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"document_id":{"type":"string"},"node_ref":{"type":"string"},"submit":{"type":"boolean","default":false},"card_field":{"type":"string","enum":["number","expiry","expiry_month","expiry_year","security_code","name"]},"payment":{"type":"object","required":["merchant","amount","currency"],"properties":{"merchant":{"type":"string","minLength":1,"maxLength":100},"amount":{"type":"string","pattern":"^[0-9]{1,12}(\\.[0-9]{1,4})?$"},"currency":{"type":"string","pattern":"^[A-Z]{3}$"}},"additionalProperties":false}},"required":["credential_id","tab_id","generation","document_id","node_ref"],"additionalProperties":false}),
+        description: "MD-5: insert a Vault credential (by credential_id or unique saved entry name; call chariox.list_credential_handles to list saved handles) into an observed editable text field in a user-domain tab with no owner prompt when the Vault is unlocked. Use tab/generation/document_id/node_ref from a fresh snapshot. Secret bytes never enter tool arguments/results. For a saved site_login entry, set field=\"username\" to fill its username into an observed text or email input and field=\"password\" (default) to fill its password into a password input. TOTP handles compute a current code at insertion; backup_codes consumes an unused code. A saved payment card fills one checkout field per call: set card_field and describe the payment in payment {merchant, amount, currency} on every call. The owner approves each payment once; then every field of that card for that payment at that site fills as often as the checkout needs (retries, reloads) until your turn ends or 15 minutes pass. Another site, merchant, amount or currency asks the owner again. For saved cards submit must be false: use the observed checkout button to pay after filling. A payment submits once; if its result is uncertain, inspect the receipt before starting another payment. Default submit=false; use ordinary input to click a separate sign-in button. With submit=true the field's native form is submitted and the result carries submitted:{navigated,url,title}: a form that navigates is a successful submit, so continue from that page and do not paste again.".into(),
+        input_schema: json!({"type":"object","properties":{"credential_id":{"type":"string","description":"Vault credential_id or unique saved entry name/description"},"tab_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"document_id":{"type":"string"},"node_ref":{"type":"string"},"field":{"type":"string","enum":["password","username"],"default":"password"},"submit":{"type":"boolean","default":false},"card_field":{"type":"string","enum":["number","expiry","expiry_month","expiry_year","security_code","name"]},"payment":{"type":"object","required":["merchant","amount","currency"],"properties":{"merchant":{"type":"string","minLength":1,"maxLength":100},"amount":{"type":"string","pattern":"^[0-9]{1,12}(\\.[0-9]{1,4})?$"},"currency":{"type":"string","pattern":"^[A-Z]{3}$"}},"additionalProperties":false}},"required":["credential_id","tab_id","generation","document_id","node_ref"],"additionalProperties":false}),
     }
 }
 
@@ -168,7 +172,19 @@ impl KernelRuntimeState {
         let agent_open = admission.is_some_and(KernelBrowserAdmission::is_agent)
             && method == "host.browser"
             && params["op"] == "open";
-        let admission = admission.cloned().map(|admission| {
+        let mut admission = admission.cloned();
+        if method == "host.browser" && (agent_open || params["tab_id"].is_string()) {
+            if let Some(call) = admission.as_mut().filter(|call| call.is_agent()) {
+                let agent = self.owned.agent_store.get_agent(call.agent_id().unwrap())?;
+                let session = self.grant_holder_session(agent.session_id())?;
+                call.browser_prompt_id = self.owned.prompt_state_owner.with_active_prompt(
+                    &session,
+                    agent.id(),
+                    |prompt| Ok(prompt.map(|p| p.id().to_owned())),
+                )?;
+            }
+        }
+        let admission = admission.map(|admission| {
             if model_mutation {
                 let state = self.clone();
                 let owner = user.to_owned();
@@ -315,9 +331,15 @@ impl KernelRuntimeState {
         admission: KernelBrowserAdmission,
         plain: bool,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        let args: PasteArgs = serde_json::from_value(arguments)
+        let mut args: PasteArgs = serde_json::from_value(arguments)
             .map_err(|_| host_error("MD-5: invalid Vault input arguments".into()))?;
-        let target = SecretTarget::of(&args);
+        let is_username =
+            args.field == crate::transport::runtime_tools::BrowserCredentialField::Username;
+        if is_username && (plain || args.card_field.is_some() || args.payment.is_some()) {
+            return Err(host_error(
+                "Username fill only applies to a site sign-in entry and cannot be combined with fill_field or payment card fields.".into(),
+            ));
+        }
         let user = self.provider_account_authority_owner_user_id(agent.owner_user_id());
         let user = user.as_str();
         require_vault_owner(user)?;
@@ -331,11 +353,29 @@ impl KernelRuntimeState {
         // Validate the observed document before prompting for unlock. Recheck
         // metadata, focus and target afterward, under the actual input barrier.
         let target_urls = self
-            .kernel_browser_secret_target_urls(user, &admission, &target, true)
+            .kernel_browser_secret_target_urls(user, &admission, &SecretTarget::of(&args), true)
             .await?;
         check_authority()?;
         let service = self.home_runtime_secret_service()?;
-        let credential = service.credential(&args.credential_id)?.clone();
+        let entries: Vec<super::vault_command::entry_ref::EntryName> = service
+            .list_handles()
+            .into_iter()
+            .map(|handle| super::vault_command::entry_ref::EntryName {
+                id: handle.id,
+                description: handle.description,
+            })
+            .collect();
+        let requested_ref = args.credential_id.clone();
+        args.credential_id =
+            super::vault_command::entry_ref::resolve_entry_ref(&entries, &args.credential_id)?;
+        let credential = service
+            .credential(&args.credential_id)
+            .map_err(|_| {
+                host_error(format!(
+                    "unknown Vault entry `{requested_ref}`; call chariox.list_credential_handles to see saved entry names and credential_ids"
+                ))
+            })?
+            .clone();
         let is_payment_card = credential
             .metadata
             .as_ref()
@@ -352,9 +392,13 @@ impl KernelRuntimeState {
         } else {
             &target_urls.node_url
         };
-        if let Err(error) =
+        let validation = if is_username {
+            service
+                .validate_browser_username_input_for_target_url(&args.credential_id, approval_url)
+        } else {
             service.validate_browser_secret_input_for_target_url(&args.credential_id, approval_url)
-        {
+        };
+        if let Err(error) = validation {
             self.record_vault_refusal(
                 &args.credential_id,
                 &service.browser_vault_target(&args.credential_id, approval_url)?,
@@ -437,7 +481,12 @@ impl KernelRuntimeState {
             ));
         }
         let target_urls = self
-            .kernel_browser_secret_target_urls_bound(user, &admission, &target, true)
+            .kernel_browser_secret_target_urls_bound(
+                user,
+                &admission,
+                &SecretTarget::of(&args),
+                true,
+            )
             .await?;
         let approval_url = if is_payment_card {
             crate::config::vault_use::vault_origin(&target_urls.node_url)?;
@@ -446,7 +495,15 @@ impl KernelRuntimeState {
             target_urls.node_url.clone()
         };
         check_authority()?;
-        service.validate_browser_secret_input_for_target_url(&args.credential_id, &approval_url)?;
+        if is_username {
+            service.validate_browser_username_input_for_target_url(
+                &args.credential_id,
+                &approval_url,
+            )?;
+        } else {
+            service
+                .validate_browser_secret_input_for_target_url(&args.credential_id, &approval_url)?;
+        }
         let attempt = service.begin_vault_use(
             &args.credential_id,
             &format!("Use attempted in browser by {}", agent.id()),
@@ -514,6 +571,7 @@ impl KernelRuntimeState {
             generation,
             document_id: snapshot.document_id,
             node_ref,
+            field: crate::transport::runtime_tools::BrowserCredentialField::Password,
             submit: false,
             card_field: None,
             payment: None,
@@ -614,15 +672,31 @@ impl KernelRuntimeState {
         let target = snapshot["snapshot"]["target_id"]
             .as_str()
             .ok_or_else(|| host_error("MD-5: missing target identity".into()))?;
-        let secret = zeroize::Zeroizing::new(
-            service
-                .browser_secret_input_for_target_url(&args.credential_id, &context.approval_url)?,
-        );
+        let is_username =
+            args.field == crate::transport::runtime_tools::BrowserCredentialField::Username;
+        let secret =
+            if is_username {
+                protection.resolve_and_protect_browser_username_fill(
+                    &scope,
+                    service,
+                    &args.credential_id,
+                    &context.approval_url,
+                    target,
+                    &args.document_id,
+                    &args.node_ref,
+                )?
+            } else {
+                zeroize::Zeroizing::new(service.browser_secret_input_for_target_url(
+                    &args.credential_id,
+                    &context.approval_url,
+                )?)
+            };
         let action = BrowserLocatorAction::Fill {
             text: secret.to_string(),
             append: false,
             submit: args.submit,
             expected_document_url: Some(node_url),
+            username_target: is_username,
         };
         let command =
             crate::transport::room_browser_controller::RoomBrowserControllerCommand::Action {
@@ -677,6 +751,9 @@ impl KernelRuntimeState {
         )
         .into();
         params["_web_bot_auth"] = context.signing_material;
+        if is_username {
+            params["username_target"] = json!(true);
+        }
         if context.plain {
             params["plain_target"] = json!(true);
         }
@@ -776,6 +853,14 @@ impl KernelRuntimeState {
         if !editable {
             return Ok(SecretTargetUrls { node_url, page_url });
         }
+        if target.username_target {
+            if !is_dom_node_username_target(&node.node_name, &node.attributes) {
+                return Err(host_error(
+                    "Username fill only accepts an observed editable text or email input (not search, address, free text, payment, or code fields).".into(),
+                ));
+            }
+            return Ok(SecretTargetUrls { node_url, page_url });
+        }
         let node_editable = node.node_name.eq_ignore_ascii_case("input")
             || node.node_name.eq_ignore_ascii_case("textarea")
             || node.attributes.get("contenteditable").is_some_and(|value| {
@@ -795,6 +880,74 @@ impl KernelRuntimeState {
     }
 }
 
+/// Row 2989: a Vault username may only go into an observed editable `<input>` of type `text` or
+/// `email` — never into search, address, free text (`textarea`/`contenteditable`), payment, or
+/// code/OTP boxes. Shared between the kernel browser and Room controller paths.
+pub(crate) fn is_dom_node_username_target(
+    node_name: &str,
+    attributes: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    if !node_name.eq_ignore_ascii_case("input")
+        || attributes.contains_key("disabled")
+        || attributes.contains_key("readonly")
+    {
+        return false;
+    }
+    let input_type = attributes
+        .get("type")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("text");
+    if !input_type.eq_ignore_ascii_case("text") && !input_type.eq_ignore_ascii_case("email") {
+        return false;
+    }
+    if attributes
+        .get("role")
+        .is_some_and(|role| role.trim().eq_ignore_ascii_case("searchbox"))
+    {
+        return false;
+    }
+    if attributes.get("inputmode").is_some_and(|mode| {
+        matches!(
+            mode.trim().to_ascii_lowercase().as_str(),
+            "numeric" | "decimal" | "tel" | "url" | "search"
+        )
+    }) {
+        return false;
+    }
+    if let Some(autocomplete) = attributes.get("autocomplete") {
+        if autocomplete_forbids_username(autocomplete) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn autocomplete_forbids_username(autocomplete: &str) -> bool {
+    autocomplete.split_whitespace().any(|raw| {
+        let token = raw.to_ascii_lowercase();
+        token.starts_with("cc-")
+            || matches!(
+                token.as_str(),
+                "one-time-code"
+                    | "street-address"
+                    | "address-line1"
+                    | "address-line2"
+                    | "address-line3"
+                    | "address-level1"
+                    | "address-level2"
+                    | "address-level3"
+                    | "address-level4"
+                    | "postal-code"
+                    | "country"
+                    | "country-name"
+                    | "current-password"
+                    | "new-password"
+            )
+    })
+}
+
 struct SecretTargetUrls {
     node_url: String,
     page_url: String,
@@ -807,6 +960,7 @@ pub struct SecretTarget<'a> {
     pub document_id: &'a str,
     pub node_ref: &'a str,
     pub reveal_node_ref: Option<&'a str>,
+    pub username_target: bool,
 }
 
 impl<'a> SecretTarget<'a> {
@@ -817,6 +971,8 @@ impl<'a> SecretTarget<'a> {
             document_id: &args.document_id,
             node_ref: &args.node_ref,
             reveal_node_ref: None,
+            username_target: args.field
+                == crate::transport::runtime_tools::BrowserCredentialField::Username,
         }
     }
 }

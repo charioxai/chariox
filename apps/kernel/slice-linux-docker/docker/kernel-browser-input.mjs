@@ -56,8 +56,144 @@ async function nativeOnce(dispatch) {
 // Match Chromium's native multi-click window so rapid clicks fire dblclick / triple-click.
 const MULTI_CLICK_MAX_MS = 500;
 const MULTI_CLICK_MAX_PX = 4;
+// Row 3060 part 2: bound unanswered CDP mouseWheel turns per tab and coalesce
+// excess turns with exact distance so busy pages stay responsive without coasting.
+export const ASYNC_WHEEL_MAX_INFLIGHT = 2;
+const ASYNC_WHEEL_STEP_MAX = 10000;
 
-export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
+function dropWheelState(wheels, targetId, state) {
+  state.pending.length = 0;
+  state.moveWatch?.cancel?.();
+  state.moveWatch = null;
+  if (wheels.get(targetId) === state) wheels.delete(targetId);
+}
+
+export function dropAsyncWheels(browser, targetId = null) {
+  const wheels = browser?.chariox_async_wheels;
+  if (!wheels) return;
+  if (targetId === null) {
+    for (const [id, state] of [...wheels.entries()]) dropWheelState(wheels, id, state);
+    return;
+  }
+  const state = wheels.get(targetId);
+  if (state) dropWheelState(wheels, targetId, state);
+}
+
+function hasInFlightAsyncWheel(browser, targetId) {
+  const state = browser?.chariox_async_wheels?.get(targetId);
+  return Boolean(state && (state.inFlight > 0 || state.pending.length > 0));
+}
+
+function isDeadWheelError(error, connection) {
+  if (connection?.isOpen?.() === false) return true;
+  if (error?.code === "stale_document_reference" || error?.code === "browser_action_cancelled") return true;
+  return /session.*not found|target.*closed|detached/i.test(error?.message ?? "");
+}
+
+function reportWheelError(onWheelError, error, info) {
+  if (typeof onWheelError === "function") {
+    try { onWheelError(error, info); } catch { /* observer error must not disrupt pump */ }
+    return;
+  }
+  console.error("CHARIOX-LOG wheel_ack_error", info.target_id, error?.code ?? error?.message ?? String(error));
+}
+
+function dispatchAsyncWheelItem(wheels, targetId, state, item) {
+  state.inFlight += 1;
+  const params = { type: "mouseWheel", x: item.x, y: item.y, deltaX: item.deltaX, deltaY: item.deltaY, ...item.stamp };
+  const ack = state.connection.send("Input.dispatchMouseEvent", params, state.sessionId);
+  ack.then(
+    () => {},
+    error => {
+      reportWheelError(item.onWheelError, error, {
+        target_id: targetId,
+        document_id: state.documentId,
+        delta_x: item.deltaX,
+        delta_y: item.deltaY,
+      });
+      if (isDeadWheelError(error, state.connection)) dropWheelState(wheels, targetId, state);
+    },
+  ).finally(() => {
+    state.inFlight = Math.max(0, state.inFlight - 1);
+    pumpAsyncWheels(wheels, targetId, state);
+  });
+  return ack;
+}
+
+function pumpAsyncWheels(wheels, targetId, state) {
+  if (wheels.get(targetId) !== state) return;
+  while (state.inFlight < ASYNC_WHEEL_MAX_INFLIGHT && state.pending.length > 0) {
+    const next = state.pending[0];
+    if (state.connection?.isOpen?.() === false || !next.isCurrent()) {
+      dropWheelState(wheels, targetId, state);
+      return;
+    }
+    state.pending.shift();
+    dispatchAsyncWheelItem(wheels, targetId, state, next);
+  }
+  if (state.inFlight === 0 && state.pending.length === 0) dropWheelState(wheels, targetId, state);
+}
+
+function flushAsyncWheels(browser, tab, connection, sessionId, isCurrent) {
+  const wheels = browser?.chariox_async_wheels;
+  const state = wheels?.get(tab.target_id);
+  if (!state || state.pending.length === 0) return;
+  if (
+    state.documentId !== tab.document_id
+    || state.connection !== connection
+    || state.sessionId !== sessionId
+    || connection?.isOpen?.() === false
+    || !isCurrent()
+  ) {
+    dropWheelState(wheels, tab.target_id, state);
+    return;
+  }
+  const queued = state.pending.splice(0);
+  for (const item of queued) dispatchAsyncWheelItem(wheels, tab.target_id, state, item);
+}
+
+function submitAsyncWheel(browser, tab, connection, sessionId, item) {
+  const wheels = (browser.chariox_async_wheels ??= new Map());
+  let state = wheels.get(tab.target_id);
+  if (state && (state.documentId !== tab.document_id || state.connection !== connection || state.sessionId !== sessionId)) {
+    dropWheelState(wheels, tab.target_id, state);
+    state = null;
+  }
+  if (!state) {
+    state = { documentId: tab.document_id, connection, sessionId, inFlight: 0, pending: [], moveWatch: null };
+    wheels.set(tab.target_id, state);
+    if (typeof browser.whenDocumentMoves === "function") {
+      const watch = browser.whenDocumentMoves(tab.target_id, tab.document_id);
+      if (watch) {
+        state.moveWatch = watch;
+        watch.promise?.then(() => dropWheelState(wheels, tab.target_id, state), () => {});
+      }
+    }
+  }
+  if (state.inFlight < ASYNC_WHEEL_MAX_INFLIGHT && state.pending.length === 0) {
+    return { ack: dispatchAsyncWheelItem(wheels, tab.target_id, state, item) };
+  }
+  const tail = state.pending.at(-1);
+  if (
+    tail
+    && tail.x === item.x
+    && tail.y === item.y
+    && Math.abs(tail.deltaX + item.deltaX) <= ASYNC_WHEEL_STEP_MAX
+    && Math.abs(tail.deltaY + item.deltaY) <= ASYNC_WHEEL_STEP_MAX
+  ) {
+    tail.deltaX += item.deltaX;
+    tail.deltaY += item.deltaY;
+    tail.stamp = item.stamp;
+    tail.isCurrent = item.isCurrent;
+    tail.onWheelError = item.onWheelError;
+    if (tail.deltaX === 0 && tail.deltaY === 0) state.pending.pop();
+  } else if (item.deltaX !== 0 || item.deltaY !== 0) {
+    state.pending.push(item);
+  }
+  return { ack: null, coalesced: true };
+}
+
+export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, isDocumentCurrent = null, onWheelError = null, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
     assertNotCancelled(signal);
     const lastClicks = (browser.chariox_last_clicks ??= new Map());
     const clearLastClick = () => lastClicks.delete(tab.target_id);
@@ -144,6 +280,23 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         return result;
       } finally { endDispatch?.(); }
     };
+    const isWheelDocumentCurrent = () => {
+      if (connection?.isOpen?.() === false) return false;
+      if (documentCurrent) {
+        try { if (!documentCurrent()) return false; } catch { return false; }
+      }
+      const proven = eventDocument();
+      if (proven !== null && proven !== tab.document_id) return false;
+      if (typeof isDocumentCurrent === "function" && isDocumentCurrent() !== true) return false;
+      return true;
+    };
+    const isHistoryKeyInput = input.kind === "key" && (input.key === "BrowserBack" || input.key === "BrowserForward");
+    const flushBeforeResolve = !isHistoryKeyInput
+      && input.kind !== "scroll"
+      && input.kind !== "move"
+      && input.kind !== "leave"
+      && !(input.kind === "mirror" && (input.action === undefined || ["scroll", "move", "leave"].includes(input.action?.kind)));
+    if (flushBeforeResolve) flushAsyncWheels(browser, tab, connection, sessionId, isWheelDocumentCurrent);
     // MP-11: sequence-only refusals precede even focus emulation. No page
     // focus/selection/physical input may run before mirror epoch admission.
     if(input.kind==='mirror') {
@@ -285,6 +438,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
     };
     const effective = resolved && !resolved.perform ? resolved.input : input;
     if (!resolved?.perform && effective.kind === "key" && (effective.key === "BrowserBack" || effective.key === "BrowserForward")) {
+      dropAsyncWheels(browser, tab.target_id);
       if (resolved) mirrorGuard = guarded(inputGuard ? async () => { await inputGuard(); await resolved.guard?.(); } : resolved.guard);
       return await dispatchHistoryKey(effective.key);
     }
@@ -297,6 +451,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       if(resolved) {
         mirrorGuard=guarded(inputGuard?async()=>{await inputGuard();await resolved.guard?.();}:resolved.guard);
         if(resolved.perform) {
+          flushAsyncWheels(browser, tab, connection, sessionId, isWheelDocumentCurrent);
           if(!resolved.fenced)await check();
           if (["scroll_to", "blur", "set", "text", "selection"].includes(input.action?.kind)) clearLastClick();
           const performed = await resolved.perform(sendInput,onDispatch);
@@ -306,6 +461,9 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         input=resolved.input;
         // Row 1448: the page names the point now, and the press follows without another question unless a further guard waits in between.
         if(resolved.aim){assertNotCancelled(signal);input={...input,...await resolved.aim(Boolean(inputGuard))};}
+      }
+      if (input.kind !== "scroll" && input.kind !== "move" && input.kind !== "leave") {
+        flushAsyncWheels(browser, tab, connection, sessionId, isWheelDocumentCurrent);
       }
       if (input.kind === "text") {
         if (typeof input.text !== "string" || input.text.length > 16384) throw new Error("MD-2: input text exceeds limit");
@@ -356,7 +514,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         // after the same document and mirror fences, and only
         // while the page itself has focus (never browser UI); otherwise CDP.
         const keysym = printable ? (/^[\x20-\x7e]$/.test(input.key) ? input.key.charCodeAt(0) : null) : keysyms[name];
-        if (nativeKey && windowKeys.has(tab.target_id) && !resolved && !chord && keysym != null) {
+        if (nativeKey && !hasInFlightAsyncWheel(browser, tab.target_id) && windowKeys.has(tab.target_id) && !resolved && !chord && keysym != null) {
           await check();
           await mirrorGuard?.();
           assertNotCancelled(signal);
@@ -430,7 +588,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         if (input.kind === "click") {
           // MP-08/MP-10: a viewer click on the owned display goes through
           // XTest after the same fences (no renderer acknowledgement wait).
-          if (nativeClick && !resolved && input.button === undefined) {
+          if (nativeClick && !hasInFlightAsyncWheel(browser, tab.target_id) && !resolved && input.button === undefined) {
             await check(); await mirrorGuard?.();
             if (await nativeOnce(() => nativeClick(input.x, input.y))) { windowKeys.add(tab.target_id); clearLastClick(); onDispatch?.(); return; }
           }
@@ -477,21 +635,31 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           if (typeof resolved?.after === "function") return await resolved.after();
         } else if (input.kind === "scroll" && Number.isInteger(input.delta_x) && Number.isInteger(input.delta_y) && Math.abs(input.delta_x) <= 10000 && Math.abs(input.delta_y) <= 10000) {
           const nx = notches(input.delta_x), ny = notches(input.delta_y);
-          if (nativeWheel && nx !== null && ny !== null && Math.abs(nx) <= 10 && Math.abs(ny) <= 10 && (nx || ny)) {
+          if (nativeWheel && !hasInFlightAsyncWheel(browser, tab.target_id) && nx !== null && ny !== null && Math.abs(nx) <= 10 && Math.abs(ny) <= 10 && (nx || ny)) {
             await check(); await mirrorGuard?.();
             // MP-11: a retired source has dispatched nothing. Fall back to
             // fenced CDP input without claiming an uncertain native action.
             if (await nativeOnce(() => nativeWheel(input.x, input.y, nx, ny))) { clearLastClick(); onDispatch?.(); return; }
           }
           const params = { type: "mouseWheel", x: input.x * viewScale, y: input.y * viewScale, deltaX: input.delta_x, deltaY: input.delta_y };
-          if (!asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) { await sendInput("Input.dispatchMouseEvent", params, clearLastClick); return; }
-          // MP-08/MP-10: the document fence and dispatch stay serialized; the
-          // caller does not hold the input lane for the renderer's
-          // frame-aligned wheel ack. CDP preserves dispatch order.
+          if (!asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) {
+            flushAsyncWheels(browser, tab, connection, sessionId, isWheelDocumentCurrent);
+            await sendInput("Input.dispatchMouseEvent", params, clearLastClick);
+            return;
+          }
+          // MP-08/MP-10 & Row 3060 part 2: the document fence and send stay
+          // serialized; the input lane does not hold for Chrome's frame-aligned
+          // wheel ack, while in-flight turns stay bounded and excess turns coalesce.
           await check(); await mirrorGuard?.(); clearLastClick(); onDispatch?.();
-          const ack = connection.send("Input.dispatchMouseEvent", params, sessionId);
-          ack.catch(() => {});
-          return { ack };
+          return submitAsyncWheel(browser, tab, connection, sessionId, {
+            x: params.x,
+            y: params.y,
+            deltaX: params.deltaX,
+            deltaY: params.deltaY,
+            stamp,
+            isCurrent: isWheelDocumentCurrent,
+            onWheelError,
+          });
         } else if (input.kind === "drag" && !resolved) {
           // Protocol 530: a primary-button drag in the page (text selection for Notes on the video path).
           if (!Number.isInteger(input.to_x) || input.to_x < 0 || input.to_x >= viewport.css_width || !Number.isInteger(input.to_y) || input.to_y < 0 || input.to_y >= viewport.css_height) throw new PointerOutsideViewport(viewport);

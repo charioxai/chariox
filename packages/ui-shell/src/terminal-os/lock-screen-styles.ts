@@ -9,7 +9,7 @@ export const lockScreenStyles = `
 .terminal-os .device-lock-screen {
   position: fixed;
   inset: 0;
-  z-index: calc(var(--z-toast) * 9);
+  z-index: var(--z-lock);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -98,7 +98,7 @@ export const lockScreenStyles = `
   margin-bottom: calc(var(--px) * 2);
 }
 .terminal-os .device-lock-screen.device-lock-screen .device-lock-date {
-  font-size: calc(var(--px) * 18) !important;
+  font-size: var(--display-sm) !important;
   font-weight: 500;
   line-height: 1.25;
   color: var(--ink);
@@ -107,7 +107,7 @@ export const lockScreenStyles = `
 }
 .terminal-os .device-lock-screen.device-lock-screen .device-lock-time {
   margin: 0;
-  font-size: clamp(calc(var(--px) * 68), 20vw, calc(var(--px) * 86)) !important;
+  font-size: var(--display-xl) !important;
   font-weight: 600;
   line-height: 0.96;
   letter-spacing: -0.03em;
@@ -487,7 +487,7 @@ export const lockScreenStyles = `
 }
 .terminal-os .device-lock-screen.device-lock-screen .device-lock-pin-title {
   margin: 0;
-  font-size: calc(var(--px) * 19) !important;
+  font-size: var(--display-sm) !important;
   font-weight: 600;
   color: var(--ink);
 }
@@ -569,7 +569,7 @@ export const lockScreenStyles = `
 .terminal-os .device-lock-screen.device-lock-screen .device-lock-emergency-number {
   margin: 0;
   min-height: calc(var(--px) * 40);
-  font-size: calc(var(--px) * 32) !important;
+  font-size: var(--display-lg) !important;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.04em;

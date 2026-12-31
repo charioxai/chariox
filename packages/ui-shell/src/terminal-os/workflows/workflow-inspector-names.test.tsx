@@ -13,7 +13,7 @@ import { EdgeSettings } from "./edge-settings.js"
 import { EndpointSettings } from "./endpoint-settings.js"
 import { ExitSettings } from "./exit-settings.js"
 import { sendWorkflowCommand } from "./workflow-commands.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 import { workflowViewports } from "./workflow-viewports.js"
 import WorkflowWorkbench from "./workflow-workbench.js"
 

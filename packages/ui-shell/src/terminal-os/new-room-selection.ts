@@ -14,6 +14,8 @@ export function listedRoomSelection(selection: { readonly kernel: KernelId | nul
 
 export interface FooterNewRoom {
   readonly kernel: KernelId | null
+  /** Machine whose known launch values are shown; falls back to an offline machine so its known values stay. */
+  readonly displayKernel: KernelId | null
   readonly present: KernelItem | undefined
   readonly launch: KernelLaunch
   readonly form: NewRoomForm
@@ -43,8 +45,10 @@ export function resolveFooterNewRoom(input: {
     return listedIds.includes(id) ? id : null
   }
   const kernel = listed(selection.kernel) ?? listed(preferred) ?? defaultKernel(kernels)
-  const present = kernel ? kernels.byId[kernel] : undefined
-  const launch = launchOf(launches, (kernel ?? "") as KernelId)
+  const known = (id: KernelId | null) => id !== null && Boolean(kernels.byId[id]) ? id : null
+  const displayKernel = kernel ?? known(selection.kernel) ?? known(preferred) ?? (kernels.order[0] ?? null)
+  const present = displayKernel ? kernels.byId[displayKernel] : undefined
+  const launch = launchOf(launches, (displayKernel ?? "") as KernelId)
   const supportsServiceTier = kernelEntrySupportsServiceTier(present)
   const { picks } = selection
   let project: NonNullable<KernelLaunch["projects"]>[number] | undefined
@@ -66,8 +70,8 @@ export function resolveFooterNewRoom(input: {
     ? launch.workspaceWorktrees?.[workspaceId] ?? (launch.worktrees?.workspaceId === workspaceId ? launch.worktrees : null)
     : launch.worktrees
   const resolvedLaunch = worktrees === launch.worktrees ? launch : { ...launch, worktrees }
-  const form = resolveNewRoom({ kernelId: (kernel ?? "") as KernelId, kernelName: present?.name ?? "", launch: resolvedLaunch, alias: "", picks, supportsServiceTier, now })
-  return { kernel, present, launch, form, supportsServiceTier, workspaceId, workspaceChanged, differentWorkspace, directory, worktrees }
+  const form = resolveNewRoom({ kernelId: (displayKernel ?? "") as KernelId, kernelName: present?.name ?? "", launch: resolvedLaunch, alias: "", picks, supportsServiceTier, now })
+  return { kernel, displayKernel, present, launch, form, supportsServiceTier, workspaceId, workspaceChanged, differentWorkspace, directory, worktrees }
 }
 
 function rowValue(rows: NewRoomForm["rows"], key: NewRoomRowKey): string {

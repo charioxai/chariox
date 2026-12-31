@@ -142,12 +142,14 @@ fn retained_external_history_appends_without_projecting_live_work() {
                     role: ObservedExternalProviderTurnRole::User,
                     text: "external prompt".to_string(),
                     observed_at_ms: Some(42),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("assistant-1".to_string()),
                     role: ObservedExternalProviderTurnRole::Assistant,
                     text: "external response".to_string(),
                     observed_at_ms: Some(84),
+                    user_origin: Default::default(),
                 },
             ],
         },
@@ -222,18 +224,21 @@ fn retained_external_history_appends_without_projecting_live_work() {
                     role: ObservedExternalProviderTurnRole::User,
                     text: "external prompt".to_string(),
                     observed_at_ms: Some(42),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("assistant-1".to_string()),
                     role: ObservedExternalProviderTurnRole::Assistant,
                     text: "external response".to_string(),
                     observed_at_ms: Some(84),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("task-complete-1".to_string()),
                     role: ObservedExternalProviderTurnRole::Status,
                     text: "codex task_complete\n{\"turn_id\":\"turn-1\"}".to_string(),
                     observed_at_ms: Some(100),
+                    user_origin: Default::default(),
                 },
             ],
         },
@@ -307,12 +312,14 @@ fn empty_external_observation_clears_projected_activity() {
                     role: ObservedExternalProviderTurnRole::Assistant,
                     text: "retained response".to_string(),
                     observed_at_ms: Some(40),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("user-2".to_string()),
                     role: ObservedExternalProviderTurnRole::User,
                     text: "external prompt".to_string(),
                     observed_at_ms: Some(42),
+                    user_origin: Default::default(),
                 },
             ],
         },
@@ -401,6 +408,7 @@ fn older_delayed_external_observation_cannot_restore_settled_activity() {
                 role: ObservedExternalProviderTurnRole::Status,
                 text: "codex task_complete\n{\"turn_id\":\"turn-2\"}".to_string(),
                 observed_at_ms: Some(120),
+                user_origin: Default::default(),
             }],
         },
     )
@@ -414,6 +422,7 @@ fn older_delayed_external_observation_cannot_restore_settled_activity() {
                 role: ObservedExternalProviderTurnRole::User,
                 text: "delayed external prompt".to_string(),
                 observed_at_ms: Some(100),
+                user_origin: Default::default(),
             }],
         },
     )
@@ -483,12 +492,14 @@ fn chariox_owned_turn_with_generated_runtime_context_is_not_imported_again() {
                         <native-permission-instructions>generated</native-permission-instructions>"
                         .to_string(),
                     observed_at_ms: Some(42),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("assistant-owned".to_string()),
                     role: ObservedExternalProviderTurnRole::Assistant,
                     text: "done".to_string(),
                     observed_at_ms: Some(84),
+                    user_origin: Default::default(),
                 },
             ],
         },
@@ -544,14 +555,12 @@ fn chariox_owned_agent_message_with_provider_attachment_suffix_is_not_imported_a
                     text: format!(
                         "{prompt}Attachment: note.txt (text/plain) at data:text/plain;base64,SGVsbG8="
                     ),
-                    observed_at_ms: Some(42),
-                },
+                    observed_at_ms: Some(42), user_origin: Default::default() },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("assistant-owned".to_string()),
                     role: ObservedExternalProviderTurnRole::Assistant,
                     text: "done".to_string(),
-                    observed_at_ms: Some(84),
-                },
+                    observed_at_ms: Some(84), user_origin: Default::default() },
             ],
         },
     )
@@ -627,18 +636,21 @@ fn assert_claude_internal_continuation_stays_with_active_chariox_prompt(prompt: 
                     role: ObservedExternalProviderTurnRole::User,
                     text: prompt.to_string(),
                     observed_at_ms: Some(100),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("assistant-1".to_string()),
                     role: ObservedExternalProviderTurnRole::Assistant,
                     text: "BACKGROUND_CHECK_OK".to_string(),
                     observed_at_ms: Some(110),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("assistant-1:completed".to_string()),
                     role: ObservedExternalProviderTurnRole::Status,
                     text: "claude message completed\n{\"stop_reason\":\"end_turn\"}".to_string(),
                     observed_at_ms: Some(120),
+                    user_origin: Default::default(),
                 },
             ],
         },
@@ -683,14 +695,12 @@ fn claude_task_notification_without_active_chariox_prompt_remains_external() {
                     provider_turn_id: Some("task-notification-1".to_string()),
                     role: ObservedExternalProviderTurnRole::User,
                     text: "<task-notification><task-id>sleep-1</task-id><status>completed</status></task-notification>".to_string(),
-                    observed_at_ms: Some(100),
-                },
+                    observed_at_ms: Some(100), user_origin: Default::default() },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("assistant-1".to_string()),
                     role: ObservedExternalProviderTurnRole::Assistant,
                     text: "BACKGROUND_CHECK_OK".to_string(),
-                    observed_at_ms: Some(110),
-                },
+                    observed_at_ms: Some(110), user_origin: Default::default() },
             ],
         },
     )
@@ -728,6 +738,7 @@ fn claude_compaction_imports_as_one_compaction_row_between_the_turns() {
         role,
         text: text.to_string(),
         observed_at_ms: Some(at),
+        user_origin: Default::default(),
     };
 
     append_observed_external_turns_for_attached_target(
@@ -824,12 +835,14 @@ fn observed_external_history_batch_emits_one_refresh_after_all_entries_persist()
                     role: ObservedExternalProviderTurnRole::User,
                     text: "external prompt".to_string(),
                     observed_at_ms: Some(100),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("opencode-reasoning-2".to_string()),
                     role: ObservedExternalProviderTurnRole::Reasoning,
                     text: "external reasoning after prompt".to_string(),
                     observed_at_ms: Some(101),
+                    user_origin: Default::default(),
                 },
             ],
         },
@@ -901,6 +914,7 @@ fn timestamp_less_external_turn_is_stable_across_repeated_polls() {
         role: ObservedExternalProviderTurnRole::Status,
         text: "claude permission-mode".to_string(),
         observed_at_ms: None,
+        user_origin: Default::default(),
     };
 
     let first = append_observed_external_turns_for_attached_target(
@@ -982,6 +996,7 @@ fn observed_live_external_user_turn_is_history_only() {
                 role: ObservedExternalProviderTurnRole::User,
                 text: "external live prompt".to_string(),
                 observed_at_ms: Some(100),
+                user_origin: Default::default(),
             }],
         },
     )
@@ -1041,6 +1056,7 @@ fn observed_live_external_completion_does_not_clear_active_prompt() {
                 role: ObservedExternalProviderTurnRole::Status,
                 text: "opencode message completed\n{\"finish\":\"stop\"}".to_string(),
                 observed_at_ms: Some(120),
+                user_origin: Default::default(),
             }],
         },
     )
@@ -1123,6 +1139,7 @@ fn observed_live_external_completion_does_not_advance_queued_chariox_prompt() {
                 role: ObservedExternalProviderTurnRole::Status,
                 text: "codex task_complete\n{\"turn_id\":\"turn-1\"}".to_string(),
                 observed_at_ms: Some(120),
+                user_origin: Default::default(),
             }],
         },
     )
@@ -1206,6 +1223,7 @@ fn observed_external_completion_does_not_dispatch_queued_chariox_prompt() {
                 role: ObservedExternalProviderTurnRole::Status,
                 text: "codex task_complete\n{\"turn_id\":\"turn-1\"}".to_string(),
                 observed_at_ms: Some(84),
+                user_origin: Default::default(),
             }],
         },
     )
@@ -1289,12 +1307,14 @@ fn chariox_owned_antigravity_turn_with_system_context_is_not_duplicated() {
                     role: ObservedExternalProviderTurnRole::User,
                     text: concatenated_fts_user,
                     observed_at_ms: Some(100),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("antigravity:conv-1021:a:0".to_string()),
                     role: ObservedExternalProviderTurnRole::Assistant,
                     text: "Closing summary SUMMARY_END_1021.".to_string(),
                     observed_at_ms: Some(100),
+                    user_origin: Default::default(),
                 },
             ],
         },
@@ -1348,12 +1368,14 @@ fn chariox_owned_antigravity_turn_with_system_context_is_not_duplicated() {
                     role: ObservedExternalProviderTurnRole::User,
                     text: grown_mixed_fts_user,
                     observed_at_ms: Some(150),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("antigravity:conv-1021:a:0".to_string()),
                     role: ObservedExternalProviderTurnRole::Assistant,
                     text: "External IDE reply in chunk 0".to_string(),
                     observed_at_ms: Some(150),
+                    user_origin: Default::default(),
                 },
             ],
         },
@@ -1389,12 +1411,14 @@ fn chariox_owned_antigravity_turn_with_system_context_is_not_duplicated() {
                     role: ObservedExternalProviderTurnRole::User,
                     text: "External IDE prompt not sent by Chariox".to_string(),
                     observed_at_ms: Some(200),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("antigravity:conv-1021:a:1".to_string()),
                     role: ObservedExternalProviderTurnRole::Assistant,
                     text: "External IDE reply".to_string(),
                     observed_at_ms: Some(200),
+                    user_origin: Default::default(),
                 },
             ],
         },
@@ -1842,12 +1866,14 @@ fn chariox_owned_antigravity_account_handoff_does_not_reimport_pruned_turns_or_d
         role: ObservedExternalProviderTurnRole::User,
         text: "Genuine new external turn.".to_string(),
         observed_at_ms: Some(1_798_426_000_000),
+        user_origin: Default::default(),
     });
     second_turns.push(ObservedExternalProviderTurn {
         provider_turn_id: Some(format!("antigravity:{conv_id}:step:2101")),
         role: ObservedExternalProviderTurnRole::Assistant,
         text: "Genuine new external answer.".to_string(),
         observed_at_ms: Some(1_798_426_005_000),
+        user_origin: Default::default(),
     });
     let next_target = attached_external_observer_target_from_provider_session(
         &cursor_store,
@@ -1942,36 +1968,42 @@ fn outside_chariox_turns_arrive_once_in_imported_and_attached_conversations_acro
             role: ObservedExternalProviderTurnRole::User,
             text: "Outside turn before import.".to_string(),
             observed_at_ms: Some(1_798_300_000_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{imported_conv}:step:2")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Outside answer before import.".to_string(),
             observed_at_ms: Some(1_798_300_005_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{imported_conv}:step:3")),
             role: ObservedExternalProviderTurnRole::User,
             text: imported_handoff_clean,
             observed_at_ms: Some(1_798_425_310_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{imported_conv}:step:4")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Chariox answer in imported session.".to_string(),
             observed_at_ms: Some(1_798_425_320_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{imported_conv}:step:5")),
             role: ObservedExternalProviderTurnRole::User,
             text: "Outside turn after account move.".to_string(),
             observed_at_ms: Some(1_798_425_400_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{imported_conv}:step:6")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Outside answer after account move.".to_string(),
             observed_at_ms: Some(1_798_425_405_000),
+            user_origin: Default::default(),
         },
     ];
     let target_1 = attached_external_observer_target_from_import(
@@ -2026,12 +2058,14 @@ fn outside_chariox_turns_arrive_once_in_imported_and_attached_conversations_acro
         role: ObservedExternalProviderTurnRole::User,
         text: "Outside turn after restart.".to_string(),
         observed_at_ms: Some(1_798_425_500_000),
+        user_origin: Default::default(),
     });
     imported_turns.push(ObservedExternalProviderTurn {
         provider_turn_id: Some(format!("antigravity:{imported_conv}:step:8")),
         role: ObservedExternalProviderTurnRole::Assistant,
         text: "Outside answer after restart.".to_string(),
         observed_at_ms: Some(1_798_425_505_000),
+        user_origin: Default::default(),
     });
     let target_new_outside = attached_external_observer_target_from_import(
         session.id().to_string(),
@@ -2080,24 +2114,28 @@ fn outside_chariox_turns_arrive_once_in_imported_and_attached_conversations_acro
             role: ObservedExternalProviderTurnRole::User,
             text: owned_request.to_string(),
             observed_at_ms: Some(1_798_425_600_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{attached_conv}:step:11")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Chariox owned live answer.".to_string(),
             observed_at_ms: Some(1_798_425_605_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{attached_conv}:step:12")),
             role: ObservedExternalProviderTurnRole::User,
             text: "Outside turn on attached session.".to_string(),
             observed_at_ms: Some(1_798_425_700_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{attached_conv}:step:13")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Outside answer on attached session.".to_string(),
             observed_at_ms: Some(1_798_425_705_000),
+            user_origin: Default::default(),
         },
     ];
     let attached_target_1 = attached_external_observer_target_from_provider_session(
@@ -2149,12 +2187,14 @@ fn outside_chariox_turns_arrive_once_in_imported_and_attached_conversations_acro
         role: ObservedExternalProviderTurnRole::User,
         text: "Outside turn after attached restart.".to_string(),
         observed_at_ms: Some(1_798_425_800_000),
+        user_origin: Default::default(),
     });
     attached_turns.push(ObservedExternalProviderTurn {
         provider_turn_id: Some(format!("antigravity:{attached_conv}:step:15")),
         role: ObservedExternalProviderTurnRole::Assistant,
         text: "Outside answer after attached restart.".to_string(),
         observed_at_ms: Some(1_798_425_805_000),
+        user_origin: Default::default(),
     });
     let attached_target_2 = attached_external_observer_target_from_provider_session(
         &cursor_store,
@@ -2211,12 +2251,14 @@ fn post_cursor_outside_turns_survive_sleep_chariox_turn_clock_skew_and_identical
             role: ObservedExternalProviderTurnRole::User,
             text: "Initial owned turn.".to_string(),
             observed_at_ms: Some(1_798_400_009_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv}:step:10")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Initial owned answer.".to_string(),
             observed_at_ms: Some(1_798_400_010_000),
+            user_origin: Default::default(),
         },
     ];
     let target_1 = attached_external_observer_target_from_provider_session(
@@ -2262,24 +2304,28 @@ fn post_cursor_outside_turns_survive_sleep_chariox_turn_clock_skew_and_identical
             role: ObservedExternalProviderTurnRole::User,
             text: "Outside turn during sleep.".to_string(),
             observed_at_ms: Some(1_798_400_020_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv}:step:12")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Outside answer during sleep.".to_string(),
             observed_at_ms: Some(1_798_400_021_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv}:step:13")),
             role: ObservedExternalProviderTurnRole::User,
             text: "Chariox turn after sleep.".to_string(),
             observed_at_ms: Some(1_798_400_030_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv}:step:14")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Chariox answer after sleep.".to_string(),
             observed_at_ms: Some(1_798_400_031_000),
+            user_origin: Default::default(),
         },
     ]);
     let target_2 = attached_external_observer_target_from_provider_session(
@@ -2316,36 +2362,42 @@ fn post_cursor_outside_turns_survive_sleep_chariox_turn_clock_skew_and_identical
             role: ObservedExternalProviderTurnRole::User,
             text: "Clock-skewed outside turn.".to_string(),
             observed_at_ms: Some(1_798_400_005_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv}:step:16")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Clock-skewed outside answer.".to_string(),
             observed_at_ms: Some(1_798_400_006_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv}:step:17")),
             role: ObservedExternalProviderTurnRole::User,
             text: "Continue".to_string(),
             observed_at_ms: Some(1_798_400_040_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv}:step:18")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "OK".to_string(),
             observed_at_ms: Some(1_798_400_041_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv}:step:19")),
             role: ObservedExternalProviderTurnRole::User,
             text: "Continue".to_string(),
             observed_at_ms: Some(1_798_400_042_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv}:step:20")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "OK".to_string(),
             observed_at_ms: Some(1_798_400_043_000),
+            user_origin: Default::default(),
         },
     ]);
     let target_3 = attached_external_observer_target_from_provider_session(
@@ -2438,24 +2490,28 @@ fn post_cursor_outside_turns_survive_sleep_chariox_turn_clock_skew_and_identical
                     role: ObservedExternalProviderTurnRole::User,
                     text: "Continue".to_string(),
                     observed_at_ms: Some(1_798_390_000_000),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("antigravity:conv-2832-continue:step:101".into()),
                     role: ObservedExternalProviderTurnRole::Assistant,
                     text: "Old pruned continue answer.".to_string(),
                     observed_at_ms: Some(1_798_390_001_000),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("antigravity:conv-2832-continue:step:200".into()),
                     role: ObservedExternalProviderTurnRole::User,
                     text: "Continue".to_string(),
                     observed_at_ms: Some(1_798_425_000_000),
+                    user_origin: Default::default(),
                 },
                 ObservedExternalProviderTurn {
                     provider_turn_id: Some("antigravity:conv-2832-continue:step:201".into()),
                     role: ObservedExternalProviderTurnRole::Assistant,
                     text: "Active continue answer.".to_string(),
                     observed_at_ms: Some(1_798_425_001_000),
+                    user_origin: Default::default(),
                 },
             ],
         },
@@ -2495,12 +2551,14 @@ fn imported_pruned_turns_do_not_replay_and_reopen_account_move_preserves_outside
             role: ObservedExternalProviderTurnRole::User,
             text: "Pruned imported prompt.".to_string(),
             observed_at_ms: Some(1_798_300_000_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{imp_conv}:step:2")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Pruned imported answer.".to_string(),
             observed_at_ms: Some(1_798_300_005_000),
+            user_origin: Default::default(),
         },
     ];
     let imp_target = attached_external_observer_target_from_import(
@@ -2571,24 +2629,28 @@ fn imported_pruned_turns_do_not_replay_and_reopen_account_move_preserves_outside
                         role: ObservedExternalProviderTurnRole::User,
                         text: "Account 1 owned turn.".to_string(),
                         observed_at_ms: Some(1_798_420_000_000),
+                        user_origin: Default::default()
                     },
                     ObservedExternalProviderTurn {
                         provider_turn_id: Some("antigravity:conv-acct-1:step:2".into()),
                         role: ObservedExternalProviderTurnRole::Assistant,
                         text: "Account 1 owned answer.".to_string(),
                         observed_at_ms: Some(1_798_420_005_000),
+                        user_origin: Default::default()
                     },
                     ObservedExternalProviderTurn {
                         provider_turn_id: Some("antigravity:conv-acct-1:step:3".into()),
                         role: ObservedExternalProviderTurnRole::User,
                         text: "Outside turn on account 1.".to_string(),
                         observed_at_ms: Some(1_798_420_010_000),
+                        user_origin: Default::default()
                     },
                     ObservedExternalProviderTurn {
                         provider_turn_id: Some("antigravity:conv-acct-1:step:4".into()),
                         role: ObservedExternalProviderTurnRole::Assistant,
                         text: "Outside answer on account 1.".to_string(),
                         observed_at_ms: Some(1_798_420_015_000),
+                        user_origin: Default::default()
                     },
                 ],
             },
@@ -2621,24 +2683,28 @@ fn imported_pruned_turns_do_not_replay_and_reopen_account_move_preserves_outside
             role: ObservedExternalProviderTurnRole::User,
             text: acct2_handoff_clean,
             observed_at_ms: Some(1_798_425_000_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some("antigravity:conv-acct-2:step:2".into()),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Account 2 handoff answer.".to_string(),
             observed_at_ms: Some(1_798_425_005_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some("antigravity:conv-acct-2:step:3".into()),
             role: ObservedExternalProviderTurnRole::User,
             text: "Outside turn on account 2.".to_string(),
             observed_at_ms: Some(1_798_425_010_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some("antigravity:conv-acct-2:step:4".into()),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Outside answer on account 2.".to_string(),
             observed_at_ms: Some(1_798_425_015_000),
+            user_origin: Default::default(),
         },
     ];
     let target_acct2 = attached_external_observer_target_from_provider_session(
@@ -2707,12 +2773,14 @@ fn imported_pruned_turns_do_not_replay_and_reopen_account_move_preserves_outside
             role: ObservedExternalProviderTurnRole::User,
             text: "Outside turn after reopen.".to_string(),
             observed_at_ms: Some(1_798_426_000_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{imp_conv}:step:4")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Outside answer after reopen.".to_string(),
             observed_at_ms: Some(1_798_426_005_000),
+            user_origin: Default::default(),
         },
     ]);
     let imp_target_next = attached_external_observer_target_from_import(
@@ -2767,12 +2835,14 @@ fn imported_pruned_turns_do_not_replay_and_reopen_account_move_preserves_outside
             role: ObservedExternalProviderTurnRole::User,
             text: "Outside turn on account 2 after reopen.".to_string(),
             observed_at_ms: Some(1_798_426_100_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some("antigravity:conv-acct-2:step:6".into()),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Outside answer on account 2 after reopen.".to_string(),
             observed_at_ms: Some(1_798_426_105_000),
+            user_origin: Default::default(),
         },
     ]);
     let target_acct2_next = attached_external_observer_target_from_provider_session(
@@ -2867,12 +2937,14 @@ fn pruned_cached_continue_does_not_starve_new_chariox_continue_while_unpruned_pr
             role: ObservedExternalProviderTurnRole::User,
             text: "Continue".to_string(),
             observed_at_ms: Some(1_798_400_100_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv_pruned}:step:101")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "First Continue answer.".to_string(),
             observed_at_ms: Some(1_798_400_101_000),
+            user_origin: Default::default(),
         },
     ];
     let target_p1 = attached_external_observer_target_from_provider_session(
@@ -2917,12 +2989,14 @@ fn pruned_cached_continue_does_not_starve_new_chariox_continue_while_unpruned_pr
             role: ObservedExternalProviderTurnRole::User,
             text: "Continue".to_string(),
             observed_at_ms: Some(1_798_400_200_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv_pruned}:step:201")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Second Chariox Continue answer.".to_string(),
             observed_at_ms: Some(1_798_400_201_000),
+            user_origin: Default::default(),
         },
     ]);
     let target_p2 = attached_external_observer_target_from_provider_session(
@@ -2979,12 +3053,14 @@ fn pruned_cached_continue_does_not_starve_new_chariox_continue_while_unpruned_pr
             role: ObservedExternalProviderTurnRole::User,
             text: "Continue".to_string(),
             observed_at_ms: Some(1_798_400_100_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv_live}:step:101")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Owned Continue answer.".to_string(),
             observed_at_ms: Some(1_798_400_101_000),
+            user_origin: Default::default(),
         },
     ];
     let target_l1 = attached_external_observer_target_from_provider_session(
@@ -3019,12 +3095,14 @@ fn pruned_cached_continue_does_not_starve_new_chariox_continue_while_unpruned_pr
             role: ObservedExternalProviderTurnRole::User,
             text: "Hi".to_string(),
             observed_at_ms: Some(1_798_400_150_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv_live}:step:151")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Hello.".to_string(),
             observed_at_ms: Some(1_798_400_151_000),
+            user_origin: Default::default(),
         },
     ]);
     let target_l_mid = attached_external_observer_target_from_provider_session(
@@ -3057,12 +3135,14 @@ fn pruned_cached_continue_does_not_starve_new_chariox_continue_while_unpruned_pr
             role: ObservedExternalProviderTurnRole::User,
             text: "Continue".to_string(),
             observed_at_ms: Some(1_798_400_200_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv_live}:step:201")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Outside Continue answer.".to_string(),
             observed_at_ms: Some(1_798_400_201_000),
+            user_origin: Default::default(),
         },
     ]);
     let target_l2 = attached_external_observer_target_from_provider_session(
@@ -3119,12 +3199,14 @@ fn pruned_cached_continue_does_not_starve_new_chariox_continue_while_unpruned_pr
             role: ObservedExternalProviderTurnRole::User,
             text: "Continue".to_string(),
             observed_at_ms: Some(1_798_400_100_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv_many}:step:101")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Kept owned Continue answer.".to_string(),
             observed_at_ms: Some(1_798_400_101_000),
+            user_origin: Default::default(),
         },
     ];
     let target_m1 = attached_external_observer_target_from_provider_session(
@@ -3156,6 +3238,7 @@ fn pruned_cached_continue_does_not_starve_new_chariox_continue_while_unpruned_pr
             role: ObservedExternalProviderTurnRole::User,
             text: format!("Outside prompt #{idx}"),
             observed_at_ms: Some(1_798_400_200_000 + idx),
+            user_origin: Default::default(),
         });
     }
     let target_m2 = attached_external_observer_target_from_provider_session(
@@ -3187,12 +3270,14 @@ fn pruned_cached_continue_does_not_starve_new_chariox_continue_while_unpruned_pr
             role: ObservedExternalProviderTurnRole::User,
             text: "Continue".to_string(),
             observed_at_ms: Some(1_798_401_000_000),
+            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             provider_turn_id: Some(format!("antigravity:{conv_many}:step:2001")),
             role: ObservedExternalProviderTurnRole::Assistant,
             text: "Outside Continue after 500 prompts.".to_string(),
             observed_at_ms: Some(1_798_401_001_000),
+            user_origin: Default::default(),
         },
     ]);
     let target_m3 = attached_external_observer_target_from_provider_session(
@@ -3219,4 +3304,329 @@ fn pruned_cached_continue_does_not_starve_new_chariox_continue_while_unpruned_pr
         2,
         "500 newer outside prompts must not evict the kept Chariox prompt from the bounded query"
     );
+}
+
+#[test]
+fn row2971_stop_with_two_background_tasks_then_next_prompt_keeps_task_notifications_out_of_live_reloaded_and_searchable_history(
+) {
+    use crate::app::read_external_provider_observed_turns_for_profile;
+    use crate::history::public_history::PublicHistoryDocument;
+    use crate::history::{HistoryEventKind, SessionHistoryEntryKind};
+
+    let claude_root = crate::test_temp_dir::TestTempDir::new("claude-row2971-transcript");
+    let transcript_dir = claude_root.path().join("projects").join("-worktree-2971");
+    std::fs::create_dir_all(&transcript_dir).expect("transcript dir creates");
+    let transcript_path = transcript_dir.join("thread-2971.jsonl");
+    let config = DaemonConfig::for_tests();
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("app should boot");
+    // Index appended turns into the searchable public_history FTS store as they arrive.
+    app.operational_history_store()
+        .set_public_history_projector(Arc::new(|event| {
+            if !matches!(
+                event.kind,
+                HistoryEventKind::UserPrompt | HistoryEventKind::ProviderOutput
+            ) {
+                return None;
+            }
+            Some(PublicHistoryDocument {
+                event_ref: event.event_id.clone(),
+                sequence: event.sequence,
+                timestamp_ms: event.timestamp_ms,
+                owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                session_id: event.session_id.clone()?,
+                agent_id: event.agent_id.clone()?,
+                kind: event.kind,
+                turn_id: event.turn_id.clone(),
+                text: event.content.clone()?,
+                truncated: false,
+            })
+        }));
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("workspace-2971", "worktree-2971"))
+        .expect("session should create");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-2971",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let import = ExternalProviderImportMetadata::observed_history(
+        "claude:thread-2971".to_string(),
+        "claude".to_string(),
+        "thread-2971".to_string(),
+    );
+    persist_external_import_metadata(&mut app, session.id(), agent.id(), import.clone())
+        .expect("metadata should persist");
+
+    // 1. Turn 1 starts two background agents, then the person hits Stop (active prompt ends).
+    let first_prompt_text = "Start two background agents and check both.";
+    let first_prompt = PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        agent.id(),
+        first_prompt_text,
+        PromptStatus::Queued,
+    );
+    app.prompt_owner_submit_prepared_prompt(session.id(), first_prompt.clone(), false)
+        .expect("first prompt starts");
+    app.append_user_prompt_history(
+        session.id(),
+        attachment.id(),
+        agent.id(),
+        first_prompt_text,
+        &[],
+    );
+    // Stop cancels the active prompt while Claude's two background tasks report in the JSONL.
+    let _ = app
+        .prompt_owner_cancel_active_prompt_only(session.id(), agent.id())
+        .expect("stop clears active prompt");
+
+    let bg1_text = "<task-notification>\n<task-id>bg-stop-1</task-id>\n<tool-use-id>toolu_bg1</tool-use-id>\n<status>killed</status>\n<summary>Background agent 1 stopped</summary>\n</task-notification>";
+    let bg2_text = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>\n<task-id>bg-stop-2</task-id>\n<tool-use-id>toolu_bg2</tool-use-id>\n<status>completed</status>\n<summary>Background agent 2 finished</summary>\n</task-notification>";
+    let mut jsonl_records = vec![
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u-turn-1",
+            "sessionId": "thread-2971",
+            "timestamp": "2026-11-15T03:14:26.791Z",
+            "message": {"role": "user", "content": first_prompt_text},
+            "promptSource": "sdk",
+            "turnOrigin": "sdk",
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a-turn-1",
+            "sessionId": "thread-2971",
+            "timestamp": "2026-11-15T03:14:29.955Z",
+            "message": {"id": "msg_1", "role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "LAUNCHED"}]},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u-bg-notif-1",
+            "sessionId": "thread-2971",
+            "timestamp": "2026-11-15T03:14:35.068Z",
+            "message": {"role": "user", "content": bg1_text},
+            "origin": {"kind": "task-notification", "producer": "session-task", "runId": "r1"},
+            "promptSource": "system",
+            "turnOrigin": "task_notification",
+            "queueSkipAttachments": true,
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u-bg-notif-2",
+            "sessionId": "thread-2971",
+            "timestamp": "2026-11-15T03:14:36.068Z",
+            "message": {"role": "user", "content": bg2_text},
+            "origin": {"kind": "task-notification", "producer": "session-task", "runId": "r2"},
+            "promptSource": "system",
+            "turnOrigin": "task_notification",
+            "queueSkipAttachments": true,
+        }),
+    ];
+
+    let parse_all = |records: &[serde_json::Value]| {
+        let body = records
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&transcript_path, body).expect("transcript writes");
+        read_external_provider_observed_turns_for_profile(
+            "claude",
+            "thread-2971",
+            &[claude_root.path().to_path_buf()],
+        )
+    };
+
+    // Observe while stopped (active_prompt is None): neither task-notification may become a UserPrompt.
+    append_observed_external_turns_for_attached_target(
+        &mut app,
+        AttachedExternalObserverRead {
+            target: attached_external_observer_target_from_import(
+                session.id().to_string(),
+                agent.id().to_string(),
+                None,
+                import.clone(),
+            ),
+            turns: parse_all(&jsonl_records),
+        },
+    )
+    .expect("post-stop observation succeeds");
+
+    // 2. Person sends the next prompt; inside this running turn, another task-notification
+    //    (including an unmarked `[SYSTEM NOTIFICATION - NOT USER INPUT]` one) also lands.
+    let next_prompt_text = "Now summarize what is left.";
+    let next_prompt = PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        agent.id(),
+        next_prompt_text,
+        PromptStatus::Queued,
+    );
+    app.prompt_owner_submit_prepared_prompt(session.id(), next_prompt, false)
+        .expect("next prompt starts");
+    app.append_user_prompt_history(
+        session.id(),
+        attachment.id(),
+        agent.id(),
+        next_prompt_text,
+        &[],
+    );
+    jsonl_records.push(serde_json::json!({
+        "type": "user",
+        "uuid": "u-turn-2",
+        "sessionId": "thread-2971",
+        "timestamp": "2026-11-15T03:14:40.000Z",
+        "message": {"role": "user", "content": next_prompt_text},
+        "promptSource": "sdk",
+        "turnOrigin": "sdk",
+    }));
+    jsonl_records.push(serde_json::json!({
+        "type": "user",
+        "uuid": "u-bg-in-turn-prefixed",
+        "sessionId": "thread-2971",
+        "timestamp": "2026-11-15T03:14:41.000Z",
+        "message": {"role": "user", "content": "[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification><task-id>bg-inturn-3</task-id><status>completed</status></task-notification>"},
+    }));
+    jsonl_records.push(serde_json::json!({
+        "type": "assistant",
+        "uuid": "a-turn-2",
+        "sessionId": "thread-2971",
+        "timestamp": "2026-11-15T03:14:42.000Z",
+        "message": {"id": "msg_2", "role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Only step 3 remains."}]},
+    }));
+
+    // 3. A person who literally types `<task-notification>` themselves (explicit human origin)
+    //    keeps their own bubble even while a Chariox prompt is active.
+    let human_typed_markup = "<task-notification><task-id>person-literal-42</task-id><status>completed</status></task-notification>";
+    jsonl_records.push(serde_json::json!({
+        "type": "user",
+        "uuid": "u-human-literal",
+        "sessionId": "thread-2971",
+        "timestamp": "2026-11-15T03:14:45.000Z",
+        "message": {"role": "user", "content": human_typed_markup},
+        "origin": {"kind": "human"},
+        "promptSource": "typed",
+        "turnOrigin": "human",
+    }));
+
+    let current_import = app
+        .agents
+        .get_agent(agent.id())
+        .unwrap()
+        .external_provider_import()
+        .cloned()
+        .unwrap();
+    append_observed_external_turns_for_attached_target(
+        &mut app,
+        AttachedExternalObserverRead {
+            target: attached_external_observer_target_from_import(
+                session.id().to_string(),
+                agent.id().to_string(),
+                None,
+                current_import,
+            ),
+            turns: parse_all(&jsonl_records),
+        },
+    )
+    .expect("running-turn observation succeeds");
+
+    let assert_user_bubbles = |entries: &[SessionHistoryEntry], phase: &str| {
+        let user_texts: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.kind == SessionHistoryEntryKind::UserPrompt)
+            .map(|entry| entry.text.trim())
+            .collect();
+        assert_eq!(
+            user_texts,
+            vec![first_prompt_text, next_prompt_text, human_typed_markup],
+            "{phase}: only the person's own prompts (including literally typed markup) may appear as UserPrompt bubbles"
+        );
+        for forbidden in ["bg-stop-1", "bg-stop-2", "bg-inturn-3"] {
+            assert!(
+                user_texts.iter().all(|text| !text.contains(forbidden)),
+                "{phase}: provider notification {forbidden} leaked into UserPrompt bubbles: {user_texts:?}"
+            );
+        }
+    };
+
+    // Live view check.
+    let live_entries = app
+        .load_session_history_entries(&session, Some(agent.id()))
+        .expect("live history loads");
+    assert_user_bubbles(&live_entries, "live");
+
+    // Agent-searchable history check (public_history FTS index over operational_history_store).
+    let store = app.operational_history_store().clone();
+    {
+        let _guard = store.lock_public_history().expect("public history lock");
+        for forbidden in ["bg-stop-1", "bg-stop-2", "bg-inturn-3"] {
+            let hits = store
+                .search_public_history_locked(
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                    session.id(),
+                    Some(agent.id()),
+                    forbidden,
+                    20,
+                    None,
+                )
+                .expect("searchable history query succeeds");
+            assert!(
+                hits.hits.is_empty(),
+                "provider notification {forbidden} must not appear in agent-searchable history"
+            );
+        }
+        let person_hits = store
+            .search_public_history_locked(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                session.id(),
+                Some(agent.id()),
+                "person-literal-42",
+                20,
+                None,
+            )
+            .expect("searchable history query for person prompt succeeds");
+        assert_eq!(
+            person_hits.hits.len(),
+            1,
+            "person-typed <task-notification> must stay searchable in agent history"
+        );
+    }
+
+    // After reload check: reopen DaemonApp on the same persisted state and re-observe transcript.
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    drop(store);
+    drop(app);
+    let mut reloaded = DaemonApp::bootstrap(config).expect("reloaded app boots");
+    let reloaded_session = reloaded
+        .session_state_store()
+        .get_session(&session_id)
+        .expect("session survives reload");
+    let reloaded_import = reloaded
+        .agents
+        .get_agent(&agent_id)
+        .unwrap()
+        .external_provider_import()
+        .cloned()
+        .unwrap();
+    append_observed_external_turns_for_attached_target(
+        &mut reloaded,
+        AttachedExternalObserverRead {
+            target: attached_external_observer_target_from_import(
+                session_id.clone(),
+                agent_id.clone(),
+                None,
+                reloaded_import,
+            ),
+            turns: parse_all(&jsonl_records),
+        },
+    )
+    .expect("post-reload observation succeeds");
+    let reloaded_entries = reloaded
+        .load_session_history_entries(&reloaded_session, Some(&agent_id))
+        .expect("reloaded history loads");
+    assert_user_bubbles(&reloaded_entries, "after reload");
 }

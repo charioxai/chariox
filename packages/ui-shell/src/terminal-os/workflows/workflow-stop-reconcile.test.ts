@@ -4,9 +4,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { KernelLink } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowRunSummary } from "@chariox/kernel-transport/runtime-types"
-import { WorkflowSessionStore } from "../../terminal/workflow-session-store.js"
-import { startWorkflowSession } from "./workflow-session.js"
-import { resolveActiveWorkflowRun } from "../../react/workflows/workflow-model.js"
+import { resolveActiveWorkflowRun, WorkflowSessionStore } from "@chariox/terminal-domain/workflows"
+import { startWorkflowSession } from "../data/workflow-session.js"
 
 function makeRun(id: string, status: string): RuntimeWorkflowRunSummary {
   return {

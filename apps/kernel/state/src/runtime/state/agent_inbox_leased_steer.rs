@@ -3,8 +3,14 @@
 
 //! MP-08 / MP-10 / MP-11 A10: an urgent inbox event steers a busy leased
 //! agent's running worker turn, as it steers a local agent's provider turn.
+use super::agent_inbox_delivery::InboxDeliveryOutcome;
 use super::*;
-use crate::durable_state::agent_lifecycle::{Operation, Outcome};
+use crate::durable_state::agent_lifecycle::{AttemptOutcome, Operation, Outcome};
+
+pub(super) enum LeasedSteerOutcome {
+    Finished(InboxDeliveryOutcome),
+    RetryFront,
+}
 
 impl KernelRuntimeState {
     /// Steers `prompt` into `active`, the leased agent's running home turn.
@@ -12,7 +18,7 @@ impl KernelRuntimeState {
     /// inbox for the agent's next turn; an unknown outcome stays uncertain until
     /// the worker's exact receipt settles it, so the event is never run twice.
     #[allow(clippy::too_many_arguments)]
-    pub async fn steer_leased_inbox_event(
+    pub(super) async fn steer_leased_inbox_event(
         &self,
         room: &str,
         agent: &str,
@@ -22,7 +28,7 @@ impl KernelRuntimeState {
         prompt: crate::session::PromptQueueItem,
         work: Option<String>,
         shown: &[u64],
-    ) -> Result<(), DaemonError> {
+    ) -> Result<LeasedSteerOutcome, DaemonError> {
         let binding = self
             .owned
             .agent_store
@@ -48,14 +54,19 @@ impl KernelRuntimeState {
                     sequence,
                     now: crate::session::unix_epoch_ms(),
                 })?;
-            return Ok(());
+            return Ok(LeasedSteerOutcome::Finished(InboxDeliveryOutcome::Settled));
         };
         let target = Some(active.id().to_string());
         let waiting = self.owned.waiting_tasks(room, agent);
-        let Outcome::Event(attempt) =
+        #[cfg(any(test, feature = "test-support"))]
+        self.in_flight_inbox_deliveries
+            .pause_before_attempt(sequence)
+            .await;
+        let flight = self.inbox_delivery_flights.enter(std::iter::once(sequence));
+        let Outcome::Attempt(attempt_outcome) =
             self.owned
                 .durable_state_store
-                .agent_lifecycle(Operation::Attempt {
+                .agent_lifecycle(Operation::TryAttempt {
                     room: room.into(),
                     agent: agent.into(),
                     sequence,
@@ -69,8 +80,33 @@ impl KernelRuntimeState {
         else {
             unreachable!()
         };
+        let attempt = match attempt_outcome {
+            AttemptOutcome::Admitted(attempt) => attempt,
+            AttemptOutcome::AlreadyAdmitted(current) => {
+                drop(flight);
+                let outcome = self
+                    .finish_contended_delivery(current.sequence, &current.state)
+                    .await?;
+                return Ok(LeasedSteerOutcome::Finished(outcome));
+            }
+            AttemptOutcome::EarlierMustSettle { in_flight: true } => {
+                drop(flight);
+                self.schedule_agent_lifecycle_sweep();
+                return Ok(LeasedSteerOutcome::Finished(
+                    InboxDeliveryOutcome::HandedOff,
+                ));
+            }
+            AttemptOutcome::EarlierMustSettle { in_flight: false } => {
+                drop(flight);
+                return Ok(LeasedSteerOutcome::RetryFront);
+            }
+            AttemptOutcome::ContinuationPending => {
+                drop(flight);
+                return Ok(LeasedSteerOutcome::Finished(InboxDeliveryOutcome::Settled));
+            }
+        };
         if attempt.state == "blocked" {
-            return Ok(());
+            return Ok(LeasedSteerOutcome::Finished(InboxDeliveryOutcome::Settled));
         }
         self.owned.record_woken_waits(&waiting, &attempt);
         self.mark_prompt_events_shown(room, agent, shown)?;
@@ -130,7 +166,12 @@ impl KernelRuntimeState {
                 prompt.id().to_string(),
             );
         }
-        Ok(())
+        drop(flight);
+        Ok(LeasedSteerOutcome::Finished(if receipt == "uncertain" {
+            InboxDeliveryOutcome::HandedOff
+        } else {
+            InboxDeliveryOutcome::Settled
+        }))
     }
 
     /// Asks the worker for the exact receipt of an uncertain steer until it

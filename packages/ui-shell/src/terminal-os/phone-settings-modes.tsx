@@ -6,6 +6,7 @@ import { IconMoon, IconPlane } from "@tabler/icons-react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { useAction } from "./data/use-action.js"
 import { usePhoneControls } from "./data/use-phone-status.js"
+import "./press-styles.js"
 
 export const phoneModes = [
   { id: "airplane", label: "Airplane mode", Icon: IconPlane, description: "Turns off mobile service, Wi-Fi and Bluetooth." },

@@ -6,6 +6,7 @@ import { timingSafeEqual } from "node:crypto"
 import { readFile, readdir } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { gunzipSync } from "node:zlib"
 import type { ServerResponse } from "node:http"
 import { AgentTriggerClient } from "./agent-trigger-client.js"
 import { installRawBodyParsers } from "./publication-raw-body-parsers.js"
@@ -25,14 +26,10 @@ export function loopbackHost(value: string): string {
 const PAGE_READ_MS = 250
 const visitorOf = (request: FastifyRequest) => visitorOfCookies(request.headers.cookie)
 
-export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "triggerId" | "ingress" | "open" | "options" | "subscribe" | "invoke" | "reply" | "resend" | "conversation" | "picture" | "onChange" | "close">, host: string, options: { base?: string; localOriginGuard?: boolean; csrfToken?: string } = {}) {
-  loopbackHost(host)
-  const ingress = await client.ingress()
-  const base = options.base ?? `/${ingress}/`
-  const app = Fastify({ bodyLimit: 65_536, logger: false })
-  installRawBodyParsers(app)
+const EMBEDDED_ASSETS_GLOBAL = "__charioxEmbeddedAgentTriggerAssetsGzBase64"
+
+async function loadAgentTriggerAssets(assetRoot: string): Promise<Map<string, Buffer>> {
   const assets = new Map<string, Buffer>()
-  const assetRoot = join(dirname(fileURLToPath(import.meta.url)), "agent-trigger-assets")
   async function readAssets(path: string, prefix = "") {
     for (const file of await readdir(path, { withFileTypes: true })) {
       const name = prefix + file.name
@@ -40,7 +37,31 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
       else assets.set(name, await readFile(join(path, file.name)))
     }
   }
-  await readAssets(assetRoot)
+  try {
+    await readAssets(assetRoot)
+    return assets
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined
+    const holder = globalThis as Record<string, unknown>
+    const embedded = holder[EMBEDDED_ASSETS_GLOBAL]
+    if (code !== "ENOENT" || typeof embedded !== "string" || !embedded) throw error
+    const parsed = JSON.parse(gunzipSync(Buffer.from(embedded, "base64")).toString("utf8")) as Record<string, string>
+    for (const [name, content] of Object.entries(parsed)) {
+      assets.set(name, Buffer.from(content, "base64"))
+    }
+    delete holder[EMBEDDED_ASSETS_GLOBAL]
+    return assets
+  }
+}
+
+export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "triggerId" | "ingress" | "open" | "options" | "subscribe" | "invoke" | "reply" | "resend" | "conversation" | "picture" | "onChange" | "close">, host: string, options: { base?: string; localOriginGuard?: boolean; csrfToken?: string } = {}) {
+  loopbackHost(host)
+  const ingress = await client.ingress()
+  const base = options.base ?? `/${ingress}/`
+  const app = Fastify({ bodyLimit: 65_536, logger: false })
+  installRawBodyParsers(app)
+  const assetRoot = join(dirname(fileURLToPath(import.meta.url)), "agent-trigger-assets")
+  const assets = await loadAgentTriggerAssets(assetRoot)
   // Every page gets a read of its own: the kernel gives it that visitor's requests and answers, and only a changed page is sent.
   type Viewer = { response: ServerResponse; visitor: string | undefined; sent: string; working: boolean; blocked: boolean; pending: boolean; reading: boolean; timer?: ReturnType<typeof setTimeout> }
   const viewers = new Set<Viewer>()

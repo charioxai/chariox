@@ -7,19 +7,17 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { closeWindow, decodeShellState, encodeShellState, shownRoomTab, switchDesk, type ShellState, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 import { applyWindowPopoutAction, isWindowPopoutAction, type WindowPopoutAction } from "./window-popout-actions.js"
 import { applyRequests, isPopoutRequest, isPoppedOutFrame, markPoppedOut, poppedOutWindows, queueRequest, queuedRequests, reclaimWindow, storeReported, withoutPopoutMark, type PopoutRequest } from "./popout-queue.js"
+import { popoutSourceId, windowPopoutTarget, type WindowPopoutTarget } from "./window-popout-target.js"
+export { windowPopoutTarget } from "./window-popout-target.js"
 import { reportUiError } from "./ui-error.js"
 import type { ShellSession } from "./use-shell-state.js"
 
+export type InitialPopoutHandle = { readonly deskId: string; readonly frameId: string; readonly popup: Window; readonly source: string; readonly storageUnavailable: boolean }
+
 type Ready = Extract<ShellSession, { status: "ready" }>
-type Target = { readonly source: string; readonly deskId: string; readonly frameId: string }
+type Target = WindowPopoutTarget
 /** `ids` on an update: the requests the window it carries already shows, so the opener stores both in one change. */
 type Message = { readonly kind: "request" | "state" | "update" | "return" | "action" | "report" | "deliver" | "probe" | "reclaimed"; readonly deskId: string; readonly frameId: string; readonly state?: string; readonly action?: WindowPopoutAction; readonly content?: unknown; readonly requests?: readonly PopoutRequest[]; readonly ids?: readonly string[] }
-
-export function windowPopoutTarget(href: string): Target | null {
-  const query = new URL(href).searchParams
-  const source = query.get("source"), deskId = query.get("desk"), frameId = query.get("popout")
-  return source && deskId && frameId ? { source, deskId, frameId } : null
-}
 
 /** The one window a pop-out shows, as the opener hands it over: with its mark and queue, which the pop-out reads and drops. */
 function isolatedWindow(state: ShellState, deskId: string, frameId: string): ShellState | null {
@@ -51,31 +49,46 @@ const deskOf = (state: ShellState, frameId: string) => state.desks.find(desk => 
 const frameIn = (state: ShellState, deskId: string, frameId: string) => state.desks.find(desk => desk.id === deskId)?.windows.find(frame => frame.id === frameId)
 const emptyIds: readonly string[] = []
 
-export function useWindowPopouts(session: ShellSession, href: string, content?: WindowPopoutContent) {
+export function useWindowPopouts(session: ShellSession, href: string, content?: WindowPopoutContent, initialPopups?: readonly InitialPopoutHandle[]) {
   const view = document.defaultView!
   const target = useMemo(() => windowPopoutTarget(href), [href])
   const principal = session.status === "ready" ? session.principal : null
-  const storageUnavailable = useRef(false)
+  const firstInitial = initialPopups?.[0]
+  const storageUnavailable = useRef(firstInitial?.storageUnavailable ?? false)
   const source = useMemo(() => {
     if (target) return target.source
     if (!principal) return null
-    const key = `chariox-window-popout:${encodeURIComponent(principal)}`
-    try {
-      const saved = view.sessionStorage.getItem(key)
-      if (saved) return saved
-      const next = crypto.randomUUID()
-      view.sessionStorage.setItem(key, next)
-      return next
-    } catch {
-      storageUnavailable.current = true
-      return crypto.randomUUID()
+    if (firstInitial?.source) {
+      storageUnavailable.current = firstInitial.storageUnavailable
+      return firstInitial.source
     }
-  }, [principal, target, view])
+    const resolved = popoutSourceId(view, principal)
+    storageUnavailable.current = resolved.storageUnavailable
+    return resolved.source
+  }, [principal, target, view, firstInitial?.source, firstInitial?.storageUnavailable])
   const current = useRef<{ session: Ready | null; content?: WindowPopoutContent }>({ session: null })
   current.current = { session: session.status === "ready" ? session : null, content }
   const channel = useRef<BroadcastChannel | null>(null)
   // The opener's live handles to its pop-outs; a popped-out window without one (after the opener reloaded) waits `popoutReattachMs` for it.
   const owned = useRef(new Map<string, { deskId: string; popup: Window }>())
+  const drainedInitial = useRef(new WeakSet<InitialPopoutHandle>())
+  useEffect(() => {
+    if (!initialPopups || initialPopups.length === 0 || target) return
+    let reportedStorage = false
+    for (const handle of initialPopups) {
+      if (drainedInitial.current.has(handle)) continue
+      drainedInitial.current.add(handle)
+      if (handle.popup.closed) continue
+      if (!owned.current.has(handle.frameId)) {
+        owned.current.set(handle.frameId, { deskId: handle.deskId, popup: handle.popup })
+      }
+      if (handle.storageUnavailable && !reportedStorage) {
+        reportedStorage = true
+        reportUiError("popout.storage", "Browser tab storage is unavailable")
+      }
+      current.current.session?.change(state => markPoppedOut(state, handle.deskId, handle.frameId))
+    }
+  }, [initialPopups, target])
   // When this tab's pop-out channel opened with a ready session (not when the hook first rendered, which can be long before).
   const startedAt = useRef(Date.now())
   // Windows taken back because their pop-out did not reattach after the opener started: a pop-out showing up later for one is closed.

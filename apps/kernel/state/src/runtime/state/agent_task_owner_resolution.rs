@@ -239,13 +239,16 @@ impl KernelRuntimeState {
 
     /// The person and the agent read why the answer did not take, and the kernel log keeps it.
     fn record_agent_task_owner_failure(&self, task: &AgentTaskExecution, error: &DaemonError) {
-        let error = crate::secret_redaction::redact_secrets(&error.to_string()).into_owned();
+        let logged_error = crate::secret_redaction::redact_secrets(&error.to_string()).into_owned();
+        let person_error =
+            crate::secret_redaction::redact_secrets(&crate::error::person_error_message(error))
+                .into_owned();
         crate::logging::warn_with_fields(
             "runtime.task_owner_action",
             "task owner action failed",
             serde_json::json!({
                 "session_id": task.room_id, "agent_id": task.agent_id, "task_id": task.task_id,
-                "blocked_revision": task.blocked_revision, "error": error,
+                "blocked_revision": task.blocked_revision, "error": logged_error,
             }),
         );
         self.owned.record_error_notice_for_agent(
@@ -255,7 +258,9 @@ impl KernelRuntimeState {
             self.owned
                 .attachment_store
                 .list_session_attachment_ids(&task.room_id),
-            format!("Could not apply your choice: {error}. Check the latest card and try again."),
+            format!(
+                "Could not apply your choice: {person_error}. Check the latest card and try again."
+            ),
         );
         self.owned
             .terminal_stream

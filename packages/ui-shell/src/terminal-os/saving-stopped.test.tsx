@@ -165,7 +165,7 @@ test("row 2135 without a newer Chariox, Software Update of a machine that can no
   const root = createRoot(host)
   t.after(async () => { await act(async () => root.unmount()); host.remove() })
   const words = async (notSaving: readonly string[], reported = true, lines: readonly unknown[] = []) => {
-    const updates = { view: { lines: lines as never, machines: [], count: lines.length }, reported, ownMachinesCount: 1, machineIdForKernel: () => "m1", reportedForMachine: () => reported, countForKernel: () => 0, outcomes: new Map(), check: () => {}, apply: () => {}, skip: () => {} } satisfies ComponentUpdates
+    const updates = { view: { lines: lines as never, machines: [], count: lines.length }, reported, ownMachinesCount: 1, machineIdForKernel: () => "m1", reportedForMachine: () => reported, pendingForMachine: () => false, countForKernel: () => 0, outcomes: new Map(), check: () => {}, apply: () => {}, skip: () => {} } satisfies ComponentUpdates
     await act(async () => root.render(<SelectedMachineContext.Provider value={{ kernel: kernel as never, select: () => {} }}><NotSavingContext.Provider value={new Set(notSaving)}><SoftwareUpdate updates={updates} /></NotSavingContext.Provider></SelectedMachineContext.Provider>))
     return host.querySelector("[data-update-empty]")?.textContent
   }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { kernelResourcesSentinel, type KernelLink } from "../platform/kernel-link.js"
 import { retryDelayAfter, withRetryJitter } from "@chariox/kernel-transport/retry-delays"
+import { pageVisible } from "./concurrency.js"
 import { parseStat, statRequest } from "./requests.js"
 
 /** A link that is still connecting, ready or winning its own connection back; any other state is final for that link. */
@@ -18,6 +19,16 @@ const watchLimit = 64
 
 /** How long a set of paths beyond the limit keeps its place, before the next paths of the queue take it. */
 const rotationMs = 5_000
+
+/** How long rapid changes after a reading are gathered into one complete reading. */
+const defaultGatherMs = 500
+
+export interface FileChangesOptions {
+  /** Whether the page is visible; hidden pages bypass gathering so throttled timers never stall reads. */
+  readonly visible?: () => boolean
+  /** Minimum interval between gathered readings (default 500 ms). */
+  readonly gatherMs?: number
+}
 
 /** The folder that holds `path`, or null at the root. */
 const parentOf = (path: string): string | null => {
@@ -51,11 +62,99 @@ export class FileChanges {
   private nativeWatchErrorLogged = false
   private closed = false
   private retry: ReturnType<typeof setTimeout> | undefined
+  private readonly visible: () => boolean
+  private readonly gatherMs: number
+  private lastReadAt: number | null = null
+  private gatherTimer: ReturnType<typeof setTimeout> | undefined
+  private ownActionsInFlight = 0
+  private ownActionUntil = -Infinity
+  private readonly stopVisibility: () => void
   private link: KernelLink
   private stopEvents: () => void
-  constructor(private readonly open: () => KernelLink) {
+  constructor(private readonly open: () => KernelLink, options: FileChangesOptions = {}) {
+    this.visible = options.visible ?? pageVisible
+    this.gatherMs = options.gatherMs ?? defaultGatherMs
+    const page = (globalThis as { document?: { addEventListener?: (type: string, cb: () => void) => void; removeEventListener?: (type: string, cb: () => void) => void } }).document
+    if (!options.visible && page?.addEventListener && page?.removeEventListener) {
+      const onVisibility = (): void => {
+        if (this.closed) return
+        if (!this.visible()) {
+          const pending = this.gatherTimer !== undefined
+          this.clearGather()
+          this.lastReadAt = null
+          if (pending && this.paths.size > 0) this.notifyAll()
+        }
+      }
+      page.addEventListener("visibilitychange", onVisibility)
+      this.stopVisibility = () => page.removeEventListener?.("visibilitychange", onVisibility)
+    } else {
+      this.stopVisibility = () => {}
+    }
     this.link = open()
     this.stopEvents = this.listen(this.link)
+  }
+
+  /** Marks an action started by the person in Files: while it runs and for 0.5 s after its answer,
+   *  watch events read at once as on main, and any gathering pending when the answer arrives flushes right then. */
+  beginOwnChange(): () => void {
+    this.ownActionsInFlight += 1
+    let ended = false
+    return () => {
+      if (ended) return
+      ended = true
+      this.ownActionsInFlight = Math.max(0, this.ownActionsInFlight - 1)
+      if (this.closed) return
+      this.ownActionUntil = Math.max(this.ownActionUntil, Date.now() + this.gatherMs)
+      if (this.gatherTimer !== undefined) this.flushGathered()
+    }
+  }
+
+  /** Flushes a pending gathered reading now, doing nothing when no gathering is pending. */
+  flushPending(): void {
+    if (!this.closed && this.gatherTimer !== undefined) this.flushGathered()
+  }
+
+  private clearGather(): void {
+    clearTimeout(this.gatherTimer)
+    this.gatherTimer = undefined
+  }
+
+  private notifyAll(): void {
+    for (const callbacks of this.paths.values()) for (const changed of [...callbacks]) changed()
+  }
+
+  private flushGathered(): void {
+    this.clearGather()
+    if (this.closed || this.paths.size === 0) return
+    this.lastReadAt = this.visible() ? Date.now() : null
+    this.notifyAll()
+  }
+
+  private deliverChange(isInitial: boolean, hasError: boolean): void {
+    if (this.paths.size === 0) return
+    if (isInitial || hasError || !this.visible()) {
+      this.clearGather()
+      this.lastReadAt = null
+      this.notifyAll()
+      return
+    }
+    const now = Date.now()
+    if (this.ownActionsInFlight > 0 || now < this.ownActionUntil) {
+      this.clearGather()
+      this.lastReadAt = now
+      this.notifyAll()
+      return
+    }
+    const elapsed = this.lastReadAt === null ? Infinity : now - this.lastReadAt
+    if (elapsed < 0 || elapsed >= this.gatherMs || this.gatherMs <= 0) {
+      this.clearGather()
+      this.lastReadAt = now
+      this.notifyAll()
+      return
+    }
+    if (this.gatherTimer === undefined) {
+      this.gatherTimer = setTimeout(() => { this.flushGathered() }, this.gatherMs - elapsed)
+    }
   }
 
   private scheduleRetry(): void {
@@ -66,28 +165,31 @@ export class FileChanges {
   private listen(link: KernelLink): () => void {
     return link.onEvent(event => {
       // A new binding of the feed's subscription starts with no watch set: it is sent again.
-      if (event.event === "transport_resumed" && (event as { readonly session_id?: unknown }).session_id === kernelResourcesSentinel) { this.send(); return }
+      if (event.event === "transport_resumed" && (event as { readonly session_id?: unknown }).session_id === kernelResourcesSentinel) { this.lastReadAt = null; this.send(); return }
       // The machine ended the feed subscription after reconnect; reopen it with the watch set after a pause.
       if (event.event === "transport_subscription_dropped" && (event as { readonly session_id?: unknown }).session_id === kernelResourcesSentinel) {
+        this.lastReadAt = null
         if (this.paths.size > 0) this.scheduleRetry()
         return
       }
       const change = event as unknown as { event: string; resource?: string; revision?: string; body?: { snapshot?: { data?: { error?: string | null } } } }
       if (change.event !== "kernel_resource_changed" || change.resource !== "file_changes") return
-      if (change.body?.snapshot?.data?.error) {
+      const hasError = Boolean(change.body?.snapshot?.data?.error)
+      if (hasError) {
         if (!this.nativeWatchErrorLogged) {
           this.nativeWatchErrorLogged = true
-          console.warn("Files native watch ended", change.body.snapshot.data.error)
+          console.warn("Files native watch ended", change.body?.snapshot?.data?.error)
         }
         this.scheduleRetry()
       } else {
         this.nativeWatchErrorLogged = false
         this.failures = 0
       }
-      for (const callbacks of this.paths.values()) for (const changed of [...callbacks]) changed()
+      const isInitial = change.revision?.endsWith(":0") === true
+      this.deliverChange(isInitial, hasError)
       if (!this.substituted.size) return
       // The initial event of a registration (sequence 0) reports no change: the registration itself looked for what came back before its watch.
-      if (change.revision?.endsWith(":0")) return
+      if (isInitial) return
       this.changed()
     })
   }
@@ -95,6 +197,7 @@ export class FileChanges {
   /** Called when the pause after a failed registration is over: a link that cannot recover is replaced, so the attempt has a connection to use. */
   private replaceLostLink(): void {
     if (recoverable(this.link)) return
+    this.lastReadAt = null
     this.stopEvents()
     void this.link.close()
     this.link = this.open()
@@ -117,12 +220,22 @@ export class FileChanges {
     if (isNewPath) this.changed()
     return () => {
       callbacks.delete(changed)
-      if (!callbacks.size && this.paths.get(path) === callbacks) { this.paths.delete(path); this.waiting.delete(path); this.substituted.delete(path); this.changed() }
+      if (!callbacks.size && this.paths.get(path) === callbacks) {
+        this.paths.delete(path)
+        this.waiting.delete(path)
+        this.substituted.delete(path)
+        if (this.paths.size === 0) {
+          this.clearGather()
+          this.lastReadAt = null
+        }
+        this.changed()
+      }
     }
   }
 
   /** The kernel dropped the watch set: it goes out again at once, and its first event has every window read what changed meanwhile. */
   renew(): void {
+    this.lastReadAt = null
     if (!this.closed && this.paths.size) this.send()
   }
 
@@ -234,7 +347,9 @@ export class FileChanges {
     this.closed = true
     clearTimeout(this.retry)
     clearTimeout(this.rotation)
+    this.clearGather()
     this.stopRevalidating()
+    this.stopVisibility()
     this.stopEvents()
     this.paths.clear()
     void this.link.close()

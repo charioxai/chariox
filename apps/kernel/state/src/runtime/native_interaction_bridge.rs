@@ -128,6 +128,7 @@ impl RuntimeStateNativeInteractionBridge {
                 reply: None,
                 withdrawn: false,
                 files: Vec::new(),
+                site_login: false,
             });
         };
         let session_id = session_id.to_string();
@@ -198,6 +199,7 @@ pub fn shutdown_resolution() -> ProviderNativeInteractionResolution {
         reply: None,
         withdrawn: true,
         files: Vec::new(),
+        site_login: false,
     }
 }
 
@@ -305,6 +307,7 @@ pub fn timed_out_resolution() -> ProviderNativeInteractionResolution {
         reply: None,
         withdrawn: false,
         files: Vec::new(),
+        site_login: false,
     }
 }
 
@@ -363,6 +366,7 @@ pub async fn request_provider_native_interaction(
             reply: None,
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         });
     };
     tokio::select! {
@@ -497,6 +501,7 @@ pub async fn forward_relay_native_interaction(
             reply: None,
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         });
     }
     // Refuse an invalid wire type before creating even a forwarded-decision receipt.
@@ -527,6 +532,7 @@ pub async fn forward_relay_native_interaction(
                 reply: None,
                 withdrawn: false,
                 files: Vec::new(),
+                site_login: false,
             })
         }
     };
@@ -775,6 +781,7 @@ pub async fn request_runtime_interaction_holding(
                 reply: None,
                 withdrawn: false,
                 files: Vec::new(),
+                site_login: false,
             });
         }
         let receiver = if let Some(request) = codex_approval {
@@ -877,5 +884,6 @@ pub async fn request_runtime_interaction_holding(
         reply: resolution.reply,
         withdrawn: resolution.withdrawn,
         files,
+        site_login: resolution.site_login,
     })
 }

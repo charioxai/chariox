@@ -22,6 +22,7 @@ impl OpenCodeClient {
         variant: Option<&str>,
         execution_mode: AgentExecutionMode,
         steering: bool,
+        attachment_root: Option<&std::path::Path>,
     ) -> Result<(), DaemonError> {
         let selected_model = self.validated_model(model)?;
         let parsed_model = parse_model(selected_model.as_deref()).map_err(|model| {
@@ -42,6 +43,7 @@ impl OpenCodeClient {
             variant,
             execution_mode,
             steering,
+            attachment_root,
         )
     }
 }

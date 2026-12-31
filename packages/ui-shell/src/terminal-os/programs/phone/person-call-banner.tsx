@@ -28,13 +28,13 @@ export const personCallBannerStyles = `
 .terminal-os .shell.variant-a:not(.browser-popout-shell)[data-has-call-dock="true"] { grid-template-areas: "system system" "dock call-bar" "dock desktop" "dock prompt"; grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
 .terminal-os .shell.browser-popout-shell[data-has-call-dock="true"] { grid-template: "call-bar" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
 .terminal-os .shell.self-hosted[data-has-call-dock="true"] { grid-template: "system" var(--system-row-h) "call-bar" auto "desktop" minmax(0, 1fr) / minmax(0, 1fr); }
-@media (max-width: 680px) {
+@media (max-width: 700px) {
   .terminal-os .shell.variant-a[data-has-call-dock="true"] { grid-template: "system" var(--system-row-h) "call-bar" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
 }
 .terminal-os .person-call-dock { grid-area: call-bar; min-height: calc(var(--density-row-compact) + var(--density-gap) * 1.2 + var(--px)); min-width: 0; pointer-events: none; }
-.terminal-os .person-call-dock-layer { position: fixed; inset: auto; margin: 0; padding: 0; border: 0; top: var(--system-row-h); left: 0; right: 0; z-index: calc(var(--z-toast) + var(--z-raised)); display: grid; gap: var(--px); min-width: 0; overflow: visible; background: var(--line); border-bottom: var(--rule); color: var(--ink); }
-.terminal-os .person-call-dock-layer > .person-call-banner { display: grid; gap: calc(var(--density-gap) * 0.5); min-width: 0; padding: calc(var(--density-gap) * 0.6) calc(var(--density-gap) * 1.4); background: var(--panel); color: var(--ink); text-align: start; }
-.terminal-os .person-call-banner-row { display: flex; align-items: center; justify-content: space-between; gap: calc(var(--density-gap) * 1.25); min-width: 0; flex-wrap: wrap; }
+.terminal-os .person-call-dock-layer { position: fixed; inset: auto; margin: 0; padding: 0; border: 0; top: var(--system-row-h); left: 0; right: 0; z-index: var(--z-call); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--px); min-width: 0; overflow: visible; background: var(--line); border-bottom: var(--rule); color: var(--ink); }
+.terminal-os .person-call-dock-layer > .person-call-banner { display: grid; grid-template-columns: minmax(0, 1fr); gap: calc(var(--density-gap) * 0.5); min-width: 0; padding: calc(var(--density-gap) * 0.6) calc(var(--density-gap) * 1.4); background: var(--panel); color: var(--ink); text-align: start; }
+.terminal-os .person-call-banner-row { display: flex; align-items: center; justify-content: space-between; gap: calc(var(--density-gap) * 1.25); width: 100%; min-width: 0; flex-wrap: wrap; }
 .terminal-os .center-view.incoming-call-banners > .person-call-banner { pointer-events: auto; display: grid; gap: calc(var(--density-gap) * 0.85); min-width: 0; padding: calc(var(--density-gap) * 1.1) calc(var(--density-gap) * 1.25); border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: calc(var(--density-radius) * 1.25); background: var(--panel); color: var(--ink); text-align: start; box-shadow: var(--window-shadow) !important; }
 .terminal-os .center-view.incoming-call-banners > .person-call-banner[data-call-banner-mode="expanded"] { max-height: min(80dvh, calc(100dvh - var(--call-banners-top, calc(var(--system-row-h) + var(--density-gap) * 1.5)) - var(--density-gap) * 1.5)); overflow: auto; gap: var(--density-gap); padding: calc(var(--density-gap) * 1.25); }
 .terminal-os .person-call-banner-head { display: inline-flex; align-items: center; gap: calc(var(--density-gap) * 0.85); flex: 1 1 auto; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: start; cursor: var(--cursor-pointer); }
@@ -42,9 +42,10 @@ export const personCallBannerStyles = `
 .terminal-os .person-call-banner-badge { display: grid; place-items: center; width: calc(var(--px) * 26); height: calc(var(--px) * 26); border-radius: calc(var(--px) * 999); background: color-mix(in srgb, var(--status-idle) 18%, var(--paper)); color: var(--status-idle); flex: 0 0 auto; }
 .terminal-os .person-call-banner-badge > .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); }
 .terminal-os .person-call-banner-copy { display: flex; align-items: center; gap: calc(var(--px) * 8); min-width: 0; flex-wrap: nowrap; }
-.terminal-os .person-call-banner-caller { display: block; color: var(--ink); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25; }
-.terminal-os .person-call-banner-meta { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); min-width: 0; color: var(--muted); line-height: 1.25; }
-.terminal-os .person-call-banner-timer { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ink); flex: 0 0 auto; }
+.terminal-os .person-call-banner-caller { display: block; flex: 0 1 auto; min-width: 0; color: var(--ink); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25; }
+.terminal-os .person-call-banner-meta { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); min-width: 0; color: var(--muted); line-height: 1.25; white-space: nowrap; }
+.terminal-os .person-call-banner-timer, .terminal-os .person-call-banner-meta [data-call-reconnecting] { flex: 0 0 auto; }
+.terminal-os .person-call-banner-timer { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ink); }
 .terminal-os .person-call-banner-origin { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .person-call-banner-chevron { display: grid; place-items: center; width: calc(var(--px) * 24); height: calc(var(--px) * 24); border-radius: calc(var(--px) * 999); color: var(--muted); flex: 0 0 auto; }
 .terminal-os .person-call-banner-head:hover .person-call-banner-chevron { background: var(--surface-hover); color: var(--ink); }
@@ -85,6 +86,29 @@ export const personCallBannerStyles = `
 .terminal-os .person-call-banner-expanded-origin { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); min-width: 0; color: var(--muted); font-weight: 600; }
 .terminal-os .person-call-banner-expanded-origin > .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); color: var(--status-idle); flex: 0 0 auto; }
 .terminal-os .person-call-banner-collapse { display: inline-flex; align-items: center; gap: calc(var(--px) * 4); height: calc(var(--px) * 26); padding: 0 calc(var(--px) * 10); border: var(--rule); border-radius: calc(var(--density-radius) * 0.75); background: var(--paper); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); }
+@media (max-width: 700px) {
+  .terminal-os .person-call-dock-layer > .person-call-banner { padding-inline: var(--density-gap); }
+  .terminal-os .person-call-banner-row { flex-direction: column; align-items: stretch; gap: calc(var(--px) * 6); }
+  .terminal-os .person-call-banner-row[data-hand-over-blocked] { container: none; }
+  .terminal-os .person-call-banner-lead { display: contents; }
+  .terminal-os .person-call-banner-head { order: 0; flex: 0 0 auto; width: 100%; min-height: var(--density-row-compact); }
+  .terminal-os .person-call-banner-lead > .person-call-banner-hand-over { order: 2; flex: 0 0 auto; width: 100%; max-width: 100%; }
+  .terminal-os .person-call-banner-lead > .call-agent-why { order: 2; position: static; flex: 0 0 auto; width: 100%; margin-inline-start: 0; padding: calc(var(--density-pad-block) * 0.75) var(--density-pad-inline); background: transparent; text-align: center; }
+  .terminal-os .person-call-banner-lead > button.call-agent-why { min-height: var(--touch-target); }
+  /* Fixed tracks keep Mute, Speaker, hand-over, and Hang up at stable coordinates across label/busy/blocked/reconnect changes from 320px up, so another control can never slide into Hang up's place. */
+  .terminal-os .person-call-banner-actions { order: 1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; min-width: 0; gap: calc(var(--px) * 6); }
+  .terminal-os [data-person-call-banner] .person-call-banner-actions { grid-template-rows: repeat(3, minmax(var(--touch-target), auto)); }
+  .terminal-os .person-call-banner-actions > button,
+  .terminal-os .person-call-banner-actions > button.button-danger.button-danger { width: 100%; max-width: 100%; box-sizing: border-box; height: auto; min-height: var(--touch-target); min-width: var(--touch-target); padding: 0 calc(var(--px) * 4); gap: calc(var(--px) * 4); overflow: hidden; }
+  .terminal-os .person-call-banner-actions > .person-call-control[data-action="phone-hand-to-agent"],
+  .terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"] { grid-column: 1 / -1; }
+  .terminal-os .person-call-banner-actions > .person-call-control[data-action="phone-mute"] { grid-column: 1; grid-row: 1; }
+  .terminal-os .person-call-banner-actions > .person-call-control[data-action="phone-speaker"] { grid-column: 2; grid-row: 1; }
+  .terminal-os .person-call-banner-actions > .person-call-control[data-action="phone-hand-to-agent"] { grid-row: 2; }
+  .terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"] { grid-row: 3; }
+  .terminal-os .person-call-banner-actions > button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .terminal-os .person-call-banner-collapse { height: auto; min-height: var(--touch-target); }
+}
 `
 
 export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
@@ -135,7 +159,16 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
   } = usePhoneData(navigator, kernel.id, [kernel], undefined, callId)
   const bannerActions = useCallBannerActions(requestKernel, kernelsStore, kernel.id, client)
   const [instruction, setInstruction] = useState("")
-  const handOverUnavailable = callHandOverUnavailable(status)
+  const liveHandOverUnavailable = callHandOverUnavailable(status)
+  const lastHandOverRef = useRef<{ readonly kernelId: KernelId; readonly value: typeof liveHandOverUnavailable } | null>(null)
+  if (liveHandOverUnavailable !== undefined) {
+    lastHandOverRef.current = { kernelId: kernel.id, value: liveHandOverUnavailable }
+  } else if (lastHandOverRef.current && lastHandOverRef.current.kernelId !== kernel.id) {
+    lastHandOverRef.current = null
+  }
+  const handOverUnavailable = liveHandOverUnavailable !== undefined
+    ? liveHandOverUnavailable
+    : (reconnecting && lastHandOverRef.current?.kernelId === kernel.id ? lastHandOverRef.current.value : undefined)
 
   const activeCall = endedCallId === callId ? null : (liveCall ?? initialCall ?? null)
   const activeCallId = activeCall?.call_id ?? null

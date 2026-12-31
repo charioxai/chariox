@@ -40,6 +40,7 @@ export interface AssistantsWindowProps {
   readonly onSelect: (key: string) => void
   readonly onCreate: (machineId: KernelId | null) => void
   readonly onSetDefault: (key: string) => void
+  readonly onClearDefault?: (key: string) => void
   readonly onRename?: (key: string, name: string) => void
   readonly onDelete?: (key: string) => void
   /** Optional session lookup for drills/tests before Row 1134 connects live assistant sessions. */
@@ -53,7 +54,7 @@ const minPanelWidth = 156
 
 export const AssistantsWindow = memo(function AssistantsWindow({
   tab, navigator, kernels, assistants, selectedKey, focused, deskActive = true, sidePanelOpen = false,
-  onSelect, onCreate, onSetDefault, onRename, onDelete, sessionFor, roomBrowser, onOpenBrowserTab,
+  onSelect, onCreate, onSetDefault, onClearDefault, onRename, onDelete, sessionFor, roomBrowser, onOpenBrowserTab,
 }: AssistantsWindowProps) {
   const shellRef = useRef<HTMLElement | null>(null)
   const filterTrigger = useRef<HTMLButtonElement | null>(null)
@@ -313,47 +314,60 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                   <Icon name="panel" />
                 </ToolbarButton>
               ) : null}
-              <span className="room-footer-field" data-assistant-footer-name>
-                <Icon name="agent" />
-                {renamingKey === assistantKey(selectedAssistant) && onRename ? (
-                  <form
-                    className="assistants-rename-form"
-                    onSubmit={event => {
-                      event.preventDefault()
-                      const trimmed = renameDraft.trim()
-                      if (trimmed && trimmed !== selectedAssistant.name) onRename(assistantKey(selectedAssistant), trimmed)
-                      setRenamingKey(null)
-                    }}
-                  >
-                    <input
-                      type="text"
-                      className="assistants-rename-input"
-                      data-assistant-rename-input
-                      aria-label="Assistant name"
-                      maxLength={80}
-                      autoFocus
-                      value={renameDraft}
-                      onChange={event => setRenameDraft(event.currentTarget.value)}
-                      onBlur={() => setRenamingKey(null)}
-                      onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setRenamingKey(null) } }}
-                    />
-                  </form>
-                ) : (
-                  <span className="room-footer-value">{selectedAssistant.name}</span>
-                )}
-              </span>
-              <span className="room-footer-field" data-assistant-footer-machine={selectedAssistant.kernel_id}>
-                <LiveKernelStatus
-                  kernelsStore={navigator.kernels}
-                  id={selectedAssistant.kernel_id}
-                  name={selectedKernel?.name ?? selectedAssistant.machine}
-                />
-                <span className="room-footer-value">{selectedKernel?.name ?? selectedAssistant.machine}</span>
-              </span>
+              <div className="assistants-footer-identity">
+                <span className="room-footer-field" data-assistant-footer-name>
+                  <Icon name="agent" />
+                  {renamingKey === assistantKey(selectedAssistant) && onRename ? (
+                    <form
+                      className="assistants-rename-form"
+                      onSubmit={event => {
+                        event.preventDefault()
+                        const trimmed = renameDraft.trim()
+                        if (trimmed && trimmed !== selectedAssistant.name) onRename(assistantKey(selectedAssistant), trimmed)
+                        setRenamingKey(null)
+                      }}
+                    >
+                      <input
+                        type="text"
+                        className="assistants-rename-input"
+                        data-assistant-rename-input
+                        aria-label="Assistant name"
+                        maxLength={80}
+                        autoFocus
+                        value={renameDraft}
+                        onChange={event => setRenameDraft(event.currentTarget.value)}
+                        onBlur={() => setRenamingKey(null)}
+                        onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setRenamingKey(null) } }}
+                      />
+                    </form>
+                  ) : (
+                    <span className="room-footer-value">{selectedAssistant.name}</span>
+                  )}
+                </span>
+                <span className="room-footer-field" data-assistant-footer-machine={selectedAssistant.kernel_id}>
+                  <LiveKernelStatus
+                    kernelsStore={navigator.kernels}
+                    id={selectedAssistant.kernel_id}
+                    name={selectedKernel?.name ?? selectedAssistant.machine}
+                  />
+                  <span className="room-footer-value">{selectedKernel?.name ?? selectedAssistant.machine}</span>
+                </span>
+              </div>
             </div>
             <div className="assistants-footer-meta">
               {defaultKey !== null && assistantKey(selectedAssistant) === defaultKey ? (
-                <small className="assistants-footer-default-badge" data-assistant-default-badge>Default assistant</small>
+                <>
+                  <small className="assistants-footer-default-badge" data-assistant-default-badge>Default assistant</small>
+                  {onClearDefault ? (
+                    <ActionButton
+                      kind="secondary" compact
+                      data-action="clear-default-assistant"
+                      onClick={() => onClearDefault(assistantKey(selectedAssistant))}
+                    >
+                      Clear default
+                    </ActionButton>
+                  ) : null}
+                </>
               ) : (
                 <ActionButton
                   kind="secondary" compact

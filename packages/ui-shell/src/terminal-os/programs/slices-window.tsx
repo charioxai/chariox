@@ -8,6 +8,7 @@ import { sliceFailureReason } from "../data/slice-failure.js"
 import { Icon } from "../icon.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 import { usePaneNow } from "../pane-tick.js"
+import { useDelayedReveal } from "./files/delayed-loading-mark.js"
 import { PlaceholderView } from "./program-window.js"
 import { sliceStartFailure, sliceStartSentence } from "./slice-start-progress.js"
 import { slicesStyles } from "./slices-styles.js"
@@ -101,14 +102,16 @@ export function SlicesWindow({
     ? (selectedPending === "starting" || selectedPending === "stopping" ? selectedPending : selected.status)
     : null
   const isEmpty = loaded && ordered.length === 0
+  const showSlicesLoading = useDelayedReveal(ordered.length === 0 && !loadError && !loaded)
+  const showLogsLoading = useDelayedReveal(Boolean(selected && inspection?.sliceId === selected.id && inspection.loading))
 
   return (
     <div className="slices-window" data-slices-window data-slices-ready={loaded ? "true" : "false"} {...(cachedKind ? cachedViewMarks(cachedKind, loaded || loadError !== null) : {})} aria-label={title}>
       <style>{slicesStyles}</style>
       <div className="slices-toolbar">
-        <span className="slices-summary slices-sub">
+        <span className="slices-summary slices-sub" data-deferred-loading={ordered.length === 0 && !loadError && !loaded ? "true" : undefined}>
           {ordered.length === 0
-            ? loadError ? "Could not load slices" : loaded ? "No slices yet" : "Loading slices…"
+            ? loadError ? "Could not load slices" : loaded ? "No slices yet" : showSlicesLoading ? "Loading slices…" : "\u00a0"
             : `${ordered.length} ${ordered.length === 1 ? "slice" : "slices"}`}
         </span>
         <button
@@ -298,7 +301,7 @@ export function SlicesWindow({
           <pre className="slices-logs slices-sub" data-slice-logs>
             {failure?.raw ? `[last error] ${failure.raw}\n` : null}
             {inspection?.sliceId === selected.id && inspection.loading
-              ? "Loading logs…"
+              ? showLogsLoading ? "Loading logs…" : "\u00a0"
               : inspection?.sliceId === selected.id && inspection.logs.length > 0
                 ? inspection.logs.map(entry => `[${entry.source}] ${entry.text}`).join("\n")
                 : inspection?.sliceId === selected.id && inspection.logsError

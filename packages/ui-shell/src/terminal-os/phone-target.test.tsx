@@ -48,6 +48,17 @@ function voiceService(kernel: FakeKernel, present: boolean, delay?: Promise<void
     }
     return send<T>(request)
   }
+  const pushResources = kernel.pushResources.bind(kernel)
+  kernel.pushResources = async (watches = kernel.resourceWatches) => {
+    await pushResources(watches)
+    if (!delay && watches.some(watch => watch.resource === "calls")) {
+      const data = status()
+      kernel.emit({
+        event: "kernel_resource_changed", resource: "calls", params: {},
+        revision: JSON.stringify(data), body: { snapshot: { data } },
+      } as never)
+    }
+  }
   return async (available: boolean, network: "home" | "searching" | "none" = "home") => {
     present = available
     registration = network

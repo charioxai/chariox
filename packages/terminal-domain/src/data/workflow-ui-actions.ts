@@ -12,10 +12,8 @@ import {
   resumeWorkflowRunRequest,
   setWorkflowResponsibleRequest,
   setWorkflowScheduleEnabledRequest,
-  type KernelId,
-  type Navigator,
-  type ResponsibleTarget,
-} from "../index.js"
+} from "@chariox/kernel-transport/workflow-requests"
+import type { KernelId, Navigator, ResponsibleTarget } from "../index.js"
 
 export type WorkflowActionOutcome =
   | { readonly ok: true; readonly detail?: Readonly<Record<string, unknown>> }

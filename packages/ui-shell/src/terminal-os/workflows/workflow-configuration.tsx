@@ -9,7 +9,7 @@ import { ResponsibleSection } from "./responsible-section.js"
 import { WorkflowQueues } from "./workflow-queues.js"
 import { workflowTriggerItems, publicationTraceEvents, formatPublicationName, formatEndpointContext } from "../../workflow-trigger-projection.js"
 import type { WorkflowInspectorTab } from "./workflow-commands.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 export const WorkflowConfiguration = memo(function WorkflowConfiguration({ controller, navigator, kernelId, roomId, workflow, run, requestedTab }: { readonly controller: WorkflowSession; readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly workflow: RuntimeWorkflowSummary; readonly run: (action: () => Promise<unknown>) => void; readonly requestedTab?: { readonly id: number; readonly tab: WorkflowInspectorTab } | null }) {
   const [prompt, setPrompt] = useState(workflow.prompt ?? "")

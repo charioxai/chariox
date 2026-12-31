@@ -14,7 +14,9 @@ import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { ChoiceRow } from "../choice-row.js"
 import { useSoundArea, type DeviceMutationResult, type DeviceSettingsHost } from "../data/use-device-settings.js"
 import { SettingsRow } from "../settings-row.js"
+import { DelayedDeviceWait } from "./delayed-device-wait.js"
 import { useApplyDeviceSettingToAll } from "./use-apply-device-setting.js"
+import "../press-styles.js"
 
 const VolumeSlider = memo(function VolumeSlider({
   id,
@@ -39,14 +41,14 @@ const VolumeSlider = memo(function VolumeSlider({
   }, [value])
 
   const shown = draft ?? value
-  const send = async (next: number) => {
+  const commitVolume = async (next: number) => {
     const result = await onCommit(next)
     if (!result.ok) setDraft(null)
   }
   const commit = (next: number) => {
     dragging.current = false
     setDraft(null)
-    if (next !== value) void send(next)
+    if (next !== value) void commitVolume(next)
   }
 
   return (
@@ -71,7 +73,7 @@ const VolumeSlider = memo(function VolumeSlider({
         onChange={event => {
           const next = Number(event.currentTarget.value)
           setDraft(next)
-          if (!dragging.current) void send(next)
+          if (!dragging.current) void commitVolume(next)
         }}
       />
       {after}
@@ -239,10 +241,7 @@ export const SoundPanel = memo(function SoundPanel({
     <div className="settings-window" data-device-panel="sound">
       <h2 className="settings-window-title" data-owner-view-row>Sound</h2>
       {!state ? (
-        <div className="status-row settings-kernel">
-          <span className="settings-kernel-name">Loading sound state…</span>
-          <ActionButton kind="secondary" data-action="sound-refresh" disabled={sound.busy} onClick={() => { void sound.refresh() }}>Try again</ActionButton>
-        </div>
+        <DelayedDeviceWait label="Loading sound state…" action="sound-refresh" busy={sound.busy} onRetry={() => { void sound.refresh() }} />
       ) : (
         <>
           <SoundGroup

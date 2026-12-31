@@ -1026,4 +1026,10 @@ pub use workspace::*;
 /// Local 1116 (row 2426, relay peer unchanged) removes the obsolete Room App Tab open request and reply.
 /// Local 1117 (row 2534, relay peer unchanged): `SmsDeliveryState::Uncertain` for an outbound SMS handed to the modem whose outcome is not confirmed yet.
 /// Local 1124 (row 2942 + row 2725, relay peer 486): optional kernel and name on LockTalkAgent, remote speech outcomes; `AgentWaitKind::SubAgent` (`"sub_agent"`) distinguishes sub-agent waits by kind so the agent pane's Waiting row shows only tasks.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1124;
+/// Local 1135 (row 3011, relay peer unchanged): optional `prefetch` on `KernelBrowserCommand::MirrorSubscribe` and `DisplaySubscribe` so background prewarming never loads or mirrors a postponed tab while visible subscribes resume it without stealing foreground.
+/// Local 1136 (Build 5 local trial; row 2989, relay peer 493): site sign-in Vault entries (`VaultValueKind::SiteLogin`), sign-in card username field (`RuntimeInteractionCustomChoice.username`, `RespondToInteractionRequest.username`), `OwnerVaultResult::Revealed.username`, `CredentialHandleMetadataView.has_username`, and browser username filling (`RemoteCredentialSecretInjection::BrowserUsername`).
+/// Local 1137 (relay peer unchanged): `ProviderCommandCatalog` adds `login_methods` (`value`, `label`, `vault_origin`, `only_when_preferred`) and `reports_usage_meters` so clients render sign-in options and account usage status from the kernel's provider table.
+/// Local 1134 (row 2739, relay peer unchanged): `AssistantsRequest::ClearDefault` (`after_ms`, `sync_cleared_at_ms`), `after_ms` on `Create`/`EnsureDefault`/`SetDefault`, `AssistantsResult::DefaultCleared`, and `default_cleared_at_ms` on `Listed` & `RoomListSnapshot`.
+/// Local 1138 (Build 6 local trial; relay peer 494): joins Build 5 + local 1137 (provider table login_methods/reports_usage_meters) + row 2739 (durable ClearDefault) + peer 494 (row 3025 PeerAgentSubscribed.alias).
+/// Local 1144 (row 2924, relay peer unchanged): adds `prompt.hide` to the compiled shell UI catalogue so agents can hide and show the desktop prompt area.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1144;

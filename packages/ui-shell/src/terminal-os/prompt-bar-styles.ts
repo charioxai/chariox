@@ -10,7 +10,10 @@ export const promptBarStyles = `
 .terminal-os .variant-a:not(.browser-popout-shell)[data-local-restarted="true"] { grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
 }
 .terminal-os .prompt-bar { background: transparent; border-top: 0; padding: var(--density-pad-block) var(--density-gap) var(--density-gap); gap: 0; }
-.terminal-os .prompt-bar .prompt-box { position: relative; display: flex; flex-direction: column; gap: var(--size-6); height: auto; min-height: 0; padding: var(--size-10) var(--size-10) var(--size-8) var(--size-12); border: var(--rule); border-radius: calc(var(--px) * 14); background: var(--panel); box-shadow: 0 2px 10px color-mix(in srgb, var(--ink) 8%, transparent), 0 1px 2px color-mix(in srgb, var(--ink) 5%, transparent) !important; }
+.terminal-os .prompt-bar .prompt-bar-pending { --ap-surface: var(--panel); display: flex; flex-direction: column; gap: var(--size-6); padding: 0 var(--size-4) var(--size-8); }
+.terminal-os .prompt-bar .prompt-bar-pending .ap-info { justify-content: flex-end; }
+.terminal-os .prompt-bar .prompt-bar-pending .ap-meta { width: fit-content; margin-left: auto; padding: var(--size-2) var(--size-8); border-radius: var(--radius-999); background: color-mix(in srgb, var(--panel) 88%, transparent); color: var(--ink); }
+.terminal-os .prompt-bar .prompt-box { position: relative; display: flex; flex-direction: column; gap: var(--size-6); height: auto; min-height: 0; padding: var(--size-10) var(--size-10) var(--size-8) var(--size-12); border: var(--rule); border-radius: var(--size-14); background: var(--panel); box-shadow: var(--window-shadow) !important; }
 .terminal-os .prompt-bar .prompt-resize-handle { position: absolute; top: calc(-5 * var(--px)); left: calc(18 * var(--px)); right: calc(18 * var(--px)); height: calc(12 * var(--px)); display: flex; align-items: center; justify-content: center; cursor: var(--cursor-ns-resize); touch-action: none; z-index: var(--z-raised); border-radius: calc(999 * var(--px)); outline: none; }
 .terminal-os .prompt-bar .prompt-resize-handle::before { content: ""; width: calc(32 * var(--px)); height: calc(3 * var(--px)); border-radius: calc(999 * var(--px)); background: color-mix(in srgb, var(--ink) 18%, transparent); transition: opacity calc(var(--desk-slide-duration) / 2) ease, transform calc(var(--desk-slide-duration) / 2) ease; opacity: 0.72; }
 .terminal-os .prompt-bar .prompt-resize-handle:hover::before, .terminal-os .prompt-bar .prompt-resize-handle[data-dragging="true"]::before, .terminal-os .prompt-bar .prompt-resize-handle:focus-visible::before { transform: scaleX(1.35); opacity: 1; background: color-mix(in srgb, var(--ink) 48%, transparent); }
@@ -22,9 +25,9 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-controls { display: flex; align-items: center; gap: var(--size-4); min-width: 0; }
 .terminal-os .prompt-bar .prompt-controls > .prompt-plus { grid-column: auto; grid-row: auto; flex: 0 0 auto; margin-left: -3px; }
 .terminal-os .prompt-bar .prompt-controls-settings { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: var(--density-gap); container-type: inline-size; }
-.terminal-os .prompt-bar .prompt-controls-settings > .prompt-settings { width: auto; flex: 1 1 0; }
-.terminal-os .prompt-bar .prompt-recipient { flex: 0 1 auto; min-width: 0; max-width: 7em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 500; padding-inline-start: var(--density-pad-block); }
-.terminal-os .prompt-bar[data-dictating="true"] .prompt-box { gap: 4px; padding: 8px 10px 6px 10px; border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: var(--lens, color-mix(in srgb, var(--panel) 88%, transparent)); backdrop-filter: var(--frost, none); }
+.terminal-os .prompt-bar .prompt-controls-settings > .prompt-settings { width: auto; flex: 1 1000 auto; min-width: 0; }
+.terminal-os .prompt-bar .prompt-recipient { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 500; padding-inline-start: var(--density-pad-block); }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-box { gap: var(--size-4); padding: var(--size-8) var(--size-10) var(--size-6) var(--size-10); border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: var(--lens, color-mix(in srgb, var(--panel) 88%, transparent)); backdrop-filter: var(--frost, none); }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-controls-settings, .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-mute"], .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-voice-conversation"] { display: none; }
 .terminal-os .prompt-plus-menu .prompt-context-ring { margin: 0; flex: 0 0 auto; }
 .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"] { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); border-radius: calc(999 * var(--px)); margin-left: 0; }
@@ -60,13 +63,14 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-settings-collapsed .prompt-setting-kernel,
 .terminal-os .prompt-bar .prompt-settings-collapsed .prompt-setting-worktree { overflow: hidden; }
 /* A name is read or not shown (FitName): its box is one line high, and a name with room for fewer than about four letters wraps out of it. */
-.terminal-os .prompt-bar .prompt-setting .prompt-fit { display: flex; flex-wrap: wrap; align-content: flex-start; min-width: 0; height: 1.4em; line-height: 1.4; overflow: hidden; }
-.terminal-os .prompt-bar .prompt-setting .prompt-fit::before { content: ""; height: 100%; }
-.terminal-os .prompt-bar .prompt-setting .prompt-fit > span { flex: 1 1 3.2em; max-width: max-content; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* A machine's code stands first on the line, so it is the rest of the name that wraps out. */
-.terminal-os .prompt-bar .prompt-setting-kernel .machine-name-split { flex-flow: row-reverse wrap; justify-content: flex-end; align-content: flex-start; height: 1.4em; line-height: 1.4; }
-.terminal-os .prompt-bar .prompt-setting-kernel .machine-name-split > .machine-name-suffix { order: -1; }
-.terminal-os .prompt-bar .prompt-setting-kernel .machine-name-split > .machine-name-base { flex: 1 1 3.2em; max-width: max-content; }
+.terminal-os :is(.prompt-bar .prompt-setting, .machine-chip) .prompt-fit { display: flex; flex-wrap: wrap; align-content: flex-start; min-width: 0; height: 1lh; line-height: inherit; overflow: hidden; }
+.terminal-os :is(.prompt-bar .prompt-setting, .machine-chip) .prompt-fit::before { content: ""; height: 100%; }
+.terminal-os :is(.prompt-bar .prompt-setting, .machine-chip) .prompt-fit > span { flex: 1 1 3.2em; max-width: max-content; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A machine's distinguishing end stands first on the line, so it is the rest of the name that wraps out. */
+.terminal-os :is(.prompt-bar .prompt-setting-kernel, .machine-chip) .machine-name-split { flex-flow: row-reverse wrap; justify-content: flex-end; align-content: flex-start; height: 1lh; line-height: inherit; }
+.terminal-os :is(.prompt-bar .prompt-setting-kernel, .machine-chip) .machine-name-split > .machine-name-suffix { order: -1; }
+.terminal-os :is(.prompt-bar .prompt-setting-kernel, .machine-chip) .machine-name-split > .machine-name-base { flex: 1 1 3.2em; max-width: max-content; }
+.terminal-os :is(.prompt-bar .prompt-setting-kernel, .machine-chip) .machine-name-split[data-suffix-only="true"] > .machine-name-base { display: none; }
 .terminal-os .prompt-bar .prompt-icon-button.muted { color: var(--muted); opacity: 0.72; }
 .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="listening"] { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); }
 .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="listening"]:hover:not(:disabled), .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="listening"]:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 12%, transparent); }
@@ -108,9 +112,9 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-controls-settings { display: none; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-toolbar { flex-wrap: nowrap; }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-box { display: flex; flex-direction: column; gap: var(--size-8); padding: var(--size-10) var(--size-8) var(--size-7) var(--size-12); border-radius: calc(var(--px) * 16); }
-.terminal-os .prompt-bar[data-dictating="true"] .prompt-box { display: flex; flex-direction: column; gap: 6px; padding: 8px 8px 6px 10px; border-radius: 16px; }
-.terminal-os .prompt-bar[data-dictating="true"] .prompt-controls { display: flex; align-items: center; gap: 4px; width: 100%; }
-.terminal-os .prompt-bar[data-dictating="true"] .prompt-composer { min-height: calc(var(--prompt-composer-line-height) + 4px); padding: 2px 4px; white-space: pre-wrap; }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-box { display: flex; flex-direction: column; gap: var(--size-6); padding: var(--size-8) var(--size-8) var(--size-6) var(--size-10); border-radius: var(--size-16); }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-controls { display: flex; align-items: center; gap: var(--size-4); width: 100%; }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-composer { min-height: calc(var(--prompt-composer-line-height) + var(--size-4)); padding: var(--size-2) var(--size-4); white-space: pre-wrap; }
 .terminal-os .prompt-bar[data-unlocked-talk] .prompt-box { display: flex; flex-flow: row nowrap; align-items: center; gap: calc(4 * var(--px)); padding: calc(3 * var(--px)) calc(4 * var(--px)) calc(3 * var(--px)) var(--size-12); border-radius: calc(26 * var(--px)); }
 .terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls { display: flex; align-items: center; gap: calc(4 * var(--px)); width: 100%; min-width: 0; }
 .terminal-os .prompt-bar[data-unlocked-talk] .prompt-unlocked-talk-lead { min-height: var(--touch-target); }
@@ -121,6 +125,8 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) > .phone-model-trigger-name { grid-column: 2; grid-row: 1; line-height: 1.15; }
 .terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) > .phone-model-details { grid-column: 2; grid-row: 2; justify-self: start; line-height: 1.1; }
 .terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) .phone-model-summary { display: none; }
+.terminal-os .prompt-bar .prompt-setting-workspace.editing { min-height: var(--touch-target); }
+.terminal-os .prompt-bar .prompt-setting-workspace.editing input { min-height: var(--touch-target); }
 /* A narrow phone gives the model's button the spaces between the buttons, and at the narrowest part of the box's side padding, which
  * the line of text shares; every button keeps its touch size and none lies over another. */
 @media (max-width: 360px) {

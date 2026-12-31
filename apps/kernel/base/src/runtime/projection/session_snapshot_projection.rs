@@ -224,7 +224,12 @@ impl SessionSnapshotProjection {
                 session_id,
                 &app.agents().get_session_sub_agents(session_id),
             ),
-            &super::SourceLabels::of_session(&session),
+            &super::SourceLabels::of_session(&session)
+                .with_agents(&app.agents().list_agents())
+                .with_kernel_names(
+                    app.remote_relay_inventory_projection_store()
+                        .kernel_display_names(),
+                ),
         );
         annotate_deadline_ends(&mut agent_activity, &app.durable_state_store(), session_id)?;
         Ok(Self {
@@ -386,10 +391,10 @@ pub fn agent_activity_for_session_projection(
                 })
             });
         let prompt_busy = agent_prompt_runtime_status_is_active_prompt(&prompt_status);
-        let status = if agent.state() == AgentState::Error {
-            AgentRuntimeStatus::Error
-        } else if prompt_busy || provider_busy {
+        let status = if prompt_busy || provider_busy {
             AgentRuntimeStatus::Working
+        } else if agent.state() == AgentState::Error {
+            AgentRuntimeStatus::Error
         } else {
             AgentRuntimeStatus::Idle
         };

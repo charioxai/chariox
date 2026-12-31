@@ -702,6 +702,7 @@ fn answer_for(dialog: &Dialog, result: &Value) -> Option<RespondToInteractionReq
         interaction_id: dialog.card_id.clone(),
         choice_id: choice_id.to_string(),
         custom_reply,
+        username: None,
         passkey: None,
         passkey_remember_minutes: None,
         files: None,

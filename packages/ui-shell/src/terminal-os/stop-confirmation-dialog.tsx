@@ -21,7 +21,7 @@ export const StopConfirmationDialog = memo(function StopConfirmationDialog({ nam
 }) {
   return (
     <Overlay label="Stop agent" className="app-popup window-close-popup" layer="app-popup-layer" onClose={onCancel}>
-      <div className="app-popup-body" data-stop-confirmation>
+      <div className="app-popup-body" data-stop-confirmation data-prompt-owned="true">
         <p>{stopConfirmationText(name, ends)}</p>
         <label className="machines-launch-check"><Checkbox data-action="stop-without-asking" checked={dontAsk} onChange={event => onDontAskChange(event.target.checked)} /> Don't ask again</label>
         <div className="work-editor-actions">

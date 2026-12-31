@@ -159,6 +159,7 @@ for (const presence of ["offline", "unknown", "online"] as const) test(`a stale 
   assert.deepEqual(listedKernelIds(state), ["other", "real"])
   assert.equal(defaultKernel(state), "real")
   assert.deepEqual(listedKernels([{ name: " studio ", availability: { machineUp: true, shown: true, listed: true }, connectivity: { state: "connected" as const, protocol: 1 } }, { name: "STUDIO", availability: { machineUp: true, shown: true, listed: true }, connectivity: { state: "connecting" as const } }]).length, 1, "names compare without case or surrounding spaces")
+  assert.deepEqual(listedKernels([{ name: "Pending" } as never, { name: "NoAvail", connectivity: { state: "connected" as const, protocol: 1 } } as never]), [], "machines missing availability or connectivity data do not throw")
 })
 
 test("two kernels that both answer under one name are both offered: the name alone never hides a machine that works", async () => {
@@ -237,6 +238,7 @@ for (const presence of ["offline", "online"] as const) test(`settled ${presence}
 
 for (const presence of ["offline", "online"] as const) test(`an open Room stops automatic links for a settled ${presence} Cloud kernel and recovers on fresh presence`, async () => {
   const { startNavigator } = await import("./navigator.js")
+  const { recordedSessionStateReply } = await import("../kernel-wire/recorded-kernel-wire.fixture.js")
   const { FakeDirectory, FakeLink, manualTimers, settle, snapshot, reply } = await import("./test-support.js")
   const directory = new FakeDirectory(); directory.entries = [entry("a", { lastSeenAt: 1_000 })]
   const timers = manualTimers(); let now = 1_000, online = true
@@ -247,8 +249,8 @@ for (const presence of ["offline", "online"] as const) test(`an open Room stops 
     link.answer = request => {
       if (!online) throw new Error("The kernel is offline")
       if ("GetRoomListSnapshot" in request) return reply(snapshot([{ id: "r1" }]))
-      if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: `attach-${links.length}`, session_id: "r1" }, state: { SessionState: { session: { id: "r1", alias: "Room", agents: [] }, agent_activity: {} } }, history: { SessionHistoryOutline: { session_id: "r1", agents: [] } } } }
-      if ("GetSessionState" in request) return { SessionState: { session: { id: "r1", alias: "Room", agents: [] }, agent_activity: {} } }
+      if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: `attach-${links.length}`, session_id: "r1" }, state: recordedSessionStateReply({ session: { id: "r1", alias: "Room", agents: [] }, agent_activity: {} }), history: { SessionHistoryOutline: { session_id: "r1", agents: [] } } } }
+      if ("GetSessionState" in request) return recordedSessionStateReply({ session: { id: "r1", alias: "Room", agents: [] }, agent_activity: {} })
       if ("GetSessionHistoryOutline" in request) return { SessionHistoryOutline: { session_id: "r1", agents: [] } }
       return {}
     }

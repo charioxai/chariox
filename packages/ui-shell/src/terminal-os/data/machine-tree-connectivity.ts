@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { connectivityLabel, type KernelConnectivity, type KernelId, type KernelsState, type OutlineKernel } from "@chariox/terminal-domain"
+import { connectivityLabel, kernelConnectivity, type KernelConnectivity, type KernelId, type KernelsState, type OutlineKernel } from "@chariox/terminal-domain"
 
 export type MachineNodeStatus = KernelConnectivity
 
@@ -18,6 +18,16 @@ export function kernelSupportsJobPlacement(kernels: KernelsState, origin: Kernel
 /** Whether an outline kernel is currently connected. */
 export function outlineKernelIsConnected(kernel: OutlineKernel): boolean {
   return kernel.connectivity.state === "connected"
+}
+
+/** Whether an outline kernel is currently connecting or in an initial unknown state. */
+export function outlineKernelIsConnecting(kernel: OutlineKernel): boolean {
+  return kernel.connectivity.state === "connecting" || kernel.connectivity.state === "unknown"
+}
+
+/** Reported protocol version of a connected outline kernel, or null when offline/unknown. */
+export function outlineKernelProtocol(kernel: OutlineKernel): number | null {
+  return kernel.connectivity.state === "connected" ? kernel.connectivity.protocol : null
 }
 
 /** Extracts a machine node's status snapshot from an outline kernel. */

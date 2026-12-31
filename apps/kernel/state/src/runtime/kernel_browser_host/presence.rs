@@ -1,7 +1,10 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! An owner's agents use the owner's kernel browser, Computer and Apps with no
 //! grant, focus, lifetime or delegation. The host only remembers, per agent,
 //! the fence that cancels its in-flight calls when its run ends, and the
-//! subscription scope the controller retires with it.
+//! subscription scope the controller retires with it. Browser tabs use shorter
+//! scopes because the same run can serve successive turns.
 use super::*;
 
 /// What the host keeps for one running agent of an owner.
@@ -10,13 +13,15 @@ pub struct AgentPresence {
     /// Held by an App call from its last check through its submission; ending the run waits for it.
     pub gate: Arc<Mutex<()>>,
     pub scope: String,
+    pub(super) browser_turns: BTreeMap<String, String>,
 }
 
 impl AgentPresence {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             fence: Arc::new(BrowserCancellation::default()),
             gate: Arc::default(),
+            browser_turns: BTreeMap::new(),
             scope: format!("agent-{:032x}", rand::random::<u128>()),
         }
     }
@@ -90,6 +95,7 @@ impl KernelBrowserHost {
             user: user.into(),
             agent: Some(agent.into()),
             agent_label: None,
+            browser_prompt_id: None,
             capability,
             epoch: fence.clone(),
             cancellation: fence,
@@ -156,7 +162,9 @@ impl KernelBrowserHost {
             if let Some(presence) = state.presence.remove(&key) {
                 presence.fence.request_cancel();
                 gates.push(presence.gate);
-                retired.push((state.browsers.get(&key.0).cloned(), presence.scope));
+                let mut scopes = vec![presence.scope];
+                scopes.extend(presence.browser_turns.into_values());
+                retired.push((state.browsers.get(&key.0).cloned(), scopes));
             }
         }
         let listed = state.loaded.len();
@@ -180,10 +188,48 @@ impl KernelBrowserHost {
                 .unwrap_or_else(|e| e.into_inner())
                 .disconnect(&format!("agent:{agent}"));
         }
-        for (backend, scope) in retired {
-            Self::retire_scopes(backend, vec![scope]);
+        for (backend, scopes) in retired {
+            Self::retire_scopes(backend, scopes);
         }
         crate::runtime::state::notify_mcp_catalog_changed();
+    }
+    /// Never query prompt state under the host lock. A new turn can start while
+    /// checking, so retire only scopes from the original snapshot.
+    pub fn release_ended_browser_turns(
+        &self,
+        user: &str,
+        agent: &str,
+        current: impl FnOnce() -> Result<Option<String>, crate::error::DaemonError>,
+    ) {
+        let key = (user.to_owned(), agent.to_owned());
+        let candidates = {
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(presence) = state.presence.get(&key) else {
+                return;
+            };
+            if presence.browser_turns.is_empty() {
+                return;
+            }
+            presence.browser_turns.clone()
+        };
+        let Ok(current) = current() else { return };
+        if candidates.keys().all(|id| Some(id) == current.as_ref()) {
+            return;
+        }
+        let mut retired = Vec::new();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(presence) = state.presence.get_mut(&key) else {
+            return;
+        };
+        for (id, scope) in candidates {
+            if current.as_ref() != Some(&id) && presence.browser_turns.get(&id) == Some(&scope) {
+                presence.browser_turns.remove(&id);
+                retired.push(scope);
+            }
+        }
+        let backend = state.browsers.get(user).cloned();
+        drop(state);
+        Self::retire_scopes(backend, retired);
     }
     /// Agents of every owner that currently hold a presence.
     pub fn running_agents(&self) -> Vec<(String, String)> {

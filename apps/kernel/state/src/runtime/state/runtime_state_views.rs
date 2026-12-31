@@ -306,6 +306,10 @@ impl KernelRuntimeState {
                     outcome,
                     finished_at_ms,
                 })
+            })
+            .filter(|failure| {
+                !(agent.usage_limit_auto_resuming()
+                    && failure.outcome.kind == crate::provider::TurnOutcomeKind::UsageLimit)
             });
         Ok((if failure.is_some() { "error" } else { state }, failure))
     }
@@ -490,7 +494,13 @@ impl KernelRuntimeState {
                 session.id(),
                 &self.owned.agent_store.get_session_sub_agents(session.id()),
             ),
-            &crate::runtime::projection::SourceLabels::of_session(session),
+            &crate::runtime::projection::SourceLabels::of_session(session)
+                .with_agents(&self.owned.agent_store.list_agents())
+                .with_kernel_names(
+                    self.owned
+                        .notification_inventory_projection
+                        .kernel_display_names(),
+                ),
         );
         crate::runtime::projection::annotate_worker_waits(
             &mut activity,
@@ -499,7 +509,7 @@ impl KernelRuntimeState {
         crate::runtime::projection::annotate_cards(
             &mut activity,
             session,
-            &self.owned.decisions_held_by_agents(session.id()),
+            &self.owned.cards_agents_hold([session]),
         );
         if let Err(error) = crate::runtime::projection::annotate_deadline_ends(
             &mut activity,

@@ -12,6 +12,7 @@ import { Icon } from "./icon.js"
 import { submenuParents, useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import "./press-styles.js"
 
 export const OptionChooser = memo(function OptionChooser({ anchor, label, choices, selected, busy = false, renderLabel, onClose, onChoose, onPointerEnter, onPointerLeave, takeFocus = true }: { readonly anchor: HTMLElement; readonly label: string; readonly choices: readonly (ProfileChoice & { readonly unavailable?: string })[] | null; readonly selected: string; readonly busy?: boolean; readonly renderLabel?: (choice: ProfileChoice) => ReactNode; readonly onClose: () => void; readonly onChoose: (value: string) => void; readonly onPointerEnter?: () => void; readonly onPointerLeave?: (to: EventTarget | null) => void; readonly takeFocus?: boolean }) {
   const compact = useCompact()
@@ -24,7 +25,7 @@ export const OptionChooser = memo(function OptionChooser({ anchor, label, choice
   return createPortal(<div ref={panel} data-carried-options={carried ? true : undefined} className="provider-menu agent-option-submenu" role="menu" tabIndex={-1} aria-label={label} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave && (event => onPointerLeave(event.relatedTarget))}>
     <PhoneSheet back={onClose} opener={anchor} deferFocus={compact} />
     <div className="agent-option-choices">
-      {choices?.length === 0 ? <span>No options available</span> : choices === null ? <span role="status">Loading…</span> : choices.map(choice => <ActionControl key={choice.value} action="agent.setting"><MenuChoice data-value={choice.value} role="menuitemradio" aria-checked={choice === current} data-tooltip={choice.unavailable ?? choice.label} data-tooltip-overflow="span" className={`${choice === current ? " selected" : ""}`} disabled={busy || choice.unavailable !== undefined} onClick={() => { onChoose(choice.value); anchor.focus() }}>{choice.value === "yolo" && choice.label === "Full access" ? <Icon name="unlock" /> : null}<span className={renderLabel ? "agent-option-choice-label" : undefined}>{renderLabel ? renderLabel(choice) : choice.label}</span></MenuChoice></ActionControl>)}
+      {choices?.length === 0 ? <span>No options available</span> : choices === null ? <span role="status" data-deferred-loading="true">Loading…</span> : choices.map(choice => <ActionControl key={choice.value} action="agent.setting"><MenuChoice data-value={choice.value} role="menuitemradio" aria-checked={choice === current} data-tooltip={choice.unavailable ?? choice.label} data-tooltip-overflow="span" className={`${choice === current ? " selected" : ""}`} disabled={busy || choice.unavailable !== undefined} onClick={() => { onChoose(choice.value); anchor.focus() }}>{choice.value === "yolo" && choice.label === "Full access" ? <Icon name="unlock" /> : null}<span className={renderLabel ? "agent-option-choice-label" : undefined}>{renderLabel ? renderLabel(choice) : choice.label}</span></MenuChoice></ActionControl>)}
     </div>
   </div>, host)
 })

@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { OpenArea } from "../design-system/OpenArea.js"
-import { MenuRow } from "../design-system/MenuRow.js"
 import { useAppVisibility } from "./data/use-messages-unread.js"
+import { useStableVisibleOrder } from "./data/use-machine-services.js"
 // The dock down the left side: the apps the person keeps, as small Desktop tiles in the person's order, then the open apps
 // that are not kept after a divider, and Settings and Start at its foot. A tile opens its app; its menu (right click) keeps or
 // removes it; tiles are dragged onto the dock, along it and off it. Hidden from the top bar, the dock slides in over the content
 // while the pointer rests at the left screen edge.
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react"
+import { memo, useCallback, useEffect, useRef, type RefObject } from "react"
 import { createPortal } from "react-dom"
 
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
 
-import { installedAppDockId, isSystemAppId, type MachineAppEntry } from "./machine-apps.js"
+import { installedAppDockId, type MachineAppEntry } from "./machine-apps.js"
 import { ActionControl } from "./action-control.js"
 import { dockApp, removableFromDock, settingsApp, type DockApp } from "./dock-apps.js"
 import { preloadPhoneFeatureChunk } from "./programs/program-windows-chunk.js"
@@ -21,7 +21,7 @@ import { Icon } from "./icon.js"
 import { AppIconArtwork } from "./app-icon.js"
 import { useCompact } from "./use-compact.js"
 import { StartButton } from "./start-button.js"
-import { useMenuKeys } from "./use-choice-menu.js"
+import { loadTileMenu } from "./lazy-surfaces.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
 import { prewarmHiddenPhoneFeature, useFastTouchTap } from "./use-fast-touch-tap.js"
@@ -98,7 +98,8 @@ export const Dock = memo(function Dock({ list, element, kept, open, badges, audi
   // A tile dragged along the dock leaves its place, and a gap opens where it would land.
   const visible = useAppVisibility()
   const isVisible = (entry: DockEntry) => entry.kind === "installed" || visible(entry.app)
-  const shown = kept.filter(id => id !== settingsApp.id && !(drag?.from === "dock" && drag.app.id === id)).flatMap(id => resolve(id) ?? []).filter(isVisible)
+  const filteredShown = kept.filter(id => id !== settingsApp.id && !(drag?.from === "dock" && drag.app.id === id)).flatMap(id => resolve(id) ?? []).filter(isVisible)
+  const shown = useStableVisibleOrder(filteredShown, entry => entry.id, kept.join("\0"))
   const transient = [...open].filter(id => !kept.includes(id) && id !== settingsApp.id && id !== drag?.app.id).flatMap(id => resolve(id) ?? []).filter(isVisible)
   const gapAt = drag?.overDock ? drag.index : -1
   const compact = useCompact()
@@ -159,7 +160,9 @@ const InstalledDockTile = memo(function InstalledDockTile({ dockId, app, open, g
     <li className={`dock-row${transient ? " transient" : ""}`}>
       <ActionControl action="app.open"><OpenArea className="dock-tile" data-dock-item={dockId} data-dock-app={app.installationId} data-kept={!transient} data-open={open ? "true" : undefined} aria-label={app.name} data-tooltip={app.name} data-tooltip-placement="right"
         onClick={() => { if (!press.consumeClick()) onOpen(app) }}
-        onPointerDown={press.onPointerDown}
+        onPointerEnter={() => { void loadTileMenu() }}
+        onFocus={() => { void loadTileMenu() }}
+        onPointerDown={event => { void loadTileMenu(); press.onPointerDown(event) }}
         onPointerMove={press.onPointerMove}
         onPointerUp={press.onPointerUp}
         onPointerCancel={press.onPointerCancel}
@@ -188,7 +191,7 @@ const DockTile = memo(function DockTile({ app, badge, playingAudio = false, open
   const held = useRef(false)
   const cancel = () => { if (hold.current !== null) clearTimeout(hold.current); hold.current = null }
   useEffect(() => cancel, [])
-  const prefetch = () => preloadPhoneFeatureChunk(app.id)
+  const prefetch = () => { preloadPhoneFeatureChunk(app.id); void loadTileMenu() }
   return <>
     <li className={`dock-drop-gap${gapBefore ? " open" : ""}`} aria-hidden="true" />
     <li className={`dock-row${transient ? " transient" : ""}`}>
@@ -198,6 +201,7 @@ const DockTile = memo(function DockTile({ app, badge, playingAudio = false, open
         onClick={() => { if (!held.current) onOpen(app); held.current = false }}
         onPointerDown={event => {
           held.current = false
+          if (event.button === 2 || event.pointerType === "touch") void loadTileMenu()
           if (beginDrag) { beginDrag(app, "dock", event); return }
           if (event.pointerType !== "touch") return
           const anchor = event.currentTarget, x = event.clientX, y = event.clientY
@@ -215,60 +219,6 @@ const DockTile = memo(function DockTile({ app, badge, playingAudio = false, open
       </OpenArea></ActionControl>
     </li>
   </>
-})
-
-/** A tile's menu: Open (Show when open), Keep in dock / Remove from dock, and Delete for non-system installed Apps. */
-export const TileMenu = memo(function TileMenu({ menu, host, kept, removable, open, onOpen, onKeep, onRemove, onDelete, onClose, order, move }: {
-  readonly order?: readonly string[]
-  readonly move?: (id: string, index: number) => void
-  readonly menu: DockMenu
-  readonly host: HTMLElement
-  readonly kept: boolean
-  /** The Desktop and Apps stay in the dock: their menu has no Remove. */
-  readonly removable: boolean
-  readonly open: boolean
-  readonly onOpen: () => void
-  readonly onKeep: () => void
-  readonly onRemove: () => void
-  readonly onDelete?: () => void
-  readonly onClose: () => void
-}) {
-  const compact = useCompact()
-  const id = dockMenuId(menu)
-  const label = menu.kind === "installed" ? menu.app.name : menu.app.label
-  const canDelete = menu.kind === "installed" && !isSystemAppId(menu.app.appId) && onDelete !== undefined
-  const index = order?.indexOf(id) ?? -1
-  const panel = useRef<HTMLDivElement>(null)
-  const [place, setPlace] = useState<CSSProperties>({ left: menu.x, top: menu.y, visibility: "hidden" })
-  useLayoutEffect(() => {
-    const element = panel.current!, view = element.ownerDocument.defaultView!
-    element.style.left = "0px"
-    element.style.top = "0px"
-    const origin = element.getBoundingClientRect()
-    const left = Math.max(8, Math.min(menu.x + 2, view.innerWidth - element.offsetWidth - 8)) - origin.left
-    const top = Math.max(8, Math.min(menu.y + 2, view.innerHeight - element.offsetHeight - 8)) - origin.top
-    // Make the menu visible before focusing so browsers don't ignore focus() on a hidden element and leave focus on another tile.
-    element.style.left = `${left}px`
-    element.style.top = `${top}px`
-    element.style.visibility = ""
-    setPlace({ left, top })
-    menu.anchor.setAttribute("data-tile-menu-open", "true")
-    element.querySelector<HTMLElement>("button")?.focus({ preventScroll: true })
-    return () => { menu.anchor.removeAttribute("data-tile-menu-open") }
-  }, [menu, host])
-  useMenuKeys(menu.anchor, panel, onClose)
-  useFastTouchTap(panel, compact, 'button[role="menuitem"]:not(:disabled)', ".dock-tile-menu")
-  const choose = (action: () => void) => () => { onClose(); action() }
-  return createPortal(<div ref={panel} className="provider-menu agent-options-menu agent-row-options-menu dock-tile-menu" role="menu" aria-label={`${label} options`} style={place}>
-    <div className="agent-option-list">
-      <ActionControl action="app.open"><MenuRow className="agent-management-option" role="menuitem" data-action="tile-open" onClick={choose(onOpen)}><span>{open ? "Show" : "Open"}</span><Icon name="popout" /></MenuRow></ActionControl>
-      {kept
-        ? removable ? <ActionControl action="dock.remove"><MenuRow className="agent-management-option" role="menuitem" data-action="tile-remove" onClick={choose(onRemove)}><span>Remove from dock</span><Icon name="minus" /></MenuRow></ActionControl> : null
-        : <ActionControl action="dock.keep"><MenuRow className="agent-management-option" role="menuitem" data-action="tile-keep" onClick={choose(onKeep)}><span>Keep in dock</span><Icon name="pin" /></MenuRow></ActionControl>}
-      {compact && move && order && index >= 0 && [-1, 1].map(step => <ActionControl key={step} action="dock.reorder"><MenuRow role="menuitem" disabled={index + step < 0 || index + step >= order.length} onClick={choose(() => move(id, index + step))}>{step < 0 ? "Move earlier" : "Move later"}</MenuRow></ActionControl>)}
-      {canDelete ? <MenuRow className="agent-management-option" role="menuitem" data-action="tile-delete" onClick={choose(onDelete)}><span>Uninstall</span><Icon name="trash" /></MenuRow> : null}
-    </div>
-  </div>, host)
 })
 
 /** The tile under the pointer while it is dragged; a kept tile off the dock fades and says it will be removed. */

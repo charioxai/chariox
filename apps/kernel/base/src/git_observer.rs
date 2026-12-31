@@ -969,6 +969,9 @@ pub fn append_observations(
     history: &OperationalHistoryStore,
     observations: Vec<RemoteGitObservation>,
 ) -> Result<Vec<HistoryEvent>, DaemonError> {
+    if !history.capture_enabled() {
+        return Ok(Vec::new());
+    }
     let mut events = Vec::new();
     for observation in observations {
         let sequence = history.reserve_sequence();

@@ -100,6 +100,7 @@ impl KernelRuntimeState {
                 append: false,
                 submit: false,
                 expected_document_url: Some(url.clone()),
+                username_target: false,
             },
             _ => return outcome(id, HandoffStatus::Failed, kind, Some("invalid_action")),
         };
@@ -204,7 +205,9 @@ impl KernelRuntimeState {
         key: &str,
         value: &str,
     ) -> Result<(), DaemonError> {
-        let host = url::Url::parse(&handoff.target.origin)
+        let exact_origin = crate::config::vault_use::vault_origin(&handoff.target.origin)
+            .map_err(|_| handoff_error("invalid hand-off origin"))?;
+        let host = url::Url::parse(&exact_origin)
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned))
             .ok_or_else(|| handoff_error("invalid hand-off origin"))?;
@@ -223,7 +226,13 @@ impl KernelRuntimeState {
         let registry = crate::credential::CharioxCredentialRegistry::user()?;
         // The owner chose this key and typed this value: it replaces a Vault value that has no
         // record. An existing record of another use stays; only the agent flows ask for `overwrite`.
-        self.save_owner_handoff_credential(&service, &registry, credential, value)
-            .await
+        self.save_owner_handoff_credential(
+            &service,
+            &registry,
+            credential,
+            value,
+            Some(&exact_origin),
+        )
+        .await
     }
 }

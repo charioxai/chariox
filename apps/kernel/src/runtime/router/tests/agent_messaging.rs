@@ -65,6 +65,15 @@ async fn runtime_mcp_agents_can_message_and_steer_each_other_by_unique_alias_inn
             std::env::temp_dir().to_string_lossy(),
         ))
         .expect("session should be created");
+    let _attachment_cleanup = crate::test_support::TestTempPath::in_shared_directory(
+        crate::boundary_helpers::prompt_attachment_materialization::inline_prompt_attachment_root(
+            session.id(),
+            "placeholder",
+        )
+        .parent()
+        .expect("attachment root has session dir")
+        .to_path_buf(),
+    );
     let sender = app
         .agents_mut()
         .alias_agent(sender.id(), Some("router".to_string()))
@@ -297,9 +306,13 @@ async fn runtime_mcp_agents_can_message_and_steer_each_other_by_unique_alias_inn
         reviewer_prompt.attachments()[0].filename(),
         Some("diagram.png")
     );
+    let diagram_path = crate::provider::prompt_attachments::resolve_local_attachment_path(
+        reviewer_prompt.attachments()[0].url(),
+    )
+    .expect("inline image attachment should materialize to a local file");
     assert_eq!(
-        reviewer_prompt.attachments()[0].contents_base64(),
-        Some("aGVsbG8=")
+        std::fs::read(&diagram_path).expect("materialized diagram should exist on disk"),
+        b"hello"
     );
     assert!(reviewer_prompt
         .hidden_system_context()
@@ -1806,13 +1819,164 @@ fn deadline_refuses_later_messages_and_settles_the_queued_message_once() {
             })
             .collect();
         assert_eq!(deadline_notices.len(), 2);
+        let expected_person_notice = format!("deadline-target’s time limit ended at {time}.");
         for notice in &deadline_notices {
             assert_eq!(
                 notice.notice_kind,
                 Some(crate::history::RuntimeNoticeKind::Error),
                 "sender deadline refusal must be visible as an error notice: {notice:?}"
             );
+            assert_eq!(
+                notice.text, expected_person_notice,
+                "Row 3016: person conversation notice must be one short sentence with target name and time, without agent commands"
+            );
+            assert!(
+                !notice.text.contains("agent deadline")
+                    && !notice.text.contains('`')
+                    && !notice.text.contains("chariox."),
+                "Row 3016: person notice leaked agent command text: {}",
+                notice.text
+            );
         }
+    });
+}
+
+#[test]
+fn row3016_sub_agent_messaging_stopped_parent_keeps_receiver_line_for_agent_only() {
+    use crate::durable_state::agent_lifecycle::Operation;
+
+    run_agent_message_test_with_large_stack("row-3016-stopped-parent-notice", || async {
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (room, lead) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                "row-3016-stopped-parent",
+                std::env::temp_dir().to_string_lossy(),
+            ))
+            .unwrap();
+        let lead = app
+            .agents_mut()
+            .alias_agent(lead.id(), Some("lead".into()))
+            .unwrap();
+        let _lead_run = launch_test_provider(
+            &mut app,
+            room.id(),
+            lead.id(),
+            "dev-stub",
+            "dev-stub",
+            "lead-model",
+        );
+        let parent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(room.id(), "dev-stub")
+                    .with_alias("coordinator")
+                    .with_parent_agent_id(lead.id()),
+            )
+            .unwrap();
+        let _parent_run = launch_test_provider(
+            &mut app,
+            room.id(),
+            parent.id(),
+            "dev-stub",
+            "dev-stub",
+            "parent-model",
+        );
+        let child = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(room.id(), "dev-stub")
+                    .with_alias("worker")
+                    .with_parent_agent_id(parent.id()),
+            )
+            .unwrap();
+        let run = launch_test_provider(
+            &mut app,
+            room.id(),
+            child.id(),
+            "dev-stub",
+            "dev-stub",
+            "child-model",
+        );
+        let child_prompt = app
+            .sessions()
+            .get_session(room.id())
+            .unwrap()
+            .active_prompt_for_agent(child.id())
+            .map(|prompt| prompt.id().to_owned())
+            .unwrap_or_else(|| start_agent_message_sender_turn(&mut app, room.id(), child.id()));
+        let token = run.runtime_mcp_auth_token().unwrap().to_owned();
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(app.clone(), 4);
+        let deadline = crate::session::unix_epoch_ms() + 60_000;
+        {
+            let app = app.lock().await;
+            app.durable_state_store()
+                .agent_lifecycle(Operation::SetDeadline {
+                    room: room.id().into(),
+                    agent: parent.id().into(),
+                    deadline: Some(deadline),
+                })
+                .unwrap();
+            app.durable_state_store()
+                .agent_lifecycle(Operation::ReachDeadline {
+                    room: room.id().into(),
+                    agent: parent.id().into(),
+                    now: deadline,
+                    stopped: true,
+                })
+                .unwrap();
+        }
+        let time = chrono::DateTime::from_timestamp_millis(deadline as i64)
+            .unwrap()
+            .format("%Y-%m-%d %H:%M:%S UTC");
+        let refused = router
+            .runtime_state
+            .dispatch_authenticated_runtime_tool_call(
+                &token,
+                crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
+                serde_json::json!({
+                    "agent": parent.id(),
+                    "origin_prompt_id": child_prompt,
+                    "message": "Finished step 1",
+                    "urgent": false,
+                    "reply_requested": false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!refused.ok);
+        assert_eq!(refused.payload["code"], "agent_deadline_reached");
+        let agent_error = refused.payload["error"].as_str().unwrap();
+        assert!(
+            agent_error.contains("`agent deadline <agent> <duration|none>`")
+                && agent_error
+                    .contains("Send your results and questions to lead with chariox.send_agent_message."),
+            "agent tool answer must keep exact instruction and living-ancestor receiver line: {agent_error}"
+        );
+        let notices: Vec<_> = router
+            .operational_history_store
+            .load_session_events(room.id(), Some(child.id()))
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| event.to_session_history_entry())
+            .filter(|entry| {
+                entry.kind == crate::history::SessionHistoryEntryKind::Notice
+                    && entry.notice_reason
+                        == Some(crate::history::SessionHistoryNoticeReason::AgentDeadlineReached)
+            })
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(
+            notices[0].text,
+            format!("coordinator’s time limit ended at {time}.")
+        );
+        assert!(
+            !notices[0].text.contains("agent deadline")
+                && !notices[0].text.contains("chariox.send_agent_message")
+                && !notices[0].text.contains('`'),
+            "person notice must not carry agent commands: {}",
+            notices[0].text
+        );
     });
 }
 
@@ -2500,5 +2664,1021 @@ fn row262_room_command_agent_status_matches_get_session_agent() {
             "{:?}",
             via_unknown.payload
         );
+    });
+}
+
+#[test]
+fn send_agent_message_materializes_inline_file_attachments_to_disk() {
+    run_agent_message_test_with_large_stack("agent-message-inline-attachments", || async {
+        use base64::Engine as _;
+
+        let temp = crate::test_support::TestTempDir::new("agent-msg-attachments");
+        let existing_path = temp.path().join("existing.txt");
+        std::fs::write(&existing_path, "already on disk\n").expect("existing file should write");
+        let existing_url = format!("file://{}", existing_path.display());
+        let report_text = "# Report\nAll clear.\n";
+        let steer_text = "steered note body\n";
+
+        for room_agent_tools in [true, false] {
+            let mut config = DaemonConfig::for_tests();
+            config.room_agent_tools = room_agent_tools;
+            let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+            let (session, sender) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    "workspace-agent-attachments",
+                    temp.path().to_string_lossy(),
+                ))
+                .expect("session should be created");
+            let _cleanup = crate::test_support::TestTempPath::in_shared_directory(
+                crate::boundary_helpers::prompt_attachment_materialization::inline_prompt_attachment_root(
+                    session.id(),
+                    "placeholder",
+                )
+                .parent()
+                .expect("attachment root has session dir")
+                .to_path_buf(),
+            );
+            let sender = app
+                .agents_mut()
+                .alias_agent(sender.id(), Some("sender".to_string()))
+                .expect("sender alias");
+            let reviewer = spawn_test_agent(&mut app, session.id(), "reviewer", "dev-stub");
+            let sender_run = launch_test_provider(
+                &mut app,
+                session.id(),
+                sender.id(),
+                "dev-stub",
+                "dev-stub",
+                "sender-model",
+            );
+            let _reviewer_run = launch_test_provider(
+                &mut app,
+                session.id(),
+                reviewer.id(),
+                "dev-stub",
+                "dev-stub",
+                "reviewer-model",
+            );
+            let sender_prompt_id = if room_agent_tools {
+                let id = app
+                    .sessions()
+                    .get_session(session.id())
+                    .unwrap()
+                    .active_prompt_for_agent(sender.id())
+                    .expect("room fixture turn is running for sender")
+                    .id()
+                    .to_string();
+                if app
+                    .sessions()
+                    .get_session(session.id())
+                    .unwrap()
+                    .active_prompt_for_agent(reviewer.id())
+                    .is_some()
+                {
+                    app.prompt_owner_complete_active_prompt_only(session.id(), reviewer.id())
+                        .expect("clear fixture turn so reviewer starts idle");
+                }
+                id
+            } else {
+                start_agent_message_sender_turn(&mut app, session.id(), sender.id())
+            };
+            let sender_token = sender_run
+                .runtime_mcp_auth_token()
+                .expect("sender token")
+                .to_string();
+            let app = Arc::new(Mutex::new(app));
+            let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+            if room_agent_tools {
+                router
+                    .runtime_state
+                    .owned
+                    .durable_state_store
+                    .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                        owner: session.owner_user_id().into(),
+                        room: session.id().into(),
+                        agent: sender.id().into(),
+                        prompt: sender_prompt_id.clone(),
+                        run: Some(sender_run.id().into()),
+                        now: crate::session::unix_epoch_ms(),
+                    })
+                    .expect("sender lifecycle begin");
+            }
+
+            let first = router
+                .runtime_state
+                .dispatch_authenticated_runtime_tool_call(
+                    &sender_token,
+                    crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
+                    serde_json::json!({
+                        "agent": "@reviewer",
+                        "message": "Read the attached report.",
+                        "urgent": true,
+                        "origin_prompt_id": sender_prompt_id,
+                        "attachments": [
+                            {
+                                "url": "report.md",
+                                "mime": "text/markdown",
+                                "filename": "report.md",
+                                "contents_base64": base64::engine::general_purpose::STANDARD.encode(report_text),
+                            },
+                            {
+                                "url": "data:image/png;base64,aGVsbG8=",
+                                "mime": "image/png",
+                                "filename": "shot.png",
+                                "contents_base64": "aGVsbG8=",
+                            },
+                            {
+                                "url": existing_url,
+                                "mime": "text/plain",
+                                "filename": "existing.txt",
+                            },
+                        ],
+                    }),
+                )
+                .await
+                .expect("first send_agent_message should dispatch");
+            assert!(
+                first.ok,
+                "room_agent_tools={room_agent_tools} first send failed: {:?}",
+                first.payload
+            );
+
+            let snapshot = router
+                .runtime_state
+                .session_snapshot(session.id())
+                .await
+                .expect("session snapshot");
+            let active = snapshot
+                .active_prompt_for_agent(reviewer.id())
+                .expect("reviewer should have active prompt");
+            assert_eq!(active.attachments().len(), 3);
+
+            let report_att = &active.attachments()[0];
+            let report_ref =
+                crate::provider::prompt_attachments::format_file_attachment_reference(report_att);
+            let report_path =
+                crate::provider::prompt_attachments::resolve_local_attachment_path(report_att.url())
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "room_agent_tools={room_agent_tools}: expected local file path for report.md, got url={} ref={report_ref}",
+                            report_att.url()
+                        )
+                    });
+            assert!(
+                report_ref.contains(&report_path),
+                "prompt reference must name the materialized path: {report_ref}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&report_path)
+                    .expect("materialized report.md must exist on disk"),
+                report_text
+            );
+
+            let pic_att = &active.attachments()[1];
+            assert!(crate::provider::prompt_attachments::is_picture_attachment(
+                pic_att
+            ));
+            let pic_path =
+                crate::provider::prompt_attachments::resolve_local_attachment_path(pic_att.url())
+                    .expect("materialized picture should have local path");
+            assert_eq!(
+                std::fs::read(&pic_path).expect("materialized picture should exist on disk"),
+                b"hello"
+            );
+
+            let existing_att = &active.attachments()[2];
+            assert_eq!(
+                crate::provider::prompt_attachments::resolve_local_attachment_path(
+                    existing_att.url()
+                )
+                .as_deref(),
+                Some(existing_path.to_string_lossy().as_ref())
+            );
+            assert_eq!(
+                std::fs::read_to_string(&existing_path).expect("real file path stays intact"),
+                "already on disk\n"
+            );
+
+            let second = router
+                .runtime_state
+                .dispatch_authenticated_runtime_tool_call(
+                    &sender_token,
+                    crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
+                    serde_json::json!({
+                        "agent": "@reviewer",
+                        "message": "Also check the steered note.",
+                        "urgent": true,
+                        "origin_prompt_id": sender_prompt_id,
+                        "attachments": [
+                            {
+                                "url": "steer.md",
+                                "mime": "text/markdown",
+                                "filename": "steer.md",
+                                "contents_base64": base64::engine::general_purpose::STANDARD.encode(steer_text),
+                            }
+                        ],
+                    }),
+                )
+                .await
+                .expect("steer send_agent_message should dispatch");
+            assert!(
+                second.ok,
+                "room_agent_tools={room_agent_tools} steer send failed: {:?}",
+                second.payload
+            );
+
+            let history = router
+                .runtime_state
+                .owned
+                .operational_history_store
+                .load_session_history_entries(session.id(), Some(reviewer.id()))
+                .expect("history entries");
+            let steered_att = history
+                .iter()
+                .flat_map(|entry| entry.attachments.iter())
+                .find(|att| att.filename.as_deref() == Some("steer.md"))
+                .expect("steered attachment should be recorded in history");
+            let steer_path =
+                crate::provider::prompt_attachments::resolve_local_attachment_path(&steered_att.url)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "room_agent_tools={room_agent_tools}: expected local file path for steered steer.md, got url={}",
+                            steered_att.url
+                        )
+                    });
+            assert_eq!(
+                std::fs::read_to_string(&steer_path)
+                    .expect("materialized steer.md must exist on disk"),
+                steer_text
+            );
+        }
+    });
+}
+
+#[test]
+fn send_agent_message_validates_inline_base64_and_recovers_from_unreadable_stored_attachment() {
+    run_agent_message_test_with_large_stack("agent-message-base64-validation", || async {
+        let temp = crate::test_support::TestTempDir::new("agent-msg-base64-validation");
+
+        for room_agent_tools in [true, false] {
+            let mut config = DaemonConfig::for_tests();
+            config.room_agent_tools = room_agent_tools;
+            let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+            let (session, sender) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    "workspace-agent-base64",
+                    temp.path().to_string_lossy(),
+                ))
+                .expect("session should be created");
+            let _cleanup = crate::test_support::TestTempPath::in_shared_directory(
+                crate::boundary_helpers::prompt_attachment_materialization::inline_prompt_attachment_root(
+                    session.id(),
+                    "placeholder",
+                )
+                .parent()
+                .expect("attachment root has session dir")
+                .to_path_buf(),
+            );
+            let sender = app
+                .agents_mut()
+                .alias_agent(sender.id(), Some("sender".to_string()))
+                .expect("sender alias");
+            let reviewer = spawn_test_agent(&mut app, session.id(), "reviewer", "dev-stub");
+            let sender_run = launch_test_provider(
+                &mut app,
+                session.id(),
+                sender.id(),
+                "dev-stub",
+                "dev-stub",
+                "sender-model",
+            );
+            let reviewer_run = launch_test_provider(
+                &mut app,
+                session.id(),
+                reviewer.id(),
+                "dev-stub",
+                "dev-stub",
+                "reviewer-model",
+            );
+            let sender_prompt_id = if room_agent_tools {
+                let id = app
+                    .sessions()
+                    .get_session(session.id())
+                    .unwrap()
+                    .active_prompt_for_agent(sender.id())
+                    .expect("room fixture turn is running for sender")
+                    .id()
+                    .to_string();
+                if app
+                    .sessions()
+                    .get_session(session.id())
+                    .unwrap()
+                    .active_prompt_for_agent(reviewer.id())
+                    .is_some()
+                {
+                    app.prompt_owner_complete_active_prompt_only(session.id(), reviewer.id())
+                        .expect("clear fixture turn so reviewer starts idle");
+                }
+                id
+            } else {
+                start_agent_message_sender_turn(&mut app, session.id(), sender.id())
+            };
+            let sender_token = sender_run
+                .runtime_mcp_auth_token()
+                .expect("sender token")
+                .to_string();
+            let app = Arc::new(Mutex::new(app));
+            let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+            if room_agent_tools {
+                router
+                    .runtime_state
+                    .owned
+                    .durable_state_store
+                    .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                        owner: session.owner_user_id().into(),
+                        room: session.id().into(),
+                        agent: sender.id().into(),
+                        prompt: sender_prompt_id.clone(),
+                        run: Some(sender_run.id().into()),
+                        now: crate::session::unix_epoch_ms(),
+                    })
+                    .expect("sender lifecycle begin");
+            }
+
+            // 1) Invalid base64 must be refused at send time with a sentence naming the file
+            // and without storing anything in the receiver's inbox.
+            let bad = router
+                .runtime_state
+                .dispatch_authenticated_runtime_tool_call(
+                    &sender_token,
+                    crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
+                    serde_json::json!({
+                        "agent": "@reviewer",
+                        "message": "Broken attachment check.",
+                        "urgent": false,
+                        "origin_prompt_id": sender_prompt_id,
+                        "attachments": [
+                            {
+                                "url": "broken-notes.txt",
+                                "mime": "text/plain",
+                                "filename": "broken-notes.txt",
+                                "contents_base64": "%%%not-valid-base64%%%",
+                            }
+                        ],
+                    }),
+                )
+                .await
+                .expect("bad send_agent_message should dispatch");
+            assert!(
+                !bad.ok,
+                "room_agent_tools={room_agent_tools}: invalid base64 must be refused at send time, got {:?}",
+                bad.payload
+            );
+            let bad_error = bad.payload["error"].as_str().unwrap_or_default();
+            assert!(
+                bad_error.contains("broken-notes.txt"),
+                "room_agent_tools={room_agent_tools}: refusal must name the file, got {bad_error:?}"
+            );
+            if room_agent_tools {
+                let pending = router
+                    .runtime_state
+                    .owned
+                    .durable_state_store
+                    .agent_inbox_recent(session.id(), reviewer.id(), 20)
+                    .expect("inbox events");
+                assert!(
+                    pending.is_empty(),
+                    "refused invalid base64 must not be stored in inbox: {pending:?}"
+                );
+            }
+
+            // 2) Line-wrapped / whitespace-padded base64 (as `base64 file` produces) must succeed.
+            let wrapped = router
+                .runtime_state
+                .dispatch_authenticated_runtime_tool_call(
+                    &sender_token,
+                    crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
+                    serde_json::json!({
+                        "agent": "@reviewer",
+                        "message": "Read the wrapped file.",
+                        "urgent": true,
+                        "origin_prompt_id": sender_prompt_id,
+                        "attachments": [
+                            {
+                                "url": "wrapped.txt",
+                                "mime": "text/plain",
+                                "filename": "wrapped.txt",
+                                "contents_base64": "SGVs\nbG8g\r\nd29y bGQh\n",
+                            }
+                        ],
+                    }),
+                )
+                .await
+                .expect("wrapped send_agent_message should dispatch");
+            assert!(
+                wrapped.ok,
+                "room_agent_tools={room_agent_tools}: wrapped base64 must succeed, got {:?}",
+                wrapped.payload
+            );
+            let snapshot = router
+                .runtime_state
+                .session_snapshot(session.id())
+                .await
+                .expect("session snapshot");
+            let active = snapshot
+                .active_prompt_for_agent(reviewer.id())
+                .expect("reviewer should receive wrapped attachment turn");
+            assert_eq!(active.attachments().len(), 1);
+            let wrapped_path = crate::provider::prompt_attachments::resolve_local_attachment_path(
+                active.attachments()[0].url(),
+            )
+            .expect("wrapped attachment must materialize to local file");
+            assert_eq!(
+                std::fs::read_to_string(&wrapped_path).expect("wrapped file on disk"),
+                "Hello world!"
+            );
+
+            // 3) In durable inbox delivery, a pre-existing stored row with unreadable base64
+            // must still deliver with a plain line naming the file and never block a normal
+            // message queued behind it.
+            if room_agent_tools {
+                let settle_reviewer_turn = |prompt_id: &str| {
+                    router
+                        .runtime_state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Settle {
+                            room: session.id().into(),
+                            agent: reviewer.id().into(),
+                            prompt: prompt_id.into(),
+                            run: reviewer_run.id().into(),
+                            has_answer: true,
+                            cancelled: false,
+                            now: crate::session::unix_epoch_ms(),
+                        })
+                        .expect("settle reviewer lifecycle task");
+                };
+                {
+                    let prev_prompt_id = active.id().to_string();
+                    let mut guard = app.lock().await;
+                    guard
+                        .prompt_owner_complete_active_prompt_only(session.id(), reviewer.id())
+                        .expect("complete reviewer turn before stored-row check");
+                    settle_reviewer_turn(&prev_prompt_id);
+                }
+                let sender_task = router
+                    .runtime_state
+                    .owned
+                    .durable_state_store
+                    .agent_turn_task(session.id(), sender.id(), &sender_prompt_id)
+                    .expect("sender task lookup")
+                    .expect("sender task exists");
+                let mut corrupt_event = crate::durable_state::agent_lifecycle::occurrence(
+                    session.id(),
+                    reviewer.id(),
+                    sender.id(),
+                    &format!("{sender_prompt_id}:corrupt-stored"),
+                    "message",
+                    serde_json::json!({
+                        "message": "First message with corrupt file.",
+                        "sender_agent_id": sender.id(),
+                        "sender_room_id": session.id(),
+                        "sender_prompt_id": sender_prompt_id,
+                        "no_reply": false,
+                        "attachments": [
+                            {
+                                "url": "corrupt.txt",
+                                "mime": "text/plain",
+                                "filename": "corrupt.txt",
+                                "contents_base64": "%%%broken%%%",
+                            },
+                            {
+                                "url": "good.txt",
+                                "mime": "text/plain",
+                                "filename": "good.txt",
+                                "contents_base64": "b2s=",
+                            }
+                        ],
+                    }),
+                );
+                corrupt_event.urgent = true;
+                corrupt_event.reply_requested = true;
+                let crate::durable_state::agent_lifecycle::Outcome::Event(stored_corrupt) = router
+                    .runtime_state
+                    .owned
+                    .durable_state_store
+                    .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Send {
+                        task: sender_task.task_id,
+                        prompt: sender_prompt_id.clone(),
+                        event: corrupt_event,
+                    })
+                    .expect("store corrupt inbox row")
+                else {
+                    unreachable!();
+                };
+
+                let normal_behind = router
+                    .runtime_state
+                    .dispatch_authenticated_runtime_tool_call(
+                        &sender_token,
+                        crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
+                        serde_json::json!({
+                            "agent": "@reviewer",
+                            "message": "Second normal message behind corrupt row.",
+                            "urgent": true,
+                            "origin_prompt_id": sender_prompt_id,
+                            "attachments": [
+                                {
+                                    "url": "second.txt",
+                                    "mime": "text/plain",
+                                    "filename": "second.txt",
+                                    "contents_base64": "c2Vjb25k",
+                                }
+                            ],
+                        }),
+                    )
+                    .await
+                    .expect("normal message behind corrupt row should dispatch");
+                assert!(
+                    normal_behind.ok,
+                    "normal message send failed: {:?}",
+                    normal_behind.payload
+                );
+                router
+                    .runtime_state
+                    .wait_for_inbox_deliveries_for_tests()
+                    .await;
+                if router
+                    .runtime_state
+                    .session_snapshot(session.id())
+                    .await
+                    .expect("pre-check snapshot")
+                    .active_prompt_for_agent(reviewer.id())
+                    .is_none()
+                {
+                    router
+                        .runtime_state
+                        .deliver_agent_inbox_for_test(session.id(), reviewer.id())
+                        .await
+                        .expect("delivering stored corrupt row must not fail or block queue");
+                }
+
+                let first_snapshot = router
+                    .runtime_state
+                    .session_snapshot(session.id())
+                    .await
+                    .expect("first snapshot");
+                let first_prompt = first_snapshot
+                    .active_prompt_for_agent(reviewer.id())
+                    .expect("corrupt stored row must still deliver its turn");
+                assert!(
+                    first_prompt
+                        .prompt()
+                        .contains("First message with corrupt file."),
+                    "first prompt body missing: {}",
+                    first_prompt.prompt()
+                );
+                assert!(
+                    first_prompt.prompt().contains("corrupt.txt"),
+                    "first prompt must include a line naming the unreadable file: {}",
+                    first_prompt.prompt()
+                );
+                assert_eq!(
+                    first_prompt.attachments().len(),
+                    1,
+                    "valid sibling attachment should still be delivered: {:?}",
+                    first_prompt.attachments()
+                );
+                let good_path = crate::provider::prompt_attachments::resolve_local_attachment_path(
+                    first_prompt.attachments()[0].url(),
+                )
+                .expect("good sibling attachment materialized");
+                assert_eq!(std::fs::read_to_string(&good_path).unwrap(), "ok");
+
+                let stored_row = router
+                    .runtime_state
+                    .owned
+                    .durable_state_store
+                    .agent_inbox_event(stored_corrupt.sequence)
+                    .expect("corrupt row lookup")
+                    .expect("corrupt row exists")
+                    .0;
+                assert_ne!(
+                    stored_row.state, "pending",
+                    "corrupt row must not stay pending at queue front"
+                );
+
+                // Complete first turn and confirm the normal second message behind it arrives.
+                {
+                    let first_prompt_id = first_prompt.id().to_string();
+                    let mut guard = app.lock().await;
+                    guard
+                        .prompt_owner_complete_active_prompt_only(session.id(), reviewer.id())
+                        .expect("complete first turn");
+                    settle_reviewer_turn(&first_prompt_id);
+                }
+                router
+                    .runtime_state
+                    .deliver_agent_inbox_for_test(session.id(), reviewer.id())
+                    .await
+                    .expect("deliver second normal message");
+
+                let second_snapshot = router
+                    .runtime_state
+                    .session_snapshot(session.id())
+                    .await
+                    .expect("second snapshot");
+                let second_prompt = second_snapshot
+                    .active_prompt_for_agent(reviewer.id())
+                    .expect("normal second message behind corrupt row must arrive");
+                assert!(
+                    second_prompt
+                        .prompt()
+                        .contains("Second normal message behind corrupt row."),
+                    "second prompt body missing: {}",
+                    second_prompt.prompt()
+                );
+                assert_eq!(second_prompt.attachments().len(), 1);
+                let second_path =
+                    crate::provider::prompt_attachments::resolve_local_attachment_path(
+                        second_prompt.attachments()[0].url(),
+                    )
+                    .expect("second attachment materialized");
+                assert_eq!(std::fs::read_to_string(&second_path).unwrap(), "second");
+            }
+        }
+    });
+}
+
+#[test]
+fn durable_prompt_attachments_survive_kernel_restart_after_tmpdir_wipe_and_refuse_unwritable_dir() {
+    run_agent_message_test_with_large_stack("durable-prompt-attachments", || async {
+        use base64::Engine as _;
+
+        struct RestoreCharioxHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreCharioxHome {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("CHARIOX_HOME", value),
+                    None => std::env::remove_var("CHARIOX_HOME"),
+                }
+            }
+        }
+
+        let temp = crate::test_support::TestTempDir::new("durable-prompt-att");
+        let chariox_home = temp.path().join("chariox-home");
+        std::fs::create_dir_all(&chariox_home).expect("chariox home dir");
+        let _restore_home = RestoreCharioxHome(std::env::var_os("CHARIOX_HOME"));
+        std::env::set_var("CHARIOX_HOME", &chariox_home);
+
+        let expected_durable_root = chariox_home.join(
+            crate::boundary_helpers::prompt_attachment_materialization::INLINE_PROMPT_ATTACHMENT_DIR,
+        );
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+
+        let (session_id, agent_id, attachment_path_str, tmp_existing_path) = {
+            let mut app = DaemonApp::bootstrap(config.clone()).expect("boot kernel 1");
+            let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    "workspace-durable-att",
+                    temp.path().to_string_lossy(),
+                ))
+                .expect("create session");
+            let _run = launch_test_provider(
+                &mut app,
+                session.id(),
+                agent.id(),
+                "dev-stub",
+                "dev-stub",
+                "durable-model",
+            );
+            let client_attachment = crate::app::KernelSessionService::new(&mut app)
+                .attach(crate::attachment::AttachRequest::new(
+                    session.id(),
+                    "client-durable-att",
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ))
+                .expect("attach client");
+            let app = Arc::new(Mutex::new(app));
+            let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+
+            let old_tmp_file = temp.path().join("legacy-tmp-note.txt");
+            std::fs::write(&old_tmp_file, "legacy temp note\n").expect("write legacy temp");
+            let old_tmp_url = format!("file://{}", old_tmp_file.display());
+
+            let queued_req =
+                crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+                    session_id: session.id().to_string(),
+                    attachment_id: client_attachment.id().to_string(),
+                    target_agent_id: Some(agent.id().to_string()),
+                    prompt: "Read the queued durable file after restart.".to_string(),
+                    attachments: vec![
+                        crate::session::PromptAttachment::new(
+                            "chariox-terminal://attachment/0",
+                            "text/plain",
+                            Some("queued-across-restart.txt".to_string()),
+                        )
+                        .with_contents_base64(
+                            base64::engine::general_purpose::STANDARD
+                                .encode("SURVIVES_RESTART_AND_TMP_WIPE\n"),
+                        ),
+                        crate::session::PromptAttachment::new(
+                            old_tmp_url.clone(),
+                            "text/plain",
+                            Some("legacy-tmp-note.txt".to_string()),
+                        ),
+                    ],
+                });
+            let cmd = crate::runtime::command::KernelCommand::from_local_request(
+                "cmd-queued-att",
+                None,
+                None,
+                &queued_req,
+            );
+            router
+                .dispatch(cmd, queued_req)
+                .await
+                .expect("queued prompt with inline attachment must succeed");
+
+            let snapshot = router
+                .runtime_state
+                .session_snapshot(session.id())
+                .await
+                .expect("snapshot");
+            let queued = snapshot
+                .queued_prompts_for_agent(agent.id())
+                .and_then(|q| q.back())
+                .expect("prompt must be queued");
+            let materialized_path =
+                crate::provider::prompt_attachments::resolve_local_attachment_path(
+                    queued.attachments()[0].url(),
+                )
+                .expect("queued attachment materialized");
+            assert!(
+                std::path::Path::new(&materialized_path).starts_with(&expected_durable_root),
+                "attachment must be stored under durable root {}, got {materialized_path}",
+                expected_durable_root.display()
+            );
+            assert_eq!(queued.attachments()[1].url(), old_tmp_url);
+
+            let temp_session_dir = std::env::temp_dir()
+                .join(crate::boundary_helpers::prompt_attachment_materialization::INLINE_PROMPT_ATTACHMENT_DIR)
+                .join(session.id());
+            let _ = std::fs::remove_dir_all(&temp_session_dir);
+
+            (
+                session.id().to_string(),
+                agent.id().to_string(),
+                materialized_path,
+                old_tmp_file,
+            )
+        };
+
+        // Restart a fresh kernel on the same durable state after temp wipe.
+        let restarted = crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await;
+        let restored_session = restarted
+            .sessions()
+            .get_session(&session_id)
+            .expect("session restored across restart");
+        let restored_queued = restored_session
+            .queued_prompts_for_agent(&agent_id)
+            .and_then(|q| q.back())
+            .expect("queued prompt restored across restart");
+        assert_eq!(
+            crate::provider::prompt_attachments::resolve_local_attachment_path(
+                restored_queued.attachments()[0].url(),
+            )
+            .as_deref(),
+            Some(attachment_path_str.as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&attachment_path_str)
+                .expect("durable attachment must still exist on disk after restart and temp wipe"),
+            "SURVIVES_RESTART_AND_TMP_WIPE\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&tmp_existing_path).expect("old temp file untouched"),
+            "legacy temp note\n"
+        );
+
+        // Room deletion in this commit leaves durable attachment files intact (row 3198 owns purge).
+        let restarted_router =
+            CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(restarted)), 4);
+        restarted_router
+            .runtime_state
+            .delete_session_ref(&session_id, None)
+            .await
+            .expect("delete isolated test room");
+        assert!(
+            std::path::Path::new(&attachment_path_str).is_file(),
+            "durable prompt attachment must remain on disk after Room deletion"
+        );
+
+        // Unwritable durable folder refuses cleanly without half-sending, and long/special
+        // filenames deliver cleanly via send_agent_message while preserving full display names.
+        let mut config2 = DaemonConfig::for_tests();
+        config2.room_agent_tools = true;
+        let mut app2 = DaemonApp::bootstrap(config2).expect("boot kernel 2");
+        let (session2, sender2) = crate::app::KernelSessionService::new(&mut app2)
+            .create_session(CreateSessionRequest::new(
+                "workspace-durable-att-2",
+                temp.path().to_string_lossy(),
+            ))
+            .expect("create session 2");
+        let sender2 = app2
+            .agents_mut()
+            .alias_agent(sender2.id(), Some("sender2".to_string()))
+            .expect("sender2 alias");
+        let other_agent = spawn_test_agent(&mut app2, session2.id(), "blocked-agent", "dev-stub");
+        let _other_run = launch_test_provider(
+            &mut app2,
+            session2.id(),
+            other_agent.id(),
+            "dev-stub",
+            "dev-stub",
+            "blocked-model",
+        );
+        let blocker_path = expected_durable_root
+            .join(session2.id())
+            .join(other_agent.id());
+        std::fs::create_dir_all(blocker_path.parent().unwrap()).expect("session2 att dir");
+        std::fs::write(&blocker_path, b"not a directory").expect("place blocking file");
+        let client_attachment = crate::app::KernelSessionService::new(&mut app2)
+            .attach(crate::attachment::AttachRequest::new(
+                session2.id(),
+                "client-durable-att-2",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attach client 2");
+        let receiver = spawn_test_agent(&mut app2, session2.id(), "long-receiver", "dev-stub");
+        let _receiver_run = launch_test_provider(
+            &mut app2,
+            session2.id(),
+            receiver.id(),
+            "dev-stub",
+            "dev-stub",
+            "long-receiver-model",
+        );
+        if app2
+            .sessions()
+            .get_session(session2.id())
+            .unwrap()
+            .active_prompt_for_agent(receiver.id())
+            .is_some()
+        {
+            app2.prompt_owner_complete_active_prompt_only(session2.id(), receiver.id())
+                .expect("clear fixture turn");
+        }
+        let sender_run = launch_test_provider(
+            &mut app2,
+            session2.id(),
+            sender2.id(),
+            "dev-stub",
+            "dev-stub",
+            "sender-2-model",
+        );
+        let sender_prompt_id = app2
+            .sessions()
+            .get_session(session2.id())
+            .unwrap()
+            .active_prompt_for_agent(sender2.id())
+            .expect("sender2 active prompt")
+            .id()
+            .to_string();
+        let owner_user_id = session2.owner_user_id().to_string();
+        let session2_id = session2.id().to_string();
+        let router2 = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app2)), 4);
+
+        let unwritable_req =
+            crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+                session_id: session2_id.clone(),
+                attachment_id: client_attachment.id().to_string(),
+                target_agent_id: Some(other_agent.id().to_string()),
+                prompt: "Do not half-send this message.".to_string(),
+                attachments: vec![crate::session::PromptAttachment::new(
+                    "chariox-terminal://attachment/0",
+                    "text/plain",
+                    Some("unsent.txt".to_string()),
+                )
+                .with_contents_base64(
+                    base64::engine::general_purpose::STANDARD.encode("unsent body"),
+                )],
+            });
+        let unwritable_cmd = crate::runtime::command::KernelCommand::from_local_request(
+            "cmd-unwritable-att",
+            None,
+            None,
+            &unwritable_req,
+        );
+        let err = router2
+            .dispatch(unwritable_cmd, unwritable_req)
+            .await
+            .expect_err("unwritable durable attachment folder must refuse submission");
+        assert!(
+            err.to_string().contains("your message was not sent"),
+            "{err}"
+        );
+        let snap_after_refusal = router2
+            .runtime_state
+            .session_snapshot(&session2_id)
+            .await
+            .expect("snapshot after refusal");
+        assert!(snap_after_refusal
+            .queued_prompts_for_agent(other_agent.id())
+            .is_none_or(|q| q.is_empty()));
+
+        let sender_token = sender_run
+            .runtime_mcp_auth_token()
+            .expect("sender token")
+            .to_string();
+        router2
+            .runtime_state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                owner: owner_user_id,
+                room: session2_id.clone(),
+                agent: sender2.id().to_string(),
+                prompt: sender_prompt_id.clone(),
+                run: Some(sender_run.id().into()),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .expect("sender begin");
+        let long_ascii = format!("{}.txt", "a".repeat(246));
+        let special_name = "50%20off #1?.txt";
+        let send_long = router2
+            .runtime_state
+            .dispatch_authenticated_runtime_tool_call(
+                &sender_token,
+                crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
+                serde_json::json!({
+                    "agent": "@long-receiver",
+                    "message": "Read the attached files.",
+                    "urgent": true,
+                    "origin_prompt_id": sender_prompt_id,
+                    "attachments": [
+                        {
+                            "url": "long-ascii",
+                            "mime": "text/plain",
+                            "filename": long_ascii,
+                            "contents_base64": base64::engine::general_purpose::STANDARD.encode("long-ascii-body"),
+                        },
+                        {
+                            "url": "special-name",
+                            "mime": "text/plain",
+                            "filename": special_name,
+                            "contents_base64": base64::engine::general_purpose::STANDARD.encode("special-name-body"),
+                        },
+                    ],
+                }),
+            )
+            .await
+            .expect("long-filename send should dispatch");
+        assert!(send_long.ok, "send failed: {:?}", send_long.payload);
+        router2
+            .runtime_state
+            .wait_for_inbox_deliveries_for_tests()
+            .await;
+        if router2
+            .runtime_state
+            .session_snapshot(&session2_id)
+            .await
+            .expect("pre-check snapshot")
+            .active_prompt_for_agent(receiver.id())
+            .is_none()
+        {
+            router2
+                .runtime_state
+                .deliver_agent_inbox_for_test(&session2_id, receiver.id())
+                .await
+                .expect("deliver long-filename message");
+        }
+        let long_snap = router2
+            .runtime_state
+            .session_snapshot(&session2_id)
+            .await
+            .expect("long snapshot");
+        let long_active = long_snap
+            .active_prompt_for_agent(receiver.id())
+            .expect("long-filename message must arrive");
+        assert_eq!(long_active.attachments().len(), 2);
+        assert_eq!(
+            long_active.attachments()[0].filename(),
+            Some(long_ascii.as_str())
+        );
+        assert_eq!(long_active.attachments()[1].filename(), Some(special_name));
+        let p0 = crate::provider::prompt_attachments::resolve_local_attachment_path(
+            long_active.attachments()[0].url(),
+        )
+        .expect("long ascii path");
+        let p1 = crate::provider::prompt_attachments::resolve_local_attachment_path(
+            long_active.attachments()[1].url(),
+        )
+        .expect("special name path");
+        assert!(std::path::Path::new(&p0).starts_with(&expected_durable_root));
+        assert!(std::path::Path::new(&p1).starts_with(&expected_durable_root));
+        assert_eq!(std::fs::read_to_string(&p0).unwrap(), "long-ascii-body");
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "special-name-body");
     });
 }

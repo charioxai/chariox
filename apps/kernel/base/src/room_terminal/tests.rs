@@ -752,14 +752,14 @@ async fn a_hot_reload_owns_every_descriptor_it_names_while_the_kernel_stops() {
         named.len(),
         "{named:?} names a descriptor twice"
     );
-    let shell = unsafe { libc::tcgetpgrp(named[0]) };
+    let shell = i32::try_from(prepared.terminal_pids()[0]).expect("shell pid fits in pid_t");
     // The kernel stops before `exec`: the terminal's owner drops its PTY.
     let owner = service.terminal_for_test(&id);
     drop(std::mem::take(&mut owner.lock_open().unwrap().pty));
     let after: Vec<_> = named.iter().map(|fd| pty_number(*fd)).collect();
     drop(prepared);
-    if shell > 1 {
-        // SAFETY: the positive PID of the shell this test started; never a group.
+    if shell > 1 && unsafe { libc::waitpid(shell, std::ptr::null_mut(), libc::WNOHANG) } == 0 {
+        // SAFETY: `waitpid(WNOHANG) == 0` proved `shell` is still our unreaped direct child.
         unsafe { libc::kill(shell, libc::SIGKILL) };
         unsafe { libc::waitpid(shell, std::ptr::null_mut(), 0) };
     }
@@ -789,7 +789,7 @@ async fn a_hot_reload_keeps_the_stopped_kernel_and_its_terminals_until_exec() {
     let service = service(root.path());
     open(&service, root.path());
     let prepared = crate::hot_reload::PreparedForTests::with_terminals(&service);
-    let shell = unsafe { libc::tcgetpgrp(prepared.inherited_fds()[0]) };
+    let shell = i32::try_from(prepared.terminal_pids()[0]).expect("shell pid fits in pid_t");
     assert!(shell > 1, "the terminal has no shell");
     let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // The kernel's run returns before main's `finish` replaces the program.
@@ -798,16 +798,21 @@ async fn a_hot_reload_keeps_the_stopped_kernel_and_its_terminals_until_exec() {
         dropped: Arc::clone(&dropped),
     }));
     let kept = !dropped.load(SeqCst);
-    let running = unsafe { libc::waitpid(shell, std::ptr::null_mut(), libc::WNOHANG) } == 0;
+    let mut status: libc::c_int = 0;
+    let waited = unsafe { libc::waitpid(shell, &mut status, libc::WNOHANG) };
+    let wait_err = (waited < 0).then(std::io::Error::last_os_error);
+    let running = waited == 0;
     drop(prepared);
     let released = dropped.load(SeqCst);
-    // SAFETY: the positive PID of the shell this test started; never a group.
-    unsafe { libc::kill(shell, libc::SIGKILL) };
-    unsafe { libc::waitpid(shell, std::ptr::null_mut(), 0) };
+    if running {
+        // SAFETY: `waitpid(WNOHANG) == 0` proved `shell` is still our unreaped direct child.
+        unsafe { libc::kill(shell, libc::SIGKILL) };
+        unsafe { libc::waitpid(shell, std::ptr::null_mut(), 0) };
+    }
     assert!(kept, "the stopped kernel was dropped before exec");
     assert!(
         running,
-        "the handed-over terminal's shell ended before exec"
+        "the handed-over terminal's shell (pid {shell}) ended before exec (waitpid={waited}, status={status}, err={wait_err:?})"
     );
     assert!(released, "the stopped kernel outlived the swap");
 }

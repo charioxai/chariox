@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy styles for the TabArrangementPopover (only loaded when the user opens Arrange tabs).
 export const tabArrangementStyles = `
-.terminal-os .desk-arrangement-popover { position: absolute; z-index: calc(var(--z-toast) + var(--z-modal)); top: calc(100% + var(--tooltip-offset)); right: 0; display: flex; width: min(calc(var(--room-panel-w) * 3 + var(--density-gap) * 2.5), calc(100vw - var(--density-gap) * 2)); max-height: calc(100vh - var(--top-h) - var(--density-gap) * 2); flex-direction: column; overflow: auto; border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block) * 0.75); background: var(--paper); color: var(--ink); box-shadow: var(--window-shadow) !important; }
+.terminal-os .desk-arrangement-popover { position: absolute; z-index: var(--z-menu); top: calc(100% + var(--tooltip-offset)); right: 0; display: flex; width: min(calc(var(--room-panel-w) * 3 + var(--density-gap) * 2.5), calc(100vw - var(--density-gap) * 2)); max-height: calc(100vh - var(--top-h) - var(--density-gap) * 2); flex-direction: column; overflow: auto; border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block) * 0.75); background: var(--paper); color: var(--ink); box-shadow: var(--window-shadow) !important; }
 .terminal-os .tab-arrangement-popover { position: fixed; right: auto; width: min(calc(var(--room-panel-w) * 3 - var(--density-gap) * 2.5), calc(100vw - var(--density-gap) * 2)); max-height: min(calc(var(--room-panel-w) * 3 + var(--density-row) + var(--density-gap) * 2.5), calc(100vh - var(--density-gap) * 2)); cursor: var(--cursor-default); }
 .terminal-os .tab-arrangement-preview { display: grid; color: var(--muted); place-items: center; }
 .terminal-os .tab-arrangement-preview > .icon { width: calc(var(--nav-icon-size) + var(--density-pad-block) / 4); height: calc(var(--nav-icon-size) + var(--density-pad-block) / 4); }
@@ -51,4 +51,7 @@ export const tabArrangementStyles = `
 .terminal-os .arrangement-tray .arrangement-window { height: calc(var(--density-row) * 2 - var(--density-pad-block) / 2); }
 .terminal-os .arrangement-tray-empty { align-self: center; color: var(--muted); }
 .terminal-os .arrangement-footer { display: flex; justify-content: flex-end; gap: calc(var(--density-pad-block) * 1.5); padding: var(--density-pad-inline); border-top: var(--rule); background: var(--chrome); }
+@media (max-width: 700px) {
+  .terminal-os .tab-arrangement-popover :is(.arrangement-preset, button) { height: auto; min-height: var(--touch-target); }
+}
 `

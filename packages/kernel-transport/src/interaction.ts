@@ -32,6 +32,7 @@ export function respondToInteractionRequest(
   customReply?: string | null,
   proof?: InteractionPasskeyProof | null,
   files?: readonly InteractionFileReply[] | null,
+  username?: string | null,
 ) {
   return {
     RespondToInteraction: {
@@ -39,6 +40,7 @@ export function respondToInteractionRequest(
       interaction_id: interactionId,
       choice_id: choiceId,
       custom_reply: proof?.accessLifetime ? String(proof.accessLifetime) : customReply ?? null,
+      ...(username ? { username } : {}),
       ...(proof ? {
         passkey: proof.passkey,
         ...(proof.rememberMinutes ? { passkey_remember_minutes: proof.rememberMinutes } : {}),

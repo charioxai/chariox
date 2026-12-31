@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Native DOM capture only. Kernel screens use CaptureVisibleRegion instead.
+import { neutralPagePalette } from "@chariox/terminal-os-model"
 import {intersection,type Rect} from "./geometry.js"
 import { captureRecord, domPrimitives } from "./dom-primitives.js"
 import { freezePositions, openMeasurementFrame, type PositionCopy } from "./dom-scroll-geometry.js"
@@ -211,7 +212,7 @@ async function renderVisibleDomCanvas(region: Rect, options: {surfacePicture?(el
       pseudoRules+=`[data-chariox-capture-marker="${id}"]::marker{${marker}}`
     }
     if(missing) {
-      p.set(copy,'style',css+'overflow:hidden!important;background:#292929!important;background-image:none!important;color:#ccc!important;')
+      p.set(copy,'style',css+`overflow:hidden!important;background:${neutralPagePalette.dark.line}!important;background-image:none!important;color:${neutralPagePalette.dark.text}!important;`)
       p.text(copy,`Omitted: ${policy.omission(element)}`)
     } else if(control) {
       const content=textControlContent(element,copy,css,control.value,control.placeholder,`${pseudoIndex++}`,verification.fail)

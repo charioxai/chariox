@@ -573,6 +573,7 @@ fn redacts_credential_enrollment_interaction_secrets() {
         interaction_id: "interaction-1".to_string(),
         choice_id: "submit_callback".to_string(),
         custom_reply: Some(callback.to_string()),
+        username: None,
         passkey: Some(crate::local::ApprovalPasskey::new("passkey-secret")),
         passkey_remember_minutes: Some(5),
         files: None,

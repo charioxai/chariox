@@ -45,7 +45,14 @@ async function shaTree(dir) {
 async function makeRootfsFixture(t, {
   codecNames = ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt'],
   attestedCodecNames = codecNames,
+  includeWorkflowGateway = false,
+  includeAgentTriggerGateway = true,
+  attestedAgentTriggerGateway = includeAgentTriggerGateway,
+  agentTriggerGatewayPath = '/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs',
+  tamperAgentTriggerGateway = false,
   includeBuiltinApps = true,
+  managedBinaries = [],
+  attestedManagedBinaries = managedBinaries,
   attestedBuiltinApps = includeBuiltinApps,
   builtinAppsFiles = [
     ['com.chariox.mail.chariox-app', Buffer.from('signed-mail-archive\n')],
@@ -80,7 +87,11 @@ async function makeRootfsFixture(t, {
     ['COPYING.LGPLv2.1', Buffer.from('GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n')],
     ['COPYING.VAAPI-MIT', Buffer.from('Permission is hereby granted, free of charge\n')],
     ['FFMPEG-NOTICE.txt', Buffer.from('FFmpeg 7.1.6 notice\n')],
+    ['workflow-publication-main.mjs', Buffer.from('export {};\\n')],
+    ['agent-trigger-main.mjs', Buffer.from('export {};\n')],
   ])
+
+  for (const name of managedBinaries) files.set(name, Buffer.from(`${name}-bytes\n`))
 
   const relayPath = '/usr/lib/chariox/slice-build-context/apps/kernel/slice-linux-docker/prebuilt/chariox-relay'
   await put(rootfs, relayPath, files.get('chariox-relay'), 0o755)
@@ -104,10 +115,22 @@ async function makeRootfsFixture(t, {
       { name: 'chariox-kernel', sha256: sha(files.get('chariox-kernel')) },
       { name: 'chariox-managed-bootstrap', sha256: sha(files.get('chariox-managed-bootstrap')) },
       { name: 'chariox-relay', sha256: sha(files.get('chariox-relay')) },
+      ...attestedManagedBinaries.map(name => ({
+        name,
+        sha256: name === corruptAttestationDigestFor ? `sha256:${'f'.repeat(64)}` : sha(files.get(name)),
+      })),
       ...attestedCodecNames.map(name => ({
         name,
         sha256: name === corruptAttestationDigestFor ? `sha256:${'f'.repeat(64)}` : sha(files.get(name)),
       })),
+      ...(includeWorkflowGateway ? [{
+        name: 'workflow-publication-main.mjs',
+        sha256: corruptAttestationDigestFor === 'workflow-publication-main.mjs' ? `sha256:${'f'.repeat(64)}` : sha(files.get('workflow-publication-main.mjs')),
+      }] : []),
+      ...(attestedAgentTriggerGateway ? [{
+        name: 'agent-trigger-main.mjs',
+        sha256: corruptAttestationDigestFor === 'agent-trigger-main.mjs' ? `sha256:${'f'.repeat(64)}` : sha(files.get('agent-trigger-main.mjs')),
+      }] : []),
       ...(attestedBuiltinApps ? [{
         name: 'chariox-builtin-apps',
         sha256: corruptAttestationDigestFor === 'chariox-builtin-apps' ? `sha256:${'f'.repeat(64)}` : (builtinAppsDigest ?? `sha256:${'0'.repeat(64)}`),
@@ -121,7 +144,10 @@ async function makeRootfsFixture(t, {
     ['chariox-kernel', '/usr/local/bin/chariox-kernel', files.get('chariox-kernel'), 0o755],
     ['chariox-managed-bootstrap', '/usr/local/bin/chariox-managed-bootstrap', files.get('chariox-managed-bootstrap'), 0o755],
     ['chariox-relay', relayPath, files.get('chariox-relay'), 0o755],
+    ...managedBinaries.map(name => [name, `/usr/local/bin/${name}`, files.get(name), 0o755]),
     ...codecNames.map(name => [name, `/usr/local/lib/chariox/display-codecs/${name}`, files.get(name), 0o644]),
+    ...(includeWorkflowGateway ? [['workflow-publication-main.mjs', '/usr/local/share/chariox/agent-trigger-gateway/workflow-publication-main.mjs', files.get('workflow-publication-main.mjs'), 0o644]] : []),
+    ...(includeAgentTriggerGateway ? [['agent-trigger-main.mjs', agentTriggerGatewayPath, files.get('agent-trigger-main.mjs'), 0o644]] : []),
     ['chariox-build-attestation', '/usr/lib/chariox/build-attestation.json', attestation, 0o644],
     ['chariox-build-attestation-signature', '/usr/lib/chariox/build-attestation.sig', attestationSig, 0o644],
     ['chariox-builder-public-key', '/usr/lib/chariox/builder-public-key', builderPub, 0o644],
@@ -136,6 +162,9 @@ async function makeRootfsFixture(t, {
   }
   if (tamperDiskFile) {
     await put(rootfs, `/usr/local/lib/chariox/display-codecs/${tamperDiskFile}`, Buffer.from('tampered\n'), 0o644)
+  }
+  if (tamperAgentTriggerGateway) {
+    await put(rootfs, agentTriggerGatewayPath, Buffer.from('tampered-gateway\n'), 0o644)
   }
   if (tamperBuiltinApps) {
     await put(rootfs, `${builtinAppsPath}/com.chariox.mail.chariox-app`, Buffer.from('tampered-mail\n'), 0o644)
@@ -217,4 +246,46 @@ test('verify-rootfs requires attested flat built-in Apps and refuses absence, in
   }))()
   assert.notEqual(nested.status, 0)
   assert.match(nested.stderr, /flat|built-in Apps/)
+})
+
+test('verify-rootfs validates attested agent-trigger-main.mjs path, digest, and tamper', async t => {
+  const unattested = (await makeRootfsFixture(t, { attestedAgentTriggerGateway: false }))()
+  assert.notEqual(unattested.status, 0)
+  assert.match(unattested.stderr, /builder attestation/)
+
+  const wrongDigest = (await makeRootfsFixture(t, { corruptAttestationDigestFor: 'agent-trigger-main.mjs' }))()
+  assert.notEqual(wrongDigest.status, 0)
+  assert.match(wrongDigest.stderr, /builder attestation artifacts do not match/)
+
+  const tampered = (await makeRootfsFixture(t, { tamperAgentTriggerGateway: true }))()
+  assert.notEqual(tampered.status, 0)
+  assert.match(tampered.stderr, /release artifact agent-trigger-main\.mjs is corrupted/)
+
+  const wrongPath = (await makeRootfsFixture(t, { agentTriggerGatewayPath: '/usr/local/share/chariox/wrong/agent-trigger-main.mjs' }))()
+  assert.notEqual(wrongPath.status, 0)
+  assert.match(wrongPath.stderr, /agent-trigger-main\.mjs must be a regular file/)
+})
+
+test('verify-rootfs accepts the command-line program of a managed release only as the builder attested it', async t => {
+  const managedBinaries = ['chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'chariox']
+  const attested = (await makeRootfsFixture(t, { managedBinaries }))()
+  assert.equal(attested.status, 0, attested.stderr)
+
+  const unattested = (await makeRootfsFixture(t, { managedBinaries, attestedManagedBinaries: managedBinaries.slice(0, -1) }))()
+  assert.notEqual(unattested.status, 0)
+  assert.match(unattested.stderr, /builder attestation/)
+
+  const wrongDigest = (await makeRootfsFixture(t, { managedBinaries, corruptAttestationDigestFor: 'chariox' }))()
+  assert.notEqual(wrongDigest.status, 0)
+  assert.match(wrongDigest.stderr, /builder attestation artifacts do not match/)
+})
+
+test('verify-rootfs checks the full managed order with both gateways and the CLI', async t => {
+  const managedBinaries = ['chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'chariox']
+  const full = { managedBinaries, includeWorkflowGateway: true }
+  const attested = (await makeRootfsFixture(t, full))()
+  assert.equal(attested.status, 0, attested.stderr)
+  const mismatch = (await makeRootfsFixture(t, { ...full, corruptAttestationDigestFor: 'workflow-publication-main.mjs' }))()
+  assert.notEqual(mismatch.status, 0)
+  assert.match(mismatch.stderr, /builder attestation artifacts do not match/)
 })

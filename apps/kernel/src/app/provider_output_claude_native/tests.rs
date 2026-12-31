@@ -77,6 +77,7 @@ impl ProviderNativeInteractionBridge for RecordingPermissionBridge {
             reply: Some("allow".to_string()),
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         })
     }
 }
@@ -3959,6 +3960,7 @@ impl ProviderNativeInteractionBridge for RefusedPermissionBridge {
             reply: None,
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         })
     }
 }
@@ -4425,7 +4427,12 @@ fn notes_reach_claude_hidden_context_once_and_fit_the_bridge_limit() {
     let (files, notes) = crate::prompt_notes::split_for_provider(attachments, None);
     assert!(files.is_empty());
     let context = join_claude_context([
-        format_claude_attachment_context(&files, "/nonexistent/context"),
+        format_claude_attachment_context(
+            &files,
+            "/nonexistent/context",
+            None,
+            crate::provider::claude_native_hidden_context_room(""),
+        ),
         notes.unwrap_or_default(),
     ]);
     assert_eq!(context.matches(&"q".repeat(12_000)).count(), 1);
@@ -5405,4 +5412,209 @@ fn claude_transcript_compaction_summary_cannot_settle_a_live_row_or_start_a_prom
     assert_eq!(drain.chunks[0].kind, TerminalOutputKind::ProviderOutput);
     assert_eq!(drain.chunks[0].text, "Back to work.");
     assert!(drain.enqueued_prompts.is_empty());
+}
+
+#[test]
+fn row2971_native_hook_decides_task_notification_vs_person_by_origin_and_managed_dispatch() {
+    let worktree = crate::test_support::TestWorktree::new("claude-row2971-native-hook");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2971-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let root = crate::test_temp_dir::TestTempDir::new("row2971-native-hook");
+    let context_file = root.path().join("hidden-context.txt");
+    let events_file = root.path().join("events.jsonl");
+    fs::write(&context_file, "managed hidden context").unwrap();
+    fs::write(&events_file, "").unwrap();
+    let mut run = startup_readiness_run(
+        session.id(),
+        agent.id(),
+        "row2971-claude-run",
+        &context_file,
+        &events_file,
+        "cat >/dev/null".to_string(),
+    );
+    run.mark_running();
+    let mut ready_run = serde_json::to_value(&run).unwrap();
+    ready_run["started_at_ms"] = serde_json::json!(unix_epoch_ms().saturating_sub(5_000));
+    run = serde_json::from_value(ready_run).unwrap();
+    app.pty.spawn_for_run(&run).unwrap();
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.sessions
+        .set_active_provider_run(session.id(), Some(run.id().to_string()))
+        .unwrap();
+
+    let context_path = context_file.to_string_lossy().to_string();
+
+    // 1. After Stop (idle, no active prompt), a provider task-notification hook — including
+    //    one prefixed with `[SYSTEM NOTIFICATION - NOT USER INPUT]` — must NOT create a
+    //    person bubble or active prompt.
+    let prefixed_notification = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification><task-id>bg-hook-1</task-id><status>completed</status></task-notification>";
+    fs::write(
+        &events_file,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": prefixed_notification,
+                "hook_context_request_id": "req-prov-1",
+                "origin": {"kind": "task-notification", "producer": "session-task"},
+                "promptSource": "system",
+                "turnOrigin": "task_notification",
+            }),
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": prefixed_notification,
+                "hook_context_request_id": "req-prov-2",
+                "notification_context": true,
+            }),
+        ),
+    )
+    .unwrap();
+    ProviderOutputClaudeNativeBridge::new(&mut app)
+        .process(session.id(), run.id(), &run, None)
+        .unwrap();
+    assert!(
+        app.prompt_owner_active_prompt_for_agent(session.id(), agent.id())
+            .unwrap()
+            .is_none(),
+        "provider task-notification hook after Stop must not start a person prompt"
+    );
+    assert!(
+        app.load_session_history_entries(&session, Some(agent.id()))
+            .unwrap()
+            .is_empty(),
+        "provider task-notification hook after Stop must not write a UserPrompt bubble"
+    );
+    assert!(root
+        .path()
+        .join("hook-context-responses/req-prov-1.txt")
+        .exists());
+    assert!(root
+        .path()
+        .join("hook-context-responses/req-prov-2.txt")
+        .exists());
+
+    // 2. A person typing `<task-notification>` in Chariox (managed dispatch) keeps their
+    //    own prompt and receives managed acknowledgement + context.
+    let literal_prompt =
+        "<task-notification><task-id>person-managed</task-id><status>completed</status></task-notification>";
+    let managed = crate::session::PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        agent.id(),
+        literal_prompt,
+        crate::session::PromptStatus::Queued,
+    );
+    app.prompt_owner_submit_prepared_prompt(session.id(), managed.clone(), false)
+        .unwrap();
+    crate::app::prompt_lifecycle::ProviderPromptDispatcher::new(&mut app)
+        .dispatch_prompt_to_provider(
+            session.id(),
+            run.id(),
+            managed.id(),
+            attachment.id(),
+            managed.prompt(),
+            "managed hidden context",
+            managed.attachments(),
+        )
+        .unwrap();
+    write_claude_native_marker(&context_path, &format!("injected:{}", managed.id()));
+    write_claude_headless_submit_retry(&context_path, managed.id(), 0, 0, literal_prompt);
+    fs::write(
+        &events_file,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": literal_prompt,
+                "notification_context": true,
+                "hook_context_request_id": "req-managed-literal",
+            })
+        ),
+    )
+    .unwrap();
+    acknowledge_claude_headless_dispatch_from_hook_events(
+        &context_path,
+        events_file.to_str().unwrap(),
+        managed.id(),
+        false,
+    );
+    assert_eq!(
+        claude_native_marker(&context_path).as_deref(),
+        Some(format!("accepted:{}", managed.id()).as_str()),
+        "managed dispatch of person-typed <task-notification> must be acknowledged"
+    );
+    // Also verify the bridge path keeps the managed prompt and writes managed context.
+    write_claude_native_marker(&context_path, &format!("injected:{}", managed.id()));
+    write_claude_headless_submit_retry(&context_path, managed.id(), 0, 0, literal_prompt);
+    fs::write(
+        &events_file,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": literal_prompt,
+                "notification_context": true,
+                "hook_context_request_id": "req-managed-bridge",
+            })
+        ),
+    )
+    .unwrap();
+    ProviderOutputClaudeNativeBridge::new(&mut app)
+        .process(session.id(), run.id(), &run, None)
+        .unwrap();
+    assert_eq!(
+        claude_native_marker(&context_path).as_deref(),
+        Some(format!("accepted:{}", managed.id()).as_str()),
+        "bridge must accept managed person-typed <task-notification>"
+    );
+    let managed_reply = fs::read_to_string(
+        root.path()
+            .join("hook-context-responses/req-managed-bridge.txt"),
+    )
+    .unwrap();
+    assert!(
+        managed_reply.contains("managed hidden context"),
+        "managed person-typed <task-notification> must receive real context, got {managed_reply:?}"
+    );
+    let _ = app
+        .prompt_owner_cancel_active_prompt_only(session.id(), agent.id())
+        .unwrap();
+
+    // 3. A person typing `<task-notification>` directly in Claude TUI (explicit human origin)
+    //    must keep their own native prompt bubble.
+    let human_literal =
+        "<task-notification><task-id>person-tui</task-id><status>completed</status></task-notification>";
+    write_claude_native_marker(&context_path, "idle");
+    fs::write(
+        &events_file,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": human_literal,
+                "origin": {"kind": "human"},
+                "prompt_source": "typed",
+                "turn_origin": "human",
+            })
+        ),
+    )
+    .unwrap();
+    ProviderOutputClaudeNativeBridge::new(&mut app)
+        .process(session.id(), run.id(), &run, None)
+        .unwrap();
+    let active = app
+        .prompt_owner_active_prompt_for_agent(session.id(), agent.id())
+        .unwrap()
+        .expect("human-originated <task-notification> typed in TUI must start a person prompt");
+    assert_eq!(active.prompt(), human_literal);
+    app.pty.remove_process_retrying(run.id()).unwrap();
 }

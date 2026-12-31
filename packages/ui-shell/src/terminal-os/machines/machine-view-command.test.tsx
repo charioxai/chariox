@@ -9,7 +9,7 @@ import { createDataStore, type KernelsState, type Navigator } from "@chariox/ter
 import { DataProvider } from "../data/data-context.js"
 import { MachineTree } from "./machine-tree.js"
 import type { MachineRow } from "./machine-rows.js"
-import type { MachineNode } from "./process-tree.js"
+import { machineTree, TreeOrder, type MachineNode } from "./process-tree.js"
 import { runMachinesTabCommand, sendMachineCommand, useMachineCommands, type MachineCommand, type MachinesTab } from "./machine-commands.js"
 
 const node = (id: string, kind: MachineNode["kind"], label: string, children: readonly MachineNode[] = []): MachineNode =>
@@ -198,4 +198,133 @@ test("a tab that waits for a question says so, and no window at all is not appli
   assert.equal(code(await machines.view({ tab: "machines" })), "tab_not_shown")
   await machines.close()
   assert.equal(code(await machines.view({ tab: "machines" })), "not_applicable")
+})
+
+test("row 2970: phone computer detail sheet shows each instance's short kernel id", async t => {
+  const media = window.matchMedia
+  Object.assign(window, { matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }) })
+  t.after(() => { Object.assign(window, { matchMedia: media }) })
+
+  const outline = [
+    {
+      id: "kernel-55667788",
+      name: "round-m3 (7788)",
+      machineId: "m-one",
+      machineName: "round-m3",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+    {
+      id: "kernel-11223344",
+      name: "round-m3 (3344)",
+      machineId: "m-one",
+      machineName: "round-m3",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+  ] as unknown as Parameters<typeof machineTree>[0]
+  const kernels = {
+    order: ["kernel-55667788", "kernel-11223344"],
+    byId: {
+      "kernel-55667788": { id: "kernel-55667788", machineId: "m-one" },
+      "kernel-11223344": { id: "kernel-11223344", machineId: "m-one" },
+    },
+  } as unknown as KernelsState
+  const nodes = machineTree(outline, kernels, {}, new Map(), {}, new TreeOrder())
+  const rows: MachineRow[] = nodes.map(item => ({ id: item.id, name: item.label, node: item, actions: [] }))
+
+  const view = await show(t, <MachineTree rows={rows} machines={nodes} offline={[]} kernels={kernels}
+    navigator={{} as Navigator} busy={new Set()} onAction={() => {}} onRemove={() => {}} onRemoveKernel={() => {}} notify={() => {}} />)
+
+  const open = view.host.querySelector<HTMLButtonElement>("[data-phone-machine-open]")
+  assert.ok(open, "computer row button must render on phone")
+  await act(async () => { open.click() })
+  const sheet = document.querySelector(".phone-machine-detail")
+  assert.ok(sheet, "phone computer detail sheet must open")
+  const childRows = [...sheet.querySelectorAll("button.nav-row")].map(button => ({
+    label: button.querySelector("span")?.textContent ?? button.textContent ?? "",
+    detail: button.querySelector("small")?.textContent ?? "",
+  }))
+  assert.deepEqual(childRows, [
+    { label: "round-m3 (7788)", detail: "55667788" },
+    { label: "round-m3 (3344)", detail: "11223344" },
+  ])
+})
+
+test("row 2346: single-kernel machine row in Machines uses its disambiguated display name when colliding with another computer's renamed kernel", () => {
+  const outline = [
+    {
+      id: "kernel-aaaa1111",
+      name: "Cloud 10 (1111)",
+      machineId: "m-boat",
+      machineName: "Cloud 10",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+    {
+      id: "kernel-bbbb2222",
+      name: "workbox",
+      machineId: "m-workbox",
+      machineName: "workbox",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+    {
+      id: "kernel-cccc3333",
+      name: "Cloud 10 (3333)",
+      machineId: "m-workbox",
+      machineName: "workbox",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+  ] as unknown as Parameters<typeof machineTree>[0]
+  const kernels = {
+    order: ["kernel-aaaa1111", "kernel-bbbb2222", "kernel-cccc3333"],
+    byId: {
+      "kernel-aaaa1111": { id: "kernel-aaaa1111", machineId: "m-boat" },
+      "kernel-bbbb2222": { id: "kernel-bbbb2222", machineId: "m-workbox" },
+      "kernel-cccc3333": { id: "kernel-cccc3333", machineId: "m-workbox" },
+    },
+  } as unknown as KernelsState
+  const nodes = machineTree(outline, kernels, {}, new Map(), {}, new TreeOrder())
+  const boat = nodes.find(item => item.children.some(child => child.kernelId === "kernel-aaaa1111"))
+  const workbox = nodes.find(item => item.children.some(child => child.kernelId === "kernel-cccc3333"))
+  assert.equal(boat?.label, "Cloud 10 (1111)")
+  assert.equal(workbox?.label, "workbox")
+  assert.deepEqual(workbox?.children.map(child => child.label), ["workbox", "Cloud 10 (3333)"])
 })

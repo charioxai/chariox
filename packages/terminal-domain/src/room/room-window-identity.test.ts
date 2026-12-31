@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
+import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { FakeLink, kernelId } from "../navigator/test-support.js"
 
 type RoomSessionModule = typeof import("./room-session.js")
@@ -16,9 +17,9 @@ async function openWindow(module: RoomSessionModule): Promise<string> {
   link.answer = request => {
     if ("AttachSessionView" in request) {
       clientId = (request.AttachSessionView as { client_id: string }).client_id
-      return { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: { SessionState: { session: { id: "r1", agents: [] } } }, history: { SessionHistoryOutline: { agents: [] } } } }
+      return { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: recordedSessionStateReply({ session: { id: "r1", agents: [] } }), history: { SessionHistoryOutline: { agents: [] } } } }
     }
-    if ("GetSessionState" in request) return { SessionState: { session: { id: "r1", agents: [] } } }
+    if ("GetSessionState" in request) return recordedSessionStateReply({ session: { id: "r1", agents: [] } })
     return {}
   }
   const room = module.startRoomSession({ kernelId: link.kernelId, roomId: "r1", openKernelLink: () => link, acknowledge: async () => ({ acknowledged: true }) })

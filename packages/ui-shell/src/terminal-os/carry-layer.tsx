@@ -5,7 +5,7 @@ import { memo } from "react"
 import { useCarryAgent } from "./carry-state.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk, type DeferredChunk } from "./deferred-chunk.js"
-import { Overlay } from "./overlay.js"
+import { DeferredOverlay as Overlay } from "./deferred-overlay.js"
 import type { CarriedAgent } from "./carry-state.js"
 import type { Controls } from "./carry-pane.js"
 

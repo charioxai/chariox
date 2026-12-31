@@ -299,7 +299,12 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 482 (local 1106, row 2174): `RelayPeerEvent::LeasedRuntimeProjection` adds `notice_kinds` beside the
 /// unchanged texts in `notices`, so leased worker `Error`/`Status` kinds survive projection.
 /// Peer 486 (local 1124, row 2942): spoken::SpokenEvent over authenticated relay events.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 486;
+/// Peer 493 (Build 3 local trial; local 1136, row 2989): `VaultValueKind::SiteLogin` encrypted site username + password entries
+/// and `RemoteCredentialSecretInjection::BrowserUsername` for browser username fill on leased workers.
+/// Peer 492 (row 3025): optional `alias` on `RelayPeerResponse::PeerAgentSubscribed` so a
+/// following kernel names a cross-machine peer by its alias even when subscribed by raw agent ID.
+/// Peer 494 (Build 6 local trial; local 1138): joins peer 493 (row 2989) + row 3025 (PeerAgentSubscribed.alias).
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 494;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -700,6 +705,11 @@ impl std::fmt::Debug for RemoteRoomComputerObservationResult {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RemoteCredentialSecretInjection {
     Browser {
+        target_url: String,
+    },
+    /// Protocol 488 (row 2989): resolves only the encrypted username of a `SiteLogin` browser entry.
+    /// Older peers do not recognize this variant and refuse cleanly instead of returning the password.
+    BrowserUsername {
         target_url: String,
     },
     Computer,
@@ -1901,6 +1911,8 @@ pub enum RelayPeerResponse {
         subscription_id: String,
         generation: u64,
         target: PeerAgentStamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
     },
     RoomPeerSpawned {
         protocol_version: u32,
@@ -2687,7 +2699,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "bb9537e41e6ac27052ff31e84453714db82d37c2c40da5cb640f1cebedc8d047",
+            "3cadd1d80f0e5086743139bfbf2390705cc39ee9c6d8f3a91b0e368b288ad888",
         );
     }
 

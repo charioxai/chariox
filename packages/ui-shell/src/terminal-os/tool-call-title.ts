@@ -29,15 +29,21 @@ function waitTitle(raw: Record<string, unknown>): string {
   if (typeof raw.finished_at_ms !== "number") return "Waiting"
   const seconds = typeof raw.started_at_ms === "number" ? Math.max(0, Math.round((raw.finished_at_ms - raw.started_at_ms) / 1000)) : undefined
   const waited = seconds === undefined ? "" : seconds < 60 ? ` ${seconds} s` : ` ${Math.floor(seconds / 60)} min ${seconds % 60} s`
-  const by = text(record(raw.woken_by)?.kind)
+  const woken = record(raw.woken_by)
+  const by = text(woken?.kind)
+  const label = text(woken?.label)
   // Its deadline ended it: its own, or the kernel's default wait timeout.
   if (by === "deadline_reached") return `Timed out after${waited}`
-  return `Waited${waited}${by === "cancelled" ? " · cancelled" : by ? ` · woken by ${wokenBy[by] ?? by.replace(/_/g, " ")}` : ""}`
+  if (by === "cancelled") return `Waited${waited} · cancelled`
+  if (by === "machine_removed") return `Waited${waited} · machine removed`
+  if (by === "connection_lost") return `Waited${waited} · ${label ? `connection to ${label} lost` : "connection lost"}`
+  if (by === "source_lost") return `Waited${waited} · ${label ? `${label} ended` : "wait ended"}`
+  return `Waited${waited}${by ? ` · woken by ${wokenBy[by] ?? by.replace(/_/g, " ")}` : ""}`
 }
 
 const wokenBy: Readonly<Record<string, string>> = {
   wait_recheck: "a check-in", message: "a message", child_finished: "a sub-agent finishing",
-  source_completed: "its source ending", source_lost: "a lost source", peer_event: "another agent", output_matched: "matching output",
+  source_completed: "its source ending", peer_event: "another agent", output_matched: "matching output",
 }
 
 /** The call in words alone, for the run's line: a command is not named there. */

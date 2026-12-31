@@ -7,6 +7,7 @@ import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { agentSwitchOptions } from "./app-agent-rules-popup.js"
 import { ChoiceRow } from "./choice-row.js"
 import { useAgentTexts } from "./data/use-agent-texts.js"
+import "./press-styles.js"
 
 const says: Readonly<Record<AppAgentSwitch, string>> = {
   allow: "Agents send texts without asking. A number that may cost extra still asks you, and so does a locked phone.",

@@ -498,6 +498,7 @@ impl CommandRouter {
             LocalDaemonRequest::SetFolderSyncPaused(r) => {
                 return state
                     .set_folder_sync_paused(r)
+                    .await
                     .map(|sync| LocalDaemonResponse::FolderSync { sync });
             }
             LocalDaemonRequest::RemoveFolderSync(r) => {

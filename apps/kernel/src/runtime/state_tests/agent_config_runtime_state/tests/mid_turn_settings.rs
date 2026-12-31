@@ -3698,6 +3698,524 @@ async fn row2657_retiring_a_profile_tells_only_its_agent_which_covers_ended() {
         .contains_key(&turn.failed_run_id));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn row2657_profile_change_retires_reach_covered_jobs_and_files_immediately() {
+    use crate::local::{KernelAccessGrant, KernelAccessTerm};
+    use crate::runtime::kernel_access::{process, CoveredJobRecord, Grant, Refusal};
+
+    let turn = running(failing_turn_on("antigravity").await).await;
+    track_activity(&turn);
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .unwrap();
+    let owned = &turn.runtime.owned;
+    let (live, _) = process::inspect(std::process::id()).unwrap();
+
+    let own_file = turn.worktree.join("row2657-own-job.token");
+    let other_file = turn.worktree.join("row2657-other-run-job.token");
+    let grant_file = turn.worktree.join("row2657-grant-job.token");
+    std::fs::write(&own_file, b"own-secret").unwrap();
+    std::fs::write(&other_file, b"other-secret").unwrap();
+    std::fs::write(&grant_file, b"grant-secret").unwrap();
+
+    let own_digest = [0x11; 32];
+    let other_digest = [0x22; 32];
+    let grant_digest = [0x33; 32];
+
+    let grant_ended = {
+        let mut access = owned.kernel_access.lock().unwrap();
+        access.reach_covered_jobs.insert(
+            turn.failed_run_id.clone(),
+            vec![CoveredJobRecord {
+                job_id: "job-own".into(),
+                name: "hourly-watch".into(),
+                sha256: own_digest,
+                file: own_file.clone(),
+            }],
+        );
+        access.reach_covered_jobs.insert(
+            "other-run".into(),
+            vec![CoveredJobRecord {
+                job_id: "job-other".into(),
+                name: "other-watch".into(),
+                sha256: other_digest,
+                file: other_file.clone(),
+            }],
+        );
+        access.grants.insert(
+            "grant-live".into(),
+            Grant {
+                summary: KernelAccessGrant {
+                    grant_id: "grant-live".into(),
+                    owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    holder_pid: live.pid,
+                    holder_executable: live.executable.clone(),
+                    holder_harness: None,
+                    term: KernelAccessTerm::UntilHolderExits,
+                    expires_at_ms: None,
+                    covered: Vec::new(),
+                    covered_jobs: Vec::new(),
+                    durable_identity_id: None,
+                },
+                holder: live,
+                covered: Vec::new(),
+                adopted: Vec::new(),
+                covered_jobs: vec![CoveredJobRecord {
+                    job_id: "job-grant".into(),
+                    name: "grant-watch".into(),
+                    sha256: grant_digest,
+                    file: grant_file.clone(),
+                }],
+                clock: None,
+            },
+        );
+        std::sync::Arc::clone(&access.grant_ended)
+    };
+    let notified = grant_ended.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    turn.runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some("dev-stub".into()),
+            None,
+            Some(NEXT_MODEL.into()),
+            Some(Some("high".into())),
+            None,
+            super::super::SettingsContext::person(),
+        )
+        .await
+        .unwrap();
+
+    // Immediately after profile change (without waiting for sweep_reach_covered_jobs):
+    // the retired run's job entry and token file are gone, its digest carries EndedHolderExited,
+    // and in-flight gateway waiters are woken.
+    assert!(
+        !own_file.exists(),
+        "retired run's job token file must be deleted synchronously on profile change"
+    );
+    {
+        let access = owned.kernel_access.lock().unwrap();
+        assert!(
+            !access.reach_covered_jobs.contains_key(&turn.failed_run_id),
+            "retired run must be removed from reach_covered_jobs synchronously"
+        );
+        assert_eq!(
+            access.ended_job_refusal(&own_digest),
+            Some(Refusal::EndedHolderExited),
+            "retired job digest must immediately report EndedHolderExited"
+        );
+        assert!(
+            access.reach_covered_jobs.contains_key("other-run"),
+            "unrelated run's covered jobs must remain intact"
+        );
+        assert!(
+            access.grants.contains_key("grant-live")
+                && access.grants["grant-live"].covered_jobs.len() == 1,
+            "owner access grant covered jobs must remain intact"
+        );
+    }
+    assert!(
+        other_file.exists(),
+        "unrelated run's job token file must not be deleted"
+    );
+    assert!(
+        grant_file.exists(),
+        "owner access grant's job token file must not be deleted"
+    );
+    tokio::time::timeout(std::time::Duration::from_millis(50), notified)
+        .await
+        .expect("retiring reach_covered_jobs must wake grant_ended waiters");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn row2657_execution_config_run_retirement_revokes_and_notifies_while_unrelated_and_live_jobs_stay(
+) {
+    use crate::local::{KernelAccessGrant, KernelAccessTerm};
+    use crate::provider::{AgentExecutionMode, AgentPermissionLevel};
+    use crate::runtime::kernel_access::{process, CoveredJobRecord, Grant, Refusal};
+    use crate::session::EffectiveAgentExecutionConfig;
+
+    let turn = running(failing_turn_on("antigravity").await).await;
+    track_activity(&turn);
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .unwrap();
+    let owned = &turn.runtime.owned;
+    let (live, _) = process::inspect(std::process::id()).unwrap();
+    owned
+        .provider_process_tracking
+        .write()
+        .agent_covered
+        .insert(turn.failed_run_id.clone(), vec![live.clone()]);
+
+    let own_file = turn.worktree.join("row2657-cfg-own.token");
+    let other_file = turn.worktree.join("row2657-cfg-other.token");
+    let grant_file = turn.worktree.join("row2657-cfg-grant.token");
+    std::fs::write(&own_file, b"cfg-own").unwrap();
+    std::fs::write(&other_file, b"cfg-other").unwrap();
+    std::fs::write(&grant_file, b"cfg-grant").unwrap();
+
+    let own_digest = [0x44; 32];
+    let other_digest = [0x55; 32];
+    let grant_digest = [0x66; 32];
+    {
+        let mut access = owned.kernel_access.lock().unwrap();
+        access.reach_covered_jobs.insert(
+            turn.failed_run_id.clone(),
+            vec![CoveredJobRecord {
+                job_id: "job-cfg-own".into(),
+                name: "cfg-watch".into(),
+                sha256: own_digest,
+                file: own_file.clone(),
+            }],
+        );
+        access.reach_covered_jobs.insert(
+            "other-run".into(),
+            vec![CoveredJobRecord {
+                job_id: "job-cfg-other".into(),
+                name: "other-watch".into(),
+                sha256: other_digest,
+                file: other_file.clone(),
+            }],
+        );
+        access.grants.insert(
+            "grant-cfg-live".into(),
+            Grant {
+                summary: KernelAccessGrant {
+                    grant_id: "grant-cfg-live".into(),
+                    owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    holder_pid: live.pid,
+                    holder_executable: live.executable.clone(),
+                    holder_harness: None,
+                    term: KernelAccessTerm::UntilHolderExits,
+                    expires_at_ms: None,
+                    covered: Vec::new(),
+                    covered_jobs: Vec::new(),
+                    durable_identity_id: None,
+                },
+                holder: live.clone(),
+                covered: Vec::new(),
+                adopted: Vec::new(),
+                covered_jobs: vec![CoveredJobRecord {
+                    job_id: "job-cfg-grant".into(),
+                    name: "grant-watch".into(),
+                    sha256: grant_digest,
+                    file: grant_file.clone(),
+                }],
+                clock: None,
+            },
+        );
+    }
+
+    let notices = || {
+        owned
+            .durable_state_store
+            .agent_inbox(&turn.session_id, &turn.agent_id, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "access_ended")
+            .collect::<Vec<_>>()
+    };
+    let next_config = EffectiveAgentExecutionConfig {
+        mode: AgentExecutionMode::Plan,
+        permission_level: AgentPermissionLevel::Required,
+    };
+
+    // 1. In-place turn-scoped config update on a live run keeps all covers intact.
+    let in_place = owned
+        .apply_agent_execution_config_to_provider(
+            &turn.session_id,
+            &turn.agent_id,
+            next_config,
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(in_place.is_empty(), "turn-scoped update must not end run");
+    assert!(own_file.exists());
+    assert!(owned
+        .kernel_access
+        .lock()
+        .unwrap()
+        .reach_covered_jobs
+        .contains_key(&turn.failed_run_id));
+    assert!(owned
+        .provider_process_tracking
+        .read()
+        .agent_covered
+        .contains_key(&turn.failed_run_id));
+    assert!(notices().is_empty());
+
+    // 2. While a turn is active, even a working-directory change defers run retirement so live
+    //    covers stay intact.
+    let deferred = owned
+        .apply_agent_execution_config_to_provider(
+            &turn.session_id,
+            &turn.agent_id,
+            next_config,
+            true,
+            true,
+        )
+        .unwrap();
+    assert!(deferred.is_empty(), "active turn must defer run retirement");
+    assert!(own_file.exists());
+    assert!(notices().is_empty());
+
+    // 3. When idle and the working directory changes, the run ends through
+    //    `terminate_run_for_profile_change`: its own job/process covers retire synchronously and
+    //    the agent receives one next-turn notice, while unrelated runs and owner grants stay.
+    let terminated = owned
+        .apply_agent_execution_config_to_provider(
+            &turn.session_id,
+            &turn.agent_id,
+            next_config,
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(terminated, vec![turn.failed_run_id.clone()]);
+    assert!(!own_file.exists());
+    assert!(!owned
+        .provider_process_tracking
+        .read()
+        .agent_covered
+        .contains_key(&turn.failed_run_id));
+    {
+        let access = owned.kernel_access.lock().unwrap();
+        assert!(!access.reach_covered_jobs.contains_key(&turn.failed_run_id));
+        assert_eq!(
+            access.ended_job_refusal(&own_digest),
+            Some(Refusal::EndedHolderExited)
+        );
+        assert!(access.reach_covered_jobs.contains_key("other-run"));
+        assert!(
+            access.grants.contains_key("grant-cfg-live")
+                && access.grants["grant-cfg-live"].covered_jobs.len() == 1
+        );
+    }
+    assert!(other_file.exists());
+    assert!(grant_file.exists());
+
+    let events = notices();
+    assert_eq!(
+        events.len(),
+        1,
+        "agent must receive one access_ended notice"
+    );
+    assert_eq!(events[0].payload["jobs"], serde_json::json!(["cfg-watch"]));
+    assert_eq!(events[0].payload["pids"], serde_json::json!([live.pid]));
+    assert!(owned
+        .durable_state_store
+        .agent_delivery_front(&turn.session_id, &turn.agent_id)
+        .unwrap()
+        .is_none());
+    let queued_hint = owned
+        .queued_messages_notice(&turn.session_id, &turn.agent_id)
+        .unwrap()
+        .unwrap();
+    assert!(queued_hint.contains("lost kernel access"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn row2657_cover_reach_job_recheck_retires_existing_jobs_with_reason_and_wakes_waiter() {
+    use crate::local::CoverKernelAccessJobRequest;
+    use crate::runtime::kernel_access::{process, sha256_token, CoveredJobRecord, Refusal};
+    use crate::runtime::state::kernel_access::job_cover::BEFORE_REACH_JOB_RECHECK;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct ResetGate;
+    impl Drop for ResetGate {
+        fn drop(&mut self) {
+            BEFORE_REACH_JOB_RECHECK.with(|gate| {
+                gate.borrow_mut().take();
+            });
+        }
+    }
+
+    let turn = running(failing_turn_on("antigravity").await).await;
+    track_activity(&turn);
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .unwrap();
+    let owned = &turn.runtime.owned;
+    let (live, _) = process::inspect(std::process::id()).unwrap();
+    owned
+        .provider_process_tracking
+        .write()
+        .agent_covered
+        .entry(turn.failed_run_id.clone())
+        .or_default()
+        .push(live.clone());
+
+    let (reach_id, existing_job) = turn
+        .runtime
+        .cover_kernel_access_job(
+            &live,
+            None,
+            &CoverKernelAccessJobRequest {
+                name: "existing-job".into(),
+            },
+        )
+        .expect("first scheduled job cover succeeds while run is live");
+    assert_eq!(reach_id, format!("reach:{}", turn.failed_run_id));
+    let existing_file = PathBuf::from(&existing_job.file);
+    assert!(existing_file.is_file());
+    let existing_token = std::fs::read_to_string(&existing_file)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let existing_digest = sha256_token(&existing_token);
+
+    let other_session_id = turn.session_id.clone();
+    turn.runtime
+        .with_app_side_effect(move |app| {
+            let other_agent = crate::app::KernelSessionService::new(app).spawn_agent(
+                crate::agent::CreateAgentRequest::new(&other_session_id, "antigravity"),
+            )?;
+            let other_request = crate::provider::LaunchProviderRequest::new(
+                &other_session_id,
+                "antigravity",
+                "antigravity",
+                "default",
+                "primary-model",
+            )
+            .with_agent_id(other_agent.id());
+            let mut other_run = crate::provider::RuntimeProviderRun::new(
+                "other-run",
+                &other_request,
+                crate::provider::ProviderLaunchResult {
+                    endpoint_mode: crate::provider::AgentEndpointMode::External,
+                    process_label: "test-other".to_string(),
+                    pty_target: None,
+                    pty_program: None,
+                    pty_args: Vec::new(),
+                    pty_env: std::collections::BTreeMap::new(),
+                    pty_env_remove: Vec::new(),
+                    working_directory: None,
+                    structured_endpoint: Some("test-other-runtime".to_string()),
+                },
+            );
+            other_run.mark_running();
+            app.providers_mut().insert_run_for_test(other_run);
+            Ok::<_, crate::error::DaemonError>(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        turn.runtime.reach_caller_for_run("other-run").is_ok(),
+        "second run must be a real live reach caller so sweep_reach_covered_jobs keeps it"
+    );
+
+    let other_file = turn.worktree.join("row2657-race-other-run.token");
+    std::fs::write(&other_file, b"other-run-secret").unwrap();
+    let grant_ended = {
+        let mut access = owned.kernel_access.lock().unwrap();
+        access.reach_covered_jobs.insert(
+            "other-run".into(),
+            vec![CoveredJobRecord {
+                job_id: "job-other-race".into(),
+                name: "other-race-job".into(),
+                sha256: [0x99; 32],
+                file: other_file.clone(),
+            }],
+        );
+        access.grant_ended.clone()
+    };
+    let waiter = grant_ended.notified();
+    tokio::pin!(waiter);
+    waiter.as_mut().enable();
+
+    let racing_file: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let racing_file_in_hook = Arc::clone(&racing_file);
+    let owned_in_hook = turn.runtime.owned.clone();
+    let other_file_in_hook = other_file.clone();
+    let session_id = turn.session_id.clone();
+    let run_id = turn.failed_run_id.clone();
+    let _reset_gate = ResetGate;
+    BEFORE_REACH_JOB_RECHECK.with(move |gate| {
+        *gate.borrow_mut() = Some(Box::new(move || {
+            let captured = {
+                let access = owned_in_hook.kernel_access.lock().unwrap();
+                assert!(
+                    access.reach_covered_jobs.contains_key("other-run")
+                        && other_file_in_hook.is_file(),
+                    "sweep before recheck must leave the real live second run intact"
+                );
+                access
+                    .reach_covered_jobs
+                    .get(&run_id)
+                    .and_then(|jobs| jobs.iter().find(|job| job.name == "racing-job"))
+                    .map(|job| job.file.clone())
+                    .expect("second cover request inserted racing-job before recheck")
+            };
+            assert!(captured.is_file());
+            *racing_file_in_hook.lock().unwrap() = Some(captured);
+            owned_in_hook
+                .provider_store
+                .terminate_run_provider_only(&session_id, &run_id)
+                .expect("run ends between the two reach checks");
+        }));
+    });
+
+    let err = turn
+        .runtime
+        .cover_kernel_access_job(
+            &live,
+            None,
+            &CoverKernelAccessJobRequest {
+                name: "racing-job".into(),
+            },
+        )
+        .expect_err("second cover request must fail once run ended before recheck");
+    assert_eq!(Refusal::exact(&err), Some(Refusal::Ended));
+
+    let captured_racing_file = racing_file
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("recheck hook must run");
+    assert!(
+        !existing_file.exists(),
+        "first covered job file must be removed when concurrent cover observes ended run"
+    );
+    assert!(
+        !captured_racing_file.exists(),
+        "second covered job file must be removed when concurrent cover observes ended run"
+    );
+    {
+        let access = owned.kernel_access.lock().unwrap();
+        assert!(!access.reach_covered_jobs.contains_key(&turn.failed_run_id));
+        assert_eq!(
+            access.ended_job_refusal(&existing_digest),
+            Some(Refusal::EndedHolderExited),
+            "first job must retain EndedHolderExited refusal reason"
+        );
+        assert!(
+            access.reach_covered_jobs.contains_key("other-run"),
+            "unrelated run's covered jobs must remain untouched"
+        );
+    }
+    assert!(
+        other_file.is_file(),
+        "unrelated run's token file must remain intact"
+    );
+    tokio::time::timeout(Duration::from_millis(50), waiter)
+        .await
+        .expect("retiring existing job on cover recheck must wake grant_ended waiters");
+}
+
 #[tokio::test]
 async fn row2983_a_process_that_accepted_a_steer_keeps_the_turn_until_it_finishes() {
     use crate::durable_state::agent_lifecycle::{occurrence, Operation, Outcome};

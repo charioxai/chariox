@@ -15,6 +15,7 @@ import { Icon } from "../icon.js"
 import { MachineRowMenu } from "../machines/row-menu.js"
 import { reportUiError } from "../ui-error.js"
 import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "../ui-actions/settings-commands.js"
+import "../press-styles.js"
 
 type Actions = Omit<ReturnType<typeof usePersonSubscriptions>, "entries" | "known">
 

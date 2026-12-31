@@ -272,10 +272,92 @@ pub mod visible_region_capture;
 pub mod web_bot_auth_runtime;
 pub use runtime_tool_call_activity::RuntimeToolCallActivity;
 
+/// Tracks in-flight inbox delivery attempts by event sequence so a concurrent caller that loses
+/// durable admission can wait briefly for the winner's receipt without holding any lock over I/O.
+#[derive(Default)]
+pub struct InboxDeliveryFlights {
+    active:
+        std::sync::Mutex<std::collections::HashMap<u64, (usize, tokio::sync::watch::Sender<bool>)>>,
+}
+
+pub struct InboxDeliveryFlightGuard {
+    flights: Arc<InboxDeliveryFlights>,
+    sequences: Vec<u64>,
+}
+
+impl Drop for InboxDeliveryFlightGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .flights
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for sequence in &self.sequences {
+            if let Some((count, tx)) = active.get_mut(sequence) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    let _ = tx.send(true);
+                    active.remove(sequence);
+                }
+            }
+        }
+    }
+}
+
+impl InboxDeliveryFlights {
+    pub fn enter(
+        self: &Arc<Self>,
+        sequences: impl IntoIterator<Item = u64>,
+    ) -> InboxDeliveryFlightGuard {
+        let mut unique = Vec::new();
+        for sequence in sequences {
+            if !unique.contains(&sequence) {
+                unique.push(sequence);
+            }
+        }
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for &sequence in &unique {
+            active
+                .entry(sequence)
+                .and_modify(|(count, _)| *count += 1)
+                .or_insert_with(|| (1, tokio::sync::watch::channel(false).0));
+        }
+        InboxDeliveryFlightGuard {
+            flights: Arc::clone(self),
+            sequences: unique,
+        }
+    }
+
+    pub async fn wait_for(&self, sequence: u64, timeout: std::time::Duration) {
+        let rx = {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.get(&sequence).map(|(_, tx)| tx.subscribe())
+        };
+        let Some(mut rx) = rx else {
+            return;
+        };
+        let _ = tokio::time::timeout(timeout, rx.wait_for(|finished| *finished)).await;
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct InboxAttemptPause {
+    sequence: Option<u64>,
+    reached: tokio::sync::oneshot::Sender<u64>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub struct InboxDeliveryTracker {
     pub in_flight: std::sync::atomic::AtomicUsize,
     pub done: tokio::sync::watch::Sender<u64>,
+    pause_before_attempt: std::sync::Mutex<Option<InboxAttemptPause>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -307,6 +389,7 @@ impl InboxDeliveryTracker {
         Self {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             done,
+            pause_before_attempt: std::sync::Mutex::new(None),
         }
     }
 
@@ -328,6 +411,49 @@ impl InboxDeliveryTracker {
             if rx.changed().await.is_err() {
                 return;
             }
+        }
+    }
+
+    /// Pauses the next inbox delivery call right before durable attempt admission for `sequence`
+    /// (or any sequence when `None`), returning `(reached, release)`.
+    pub fn pause_next_attempt(
+        &self,
+        sequence: Option<u64>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<u64>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *self
+            .pause_before_attempt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(InboxAttemptPause {
+            sequence,
+            reached: reached_tx,
+            resume: resume_rx,
+        });
+        (reached_rx, resume_tx)
+    }
+
+    pub async fn pause_before_attempt(&self, sequence: u64) {
+        let pause = {
+            let mut slot = self
+                .pause_before_attempt
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let matches = slot
+                .as_ref()
+                .is_some_and(|armed| armed.sequence.is_none_or(|target| target == sequence));
+            if matches {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(sequence);
+            let _ = pause.resume.await;
         }
     }
 }
@@ -364,6 +490,7 @@ pub struct KernelRuntimeState {
     pub queue_promotion_exit_probe: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     #[cfg(any(test, feature = "test-support"))]
     pub in_flight_inbox_deliveries: Arc<InboxDeliveryTracker>,
+    pub inbox_delivery_flights: Arc<InboxDeliveryFlights>,
     pub app: Arc<Mutex<DaemonApp>>,
     pub provider_runtime_lanes: ProviderRunOperationLanes,
     pub provider_history_appends: provider_history_runtime::ProviderHistoryAppends,
@@ -490,6 +617,10 @@ pub struct KernelRuntimeOwnedState {
     pub sticky_conditional_tools: Arc<std::sync::Mutex<BTreeMap<String, (bool, bool)>>>,
     /// Newest valid IANA time zone reported by the owner's own terminal (never the host's).
     pub owner_time_zone: Arc<std::sync::RwLock<Option<String>>>,
+    /// Row 2763: single revision-fenced cache entry for multi-page `chariox.history.read`
+    /// of messages longer than 64K chars, cleared when the last page is served or revision changes.
+    pub public_history_read_cache:
+        Arc<std::sync::Mutex<Option<public_history::CachedPublicHistoryRead>>>,
     /// Row 582: machines this kernel acquired that it already asked about while they await their context.
     pub agent_install_attempts: Arc<crate::runtime::agent_machine_install::InstallAttempts>,
     /// Row 582: active per-allocation watchers waiting for newly acquired managed machines to finish installing logins.
@@ -633,6 +764,10 @@ pub struct KernelRuntimeOwnedState {
     pub provider_usage_refresher: Arc<crate::runtime::provider_usage_refresh::ProviderUsageRefresher>,
     pub provider_login_processes: ProviderLoginProcessStore,
     pub provider_auth_recovery_runs: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Prompts that already replayed once on a fresh OpenCode session after compaction-template
+    /// poison, bounded so a prompt can never loop.
+    pub opencode_compaction_replayed_prompts:
+        Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     pub claude_token_checks: Arc<claude_token_checks::ClaudeTokenChecks>,
     pub event_connection_registry: crate::event_connection::EventConnectionRegistry,
     pub prompt_state_owner: crate::runtime::prompt_state::PromptStateOwner,
@@ -731,8 +866,10 @@ pub struct KernelRuntimeOwnedState {
     pub remote_prompt_recoveries: remote_prompt_claim_runtime::RemotePromptRecoveryClaimStore,
     pub remote_steer_receipt_reconciliations:
         Arc<std::sync::Mutex<BTreeSet<(String, String, String)>>>,
-    /// The committed leased endings (session, prompt) one finisher is writing right now.
-    pub remote_prompt_settlement_finishers: Arc<std::sync::Mutex<BTreeSet<(String, String)>>>,
+    /// The leased endings and stopped projection receipts being finished right now.
+    pub remote_prompt_settlement_finishers: remote_prompt_ending_runtime::Finishers,
+    #[cfg(any(test, feature = "test-support"))]
+    pub projection_retry_probe: remote_prompt_ending_runtime::ProjectionRetryProbe,
     /// Committed leased endings whose end this kernel run already showed (git turn, completion
     /// message); each leaves when its record is finished.
     pub remote_prompt_endings_shown: Arc<std::sync::Mutex<BTreeSet<(String, String)>>>,
@@ -1552,6 +1689,7 @@ impl KernelRuntimeState {
             queue_promotion_exit_probe: None,
             #[cfg(any(test, feature = "test-support"))]
             in_flight_inbox_deliveries: Arc::new(InboxDeliveryTracker::new()),
+            inbox_delivery_flights: Arc::new(InboxDeliveryFlights::default()),
             app,
             provider_runtime_lanes,
             provider_history_appends: Default::default(),
@@ -1639,6 +1777,7 @@ impl KernelRuntimeState {
                 pending_machine_acquires: Default::default(),
                 sticky_conditional_tools: Default::default(),
                 owner_time_zone: Default::default(),
+                public_history_read_cache: Default::default(),
                 agent_install_attempts: Default::default(),
                 agent_install_watchers: Default::default(),
                 agent_install_contexts: Default::default(),
@@ -1775,6 +1914,9 @@ impl KernelRuntimeState {
                 relay_registration,
                 provider_login_processes: ProviderLoginProcessStore::default(),
                 provider_auth_recovery_runs: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+                opencode_compaction_replayed_prompts: Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::new(),
+                )),
                 claude_token_checks: Arc::default(),
                 prompt_state_owner,
                 active_turns,
@@ -1867,6 +2009,8 @@ impl KernelRuntimeState {
                     BTreeSet::new(),
                 )),
                 remote_prompt_settlement_finishers: Arc::default(),
+                #[cfg(any(test, feature = "test-support"))]
+                projection_retry_probe: Default::default(),
                 remote_prompt_endings_shown: Arc::default(),
                 agent_trigger_gateways: Default::default(),
                 workflow_publication_runtimes:

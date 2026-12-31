@@ -169,6 +169,13 @@ impl KernelRuntimeState {
                 }
             }
         }
+        // Row 2782: owner agents may export redacted debug bundles, with the guest check in front.
+        if matches!(request, LocalDaemonRequest::ExportDebugBundle(_))
+            && !self.reach_agent_acts_without_guest(&caller.agent_id)
+        {
+            self.audit_human_only_denial(id, &caller.owner_user_id);
+            return Err(Refusal::HumanOnly.error());
+        }
         if self.person_only_for_request(request, || self.local_card_delegate(id)) {
             self.audit_human_only_denial(id, &caller.owner_user_id);
             return Err(Refusal::PersonCard.error());
@@ -195,6 +202,16 @@ impl KernelRuntimeState {
             ));
         }
         Ok(())
+    }
+
+    fn reach_agent_acts_without_guest(&self, agent_id: &str) -> bool {
+        let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
+            return false;
+        };
+        let Ok(session) = self.owned.session_store.get_session(agent.session_id()) else {
+            return false;
+        };
+        !self.sends_for_a_guest(&session, &agent)
     }
 
     /// An owner's agent (`reach:<run>`) has the owner's authority here and, through the
@@ -767,12 +784,17 @@ fn is_camera_request(request: &LocalDaemonRequest) -> bool {
 }
 
 /// `restricted_request` for the caller behind `grant_id`. Signing the device in to or out of Cloud
-/// is open to the owner's own agents (`reach:`, `sudo:`) only: an accepted external agent works on
-/// the kernel, it does not change whose account the kernel belongs to.
+/// is open to the owner's own agents (`reach:`, `sudo:`) only, and exporting a debug bundle is
+/// open to the owner (`owner:`) and the owner's own agents (`reach:`) only: an accepted external
+/// agent works on the kernel, it does not change whose account the kernel belongs to or export
+/// kernel logs.
 fn grant_restricted_request(grant_id: &str, request: &LocalDaemonRequest) -> bool {
-    let owners_agent =
-        grant_id.starts_with(super::reach::REACH_PREFIX) || grant_id.starts_with("sudo:");
-    restricted_request(request) || (!owners_agent && changes_cloud_identity(request))
+    let owners_reach_or_owner = grant_id.starts_with(super::reach::REACH_PREFIX)
+        || grant_id.starts_with(super::reach::OWNER_GRANT_PREFIX);
+    let owners_agent = owners_reach_or_owner || grant_id.starts_with("sudo:");
+    restricted_request(request)
+        || (!owners_agent && changes_cloud_identity(request))
+        || (!owners_reach_or_owner && matches!(request, LocalDaemonRequest::ExportDebugBundle(_)))
 }
 
 fn changes_cloud_identity(request: &LocalDaemonRequest) -> bool {
@@ -840,7 +862,6 @@ pub fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::ConfigureRelay(_)
                 | LocalDaemonRequest::IssueCloudRelayClientToken(_)
                 | LocalDaemonRequest::ResolveKernelClientConnection(_)
-                | LocalDaemonRequest::ExportDebugBundle(_)
         )
         || matches!(request, LocalDaemonRequest::SetUserConfigValue(config)
             if protected_config(&config.path))
@@ -872,7 +893,6 @@ pub fn assistant_allowed_request(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::JoinTerminalPairingLink(_)
             | LocalDaemonRequest::JoinKernelLink(_)
             | LocalDaemonRequest::RecordPairedClient(_)
-            | LocalDaemonRequest::ExportDebugBundle(_)
     )
 }
 

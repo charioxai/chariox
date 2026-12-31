@@ -6,8 +6,47 @@
 // attributes travel instead of a computed-style dump. Page code never sees
 // this object; raw mutation records, URLs and unsanitized values stay here.
 import { nativeFontRequirements, nativeAbsentFonts } from './kernel-browser-mirror2-fonts.mjs';
-// `imageSetSpans` is in scope for both functions there, as it is in this module.
-export const mirror2ObserverExpression = () => `(imageSetSpans => (${installMirror2.toString()})(${sanitizeMirrorCss.toString()},${nativeFontRequirements.toString()},${nativeAbsentFonts.toString()},${densityMediaBlocks.toString()}))(${imageSetSpans.toString()})`;
+// Single same-document fragment-ID character class shared with `packages/ui-shell/src/kernel/browser-mirror2-security.ts` (parity test enforced).
+export const MIRROR2_FRAGMENT_BODY = '[\\p{L}\\p{N}_:.-]';
+// `imageSetSpans` and `MIRROR2_FRAGMENT_BODY` are in scope for both functions there, as they are in this module.
+export const mirror2ObserverExpression = () => `((imageSetSpans, MIRROR2_FRAGMENT_BODY) => (${installMirror2.toString()})(${sanitizeMirrorCss.toString()},${nativeFontRequirements.toString()},${nativeAbsentFonts.toString()},${densityMediaBlocks.toString()},${hasEffectiveMask.toString()}))(${imageSetSpans.toString()},${JSON.stringify(MIRROR2_FRAGMENT_BODY)})`;
+
+// A computed CSS mask is a no-op only when every layer is a gradient of opaque rgb(r, g, b) stops
+// with Chromium's initial full-box mask properties. Keep identical to `hasEffectiveMask` in
+// packages/ui-shell/src/kernel/browser-mirror2-region-composite.ts (parity enforced by browser-mirror2-region-mask.test.ts).
+export function hasEffectiveMask(style) {
+  const img = style.maskImage, wImg = style.webkitMaskImage;
+  if ((!img || img === 'none') && (!wImg || wImg === 'none')) return false;
+  const isNone = v => !v || /^(?:none(?:\s*,\s*none)*)$/i.test(v.trim());
+  if (isNone(img) && isNone(wImg)) return false;
+  const all = (v, re) => !v || v.split(',').every(p => re.test(p.trim()));
+  if (!all(style.maskMode, /^(?:alpha|match-source)$/i)
+    || !all(style.maskComposite, /^add$/i) || !all(style.webkitMaskComposite, /^(?:add|source-over)$/i)
+    || !all(style.maskSize, /^auto$/i) || !all(style.webkitMaskSize, /^auto$/i)
+    || !all(style.maskRepeat, /^repeat$/i) || !all(style.webkitMaskRepeat, /^repeat$/i)
+    || !all(style.maskPosition, /^0% 0%$/) || !all(style.webkitMaskPosition, /^0% 0%$/)
+    || !all(style.maskClip, /^border-box$/i) || !all(style.webkitMaskClip, /^border-box$/i)
+    || !all(style.maskOrigin, /^border-box$/i) || !all(style.webkitMaskOrigin, /^border-box$/i)) return true;
+  const splitTop = s => {
+    const out = []; let d = 0, p = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '(') d++; else if (s[i] === ')' && --d < 0) return null;
+      else if (s[i] === ',' && d === 0) { out.push(s.slice(p, i).trim()); p = i + 1; }
+    }
+    return d === 0 ? (out.push(s.slice(p).trim()), out) : null;
+  };
+  const RGB = /^rgb\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)(?:\s+(?:0|-?(?:\d+\.?\d*|\.\d+)(?:%|px|deg|rad|grad|turn))){0,2}$/;
+  const PRE = /^(?:to|top|bottom|left|right|center|at|from|circle|ellipse|closest-side|farthest-side|closest-corner|farthest-corner|contain|cover|0|-?(?:\d+\.?\d*|\.\d+)(?:%|px|deg|rad|grad|turn))$/i;
+  const opaqueGrad = raw => {
+    const layers = splitTop(raw.trim());
+    return Boolean(layers?.length) && layers.every(s => {
+      const m = /^(?:(?:-webkit-)?(?:repeating-)?(?:linear|radial)|(?:repeating-)?conic)-gradient\((.+)\)$/i.exec(s);
+      const args = m && splitTop(m[1]); let stops = 0;
+      return Boolean(args) && args.every((a, i) => RGB.test(a) ? ++stops : i === 0 && a.split(/\s+/).every(t => PRE.test(t))) && stops >= 2;
+    });
+  };
+  return (!isNone(img) && !opaqueGrad(img)) || (!isNone(wImg) && !opaqueGrad(wImg));
+}
 
 // Extract `@media` blocks that test device-pixel-ratio/resolution and contain mirrored `url("mr:r...")`
 // image references, stripping `@font-face` and non-URL rules. Shared verbatim between kernel cross-origin
@@ -419,11 +458,12 @@ export function sanitizeMirrorCss(text, base, resource) {
     };
   };
   const urls = /url\(/i.test(out), fontFaces = urls ? fontFaceBlocks(out).map(({ start, end, body }) => [start, end, fontFaceDescriptor(body)]) : [];
+  const fragReq = urls ? new RegExp(`^#${MIRROR2_FRAGMENT_BODY}+$`, 'u') : null;
   const unescape = value => value.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([\s\S]))/g, (_, hex, char) => hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : char);
   if (urls) out = out.replace(/url\(\s*(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|((?:[^)\s"'\\]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n])*))\s*\)/gi, (_, double, single, bare, at) => {
     const value = unescape(double ?? single ?? bare ?? '');
     if (!value) return 'none';
-    if (value.startsWith('#')) return `url("#${value.slice(1).replace(/[^\w-]/g, '')}")`;
+    if (value.startsWith('#')) return !/javascript:/i.test(value) && fragReq.test(value) ? `url("#${value.slice(1)}")` : 'none';
     const fontFace = fontFaces.find(([start, end]) => at >= start && at < end);
     const key = fontFace ? resource(value, base, 'font', fontFace[2]) : resource(value, base, 'image');
     return key ? `url("mr:${key}")` : 'none';
@@ -524,12 +564,12 @@ export function sanitizeMirrorCss(text, base, resource) {
   }
   // Residual spellings the rewrites cannot parse (an unterminated url( inside a
   // string, a bare @import) are neutralized; the client refuses any that remain.
-  if (/url\s*\(|@import/i.test(out)) out = out.replace(/url(\s*)\((?!"(?:mr:r[0-9]{1,9}|#[\w-]*)"\))/gi, 'urlx$1(').replace(/@import/gi, '@x-import');
+  if (/url\s*\(|@import/i.test(out)) out = out.replace(new RegExp(`url(\\s*)\\((?!"(?:mr:r[0-9]{1,9}|#${MIRROR2_FRAGMENT_BODY}*)"\\))`, 'giu'), 'urlx$1(').replace(/@import/gi, '@x-import');
   return out;
 }
 
 // The sanitizer is passed in: the isolated world has no module scope.
-export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontRequirements, absentFonts = nativeAbsentFonts, densityMediaBlocks = () => []) {
+export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontRequirements, absentFonts = nativeAbsentFonts, densityMediaBlocks = () => [], effectiveMask = s => Boolean((s.maskImage && s.maskImage !== 'none') || (s.webkitMaskImage && s.webkitMaskImage !== 'none'))) {
   if (globalThis.__charioxMirror2) return true;
   // One independent observer per subscription (viewer): its own ids, mutation
   // journal and listeners, so one viewer's snapshot never resets another's.
@@ -599,6 +639,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const RENDERED = new Set('class id style title lang dir hidden tabindex role alt for placeholder width height colspan rowspan span type value checked selected disabled readonly multiple open start reversed size rows cols wrap label popover inert contenteditable slot part exportparts href align valign bgcolor border cellpadding cellspacing color face nowrap hspace vspace clear noshade frame rules text link vlink alink compact abbr scope summary datetime cite min max low high optimum media headers'.split(' '));
     const INPUT_TYPES = new Set('text search email url number tel checkbox radio range button submit reset date time datetime-local month week color hidden file image'.split(' '));
     const denied = lower => DENY_ATTR.has(lower) || lower.startsWith('on') || !RENDERED.has(lower) && !lower.startsWith('aria-') && /csrf|xsrf|token|nonce|secret|passw/.test(lower);
+    const fragReq = new RegExp(`^#${MIRROR2_FRAGMENT_BODY}+$`, 'u');
+    const fragOpt = new RegExp(`^#${MIRROR2_FRAGMENT_BODY}*$`, 'u');
+    const attrFragUrl = new RegExp(`^\\s*url\\(\\s*(?:"(#${MIRROR2_FRAGMENT_BODY}+)"|'(#${MIRROR2_FRAGMENT_BODY}+)'|(#${MIRROR2_FRAGMENT_BODY}+))\\s*\\)\\s*$`, 'u');
+    const isFragment = (value, allowEmpty = false) => typeof value === 'string' && !/javascript:/i.test(value) && (allowEmpty ? fragOpt : fragReq).test(value);
+    const isAttrFragmentUrl = value => typeof value === 'string' && !/javascript:/i.test(value) && attrFragUrl.test(value);
     // Owner rule (MP-11, 2026-10-09/11): mask only the fields the kernel filled from the Vault, only while
     // they are plain text fields (a password field shows dots; its value never leaves) and only while they
     // hold the fill (fills). No page-text, attribute or CSS value scanning.
@@ -1128,6 +1173,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         // Row 486: media events do not bubble; the capture listener sees play, pause and end of every mirrored element.
         for (const type of ['playing', 'pause', 'ended', 'emptied']) listen(type, wake);
+        // Row 2842: wake once when a near-viewport or visible <video> finishes decoding its first frame.
+        listen('loadeddata', event => {
+          const target = event?.target;
+          if (window === window.top && target?.namespaceURI === HTML && target.localName === 'video' && mirrored(target) && isReadyNearVideo(target)) {
+            videoReadyGen++;
+            wake();
+          }
+        });
         listen('scroll', event => { lastInputAt = performance.now(); const target = event.target; if (target === document || target === document.documentElement) { cachedScroll = [scrollX, scrollY]; noteRootScroll(); } recordScrollTarget(target); const scrollTarget = target.nodeType === 9 ? (target === document ? document.documentElement : target) : (target.ownerDocument && target.ownerDocument !== document && target === target.ownerDocument.documentElement ? target.ownerDocument : target); dirty.scroll.add(scrollTarget); wake(); });
         // A fragment navigation moves `:target` (the header, or a frame document's fragment op).
         if (root.nodeType === 9) {
@@ -1151,6 +1204,46 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           };
           root.defaultView?.addEventListener('scroll', event => recordScrollTarget(event.target), { capture: true, passive: true, signal: listening.signal });
           root.defaultView?.addEventListener('hashchange', onHashChange, { passive: true, signal: listening.signal });
+          const markPictureOnResize = () => {
+            if (!pictureImages.size) return;
+            const hostDpr = root.defaultView?.devicePixelRatio || 1;
+            const mediaCache = new Map();
+            const matchCached = (media, density, doc) => {
+              const key = `${density}\0${media}`;
+              let hit = mediaCache.get(key);
+              if (hit === undefined) { hit = matchesMedia(media, density, doc); mediaCache.set(key, hit); }
+              return hit;
+            };
+            for (const [id, img] of pictureImages) {
+              if (!img.isConnected || img.ownerDocument !== root) continue;
+              if (img.parentElement?.namespaceURI !== HTML || img.parentElement.localName !== 'picture') {
+                pictureImages.delete(id); sourceOf.delete(id); continue;
+              }
+              let hasMedia = false, hasSizes = img.getAttribute('sizes') !== null;
+              for (const child of img.parentElement.children) {
+                if (child === img) break;
+                if (child.namespaceURI !== HTML || child.localName !== 'source') continue;
+                if (child.getAttribute('media')) hasMedia = true;
+                if (child.getAttribute('sizes') !== null) hasSizes = true;
+              }
+              let changed = false;
+              if (hasMedia) {
+                const density = viewerDensity && viewerDensity !== hostDpr && testsDensity(img) ? viewerDensity : hostDpr;
+                changed = pictureSource(img, density, matchCached) !== (sourceOf.get(id) ?? null);
+              }
+              if (!changed && hasSizes && viewerDensity && viewerDensity !== hostDpr) {
+                const choice = imageChoice(img);
+                const nextDen = choice.density !== 1 ? String(choice.density) : null;
+                const nextUrl = choice.url ? (() => { try { return new URL(choice.url, img.baseURI).href; } catch { return ''; } })() : '';
+                const nextKey = nextUrl ? (urlKeys.get(nextUrl)?.key ?? '') : null;
+                changed = nextDen !== (densityOf.get(id) ?? null) || nextKey !== (resOf.get(id) ?? null);
+              }
+              if (!changed) continue;
+              if (!dirty.attrs.has(img)) dirty.attrs.set(img, new Set());
+              dirty.attrs.get(img).add('srcset');
+            }
+          };
+          root.defaultView?.addEventListener('resize', markPictureOnResize, { passive: true, signal: listening.signal });
           root.defaultView?.addEventListener('resize', wake, { passive: true, signal: listening.signal });
           root.defaultView?.addEventListener('resize', bumpRootViewport, { passive: true, signal: listening.signal });
           root.defaultView?.visualViewport?.addEventListener('scroll', bumpViewport, { passive: true, signal: listening.signal });
@@ -1258,7 +1351,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const forget = id => {
       const node = nodes.get(id);
       for (const child of kids.get(id) ?? []) forget(child);
-      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); intrinsicOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); scrolledIds.delete(id); stateNodes.delete(id); fullscreenIds.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); gutters.delete(id); reportedRequirements.delete(id); pendingAbsentRoots.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
+      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); intrinsicOf.delete(id); dimOf.delete(id); pictureImages.delete(id); sourceOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); scrolledIds.delete(id); stateNodes.delete(id); fullscreenIds.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); gutters.delete(id); reportedRequirements.delete(id); pendingAbsentRoots.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
       if (node) ids.delete(node);
     };
     // Mirrored form controls: property writes (value, checked, selectedIndex) make no mutation record.
@@ -1363,16 +1456,37 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return view.innerWidth;
     };
-    // An image's candidates with their densities: its picture's first matching source, else its own srcset (with src as 1x).
-    const imageCandidates = (node, density) => {
-      let set = null;
-      for (const source of node.parentElement?.localName === 'picture' ? node.parentElement.children : []) {
+    // A <picture>'s first matching <source> before this <img> at `density`.
+    const pictureSource = (node, density, match = matchesMedia) => {
+      if (node.parentElement?.namespaceURI !== HTML || node.parentElement.localName !== 'picture') return null;
+      for (const source of node.parentElement.children) {
         if (source === node) break;
         const media = source.getAttribute('media'), type = source.getAttribute('type'), mime = type?.split(';')[0].trim();
-        if (source.localName !== 'source' || !source.getAttribute('srcset') || media && !matchesMedia(media, density, node.ownerDocument) || mime && !IMAGE_TYPES.test(mime)) continue;
-        // A source without its own sizes takes the img's.
-        set = { srcset: source.getAttribute('srcset'), sizes: (source.hasAttribute('sizes') ? source : node).getAttribute('sizes'), src: null }; break;
+        if (source.namespaceURI !== HTML || source.localName !== 'source' || !source.getAttribute('srcset')?.trim() || media && !match(media, density, node.ownerDocument) || mime && !IMAGE_TYPES.test(mime)) continue;
+        return source;
       }
+      return null;
+    };
+    // HTML dimension attribute: valid when its first non-whitespace char is an ASCII digit.
+    const validDimension = value => value !== null && /^\s*\d/.test(value);
+    // Blink applies a selected <source>'s width/height as the <img>'s presentational hints:
+    // if <source> carries either attribute, the other omits <img>'s fallback unless <source>'s
+    // own attribute was present but unparseable; if <source> carries neither, <img>'s own stay.
+    const pictureDimensions = (node, source) => {
+      if (!source) return null;
+      const hasW = source.getAttribute('width') !== null, hasH = source.getAttribute('height') !== null;
+      if (!hasW && !hasH) return null;
+      const pick = (has, name) => {
+        if (!has) return null;
+        const value = source.getAttribute(name);
+        return validDimension(value) ? value : node.getAttribute(name);
+      };
+      return [pick(hasW, 'width'), pick(hasH, 'height')];
+    };
+    // An image's candidates with their densities: its picture's first matching source, else its own srcset (with src as 1x).
+    const imageCandidates = (node, density, source = pictureSource(node, density)) => {
+      // A source without its own sizes takes the img's.
+      let set = source ? { srcset: source.getAttribute('srcset'), sizes: (source.getAttribute('sizes') !== null ? source : node).getAttribute('sizes'), src: null } : null;
       set ??= node.getAttribute('srcset') ? { srcset: node.getAttribute('srcset'), sizes: node.getAttribute('sizes'), src: node.getAttribute('src') } : null;
       if (!set) return null;
       const entries = srcsetEntries(set.srcset), widths = entries.some(entry => entry.unit === 'w'), size = widths ? sourceSize(set.sizes, node, density) : 1;
@@ -1582,13 +1696,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const imageChoice = node => {
       const hostDpr = node.ownerDocument.defaultView?.devicePixelRatio || 1;
       const target = viewerDensity || hostDpr;
-      const hostCandidates = imageCandidates(node, hostDpr);
-      const targetCandidates = target === hostDpr || !testsDensity(node) ? hostCandidates : imageCandidates(node, target);
+      const hostSource = pictureSource(node, hostDpr);
+      const targetSource = target === hostDpr || !testsDensity(node) ? hostSource : pictureSource(node, target);
+      const hostCandidates = imageCandidates(node, hostDpr, hostSource);
+      const targetCandidates = target === hostDpr || !testsDensity(node) ? hostCandidates : imageCandidates(node, target, targetSource);
+      const hostDims = pictureDimensions(node, hostSource);
       const rawOwn = node.currentSrc || node.src;
       const ownIntrinsic = (url, scale = 1) => url && node.complete ? intrinsicFormat(node.naturalWidth * scale, node.naturalHeight * scale, ratioOnlySvg(node, url)) : null;
       if (!hostCandidates && !targetCandidates) {
         const url = node.currentSrc && node.src && stripFragment(node.currentSrc) === stripFragment(node.src) ? node.src : rawOwn;
-        return { url, density: 1, intrinsic: ownIntrinsic(url) };
+        return { url, density: 1, intrinsic: ownIntrinsic(url), dims: hostDims, source: hostSource };
       }
       const resolve = entry => { try { return new URL(entry.url, node.baseURI).href; } catch { return null; } };
       let own = rawOwn, used = own && hostCandidates?.find(entry => resolve(entry) === own);
@@ -1600,29 +1717,46 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           own = resolve(used) ?? own;
         }
       }
-      const current = { url: own, density: used?.density ?? 1, intrinsic: ownIntrinsic(own) };
+      const current = { url: own, density: used?.density ?? 1, intrinsic: ownIntrinsic(own), dims: hostDims, source: hostSource };
       if (target === hostDpr) return current;
       const effectiveTarget = targetCandidates ?? (hostCandidates && node.getAttribute('src') ? [{ url: node.getAttribute('src'), density: 1 }] : null);
       if (!effectiveTarget) return current;
       const sorted = effectiveTarget.sort((a, b) => a.density - b.density);
       const pick = sorted.find(entry => entry.density >= target) ?? sorted.at(-1), url = resolve(pick);
-      if (!url || url === own) return url ? { url: own, density: pick.density, intrinsic: ownIntrinsic(own, current.density / pick.density) } : current;
+      const targetDims = targetSource === hostSource ? hostDims : pictureDimensions(node, targetSource);
+      if (!url || url === own) return url ? { url: own, density: pick.density, intrinsic: ownIntrinsic(own, current.density / pick.density), dims: targetDims, source: targetSource } : current;
       if (node.complete && node.naturalWidth > 0 && viewerLoaded(node, url)) {
         const img = viewerLoads.get(node)?.image;
-        return { ...pick, intrinsic: img?.complete ? intrinsicFormat(img.naturalWidth / pick.density, img.naturalHeight / pick.density, ratioOnlySvg(img, url, node)) : null };
+        return { ...pick, intrinsic: img?.complete ? intrinsicFormat(img.naturalWidth / pick.density, img.naturalHeight / pick.density, ratioOnlySvg(img, url, node)) : null, dims: targetDims, source: targetSource };
       }
       return current;
     };
     // For an attribute read that needs no image: choosing a candidate can be costly.
-    const NO_IMAGE_CHOICE = Object.freeze({ url: '', density: 1, intrinsic: null });
+    const NO_IMAGE_CHOICE = Object.freeze({ url: '', density: 1, intrinsic: null, dims: null, source: null });
     const imageKey = (node, choice) => choice.url ? resource(choice.url, node.baseURI, 'image') : null;
     // `sizes="auto"` (WordPress writes it on every lazy image) is a layout rule too: Chrome sizes such an image without its picture
     // (contain: size), and pages style it by the attribute. The start those selectors read travels as inert `chariox-sizes`.
     const autoSizes = node => /^auto(?:,|$)/i.exec(node.getAttribute('sizes') ?? '')?.[0] ?? null;
-    // The `chariox-density` and `chariox-intrinsic` values each image record last sent.
-    const densityOf = new Map(), intrinsicOf = new Map();
+    // The `chariox-density`, `chariox-intrinsic`, effective `width`/`height`, and active `<source>` each image record last sent.
+    const densityOf = new Map(), intrinsicOf = new Map(), dimOf = new Map(), pictureImages = new Map(), sourceOf = new Map();
+    const syncPictureTracking = (id, node, choice) => {
+      if (node.parentElement?.namespaceURI === HTML && node.parentElement.localName === 'picture') {
+        pictureImages.set(id, node);
+        sourceOf.set(id, choice.source ?? null);
+      } else {
+        pictureImages.delete(id);
+        sourceOf.delete(id);
+      }
+    };
     const densityOp = (id, attrs, ops) => { const value = attrs['chariox-density'] ?? null; if (value === (densityOf.get(id) ?? null)) return; if (value) densityOf.set(id, value); else densityOf.delete(id); ops.push({ op: 'attr', id, name: 'chariox-density', value }); };
     const intrinsicOp = (id, attrs, ops) => { const value = attrs['chariox-intrinsic'] ?? null; if (value === (intrinsicOf.get(id) ?? null)) return; if (value) intrinsicOf.set(id, value); else intrinsicOf.delete(id); ops.push({ op: 'attr', id, name: 'chariox-intrinsic', value }); };
+    const dimOps = (id, attrs, ops) => {
+      const w = Object.hasOwn(attrs, 'width') ? attrs.width : null, h = Object.hasOwn(attrs, 'height') ? attrs.height : null;
+      const prev = dimOf.get(id);
+      if ((prev?.[0] ?? null) !== w) ops.push({ op: 'attr', id, name: 'width', value: w });
+      if ((prev?.[1] ?? null) !== h) ops.push({ op: 'attr', id, name: 'height', value: h });
+      if (w !== null || h !== null) dimOf.set(id, [w, h]); else dimOf.delete(id);
+    };
     // Web Animations API (`element.animate()`) applies in Blink's animation cascade without writing to the DOM
     // `style` attribute or stylesheets; mirror in-effect JS Animation properties onto `attrs.style` while leaving
     // CSSAnimation and CSSTransition to the viewer's own stylesheet engine.
@@ -1781,15 +1915,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (lower === 'value' && html && node.localName === 'input' && (node.type === 'password' || node.type === 'hidden')) continue;
         // Presentation attributes may reference paint servers by fragment only; `class` is a selector token list
         // (never fetched by the browser) and commonly carries Tailwind arbitrary `url(...)` utility classes.
-        if (lower !== 'class' && /url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) continue;
+        if (lower !== 'class' && /url\s*\(/i.test(value) && !isAttrFragmentUrl(value)) continue;
         if (/javascript:/i.test(value)) continue;
         attrs[name] = value;
       }
       const href = node.getAttribute('href') ?? node.getAttribute('xlink:href');
       if (href !== null) {
-        if (!html && href.startsWith('#') && /^#[\w-]*$/.test(href)) attrs.href = href;
+        if (!html && isFragment(href, true)) attrs.href = href;
         // An external sprite (protocol 501): the fragment travels; the file is a sanitized resource (`res`).
-        else if (!html && node.localName === 'use' && spriteKey(node) && /^#[\w-]+$/.test(href.slice(href.indexOf('#')))) attrs.href = href.slice(href.indexOf('#'));
+        else if (!html && node.localName === 'use' && spriteKey(node) && isFragment(href.slice(href.indexOf('#')))) attrs.href = href.slice(href.indexOf('#'));
         // `#` keeps :link and never navigates. Protocol 629: a link the kernel saw visited from this origin is sent as
         // `""` instead, which the viewer draws :visited (its own document's URL).
         else if (html && ['a', 'area'].includes(node.localName)) attrs.href = visitedLinks?.has(node.href) ? '' : '#';
@@ -1799,7 +1933,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       const src = valueNames.has('src') ? node.getAttribute('src') : null;
       if (src !== null && src.length <= 1024 && !/javascript:|url\s*\(/i.test(src)) attrs['chariox-src'] = src;
-      if (html && node.localName === 'img') { const { density, intrinsic } = imgChoice ?? imageChoice(node); if (density !== 1) attrs['chariox-density'] = String(density); if (intrinsic) attrs['chariox-intrinsic'] = intrinsic; const auto = autoSizes(node); if (auto) attrs['chariox-sizes'] = auto; }
+      if (html && node.localName === 'img') {
+        const { density, intrinsic, dims } = imgChoice ?? imageChoice(node);
+        if (density !== 1) attrs['chariox-density'] = String(density);
+        if (intrinsic) attrs['chariox-intrinsic'] = intrinsic;
+        const auto = autoSizes(node); if (auto) attrs['chariox-sizes'] = auto;
+        if (dims) {
+          if (dims[0] !== null && dims[0].length <= 1024 && !/javascript:|url\s*\(/i.test(dims[0])) attrs.width = dims[0]; else delete attrs.width;
+          if (dims[1] !== null && dims[1].length <= 1024 && !/javascript:|url\s*\(/i.test(dims[1])) attrs.height = dims[1]; else delete attrs.height;
+        }
+      }
       if (html && node.localName === 'input' && attrs.type !== undefined) {
         // Keep password inputs as type="text" (never emit type=password to the viewer, while preserving
         // login form input[type=text] rules); drop unknown types (e.g. type="query") instead of fabricating
@@ -2128,6 +2271,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (ns === HTML && tag === 'input' && node.type === 'image') { const key = inputImageKey(node); if (key) { record.res = key; resOf.set(id, key); } }
       if (record.attrs['chariox-density']) densityOf.set(id, record.attrs['chariox-density']);
       if (record.attrs['chariox-intrinsic']) intrinsicOf.set(id, record.attrs['chariox-intrinsic']);
+      if (imgChoice && (Object.hasOwn(record.attrs, 'width') || Object.hasOwn(record.attrs, 'height'))) dimOf.set(id, [record.attrs.width ?? null, record.attrs.height ?? null]);
+      if (imgChoice) syncPictureTracking(id, node, imgChoice);
       if (ns === SVG && (tag === 'image' || tag === 'use')) { const key = tag === 'image' ? svgImageKey(node) : spriteKey(node); if (key) { record.res = key; resOf.set(id, key); } }
       if (ns === HTML && formControl(node)) record.form = formRecord(node);
       if (stateful(node) || isFullscreen(node)) stateRecord(node, record);
@@ -2546,6 +2691,93 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return node;
     };
+    const snapElementSelection = (doc, range, backward) => {
+      const root = doc.documentElement ?? doc.body;
+      if (!root || !range) return null;
+      const texts = [];
+      let state = 0;
+      const isMirroredHost = node => node?.nodeType === 1 && !!node.shadowRoot && !!mirrored(node.shadowRoot);
+      let partialHost = null, includedHostChildren = null, excludedHostChildren = null;
+      if (isMirroredHost(range.startContainer) && range.startContainer === range.endContainer) {
+        const len = range.startContainer.childNodes.length;
+        if (range.startOffset > 0 || range.endOffset < len) {
+          partialHost = range.startContainer;
+          includedHostChildren = new Set(Array.from(partialHost.childNodes).slice(range.startOffset, range.endOffset));
+        }
+      } else {
+        if (isMirroredHost(range.startContainer) && range.startOffset > 0 && range.startOffset < range.startContainer.childNodes.length) {
+          partialHost = range.startContainer;
+          includedHostChildren = new Set(Array.from(partialHost.childNodes).slice(range.startOffset));
+        }
+        if (isMirroredHost(range.endContainer) && range.endOffset > 0 && range.endOffset < range.endContainer.childNodes.length) {
+          excludedHostChildren = new Set(Array.from(range.endContainer.childNodes).slice(range.endOffset));
+        }
+      }
+      const visit = (node, depth) => {
+        if (state === 2 || depth > 512 || !node) return;
+        if (node === doc.head && !doc.head.contains(range.startContainer) && !doc.head.contains(range.endContainer)) return;
+        if (excludedHostChildren?.has(node)) return;
+        if (state === 0 && includedHostChildren?.has(node)) {
+          state = 1;
+          visit(node, depth);
+          if (state < 2) state = 0;
+          return;
+        }
+        if (node.nodeType === 3) {
+          const isStart = node === range.startContainer, isEnd = node === range.endContainer;
+          if (isStart) state = 1;
+          if (state === 1) {
+            const startOff = isStart ? range.startOffset : 0;
+            const endOff = isEnd ? range.endOffset : node.length;
+            const id = mirrored(node);
+            if (id && kindOf.get(id) === 'text' && node.data.trim() && endOff > startOff) texts.push({ id, node });
+          }
+          if (isEnd) state = 2;
+          return;
+        }
+        if (node.nodeType === 1) {
+          const id = mirrored(node);
+          if (id && kindOf.get(id) === 'mask') return;
+        }
+        const isStart = node === range.startContainer, isEnd = node === range.endContainer;
+        if (isEnd && range.endOffset === 0) { state = 2; return; }
+        const shadow = node.nodeType === 1 ? node.shadowRoot : null;
+        if (shadow && mirrored(shadow)) {
+          if (isStart && range.startOffset === 0 && node !== partialHost) state = 1;
+          visit(shadow, depth + 1);
+          if (isStart && state === 0) state = 1;
+          if (isEnd) state = 2;
+          return;
+        }
+        if (node.nodeType === 1 && node.localName === 'slot') {
+          const assigned = node.assignedNodes?.();
+          if (assigned && assigned.length) {
+            if (isStart && range.startOffset === 0) state = 1;
+            for (let i = 0; i < assigned.length && state < 2; i++) visit(assigned[i], depth + 1);
+            if (isStart && range.startOffset > 0) state = 1;
+            if (isEnd) state = 2;
+            return;
+          }
+        }
+        const children = node.childNodes;
+        for (let i = 0; i < children.length && state < 2; i++) {
+          if (isStart && i === range.startOffset) state = 1;
+          if (isEnd && i === range.endOffset) { state = 2; return; }
+          visit(children[i], depth + 1);
+        }
+        if (isStart && range.startOffset >= children.length) state = 1;
+        if (isEnd && range.endOffset >= children.length) state = 2;
+      };
+      visit(root, 0);
+      const first = texts[0], last = texts[texts.length - 1];
+      if (!first || !last) return null;
+      const start = first.node === range.startContainer ? range.startOffset : 0;
+      const end = last.node === range.endContainer ? range.endOffset : last.node.length;
+      if (first === last && start === end) return null;
+      return backward
+        ? { anchor_id: last.id, anchor_offset: end, focus_id: first.id, focus_offset: start }
+        : { anchor_id: first.id, anchor_offset: start, focus_id: last.id, focus_offset: end };
+    };
     const focusState = (deferStyleFlush = false) => {
       const focused = deepActive();
       // Same-origin child documents have their own selection: the one changed last, else any observed one (top first).
@@ -2563,6 +2795,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           const selected = doc?.nodeType === 9 ? doc.getSelection() : null;
           if (!selected) continue;
           let anchorNode = selected.anchorNode, anchorOffset = selected.anchorOffset, focusNode = selected.focusNode, focusOffset = selected.focusOffset, collapsed = selected.isCollapsed, hasRange = selected.rangeCount > 0;
+          let composedRange = null;
           // In Chromium, a selection or caret inside an open ShadowRoot is retargeted to its host and
           // reported as collapsed on the light-DOM Selection; recover the real composed endpoints.
           const shadowRoots = [];
@@ -2570,6 +2803,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (shadowRoots.length && typeof selected.getComposedRanges === 'function') {
             const composed = selected.getComposedRanges({ shadowRoots })[0];
             if (composed && (!hasRange || collapsed || anchorNode !== composed.startContainer && anchorNode !== composed.endContainer || focusNode !== composed.startContainer && focusNode !== composed.endContainer)) {
+              composedRange = composed;
               hasRange = true;
               collapsed = composed.collapsed;
               const backward = selected.direction === 'backward';
@@ -2582,6 +2816,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (!hasRange || collapsed && !anchorNode?.parentElement?.isContentEditable) continue;
           const anchor = mirrored(anchorNode), focus = mirrored(focusNode);
           if (anchor && focus && kindOf.get(anchor) === 'text' && kindOf.get(focus) === 'text') { selection = { anchor_id: anchor, anchor_offset: anchorOffset, focus_id: focus, focus_offset: focusOffset }; break; }
+          if (!collapsed) {
+            const range = composedRange ?? (selected.rangeCount > 0 ? selected.getRangeAt(0) : null);
+            const snapped = snapElementSelection(doc, range, selected.direction === 'backward');
+            if (snapped) { selection = snapped; break; }
+          }
         }
         lastSelection = selection;
       }
@@ -2622,6 +2861,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Row 486: whether a mirrored video or audio element is playing (not paused or ended, with data to play, muted or not).
     // The viewer keeps such a Tab warm. A video or audio is an opaque tile, so only those are looked at.
     let reportedPlaying = false;
+    let videoReadyGen = 0, reportedVideoReadyGen = 0;
     const mediaPlaying = () => { for (const id of opaque) { const node = nodes.get(id); if (node?.isConnected && node.namespaceURI === HTML && (node.localName === 'video' || node.localName === 'audio') && !node.paused && !node.ended && node.readyState > 2) return true; } return false; };
     // The room the page's own scrollbar takes beside each document, measured, and the axes whose bar the page itself hides. The
     // viewer gives its copy exactly this room; a document that was never named has neither.
@@ -2875,7 +3115,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const complete = () => continuation === null && document.readyState === 'complete';
     const header = (skipScrollLayout = false, deferFocusVisible = false) => {
       const { focused, focus_visible, selection, range } = focusState(deferFocusVisible); reported = JSON.stringify([focused, focus_visible, selection, range]);
-      reportedComplete = complete(); const font_failures = fontFailures(); reportedFonts = JSON.stringify(font_failures); reportedPlaying = mediaPlaying();
+      reportedComplete = complete(); const font_failures = fontFailures(); reportedFonts = JSON.stringify(font_failures); reportedPlaying = mediaPlaying(); reportedVideoReadyGen = videoReadyGen;
       const blockingSheets = blockingSheetsPending();
       reportedBlockingSheets = blockingSheets;
       const pendingImports = importsPending();
@@ -2890,7 +3130,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         return count;
       };
-      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: viewportComplete } : {}), ...(blockingSheets ? { blocking_sheets: true } : {}), ...(pendingImports ? { pending_imports: true } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, opaque_count: activeOpaqueCount(), closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying };
+      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: viewportComplete } : {}), ...(blockingSheets ? { blocking_sheets: true } : {}), ...(pendingImports ? { pending_imports: true } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, opaque_count: activeOpaqueCount(), closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying, ...(videoReadyGen ? { video_ready_gen: videoReadyGen } : {}) };
     };
     // The next pruned sheet's full text, while its node still has that text (a changed sheet already sent its own).
     const fullSheet = () => { for (const [id, text] of fullSheets) { fullSheets.delete(id); if (styleNodes.get(id)?.text === text) return { id, css: text }; } return null; };
@@ -2911,7 +3151,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // The producer fences the old epoch before calling snapshot. Reclaim the
       // local id range without walking the previous (possibly huge) document.
       ids = new WeakMap(); clocks = new WeakMap(); serial = 0;
-      gutters.clear(); reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); keepCopy(); kids.clear(); kindOf.clear(); resOf.clear(); densityOf.clear(); intrinsicOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); scrolledIds.clear(); stateNodes.clear(); fullscreenIds.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
+      gutters.clear(); reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); keepCopy(); kids.clear(); kindOf.clear(); resOf.clear(); densityOf.clear(); intrinsicOf.clear(); dimOf.clear(); pictureImages.clear(); sourceOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); scrolledIds.clear(); stateNodes.clear(); fullscreenIds.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
       pendingSheets = []; pendingLossyRoots.clear(); fullSheets.clear(); hostIterator = null; budget = { nodes: 0, bytes: 0 };
       if (collectWaapi(true).running) armWaapiTimer();
       newResources = [...urlKeys.values()].map(({ key, kind, url }) => ({ key, url, kind }));
@@ -2954,9 +3194,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       else {
         const imgChoice = node.namespaceURI === HTML && node.localName === 'img' ? imageChoice(node) : undefined;
         const before = attributes(old, old.baseURI, NO_IMAGE_CHOICE), after = attributes(node, node.baseURI, imgChoice);
-        for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) if (before[name] !== after[name] && name !== 'chariox-density' && name !== 'chariox-intrinsic') ops.push({ op: 'attr', id: oldId, name, value: after[name] ?? null });
+        for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) if (before[name] !== after[name] && name !== 'chariox-density' && name !== 'chariox-intrinsic' && (!imgChoice || name !== 'width' && name !== 'height')) ops.push({ op: 'attr', id: oldId, name, value: after[name] ?? null });
         if (before.style !== after.style) { const w = waapiByNode.get(node); if (w) sentWaapi.set(oldId, w); else sentWaapi.delete(oldId); }
-        if (imgChoice) { imageNodes.set(oldId, node); densityOp(oldId, after, ops); intrinsicOp(oldId, after, ops); imageOp(node, oldId, ops, imageKey(node, imgChoice)); }
+        if (imgChoice) { imageNodes.set(oldId, node); syncPictureTracking(oldId, node, imgChoice); densityOp(oldId, after, ops); intrinsicOp(oldId, after, ops); dimOps(oldId, after, ops); imageOp(node, oldId, ops, imageKey(node, imgChoice)); }
         if (stateful(node)) dirty.state.add(node); else { stateNodes.delete(oldId); if (!fullscreenIds.has(oldId)) sentStates.delete(oldId); }
         if (node.scrollLeft || node.scrollTop) { scrolledIds.add(oldId); ops.push({ op: 'scroll', id: oldId, scroll: [node.scrollLeft, node.scrollTop] }); }
         else if (scrolledIds.delete(oldId)) ops.push({ op: 'scroll', id: oldId, scroll: [0, 0] });
@@ -3046,7 +3286,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         } else if (record.type === 'attributes') {
           if (!dirty.attrs.has(target)) dirty.attrs.set(target, new Set());
           dirty.attrs.get(target).add(record.attributeName);
-          if (target.namespaceURI === HTML && target.localName === 'source' && ['srcset', 'sizes', 'media', 'type'].includes(record.attributeName?.toLowerCase())) markPictureImages(target.parentElement);
+          if (target.namespaceURI === HTML && target.localName === 'source' && ['srcset', 'sizes', 'media', 'type', 'width', 'height'].includes(record.attributeName?.toLowerCase())) markPictureImages(target.parentElement);
         } else if (record.type === 'characterData') {
           if (target.parentNode?.localName === 'style') dirty.sheets.add(target.parentNode); else dirty.text.add(target);
         }
@@ -3077,7 +3317,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           else dirty.cssom.add(node);
           continue;
         }
-        const image = node.namespaceURI === HTML && node.localName === 'img' && (names.has('src') || names.has('srcset') || names.has('sizes'));
+        const image = node.namespaceURI === HTML && node.localName === 'img' && (names.has('src') || names.has('srcset') || names.has('sizes') || names.has('width') || names.has('height'));
         const imgChoice = image ? imageChoice(node) : NO_IMAGE_CHOICE;
         if (image) imageOp(node, id, ops, imageKey(node, imgChoice));
         if (kind === 'tile' && node.localName === 'video' && names.has('poster')) imageOp(node, id, ops, posterKey(node));
@@ -3087,7 +3327,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if ((node.localName === 'input' && names.has('type') || node.localName === 'select' && names.has('multiple')) && controlShape(node) !== controlShapes.get(id)) { dirty.replace.add(node); continue; }
         if (node.namespaceURI === HTML && node.localName === 'input' && node.type === 'image' && names.has('src')) imageOp(node, id, ops, inputImageKey(node));
         const attrs = attributes(node, node.baseURI, imgChoice);
-        if (image) { densityOp(id, attrs, ops); intrinsicOp(id, attrs, ops); if (names.has('sizes')) ops.push({ op: 'attr', id, name: 'chariox-sizes', value: attrs['chariox-sizes'] ?? null }); }
+        if (image) { syncPictureTracking(id, node, imgChoice); densityOp(id, attrs, ops); intrinsicOp(id, attrs, ops); dimOps(id, attrs, ops); if (names.has('sizes')) ops.push({ op: 'attr', id, name: 'chariox-sizes', value: attrs['chariox-sizes'] ?? null }); }
         if (node.namespaceURI === HTML && node.localName === 'input' && (names.has('type') || names.has('chariox-password'))) ops.push({ op: 'attr', id, name: 'chariox-password', value: attrs['chariox-password'] ?? null });
         for (const name of names) {
           if (name === 'href' || name === 'xlink:href') {
@@ -3100,6 +3340,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             continue;
           }
           if ((name === 'src' || name === 'chariox-src') && valueNames.has('src')) ops.push({ op: 'attr', id, name: 'chariox-src', value: attrs['chariox-src'] ?? null });
+          if (image && (name === 'width' || name === 'height')) continue;
           if (denied(name.toLowerCase())) continue; // never travels (the viewer's own src/handlers stay)
           ops.push({ op: 'attr', id, name, value: Object.hasOwn(attrs, name) ? attrs[name] : null });
           if (name.toLowerCase() === 'style') { const w = waapiByNode.get(node); if (w) sentWaapi.set(id, w); else sentWaapi.delete(id); }
@@ -3304,19 +3545,64 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return false;
     };
+    // Row 2842: near-viewport pre-capture window for ready <video> elements so scrolling into a video
+    // shows its decoded first frame immediately instead of an empty box while the stream attaches.
+    const NEAR_VIDEO_VIEWPORTS = 1.25;
+    const MAX_NEAR_VIDEO_STILLS = 4;
+    const nearVideoBounds = box => {
+      const [x, y, width, height] = box;
+      if (!(width >= 2 && height >= 2)) return -1;
+      const marginY = Math.max(240, Math.ceil(innerHeight * NEAR_VIDEO_VIEWPORTS));
+      const marginX = Math.max(160, Math.ceil(innerWidth * 0.5));
+      if (x + width <= -marginX || x >= innerWidth + marginX || y + height <= -marginY || y >= innerHeight + marginY) return -1;
+      const dx = x + width <= 0 ? -(x + width) : x >= innerWidth ? x - innerWidth : 0;
+      const dy = y + height <= 0 ? -(y + height) : y >= innerHeight ? y - innerHeight : 0;
+      return dy * 10000 + dx;
+    };
+    const isReadyNearVideo = node => {
+      if (!(node.readyState >= 2 && node.videoWidth > 0 && node.videoHeight > 0)) return false;
+      if (invisible(node) || fullscreenOccluded(node)) return false;
+      if (Boolean(posterKey(node)) && node.paused && node.currentTime === 0) return false;
+      return nearVideoBounds(topBox(node)) >= 0;
+    };
     // Opaque regions visible now, in top-level viewport CSS pixels. A closed root's region also gives the box its content
-    // paints (ink), which its still covers.
+    // paints (ink), which its still covers. Also reports at most MAX_NEAR_VIDEO_STILLS nearest off-screen <video> tiles
+    // within NEAR_VIDEO_VIEWPORTS that already hold a decoded frame (readyState >= 2), tagged `nearVideo: true`.
     const opaqueBoxes = () => {
-      const out = [];
+      const out = [], nearVideos = [];
       for (const id of opaque) {
         const node = nodes.get(id);
         if (!node?.isConnected || kindOf.get(id) !== 'tile' && !foreign.has(id)) continue;
         if (fullscreenOccluded(node)) continue;
         const own = topBox(node), ink = closedInk(node, own), [x, y, width, height] = ink ?? own;
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
-        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node), video = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video'; out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true } : {}) }); }
+        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) {
+          const cause = distorted(node), video = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video';
+          out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true } : {}) });
+        } else if (window === window.top && !foreign.has(id) && node.namespaceURI === HTML && node.localName === 'video' && node.readyState >= 2 && node.videoWidth > 0 && node.videoHeight > 0 && !invisible(node) && !(Boolean(posterKey(node)) && node.paused && node.currentTime === 0)) {
+          const dist = nearVideoBounds(own);
+          if (dist >= 0) {
+            const cause = distorted(node);
+            nearVideos.push({ dist, entry: { id, box: own, view: [innerWidth, innerHeight], video: true, nearVideo: true, ...(cause ? { distorted: cause, tag: node.localName } : {}) } });
+          }
+        }
+      }
+      if (nearVideos.length) {
+        nearVideos.sort((a, b) => a.dist - b.dist);
+        for (const item of nearVideos.slice(0, MAX_NEAR_VIDEO_STILLS)) out.push(item.entry);
       }
       return out;
+    };
+    // Closed-root hosts whose external ink still is no longer painted (dismissed, emptied, or hidden),
+    // distinct from hosts that still paint ink outside the current viewport (scrolled offscreen).
+    const emptyInk = ids => {
+      const clear = [], gone = [];
+      for (const id of ids) {
+        const node = nodes.get(id);
+        if (!node?.isConnected || kindOf.get(id) !== 'tile') { gone.push(id); continue; }
+        if (invisible(node) || !closedInk(node, topBox(node))) clear.push(id);
+      }
+      return { clear, gone };
     };
     // §2a lease geometry: live protection/identity and every owning viewport.
     // Private values only; no new packet fields or client-selected rectangles.
@@ -3705,14 +3991,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return false;
     };
     // The cause (a fixed token, never page text) or false: diagnostics and the service's settle window.
-    const hasMask = v => Boolean(v && !/^(?:none(?:\s*,\s*none)*)$/i.test(v.trim()));
     const distorted = node => {
       const [, , width, height] = box(node), [layoutWidth, layoutHeight] = layoutSize(node);
       if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return 'size';
       for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
         const style = (at.ownerDocument?.defaultView ?? window).getComputedStyle(at);
-        const cause = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : (hasMask(style.maskImage) || hasMask(style.webkitMaskImage)) ? 'mask' : '';
+        const cause = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : effectiveMask(style) ? 'mask' : '';
         if (cause) return cause + (at === node ? '' : '_ancestor');
       }
       // A script-disabled mirror cannot reliably paint video inside canvas fallback content.
@@ -3743,13 +4028,27 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // cookie window, cnn.com), lowest first, as [red, green, blue, alpha]. A still taken from the screen already holds them, and the
     // viewer's own copy draws them again. Only what is certain counts: one even colour over all of the video that shows.
     const layersOver = node => {
-      const own = clipAncestors(node, box(node)), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(innerWidth, own[0] + own[2]), bottom = Math.min(innerHeight, own[1] + own[3]);
+      const nbox = box(node), own = clipAncestors(node, nbox), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(innerWidth, own[0] + own[2]), bottom = Math.min(innerHeight, own[1] + own[3]);
       if (!(right - left > 2 && bottom - top > 2)) return [];
       const styleAt = at => (at.ownerDocument?.defaultView ?? window).getComputedStyle(at), level = style => style.position === 'static' ? 0 : Number(style.zIndex) || 0;
+      const COLOUR = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/, WIDE = /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)$/;
+      const opaqueCover = at => {
+        const style = styleAt(at);
+        if (style.visibility !== 'visible') return false;
+        let opacity = 1;
+        for (let up = at; up?.nodeType === 1 && !up.contains(node); up = up.parentElement) {
+          const raw = styleAt(up).opacity;
+          opacity *= raw === '' || raw === undefined ? 1 : Number(raw);
+        }
+        if (opacity < 0.9) return false;
+        if (at.localName === 'img' || at.localName === 'video' || at.localName === 'canvas' || at.localName === 'iframe') return true;
+        const colour = COLOUR.exec(style.backgroundColor), wide = colour ? null : WIDE.exec(style.backgroundColor);
+        return Boolean(colour || wide) && Number((colour ?? wide)[4] ?? 1) * opacity >= 0.9;
+      };
       const layer = at => {
         const style = styleAt(at), [x, y, width, height] = box(at);
         if (style.visibility !== 'visible' || style.backgroundImage !== 'none' || x > left + 0.5 || y > top + 0.5 || x + width < right - 0.5 || y + height < bottom - 0.5 || parseFloat(style.borderTopLeftRadius) || parseFloat(style.borderBottomRightRadius)) return null;
-        const colour = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/.exec(style.backgroundColor), wide = colour ? null : /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)$/.exec(style.backgroundColor);
+        const colour = COLOUR.exec(style.backgroundColor), wide = colour ? null : WIDE.exec(style.backgroundColor);
         const parts = colour?.slice(1, 4).map(Number) ?? wide?.slice(1, 4).map(v => v * 255);
         let alpha = Number((colour ?? wide)?.[4] ?? 1);
         // What the layer shares with the video is not its own: a region faded by an ancestor is told by distorted().
@@ -3776,8 +4075,34 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const hits = node.getRootNode().elementsFromPoint(left + (right - left) * x, top + (bottom - top) * y), at = hits.indexOf(node);
         return at < 0 ? [] : hits.slice(0, at);
       });
+      // A solid cover (cookie dialog, consent iframe, banner) above a translucent backdrop must never be inverted by the
+      // backdrop's alpha; full 5-point occlusion returns null so Mirror2.tiles skips baking the cover into the video still.
+      // When a solid cover hides only part of the video, return the translucent layers together with the cover rects to
+      // exclude so exposed video strips still count the backdrop once while covered dialog pixels stay un-brightened.
+      const opaquePerPoint = over.map(hits => hits.filter(opaqueCover));
+      const opaqueCount = opaquePerPoint.filter(list => list.length > 0).length;
+      if (opaqueCount === over.length) return null;
+      const allOpaque = new Set(opaquePerPoint.flat());
+      const coversArea = at => {
+        if (!at) return false;
+        const [x, y, width, height] = box(at);
+        const ow = Math.max(0, Math.min(right, x + width) - Math.max(left, x));
+        const oh = Math.max(0, Math.min(bottom, y + height) - Math.max(top, y));
+        return ow * oh >= (right - left) * (bottom - top) * 0.1;
+      };
       for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
-      return found.map(layer).filter(Boolean);
+      const layers = found.map(layer).filter(Boolean);
+      if (!layers.length) return [];
+      if (opaqueCount >= 3 || [...allOpaque].some(coversArea)) {
+        const exclude = [];
+        for (const at of allOpaque) {
+          const [x, y, width, height] = box(at);
+          const cx = Math.max(left, x), cy = Math.max(top, y), cx2 = Math.min(right, x + width), cy2 = Math.min(bottom, y + height);
+          if (cx2 > cx && cy2 > cy) exclude.push([cx - nbox[0], cy - nbox[1], cx2 - cx, cy2 - cy]);
+        }
+        if (exclude.length) return { layers, exclude };
+      }
+      return layers;
     };
     const elementPixels = async (id, scale, budget) => {
       const node = nodes.get(id);
@@ -3882,9 +4207,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const COVER_PROBE_PIXELS = 4 * 1024 * 1024;
     const coveredBy = list => {
       const out = {};
-      // Compositing that keeps every pixel's alpha: colour-only filter functions, no clip or mask, full opacity, normal blending.
-      const hasMask = v => Boolean(v && !/^(?:none(?:\s*,\s*none)*)$/i.test(v.trim()));
-      const alphaKept = style => style.opacity === '1' && style.mixBlendMode === 'normal' && style.clipPath === 'none' && !hasMask(style.maskImage) && !hasMask(style.webkitMaskImage)
+      // Compositing that keeps every pixel's alpha: colour-only filter functions, no clip or effective mask, full opacity, normal blending.
+      const alphaKept = style => style.opacity === '1' && style.mixBlendMode === 'normal' && style.clipPath === 'none' && !effectiveMask(style)
         && (style.filter === 'none' || /^(?:\s*(?:brightness|contrast|grayscale|hue-rotate|invert|saturate|sepia)\([^)]*\))+\s*$/.test(style.filter));
       const alignedStyle = style => {
         if (style.rotate && style.rotate !== 'none') return false;
@@ -4465,7 +4789,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return continuation.hasInBand?.() ?? true;
     };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || (reportedBlockingSheets && !blockingSheetsPending()) || (reportedPendingImports && !importsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || (records.length > 0 && !frameCoalescing()) || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || videoReadyGen !== reportedVideoReadyGen || complete() !== reportedComplete || (reportedBlockingSheets && !blockingSheetsPending()) || (reportedPendingImports && !importsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || (records.length > 0 && !frameCoalescing()) || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. Non-input DOM mutations
@@ -4581,6 +4905,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const frame = nodes.get(id);
       return [id, !frame?.isConnected || invisible(frame) ? 0 : shownArea(frame.getBoundingClientRect(), frame.ownerDocument.defaultView)];
     }));
+    // Viewport-relative bounding box of each live, visible frame element, by id.
+    const frameRects = ids => Object.fromEntries(ids.map(id => {
+      const frame = nodes.get(id);
+      if (!frame?.isConnected || invisible(frame)) return [id, null];
+      const [x, y, width, height] = topBox(frame);
+      return [id, width > 0 && height > 0 ? [x, y, width, height] : null];
+    }));
     // Protocol 501: an external sprite file as the viewer may use it: its SVG shapes, paint servers and styles
     // rebuilt element by element (no scripts, foreign content, images, links or animation; url() only to
     // fragments; href only to fragments), parsed inert. Null when it is no SVG or over the bounds.
@@ -4593,9 +4924,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         for (const { name, value } of from.attributes) {
           const lower = name.toLowerCase();
           if (lower === 'xmlns' || (!/^[a-zA-Z_][-a-zA-Z0-9_.]*$/.test(name) && lower !== 'xlink:href') || value.length > 65536 || lower.startsWith('on') || /javascript:/i.test(value)) continue;
-          if (lower === 'href' || lower === 'xlink:href') { if (/^#[\w-]+$/.test(value)) to.setAttribute('href', value); continue; }
+          if (lower === 'href' || lower === 'xlink:href') { if (isFragment(value)) to.setAttribute('href', value); continue; }
           if (lower === 'style') { to.setAttribute('style', sanitizeMirrorCss(value, location.href, () => null)); continue; }
-          if (DENY_ATTR.has(lower) || /url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) continue;
+          if (DENY_ATTR.has(lower) || /url\s*\(/i.test(value) && !isAttrFragmentUrl(value)) continue;
           to.setAttribute(name, value);
         }
       };
@@ -4701,6 +5032,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const node = nodes.get(id);
       return node?.isConnected && kindOf.get(id) === 'tile' && node.namespaceURI === HTML && node.localName === 'video' ? layersOver(node) : [];
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, waitBlockingSheets, waitPendingImports, wake: wakeWaiters, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, lossyRootNodes, applyConstructedSources, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, focusedNode, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, waitBlockingSheets, waitPendingImports, wake: wakeWaiters, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, lossyRootNodes, applyConstructedSources, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, frameRects, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, emptyInk, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, focusedNode, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
   }
 }

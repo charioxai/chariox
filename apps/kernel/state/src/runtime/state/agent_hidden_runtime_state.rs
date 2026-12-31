@@ -26,7 +26,7 @@ impl KernelRuntimeState {
             .agent_store
             .set_agent_hidden(agent.id(), request.hidden)?;
         self.record_agent_durable_event("agent.updated", &agent, None)?;
-        self.owned.runtime_projection_changes.record_change();
+        self.owned.record_agent_visibility_change();
         Ok(agent)
     }
 
@@ -87,11 +87,21 @@ impl KernelRuntimeState {
             self.record_agent_durable_event("agent.updated", &updated, None)?;
             affected.push(updated.id().to_string());
         }
+        if !affected.is_empty() {
+            self.owned.record_agent_visibility_change();
+        }
         Ok(affected)
     }
 }
 
 impl KernelRuntimeOwnedState {
+    /// The Room list shows or leaves out the agent; both it and the person's Inbox list a held
+    /// question while the panel its card stands in is hidden.
+    fn record_agent_visibility_change(&self) {
+        self.runtime_projection_changes.record_change();
+        self.person_inbox_changes.record_change();
+    }
+
     /// A hidden agent comes back in every client's Room: when its last active or queued prompt is over, or when it needs a decision.
     pub fn unhide_agent(&self, agent_id: &str) -> Result<(), DaemonError> {
         let Ok(agent) = self.agent_store.get_agent(agent_id) else {
@@ -106,7 +116,7 @@ impl KernelRuntimeOwnedState {
             Some(agent.id().to_string()),
             serde_json::json!({ "agent": agent, "capability_name": serde_json::Value::Null }),
         )?;
-        self.runtime_projection_changes.record_change();
+        self.record_agent_visibility_change();
         Ok(())
     }
 

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-11 F4: the enrolled owner and the `local` owner are one person in a room that was
 //! made before enrollment. Nothing is rewritten: the caller keeps its authenticated identity and
 //! the stored owners and members keep theirs. The config projection supplies the shared room-member identity rule.
@@ -118,6 +120,27 @@ impl KernelRuntimeState {
         owner == other
             || self.room_member_user_id_in(crate::session::DEFAULT_LOCAL_USER_ID, owner)
                 == self.room_member_user_id_in(crate::session::DEFAULT_LOCAL_USER_ID, other)
+    }
+
+    /// All owner user ids equated with `owner` by `same_owner`: `owner` itself, plus
+    /// `local` or this kernel's enrolled owner when `same_owner` maps them together.
+    pub fn same_owner_ids(&self, owner: &str) -> Vec<String> {
+        let mut owners = vec![owner.to_owned()];
+        let enrolled = self
+            .owned
+            .config_projection
+            .snapshot()
+            .owner_user_id()
+            .map(str::to_owned);
+        if let Some(enrolled) = enrolled.filter(|id| !id.is_empty()) {
+            let local = crate::session::DEFAULT_LOCAL_USER_ID;
+            if owner == local && enrolled != local {
+                owners.push(enrolled);
+            } else if owner == enrolled && owner != local {
+                owners.push(local.to_owned());
+            }
+        }
+        owners
     }
 
     /// The identity `user_id` acts with in `session_id`: the room's stored owner when both name
