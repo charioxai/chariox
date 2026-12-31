@@ -403,6 +403,7 @@ def start(command):
     window, box = splash()
     proximity = Proximity()
     screen = ScreenGuard()
+    screen.set_proximity(proximity)
     covers = (proximity.window, screen.window)
     offline_at = time.monotonic() + 30
     use_atspi = os.environ.get("CHARIOX_KIOSK_AT_SPI") == "1" or "--force-renderer-accessibility" in command

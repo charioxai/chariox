@@ -27,6 +27,8 @@ SHORT_PRESS_MAX_SECS = 1.5
 LOCK_IDLE_OFF_SECS = 7.0
 WAKE_ABSORB_MS = 180
 WAKE_ABSORB_SECS = WAKE_ABSORB_MS / 1000.0
+# Row 3293: maximum hold while waiting for a wake touch to lift so a lost release never wedges the cover.
+WAKE_TOUCH_MAX_HOLD_SECS = 10.0
 COVER_COMMIT_FALLBACK_MS = 120
 LOCK_COVER_MIN_LOCK_AGE_SECS = 3.5
 LOCK_COVER_WAKE_PAINT_SECS = 1.0
@@ -458,6 +460,8 @@ class ScreenController:
         lock_cover_min_age_secs=LOCK_COVER_MIN_LOCK_AGE_SECS,
         lock_cover_wake_paint_secs=LOCK_COVER_WAKE_PAINT_SECS,
         lock_power_wake_cooldown_secs=LOCK_POWER_WAKE_COOLDOWN_SECS,
+        is_proximity_near=lambda: False,
+        on_locked_lit_changed=lambda _lit: None,
     ):
         self._show_cover = show_cover
         self._hide_cover = hide_cover
@@ -471,6 +475,8 @@ class ScreenController:
         self._schedule_unlocked_blank = schedule_unlocked_blank
         self._cancel_unlocked_blank = cancel_unlocked_blank
         self._stop_talk = stop_talk
+        self._is_proximity_near = is_proximity_near
+        self._on_locked_lit_changed = on_locked_lit_changed
         self.idle_secs = float(idle_secs)
         self.short_press_max_secs = float(short_press_max_secs)
         self.wake_absorb_secs = float(wake_absorb_secs)
@@ -510,6 +516,26 @@ class ScreenController:
         self._unlocked_blank_deadline = None
         self._absorb_until = 0.0
         self._last_touch_reset = -1e9
+        self._wake_touch_active = False
+        self._wake_touch_started_at = None
+        self._cover_waiting_touch_lift = False
+        self._last_locked_lit = False
+
+    def _sync_locked_lit(self):
+        lit = bool(self.locked and not self.screen_off)
+        if lit != self._last_locked_lit:
+            self._last_locked_lit = lit
+            self._on_locked_lit_changed(lit)
+
+    def _holding_wake_touch(self, now):
+        if not self._wake_touch_active:
+            return False
+        started = self._wake_touch_started_at
+        if started is not None and (now - started) >= WAKE_TOUCH_MAX_HOLD_SECS:
+            self._wake_touch_active = False
+            self._wake_touch_started_at = None
+            return False
+        return True
 
     @property
     def in_call(self):
@@ -597,7 +623,11 @@ class ScreenController:
         self._end_talk()
         self._disarm_idle()
         self._cancel_release()
+        self._wake_touch_active = False
+        self._wake_touch_started_at = None
+        self._cover_waiting_touch_lift = False
         self.screen_off = True
+        self._sync_locked_lit()
         self._uncovered_for_call = False
         if self.cover_neutral:
             self.cover_neutral = False
@@ -625,6 +655,7 @@ class ScreenController:
 
     def _wake(self, now, *, absorb_touch):
         self.screen_off = False
+        self._sync_locked_lit()
         self._pending_power_off = False
         self._blanked_by_lock_at = None
         self._cancel_release()
@@ -681,6 +712,9 @@ class ScreenController:
             self._uncovered_for_call = not self._lock_paint_confirmed
         elif self.locked:
             self._lock_paint_confirmed = True
+        if self._holding_wake_touch(now):
+            self._cover_waiting_touch_lift = True
+            return "hold_wake_touch"
         self._lock_pending = False
         self._hide_cover_now()
         self._arm_idle(now)
@@ -693,6 +727,9 @@ class ScreenController:
         self._lock_pending = False
         if self.screen_off or not self.cover_visible:
             return "confirmed"
+        if self._holding_wake_touch(now):
+            self._cover_waiting_touch_lift = True
+            return "hold_wake_touch"
         remaining = max(0.0, self._absorb_until - now)
         if remaining <= 1e-6:
             self._hide_cover_now()
@@ -759,6 +796,7 @@ class ScreenController:
         self._lock_pending = False
         self._locked_at = now if self.locked else None
         self._lock_paint_confirmed = False
+        self._sync_locked_lit()
         if self.locked and not self.screen_off and not self.in_call:
             self._arm_idle(now)
 
@@ -767,6 +805,7 @@ class ScreenController:
         was_pending = self._lock_pending
         self.locked = bool(locked)
         self.pin_configured = bool(pin_configured)
+        self._sync_locked_lit()
         if self.locked and not prev_locked:
             self._cancel_unlocked_blank_timer()
             if self._talk_started_unlocked:
@@ -948,9 +987,28 @@ class ScreenController:
     def on_touch(self, is_down, now):
         if self.screen_off:
             if is_down:
+                if self._is_proximity_near():
+                    return "pocket_blocked"
+                self._wake_touch_active = True
+                self._wake_touch_started_at = now
+                self._cover_waiting_touch_lift = False
                 self._wake(now, absorb_touch=True)
                 self._last_touch_reset = now
                 return "wake"
+            return None
+        if not is_down and self._wake_touch_active:
+            self._wake_touch_active = False
+            self._wake_touch_started_at = None
+            if self._cover_waiting_touch_lift:
+                self._cover_waiting_touch_lift = False
+                if self.cover_visible and not self.screen_off and not self._waits_for_page():
+                    if self.locked and self.page_reports and not self.page_lock and not self.page_call:
+                        self._go_neutral(now)
+                        return "neutral"
+                    self._lock_pending = False
+                    self._hide_cover_now()
+                    self._arm_idle(now)
+                    return "hide_cover"
             return None
         if self.cover_visible:
             return None
@@ -959,6 +1017,13 @@ class ScreenController:
                 self._last_touch_reset = now
                 self._arm_idle(now)
                 return "reset_idle"
+        return None
+
+    def on_proximity_changed(self, near, now):
+        """Row 3293: putting a lit locked phone into a pocket or bag blanks it immediately."""
+        if near and self.locked and not self.screen_off and not self.in_call and not self.talking and not self.page_listens:
+            self._request_blank(now)
+            return "pocket_blank"
         return None
 
     def on_idle_timeout(self, now):
@@ -1142,6 +1207,8 @@ class ScreenGuard:
         self._modems = None
         self._calls = {}
         self._retry_attempts = 0
+        self._proximity = None
+        self._pocket_probe_pending = False
 
         self.controller = ScreenController(
             show_cover=self._show_cover,
@@ -1156,6 +1223,8 @@ class ScreenGuard:
             schedule_unlocked_blank=self._schedule_unlocked_blank,
             cancel_unlocked_blank=self._cancel_unlocked_blank,
             stop_talk=self._stop_talk,
+            is_proximity_near=self._is_proximity_near,
+            on_locked_lit_changed=self._on_locked_lit_changed,
         )
         self.use = ScreenUse(self._write_state)
         self._write_state()
@@ -1168,6 +1237,38 @@ class ScreenGuard:
         self._use_watch = UseWatch(Gio, GLib, self.use)
         self._page = ToplevelWatcher()
         self._watch_page()
+
+    def set_proximity(self, proximity):
+        self._proximity = proximity
+        if proximity is not None:
+            proximity.set_on_near_changed(
+                lambda near: self.controller.on_proximity_changed(near, time.monotonic())
+            )
+            proximity.set_extra_claim(self.controller.locked and not self.controller.screen_off)
+
+    def _is_proximity_near(self):
+        return bool(self._proximity is not None and self._proximity.is_near())
+
+    def _on_locked_lit_changed(self, lit):
+        if self._proximity is not None:
+            self._proximity.set_extra_claim(lit)
+
+    def _handle_touch(self, is_down):
+        now = time.monotonic()
+        if is_down and self.controller.screen_off and self._proximity is not None:
+            if self._pocket_probe_pending:
+                return
+            self._pocket_probe_pending = True
+
+            def after_probe(near):
+                self._pocket_probe_pending = False
+                if near or not self.controller.screen_off:
+                    return
+                self.controller.on_touch(True, time.monotonic())
+
+            self._proximity.check_pocket_before_wake(after_probe)
+            return
+        self.controller.on_touch(is_down, now)
 
     def _watch_page(self):
         """Follows what the Chariox page says it has drawn (its window title)."""
@@ -1556,9 +1657,9 @@ class ScreenGuard:
                 self.controller.on_power_key(value, time.monotonic(), event_at=event_at)
             elif "touch" in roles:
                 if ev_type == EV_KEY and code == BTN_TOUCH:
-                    self.controller.on_touch(value != 0, time.monotonic())
+                    self._handle_touch(value != 0)
                 elif ev_type == EV_ABS and code == ABS_MT_TRACKING_ID:
-                    self.controller.on_touch(value >= 0, time.monotonic())
+                    self._handle_touch(value >= 0)
         if pos:
             del buf[:pos]
         return True

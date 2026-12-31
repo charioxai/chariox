@@ -255,8 +255,9 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.set_initial_lock(False, True, 0.0)
         ctrl.on_lock_changed(True, True, 10.0)
 
-        # Wake at +0.5 s -> cover held for lock-paint window.
+        # Wake at +0.5 s -> cover held for lock-paint window; finger lifts at +0.52 s.
         self.assertEqual(ctrl.on_touch(True, 10.5), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 10.52))
         self.assertTrue(ctrl.cover_visible)
 
         # Explicit lock-screen paint confirmation arrives at +0.55 s (inside 180 ms absorb):
@@ -273,6 +274,7 @@ class KioskScreenTests(unittest.TestCase):
         # Subsequent idle-blank + wake while already locked uses snappy 180 ms absorb (already painted).
         self.assertEqual(ctrl.on_idle_timeout(17.68), "blank")
         self.assertEqual(ctrl.on_touch(True, 20.0), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 20.02))
         self.assertAlmostEqual(releases[-1][1], ks.WAKE_ABSORB_SECS, places=3)
         self.assertEqual(ctrl.on_cover_release_timeout(20.0 + ks.WAKE_ABSORB_SECS), "hide_cover")
         self.assertFalse(ctrl.cover_visible)
@@ -757,8 +759,9 @@ class KioskScreenTests(unittest.TestCase):
         self.assertTrue(ctrl.screen_off)
         self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
 
-        # Touch-down wakes display with cover held for lock-paint settle.
+        # Touch-down wakes display with cover held for lock-paint settle; finger lifts immediately.
         self.assertEqual(ctrl.on_touch(True, 10.0), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 10.02))
         self.assertFalse(ctrl.screen_off)
         self.assertTrue(ctrl.cover_visible)
         self.assertEqual(events[-1], "display_on")
@@ -829,6 +832,7 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(ctrl.on_power_key(0, 130.1), "blank")
         self.assertTrue(ctrl.screen_off)
         self.assertEqual(ctrl.on_touch(True, 132.0), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 132.02))
         self.assertFalse(ctrl.screen_off)
         self.assertEqual(ctrl.on_cover_release_timeout(132.0 + releases[-1][1]), "hide_cover")
         self.assertIsNone(ctrl.on_idle_timeout(150.0), "woken active call must stay lit for Hang up / Mute")
@@ -924,6 +928,7 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_lock_changed(True, True, 1.0)
         ctrl.on_page_shows((True, False), 1.2)
         self.assertEqual(ctrl.on_touch(True, 5.0), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 5.02))
         ctrl.on_cover_release_timeout(5.0 + ks.NEUTRAL_AFTER_SECS)
         self.assertFalse(ctrl.cover_visible)
         events.clear()
@@ -971,6 +976,7 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_power_key(1, 7.0)
         self.assertEqual(ctrl.on_power_key(0, 7.1), "blank")
         self.assertEqual(ctrl.on_touch(True, 9.0), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 9.02))
         self.assertAlmostEqual(releases[-1][1], ks.WAKE_ABSORB_SECS, places=3)
         self.assertEqual(ctrl.on_cover_release_timeout(9.0 + ks.WAKE_ABSORB_SECS), "hide_cover")
 
@@ -1061,6 +1067,7 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_power_key(1, 7.0)
         ctrl.on_power_key(0, 7.1)
         ctrl.on_touch(True, 9.0)
+        ctrl.on_touch(False, 9.02)
         self.assertEqual(ctrl.on_call_state(False, False, 9.05), "drawn")
         self.assertEqual(ctrl.on_cover_release_timeout(9.05 + releases[-1][1]), "hide_cover")
         self.assertEqual(scheduled[-1], ("schedule", 7.0))
@@ -1326,6 +1333,7 @@ class KioskScreenTests(unittest.TestCase):
             self.assertTrue(ctrl.screen_off)
             self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
             self.assertEqual(ctrl.on_touch(True, 15.0), "wake")
+            self.assertIsNone(ctrl.on_touch(False, 15.02))
             release_at = 15.0 + max(ks.WAKE_ABSORB_SECS, ks.LOCK_COVER_WAKE_PAINT_SECS)
             self.assertEqual(ctrl.on_cover_release_timeout(release_at), "hide_cover")
             self.assertEqual(scheduled[-1], ("schedule", 7.0))
@@ -1717,6 +1725,7 @@ class KioskScreenTests(unittest.TestCase):
         ctrl2.on_power_key(1, 3.0)
         ctrl2.on_power_key(0, 3.1)
         ctrl2.on_touch(True, 5.0)
+        ctrl2.on_touch(False, 5.02)
         self.assertTrue(ctrl2.cover_visible)
         events2.clear()
         self.assertNotEqual(ctrl2.on_call_state(False, False, 5.05), "drawn")
@@ -1975,6 +1984,62 @@ class KioskScreenTests(unittest.TestCase):
             wake_file.write_text(json.dumps({"wake_talk_ms": 12346}), encoding="utf-8")
             guard._sync_wake_talk_file()
             self.assertEqual(len(wakes), 2, "new wake_talk_ms wakes again")
+
+    def test_row_3293_dark_wake_touch_holds_cover_until_finger_lifts(self):
+        ctrl, _events, scheduled, releases = self._make_controller(auto_commit=True)
+        ctrl.set_initial_lock(True, False, 0.0)
+        ctrl.on_page_shows((True, False), 0.2)
+        ctrl.on_power_key(1, 1.0)
+        self.assertEqual(ctrl.on_power_key(0, 1.1), "blank")
+        self.assertTrue(ctrl.screen_off)
+
+        # Touch wakes the dark screen and stays pressed (e.g., dragged for 1.5 s): cover MUST stay up until lift.
+        self.assertEqual(ctrl.on_touch(True, 5.0), "wake")
+        self.assertFalse(ctrl.screen_off)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_cover_release_timeout(5.0 + releases[-1][1]), "hold_wake_touch")
+        self.assertTrue(ctrl.cover_visible, "wake touch still down must stay absorbed by cover")
+
+        # Lifting the finger releases the cover and arms the locked idle timer.
+        self.assertEqual(ctrl.on_touch(False, 6.5), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
+        self.assertEqual(scheduled[-1], ("schedule", 7.0))
+
+    def test_row_3293_proximity_near_blocks_dark_wake_and_blanks_lit_lock_screen(self):
+        near = True
+        lit_states = []
+        ctrl, events, _scheduled, releases = self._make_controller(
+            auto_commit=True,
+            is_proximity_near=lambda: near,
+            on_locked_lit_changed=lit_states.append,
+        )
+        ctrl.set_initial_lock(True, False, 0.0)
+        ctrl.on_page_shows((True, False), 0.2)
+        ctrl.on_power_key(1, 1.0)
+        self.assertEqual(ctrl.on_power_key(0, 1.1), "blank")
+        self.assertTrue(ctrl.screen_off)
+        events.clear()
+
+        # In a pocket (proximity near): touches must neither turn the screen on nor unlock.
+        self.assertEqual(ctrl.on_touch(True, 5.0), "pocket_blocked")
+        self.assertTrue(ctrl.screen_off)
+        self.assertTrue(ctrl.display_off)
+        self.assertEqual(events, [])
+
+        # Out of pocket (proximity far): touch wakes normally.
+        near = False
+        self.assertEqual(ctrl.on_touch(True, 6.0), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 6.02))
+        self.assertFalse(ctrl.screen_off)
+        self.assertEqual(ctrl.on_cover_release_timeout(6.0 + releases[-1][1]), "hide_cover")
+        self.assertEqual(lit_states[-1], True)
+
+        # Put back into pocket while lit and locked -> blanks immediately.
+        near = True
+        self.assertEqual(ctrl.on_proximity_changed(True, 7.0), "pocket_blank")
+        self.assertTrue(ctrl.screen_off)
+        self.assertTrue(ctrl.display_off)
+        self.assertEqual(lit_states[-1], False)
 
 if __name__ == "__main__":
     unittest.main()
