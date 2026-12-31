@@ -4,7 +4,7 @@
 //! kernel only moves its holder (the parent agent that may answer it, or the user). The
 //! holder is kernel state for routing and audit; clients never read it. The user sees the card
 //! in the top parent's panel from the start and may answer it whoever holds it. Their Inbox
-//! (banner, bell, locked screen) lists it only once no agent holds it.
+//! (banner, bell, locked screen) lists it once no agent holds it, or while that panel is hidden.
 use super::runtime_interaction_state::AgentDecisionAnswer;
 use super::*;
 use crate::agent::authority_limit::{ancestors, descendants};
@@ -306,6 +306,37 @@ impl KernelRuntimeOwnedState {
             .filter(|(_, pending)| pending.holder != DecisionHolder::User)
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// The held cards of these Rooms the person's Inbox and Room list leave to the agent. A card
+    /// whose panel is hidden is not among them: nobody would see it there.
+    pub fn cards_left_to_agents<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = &'a crate::session::RuntimeSession> + Clone,
+    ) -> std::collections::HashSet<String> {
+        let mut held = self.cards_agents_hold(sessions.clone());
+        if held.is_empty() {
+            return held;
+        }
+        for card in sessions
+            .into_iter()
+            .flat_map(|session| session.active_interactions())
+        {
+            let panel = card
+                .shown_in_agent_id()
+                .or(card.agent_id())
+                .or(card.related_agent_id());
+            if held.contains(card.id())
+                && panel.is_some_and(|agent| {
+                    self.agent_store
+                        .get_agent(agent)
+                        .is_ok_and(|agent| agent.hidden())
+                })
+            {
+                held.remove(card.id());
+            }
+        }
+        held
     }
 
     /// Withdraws the `child_decision` event `holder` was sent for `interaction_id`: an event not
@@ -1038,7 +1069,7 @@ impl KernelRuntimeOwnedState {
         if let Some(entry) = self.pending_interactions.write().get_mut(interaction_id) {
             entry.hand_to(holder.clone());
         }
-        // The person's Inbox lists a decision only while no agent holds it.
+        // Who holds a decision decides whether the person's Inbox lists it.
         self.person_inbox_changes.record_change();
         Ok(())
     }
@@ -1167,12 +1198,12 @@ impl KernelRuntimeOwnedState {
 }
 
 impl KernelRuntimeState {
-    /// The cards of these Rooms that some agent, not the person, holds now.
-    pub fn cards_agents_hold<'a>(
+    /// The held cards of these Rooms that the person's Inbox and Room list leave to the agent.
+    pub fn cards_left_to_agents<'a>(
         &self,
-        sessions: impl IntoIterator<Item = &'a crate::session::RuntimeSession>,
+        sessions: impl IntoIterator<Item = &'a crate::session::RuntimeSession> + Clone,
     ) -> std::collections::HashSet<String> {
-        self.owned.cards_agents_hold(sessions)
+        self.owned.cards_left_to_agents(sessions)
     }
 
     /// Sends the holder agent its urgent `child_decision` event. A decision the user holds

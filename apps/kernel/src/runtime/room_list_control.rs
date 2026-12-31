@@ -185,7 +185,7 @@ async fn projected_room_list_full_snapshot(
     }
     let runtime_sessions = runtime_sessions.unwrap_or_else(|| Arc::from([]));
     let caller = RoomListCaller::new(caller_user_id, &config_projection).holding(
-        runtime_state.cards_agents_hold(runtime_sessions.iter().map(|session| session.as_ref())),
+        runtime_state.cards_left_to_agents(runtime_sessions.iter().map(|session| session.as_ref())),
     );
     let mut snapshot = build_room_list_snapshot_from_cached_shared(
         runtime_sessions.as_ref(),

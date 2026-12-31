@@ -522,8 +522,8 @@ impl OwnedInbox {
             .filter(|session| runtime_state.acts_for_room_owner(session, &user))
             .collect::<Vec<_>>();
         // A decision an agent holds is that agent's to do. The person's Inbox takes it when it
-        // reaches them; its card stays in the top agent's panel meanwhile.
-        let held = runtime_state.cards_agents_hold(sessions.iter());
+        // reaches them, or while the panel its card stands in is hidden.
+        let held = runtime_state.cards_left_to_agents(sessions.iter());
         for session in &mut sessions {
             for id in &held {
                 session.remove_active_interaction(id);

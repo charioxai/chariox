@@ -977,3 +977,85 @@ async fn kept_ids_without_their_service_touch_no_other_apps_notification() {
     assert_eq!(world.screen_wakes(1).await, 1);
     task.abort();
 }
+
+/// Row 3113: a question an agent holds is shown while the panel its card stands in is hidden. It
+/// leaves the shell when the panel is shown again, and hiding it once more does not interrupt the
+/// person a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_question_interrupts_the_person_once_however_often_its_panel_is_hidden() {
+    let phone = phone("shell-held-question");
+    let world = ShellWorld::phosh();
+    let _service = world.serve(&phone.bus).await;
+    let task = phone.start_showing().await;
+    let state = phone.room.router.runtime_state.clone();
+    let (room, lead) = (&phone.room.session_id, &phone.room.agent_id);
+    let child = {
+        let mut app = phone.room.router.app.lock().await;
+        let child = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(room.as_str(), "dev-stub")
+                    .with_alias("child")
+                    .with_parent_agent_id(lead.as_str()),
+            )
+            .unwrap();
+        app.agents()
+            .update_agent_config(
+                lead,
+                None,
+                Some(Some(crate::provider::AgentPermissionLevel::Yolo)),
+                None,
+                None,
+            )
+            .unwrap();
+        for agent in [lead.as_str(), child.id()] {
+            crate::test_support::admit_room_test_turn(&mut app, room, agent);
+        }
+        child
+    };
+    let _answer = state
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            room,
+            crate::session::RuntimeInteraction::new(
+                "shell-held",
+                child.id(),
+                crate::session::RuntimeInteractionKind::Choice,
+                crate::session::RuntimeInteractionLevel::Warning,
+                Some("Which colour?".into()),
+                "Pick green or yellow?",
+                vec![crate::session::RuntimeInteractionChoice::new(
+                    "green", "Green", "green", None,
+                )],
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    let hide = |hidden| {
+        state
+            .hide_agent_in_session(
+                &crate::local::HideAgentRequest {
+                    session_id: room.clone(),
+                    agent_id: lead.clone(),
+                    hidden,
+                },
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            )
+            .unwrap();
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    assert!(world.get().sent.is_empty(), "the leading agent answers it");
+
+    hide(true);
+    let sent = world.sent(1).await;
+    assert_eq!(sent[0].summary, "Which colour?");
+    hide(false);
+    assert_eq!(world.closed(1).await, vec![sent[0].id]);
+    hide(true);
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(world.get().sent.len(), 1, "one notification per question");
+    assert_eq!(world.get().screen_wakes, 1);
+    task.abort();
+}

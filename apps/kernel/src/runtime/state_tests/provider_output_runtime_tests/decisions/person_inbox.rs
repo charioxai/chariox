@@ -422,3 +422,182 @@ async fn the_room_list_asks_for_the_person_only_once_the_question_is_theirs() {
     }
     assert_eq!(cards_asking_in_the_room_list(&t, &summaries).await, 1);
 }
+
+fn set_hidden(t: &Tree, agent: &str, hidden: bool) {
+    let before = t.runtime.person_inbox_change_sequence();
+    t.runtime
+        .hide_agent_in_session(
+            &crate::local::HideAgentRequest {
+                session_id: t.room.clone(),
+                agent_id: agent.into(),
+                hidden,
+            },
+            t.session().owner_user_id(),
+        )
+        .unwrap();
+    assert!(
+        t.runtime.person_inbox_change_sequence() > before,
+        "the Inbox's followers are told"
+    );
+}
+
+#[tokio::test]
+async fn a_question_asked_under_a_hidden_leading_agent_is_in_the_inbox_at_once() {
+    let id = "inbox-ask-hidden-before";
+    let t = tree(
+        "inbox-hidden-before",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    set_hidden(&t, &t.g, true);
+    let _answer = t
+        .raise(question(id, &t.c, RuntimeInteractionLevel::Warning))
+        .await;
+    assert_eq!(t.holder(id), DecisionHolder::Agent(t.p.clone()));
+    assert!(in_inbox(&t, id), "its card stands in a hidden panel");
+    assert_eq!(waiting_on_the_locked_screen(&t), 1);
+}
+
+#[tokio::test]
+async fn hiding_the_panel_of_a_held_question_lists_it_and_showing_it_takes_it_back() {
+    let id = "inbox-ask-hidden-held";
+    let t = tree(
+        "inbox-hidden-held",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let summaries = Default::default();
+    let _answer = t
+        .raise(question(id, &t.c, RuntimeInteractionLevel::Warning))
+        .await;
+    t.runtime.owned.session_projection.update_list(vec![t
+        .runtime
+        .owned
+        .session_snapshot(&t.room)
+        .unwrap()]);
+    // The card stands in g's panel: hiding p, which holds the question, takes nothing out of sight.
+    set_hidden(&t, &t.p, true);
+    assert!(!in_inbox(&t, id));
+    for hidden in [true, false, true] {
+        set_hidden(&t, &t.g, hidden);
+        assert_eq!(t.holder(id), DecisionHolder::Agent(t.p.clone()));
+        assert_eq!(in_inbox(&t, id), hidden);
+        assert_eq!(waiting_on_the_locked_screen(&t), u32::from(hidden));
+        assert_eq!(
+            cards_asking_in_the_room_list(&t, &summaries).await,
+            usize::from(hidden)
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_agent_still_answers_a_question_listed_because_its_panel_is_hidden() {
+    let id = "inbox-ask-hidden-answered";
+    let t = tree(
+        "inbox-hidden-answered",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let summaries = Default::default();
+    let mut answer = t
+        .raise(question(id, &t.c, RuntimeInteractionLevel::Warning))
+        .await;
+    set_hidden(&t, &t.g, true);
+    assert!(in_inbox(&t, id));
+    assert_eq!(
+        t.runtime
+            .answer_child_decision(&t.room, &t.p, id, "green")
+            .await
+            .unwrap(),
+        ChildDecisionStatus::Answered
+    );
+    assert_eq!(
+        answer.try_recv().unwrap().choice_id.as_deref(),
+        Some("green")
+    );
+    assert!(!in_inbox(&t, id));
+    assert_eq!(waiting_on_the_locked_screen(&t), 0);
+    assert!(t.session().active_interactions().is_empty());
+    t.runtime.owned.session_projection.update_list(vec![t
+        .runtime
+        .owned
+        .session_snapshot(&t.room)
+        .unwrap()]);
+    assert_eq!(cards_asking_in_the_room_list(&t, &summaries).await, 0);
+}
+
+#[tokio::test]
+async fn an_agents_answer_after_the_persons_changes_nothing() {
+    let id = "inbox-ask-hidden-person";
+    let t = tree(
+        "inbox-hidden-person",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let mut answer = t
+        .raise(question(id, &t.c, RuntimeInteractionLevel::Warning))
+        .await;
+    set_hidden(&t, &t.g, true);
+    assert!(in_inbox(&t, id));
+    t.runtime
+        .resolve_runtime_interaction(&t.room, id, "green", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        t.runtime
+            .answer_child_decision(&t.room, &t.p, id, "yellow")
+            .await
+            .unwrap(),
+        ChildDecisionStatus::SettledByUser
+    );
+    assert_eq!(
+        answer.try_recv().unwrap().choice_id.as_deref(),
+        Some("green")
+    );
+    assert!(!in_inbox(&t, id));
+}
+
+#[tokio::test]
+async fn hiding_the_sub_agents_lists_a_question_whose_panel_goes_with_them() {
+    let id = "inbox-ask-hidden-subs";
+    let t = tree(
+        "inbox-hidden-subs",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    // The asker works in another Room, under p: its card stands in its own panel there.
+    let (other, child) =
+        super::wake_text::spawn_cross_room_child(&t, "inbox-hidden-subs-child", &t.p).await;
+    let _answer = t
+        .runtime
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &other,
+            question(id, &child, RuntimeInteractionLevel::Warning),
+        )
+        .await
+        .unwrap();
+    assert!(!in_inbox(&t, id), "p answers it");
+    for hidden in [true, false] {
+        let before = t.runtime.person_inbox_change_sequence();
+        let affected = t
+            .runtime
+            .hide_sub_agents_in_session(
+                &crate::local::HideSubAgentsRequest {
+                    session_id: t.room.clone(),
+                    agent_id: t.g.clone(),
+                    hidden,
+                },
+                t.session().owner_user_id(),
+            )
+            .unwrap();
+        assert!(affected.contains(&child));
+        assert!(t.runtime.person_inbox_change_sequence() > before);
+        assert_eq!(in_inbox(&t, id), hidden);
+    }
+}
