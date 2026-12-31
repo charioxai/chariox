@@ -11,9 +11,10 @@ import { useStillLoading } from "./loading-patience.js"
 import { reportUiError } from "./ui-error.js"
 import { KernelStatusOf, useKernelRoster } from "./kernel-status.js"
 import { newRoomKernelConnected, newRoomMachineChoices } from "./data/new-room-machines.js"
+import { repairKernelSlices, sliceRepairFailureText } from "./data/use-slices.js"
 import { createPortal } from "react-dom"
 import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, listedKernelIds, readNewRoomPicks, repairMachineSlicesRequest, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
+import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, listedKernelIds, readNewRoomPicks, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
 
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
@@ -354,21 +355,11 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
                 void (async () => {
                   let succeeded = false
                   try {
-                    const reply = await navigator.requestKernel(targetKernel as KernelId, repairMachineSlicesRequest())
-                    const rec = typeof reply === "object" && reply !== null ? reply as Record<string, unknown> : null
-                    const err = rec && typeof rec.Error === "object" && rec.Error !== null ? rec.Error as Record<string, unknown> : null
-                    if (typeof err?.message === "string" && err.message.trim()) {
-                      throw new Error(err.message.trim())
-                    }
-                    const repaired = rec && typeof rec.MachineSlicesRepaired === "object" && rec.MachineSlicesRepaired !== null ? rec.MachineSlicesRepaired as Record<string, unknown> : null
-                    if (!repaired || repaired.status !== "repaired") {
-                      throw new Error("Slices could not be set up on this machine yet.")
-                    }
+                    await repairKernelSlices(navigator, targetKernel as KernelId)
                     succeeded = true
                   } catch (error) {
                     if (!mountedRef.current) return
-                    const msg = error instanceof Error ? error.message.trim() : String(error)
-                    setSliceRepairError(msg || "Slices could not be set up on this machine yet.")
+                    setSliceRepairError(sliceRepairFailureText(error))
                   } finally {
                     if (mountedRef.current) setSliceRepairing(false)
                   }

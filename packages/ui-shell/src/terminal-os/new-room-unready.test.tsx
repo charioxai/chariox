@@ -7,6 +7,7 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 
+import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"
 import {
   clearProviderRegistry,
   registeredProviders,
@@ -298,6 +299,45 @@ test("row 3136: New Room Repair catches Error responses, clears Repairing state,
   assert.equal(repairBtn.disabled, false, "Repair button must re-enable after Error response")
   assert.equal(repairBtn.textContent, "Repair", "Repair label must clear from Repairing…")
   assert.deepEqual(begun, [], "room creation must not continue on refusal")
+})
+
+test("row 3136: New Room Repair strips transport framing from real BrowserKernelRequestError refusals", async t => {
+  const readyLaunch = makeLaunch({
+    catalog: {
+      ...makeLaunch().catalog!,
+      accounts: [account("claude", "claude-1", "claude-1", true, "authenticated")],
+    },
+  })
+  for (const sentence of ["Slices repair was cancelled.", "Slices repair could not be started."]) {
+    await t.test(sentence, async st => {
+      await mountNewRoom(st, readyLaunch, undefined, {
+        restored: {
+          kernel: "k1" as KernelId,
+          picks: { project: "existing:p1", worktree: "existing:/w1", provider: "claude-p", model: "claude-haiku-5-5", slice: "new-headless" },
+          alias: "my-room",
+          agentName: "helper",
+          sliceRepairNeeded: true,
+        },
+        requestKernel: async () => {
+          throw new BrowserKernelRequestError({
+            code: "local_transport_error",
+            message: `local transport \`slice.repair\` failed: ${sentence}`,
+            retryable: true,
+          })
+        },
+      })
+
+      const repairBtn = document.querySelector<HTMLButtonElement>('.new-room-popup [data-slice-action="repair"]')!
+      await act(async () => {
+        repairBtn.click()
+        await new Promise(resolve => setTimeout(resolve, 0))
+      })
+
+      const text = document.querySelector<HTMLElement>('.new-room-popup [data-new-room-status="slice-repair"] > span')!.textContent
+      assert.equal(text, sentence)
+      assert.doesNotMatch(text ?? "", /local transport|code=|retryable=/i)
+    })
+  }
 })
 
 test("row 3136: changing machine, name, or folder while Repair is in flight clears the notice without auto-creating", async t => {

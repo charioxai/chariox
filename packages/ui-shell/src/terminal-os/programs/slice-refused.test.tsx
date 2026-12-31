@@ -4,10 +4,12 @@ import "../test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act, cleanup, fireEvent, render } from "@testing-library/react"
+import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"
 import { createDataStore, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { ActionNoticeProvider, DataProvider } from "../data/data-context.js"
 import { formatRollbackReason } from "../data/use-action.js"
 import { sliceFailureReason } from "../data/slice-failure.js"
+import { slicesStyles } from "./slices-styles.js"
 import { SlicesWindow } from "./slices-window.js"
 
 test.afterEach(cleanup)
@@ -160,4 +162,32 @@ test("row 3136: locked-Vault repair refusal names the Vault inline without admin
   )
   const page2 = await open(diskFull.navigator)
   assert.equal(page2.view.container.querySelectorAll("[data-slice-action='repair']").length, 0)
+})
+
+test("row 3136: SlicesWindow Repair strips transport framing from real BrowserKernelRequestError refusals", async () => {
+  for (const sentence of ["Slices repair was cancelled.", "Slices repair could not be started."]) {
+    const refused = machine(
+      () => ({ Error: { message: lockMissing } }),
+      { id: "s1", name: "check-320", status: "unhealthy", last_operation: "start", last_error: lockMissing },
+      undefined,
+      () => {
+        throw new BrowserKernelRequestError({
+          code: "local_transport_error",
+          message: `local transport \`slice.repair\` failed: ${sentence}`,
+          retryable: true,
+        })
+      },
+    )
+    const page = await open(refused.navigator)
+    await act(async () => { fireEvent.click(page.find("[data-slice-action='repair']")!) })
+    const errText = page.find("[data-slice-repair-error]")!.textContent!
+    assert.equal(errText, sentence)
+    assert.doesNotMatch(errText, /local transport|code=|retryable=/i)
+    cleanup()
+  }
+})
+
+test("row 3136: slices row wraps actions under text in narrow desktop panes via container query", () => {
+  assert.match(slicesStyles, /\.slices-window\s*\{[^}]*container-type:\s*inline-size/s)
+  assert.match(slicesStyles, /@container\s*\(max-width:\s*\d+px\)\s*\{[^}]*\.slices-row\s*\{[^}]*flex-wrap:\s*wrap/s)
 })

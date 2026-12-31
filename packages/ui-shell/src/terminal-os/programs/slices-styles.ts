@@ -3,10 +3,14 @@
 // Styles for the Slices view. Typography follows the two-size rule via prototype-styles.ts (no font-size rules here).
 export const slicesStyles = `
 .slices-window {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: var(--density-gap);
+  width: 100%;
+  min-width: 0;
   min-height: 0;
+  box-sizing: border-box;
   color: var(--ink);
 }
 .slices-toolbar {
@@ -54,7 +58,12 @@ export const slicesStyles = `
   display: flex;
   align-items: center;
   gap: var(--density-gap);
+  min-width: 0;
   max-width: 100%;
+}
+.slices-row-head > .icon,
+.slices-status {
+  flex-shrink: 0;
 }
 .slices-name {
   font-weight: 500;
@@ -97,6 +106,7 @@ export const slicesStyles = `
   align-items: center;
   gap: var(--density-pad-block);
   flex: 0 0 auto;
+  max-width: 100%;
 }
 .slices-button {
   display: inline-flex;
@@ -162,9 +172,18 @@ export const slicesStyles = `
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.slices-detail-error-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--density-gap);
+}
 .slices-detail-error {
   color: var(--danger);
   margin: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .slices-auth-list {
   display: flex;
@@ -188,6 +207,18 @@ export const slicesStyles = `
   white-space: pre-wrap;
   word-break: break-word;
   font-family: var(--font-mono);
+}
+@container (max-width: 600px) {
+  .slices-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .slices-row-main {
+    flex: 1 1 100%;
+  }
+  .slices-row-actions {
+    flex-wrap: wrap;
+  }
 }
 @media (max-width: 700px) {
   .slices-row {
