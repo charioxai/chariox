@@ -3391,10 +3391,11 @@ export class Mirror2 {
     const bg = { world, done: false, result: null, promise: null };
     entry.bgFetch = bg;
     bg.promise = this.cached(world, entry.url).catch(() => null).then(body => {
-      stream.bgFetchActive = Math.max(0, (stream.bgFetchActive ?? 1) - 1);
-      if (stream.disposed || (stream.bgFetchEpoch ?? 0) !== epoch || stream.resources?.get(entry.key) !== entry) return;
+      // Navigation resets the count. Replacing a frame keeps the count but changes which fetch owns the result.
+      if (stream.disposed || (stream.bgFetchEpoch ?? 0) !== epoch) return;
+      stream.bgFetchActive--;
+      if (stream.resources?.get(entry.key) !== entry || entry.bgFetch !== bg) return;
       const liveWorld = slot ? stream.frameSlots?.get(slot)?.child === world : stream.world === world;
-      const hasThrottled = [...stream.resources.values()].some(r => r.bgThrottled);
       if (body) {
         bg.done = true;
         bg.result = { body, pendingUntil: 0, provisional, provisionalSettled };
@@ -3408,7 +3409,7 @@ export class Mirror2 {
         entry.provisionalSettled = 0;
         entry.provisionalResourceId = null;
         entry.state = provisional ? 'waiting' : 'failed';
-        if (hasThrottled && liveWorld) {
+        if (liveWorld && [...stream.resources.values()].some(r => r.bgThrottled)) {
           stream.bgSettledSeq = (stream.bgSettledSeq ?? 0) + 1;
           this.wake(stream);
         }
