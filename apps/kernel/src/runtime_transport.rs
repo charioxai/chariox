@@ -2048,11 +2048,21 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                     .or_insert(lease);
             }
             // Unix admission above checks current peer/grant authority before
-            // any receipt lookup. Reconnects from that same authority share a
-            // reservation; another peer or grant has a separate command scope.
+            // any receipt lookup. Reconnects and separate CLI subprocesses under
+            // that same grant share a reservation; another user or grant has a
+            // separate command scope. Non-Unix external agents also get their
+            // own caller-scoped namespace (never `local:`) and exact caller-bound
+            // fingerprint, gated on live authorization before lookup and after wait.
+            let is_external_agent = connection_class == KernelConnectionClass::ExternalAgent;
             let cache_command_id = peer.map_or_else(
                 || match &agent_live {
                     Some(live) => format!("{}:{}", live.cache_scope(), command.command_id),
+                    None if is_external_agent => serde_json::json!([
+                        "external-agent-command",
+                        command.caller.caller_id,
+                        command.command_id,
+                    ])
+                    .to_string(),
                     None => format!("local:{}", command.command_id),
                 },
                 |peer| unix_access::command_cache_id(peer, &command),
@@ -2081,12 +2091,14 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 }
             };
             let fingerprint = ((peer.is_some()
-                || connection_class != KernelConnectionClass::ExternalAgent)
+                || !is_external_agent
+                || !command.caller.caller_id.trim().is_empty())
                 && request_is_cacheable(&request))
             .then(|| {
-                let fingerprint = if peer.is_some() {
+                let fingerprint = if peer.is_some() || is_external_agent {
                     // Reuse the authenticated exact-request fingerprint used
-                    // by App receipts; the cache ID additionally scopes OS identity.
+                    // by App receipts; the cache ID additionally scopes the
+                    // grant/caller identity so different agents never collide.
                     CommandFingerprint::for_app_control(&command, &request)
                 } else {
                     CommandFingerprint::from_command_and_request(&command, &request)
@@ -2094,6 +2106,28 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 fingerprint.with_browser_protection_revision(browser_revision)
             });
             if let Some(fingerprint) = fingerprint.as_ref() {
+                if let Err(error) = router.authorize_cached_replay(&command, &request).await {
+                    let transport_error = if peer.is_some() {
+                        unix_access::access_transport_error(&error)
+                    } else {
+                        map_kernel_error(&error)
+                    };
+                    let _ = try_send_outgoing_frame(
+                        outgoing_tx,
+                        close_tx,
+                        close_requested,
+                        &runtime.transport_health,
+                        KernelOutgoingFrame::Response {
+                            kernel: None,
+                            request_id,
+                            response: Box::new(None),
+                            error: Some(transport_error),
+                        },
+                        command.session_id.as_deref(),
+                        command.attachment_id.as_deref(),
+                    );
+                    return;
+                }
                 match runtime
                     .command_result_cache
                     .reserve(&cache_command_id, fingerprint)
@@ -2106,9 +2140,14 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                         let transport_health = runtime.transport_health.clone();
                         let session_id = command.session_id.clone();
                         let attachment_id = command.attachment_id.clone();
+                        let replay_router = Arc::clone(router);
                         let replay_state = router.runtime_state();
                         let replay_command = command.clone();
                         let replay_request = Box::new(request.clone());
+                        let replay_peer = peer.cloned();
+                        let replay_job_token = connection.access_job_token.map(str::to_owned);
+                        let replay_bound_grant = Arc::clone(connection.bound_grant);
+                        let replay_agent_holder = agent_holder.cloned();
                         tokio::spawn(async move {
                             let Ok(cached) = wait_rx.await else {
                                 let _ = try_send_outgoing_frame(
@@ -2133,16 +2172,64 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                                 );
                                 return;
                             };
-                            let (response, error) = match replay_state
-                                .validate_kernel_browser_receipt(
-                                    &replay_command,
-                                    &replay_request,
-                                    browser_revision,
+                            let live_error = if replay_peer.is_some()
+                                && !unix_access::delivery_live(
+                                    &replay_state,
+                                    replay_peer.as_ref(),
+                                    replay_job_token.as_deref(),
+                                    &replay_bound_grant,
+                                ) {
+                                Some(
+                                    crate::runtime::kernel_access::Refusal::Ended.transport_error(),
                                 )
+                            } else if let Some(holder) = replay_agent_holder.as_ref() {
+                                match holder.live(&replay_router) {
+                                    None => Some(
+                                        crate::runtime::kernel_access::Refusal::Ended
+                                            .transport_error(),
+                                    ),
+                                    Some(live)
+                                        if live
+                                            .outside_job_room(&replay_router, &replay_request)
+                                            .await =>
+                                    {
+                                        Some(KernelTransportError {
+                                            code: "kernel_access_denied".into(),
+                                            message:
+                                                "This agent CLI credential is scoped to its own Room."
+                                                    .into(),
+                                            retryable: false,
+                                        })
+                                    }
+                                    Some(_) => None,
+                                }
+                            } else {
+                                None
+                            };
+                            let (response, error) = if let Some(error) = live_error {
+                                (Box::new(None), Some(error))
+                            } else if let Err(error) = replay_router
+                                .authorize_cached_replay(&replay_command, &replay_request)
                                 .await
                             {
-                                Ok(()) => (cached.response_value(), cached.error),
-                                Err(error) => (Box::new(None), Some(map_kernel_error(&error))),
+                                let transport_error = if replay_peer.is_some() {
+                                    unix_access::access_transport_error(&error)
+                                } else {
+                                    map_kernel_error(&error)
+                                };
+                                (Box::new(None), Some(transport_error))
+                            } else {
+                                match replay_state
+                                    .validate_kernel_browser_receipt(
+                                        &replay_command,
+                                        &replay_request,
+                                        browser_revision,
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => (cached.response_value(), cached.error),
+                                    Err(error) => (Box::new(None), Some(map_kernel_error(&error))),
+                                }
                             };
                             let _ = try_send_outgoing_frame(
                                 &outgoing_tx,
@@ -2262,6 +2349,10 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 };
                 let response = match reach_ready {
                     Ok(()) => {
+                        #[cfg(test)]
+                        if fingerprint.is_some() {
+                            runtime.command_result_cache.await_dispatch_for_test().await;
+                        }
                         let turn = match turn {
                             Some(turn) => turn.enter(false).await,
                             None => None,

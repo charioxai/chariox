@@ -50,6 +50,12 @@ pub fn key(gateway_public_key: &str, command_id: &str) -> String {
     json!([gateway_public_key, command_id]).to_string()
 }
 
+/// Separate each forwarded grant on a gateway so two outside agents on the same
+/// machine never share a receipt or collide on the same command_id.
+pub fn key_for_grant(gateway_public_key: &str, grant_id: &str, command_id: &str) -> String {
+    json!([gateway_public_key, grant_id, command_id]).to_string()
+}
+
 impl GatewayLedger {
     pub async fn status(
         &self,
@@ -344,6 +350,8 @@ pub fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool {
                 | Op::ExecStdinClose { .. }
                 | Op::ExecCancel { .. }
                 | Op::ExecClose { .. }
+                | Op::JobList
+                | Op::JobShow { .. }
         );
     }
     if let crate::local::LocalDaemonRequest::SkillsV2(request) = request {
@@ -1502,5 +1510,73 @@ mod tests {
         });
         assert!(!is_repeatable(&mutate));
         assert!(is_audited(&mutate));
+    }
+
+    #[tokio::test]
+    async fn row3296_gateway_ledger_keeps_receipt_for_24h_across_restart_and_separates_grants() {
+        let dir = crate::test_support::TestTempDir::new("row3296-ledger-24h");
+        let path = dir.path().join("gateway-ledger.jsonl");
+        let runs = AtomicU32::new(0);
+        let ledger = GatewayLedger::open(path.clone());
+        let key_a = key_for_grant("paired-key", "grant-a", "cmd-shared");
+        let key_b = key_for_grant("paired-key", "grant-b", "cmd-shared");
+        assert_ne!(key_a, key_b);
+
+        let first = ledger
+            .run(
+                &key_a,
+                fingerprint(&create()).with_gateway_grant("grant-a"),
+                async {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"SessionCreated": {"id": "room-a"}}))
+                },
+            )
+            .await;
+        assert!(
+            matches!(first, Settled::Done(Ok(ref v)) if v == &json!({"SessionCreated": {"id": "room-a"}}))
+        );
+
+        // A second grant on the same gateway with the same command_id gets its own execution.
+        let second = ledger
+            .run(
+                &key_b,
+                fingerprint(&create()).with_gateway_grant("grant-b"),
+                async {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"SessionCreated": {"id": "room-b"}}))
+                },
+            )
+            .await;
+        assert!(
+            matches!(second, Settled::Done(Ok(ref v)) if v == &json!({"SessionCreated": {"id": "room-b"}}))
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        drop(ledger);
+
+        // Age the saved ledger record to 24 hours ago and reopen after a restart.
+        let old_ms = crate::session::unix_epoch_ms().saturating_sub(24 * 60 * 60 * 1_000);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let aged: String = raw
+            .lines()
+            .map(|line| {
+                let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+                value["completed_at_ms"] = serde_json::json!(old_ms);
+                value["result"]["completed_at_ms"] = serde_json::json!(old_ms);
+                serde_json::to_string(&value).unwrap() + "\n"
+            })
+            .collect();
+        std::fs::write(&path, aged).unwrap();
+
+        let reopened = GatewayLedger::open(path);
+        let replay = reopened
+            .run(
+                &key_a,
+                fingerprint(&create()).with_gateway_grant("grant-a"),
+                async { panic!("24h-old gateway receipt must replay without running again") },
+            )
+            .await;
+        assert!(
+            matches!(replay, Settled::Done(Ok(ref v)) if v == &json!({"SessionCreated": {"id": "room-a"}}))
+        );
     }
 }

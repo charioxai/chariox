@@ -316,10 +316,17 @@ pub fn request_is_cacheable(request: &LocalDaemonRequest) -> bool {
         return false;
     }
     // Exec byte pages and stdin acknowledgements are owned by the bounded
-    // stream, not this transport cache. Only starting a command needs a receipt.
+    // stream, not this transport cache. Every operation that starts, releases,
+    // or places a command or job needs a receipt so a retry never runs it twice.
     if matches!(request, LocalDaemonRequest::RunCommand(command)
-        if !matches!(command.operation, crate::local::RunCommandOperation::ExecOpen { .. }))
-    {
+    if !matches!(
+        command.operation,
+        crate::local::RunCommandOperation::ExecOpen { .. }
+            | crate::local::RunCommandOperation::ExecOpenJob { .. }
+            | crate::local::RunCommandOperation::ExecStartNow { .. }
+            | crate::local::RunCommandOperation::ExecPlace { .. }
+            | crate::local::RunCommandOperation::JobRun { .. }
+    )) {
         return false;
     }
     if crate::runtime::state::is_outside_event_request(request) {

@@ -1075,6 +1075,7 @@ fn has_request_field(bytes: &[u8]) -> bool {
     serde_json::from_slice::<Probe>(bytes).is_ok()
 }
 
+#[derive(Debug)]
 enum RelayDispatchOutcome {
     Response(Value),
     RelayError(RelayError),
@@ -1094,7 +1095,7 @@ async fn dispatch_on_behalf_of(
     mut caller: KernelCaller,
     request: LocalDaemonRequest,
     command_id: Option<String>,
-    command_result_cache: &CommandResultCache,
+    _command_result_cache: &CommandResultCache,
     on_behalf_of: &crate::local::OnBehalfOf,
     gateway_public_key: &str,
 ) -> RelayDispatchOutcome {
@@ -1207,7 +1208,11 @@ async fn dispatch_on_behalf_of(
                 false,
             ));
         }
-        let key = ledger::key(gateway_public_key, &status.command_id);
+        let key = ledger::key_for_grant(
+            gateway_public_key,
+            &on_behalf_of.grant_id,
+            &status.command_id,
+        );
         return match router
             .kernel_gateway()
             .ledger()
@@ -1307,7 +1312,7 @@ async fn dispatch_on_behalf_of(
             caller,
             request,
             command_id,
-            command_result_cache,
+            None,
             false,
             forwarded_assistant_origin,
             forwarded_for_agent,
@@ -1333,14 +1338,25 @@ async fn dispatch_on_behalf_of(
         None,
         &request,
     );
+    command.forwarded_assistant_origin = forwarded_assistant_origin.clone();
     command.forwarded_for_agent = forwarded_for_agent.clone();
+    let recheck_command = command.clone();
+    let recheck_request = request.clone();
+    if let Err(error) = router
+        .authorize_cached_replay(&recheck_command, &recheck_request)
+        .await
+    {
+        return RelayDispatchOutcome::RelayError(map_relay_error(&error));
+    }
     let fingerprint = CommandFingerprint::for_app_control(&command, &request)
         .with_gateway_grant(&on_behalf_of.grant_id);
-    let key = ledger::key(gateway_public_key, &command_id);
+    let key = ledger::key_for_grant(gateway_public_key, &on_behalf_of.grant_id, &command_id);
+    let ran_fresh = std::sync::atomic::AtomicBool::new(false);
     let settled = router
         .kernel_gateway()
         .ledger()
         .run(&key, fingerprint, async {
+            ran_fresh.store(true, Ordering::Release);
             let outcome = if matches!(request, LocalDaemonRequest::RequestKernelSudo(_)) {
                 remote_sudo_outcome(router, &command, on_behalf_of, &request).await
             } else if for_assistant {
@@ -1359,7 +1375,7 @@ async fn dispatch_on_behalf_of(
                     caller,
                     request,
                     Some(command_id.clone()),
-                    command_result_cache,
+                    None,
                     false,
                     forwarded_assistant_origin.clone(),
                     forwarded_for_agent,
@@ -1376,6 +1392,50 @@ async fn dispatch_on_behalf_of(
             }
         })
         .await;
+    if !ran_fresh.load(Ordering::Acquire) && matches!(settled, Settled::Done(_)) {
+        let origin = Some(crate::runtime::kernel_gateway::origins::Named {
+            kernel: on_behalf_of.origin_kernel.as_str(),
+            name: on_behalf_of.origin_name.as_deref(),
+            harness: on_behalf_of.harness.as_str(),
+        });
+        match router
+            .kernel_gateway()
+            .admit_origin(gateway_public_key, origin)
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return RelayDispatchOutcome::RelayError(relay_error(
+                    "authorization_denied",
+                    "this machine's owner revoked that gateway (unpaired or revoked)",
+                    false,
+                ));
+            }
+            Err(error) => {
+                return RelayDispatchOutcome::RelayError(relay_error(
+                    "gateway_origins_unavailable",
+                    &error.to_string(),
+                    true,
+                ));
+            }
+        }
+        if let Err(error) = router
+            .runtime_state()
+            .authorize_on_behalf_of_request(on_behalf_of, &recheck_request)
+        {
+            let refusal = crate::runtime::kernel_access::Refusal::of(&error);
+            return RelayDispatchOutcome::RelayError(relay_error(
+                refusal.code(),
+                refusal.message(),
+                false,
+            ));
+        }
+        if let Err(error) = router
+            .authorize_cached_replay(&recheck_command, &recheck_request)
+            .await
+        {
+            return RelayDispatchOutcome::RelayError(map_relay_error(&error));
+        }
+    }
     match settled {
         Settled::Done(Ok(mut value)) => {
             crate::runtime::external_response::redact_on_behalf_of_credential_response(&mut value);
@@ -1505,7 +1565,7 @@ async fn dispatch_relay_client_request(
         caller,
         request,
         command_id,
-        command_result_cache,
+        Some(command_result_cache),
         same_computer,
         None,
         None,
@@ -1525,7 +1585,7 @@ async fn dispatch_forwarded_request(
     caller: KernelCaller,
     request: LocalDaemonRequest,
     command_id: Option<String>,
-    command_result_cache: &CommandResultCache,
+    command_result_cache: Option<&CommandResultCache>,
     same_computer: bool,
     forwarded_assistant_origin: Option<String>,
     forwarded_for_agent: Option<ForwardedAgent>,
@@ -1581,14 +1641,17 @@ async fn dispatch_forwarded_request(
             return cached_relay_dispatch_outcome(Box::new(None), Some(map_kernel_error(&error)))
         }
     };
-    let fingerprint = (request_is_cacheable(&request)
+    let fingerprint = (command_result_cache.is_some()
+        && request_is_cacheable(&request)
         && !(router.self_host_terminal_pairing_required()
             && matches!(&request, LocalDaemonRequest::JoinTerminalPairingLink(_))))
     .then(|| {
         CommandFingerprint::from_command_and_request(&command, &request)
             .with_browser_protection_revision(browser_revision)
     });
-    if let Some(fingerprint) = fingerprint.as_ref() {
+    if let (Some(command_result_cache), Some(fingerprint)) =
+        (command_result_cache, fingerprint.as_ref())
+    {
         match command_result_cache
             .reserve(&command.command_id, fingerprint)
             .await
@@ -1647,7 +1710,9 @@ async fn dispatch_forwarded_request(
         }
     }
     #[cfg(test)]
-    command_result_cache.await_dispatch_for_test().await;
+    if let Some(command_result_cache) = command_result_cache {
+        command_result_cache.await_dispatch_for_test().await;
+    }
     let command_id = command.command_id.clone();
     // Only a mutation (a command with a receipt) can be cancelled before it starts; a read is never held back.
     let gate = fingerprint
@@ -1655,12 +1720,16 @@ async fn dispatch_forwarded_request(
         .then(crate::runtime::start_gate::current)
         .flatten();
     if gate.as_ref().is_some_and(|gate| gate.is_cancelled()) {
-        command_result_cache.release_unstarted(&command_id).await;
+        if let Some(command_result_cache) = command_result_cache {
+            command_result_cache.release_unstarted(&command_id).await;
+        }
         return cancelled_dispatch_outcome();
     }
     let result = crate::runtime::start_gate::scope(gate, router.dispatch(command, request)).await;
     if matches!(&result, Err(error) if crate::runtime::start_gate::is_cancelled_error(error)) {
-        command_result_cache.release_unstarted(&command_id).await;
+        if let Some(command_result_cache) = command_result_cache {
+            command_result_cache.release_unstarted(&command_id).await;
+        }
         return cancelled_dispatch_outcome();
     }
     let outgoing = match result {
@@ -1681,7 +1750,7 @@ async fn dispatch_forwarded_request(
             error: Some(map_kernel_error(&error)),
         },
     };
-    if let Some(fingerprint) = fingerprint {
+    if let (Some(command_result_cache), Some(fingerprint)) = (command_result_cache, fingerprint) {
         command_result_cache
             .complete(command_id, fingerprint, &outgoing)
             .await;
@@ -2081,5 +2150,265 @@ mod reply_ceiling_tests {
         // A file chunk (64 KiB of data, about 117 KB on the wire) stays well below the ceiling.
         let chunk = seal(vec![b'x'; 90 * 1024]);
         assert!(chunk.error.is_none() && chunk.encrypted_response.is_some());
+    }
+
+    #[tokio::test]
+    async fn row3296_gateway_external_agents_do_not_share_or_collide_on_same_command_id() {
+        let dir = crate::test_support::TestTempDir::new("row3296-gw-isolation");
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir(&worktree).unwrap();
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.user_config_path = dir.path().join("private/config.toml");
+        config.publication_control_state_root = Some(dir.path().join("control"));
+        let state_root = config.private_runtime_state_root();
+        let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+        let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ));
+        let cache = CommandResultCache::default();
+        let sequence = AtomicU64::new(1);
+        let create = LocalDaemonRequest::CreateSession(crate::session::CreateSessionRequest::new(
+            worktree.to_string_lossy().as_ref(),
+            worktree.to_string_lossy().as_ref(),
+        ));
+        let mut caller = KernelCaller::for_relay_request(None);
+        caller.user_id = Some("local".into());
+        let obo = |origin_kernel: &str, grant_id: &str| crate::local::OnBehalfOf {
+            origin_kernel: origin_kernel.into(),
+            origin_name: Some(origin_kernel.into()),
+            grant_id: grant_id.into(),
+            harness: "claude".into(),
+            assistant: false,
+            person_asked: false,
+        };
+        let session_id = |outcome: RelayDispatchOutcome| match outcome {
+            RelayDispatchOutcome::Response(value) => value["SessionCreated"]["session_id"]
+                .as_str()
+                .or_else(|| value["SessionCreated"]["session"]["id"].as_str())
+                .unwrap_or_else(|| panic!("SessionCreated response: {value}"))
+                .to_owned(),
+            RelayDispatchOutcome::RelayError(error) => {
+                panic!("expected SessionCreated, got error {error:?}")
+            }
+        };
+
+        // Agent A on Gateway 1 creates a Room under command_id = "shared-cmd-id".
+        let first_id = session_id(
+            dispatch_on_behalf_of(
+                &router,
+                &sequence,
+                caller.clone(),
+                create.clone(),
+                Some("shared-cmd-id".into()),
+                &cache,
+                &obo("gw-1", "grant-a"),
+                "gw-1-pubkey",
+            )
+            .await,
+        );
+
+        // Agent A repeating the same command_id on Gateway 1 gets the exact first Room back.
+        let replay_id = session_id(
+            dispatch_on_behalf_of(
+                &router,
+                &sequence,
+                caller.clone(),
+                create.clone(),
+                Some("shared-cmd-id".into()),
+                &cache,
+                &obo("gw-1", "grant-a"),
+                "gw-1-pubkey",
+            )
+            .await,
+        );
+        assert_eq!(
+            first_id, replay_id,
+            "same agent retry must replay first answer"
+        );
+
+        // Agent B on the SAME gateway with a DIFFERENT grant must get its own Room, never Agent A's
+        // answer and never a conflict naming Agent A's command.
+        let same_gw_other_grant = session_id(
+            dispatch_on_behalf_of(
+                &router,
+                &sequence,
+                caller.clone(),
+                create.clone(),
+                Some("shared-cmd-id".into()),
+                &cache,
+                &obo("gw-1", "grant-b"),
+                "gw-1-pubkey",
+            )
+            .await,
+        );
+        assert_ne!(
+            first_id, same_gw_other_grant,
+            "another grant on the same gateway must never receive Agent A's Room"
+        );
+
+        // Agent C on a DIFFERENT gateway with the same command_id must also get its own Room,
+        // never Agent A's cached answer from the unscoped relay command_result_cache.
+        let other_gw_agent = session_id(
+            dispatch_on_behalf_of(
+                &router,
+                &sequence,
+                caller.clone(),
+                create.clone(),
+                Some("shared-cmd-id".into()),
+                &cache,
+                &obo("gw-2", "grant-c"),
+                "gw-2-pubkey",
+            )
+            .await,
+        );
+        assert_ne!(
+            first_id, other_gw_agent,
+            "an agent on another gateway must never receive Agent A's Room"
+        );
+        assert_ne!(same_gw_other_grant, other_gw_agent);
+
+        // Reusing Agent A's command_id with different content is refused with a plain sentence.
+        let different = LocalDaemonRequest::DeleteSession(crate::local::DeleteSessionRequest {
+            session_ref: first_id.clone(),
+            workspace_id: None,
+        });
+        match dispatch_on_behalf_of(
+            &router,
+            &sequence,
+            caller.clone(),
+            different,
+            Some("shared-cmd-id".into()),
+            &cache,
+            &obo("gw-1", "grant-a"),
+            "gw-1-pubkey",
+        )
+        .await
+        {
+            RelayDispatchOutcome::RelayError(error) => {
+                assert_eq!(error.code, "duplicate_command_conflict");
+                assert!(!error.retryable);
+                assert!(
+                    error.message.contains("shared-cmd-id")
+                        && error
+                            .message
+                            .contains("retry with a fresh unique command_id"),
+                    "conflict message should be a clear plain sentence: {}",
+                    error.message
+                );
+            }
+            other => panic!("expected duplicate_command_conflict, got {other:?}"),
+        }
+
+        // Narrowing: if Agent A's caller loses membership on an existing Room, replaying a
+        // Room-scoped mutation with the same command_id must be refused, not replayed.
+        let spawn: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+            "SpawnAgent": {
+                "session_id": first_id.clone(),
+                "provider": "dev-stub",
+                "alias": "gw-agent",
+                "model": null,
+                "effort": null,
+                "worktree_id": null
+            }
+        }))
+        .unwrap();
+        let guest_caller = KernelCaller {
+            user_id: Some("guest-member".into()),
+            ..caller.clone()
+        };
+        let mut session = router
+            .runtime_state()
+            .get_session_for_test(&first_id)
+            .expect("created session");
+        session.add_member(
+            "guest-member",
+            Some("local".into()),
+            crate::session::CollaborationLevel::Full,
+        );
+        router.replace_session_for_test(session.clone());
+        let spawned = dispatch_on_behalf_of(
+            &router,
+            &sequence,
+            guest_caller.clone(),
+            spawn.clone(),
+            Some("gw-narrow-spawn".into()),
+            &cache,
+            &obo("gw-1", "grant-guest"),
+            "gw-1-pubkey",
+        )
+        .await;
+        assert!(
+            matches!(spawned, RelayDispatchOutcome::Response(_)),
+            "{spawned:?}"
+        );
+
+        // Narrow the Room: replace the session without `guest-member`.
+        let narrowed = crate::session::RuntimeSession::new(
+            &first_id,
+            crate::session::ProjectId::new(session.project_id()).unwrap(),
+            None,
+            worktree.to_string_lossy().as_ref(),
+            worktree.to_string_lossy().as_ref(),
+            "machine",
+            "kernel",
+        );
+        router.replace_session_for_test(narrowed);
+        match dispatch_on_behalf_of(
+            &router,
+            &sequence,
+            guest_caller,
+            spawn,
+            Some("gw-narrow-spawn".into()),
+            &cache,
+            &obo("gw-1", "grant-guest"),
+            "gw-1-pubkey",
+        )
+        .await
+        {
+            RelayDispatchOutcome::RelayError(error) => {
+                assert_eq!(error.code, "relay_request_failed", "{error:?}");
+                assert!(
+                    error.message.contains("is not a member of session"),
+                    "expected session membership refusal: {error:?}"
+                );
+            }
+            other => panic!("narrowed member must not receive cached gateway answer: {other:?}"),
+        }
+
+        // Gateway revoked: replaying Agent A's command_id after the target revokes the gateway
+        // must be refused instead of returning the cached Room.
+        let origin_path = crate::runtime::kernel_gateway::origins::path_in(&state_root);
+        let origin = crate::runtime::kernel_gateway::origins::Named {
+            kernel: "gw-1",
+            name: Some("gw-1"),
+            harness: "claude",
+        };
+        assert!(router
+            .kernel_gateway()
+            .admit_origin("gw-1-pubkey", Some(origin))
+            .unwrap());
+        let listed = crate::runtime::kernel_gateway::origins::entries(&origin_path).unwrap();
+        let client_id = listed[0].client_id();
+        crate::runtime::kernel_gateway::origins::revoke(&origin_path, &client_id)
+            .unwrap()
+            .unwrap();
+        match dispatch_on_behalf_of(
+            &router,
+            &sequence,
+            caller,
+            create,
+            Some("shared-cmd-id".into()),
+            &cache,
+            &obo("gw-1", "grant-a"),
+            "gw-1-pubkey",
+        )
+        .await
+        {
+            RelayDispatchOutcome::RelayError(error) => {
+                assert_eq!(error.code, "authorization_denied", "{error:?}");
+            }
+            other => panic!("revoked gateway must not receive cached answer: {other:?}"),
+        }
     }
 }
