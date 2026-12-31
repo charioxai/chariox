@@ -242,12 +242,17 @@ impl OperationalHistoryStore {
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
         let connection = self.lock_read_connection(Some(session_id))?;
+        // An optional filter makes SQLite walk every newer turn. Give the sequence
+        // index a bound even on the first page, including its largest possible key.
+        let last = before_sequence
+            .and_then(|sequence| i64::try_from(sequence).ok())
+            .map_or(i64::MAX, |sequence| sequence - 1);
         let mut statement = connection
             .prepare(
                 "SELECT event_json
                  FROM history_events
                  WHERE session_id = ?1 AND agent_id = ?2 AND kind = 'user_prompt'
-                   AND (?3 IS NULL OR sequence < ?3)
+                   AND sequence <= ?3
                    AND (metadata_text IS NULL OR metadata_text NOT LIKE ?4)
                    AND (?8 = 0 OR (
                      CASE
@@ -280,7 +285,7 @@ impl OperationalHistoryStore {
             .query(params![
                 session_id,
                 agent_id,
-                before_sequence.map(|sequence| sequence as i64),
+                last,
                 format!("%{STEERING_PROMPT_MERGE_KEY_PREFIX}%"),
                 limit.max(1) as i64,
                 STARTED_PROMPT_MERGE_KEY_PREFIX,
@@ -295,6 +300,43 @@ impl OperationalHistoryStore {
         let mut events = read_history_events_from_rows(session_id, &mut rows)?;
         events.reverse();
         Ok(events)
+    }
+
+    /// The earliest persisted row for this agent at or after `from_sequence`.
+    /// Used by split-turn outline paging to distinguish an intra-turn cursor from
+    /// the start of a newer visible prompt without scanning newer history.
+    pub fn load_first_agent_event_from(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        from_sequence: u64,
+    ) -> Result<Option<HistoryEvent>, DaemonError> {
+        let Ok(from_sequence) = i64::try_from(from_sequence) else {
+            return Ok(None);
+        };
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let mut statement = connection
+            .prepare(
+                "SELECT event_json
+                 FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND sequence >= ?3
+                 ORDER BY sequence ASC
+                 LIMIT 1",
+            )
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "prepare first agent event lookup",
+                message: error.to_string(),
+            })?;
+        let mut rows = statement
+            .query(params![session_id, agent_id, from_sequence])
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "load first agent event from sequence",
+                message: error.to_string(),
+            })?;
+        let mut events = read_history_events_from_rows(session_id, &mut rows)?;
+        Ok(events.pop())
     }
 
     /// Whether `event` is the row of an earlier start of a prompt that started again later
