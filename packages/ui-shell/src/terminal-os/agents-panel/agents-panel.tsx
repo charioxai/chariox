@@ -655,7 +655,7 @@ function ExpandedAgentsTable({
         const shown = agentListUsageView(agentUsage[key])
         return (
           <Fragment key={key}>
-            <tr className={`agents-table-row${menuOpen ? " menu-open" : ""}`} data-agent-row={key}>
+            <tr className={`agents-table-row${menuOpen ? " menu-open" : ""}`} aria-selected={active || undefined} data-agent-row={key}>
               <td>
                 <ActionControl action="room.open"><OpenArea className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={key} data-status={dot} aria-pressed={active} onPointerEnter={onWarmRoom ? () => onWarmRoom(row.kernel_id, row.room_id, row.agent_id) : undefined} onPointerDown={onWarmRoom ? () => onWarmRoom(row.kernel_id, row.room_id, row.agent_id) : undefined} onClick={() => onOpen(row, null)}>
                   <span className="room-agent-content agents-cell-agent">
