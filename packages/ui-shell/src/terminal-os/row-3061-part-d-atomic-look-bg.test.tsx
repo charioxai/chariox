@@ -1451,3 +1451,102 @@ test("Row 3061 (D26): stored look is scoped to its owner principal (never leaks 
   assert.equal(lookA.current().theme, "catppuccin-mocha")
   assert.deepEqual(lookA.current().background, personALook.background)
 })
+
+test("Row 3061 (D27): desktop top bar keeps steady provider slot width on first and return visits (no 56 px jump)", async t => {
+  // 1. First visit (no cached provider usage): pending reserves 1 slot (not 3) until the kernel answers.
+  setupAppContainer(t)
+  installLandscapeHarness(t, { compact: false })
+  const freshStorage = memoryStorage()
+  const freshWho = "person-d27-first"
+  const freshData = createDataStore({ principal: freshWho, persistence: null })
+  const freshNav = makeNav("k-d27-first" as KernelId, freshData)
+  const freshGate = deferred<string>()
+  const look: TerminalOsOptions["look"] = {
+    current: () => builtInLook("original"),
+    subscribe: () => () => {},
+    changeLayout: () => {},
+    reset: () => {},
+    document: () => new Promise(() => {}),
+    known: true,
+    settled: () => Promise.resolve(),
+  }
+  const disposeFresh = startTerminalOs(document, {
+    identity: { principal: () => freshGate.promise, lastPrincipal: () => null, userId: () => freshWho },
+    storage: freshStorage as unknown as ClientStorage,
+    navigator: freshNav.navigator,
+    data: freshData,
+    look,
+    ...outOfReach,
+  })
+  t.after(async () => { freshGate.resolve(freshWho); await act(async () => disposeFresh()); await freshNav.navigator.close() })
+
+  await until(() => document.querySelector(".system-bar .system-providers.pending") !== null, "first visit pending slots")
+  assert.equal(
+    document.querySelectorAll(".system-bar .system-providers.pending .provider-slot").length,
+    1,
+    "first visit reserves 1 slot (not 3) so Machine chip and Desks do not jump 56 px right",
+  )
+
+  await act(async () => disposeFresh())
+  await freshNav.navigator.close()
+
+  // 2. Second visit (cached 1 provider in storage, session still loading): desktop SystemBar renders the cached
+  //    provider immediately using shellPrincipal instead of reverting to pending placeholders.
+  const returnWho = "person-d27-return"
+  const returnStorage = memoryStorage()
+  returnStorage.values.set(
+    `chariox.os.v1.provider-usage:${encodeURIComponent(returnWho)}`,
+    JSON.stringify({
+      principal: returnWho,
+      kernels: [{
+        id: "k-d27-return",
+        name: "Machine",
+        accounts: [{
+          provider: "codex",
+          profile_id: "default",
+          label: "Codex",
+          account_id: "acct-codex-1",
+          auth_state: "authenticated",
+          services: [],
+          usage: { availability: "available", meters: [] },
+        }],
+      }],
+    }),
+  )
+  const returnData = createDataStore({ principal: returnWho, persistence: null })
+  const returnNav = makeNav("k-d27-return" as KernelId, returnData)
+  const returnGate = deferred<string>()
+  const disposeReturn = startTerminalOs(document, {
+    identity: { principal: () => returnGate.promise, lastPrincipal: () => returnWho, userId: () => returnWho },
+    storage: returnStorage as unknown as ClientStorage,
+    navigator: returnNav.navigator,
+    data: returnData,
+    look,
+    ...outOfReach,
+  })
+  t.after(async () => { returnGate.resolve(returnWho); await act(async () => disposeReturn()); await returnNav.navigator.close() })
+
+  await until(() => document.querySelector(".system-bar .system-providers") !== null, "return visit system providers rendered")
+  assert.equal(
+    document.querySelector(".system-bar .system-providers.pending"),
+    null,
+    "return visit must not fall back to pending placeholders while session.principal is loading",
+  )
+  assert.equal(
+    document.querySelectorAll(".system-bar .system-providers .provider-slot").length,
+    1,
+    "return visit renders cached provider slot immediately",
+  )
+  assert.ok(
+    document.querySelector('.system-bar [data-provider-usage="codex"]'),
+    "return visit shows cached codex provider button while loading",
+  )
+
+  await act(async () => { returnGate.resolve(returnWho) })
+  await until(() => document.querySelector("[data-prompt-input]") !== null, "session ready")
+  assert.equal(
+    document.querySelectorAll(".system-bar .system-providers .provider-slot").length,
+    1,
+    "provider slot count stays 1 after session becomes ready (0 px shift)",
+  )
+})

@@ -11,8 +11,9 @@ import { ProviderIcon } from "./provider-icon.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useProviderUsage } from "./use-usage-reference.js"
 
-// The prototype's System bar has three provider buttons; until the kernel or an earlier visit says which ones, their room is kept.
-const placeholders = ["first", "second", "third"]
+// Reserve one provider button slot until the kernel or an earlier visit reports the real set; reserving three
+// leaves an empty gap that shifts the Machine chip and Desks button 56 px right on single-provider installs.
+const placeholders = ["first"]
 
 const PendingSlots = () => <div className="system-providers pending" aria-hidden="true">{placeholders.map(slot => <span className="provider-slot" key={slot}><span className="bar-button provider-button" /></span>)}</div>
 
