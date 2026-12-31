@@ -359,6 +359,82 @@ test("LockSettingsPage clears unavailable alert once live feed arrives and never
   }
 })
 
+test("LockSettingsPage keeps Lock now and Auto-lock disabled during first read, then pressable after a failed read so Lock now sends one lock request (orch21 1012632)", async t => {
+  const prevStorage = Object.getOwnPropertyDescriptor(window, "sessionStorage")
+  const sessionMap = new Map<string, string>([["chariox.kiosk", "1"]])
+  Object.defineProperty(window, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => sessionMap.get(key) ?? null,
+      setItem: (key: string, value: string) => { sessionMap.set(key, value) },
+      removeItem: (key: string) => { sessionMap.delete(key) },
+    },
+  })
+  t.after(() => {
+    if (prevStorage) Object.defineProperty(window, "sessionStorage", prevStorage)
+  })
+
+  const store = createDataStore({ principal: "person", persistence: null })
+  const lockRequests: Record<string, unknown>[] = []
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: (_id: KernelId, req: Record<string, unknown>) => {
+      if ("Device" in req) {
+        const device = req.Device as Record<string, unknown>
+        const lockReq = (device.action ?? device.op ?? device) as Record<string, unknown>
+        if (JSON.stringify(req).includes("\"lock_now\"") || JSON.stringify(req).includes("\"lock\"")) {
+          if (JSON.stringify(req).includes("\"get\"") || JSON.stringify(req).includes("\"status\"")) {
+            return Promise.reject(new Error("The machine did not answer in time"))
+          }
+          lockRequests.push(lockReq)
+          return Promise.reject(new Error("Device is busy"))
+        }
+        return Promise.reject(new Error("The machine did not answer in time"))
+      }
+      return Promise.resolve({ VoiceStatus: { owner_voice_recorded: false } })
+    },
+  } as unknown as Navigator
+  const phoneKernel: OutlineKernel = { ...outlineKernel, connectivity: { state: "connected", protocol: 1124 } }
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <LockSettingsPage navigator={navigator} kernels={[phoneKernel]} storage={memoryStorage()} principal="person" />
+      </DataProvider>,
+    )
+  })
+
+  const lockNow = host.querySelector<HTMLButtonElement>("[data-action='lock-now']")
+  const autoLockBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes("Auto-lock")) ?? null
+  assert.ok(lockNow !== null, "Lock now button mounted")
+  assert.ok(autoLockBtn !== null, "Auto-lock button mounted")
+  assert.equal(lockNow.disabled, true, "Lock now stays disabled while first read is pending")
+  assert.equal(autoLockBtn.disabled, true, "Auto-lock stays disabled while first read is pending")
+
+  // Trigger initial read failure via slow Try again.
+  await wait(loaderDelayMs + 50)
+  const retrySlow = host.querySelector<HTMLButtonElement>("[data-action='lock-retry-status']")
+  assert.ok(retrySlow !== null)
+  await act(async () => { retrySlow.click() })
+  await wait(20)
+  assert.ok(host.querySelector("[role='alert']") !== null, "failed read shows alert")
+
+  // After failed read: Lock now and Auto-lock must be pressable, Auto-lock still shows "Could not read".
+  assert.equal(lockNow.disabled, false, "Lock now must be pressable after a failed status read")
+  assert.equal(autoLockBtn.disabled, false, "Auto-lock must be pressable after a failed status read")
+  assert.match(autoLockBtn.textContent ?? "", /Could not read/, "Auto-lock keeps 'Could not read' until chosen or read")
+
+  // Press Lock now -> exactly one lock request goes out; refusal appears below.
+  await act(async () => { lockNow.click() })
+  await wait(20)
+  assert.equal(lockRequests.length, 1, "pressing Lock now after failed read must send exactly one lock request")
+  assert.match(host.querySelector("[data-lock-settings-note]")?.textContent ?? "", /Device is busy/, "refusal from Lock now appears below as today")
+})
+
 test("SlicesWindow defers Loading slices and Loading logs flashes until loaderDelayMs", async t => {
   const listGate = deferred<Record<string, unknown>>()
   const logsGate = deferred<Record<string, unknown>>()

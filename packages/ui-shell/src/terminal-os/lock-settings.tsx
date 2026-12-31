@@ -282,7 +282,7 @@ export const LockSettingsPage = memo(function LockSettingsPage({
         value={state ? autoLockValue(state.auto_lock_secs) : "__loading__"}
         placeholder={failedInitial ? "Could not read" : showLockLoading ? "Loading…" : ""}
         options={autoLockOptions}
-        disabled={lock.busy || unknown}
+        disabled={lock.busy || pendingInitial}
         change={value => { void handleAutoLockChange(value) }}
       />
 
@@ -392,7 +392,7 @@ export const LockSettingsPage = memo(function LockSettingsPage({
         <ActionButton
           kind="secondary"
           data-action="lock-now"
-          disabled={lock.busy || unknown}
+          disabled={lock.busy || pendingInitial}
           onClick={() => { void handleLockNow() }}
         >
           Lock now
