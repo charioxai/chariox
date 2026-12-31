@@ -1311,6 +1311,12 @@ async fn an_unreadable_vault_entry_can_be_deleted_and_replaced_by_its_id() {
         .unwrap();
     assert_eq!(set_aside().len(), 3);
     reveals("the-new-one").await;
+    // The old file, put back and readable, finds the old value; the new one is not lost either.
+    let replacement = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, &text).unwrap();
+    reveals(SENTINEL).await;
+    std::fs::write(&path, replacement).unwrap();
+    reveals("the-new-one").await;
 
     // An agent replaces it by registering an entry under the same id.
     let credential = registry.get(&id).unwrap().unwrap();

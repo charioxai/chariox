@@ -204,17 +204,37 @@ test("Row 1107 Gap 2: Vault entry mutations queue while reconnecting and fail cl
   assert.match(v.host.querySelector("[role=alert]")?.textContent ?? "", /Could not reach home\. Try again when it is back\./)
 })
 
-test("Row 3274: Replace of an entry the machine cannot read stays open in the window, and so does Delete", async t => {
+test("Row 3274: Replace of an entry the machine cannot read stays open in the window, and Delete acts at once", async t => {
   const v = mountVault(t)
   const [readable] = v.entries.state.get().entries
   v.entries.show([readable!, { ...readable!, id: "damaged", name: "Mail password", unreadable: "One sentence." }])
   await v.render()
   const press = (selector: string) => act(async () => { v.doc.querySelector<HTMLElement>(selector)!.click() })
-  for (const [action, wanted, other] of [["replace", "[data-vault-new-form]", "[data-vault-delete-form]"], ["delete", "[data-vault-delete-form]", "[data-vault-new-form]"]] as const) {
-    await press("[data-vault-menu=damaged]")
-    await press(`[data-vault-entry-action=${action}]`)
-    await settle()
-    assert.equal(v.host.querySelectorAll(wanted).length, 1, `${action} shows its own form`)
-    assert.equal(v.host.querySelectorAll(other).length, 0, `${action} shows only its own form`)
-  }
+  await press("[data-vault-menu=damaged]")
+  await press("[data-vault-entry-action=replace]")
+  await settle()
+  assert.equal(v.host.querySelector<HTMLInputElement>("[data-vault-new-form] input[name=name]")?.value, "Mail password")
+
+  const deletes = () => v.sent.filter(request => "OwnerVault" in (request as object))
+  assert.deepEqual(deletes(), [])
+  await press("[data-vault-menu=damaged]")
+  await press("[data-vault-entry-action=delete]")
+  await settle()
+  assert.deepEqual(deletes(), [{ OwnerVault: { action: "delete", id: "damaged" } }])
+  assert.equal(v.host.querySelectorAll("[data-vault-unreadable], [data-vault-detail]").length, 0)
+  assert.equal(v.host.querySelectorAll("[data-vault-entry]").length, 1)
+})
+
+test("Row 3274: a Delete that cannot be done says why and keeps the entry the machine cannot read", async t => {
+  const v = mountVault(t)
+  const [readable] = v.entries.state.get().entries
+  v.entries.show([{ ...readable!, id: "damaged", name: "Mail password", unreadable: "One sentence." }])
+  await v.render()
+  await v.setOffline()
+  const press = (selector: string) => act(async () => { v.doc.querySelector<HTMLElement>(selector)!.click() })
+  await press("[data-vault-menu=damaged]")
+  await press("[data-vault-entry-action=delete]")
+  await settle()
+  assert.ok(v.host.querySelector("[role=alert]")?.textContent)
+  assert.equal(v.host.querySelectorAll("[data-vault-unreadable=damaged]").length, 1)
 })

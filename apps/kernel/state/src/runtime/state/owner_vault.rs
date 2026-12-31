@@ -554,7 +554,8 @@ impl KernelRuntimeState {
 }
 
 /// Gives the new entry the id of the unreadable one it replaces, so that what names the entry
-/// finds the new one, and sets the old file aside.
+/// finds the new one, and sets the old file aside. The new value gets a place of its own in the
+/// Vault: the old one stays, so the old file works again when it is put back.
 fn take_place(
     registry: &crate::credential::CharioxCredentialRegistry,
     entry: &mut UserCredentialConfig,
@@ -569,10 +570,6 @@ fn take_place(
         .set_aside_unreadable(id)?
         .ok_or_else(|| failure("This entry can be read by now. Open it to replace its value."))?;
     id.clone_into(&mut entry.id);
-    entry.source = UserCredentialSourceConfig::Vault { key: id.into() };
-    if let Some(metadata) = &mut entry.metadata {
-        metadata.vault_key = Some(id.into());
-    }
     Ok(aside)
 }
 

@@ -414,14 +414,9 @@ test("Row 3274: an entry the machine cannot read shows its name and one sentence
     credentials: [{ id: "good", description: "Good entry", source: { type: "vault", key: "good" }, injection: { kind: "browser" } }],
     unreadable: [{ id: "damaged", name: "Mail password", message: "One sentence." }],
   } })
-  let action: string | undefined, closed = 0
-  const requests: unknown[] = []
-  const model = {
-    delete: async (id: string) => { requests.push(["delete", id]); return requests.length === 1 ? { ok: false, message: "Not now." } : { ok: true } },
-    replaceUnreadable: async (id: string, secret: unknown) => { requests.push(["replace", id, secret]); return { ok: true } },
-    refresh: async () => {},
-  } as unknown as VaultEntriesModel
-  const show = (expanded: string | null, wanted: VaultEntryAction) => act(async () => root.render(<VaultSecretTable entries={entries} kernel={{ id: "kernel", projects: [] } as unknown as OutlineKernel} expanded={expanded} choose={(_, chosen) => { action = chosen }} close={() => {}} detail={entry => <VaultUnreadableDetail key={wanted} entry={entry} model={model} initialAction={wanted} busy={false} close={() => { closed += 1 }} />} />))
+  let action: string | undefined, removed = 0
+  const model = {} as VaultEntriesModel
+  const show = (expanded: string | null, wanted: VaultEntryAction) => act(async () => root.render(<VaultSecretTable entries={entries} kernel={{ id: "kernel", projects: [] } as unknown as OutlineKernel} expanded={expanded} choose={(_, chosen) => { action = chosen }} close={() => {}} detail={entry => <VaultUnreadableDetail key={wanted} entry={entry} model={model} initialAction={wanted} busy={false} remove={() => { removed += 1 }} close={() => {}} />} />))
   await show(null, "delete")
   const row = doc.querySelector("[data-vault-unreadable=damaged]")!
   assert.equal(row.querySelector("th span")!.textContent, "Mail password")
@@ -437,21 +432,15 @@ test("Row 3274: an entry the machine cannot read shows its name and one sentence
     assert.equal(action, wanted)
   }
 
-  await show("damaged", "delete")
-  assert.match(doc.querySelector("[data-vault-delete-form]")!.textContent!, /Delete Mail password from the Vault\?.*set aside.*Stays in the Vault/)
-  await press("[data-vault-delete-confirm]")
-  assert.equal(doc.querySelector("[role=alert]")!.textContent, "Not now.")
-  assert.equal(closed, 0)
-  await press("[data-vault-delete-confirm]")
-  assert.equal(closed, 1)
-  assert.deepEqual(requests, [["delete", "damaged"], ["delete", "damaged"]])
-
   await show("damaged", "replace")
   assert.equal(doc.querySelector<HTMLInputElement>("[data-vault-new-form] input[name=name]")!.value, "Mail password")
 
   // A row that opens again after the Vault was locked and unlocked offers both and starts neither.
   await show("damaged", "details")
-  assert.equal(doc.querySelectorAll("[data-vault-new-form], [data-vault-delete-form]").length, 0)
+  assert.equal(doc.querySelectorAll("[data-vault-new-form]").length, 0)
+  assert.equal(removed, 0)
   await press("[data-vault-detail] [data-vault-delete]")
-  assert.equal(doc.querySelectorAll("[data-vault-delete-form]").length, 1)
+  assert.equal(removed, 1)
+  await press("[data-vault-detail] [data-vault-replace]")
+  assert.equal(doc.querySelectorAll("[data-vault-new-form]").length, 1)
 })
