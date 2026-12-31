@@ -2014,12 +2014,17 @@ export class KernelBrowserHost {
     let selfClosedPopup = null;
     if (!restored && prevTab && !this.tabs.has(prevTab.tab_id)) {
       const sup = this.supersededByPopup.get(prevTab.tab_id);
-      const supTab = sup && nowMs < sup.until ? [...this.tabs.values()].find(tab => tab.target_id === sup.targetId) : null;
-      const freshChild = [...this.tabs.values()].find(tab => !byTarget.has(tab.target_id) && tab.opened_by?.kind !== 'agent' && (tab.opener_target_id === previous || (this.lastDeliberateInput?.tabId === prevTab.tab_id && nowMs - this.lastDeliberateInput.at < POPUP_SCROLL_SUPERSESSION_MS)));
-      selfClosedPopup = supTab ?? freshChild ?? null;
-      if (selfClosedPopup && selfClosedPopup.target_id !== nativeActive) {
-        const connection = await this.browser.ensureConnection().catch(() => null);
-        if (connection?.isOpen?.() !== false) await connection?.send('Target.activateTarget', { targetId: selfClosedPopup.target_id }).catch(() => {});
+      const isFreshChild = tab => !byTarget.has(tab.target_id) && tab.opened_by?.kind !== 'agent' && (tab.opener_target_id === previous || (this.lastDeliberateInput?.tabId === prevTab.tab_id && nowMs - this.lastDeliberateInput.at < POPUP_SCROLL_SUPERSESSION_MS));
+      const nativeTab = nativeActive ? [...this.tabs.values()].find(tab => tab.target_id === nativeActive) : null;
+      const nativeIsChild = Boolean(nativeTab && (nativeTab.opener_target_id === previous || isFreshChild(nativeTab)));
+      if (!nativeIsChild) {
+        const supTab = sup && nowMs < sup.until ? [...this.tabs.values()].find(tab => tab.target_id === sup.targetId) : null;
+        const freshChild = [...this.tabs.values()].find(isFreshChild);
+        selfClosedPopup = supTab ?? freshChild ?? null;
+        if (selfClosedPopup && selfClosedPopup.target_id !== nativeActive) {
+          const connection = await this.browser.ensureConnection().catch(() => null);
+          if (connection?.isOpen?.() !== false) await connection?.send('Target.activateTarget', { targetId: selfClosedPopup.target_id }).catch(() => {});
+        }
       }
     }
     this.activeTarget = restored?.target_id ?? selfClosedPopup?.target_id ?? nativeActive ?? fallbackActive;

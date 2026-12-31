@@ -6682,6 +6682,25 @@ test('Row 3123: scroll/wheel on opener after popup takes front never pulls Chrom
   assert.ok(selfActivates.includes(selfPopupTarget), 'reconcile activates newly opened popup when opener self-closes and Chrome falls back to /third');
   assert.equal(host.activeTarget, selfPopupTarget);
   assert.equal(host.tabs.get(afterSelf.active_tab_id)?.target_id, selfPopupTarget);
+
+  // (d) Two children opened from one press before opener self-closes with second child (B) selected in Chrome:
+  //     reconcile must preserve Chrome's selected child B instead of overriding it with target-list-first child A.
+  const srcTwoOpen = await host.request({ op: 'open', url: 'https://example.com/src-two' });
+  const srcTwoTab = host.tabs.get(srcTwoOpen.tab_id);
+  activeNative = srcTwoTab.target_id;
+  await host.reconcile();
+  const childA = 'target-popup-child-a';
+  const childB = 'target-popup-child-b';
+  pages.set(childA, { targetId: childA, url: 'https://example.com/child-a', title: 'child-a', opener_target_id: srcTwoTab.target_id, documentId: 'doc-child-a' });
+  pages.set(childB, { targetId: childB, url: 'https://example.com/child-b', title: 'child-b', opener_target_id: srcTwoTab.target_id, documentId: 'doc-child-b' });
+  pages.delete(srcTwoTab.target_id);
+  activeNative = childB;
+  const beforeTwo = sent.length;
+  const afterTwo = await host.reconcile();
+  const twoActivates = sent.slice(beforeTwo).filter(c => c.method === 'Target.activateTarget').map(c => c.params?.targetId);
+  assert.deepEqual(twoActivates, [], 'reconcile must not override Chrome-selected second child B with first child A');
+  assert.equal(host.activeTarget, childB);
+  assert.equal(host.tabs.get(afterTwo.active_tab_id)?.target_id, childB);
 }));
 
 test("row 1374: show_tab updates activeTarget and active_tab_id even when tabGroups extension is absent", () => using(async ({ host }) => {
