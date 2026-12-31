@@ -146,6 +146,14 @@ impl KernelRuntimeState {
                     }
                 }
             };
+            // A filter-only edit can keep the existing recipient without binding it again.
+            // Check before the App can write, including when the input omits the target.
+            if !by_person && name == "update_subscription_for_others" {
+                let caller = json!({"kind":"agent","id":agent_id});
+                crate::runtime::app_host_broker::refuse_for_a_guest(self, &[caller])
+                    .await
+                    .map_err(|error| failure(&error.code, error.message))?;
+            }
             return Ok(Door::Open(Admitted {
                 input: call.input,
                 by_person,

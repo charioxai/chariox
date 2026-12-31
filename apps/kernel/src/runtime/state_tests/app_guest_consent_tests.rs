@@ -407,3 +407,45 @@ async fn check_notification(target: Value) {
         Acting::Approved(agent.id().into())
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_notifications_filter_edit_checks_the_guest_even_without_a_new_binding() {
+    crate::test_support::isolated_env_test!();
+    let ViewFixture {
+        state,
+        agent,
+        _cleanup,
+        ..
+    } = prepare_with_turn(Mode::ToolEcho, true);
+    owned_by_alice(&state);
+    let (mut context, _) = state.held_app(&agent, "installed").await.unwrap().unwrap();
+    let update = "update_subscription_for_others";
+    let own = "update_subscription";
+    context.facts.groups = serde_json::from_value(json!([{
+        "id":"notify", "name":"Send notices", "does":"change", "actions":[update, own]
+    }]))
+    .unwrap();
+    let edit = json!({"id":"sub-release","filters":{"branches":["main"]}});
+    let admitted = state
+        .admit_unasked(&agent, &context, update, edit.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!admitted.by_person);
+    a_guest_writes(&state, &agent);
+    for input in [
+        edit.clone(),
+        json!({"id":"sub-release","events":["ci.finished"],"target":{"kind":"agent","agentId":"other"}}),
+    ] {
+        let Err(refusal) = state.admit_unasked(&agent, &context, update, input).await else {
+            panic!("a guest changed somebody else's filters before any bind");
+        };
+        assert_eq!(refusal.code, "APPROVAL_REQUIRED");
+        assert_eq!(refusal.message, REFUSAL);
+    }
+    assert!(state
+        .admit_unasked(&agent, &context, own, edit)
+        .await
+        .unwrap()
+        .is_some());
+}
