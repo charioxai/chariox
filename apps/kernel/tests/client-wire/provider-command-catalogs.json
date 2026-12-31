@@ -43,7 +43,7 @@
             "value": "terminal"
           },
           {
-            "label": "Claude setup token (1 year)",
+            "label": "Claude sign-in for other machines (setup token)",
             "only_when_preferred": true,
             "value": "setup_token"
           }

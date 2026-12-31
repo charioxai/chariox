@@ -106,6 +106,8 @@ pub struct ProviderDescriptor {
     pub id: &'static str,
     /// What people call it, in text the kernel shows or sends.
     pub display_name: &'static str,
+    /// Short lowercase prefix for numbered fallback account names (`claude1`, `chatgpt1`, `antigravity1`, `opencode1`).
+    pub short_account_prefix: &'static str,
     /// What a person can pick when starting an agent of this provider, the default first.
     /// A backend whose id differs from the provider id is another way to launch it
     /// (Claude: `claude-p`, `claude-headless`).
@@ -165,6 +167,7 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "claude",
         display_name: "Claude",
+        short_account_prefix: "claude",
         backends: &[
             ProviderBackend {
                 id: "claude-p",
@@ -185,7 +188,7 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
             },
             ProviderLoginMethod {
                 value: "setup_token",
-                label: "Claude setup token (1 year)",
+                label: "Claude sign-in for other machines (setup token)",
                 vault_origin: None,
                 only_when_preferred: true,
             },
@@ -221,6 +224,7 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "codex",
         display_name: "Codex",
+        short_account_prefix: "chatgpt",
         backends: &[ProviderBackend {
             id: "codex",
             label: "Codex",
@@ -263,6 +267,7 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "opencode",
         display_name: "OpenCode",
+        short_account_prefix: "opencode",
         backends: &[ProviderBackend {
             id: "opencode",
             label: "OpenCode",
@@ -325,6 +330,7 @@ pub const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "antigravity",
         display_name: "Antigravity",
+        short_account_prefix: "antigravity",
         backends: &[ProviderBackend {
             id: "antigravity",
             label: "Antigravity",
@@ -557,6 +563,7 @@ mod tests {
         const FIFTH: ProviderDescriptor = ProviderDescriptor {
             id: "dev-fifth",
             display_name: "Dev Fifth",
+            short_account_prefix: "fifth",
             backends: &[
                 ProviderBackend {
                     id: "dev-fifth",

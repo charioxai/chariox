@@ -14,6 +14,15 @@ use super::{operational_history_error, OperationalHistoryStore};
 const ACCOUNT_USAGE_SAMPLE_RETENTION_MS: u64 = 14 * 24 * 60 * 60 * 1_000;
 const MAX_PENDING_MODEL_USAGE_WRITES: usize = 512;
 
+/// Human-readable agent/Room identity saved alongside model usage rows so
+/// deleted agents and assistants still render cleanly in Usage (row 2949).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentUsageAttribution {
+    pub agent_label: Option<String>,
+    pub session_alias: Option<String>,
+    pub is_assistant: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingModelUsageWrite {
     pub session_id: String,
@@ -27,6 +36,7 @@ pub struct PendingModelUsageWrite {
     pub owner_user_id: String,
     pub recorded_at_ms: u64,
     pub usage: Vec<ModelTurnUsage>,
+    pub attribution: AgentUsageAttribution,
 }
 
 fn merge_model_usage(existing: &mut Vec<ModelTurnUsage>, incoming: &[ModelTurnUsage]) {
@@ -68,6 +78,9 @@ pub fn migrate(connection: &Connection) -> Result<(), DaemonError> {
                 cache_write_input_tokens INTEGER NOT NULL,
                 account_profile TEXT,
                 recorded_at_ms INTEGER NOT NULL DEFAULT 0,
+                agent_label TEXT,
+                session_alias TEXT,
+                is_assistant INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (session_id, agent_id, prompt_id, run_id, model)
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS history_claude_model_totals (
@@ -128,6 +141,30 @@ pub fn migrate(connection: &Connection) -> Result<(), DaemonError> {
                 [],
             )
             .map_err(|error| operational_history_error("add recorded_at_ms column", error))?;
+    }
+    if !columns.iter().any(|name| name == "agent_label") {
+        connection
+            .execute(
+                "ALTER TABLE history_model_usage ADD COLUMN agent_label TEXT",
+                [],
+            )
+            .map_err(|error| operational_history_error("add agent_label column", error))?;
+    }
+    if !columns.iter().any(|name| name == "session_alias") {
+        connection
+            .execute(
+                "ALTER TABLE history_model_usage ADD COLUMN session_alias TEXT",
+                [],
+            )
+            .map_err(|error| operational_history_error("add session_alias column", error))?;
+    }
+    if !columns.iter().any(|name| name == "is_assistant") {
+        connection
+            .execute(
+                "ALTER TABLE history_model_usage ADD COLUMN is_assistant INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|error| operational_history_error("add is_assistant column", error))?;
     }
     connection
         .execute(
@@ -285,6 +322,32 @@ impl OperationalHistoryStore {
         recorded_at_ms: u64,
         usage: &[ModelTurnUsage],
     ) -> Result<(), DaemonError> {
+        self.save_model_usage_with_attribution(
+            session_id,
+            agent_id,
+            prompt_id,
+            run_id,
+            provider,
+            account_profile,
+            recorded_at_ms,
+            usage,
+            &AgentUsageAttribution::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_model_usage_with_attribution(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        run_id: &str,
+        provider: &str,
+        account_profile: Option<&str>,
+        recorded_at_ms: u64,
+        usage: &[ModelTurnUsage],
+        attribution: &AgentUsageAttribution,
+    ) -> Result<(), DaemonError> {
         self.save_model_usage_report(
             session_id,
             agent_id,
@@ -292,6 +355,7 @@ impl OperationalHistoryStore {
             run_id,
             account_profile,
             recorded_at_ms,
+            attribution,
             ModelUsageReport::Prompt { provider, usage },
         )
     }
@@ -346,6 +410,7 @@ impl OperationalHistoryStore {
         account_profile: Option<&str>,
         recorded_at_ms: u64,
         totals: &[ModelTurnUsage],
+        attribution: &AgentUsageAttribution,
     ) -> Result<(), DaemonError> {
         self.save_model_usage_report(
             session_id,
@@ -354,6 +419,7 @@ impl OperationalHistoryStore {
             run_id,
             account_profile,
             recorded_at_ms,
+            attribution,
             ModelUsageReport::ClaudeSession {
                 id: provider_session_id,
                 totals,
@@ -373,6 +439,32 @@ impl OperationalHistoryStore {
         recorded_at_ms: u64,
         totals: &[ModelTurnUsage],
     ) -> Result<(), DaemonError> {
+        self.save_claude_model_usage_with_attribution(
+            session_id,
+            agent_id,
+            prompt_id,
+            run_id,
+            provider_session_id,
+            account_profile,
+            recorded_at_ms,
+            totals,
+            &AgentUsageAttribution::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_claude_model_usage_with_attribution(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        run_id: &str,
+        provider_session_id: &str,
+        account_profile: Option<&str>,
+        recorded_at_ms: u64,
+        totals: &[ModelTurnUsage],
+        attribution: &AgentUsageAttribution,
+    ) -> Result<(), DaemonError> {
         // Never advance a Claude session's cumulative baseline ahead of an older queued report.
         if self.has_pending_claude_model_usage(session_id, agent_id, provider_session_id) {
             return Err(DaemonError::SessionHistoryFailed {
@@ -391,6 +483,7 @@ impl OperationalHistoryStore {
             account_profile,
             recorded_at_ms,
             totals,
+            attribution,
         )
     }
 
@@ -454,9 +547,10 @@ impl OperationalHistoryStore {
                     entry.account_profile.as_deref(),
                     entry.recorded_at_ms,
                     &entry.usage,
+                    &entry.attribution,
                 )
             } else {
-                self.save_model_usage_with_account(
+                self.save_model_usage_with_attribution(
                     &entry.session_id,
                     &entry.agent_id,
                     &entry.prompt_id,
@@ -465,6 +559,7 @@ impl OperationalHistoryStore {
                     entry.account_profile.as_deref(),
                     entry.recorded_at_ms,
                     &entry.usage,
+                    &entry.attribution,
                 )
             };
             match outcome {
@@ -561,6 +656,7 @@ impl OperationalHistoryStore {
         run_id: &str,
         account_profile: Option<&str>,
         recorded_at_ms: u64,
+        attribution: &AgentUsageAttribution,
         report: ModelUsageReport<'_>,
     ) -> Result<(), DaemonError> {
         let (provider, usage, native_session) = match report {
@@ -633,15 +729,18 @@ impl OperationalHistoryStore {
                     "INSERT INTO history_model_usage (
                          session_id, agent_id, prompt_id, run_id, provider, model,
                          input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens,
-                         account_profile, recorded_at_ms
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                         account_profile, recorded_at_ms, agent_label, session_alias, is_assistant
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
                      ON CONFLICT (session_id, agent_id, prompt_id, run_id, model) DO UPDATE SET
                          input_tokens = excluded.input_tokens,
                          output_tokens = excluded.output_tokens,
                          cached_input_tokens = excluded.cached_input_tokens,
                          cache_write_input_tokens = excluded.cache_write_input_tokens,
                          account_profile = COALESCE(excluded.account_profile, account_profile),
-                         recorded_at_ms = CASE WHEN recorded_at_ms = 0 THEN excluded.recorded_at_ms ELSE recorded_at_ms END
+                         recorded_at_ms = CASE WHEN recorded_at_ms = 0 THEN excluded.recorded_at_ms ELSE recorded_at_ms END,
+                         agent_label = COALESCE(excluded.agent_label, agent_label),
+                         session_alias = COALESCE(excluded.session_alias, session_alias),
+                         is_assistant = MAX(is_assistant, excluded.is_assistant)
                      WHERE excluded.input_tokens >= input_tokens
                        AND excluded.output_tokens >= output_tokens
                        AND excluded.cached_input_tokens >= cached_input_tokens
@@ -663,6 +762,9 @@ impl OperationalHistoryStore {
                         count(tokens.cache_write_input_tokens)?,
                         account_profile,
                         count(recorded_at_ms)?,
+                        attribution.agent_label.as_deref(),
+                        attribution.session_alias.as_deref(),
+                        i64::from(attribution.is_assistant),
                     ],
                 )
                 .map_err(|error| operational_history_error("record model usage", error))?;
@@ -823,7 +925,8 @@ impl OperationalHistoryStore {
         let result = (|| {
             let mut query = connection.prepare_cached(
                 "SELECT session_id, agent_id, provider, model, account_profile, recorded_at_ms,
-                        input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens
+                        input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens,
+                        agent_label, session_alias, is_assistant
                  FROM history_model_usage
                  WHERE session_id = ?1 AND agent_id = ?2
                  ORDER BY recorded_at_ms, prompt_id, run_id, model",
@@ -852,7 +955,8 @@ impl OperationalHistoryStore {
             if let Some(since) = since_i64 {
                 let mut query = connection.prepare_cached(
                     "SELECT session_id, agent_id, provider, model, account_profile, recorded_at_ms,
-                            input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens
+                            input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens,
+                            agent_label, session_alias, is_assistant
                      FROM history_model_usage
                      WHERE provider = ?1 AND account_profile = ?2 AND recorded_at_ms >= ?3
                      ORDER BY recorded_at_ms, session_id, agent_id, prompt_id, run_id, model",
@@ -863,7 +967,8 @@ impl OperationalHistoryStore {
             } else {
                 let mut query = connection.prepare_cached(
                     "SELECT session_id, agent_id, provider, model, account_profile, recorded_at_ms,
-                            input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens
+                            input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens,
+                            agent_label, session_alias, is_assistant
                      FROM history_model_usage
                      WHERE provider = ?1 AND account_profile = ?2
                      ORDER BY recorded_at_ms, session_id, agent_id, prompt_id, run_id, model",
@@ -927,6 +1032,9 @@ fn read_turn_record(row: &Row<'_>) -> rusqlite::Result<UsageTurnRecord> {
         .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(5, recorded_raw))?;
     let tokens = read_tokens(row, 6)?;
     let cost_nanodollars = model_cost(&provider, &model, tokens);
+    let agent_label: Option<String> = row.get(10)?;
+    let session_alias: Option<String> = row.get(11)?;
+    let is_assistant: i64 = row.get(12)?;
     Ok(UsageTurnRecord {
         session_id: row.get(0)?,
         agent_id: row.get(1)?,
@@ -936,6 +1044,9 @@ fn read_turn_record(row: &Row<'_>) -> rusqlite::Result<UsageTurnRecord> {
         recorded_at_ms,
         tokens,
         cost_nanodollars,
+        agent_label,
+        session_alias,
+        is_assistant: is_assistant != 0,
     })
 }
 
@@ -1067,6 +1178,7 @@ mod tests {
                     cache_write_input_tokens: 0,
                 },
             }],
+            attribution: AgentUsageAttribution::default(),
         };
 
         store.fail_next_model_usage_writes(2);
@@ -1126,6 +1238,7 @@ mod tests {
                     cache_write_input_tokens: 0,
                 },
             }],
+            attribution: AgentUsageAttribution::default(),
         });
 
         let stored = store.agent_model_usage("room", "agent").unwrap();
@@ -1163,6 +1276,7 @@ mod tests {
                     cache_write_input_tokens: 0,
                 },
             }],
+            attribution: AgentUsageAttribution::default(),
         };
 
         // Fail initial write for prompt A (cumulative total 100) and its first retry.
@@ -1250,5 +1364,44 @@ mod tests {
         );
         let agent_totals = store.agent_model_usage("room", "agent").unwrap();
         assert_eq!(agent_totals[0].input_tokens, 180);
+    }
+
+    #[test]
+    fn row2949_persists_agent_label_and_assistant_flag_for_deleted_usage() {
+        let scratch = crate::test_support::TestTempDir::new("row2949-deleted-usage");
+        let store = OperationalHistoryStore::open(scratch.join("history.sqlite")).unwrap();
+        let usage = [ModelTurnUsage {
+            model: "claude-sonnet-4".into(),
+            tokens: ModelTokenCounts {
+                input_tokens: 500,
+                output_tokens: 200,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
+            },
+        }];
+        store
+            .save_model_usage_with_attribution(
+                "room-1",
+                "agent-deadbeef",
+                "p1",
+                "r1",
+                "claude",
+                Some("claude1"),
+                1_700_000_000_000,
+                &usage,
+                &AgentUsageAttribution {
+                    agent_label: Some("Mail Assistant".into()),
+                    session_alias: Some("Inbox".into()),
+                    is_assistant: true,
+                },
+            )
+            .unwrap();
+        let turns = store
+            .account_usage_turn_records("claude", "claude1", None)
+            .unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].agent_label.as_deref(), Some("Mail Assistant"));
+        assert_eq!(turns[0].session_alias.as_deref(), Some("Inbox"));
+        assert!(turns[0].is_assistant);
     }
 }

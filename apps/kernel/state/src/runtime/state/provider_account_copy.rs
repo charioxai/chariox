@@ -326,7 +326,7 @@ impl KernelRuntimeState {
             }
             AccountCopyReuse::Fresh => {}
         }
-        let credential = {
+        let (credential, account_metadata) = {
             let owner = owner.clone();
             let _unlock = vault_unlock_request_lock(&expand_vault_path(
                 &config.user_config.credential_vault.path,
@@ -340,16 +340,29 @@ impl KernelRuntimeState {
             let source_config = config.clone();
             let source_binding = binding.clone();
             tokio::task::spawn_blocking(move || {
-                profiles.export_account_copy_credential(
+                let credential = profiles.export_account_copy_credential(
                     &source_config,
                     &owner,
                     &source_binding.provider,
                     &source_binding.source_profile_id,
-                )
+                )?;
+                let metadata = profiles
+                    .export_account_copy_metadata(
+                        &owner,
+                        &source_binding.provider,
+                        &source_binding.source_profile_id,
+                    )
+                    .ok();
+                Ok::<_, DaemonError>((credential, metadata))
             })
             .await
             .map_err(|_| failure("provider_account_copy_install_failed"))??
         };
+        // Only send `account_metadata` when the receiving peer understands peer protocol >= 499.
+        let account_metadata = (target_peer_protocol
+            >= super::provider_account_rename::RENAME_PROVIDER_ACCOUNT_PEER_PROTOCOL_VERSION)
+            .then_some(account_metadata)
+            .flatten();
         let target_label = peer
             .kernel_alias
             .or(peer.relay_alias)
@@ -365,6 +378,7 @@ impl KernelRuntimeState {
                 let public_key = peer.public_key.clone();
                 let binding = binding.clone();
                 let credential = credential.clone();
+                let account_metadata = account_metadata.clone();
                 async move {
                     if resume_after_unlock {
                         let current = state.config_snapshot().await;
@@ -410,6 +424,7 @@ impl KernelRuntimeState {
                                 token_issued_at_ms: credential.token_issued_at_ms(),
                                 credential,
                                 resume_after_unlock,
+                                account_metadata,
                             },
                             crate::transport::relay_ports::PeerRequestTimeout::Fixed(
                                 Duration::from_secs(90),
@@ -843,6 +858,7 @@ impl KernelRuntimeState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn install_provider_account_copy(
         &self,
         source_kernel: &str,
@@ -851,6 +867,7 @@ impl KernelRuntimeState {
         binding: ProviderAccountCopyBinding,
         credential: ProviderAccountCopyCredential,
         resume_after_unlock: bool,
+        account_metadata: Option<crate::provider_account_copy::ProviderAccountCopyMetadata>,
     ) -> Result<RelayPeerResponse, DaemonError> {
         let config = self.config_snapshot().await;
         let enrolled_owner = self.admitted_copy_receiver_owner(
@@ -945,13 +962,14 @@ impl KernelRuntimeState {
             if uses_vault {
                 unlocked(&config)?;
             }
-            let installed = profiles.install_account_copy_with_origin_labels(
+            let installed = profiles.install_account_copy_with_metadata(
                 &config,
                 &owner,
                 &binding,
                 &credential,
                 None,
                 source_machine_label.as_deref(),
+                account_metadata.as_ref(),
             )?;
             if !uses_vault {
                 if let AccountCopyInstall::Fresh(receipt) = &installed {

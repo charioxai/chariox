@@ -10,7 +10,25 @@ pub const COMMANDS: &[MetaCommandDoc] = &[
         description: "List provider accounts registered on this machine with sign-in state and labels.",
     },
     MetaCommandDoc {
-        name: "provider accounts remove", aliases: &[], usage: "provider accounts remove <provider> <profile>", examples: &["provider accounts remove antigravity antigravity-2"],
+        name: "provider accounts rename", aliases: &[], usage: "provider accounts rename <provider> <profile> <new-name> [--everywhere|--this-machine]", examples: &["provider accounts rename claude claude1 Work", "provider accounts rename claude claude1 Work --this-machine"],
+        tags: &["provider", "account", "rename"], intents: &["rename provider account"], scope: "kernel",
+        mutates: true, policy: MetaCommandPolicy::Allow, authority: "kernel owner access", routed: true,
+        description: "Rename a provider account. Changes the same account on all of your machines by default (pass --this-machine to keep it local).",
+    },
+    MetaCommandDoc {
+        name: "provider accounts set-default", aliases: &["provider accounts default"], usage: "provider accounts set-default <provider> <profile>", examples: &["provider accounts set-default claude Work"],
+        tags: &["provider", "account", "default"], intents: &["set default provider account"], scope: "kernel",
+        mutates: true, policy: MetaCommandPolicy::Allow, authority: "kernel owner access", routed: true,
+        description: "Make a provider account the default for its provider on this machine.",
+    },
+    MetaCommandDoc {
+        name: "provider accounts use-on", aliases: &[], usage: "provider accounts use-on <provider> <profile> <machine-or-kernel> [--replace]", examples: &["provider accounts use-on claude Work laptop"],
+        tags: &["provider", "account", "share"], intents: &["use provider account on another machine"], scope: "kernel",
+        mutates: true, policy: MetaCommandPolicy::Allow, authority: "kernel owner access", routed: true,
+        description: "Set up a signed-in provider account on another connected machine of the same owner.",
+    },
+    MetaCommandDoc {
+        name: "provider accounts remove", aliases: &[], usage: "provider accounts remove <provider> <profile>", examples: &["provider accounts remove antigravity antigravity2"],
         tags: &["provider", "account", "remove"], intents: &["remove provider account"], scope: "kernel",
         mutates: true, policy: MetaCommandPolicy::Allow, authority: "kernel owner access", routed: true,
         description: "Remove a provider account registration from this machine when idle or unsigned in.",

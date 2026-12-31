@@ -1603,6 +1603,29 @@ async fn run_daemon_relay_connector_inner(
                 }
                 let mut inventory_refresh_task = refresh_remote_inventory
                     .then(|| spawn_remote_inventory_projection_refresh(Arc::clone(&router)));
+                struct AbortFlushOnDrop(Option<JoinHandle<()>>);
+                impl Drop for AbortFlushOnDrop {
+                    fn drop(&mut self) {
+                        if let Some(handle) = self.0.take() {
+                            handle.abort();
+                        }
+                    }
+                }
+                let mut account_rename_flush_task = AbortFlushOnDrop(
+                    if router
+                        .runtime_state()
+                        .provider_account_profile_registry()
+                        .pending_account_renames()
+                        .is_ok_and(|pending| !pending.is_empty())
+                    {
+                        let state = router.runtime_state().clone();
+                        Some(tokio::spawn(async move {
+                            state.flush_pending_account_renames().await;
+                        }))
+                    } else {
+                        None
+                    },
+                );
                 let mut heartbeat_interval = tokio::time::interval(heartbeat);
                 heartbeat_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
                 let mut token_refresh_interval =
@@ -1987,6 +2010,21 @@ async fn run_daemon_relay_connector_inner(
                                     );
                                 }
                                 clients_were_attached = attached;
+                            }
+                            if account_rename_flush_task
+                                .0
+                                .as_ref()
+                                .is_none_or(|task| task.is_finished())
+                                && router
+                                    .runtime_state()
+                                    .provider_account_profile_registry()
+                                    .pending_account_renames()
+                                    .is_ok_and(|pending| !pending.is_empty())
+                            {
+                                let state = router.runtime_state().clone();
+                                account_rename_flush_task.0 = Some(tokio::spawn(async move {
+                                    state.flush_pending_account_renames().await;
+                                }));
                             }
                             // The first tick follows the connect at once, then every sixth.
                             let reauthenticated_heartbeat = heartbeat_registration.is_some();

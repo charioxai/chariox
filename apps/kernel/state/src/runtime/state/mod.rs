@@ -1055,6 +1055,7 @@ pub mod provider_account_authority;
 pub mod provider_account_copy;
 pub mod provider_account_copy_offer;
 pub mod provider_account_copy_wait;
+pub mod provider_account_rename;
 pub mod provider_focus_owned_state;
 pub mod provider_launch_failure_runtime;
 pub mod provider_launch_owned_state;

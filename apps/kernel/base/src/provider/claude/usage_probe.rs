@@ -84,7 +84,7 @@ pub enum ClaudeCredentialCheckError {
 impl ClaudeCredentialCheckError {
     pub fn into_daemon_error(self) -> DaemonError {
         let message = match self {
-            ClaudeCredentialCheckError::Rejected => "Claude rejected the setup token: invalid, expired or revoked. Choose Log in in Provider Accounts to authorize a replacement.".into(),
+            ClaudeCredentialCheckError::Rejected => "Claude rejected this sign-in: invalid, expired or revoked. Sign in again in Provider Accounts.".into(),
             ClaudeCredentialCheckError::Confinement { reason, .. } => reason,
             ClaudeCredentialCheckError::Inconclusive(reason) => format!("Claude verification was inconclusive: {reason}. Check the network and Claude CLI, then retry Status or Refresh."),
         };

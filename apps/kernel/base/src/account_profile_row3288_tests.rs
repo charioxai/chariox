@@ -1,0 +1,675 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+
+fn row3288_fixture() -> (
+    crate::test_support::TestTempDir,
+    ProviderAccountProfileRegistry,
+) {
+    let root = crate::test_support::TestTempDir::new("row3288-accounts");
+    let registry = ProviderAccountProfileRegistry::open(root.join("provider-accounts.json"))
+        .expect("open registry");
+    (root, registry)
+}
+
+#[test]
+fn row3288_same_email_local_part_different_domains_uses_full_email() {
+    let (_root, registry) = row3288_fixture();
+    let first = registry.create_managed("owner-a", "codex", "").unwrap();
+    let second = registry.create_managed("owner-a", "codex", "").unwrap();
+    assert_eq!(first.label, "chatgpt1");
+    assert_eq!(second.label, "chatgpt2");
+
+    let first = registry
+        .update_observation(
+            "owner-a",
+            "codex",
+            &first.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@one.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(first.label, "alice");
+
+    let second = registry
+        .update_observation(
+            "owner-a",
+            "codex",
+            &second.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@two.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let first_after = registry.get("owner-a", "codex", &first.profile_id).unwrap();
+    assert_eq!(
+        first_after.label, "alice@one.example",
+        "existing automatic-identity account must disambiguate to full email on cross-domain collision"
+    );
+    assert_eq!(
+        second.label, "alice@two.example",
+        "second account with same local-part at different domain must use full email"
+    );
+}
+
+#[test]
+fn row3288_copied_account_keeps_plain_name_without_machine_suffix() {
+    assert_eq!(
+        account_copy::format_copied_account_label(Some("alice"), Some("macbook"), "codex"),
+        "alice"
+    );
+    assert_eq!(
+        account_copy::format_copied_account_label(Some("Work"), Some("laptop"), "claude"),
+        "Work"
+    );
+}
+
+#[test]
+fn row3288_claude_setup_token_keeps_provider_account_id_and_identity() {
+    crate::test_support::isolated_env_test!();
+    let root = crate::test_support::TestTempDir::new("row3288-claude-setup-token");
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    std::env::set_var("HOME", &home);
+    std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+    let mut config = crate::config::DaemonConfig::for_tests();
+    let vault = home.join("fixture-vault");
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "fixture-pass",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+
+    let registry = ProviderAccountProfileRegistry::open(home.join("provider-accounts.json"))
+        .expect("open registry");
+    let profile = registry.create_managed("owner-a", "claude", "").unwrap();
+    let claude_dir = {
+        let doc = registry.read_document().unwrap();
+        let stored =
+            resolve_stored_profile(&doc, "owner-a", "claude", &profile.profile_id).unwrap();
+        let ProviderAccountLocator::Claude {
+            claude_config_dir, ..
+        } = &stored.locator
+        else {
+            panic!("expected Claude locator");
+        };
+        claude_config_dir.clone()
+    };
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::write(
+        claude_dir.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"11111111-2222-3333-4444-555555555555","emailAddress":"alice@one.example"}}"#,
+    )
+    .unwrap();
+
+    registry
+        .update_observation(
+            "owner-a",
+            "claude",
+            &profile.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@one.example".into()),
+            Some("Max".into()),
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Register a Chariox Vault credential (setup token) for this Claude profile.
+    crate::provider::store_provider_account_credential(
+        &config,
+        "owner-a",
+        "claude",
+        &profile.profile_id,
+        "sk-ant-oat01-SYNTHETIC-row3288-identity-check",
+        false,
+    )
+    .unwrap();
+
+    // Simulates setup-token verification calling update_observation with identity_summary = None.
+    let updated = registry
+        .update_observation(
+            "owner-a",
+            "claude",
+            &profile.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        updated.identity_summary.as_deref(),
+        Some("alice@one.example"),
+        "setup token verification must preserve known Claude identity_summary"
+    );
+    assert_eq!(
+        updated.plan.as_deref(),
+        Some("Max"),
+        "setup token verification must preserve known Claude plan"
+    );
+    assert_eq!(updated.label, "alice");
+    let doc = registry.read_document().unwrap();
+    let stored = resolve_stored_profile(&doc, "owner-a", "claude", &profile.profile_id).unwrap();
+    assert_eq!(
+        stored.provider_account_id.as_deref(),
+        Some("11111111-2222-3333-4444-555555555555"),
+        "setup token must not wipe Claude provider_account_id"
+    );
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+}
+
+#[test]
+fn row3288_legacy_entries_migrate_on_load_leaving_explicit_names_untouched() {
+    let root = crate::test_support::TestTempDir::new("row3288-legacy-migration");
+    let path = root.join("provider-accounts.json");
+    let mk_profile = |provider: &str,
+                      profile_id: &str,
+                      label: &str,
+                      label_source: Option<ProviderAccountLabelSource>,
+                      identity_summary: Option<&str>,
+                      source_machine_label: Option<&str>,
+                      source_account_label: Option<&str>| {
+        let locator = match provider {
+            "codex" => ProviderAccountLocator::Codex {
+                codex_home: root.join(profile_id),
+            },
+            "claude" => ProviderAccountLocator::Claude {
+                claude_config_dir: root.join(profile_id),
+                ambient_default: Some(false),
+            },
+            "antigravity" => ProviderAccountLocator::Antigravity {
+                gemini_dir: root.join(profile_id),
+            },
+            _ => unreachable!(),
+        };
+        let mut public = new_public_profile(
+            "owner-a",
+            provider,
+            profile_id,
+            label,
+            ProviderAccountProfileOrigin::CharioxCreated,
+            false,
+        );
+        public.auth_state = ProviderAccountAuthState::Authenticated;
+        public.identity_summary = identity_summary.map(str::to_string);
+        StoredProviderAccountProfile {
+            public,
+            locator,
+            provider_account_id: None,
+            antigravity_account_id: None,
+            label_source,
+            materialized_replica: false,
+            pending_native_validation: false,
+            legacy_unpinned_replica: false,
+            replica_previous_default_profile_id: None,
+            replica_root_identity: None,
+            managed_context_replica: None,
+            transferred_from: source_machine_label.map(|machine| TransferredAccountOrigin {
+                source_kernel_id: "kernel-src".into(),
+                source_profile_id: format!("src-{profile_id}"),
+                source_account_label: source_account_label.map(str::to_string),
+                source_machine_label: Some(machine.to_string()),
+            }),
+            local_credential_source: None,
+            signed_in_once: Some(true),
+            lineage_id: None,
+            label_stamp: None,
+        }
+    };
+
+    let doc = RegistryDocument {
+        profiles: vec![
+            mk_profile(
+                "antigravity",
+                "copy-41a700be0000",
+                "Copied account 41a700be",
+                Some(ProviderAccountLabelSource::AutomaticAlias),
+                None,
+                Some("macbook"),
+                None,
+            ),
+            mk_profile(
+                "antigravity",
+                "copy-99aabbcc0000",
+                "Linked account 99aabbcc",
+                None,
+                Some("carol@example.test"),
+                Some("macbook"),
+                None,
+            ),
+            mk_profile(
+                "claude",
+                "copy-112233440000",
+                "Claude copy",
+                Some(ProviderAccountLabelSource::AutomaticAlias),
+                None,
+                Some("macbook"),
+                None,
+            ),
+            mk_profile(
+                "codex",
+                "copy-556677880000",
+                "alice (macbook)",
+                Some(ProviderAccountLabelSource::AutomaticIdentity),
+                Some("alice@one.example"),
+                Some("macbook"),
+                Some("alice"),
+            ),
+            mk_profile(
+                "codex",
+                "codex-auto-legacy",
+                "codex-1",
+                Some(ProviderAccountLabelSource::AutomaticAlias),
+                None,
+                None,
+                None,
+            ),
+            mk_profile(
+                "claude",
+                "explicit-chosen",
+                "Work (Primary)",
+                Some(ProviderAccountLabelSource::Explicit),
+                Some("boss@company.example"),
+                Some("Primary"),
+                Some("Work"),
+            ),
+        ],
+        ..RegistryDocument::default()
+    };
+    fs::write(&path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+    let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
+    assert_eq!(
+        registry
+            .get("owner-a", "antigravity", "copy-41a700be0000")
+            .unwrap()
+            .label,
+        "antigravity1"
+    );
+    assert_eq!(
+        registry
+            .get("owner-a", "antigravity", "copy-99aabbcc0000")
+            .unwrap()
+            .label,
+        "carol"
+    );
+    assert_eq!(
+        registry
+            .get("owner-a", "claude", "copy-112233440000")
+            .unwrap()
+            .label,
+        "claude1"
+    );
+    assert_eq!(
+        registry
+            .get("owner-a", "codex", "copy-556677880000")
+            .unwrap()
+            .label,
+        "alice"
+    );
+    assert_eq!(
+        registry
+            .get("owner-a", "codex", "codex-auto-legacy")
+            .unwrap()
+            .label,
+        "chatgpt1"
+    );
+    assert_eq!(
+        registry
+            .get("owner-a", "claude", "explicit-chosen")
+            .unwrap()
+            .label,
+        "Work (Primary)",
+        "person-chosen explicit name must remain untouched on migration"
+    );
+}
+
+#[test]
+fn row3288_offline_machine_two_renames_out_of_order_and_clock_skew_converge() {
+    let root = crate::test_support::TestTempDir::new("row3288-offline-renames");
+    let path_a = root.join("machine-a.json");
+    let path_b = root.join("machine-b.json");
+    let path_c = root.join("machine-c.json");
+
+    let reg_a = ProviderAccountProfileRegistry::open(&path_a).unwrap();
+    let reg_b = ProviderAccountProfileRegistry::open(&path_b).unwrap();
+    let reg_c = ProviderAccountProfileRegistry::open(&path_c).unwrap();
+
+    // Seed the same real account across three machines via shared provider_account_id & email.
+    let acct_a = reg_a.create_managed("owner-a", "claude", "").unwrap();
+    reg_a
+        .update_observation(
+            "owner-a",
+            "claude",
+            &acct_a.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@one.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Machine B has the SAME account with a person-chosen explicit name ("Laptop Alice"),
+    // PLUS two distinct accounts that MUST NEVER be touched:
+    // 1. Same email local-part at a different domain (`alice@two.example`)
+    // 2. Different account that happens to have the same label ("Work")
+    let acct_b_same = reg_b
+        .create_managed("owner-a", "claude", "Laptop Alice")
+        .unwrap();
+    let acct_b_diff_domain = reg_b.create_managed("owner-a", "claude", "").unwrap();
+    let acct_b_same_label = reg_b
+        .create_managed("owner-a", "claude", "SharedName")
+        .unwrap();
+    reg_b
+        .update_observation(
+            "owner-a",
+            "claude",
+            &acct_b_same.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@one.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    reg_b
+        .update_observation(
+            "owner-a",
+            "claude",
+            &acct_b_diff_domain.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@two.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    reg_b
+        .update_observation(
+            "owner-a",
+            "claude",
+            &acct_b_same_label.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("other@three.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Machine C also holds the same account.
+    let acct_c_same = reg_c.create_managed("owner-a", "claude", "").unwrap();
+    reg_c
+        .update_observation(
+            "owner-a",
+            "claude",
+            &acct_c_same.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@one.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Machine A performs TWO renames while Machine B is offline.
+    let (renamed1, pending1) = reg_a
+        .rename_with_everywhere(
+            "owner-a",
+            "claude",
+            &acct_a.profile_id,
+            "RenameOne",
+            true,
+            "kernel-a",
+            10_000,
+        )
+        .unwrap();
+    assert_eq!(renamed1.label, "RenameOne");
+    let pending1 = pending1.expect("everywhere rename must queue a pending rename");
+
+    let (renamed2, pending2) = reg_a
+        .rename_with_everywhere(
+            "owner-a",
+            "claude",
+            &acct_a.profile_id,
+            "RenameTwo",
+            true,
+            "kernel-a",
+            10_000, // Same millisecond wall clock: HLC counter must still advance strictly!
+        )
+        .unwrap();
+    assert_eq!(renamed2.label, "RenameTwo");
+    let pending2 = pending2.expect("second everywhere rename must queue a pending rename");
+    assert!(
+        pending2.stamp > pending1.stamp,
+        "later rename must have strictly greater HLC stamp even in same millisecond"
+    );
+
+    // Persisted open rename supersedes the older one and survives a restart of Machine A.
+    drop(reg_a);
+    let reg_a = ProviderAccountProfileRegistry::open(&path_a).unwrap();
+    let persisted = reg_a.pending_account_renames().unwrap();
+    assert_eq!(
+        persisted.len(),
+        1,
+        "second rename must supersede first in pending queue"
+    );
+    assert_eq!(persisted[0].label, "RenameTwo");
+
+    // Machine B comes back online and receives RenameTwo FIRST, then RenameOne OUT OF ORDER.
+    let out2 = reg_b
+        .apply_remote_rename(
+            "owner-a",
+            "kernel-b",
+            &pending2.identity,
+            &pending2.label,
+            pending2.stamp.clone(),
+        )
+        .unwrap();
+    assert_eq!(out2, RemoteAccountRenameOutcome::Applied);
+    assert_eq!(
+        reg_b
+            .get("owner-a", "claude", &acct_b_same.profile_id)
+            .unwrap()
+            .label,
+        "RenameTwo",
+        "everywhere must replace a locally chosen Explicit name for the SAME account"
+    );
+    assert_eq!(
+        reg_b
+            .get("owner-a", "claude", &acct_b_diff_domain.profile_id)
+            .unwrap()
+            .label,
+        "alice@two.example",
+        "different domain with same email local-part must NEVER be touched"
+    );
+    assert_eq!(
+        reg_b
+            .get("owner-a", "claude", &acct_b_same_label.profile_id)
+            .unwrap()
+            .label,
+        "SharedName",
+        "unrelated account must NEVER be touched"
+    );
+
+    // Out-of-order earlier RenameOne arrives late at B: must be ignored (`Superseded`).
+    let out1 = reg_b
+        .apply_remote_rename(
+            "owner-a",
+            "kernel-b",
+            &pending1.identity,
+            &pending1.label,
+            pending1.stamp.clone(),
+        )
+        .unwrap();
+    assert_eq!(out1, RemoteAccountRenameOutcome::Superseded);
+    assert_eq!(
+        reg_b
+            .get("owner-a", "claude", &acct_b_same.profile_id)
+            .unwrap()
+            .label,
+        "RenameTwo",
+        "earlier rename arriving out of order must not overwrite later rename"
+    );
+
+    // Causal rename with clock skew: Machine B's wall clock is HOURS BEHIND Machine A (wall=1000 < 10_000),
+    // yet because B observed A's HLC stamp, B's subsequent rename MUST produce a strictly greater stamp
+    // and win on Machine A and Machine C!
+    let (_renamed_b, pending_b) = reg_b
+        .rename_with_everywhere(
+            "owner-a",
+            "claude",
+            &acct_b_same.profile_id,
+            "CausalFromSlowClockB",
+            true,
+            "kernel-b",
+            1_000, // Wall clock behind A's 10_000!
+        )
+        .unwrap();
+    let pending_b = pending_b.unwrap();
+    assert!(
+        pending_b.stamp > pending2.stamp,
+        "HLC must advance past observed peer stamp even when local wall clock is behind"
+    );
+    assert_eq!(
+        reg_a
+            .apply_remote_rename(
+                "owner-a",
+                "kernel-a",
+                &pending_b.identity,
+                &pending_b.label,
+                pending_b.stamp.clone(),
+            )
+            .unwrap(),
+        RemoteAccountRenameOutcome::Applied
+    );
+    assert_eq!(
+        reg_a
+            .get("owner-a", "claude", &acct_a.profile_id)
+            .unwrap()
+            .label,
+        "CausalFromSlowClockB"
+    );
+
+    // Concurrent renames made while apart (A and C partitioned) with identical wall clock:
+    // deterministic total order ensures BOTH A and C converge to the EXACT same winner
+    // regardless of message arrival order!
+    let (_, part_a) = reg_a
+        .rename_with_everywhere(
+            "owner-a",
+            "claude",
+            &acct_a.profile_id,
+            "ApartFromA",
+            true,
+            "kernel-a",
+            50_000,
+        )
+        .unwrap();
+    let part_a = part_a.unwrap();
+    let (_, part_c) = reg_c
+        .rename_with_everywhere(
+            "owner-a",
+            "claude",
+            &acct_c_same.profile_id,
+            "ApartFromC",
+            true,
+            "kernel-c",
+            50_000,
+        )
+        .unwrap();
+    let part_c = part_c.unwrap();
+
+    // Deliver A -> C and C -> A: both must converge to the higher stamp (`kernel-c > kernel-a`).
+    let _ = reg_c
+        .apply_remote_rename(
+            "owner-a",
+            "kernel-c",
+            &part_a.identity,
+            &part_a.label,
+            part_a.stamp.clone(),
+        )
+        .unwrap();
+    let _ = reg_a
+        .apply_remote_rename(
+            "owner-a",
+            "kernel-a",
+            &part_c.identity,
+            &part_c.label,
+            part_c.stamp.clone(),
+        )
+        .unwrap();
+    let winner_a = reg_a
+        .get("owner-a", "claude", &acct_a.profile_id)
+        .unwrap()
+        .label;
+    let winner_c = reg_c
+        .get("owner-a", "claude", &acct_c_same.profile_id)
+        .unwrap()
+        .label;
+    assert_eq!(
+        winner_a, winner_c,
+        "partitioned machines must converge to one identical winner"
+    );
+    assert_eq!(winner_a, "ApartFromC");
+
+    // Delivery tracking: recording an older/offline peer keeps the open rename visible on profile reads
+    // until every owner peer has acknowledged it.
+    reg_a
+        .record_pending_rename_delivery(
+            &part_a.stamp.op_id,
+            &[],
+            vec!["Old Laptop".to_string()],
+            false,
+        )
+        .unwrap();
+    // (Note: part_a was superseded on reg_a when part_c applied; test fresh pending visibility:)
+    let (_, fresh_pending) = reg_a
+        .rename_with_everywhere(
+            "owner-a",
+            "claude",
+            &acct_a.profile_id,
+            "FinalName",
+            true,
+            "kernel-a",
+            60_000,
+        )
+        .unwrap();
+    let fresh_pending = fresh_pending.unwrap();
+    reg_a
+        .record_pending_rename_delivery(
+            &fresh_pending.stamp.op_id,
+            &["kernel-b".to_string()],
+            vec!["Old Laptop".to_string()],
+            false,
+        )
+        .unwrap();
+    let listed = reg_a.list("owner-a", Some("claude")).unwrap();
+    assert_eq!(
+        listed[0].pending_rename_peers,
+        vec!["Old Laptop".to_string()]
+    );
+    reg_a
+        .record_pending_rename_delivery(
+            &fresh_pending.stamp.op_id,
+            &["kernel-c".to_string()],
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+    assert!(reg_a.pending_account_renames().unwrap().is_empty());
+    let listed_after = reg_a.list("owner-a", Some("claude")).unwrap();
+    assert!(listed_after[0].pending_rename_peers.is_empty());
+}

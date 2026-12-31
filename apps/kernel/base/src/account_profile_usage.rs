@@ -52,6 +52,9 @@ impl ProviderAccountProfileRegistry {
                             .to_lowercase()
                             .as_bytes(),
                     );
+                } else if let Some(lineage_id) = stored.lineage_id.as_deref() {
+                    identity.update(b"lineage-id\0");
+                    identity.update(lineage_id.as_bytes());
                 } else {
                     // OpenCode and API-key accounts need not expose a personal identity.
                     // Only the same native store on the same machine is known to be one account.
