@@ -248,7 +248,7 @@ const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 // A page busy with its own work answers one question per pause: this many sources are asked for at once, not one after another.
 const READS_AT_ONCE = 8;
-const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NEAR_PX = 800, AHEAD_PX = 2400, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 /** Row 1448: false for the packet a quiet page sends about once a second, which carries nothing. */
 export const packetChangesPage = packet => Boolean(packet.ops?.length) || Object.keys(packet).some(name => !['wire', 'sequence', 'ops'].includes(name));
@@ -2953,16 +2953,24 @@ export class Mirror2 {
       // The view is re-measured only after a root/container scroll, a packet or a page load:
       // an idle long poll does not walk the page's images twice a second.
       const margin = viewportOnly ? 0 : NEAR_PX;
+      const recent = this.recentInput(stream);
+      const dirY = stream.scrollDirY ?? 0;
+      const aheadBelow = viewportOnly || recent || dirY < 0 ? 0 : AHEAD_PX;
+      const aheadAbove = viewportOnly || recent || dirY >= 0 ? 0 : AHEAD_PX;
       const expiredPending = due.some(entry => entry.state === 'waiting' && entry.pendingUntil > 0 && Date.now() >= entry.pendingUntil);
-      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${expiredPending}`;
+      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${dirY}|${recent}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${expiredPending}`;
       if (stamp === stream[stampKey]) return [];
-      const view = await this.evaluate(world, `${world.ref}.nearImages(${margin})`);
+      const nearArgs = aheadBelow || aheadAbove ? `${margin},${aheadBelow},${aheadAbove}` : `${margin}`;
+      const view = await this.evaluate(world, `${world.ref}.nearImages(${nearArgs})`);
       const elements = new Set(view.all), sized = list => list.map(([key, width, height]) => [key, [width, height]]);
       // Before the rest of the page's images, only what the screen shows (an image in a frame that is itself off screen does not).
       near = new Map(sized(viewportOnly ? view.near.filter(([, , , area]) => area !== 0) : view.near));
       const order = [...near.keys()], hidden = viewportOnly ? [] : (view.hidden ?? []).filter(([key]) => !near.has(key));
-      // Fonts, then in the observer's order near images that show, CSS images, near images that paint nothing; jumbo fonts last.
-      const rank = new Map([...order, null, ...hidden.map(([key]) => key)].map((key, i) => [key, i]));
+      const hiddenSet = new Set(hidden.map(([key]) => key));
+      const ahead = viewportOnly ? [] : (view.ahead ?? []).filter(([key]) => !near.has(key) && !hiddenSet.has(key));
+      // Fonts, then in the observer's order near images that show, CSS images, near images that paint nothing,
+      // then already-loaded images further ahead in the scroll direction; jumbo fonts last.
+      const rank = new Map([...order, null, ...hidden.map(([key]) => key), ...ahead.map(([key]) => key)].map((key, i) => [key, i]));
       const rankOf = entry => entry.kind === 'font' ? (entry.jumbo ? rank.size : -1) : rank.get(entry.key) ?? (viewportOnly || elements.has(entry.key) ? Infinity : rank.get(null));
       due = due.filter(entry => rankOf(entry) < Infinity).sort((a, b) => rankOf(a) - rankOf(b));
       for (const [key, size] of sized(hidden)) near.set(key, size);
