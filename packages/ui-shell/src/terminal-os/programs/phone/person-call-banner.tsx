@@ -87,11 +87,10 @@ export const personCallBannerStyles = `
 .terminal-os .person-call-banner-collapse { display: inline-flex; align-items: center; gap: calc(var(--px) * 4); height: calc(var(--px) * 26); padding: 0 calc(var(--px) * 10); border: var(--rule); border-radius: calc(var(--density-radius) * 0.75); background: var(--paper); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); }
 @media (max-width: 700px) {
   .terminal-os .person-call-dock-layer > .person-call-banner { padding-inline: var(--density-gap); }
-  .terminal-os .person-call-banner-actions { width: 100%; min-width: 0; gap: calc(var(--px) * 4); }
+  .terminal-os .person-call-banner-actions { display: flex; flex-wrap: wrap; width: 100%; min-width: 0; gap: calc(var(--px) * 6); }
   .terminal-os .person-call-banner-actions > button,
-  .terminal-os .person-call-banner-actions > button.button-danger.button-danger { height: auto; min-height: var(--touch-target); min-width: var(--touch-target); padding: 0 calc(var(--px) * 6); gap: calc(var(--px) * 4); }
-  .terminal-os .person-call-banner-actions > .person-call-control[data-action="phone-hand-to-agent"] { flex: 1 1 auto; min-width: 0; overflow: hidden; }
-  .terminal-os .person-call-banner-actions > .person-call-control[data-action="phone-hand-to-agent"] > span { overflow: hidden; text-overflow: ellipsis; }
+  .terminal-os .person-call-banner-actions > button.button-danger.button-danger { flex: 1 0 auto; max-width: 100%; box-sizing: border-box; height: auto; min-height: var(--touch-target); min-width: var(--touch-target); padding: 0 calc(var(--density-pad-inline) + var(--px) * 2); gap: calc(var(--px) * 5); overflow: hidden; }
+  .terminal-os .person-call-banner-actions > button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .terminal-os .person-call-banner-collapse { height: auto; min-height: var(--touch-target); }
 }
 `

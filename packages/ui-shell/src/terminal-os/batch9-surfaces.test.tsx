@@ -136,7 +136,7 @@ test("Batch 9 #63: SimUnlockSheet gives phone SIM PIN input and visibility toggl
   )
 })
 
-test("Batch 9 #62/#63 real browser (390px & 360px, light & dark): call banner >= 44px on one line with number or long name, all red & main buttons >= 44px on phone (28px wide), SIM PIN controls >= 44px", async t => {
+test("Batch 9 #62/#63 real browser (390/360/320px, light & dark, English/Muted/German/Finnish): call banner wraps cleanly with zero spill/overlap, accurate edge clicks, full readable labels >= 44px, red/main buttons >= 44px, SIM PIN >= 44px", async t => {
   const chromePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium"]
     .find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)))
   if (!chromePath) {
@@ -173,9 +173,14 @@ test("Batch 9 #62/#63 real browser (390px & 360px, light & dark): call banner >=
     call_id: "c-4989-long",
     contact_name: "Alexandria Montgomery-Fitzwilliam",
   } as unknown as CallSnapshot
+  const mutedCall: CallSnapshot = {
+    ...initialCall,
+    call_id: "c-4989-muted",
+    muted: true,
+  } as unknown as CallSnapshot
   store.put(phoneStatusResource, kernel.id, undefined, {
     voice_capable: true,
-    open_calls: [initialCall, longNameCall],
+    open_calls: [initialCall, longNameCall, mutedCall],
     missed_count: 0,
     call_agent: { provider: "codex", model: "gpt-5", availability: { state: "ready" } },
   } as unknown as PhoneStatus)
@@ -195,6 +200,24 @@ test("Batch 9 #62/#63 real browser (390px & 360px, light & dark): call banner >=
   )
   const longNameBannerHtml = longNameRender.container.innerHTML
   longNameRender.unmount()
+
+  const mutedRender = render(
+    <DataProvider store={store}>
+      <CompactPersonCallBanner navigator={nav} kernel={kernel} callId="c-4989-muted" initialCall={mutedCall} nowMs={43_000} expanded={false} />
+    </DataProvider>,
+  )
+  const mutedBannerHtml = mutedRender.container.innerHTML
+  mutedRender.unmount()
+
+  const replaceLabels = (html: string, id: string, labels: readonly [string, string, string, string]) =>
+    html
+      .replace(`data-person-call-banner="c-4989"`, `data-person-call-banner="${id}"`)
+      .replace(">Mute<", `>${labels[0]}<`)
+      .replace(">Speaker<", `>${labels[1]}<`)
+      .replace(">Let agent take over<", `>${labels[2]}<`)
+      .replace(">Hang up<", `>${labels[3]}<`)
+  const germanBannerHtml = replaceLabels(compactBannerHtml, "c-4989-de", ["Stummschalten", "Lautsprecher", "Agent übernehmen lassen", "Auflegen"])
+  const finnishBannerHtml = replaceLabels(compactBannerHtml, "c-4989-fi", ["Mykistä", "Kaiutin", "Anna agentin jatkaa", "Lopeta puhelu"])
 
   const expandedRender = render(
     <DataProvider store={store}>
@@ -223,27 +246,54 @@ test("Batch 9 #62/#63 real browser (390px & 360px, light & dark): call banner >=
   const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
   try {
     for (const [theme, look] of [["light", "original"], ["dark", "catppuccin-mocha"]] as const) {
-      for (const width of [390, 360] as const) {
-        const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme })
-        await page.setContent(`<!doctype html><html data-theme="${theme}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${allCss}</style></head><body style="margin:0"><div class="terminal-os" data-look="${look}" data-density="comfortable"><div class="shell variant-a" data-has-call-dock="true"><div class="person-call-dock-layer">${compactBannerHtml}${longNameBannerHtml}${expandedBannerHtml}</div><div style="position:fixed;bottom:16px;left:16px;display:flex;gap:8px;"><button type="button" class="button-danger" data-solid="true" data-standalone-danger="true">Delete</button><button type="button" class="button-danger button-compact" data-standalone-danger-compact="true">Remove</button><button type="button" class="button-inverted" data-standalone-primary="true">Save</button><button type="button" class="button-inverted button-compact" data-standalone-primary-compact="true">Apply</button></div></div></div></body></html>`)
+      for (const width of [390, 360, 320] as const) {
+        const page = await browser.newPage({ viewport: { width, height: 1600 }, isMobile: true, hasTouch: true, colorScheme: theme })
+        await page.setContent(`<!doctype html><html data-theme="${theme}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${allCss}</style></head><body style="margin:0"><div class="terminal-os" data-look="${look}" data-density="comfortable"><div class="shell variant-a" data-has-call-dock="true"><div class="person-call-dock-layer">${compactBannerHtml}${longNameBannerHtml}${mutedBannerHtml}${germanBannerHtml}${finnishBannerHtml}${expandedBannerHtml}</div><div style="position:fixed;bottom:16px;left:16px;display:flex;gap:8px;"><button type="button" class="button-danger" data-solid="true" data-standalone-danger="true">Delete</button><button type="button" class="button-danger button-compact" data-standalone-danger-compact="true">Remove</button><button type="button" class="button-inverted" data-standalone-primary="true">Save</button><button type="button" class="button-inverted button-compact" data-standalone-primary-compact="true">Apply</button></div></div></div></body></html>`)
         const banner = await page.evaluate(() => {
           const rect = (sel: string) => {
             const el = document.querySelector<HTMLElement>(sel)
             if (!el) return null
             const r = el.getBoundingClientRect()
-            return { left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), width: Math.round(r.width), height: Math.round(r.height) }
+            return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }
           }
-          const measureBanner = (id: string) => ({
-            mute: rect(`[data-person-call-banner="${id}"] [data-action="phone-mute"]`),
-            speaker: rect(`[data-person-call-banner="${id}"] [data-action="phone-speaker"]`),
-            handOver: rect(`[data-person-call-banner="${id}"] [data-action="phone-hand-to-agent"]`),
-            hangup: rect(`[data-person-call-banner="${id}"] [data-action="phone-hangup"]`),
-            head: rect(`[data-person-call-banner="${id}"] .person-call-banner-head`),
-          })
+          const measureBanner = (id: string) => {
+            const root = document.querySelector<HTMLElement>(`[data-person-call-banner="${id}"]`)!
+            const buttons = [...root.querySelectorAll<HTMLButtonElement>(".person-call-banner-actions > button")].map(btn => {
+              const r = btn.getBoundingClientRect()
+              const span = btn.querySelector<HTMLElement>("span")
+              const sr = span ? { scrollWidth: span.scrollWidth, clientWidth: span.clientWidth, text: span.textContent ?? "" } : null
+              const y = r.top + r.height / 2
+              const hitAt = (x: number) => document.elementFromPoint(x, y)?.closest("button")?.getAttribute("data-action") ?? null
+              return {
+                action: btn.getAttribute("data-action") ?? "",
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+                width: r.width,
+                height: r.height,
+                scrollWidth: btn.scrollWidth,
+                clientWidth: btn.clientWidth,
+                span: sr,
+                hitLeft: hitAt(r.left + 2),
+                hitCenter: hitAt(r.left + r.width / 2),
+                hitRight: hitAt(r.right - 2),
+              }
+            })
+            return {
+              buttons,
+              head: rect(`[data-person-call-banner="${id}"] .person-call-banner-head`),
+            }
+          }
           return {
             scrollWidth: document.documentElement.scrollWidth,
-            num: measureBanner("c-4989"),
-            longName: measureBanner("c-4989-long"),
+            variants: [
+              ["number", measureBanner("c-4989")],
+              ["longName", measureBanner("c-4989-long")],
+              ["muted", measureBanner("c-4989-muted")],
+              ["german", measureBanner("c-4989-de")],
+              ["finnish", measureBanner("c-4989-fi")],
+            ] as const,
             collapse: rect('[data-call-banner-mode="expanded"] [data-action="collapse-call-banner"]'),
             standaloneDanger: rect('[data-standalone-danger="true"]'),
             standaloneDangerCompact: rect('[data-standalone-danger-compact="true"]'),
@@ -252,16 +302,28 @@ test("Batch 9 #62/#63 real browser (390px & 360px, light & dark): call banner >=
           }
         })
         assert.ok(banner.scrollWidth <= width, `${theme}@${width}: no horizontal overflow (scrollWidth=${banner.scrollWidth})`)
-        for (const [kind, b] of [["number", banner.num], ["longName", banner.longName]] as const) {
-          assert.ok(b.mute && b.mute.height >= 44, `${theme}@${width} ${kind}: Mute >= 44px (got ${b.mute?.height})`)
-          assert.ok(b.speaker && b.speaker.height >= 44, `${theme}@${width} ${kind}: Speaker >= 44px (got ${b.speaker?.height})`)
-          assert.ok(b.handOver && b.handOver.height >= 44, `${theme}@${width} ${kind}: Let agent take over >= 44px (got ${b.handOver?.height})`)
-          assert.ok(b.hangup && b.hangup.height >= 44, `${theme}@${width} ${kind}: red Hang up >= 44px (got ${b.hangup?.height})`)
-          for (const [name, box] of [["speaker", b.speaker], ["handOver", b.handOver], ["hangup", b.hangup]] as const) {
-            assert.ok(Math.abs(box.top - b.mute.top) <= 2, `${theme}@${width} ${kind}: ${name} top (${box.top}) aligns on one line with Mute (${b.mute.top})`)
+        for (const [kind, b] of banner.variants) {
+          assert.equal(b.buttons.length, 4, `${theme}@${width} ${kind}: 4 call actions rendered`)
+          assert.ok(b.head && b.head.right <= width, `${theme}@${width} ${kind}: caller head fits inside ${width}px viewport`)
+          for (const btn of b.buttons) {
+            assert.ok(btn.height >= 44 && btn.width >= 44, `${theme}@${width} ${kind} ${btn.action}: >=44x44px (got ${Math.round(btn.width)}x${Math.round(btn.height)})`)
+            assert.ok(btn.left >= 0 && btn.right <= width + 0.5, `${theme}@${width} ${kind} ${btn.action}: fits inside viewport [${btn.left}..${btn.right}]`)
+            assert.ok(btn.scrollWidth <= btn.clientWidth + 1, `${theme}@${width} ${kind} ${btn.action}: label must not spill outside border (scrollW=${btn.scrollWidth} clientW=${btn.clientWidth})`)
+            if (btn.span) {
+              assert.ok(btn.span.scrollWidth <= btn.span.clientWidth + 1, `${theme}@${width} ${kind} ${btn.action}: full label "${btn.span.text}" stays readable without cut-off (scrollW=${btn.span.scrollWidth} clientW=${btn.span.clientWidth})`)
+            }
+            assert.equal(btn.hitLeft, btn.action, `${theme}@${width} ${kind} ${btn.action}: left edge click hits own button`)
+            assert.equal(btn.hitCenter, btn.action, `${theme}@${width} ${kind} ${btn.action}: center click hits own button`)
+            assert.equal(btn.hitRight, btn.action, `${theme}@${width} ${kind} ${btn.action}: right edge click hits own button (got ${btn.hitRight})`)
           }
-          assert.ok(b.hangup.right <= width, `${theme}@${width} ${kind}: Hang up fits inside ${width}px viewport (right=${b.hangup.right})`)
-          assert.ok(b.head && b.head.right <= width, `${theme}@${width} ${kind}: caller head fits inside ${width}px viewport (right=${b.head?.right})`)
+          // Pairwise non-overlap between every pair of buttons.
+          for (let i = 0; i < b.buttons.length; i++) {
+            for (let j = i + 1; j < b.buttons.length; j++) {
+              const a = b.buttons[i]!, c = b.buttons[j]!
+              const separated = a.right <= c.left + 0.5 || c.right <= a.left + 0.5 || a.bottom <= c.top + 0.5 || c.bottom <= a.top + 0.5
+              assert.ok(separated, `${theme}@${width} ${kind}: ${a.action} and ${c.action} must never overlap`)
+            }
+          }
         }
         assert.ok(banner.collapse && banner.collapse.height >= 44, `${theme}@${width}: Collapse >= 44px (got ${banner.collapse?.height})`)
         assert.ok(banner.standaloneDanger && banner.standaloneDanger.height >= 44, `${theme}@${width}: red .button-danger >= 44px on phone (got ${banner.standaloneDanger?.height})`)
