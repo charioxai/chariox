@@ -1615,6 +1615,39 @@ impl DurableKernelStateStore {
         Ok(events)
     }
 
+    pub fn load_resilient_events_by_kind(
+        &self,
+        kind: &str,
+    ) -> Result<Vec<ResilientReplayEvent>, DaemonError> {
+        let connection = self.lock_connection("durable_state.load_events_by_kind")?;
+        let mut statement = connection
+            .prepare(
+                "SELECT sequence, event_id, kind, subject_id, timestamp_ms, payload_json
+                 FROM durable_state_events
+                 WHERE kind = ?1
+                 ORDER BY sequence ASC",
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_events_by_kind",
+                message: error.to_string(),
+            })?;
+        let mut rows =
+            statement
+                .query(params![kind])
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "durable_state.load_events_by_kind",
+                    message: error.to_string(),
+                })?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next().map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.load_events_by_kind",
+            message: error.to_string(),
+        })? {
+            events.push(decode_resilient_replay_event(row));
+        }
+        Ok(events)
+    }
+
     pub fn load_subject_events(
         &self,
         subject_id: &str,

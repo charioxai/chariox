@@ -374,16 +374,18 @@ impl DaemonApp {
         let durable_state = DurableKernelStateStore::open_kernel_owned(&config)?;
         crate::agent_temp::clear_after_restart();
         let worker_prompt_receipts =
-            crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore::restore(
+            crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore::restore_resilient(
                 durable_state.clone(),
             )?;
         let worker_steer_receipts =
-            crate::durable_state::worker_steer_receipts::WorkerSteerReceiptStore::restore(
+            crate::durable_state::worker_steer_receipts::WorkerSteerReceiptStore::restore_resilient(
                 durable_state.clone(),
             )?;
         let managed_context_root = config.private_runtime_state_root();
-        let agent_moves =
-            crate::agent_move::AgentMoveStore::open(managed_context_root.join("agent-moves"))?;
+        let agent_moves = crate::agent_move::AgentMoveStore::open_resilient(
+            managed_context_root.join("agent-moves"),
+            durable_state.startup_set_aside(),
+        )?;
         // The same parent the transfer bridge publishes development copies under.
         if let Some(state_root) = config.durable_state_path().parent() {
             crate::managed_context::development::register_transfer_workspaces_parent(
@@ -524,7 +526,7 @@ impl DaemonApp {
             worker_prompt_receipts,
             worker_steer_receipts,
             agent_moves,
-            room_setup: crate::session::RoomSetupStore::durable(
+            room_setup: crate::session::RoomSetupStore::durable_resilient(
                 durable_state.clone(),
                 &config.daemon_id,
             )?,

@@ -229,16 +229,47 @@ impl DurableKernelStateStore {
     pub fn pending_remote_prompt_settlements(
         &self,
     ) -> Result<Vec<RemotePromptSettlement>, DaemonError> {
+        self.pending_remote_prompt_settlements_with_mode(false)
+    }
+
+    pub fn pending_remote_prompt_settlements_resilient(
+        &self,
+    ) -> Result<Vec<RemotePromptSettlement>, DaemonError> {
+        self.pending_remote_prompt_settlements_with_mode(true)
+    }
+
+    fn pending_remote_prompt_settlements_with_mode(
+        &self,
+        resilient: bool,
+    ) -> Result<Vec<RemotePromptSettlement>, DaemonError> {
         let connection = self.lock_connection("durable_state.remote_prompt_settlements")?;
         let mut statement = connection
-            .prepare("SELECT settlement_json FROM durable_remote_prompt_settlements")
+            .prepare("SELECT session_id, settlement_json FROM durable_remote_prompt_settlements")
             .map_err(storage_error)?;
         let rows = statement
             .query_map([], |row| {
-                RemotePromptSettlement::decode(&row.get::<_, String>(0)?)
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(storage_error)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(storage_error)
+        let mut restored = Vec::new();
+        for row in rows {
+            let (session_id, encoded) = row.map_err(storage_error)?;
+            match RemotePromptSettlement::decode(&encoded) {
+                Ok(settlement) => restored.push(settlement),
+                Err(_) if resilient => {
+                    self.startup_set_aside().record(
+                        "durable_remote_prompt_settlements",
+                        "remote_prompt_settlement",
+                        Some(&session_id),
+                        false,
+                        false,
+                        false,
+                    );
+                }
+                Err(error) => return Err(storage_error(error)),
+            }
+        }
+        Ok(restored)
     }
 
     /// Every effect of the ending happened: the record goes.

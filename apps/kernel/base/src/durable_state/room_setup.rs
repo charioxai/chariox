@@ -56,6 +56,21 @@ impl DurableKernelStateStore {
     }
 
     pub fn load_room_setups(&self, owner_id: &str) -> Result<Vec<StoredRoomSetup>, DaemonError> {
+        self.load_room_setups_with_mode(owner_id, false)
+    }
+
+    pub fn load_room_setups_resilient(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<StoredRoomSetup>, DaemonError> {
+        self.load_room_setups_with_mode(owner_id, true)
+    }
+
+    fn load_room_setups_with_mode(
+        &self,
+        owner_id: &str,
+        resilient: bool,
+    ) -> Result<Vec<StoredRoomSetup>, DaemonError> {
         let connection = self.lock_connection("room_setup.restore")?;
         let mut statement = connection.prepare(
             "SELECT setup.session_id, setup.agent_id, setup.state_json, failure.session_id IS NOT NULL
@@ -73,16 +88,30 @@ impl DurableKernelStateStore {
                 ))
             })
             .map_err(|_| state_error())?;
-        rows.map(|row| {
+        let mut restored = Vec::new();
+        for row in rows {
             let (session_id, agent_id, state, storage_failed) = row.map_err(|_| state_error())?;
-            Ok(StoredRoomSetup {
-                session_id,
-                agent_id,
-                state: serde_json::from_str(&state).map_err(|_| state_error())?,
-                storage_failed,
-            })
-        })
-        .collect()
+            match serde_json::from_str(&state) {
+                Ok(state) => restored.push(StoredRoomSetup {
+                    session_id,
+                    agent_id,
+                    state,
+                    storage_failed,
+                }),
+                Err(_) if resilient => {
+                    self.startup_set_aside().record(
+                        "durable_room_setups",
+                        "room_setup",
+                        Some(&session_id),
+                        false,
+                        false,
+                        false,
+                    );
+                }
+                Err(_) => return Err(state_error()),
+            }
+        }
+        Ok(restored)
     }
 }
 

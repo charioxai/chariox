@@ -35,25 +35,51 @@ impl DurableKernelStateStore {
         &self,
         owner_id: &str,
     ) -> Result<Vec<RoomEnvironment>, DaemonError> {
+        self.load_room_environments_with_mode(owner_id, false)
+    }
+
+    pub fn load_room_environments_resilient(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<RoomEnvironment>, DaemonError> {
+        self.load_room_environments_with_mode(owner_id, true)
+    }
+
+    fn load_room_environments_with_mode(
+        &self,
+        owner_id: &str,
+        resilient: bool,
+    ) -> Result<Vec<RoomEnvironment>, DaemonError> {
         let connection = self.lock_connection("environment.restore")?;
-        let mut statement = connection.prepare(
-            "SELECT session_id, payload_json FROM durable_room_environments WHERE owner_id = ?1"
-        ).map_err(|_| state_error())?;
+        let mut statement = connection
+            .prepare("SELECT session_id, payload_json FROM durable_room_environments WHERE owner_id = ?1")
+            .map_err(|_| state_error())?;
         let rows = statement
             .query_map(params![owner_id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|_| state_error())?;
-        rows.map(|row| {
+        let mut restored = Vec::new();
+        for row in rows {
             let (session_id, payload) = row.map_err(|_| state_error())?;
-            let environment: RoomEnvironment =
-                serde_json::from_str(&payload).map_err(|_| state_error())?;
-            if environment.snapshot().session_id != session_id {
-                return Err(state_error());
+            match serde_json::from_str::<RoomEnvironment>(&payload) {
+                Ok(environment) if environment.snapshot().session_id == session_id => {
+                    restored.push(environment);
+                }
+                _ if resilient => {
+                    self.startup_set_aside().record(
+                        "durable_room_environments",
+                        "room_environment",
+                        Some(&session_id),
+                        false,
+                        false,
+                        true,
+                    );
+                }
+                _ => return Err(state_error()),
             }
-            Ok(environment)
-        })
-        .collect()
+        }
+        Ok(restored)
     }
 }
 

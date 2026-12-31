@@ -165,6 +165,11 @@ impl DurableKernelStateStore {
             super::workflow_invocation_provenance::PeerWorkflowStartRecord,
         )>,
     ) -> Result<u64, DaemonError> {
+        if self.is_room_set_aside(session.id()) {
+            // Row 3248: never overwrite or prune normalized workflow tables for a Room
+            // whose stored startup records were set aside.
+            return self.latest_event_sequence();
+        }
         let timestamp_ms = unix_epoch_ms();
         let event_id = format!("state_evt_{timestamp_ms}_{}", super::rand_suffix());
         let payload_json =
@@ -325,6 +330,21 @@ impl DurableKernelStateStore {
         &self,
         owner_id: &str,
     ) -> Result<Vec<(String, WorkflowRun)>, DaemonError> {
+        self.load_active_workflow_runs_with_mode(owner_id, false)
+    }
+
+    pub fn load_active_workflow_runs_resilient(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<(String, WorkflowRun)>, DaemonError> {
+        self.load_active_workflow_runs_with_mode(owner_id, true)
+    }
+
+    fn load_active_workflow_runs_with_mode(
+        &self,
+        owner_id: &str,
+        resilient: bool,
+    ) -> Result<Vec<(String, WorkflowRun)>, DaemonError> {
         let connection = self.lock_connection("durable_state.load_active_workflow_runs")?;
         let mut statement = connection
             .prepare(
@@ -338,7 +358,7 @@ impl DurableKernelStateStore {
                      FROM durable_workflow_runs
                      WHERE owner_id = ?1
                        AND status = 'Failed'
-                       AND json_extract(payload_json, '$.attention') = 1
+                       AND (NOT json_valid(payload_json) OR json_extract(payload_json, '$.attention') = 1)
                  )
                  ORDER BY session_id ASC, created_at_ms ASC, run_id ASC",
             )
@@ -348,12 +368,49 @@ impl DurableKernelStateStore {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|error| storage_error("query active workflow runs", error))?;
-        decode_workflow_run_rows(rows, "read active workflow runs")
+        if resilient {
+            let mut workflow_runs = Vec::new();
+            for row in rows {
+                let (session_id, payload_json) =
+                    row.map_err(|error| storage_error("read active workflow runs", error))?;
+                match decode_workflow_run(&payload_json) {
+                    Ok(run) => workflow_runs.push((session_id, run)),
+                    Err(_) => {
+                        self.startup_set_aside().record(
+                            "durable_workflow_runs",
+                            "workflow_run",
+                            Some(&session_id),
+                            false,
+                            false,
+                            false,
+                        );
+                    }
+                }
+            }
+            Ok(workflow_runs)
+        } else {
+            decode_workflow_run_rows(rows, "read active workflow runs")
+        }
     }
 
     pub fn load_workflow_hot_states(
         &self,
         owner_id: &str,
+    ) -> Result<Vec<(String, DurableWorkflowHotState)>, DaemonError> {
+        self.load_workflow_hot_states_with_mode(owner_id, false)
+    }
+
+    pub fn load_workflow_hot_states_resilient(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<(String, DurableWorkflowHotState)>, DaemonError> {
+        self.load_workflow_hot_states_with_mode(owner_id, true)
+    }
+
+    fn load_workflow_hot_states_with_mode(
+        &self,
+        owner_id: &str,
+        resilient: bool,
     ) -> Result<Vec<(String, DurableWorkflowHotState)>, DaemonError> {
         let connection = self.lock_connection("durable_state.load_workflow_hot_states")?;
         let mut statement = connection
@@ -378,8 +435,36 @@ impl DurableKernelStateStore {
         for row in rows {
             let (session_id, entity_kind, entity_id, payload_json) =
                 row.map_err(|error| storage_error("read workflow hot state", error))?;
-            let state = states.entry(session_id).or_default();
-            decode_workflow_hot_entity(state, &entity_kind, &entity_id, &payload_json)?;
+            if resilient && !is_known_workflow_hot_entity_kind(&entity_kind) {
+                self.startup_set_aside().record(
+                    "durable_workflow_hot_entities",
+                    &entity_kind,
+                    Some(&session_id),
+                    true,
+                    false,
+                    false,
+                );
+                continue;
+            }
+            let state = states.entry(session_id.clone()).or_default();
+            if let Err(error) =
+                decode_workflow_hot_entity(state, &entity_kind, &entity_id, &payload_json)
+            {
+                if resilient {
+                    let missed_access =
+                        matches!(entity_kind.as_str(), "publication" | "publication_snapshot");
+                    self.startup_set_aside().record(
+                        "durable_workflow_hot_entities",
+                        &entity_kind,
+                        Some(&session_id),
+                        false,
+                        false,
+                        missed_access,
+                    );
+                } else {
+                    return Err(error);
+                }
+            }
         }
         Ok(states.into_iter().collect())
     }
@@ -388,6 +473,23 @@ impl DurableKernelStateStore {
         &self,
         owner_id: &str,
         now_ms: u64,
+    ) -> Result<Vec<(String, WorkflowEventDeliveryReceipt)>, DaemonError> {
+        self.load_active_delivery_receipts_with_mode(owner_id, now_ms, false)
+    }
+
+    pub fn load_active_delivery_receipts_resilient(
+        &self,
+        owner_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<(String, WorkflowEventDeliveryReceipt)>, DaemonError> {
+        self.load_active_delivery_receipts_with_mode(owner_id, now_ms, true)
+    }
+
+    fn load_active_delivery_receipts_with_mode(
+        &self,
+        owner_id: &str,
+        now_ms: u64,
+        resilient: bool,
     ) -> Result<Vec<(String, WorkflowEventDeliveryReceipt)>, DaemonError> {
         let connection = self.lock_connection("durable_state.load_active_delivery_receipts")?;
         let mut statement = connection
@@ -407,13 +509,25 @@ impl DurableKernelStateStore {
         for row in rows {
             let (session_id, payload_json) =
                 row.map_err(|error| storage_error("read delivery receipt", error))?;
-            let receipt = serde_json::from_str(&payload_json).map_err(|error| {
-                DaemonError::LocalTransport {
-                    operation: "durable_state.decode_delivery_receipt",
-                    message: error.to_string(),
+            match serde_json::from_str(&payload_json) {
+                Ok(receipt) => receipts.push((session_id, receipt)),
+                Err(_) if resilient => {
+                    self.startup_set_aside().record(
+                        "durable_event_delivery_receipts",
+                        "delivery_receipt",
+                        Some(&session_id),
+                        false,
+                        false,
+                        false,
+                    );
                 }
-            })?;
-            receipts.push((session_id, receipt));
+                Err(error) => {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "durable_state.decode_delivery_receipt",
+                        message: error.to_string(),
+                    });
+                }
+            }
         }
         Ok(receipts)
     }
@@ -1123,6 +1237,22 @@ fn encode_workflow_hot_entity(
             }
         })?,
     })
+}
+
+fn is_known_workflow_hot_entity_kind(entity_kind: &str) -> bool {
+    matches!(
+        entity_kind,
+        "state_marker"
+            | "workflow"
+            | "queue"
+            | "queued_prompt"
+            | "runtime_instance"
+            | "schedule"
+            | "console"
+            | "publication"
+            | "publication_snapshot"
+            | "event_binding"
+    )
 }
 
 fn decode_workflow_hot_entity(

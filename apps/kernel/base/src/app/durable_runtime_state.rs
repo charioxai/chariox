@@ -270,6 +270,13 @@ impl DaemonApp {
             if !self.sessions.has_session(&room_id) {
                 continue;
             }
+            if info.missed_access_change || info.missed_closure {
+                if let Ok(mut session) = self.sessions.get_session(&room_id) {
+                    session.close_extra_access_for_set_aside_record();
+                    let session = self.sessions.restore_session(session);
+                    self.update_session_projection(session);
+                }
+            }
             let Some(sentence) = info.plain_notice() else {
                 continue;
             };
@@ -391,14 +398,14 @@ impl DaemonApp {
 
         let mut hot_state_by_session = self
             .durable_state
-            .load_workflow_hot_states(&self.config.daemon_id)?
+            .load_workflow_hot_states_resilient(&self.config.daemon_id)?
             .into_iter()
             .collect::<BTreeMap<_, _>>();
 
         let mut active_runs_by_session = BTreeMap::<String, Vec<_>>::new();
         for (session_id, workflow_run) in self
             .durable_state
-            .load_active_workflow_runs(&self.config.daemon_id)?
+            .load_active_workflow_runs_resilient(&self.config.daemon_id)?
         {
             active_runs_by_session
                 .entry(session_id)
@@ -406,7 +413,7 @@ impl DaemonApp {
                 .push(workflow_run);
         }
         let mut receipts_by_session = BTreeMap::<String, Vec<_>>::new();
-        for (session_id, receipt) in self.durable_state.load_active_delivery_receipts(
+        for (session_id, receipt) in self.durable_state.load_active_delivery_receipts_resilient(
             &self.config.daemon_id,
             crate::session::unix_epoch_ms(),
         )? {
@@ -850,7 +857,7 @@ impl DaemonApp {
         let mut reconciled_runtime_state = false;
         let settling_runs = self
             .durable_state
-            .pending_remote_prompt_settlements()?
+            .pending_remote_prompt_settlements_resilient()?
             .into_iter()
             .filter_map(|settlement| {
                 Some((

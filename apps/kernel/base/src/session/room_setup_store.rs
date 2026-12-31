@@ -41,12 +41,32 @@ impl RoomSetupStore {
         store: crate::durable_state::DurableKernelStateStore,
         owner: &str,
     ) -> Result<Self, DaemonError> {
+        Self::durable_with_mode(store, owner, false)
+    }
+
+    pub fn durable_resilient(
+        store: crate::durable_state::DurableKernelStateStore,
+        owner: &str,
+    ) -> Result<Self, DaemonError> {
+        Self::durable_with_mode(store, owner, true)
+    }
+
+    fn durable_with_mode(
+        store: crate::durable_state::DurableKernelStateStore,
+        owner: &str,
+        resilient: bool,
+    ) -> Result<Self, DaemonError> {
         let restored = Self {
             rooms: Default::default(),
             durable: Some((store.clone(), owner.into())),
         };
         let mut rooms = restored.rooms();
-        for saved in store.load_room_setups(owner)? {
+        let saved_rows = if resilient {
+            store.load_room_setups_resilient(owner)?
+        } else {
+            store.load_room_setups(owner)?
+        };
+        for saved in saved_rows {
             let session_id = saved.session_id;
             let mut setup = RoomSetup {
                 agent_id: saved.agent_id,

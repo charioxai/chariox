@@ -11,14 +11,16 @@ impl SessionService {
         let Some(state) = self.durable_state.as_ref() else {
             return Ok(());
         };
-        for mut environment in state.load_room_environments(&self.host_daemon_id)? {
+        for mut environment in state.load_room_environments_resilient(&self.host_daemon_id)? {
             let session_id = environment.snapshot().session_id;
             // Session deletion/replay and kernel ownership are authoritative over retained records.
             if !self.has_session(&session_id) {
                 continue;
             }
             environment.reconcile_after_kernel_restart();
-            state.save_room_environment(&self.host_daemon_id, &environment)?;
+            if !state.is_room_set_aside(&session_id) {
+                state.save_room_environment(&self.host_daemon_id, &environment)?;
+            }
             self.room_environments.restore(environment);
         }
         Ok(())

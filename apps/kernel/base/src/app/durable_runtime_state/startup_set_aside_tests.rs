@@ -1773,3 +1773,335 @@ fn full_agent_restriction_preserves_override_on_rename_but_respects_explicit_lev
         "untouched parent_limit_waived must be preserved on disk until repaired"
     );
 }
+
+#[test]
+fn damaged_workflow_tables_and_unknown_workflow_entity_kind_keep_machine_starting_and_disk_untouched(
+) {
+    let config = DaemonConfig::for_tests();
+    let (room_a, room_b) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (a, _) = svc
+            .create_session(CreateSessionRequest::new("wf-alpha", "wf-alpha"))
+            .unwrap();
+        let (b, _) = svc
+            .create_session(CreateSessionRequest::new("wf-beta", "wf-beta"))
+            .unwrap();
+        (a.id().to_string(), b.id().to_string())
+    };
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    conn.execute(
+        "INSERT INTO durable_workflow_hot_entities
+            (owner_id, session_id, entity_kind, entity_id, updated_at_ms, payload_json)
+         VALUES (?1, ?2, 'workflow', 'wf-bad-1', 1000, '{corrupt-workflow')",
+        rusqlite::params![&config.daemon_id, &room_a],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO durable_workflow_hot_entities
+            (owner_id, session_id, entity_kind, entity_id, updated_at_ms, payload_json)
+         VALUES (?1, ?2, 'future_trigger', 'trig-1', 1000, '{\"v\":99}')",
+        rusqlite::params![&config.daemon_id, &room_b],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO durable_workflow_runs
+            (owner_id, session_id, run_id, workflow_id, status, created_at_ms, completed_at_ms, updated_at_ms, payload_json)
+         VALUES (?1, ?2, 'run-bad-running', 'wf-1', 'Running', 1000, NULL, 1000, '{\"corrupt\":\"run\"}')",
+        rusqlite::params![&config.daemon_id, &room_a],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO durable_workflow_runs
+            (owner_id, session_id, run_id, workflow_id, status, created_at_ms, completed_at_ms, updated_at_ms, payload_json)
+         VALUES (?1, ?2, 'run-bad-failed', 'wf-1', 'Failed', 1001, 1002, 1002, '{\"attention\":1,\"corrupt\":\"failed-run\"}')",
+        rusqlite::params![&config.daemon_id, &room_a],
+    )
+    .unwrap();
+    let future_expiry = crate::session::unix_epoch_ms() + 600_000;
+    conn.execute(
+        "INSERT INTO durable_event_delivery_receipts
+            (owner_id, session_id, delivery_id, binding_id, expires_at_ms, payload_json)
+         VALUES (?1, ?2, 'deliv-bad-1', 'bind-1', ?3, '{corrupt-receipt')",
+        rusqlite::params![&config.daemon_id, &room_a, future_expiry as i64],
+    )
+    .unwrap();
+    drop(conn);
+
+    let app = DaemonApp::bootstrap(config.clone())
+        .expect("startup must succeed despite corrupt workflow runtime rows");
+    assert!(app.sessions().has_session(&room_a));
+    assert!(app.sessions().has_session(&room_b));
+
+    let snap = app.durable_state_store().startup_set_aside().snapshot();
+    assert_eq!(snap.damaged_total, 4, "{snap:?}");
+    assert_eq!(snap.unknown_kind_total, 1, "{snap:?}");
+
+    // Room A gets one plain sentence; Room B (only unknown newer-version kind) gets no error notice.
+    let notices_a = room_notices(&app, &room_a);
+    assert_eq!(notices_a.len(), 1, "{notices_a:?}");
+    assert!(notices_a[0].contains("could not be read"));
+    assert!(
+        !notices_a[0].contains("durable_workflow"),
+        "no internal names: {:?}",
+        notices_a[0]
+    );
+    assert!(
+        room_notices(&app, &room_b).is_empty(),
+        "unknown newer-version workflow entity kind must never show an error notice"
+    );
+
+    // Writing a workflow runtime transition on affected Room A must NOT delete its corrupt rows.
+    let session_a = app.sessions().get_session(&room_a).unwrap();
+    app.durable_state_store()
+        .persist_workflow_runtime_transition(&session_a, "test_no_overwrite")
+        .unwrap();
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let hot_raw: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_hot_entities WHERE entity_id = 'wf-bad-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hot_raw, "{corrupt-workflow");
+    let run_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM durable_workflow_runs WHERE run_id IN ('run-bad-running', 'run-bad-failed')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(run_count, 2);
+    let receipt_raw: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_event_delivery_receipts WHERE delivery_id = 'deliv-bad-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipt_raw, "{corrupt-receipt");
+}
+
+#[test]
+fn damaged_room_setup_and_room_environment_fail_safe_and_leave_rows_on_disk() {
+    let config = DaemonConfig::for_tests();
+    let (room_a, room_b) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (a, _) = svc
+            .create_session(CreateSessionRequest::new("env-alpha", "env-alpha"))
+            .unwrap();
+        let mut shared = a.clone();
+        shared.add_member(
+            "guest-user",
+            Some(shared.owner_user_id().to_string()),
+            CollaborationLevel::Full,
+        );
+        shared.add_invite(SessionInvite::new(
+            "invite-env-1",
+            a.id(),
+            shared.owner_user_id(),
+            100,
+            None,
+            None,
+            CollaborationLevel::Full,
+        ));
+        store
+            .append_event(
+                "session.updated",
+                Some(a.id().to_string()),
+                json!({ "session": shared, "reason": "share_before_env_damage" }),
+            )
+            .unwrap();
+        let (b, _) = svc
+            .create_session(CreateSessionRequest::new("env-beta", "env-beta"))
+            .unwrap();
+        (a.id().to_string(), b.id().to_string())
+    };
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    conn.execute(
+        "INSERT INTO durable_room_setups (owner_id, session_id, agent_id, state_json)
+         VALUES (?1, ?2, 'agent-1', '{corrupt-setup')",
+        rusqlite::params![&config.daemon_id, &room_a],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO durable_room_environments (owner_id, session_id, payload_json)
+         VALUES (?1, ?2, '{corrupt-environment')",
+        rusqlite::params![&config.daemon_id, &room_a],
+    )
+    .unwrap();
+    drop(conn);
+
+    let app = DaemonApp::bootstrap(config.clone())
+        .expect("startup must succeed with corrupt room_setup and room_environment rows");
+    assert!(app.sessions().has_session(&room_a));
+    assert!(app.sessions().has_session(&room_b));
+
+    let restored_a = app.sessions().get_session(&room_a).unwrap();
+    assert!(
+        !restored_a.has_member("guest-user"),
+        "damaged room_environment must close extra access in memory"
+    );
+    assert!(restored_a.invites().is_empty());
+
+    let notices_a = room_notices(&app, &room_a);
+    assert_eq!(notices_a.len(), 1, "{notices_a:?}");
+    assert!(
+        notices_a[0].contains("access or sharing") && notices_a[0].contains("kept closed"),
+        "{:?}",
+        notices_a[0]
+    );
+    assert!(room_notices(&app, &room_b).is_empty());
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let setup_raw: String = conn
+        .query_row(
+            "SELECT state_json FROM durable_room_setups WHERE session_id = ?1",
+            [&room_a],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(setup_raw, "{corrupt-setup");
+    let env_raw: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_room_environments WHERE session_id = ?1",
+            [&room_a],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(env_raw, "{corrupt-environment");
+}
+
+#[test]
+fn damaged_remote_prompt_settlement_and_worker_receipts_keep_machine_starting() {
+    let config = DaemonConfig::for_tests();
+    let (room_a, room_b) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (a, _) = svc
+            .create_session(CreateSessionRequest::new("lease-alpha", "lease-alpha"))
+            .unwrap();
+        let (b, _) = svc
+            .create_session(CreateSessionRequest::new("lease-beta", "lease-beta"))
+            .unwrap();
+        (a.id().to_string(), b.id().to_string())
+    };
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    conn.execute(
+        "INSERT INTO durable_remote_prompt_settlements (session_id, prompt_id, settlement_json)
+         VALUES (?1, 'prompt-bad-1', '{corrupt-settlement')",
+        [&room_a],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO durable_state_events (event_id, kind, subject_id, timestamp_ms, payload_json)
+         VALUES ('bad-prompt-rcpt', 'remote_lease.prompt_admission_receipt', 'leased-1', 1000, '{corrupt-prompt-rcpt')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO durable_state_events (event_id, kind, subject_id, timestamp_ms, payload_json)
+         VALUES ('bad-steer-rcpt', 'remote_lease.queued_prompt_steer_receipt', 'leased-1', 1001, '{corrupt-steer-rcpt')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Strict check_durable_replay still rejects the corrupt worker prompt receipt.
+    assert!(crate::app::durable_runtime_state::check_durable_replay(
+        &config.daemon_id,
+        &DurableKernelStateStore::open(config.durable_state_path()).unwrap(),
+    )
+    .is_err());
+
+    let app = DaemonApp::bootstrap(config.clone())
+        .expect("startup must succeed despite corrupt remote settlement and worker receipts");
+    assert!(app.sessions().has_session(&room_a));
+    assert!(app.sessions().has_session(&room_b));
+
+    let snap = app.durable_state_store().startup_set_aside().snapshot();
+    assert!(
+        snap.counts
+            .get(&(
+                "durable_remote_prompt_settlements".into(),
+                "remote_prompt_settlement".into()
+            ))
+            .copied()
+            == Some(1),
+        "{snap:?}"
+    );
+    assert!(
+        snap.counts
+            .get(&(
+                "worker_prompt_receipts".into(),
+                "remote_lease.prompt_admission_receipt".into()
+            ))
+            .copied()
+            == Some(1),
+        "{snap:?}"
+    );
+    assert!(
+        snap.counts
+            .get(&(
+                "worker_steer_receipts".into(),
+                "remote_lease.queued_prompt_steer_receipt".into()
+            ))
+            .copied()
+            == Some(1),
+        "{snap:?}"
+    );
+    assert_eq!(room_notices(&app, &room_a).len(), 1);
+    assert!(room_notices(&app, &room_b).is_empty());
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let settlement_raw: String = conn
+        .query_row(
+            "SELECT settlement_json FROM durable_remote_prompt_settlements WHERE prompt_id = 'prompt-bad-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(settlement_raw, "{corrupt-settlement");
+}
+
+#[test]
+fn damaged_agent_move_journal_file_is_set_aside_and_left_untouched_on_disk() {
+    let config = DaemonConfig::for_tests();
+    let room_id = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, _) = svc
+            .create_session(CreateSessionRequest::new("move-room", "move-room"))
+            .unwrap();
+        room.id().to_string()
+    };
+
+    let move_dir = config.private_runtime_state_root().join("agent-moves");
+    std::fs::create_dir_all(&move_dir).unwrap();
+    let corrupt_file = move_dir.join("0000corrupt.home.json");
+    std::fs::write(&corrupt_file, b"{corrupt-move-journal").unwrap();
+
+    let app = DaemonApp::bootstrap(config.clone())
+        .expect("startup must succeed despite corrupt agent move journal file");
+    assert!(app.sessions().has_session(&room_id));
+    assert_eq!(
+        std::fs::read(&corrupt_file).unwrap(),
+        b"{corrupt-move-journal",
+        "corrupt move journal must remain untouched on disk"
+    );
+    let snap = app.durable_state_store().startup_set_aside().snapshot();
+    assert_eq!(
+        snap.counts
+            .get(&("agent_move".into(), "home".into()))
+            .copied(),
+        Some(1),
+        "{snap:?}"
+    );
+}

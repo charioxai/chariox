@@ -77,6 +77,78 @@ impl WorkerPromptReceiptStore {
         Self::restore_checked(durable_state).map_err(|failure| *failure.error)
     }
 
+    pub fn restore_resilient(
+        durable_state: crate::durable_state::DurableKernelStateStore,
+    ) -> Result<Self, DaemonError> {
+        let mut records: BTreeMap<(String, String), WorkerPromptReceiptRecord> = BTreeMap::new();
+        let mut accepted_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for loaded in durable_state.load_resilient_events_by_kind(EVENT_KIND)? {
+            let event = match loaded {
+                crate::durable_state::ResilientReplayEvent::Valid(event) => event,
+                crate::durable_state::ResilientReplayEvent::CorruptJson { .. } => {
+                    durable_state.startup_set_aside().record(
+                        "worker_prompt_receipts",
+                        EVENT_KIND,
+                        None,
+                        false,
+                        false,
+                        false,
+                    );
+                    continue;
+                }
+            };
+            let Ok(record) = serde_json::from_value::<WorkerPromptReceiptRecord>(event.payload)
+            else {
+                durable_state.startup_set_aside().record(
+                    "worker_prompt_receipts",
+                    EVENT_KIND,
+                    None,
+                    false,
+                    false,
+                    false,
+                );
+                continue;
+            };
+            if event.subject_id.as_deref() != Some(record.leased_agent_id.as_str())
+                || !receipt_record_has_identity(&record)
+            {
+                durable_state.startup_set_aside().record(
+                    "worker_prompt_receipts",
+                    EVENT_KIND,
+                    None,
+                    false,
+                    false,
+                    false,
+                );
+                continue;
+            }
+            let key = (
+                record.leased_agent_id.clone(),
+                record.receipt.home_prompt_id.clone(),
+            );
+            if let Some(previous) = records.get(&key) {
+                if validate_receipt_transition(previous, &record).is_err() {
+                    durable_state.startup_set_aside().record(
+                        "worker_prompt_receipts",
+                        EVENT_KIND,
+                        None,
+                        false,
+                        false,
+                        false,
+                    );
+                    continue;
+                }
+            }
+            note_accepted_order(&mut accepted_order, &record);
+            records.insert(key, record);
+        }
+        Ok(Self {
+            durable_state,
+            records,
+            accepted_order,
+        })
+    }
+
     pub fn restore_checked(
         durable_state: crate::durable_state::DurableKernelStateStore,
     ) -> Result<Self, ReplayFailure> {
