@@ -109,6 +109,12 @@ test('rights come from the place, not from the release', async t => {
   await installBootRelease(f.options)
   for (const { path, mode } of add) assert.equal((await stat(join(f.root, path))).mode & 0o777, mode, path)
 })
+test('a full release installs: 128 files with the longest names', async t => {
+  const { installBootRelease } = await import('./boot-release.mjs')
+  const f = await changed(t, { fillTo: 128 })
+  await installBootRelease(f.options)
+  assert.equal(f.asked.filter(path => path.startsWith('/immutable/artifacts/')).length, 128)
+})
 test('a release without built-in Apps installs', async t => {
   const { installBootRelease } = await import('./boot-release.mjs')
   const f = await changed(t, { remove: names.filter(name => name.startsWith('com.chariox.')) })

@@ -57,6 +57,7 @@ async function makeRootfsFixture(t, {
     ['com.chariox.mail.publisher.json', '{"publisher_id":"com.chariox","key_id":"k1"}\n'],
   ],
   tamper = null, // a path whose content changes after signing
+  rights = null, // [path, mode], set before signing
 } = {}) {
   const base = await mkdtemp(join(tmpdir(), 'chariox-verify-rootfs-'))
   t.after(() => rm(base, { recursive: true, force: true }))
@@ -74,6 +75,7 @@ async function makeRootfsFixture(t, {
   await put(rootfs, relayPath, 'relay-bytes\n', 0o755)
   await put(rootfs, '/usr/lib/chariox/slice-image/layer.tar', 'layer\n')
   if (has('chariox-builtin-apps')) for (const [name, text] of builtinAppsFiles) await put(rootfs, `${appsPath}/${name}`, text)
+  if (rights) await chmod(join(rootfs, rights[0]), rights[1])
   const sums = new Map([['chariox-relay', sha('relay-bytes\n')]])
   const folders = ['chariox-builtin-apps', 'chariox-slice-image', 'chariox-slice-build-context'].filter(has)
   for (const name of folders) sums.set(name, await shaTree(join(rootfs, signed.get(name))))
@@ -149,6 +151,24 @@ test('verify-rootfs requires the built-in Apps to be flat pairs', async t => {
   await refused(t, { builtinAppsFiles: [...mail, ['sub/extra.chariox-app', 'nested\n']] }, /flat/)
   await refused(t, { builtinAppsFiles: mail.slice(0, 1) }, /missing com\.chariox\.mail\.publisher\.json/)
   await refused(t, { builtinAppsFiles: mail.slice(1) }, /stray com\.chariox\.mail\.publisher\.json/)
+})
+
+test('verify-rootfs takes the built-in Apps only with the rights 0755 and 0644, and nothing with setuid, setgid or sticky', async t => {
+  const mail = `${appsPath}/com.chariox.mail.chariox-app`
+  for (const mode of [0o600, 0o755, 0o666]) await refused(t, { rights: [mail, mode] }, /other rights than 0644: com\.chariox\.mail\.chariox-app/)
+  await refused(t, { rights: [appsPath, 0o700] }, /other rights than 0755/)
+  for (const mode of [0o4755, 0o2755, 0o1755]) await refused(t, { rights: [relayPath, mode] }, /setuid, setgid or sticky/)
+  await refused(t, { rights: ['/usr/lib/chariox/slice-image', 0o2755] }, /setuid, setgid or sticky/)
+})
+
+test('verify-rootfs accepts a full release: 128 files with the longest names, all in the record', async t => {
+  const add = changedList('shared', { fillTo: 128 }).slice(signed.size).map(({ name, path }) => ({ name, path }))
+  assert.equal(signed.size + add.length, 128)
+  await accepted(t, { change: { add }, record: entries => {
+    const all = add.reduce((list, { name }) => recorded(name)(list), entries)
+    assert.ok(JSON.stringify(all).length > 16 * 1024)
+    return all
+  } })
 })
 
 const cases = JSON.parse(await readFile(new URL('./release-list-cases.json', import.meta.url), 'utf8'))

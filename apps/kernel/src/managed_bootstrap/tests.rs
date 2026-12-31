@@ -1899,6 +1899,11 @@ impl AttestedReleaseFixture {
             format!("sha256:{:x}", hash.finalize())
         };
         let app_node_worker = b"verified Node App worker";
+        // With the seven files below a full release: 128 files with the longest names.
+        let filler = (0..if builtin_apps_case == "full" { 121 } else { 0 })
+            .map(|index| format!("{index:x<128}"))
+            .collect::<Vec<_>>();
+        let filler_digest = format!("sha256:{:x}", Sha256::digest(b"filler"));
         let mut attestation = serde_json::json!({
             "schemaVersion": 1,
             "sourceCommit": attestation_source_commit,
@@ -1962,6 +1967,12 @@ impl AttestedReleaseFixture {
                     "name": "chariox-builtin-apps",
                     "sha256": digest,
                 }));
+        }
+        for name in &filler {
+            attestation["artifacts"]
+                .as_array_mut()
+                .expect("artifact list")
+                .push(serde_json::json!({"name": name, "sha256": filler_digest}));
         }
         let attestation = serde_json::to_vec(&attestation).expect("encode build attestation");
         let builder_key = SigningKey::from_bytes(&[8_u8; 32]);
@@ -2093,6 +2104,20 @@ impl AttestedReleaseFixture {
                     }));
             }
         }
+        for name in &filler {
+            manifest["artifacts"]
+                .as_array_mut()
+                .expect("manifest artifact list")
+                .push(serde_json::json!({
+                    "name": name,
+                    "path": format!("/usr/local/share/chariox/fill/{name}"),
+                    "sha256": filler_digest,
+                }));
+        }
+        if builtin_apps_case == "full" {
+            assert_eq!(manifest["artifacts"].as_array().unwrap().len(), 128);
+            assert!(attestation.len() > 16 * 1024);
+        }
         let manifest = serde_json::to_vec(&manifest).expect("encode release manifest");
         let release_digest = format!("sha256:{:x}", Sha256::digest(&manifest));
         let release_name = release_digest
@@ -2139,6 +2164,11 @@ impl AttestedReleaseFixture {
                 )
                 .expect("write misplaced codec artifact");
             }
+        }
+        for name in &filler {
+            let folder = release_root.join("usr/local/share/chariox/fill");
+            fs::create_dir_all(&folder).expect("create filler directory");
+            fs::write(folder.join(name), b"filler").expect("write filler file");
         }
         if builtin_apps_case != "absent" {
             let apps_dir = release_root.join("usr/local/share/chariox/apps");
@@ -2746,6 +2776,7 @@ fn managed_release_evidence_verifies_display_codec_attestation() {
 fn managed_release_evidence_takes_the_signed_builtin_apps_and_refuses_unsigned_or_tampered() {
     for (case, expected_error) in [
         ("tree", None),
+        ("full", None),
         ("boot-release", None),
         // The packagers decide which Apps a release has; the machine takes what is signed.
         ("absent", None),

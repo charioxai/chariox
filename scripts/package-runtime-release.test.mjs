@@ -276,6 +276,29 @@ test('row993 boot external signer and assemble refuse wrong keys, loose perms, c
     0,
   )
 
+  // A request that lacks a file of the list, or was made with another list, is refused by name.
+  const rewritten = async (label, change) => {
+    const directory = join(root, label)
+    await mkdir(directory)
+    const parts = Object.fromEntries(await Promise.all(['request.json', 'build-attestation.json', 'release-manifest-template.json']
+      .map(async name => [name, JSON.parse(await readFile(join(signingRequestDir, name), 'utf8'))])))
+    change(parts['request.json'], parts['release-manifest-template.json'])
+    const line = value => Buffer.from(JSON.stringify(value) + '\n')
+    const sum = bytes => createHash('sha256').update(bytes).digest('hex')
+    parts['request.json'].manifestTemplateSha256 = sum(line(parts['release-manifest-template.json']))
+    for (const [name, value] of Object.entries(parts)) await writeFile(join(directory, name), line(value))
+    return runNode([signer, directory, sum(line(parts['request.json'])), fx.signingKeyPath, join(root, `${label}-signed`)])
+  }
+  assert.equal((await rewritten('unchanged', () => {})).status, 0)
+  const incomplete = await rewritten('incomplete', (request, template) => {
+    template.artifacts = template.artifacts.filter(({ name }) => name !== 'agent-trigger-main.mjs')
+  })
+  assert.notEqual(incomplete.status, 0)
+  assert.match(incomplete.stderr, /release file missing: agent-trigger-main\.mjs/)
+  const otherList = await rewritten('other-list', request => { request.releaseFilesSha256 = '0'.repeat(64) })
+  assert.notEqual(otherList.status, 0)
+  assert.match(otherList.stderr, /release-files\.json of this signer is not the one of source commit [0-9a-f]{40}/)
+
   // Wrong Ed25519 signing key rejected.
   const other = generateKeyPairSync('ed25519')
   const otherKeyPath = join(root, 'other.pem')

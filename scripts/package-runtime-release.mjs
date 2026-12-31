@@ -3,7 +3,7 @@ import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'nod
 import { lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
-import { recordedFiles, signedFiles } from '../deploy/runtime-release/release-files.mjs'
+import { recordedFiles, releaseFilesProblem, signedFiles } from '../deploy/runtime-release/release-files.mjs'
 import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs'
 
 // Inline mode runs on the release signer (or lane drills with an ephemeral TEST key).
@@ -181,10 +181,8 @@ async function collectArtifacts(options, publicKeyBase64) {
   }) + '\n')
   contents.set('chariox-build-attestation', attestation)
   // A file that is forgotten here is not noticed by any machine, so nothing is signed without it.
-  for (const name of releaseFiles.keys()) {
-    if (name !== ATTESTATION_SIG_NAME && !contents.has(name)) throw new Error(`release file missing: ${name}`)
-  }
-  for (const name of contents.keys()) if (!releaseFiles.has(name)) throw new Error(`file is not in the release list: ${name}`)
+  const problem = releaseFilesProblem(releaseFiles, [...contents.keys(), ATTESTATION_SIG_NAME])
+  if (problem) throw new Error(problem)
   return { sourceCommit, sourceTree, attestation, contents }
 }
 
@@ -250,6 +248,7 @@ if (mode === 'inline') {
     releasePublicKey: trusted.base64,
     attestationSha256: shaHex(attestation),
     manifestTemplateSha256: shaHex(templateBytes),
+    releaseFilesSha256: shaHex(await readFile(new URL('../deploy/runtime-release/release-files.json', import.meta.url))),
   }) + '\n')
 
   await writeFile(join(signingRequestDir, 'build-attestation.json'), attestation, { flag: 'wx', mode: 0o644 })

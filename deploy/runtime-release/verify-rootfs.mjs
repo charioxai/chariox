@@ -19,16 +19,26 @@ const startFiles = new Map([
   ['chariox-managed-bootstrap', '/usr/local/bin/chariox-managed-bootstrap'],
   ['chariox-managed-bootstrap.service', '/etc/systemd/system/chariox-managed-bootstrap.service'],
 ])
-// The updater writes these itself in /usr/lib/chariox/.
-const updaterFiles = new Set(['release-manifest.json', 'release-manifest.sig', 'release-public-key', 'releases', 'current'])
+// In /usr/lib/chariox/ the installer writes the first five itself, and the picture keeps its browser there.
+const machineFiles = new Set(['release-manifest.json', 'release-manifest.sig', 'release-public-key', 'releases', 'current', 'browser'])
+// A shared machine has more services than a rented one. New ones need no change here; settings of a service do.
+const servicePath = /^\/etc\/systemd\/system\/(chariox(?:-[a-z0-9]+)+\.service)$/
+const serviceSettings = new Set([
+  '/etc/systemd/system/chariox-rootless-docker.service.d/50-chariox-data-volume.conf',
+  '/etc/systemd/system/chariox-slice-disk-quota-allocator.service.d/50-chariox-data-volume.conf',
+])
+const retiredServices = new Set(['chariox-disposable-worker-bootstrap.service', 'chariox-kernel.service', 'chariox-relay.service'])
+const appsName = 'chariox-builtin-apps'
+const appsPath = '/usr/local/share/chariox/apps'
 const shown = value => JSON.stringify(String(value).replace(/[^ -~]/g, '?').slice(0, 80))
 function placeProblem(path, shared) {
   if (typeof path !== 'string' || path.length > 255 || !/^(\/[A-Za-z0-9_][A-Za-z0-9._+@-]*)+$/.test(path)) return 'its path is not a clean absolute path'
-  if (path.endsWith('.boot-new') || path.includes('.boot-new/') || (path.startsWith('/usr/lib/chariox/') && updaterFiles.has(path.split('/')[4]))) return `its path ${path} is kept for the updater`
+  if (path.endsWith('.boot-new') || path.includes('.boot-new/') || (path.startsWith('/usr/lib/chariox/') && machineFiles.has(path.split('/')[4]))) return `its path ${path} is kept for the machine itself`
   if (/^\/usr\/local\/bin\/chariox(-[A-Za-z0-9._+@-]+)?$/.test(path) || releaseFolders.some(folder => path.startsWith(folder)) ||
       path === startFiles.get('chariox-managed-bootstrap.service')) return
-  // A shared machine has more services of its own than a rented one.
-  if (shared && /^\/etc\/systemd\/system\/chariox-[A-Za-z0-9._@-]+\.service(\.d\/[A-Za-z0-9][A-Za-z0-9._-]*\.conf)?$/.test(path)) return
+  const service = shared && servicePath.exec(path)?.[1]
+  if (service && retiredServices.has(service)) return `its path ${path} is a service that Chariox no longer has`
+  if (service || (shared && serviceSettings.has(path))) return
   return `its path ${path} is outside the folders of Chariox`
 }
 /** One sentence that names the first file which may not be in a release and says why; undefined when the list is good. */
@@ -46,6 +56,7 @@ export function releaseListProblem(artifacts, { shared = false } = {}) {
     const problem = placeProblem(path, shared)
     if (problem) return refused(problem)
     if (startFiles.has(name) && startFiles.get(name) !== path) return refused(`it must be at ${startFiles.get(name)}`)
+    if ((name === appsName) !== (path === appsPath)) return refused(`the built-in Apps are ${appsName} at ${appsPath}`)
     if (paths.has(path)) return refused('its path is in the list twice')
     if (typeof sha256 !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(sha256)) return refused('its sha256 is not valid')
     names.add(name)
@@ -72,6 +83,7 @@ async function validateBuiltinAppsTree(directory) {
   if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
     fail("built-in Apps tree must be a directory, not a symlink")
   }
+  if ((metadata.mode & 0o7777) !== 0o755) fail("built-in Apps tree has other rights than 0755")
   const entries = (await readdir(directory)).sort((left, right) => left < right ? -1 : left > right ? 1 : 0)
   const archives = new Set()
   const pins = new Set()
@@ -81,6 +93,7 @@ async function validateBuiltinAppsTree(directory) {
     if (entryMeta.isSymbolicLink() || !entryMeta.isFile()) {
       fail(`built-in Apps tree must be flat and contain only regular files: ${name}`)
     }
+    if ((entryMeta.mode & 0o7777) !== 0o644) fail(`built-in Apps tree has a file with other rights than 0644: ${name}`)
     if (name.endsWith(".chariox-app")) {
       const appId = name.slice(0, -".chariox-app".length)
       if (!appIdPattern.test(appId) || appId.includes("..")) {
@@ -120,6 +133,7 @@ async function rejectLinkedOrSpecialEntries(current, label) {
       fail(`${label} cannot be inspected: ${error.message}`),
     )
     if (metadata.isSymbolicLink()) fail(`${label} contains a symbolic link`)
+    if (metadata.mode & 0o7000) fail(`${label} contains an entry with setuid, setgid or sticky rights`)
     if (metadata.isDirectory()) {
       await rejectLinkedOrSpecialEntries(path, label)
     } else if (!metadata.isFile()) {

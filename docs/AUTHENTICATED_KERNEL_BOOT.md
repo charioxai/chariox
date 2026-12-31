@@ -58,10 +58,17 @@ kernel; starting its systemd unit alone does not establish enrollment acceptance
 
 ## The list of release files
 
-`deploy/runtime-release/release-files.json` is the only list. The packagers read it
-and refuse to sign when a listed file is missing, because no machine would notice.
+`deploy/runtime-release/release-files.json` is the only list. The packagers and the
+signer read it, name a missing or foreign file and stop, because no machine would
+notice. The signer also refuses a request that was made with another list.
 The installer, `verify-rootfs.mjs` and the kernel do not read it; they share one
 rule, and `release-list-cases.json` holds the cases all of them answer alike.
+
+To drop a file from shared machines, keep its entry, empty `signed` and `recorded`,
+and add `"retired": ["shared"]`. The release then carries the name in the signed file
+`/usr/lib/chariox/retired-files.json`. An update refuses a release that lacks a file
+of the running one without naming it there. Going back to an older release is allowed
+and says what goes away. The entry stays: a machine may skip releases.
 
 ## Release publication and trust
 

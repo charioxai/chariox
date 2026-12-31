@@ -8,27 +8,23 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::release_list::{release_list_problem, shown, MAX_RELEASE_FILES};
+use super::release_list::{
+    release_list_problem, shown, BUILTIN_APPS_ARTIFACT_NAME, BUILTIN_APPS_PATH, MAX_RELEASE_FILES,
+    RETIRED_SERVICE_NAMES,
+};
 use crate::error::DaemonError;
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_KEY_BYTES: u64 = 1024;
 const MAX_SIGNATURE_BYTES: u64 = 1024;
-const MAX_ATTESTATION_BYTES: u64 = 16 * 1024;
+const MAX_ATTESTATION_BYTES: u64 = 64 * 1024;
 const MAX_SERVICE_UNIT_BYTES: u64 = 32 * 1024;
 const MANAGED_BOOTSTRAP_PATH: &str = "/usr/local/bin/chariox-managed-bootstrap";
 const MANAGED_BOOTSTRAP_SERVICE_PATH: &str =
     "/etc/systemd/system/chariox-managed-bootstrap.service";
-const RETIRED_SERVICE_NAMES: &[&str] = &[
-    "chariox-disposable-worker-bootstrap.service",
-    "chariox-kernel.service",
-    "chariox-relay.service",
-];
 const BUILD_ATTESTATION_PATH: &str = "/usr/lib/chariox/build-attestation.json";
 const BUILD_ATTESTATION_SIGNATURE_PATH: &str = "/usr/lib/chariox/build-attestation.sig";
 const BUILDER_PUBLIC_KEY_PATH: &str = "/usr/lib/chariox/builder-public-key";
-const BUILTIN_APPS_ARTIFACT_NAME: &str = "chariox-builtin-apps";
-const BUILTIN_APPS_PATH: &str = "/usr/local/share/chariox/apps";
 const KERNEL_ARTIFACT_NAME: &str = "chariox-kernel";
 /// The relay lies inside a signed folder of a shared machine, not in the signed list.
 const RELAY_ARTIFACT_NAME: &str = "chariox-relay";

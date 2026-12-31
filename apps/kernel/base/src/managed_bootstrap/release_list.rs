@@ -25,14 +25,28 @@ const START_FILES: [(&str, &str); 3] = [
         "/etc/systemd/system/chariox-managed-bootstrap.service",
     ),
 ];
-/// The updater writes these itself in `/usr/lib/chariox/`.
-const UPDATER_FILES: [&str; 5] = [
+/// In `/usr/lib/chariox/` the installer writes the first five itself, and the picture keeps its
+/// browser there.
+const MACHINE_FILES: [&str; 6] = [
     "release-manifest.json",
     "release-manifest.sig",
     "release-public-key",
     "releases",
     "current",
+    "browser",
 ];
+/// A new service of a shared machine needs no change here; settings of a service do.
+const SERVICE_SETTINGS: [&str; 2] = [
+    "/etc/systemd/system/chariox-rootless-docker.service.d/50-chariox-data-volume.conf",
+    "/etc/systemd/system/chariox-slice-disk-quota-allocator.service.d/50-chariox-data-volume.conf",
+];
+pub(super) const RETIRED_SERVICE_NAMES: [&str; 3] = [
+    "chariox-disposable-worker-bootstrap.service",
+    "chariox-kernel.service",
+    "chariox-relay.service",
+];
+pub(super) const BUILTIN_APPS_ARTIFACT_NAME: &str = "chariox-builtin-apps";
+pub(super) const BUILTIN_APPS_PATH: &str = "/usr/local/share/chariox/apps";
 
 pub(super) fn shown(name: &str) -> String {
     let plain = name
@@ -58,22 +72,18 @@ fn is_plain_name(name: &str) -> bool {
     name.len() <= 128 && is_word(name, letter_digit_underscore, b"._+@-")
 }
 
-fn is_shared_machine_service(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/etc/systemd/system/chariox-") else {
-        return false;
-    };
-    let (service, setting) = match rest.split_once('/') {
-        Some((folder, setting)) => (folder.strip_suffix(".d"), Some(setting)),
-        None => (Some(rest), None),
-    };
-    service
-        .and_then(|service| service.strip_suffix(".service"))
-        .is_some_and(|stem| is_word(stem, |_| true, b"._@-"))
-        && setting.is_none_or(|setting| {
-            setting
-                .strip_suffix(".conf")
-                .is_some_and(|stem| is_word(stem, |byte| byte.is_ascii_alphanumeric(), b"._-"))
+fn shared_machine_service(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("/etc/systemd/system/")?;
+    let parts = name.strip_prefix("chariox-")?.strip_suffix(".service")?;
+    parts
+        .split('-')
+        .all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
         })
+        .then_some(name)
 }
 
 fn place_problem(path: &str, shared: bool) -> Option<String> {
@@ -89,9 +99,15 @@ fn place_problem(path: &str, shared: bool) -> Option<String> {
         || path
             .strip_prefix("/usr/lib/chariox/")
             .and_then(|rest| rest.split('/').next())
-            .is_some_and(|first| UPDATER_FILES.contains(&first));
+            .is_some_and(|first| MACHINE_FILES.contains(&first));
     if kept {
-        return Some(format!("its path {path} is kept for the updater"));
+        return Some(format!("its path {path} is kept for the machine itself"));
+    }
+    let service = shared_machine_service(path).filter(|_| shared);
+    if service.is_some_and(|name| RETIRED_SERVICE_NAMES.contains(&name)) {
+        return Some(format!(
+            "its path {path} is a service that Chariox no longer has"
+        ));
     }
     let program = path
         .strip_prefix("/usr/local/bin/chariox")
@@ -99,10 +115,11 @@ fn place_problem(path: &str, shared: bool) -> Option<String> {
             rest.is_empty() || (rest.len() > 1 && rest.starts_with('-') && !rest.contains('/'))
         });
     let inside = program
-        || RELEASE_FOLDERS.iter().any(|folder| path.starts_with(folder))
+        || RELEASE_FOLDERS
+            .iter()
+            .any(|folder| path.starts_with(folder))
         || path == START_FILES[2].1
-        // A shared machine has more services of its own than a rented one.
-        || (shared && is_shared_machine_service(path));
+        || (shared && (service.is_some() || SERVICE_SETTINGS.contains(&path)));
     (!inside).then(|| format!("its path {path} is outside the folders of Chariox"))
 }
 
@@ -140,6 +157,11 @@ pub(super) fn release_list_problem<'a>(
             if text != *place {
                 return refused(&format!("it must be at {place}"));
             }
+        }
+        if (name == BUILTIN_APPS_ARTIFACT_NAME) != (text == BUILTIN_APPS_PATH) {
+            return refused(&format!(
+                "the built-in Apps are {BUILTIN_APPS_ARTIFACT_NAME} at {BUILTIN_APPS_PATH}"
+            ));
         }
         if paths.insert(text, name).is_some() {
             return refused("its path is in the list twice");

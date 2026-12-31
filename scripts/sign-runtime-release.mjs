@@ -4,7 +4,7 @@ import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'nod
 import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { signedFiles } from '../deploy/runtime-release/release-files.mjs'
+import { releaseFilesProblem, signedFiles } from '../deploy/runtime-release/release-files.mjs'
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const HEX40 = /^[a-f0-9]{40}$/
@@ -99,7 +99,7 @@ export async function signRuntimeRelease({
   }
   validateObjectKeys(
     request,
-    ['schemaVersion', 'sourceCommit', 'sourceTree', 'releasePublicKey', 'attestationSha256', 'manifestTemplateSha256'],
+    ['schemaVersion', 'sourceCommit', 'sourceTree', 'releasePublicKey', 'attestationSha256', 'manifestTemplateSha256', 'releaseFilesSha256'],
     'signing request',
   )
   if (
@@ -107,9 +107,14 @@ export async function signRuntimeRelease({
     !HEX40.test(request.sourceCommit ?? '') ||
     !HEX40.test(request.sourceTree ?? '') ||
     !HEX64.test(request.attestationSha256 ?? '') ||
-    !HEX64.test(request.manifestTemplateSha256 ?? '')
+    !HEX64.test(request.manifestTemplateSha256 ?? '') ||
+    !HEX64.test(request.releaseFilesSha256 ?? '')
   ) {
     throw new Error('signing request fields are invalid')
+  }
+  const ownList = await readFile(new URL('../deploy/runtime-release/release-files.json', import.meta.url))
+  if (sha256Hex(ownList) !== request.releaseFilesSha256) {
+    throw new Error(`release-files.json of this signer is not the one of source commit ${request.sourceCommit}`)
   }
   const expectedPublicKey = decodeCanonicalBase64(request.releasePublicKey, 32, 'release public key')
 
@@ -150,11 +155,12 @@ export async function signRuntimeRelease({
     template.schemaVersion !== 2 ||
     template.sourceCommit !== request.sourceCommit ||
     template.sourceTree !== request.sourceTree ||
-    !Array.isArray(template.artifacts) ||
-    template.artifacts.length !== releaseFiles.size - 1
+    !Array.isArray(template.artifacts)
   ) {
     throw new Error('release manifest template identity does not match signing request')
   }
+  const problem = releaseFilesProblem(releaseFiles, [...template.artifacts.map(entry => entry?.name), ATTESTATION_SIG_NAME])
+  if (problem) throw new Error(problem)
 
   const templateByName = new Map()
   for (const entry of template.artifacts) {
