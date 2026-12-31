@@ -7,6 +7,7 @@ import { act, useRef } from "react"
 import { agentsSearchParams, agentsSearchResource, noAgentsPanelFilters, type AgentSearchHit, type AgentsPanelChoices, type DataStore, type KernelId, type Navigator, type PersonAgentRow, type PersonAgents, type PersonAgentStatus } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
 import { AgentsPanel } from "./agents-panel.js"
+import { AgentsPanelFirstPaint } from "./agents-panel-first-paint.js"
 import { useScrollIndicator } from "./agents-panel-motion.js"
 import { agentsPanelStyles } from "./agents-panel-styles.js"
 import { agentsPanelMoreStyles } from "./agents-panel-more-styles.js"
@@ -518,4 +519,127 @@ test("row 2476: useScrollIndicator coalesces within one animation frame without 
 
   assert.match(agentsPanelStyles, /\.agents-scroll-thumb\[data-scrolling="true"\]\s*\{[^}]*will-change:\s*transform,\s*opacity/)
   assert.match(agentsPanelMoreStyles, /\.agents-scroll-thumb\[data-scrolling="true"\]\s*\{[^}]*will-change:\s*transform,\s*opacity/)
+})
+
+test("phone AgentsPanel marks only the first 16 rows across all 50 Room groups (200 rows) with data-first-paint-row; desktop marks none", async t => {
+  const dom = new JSDOM("<!doctype html><body></body>")
+  const rafQueue: FrameRequestCallback[] = []
+  let rafId = 0
+  Object.assign(dom.window, {
+    matchMedia: () => ({ matches: false, media: "", addEventListener() {}, removeEventListener() {} }),
+    requestAnimationFrame: (cb: FrameRequestCallback) => { rafQueue.push(cb); return ++rafId },
+    cancelAnimationFrame: () => {},
+  })
+  Object.assign(globalThis, {
+    IS_REACT_ACT_ENVIRONMENT: true,
+    window: dom.window,
+    document: dom.window.document,
+    Element: dom.window.Element,
+    HTMLElement: dom.window.HTMLElement,
+    ResizeObserver: globalThis.ResizeObserver ?? StubResizeObserver,
+    requestAnimationFrame: dom.window.requestAnimationFrame,
+    cancelAnimationFrame: dom.window.cancelAnimationFrame,
+  })
+  const { createRoot } = await import("react-dom/client")
+  const host = dom.window.document.createElement("div")
+  dom.window.document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); dom.window.close() })
+
+  const rooms = Array.from({ length: 50 }, (_, r) => ({ kernel_id: kernelId, room_id: `room-${r + 1}`, name: `Room ${String(r + 1).padStart(2, "0")}`, project_id: null }))
+  const rows: PersonAgentRow[] = rooms.flatMap((room, r) =>
+    Array.from({ length: 4 }, (_, a) => ({
+      ...makeRow(`r${r + 1}-a${a + 1}`, `Agent ${r + 1}-${a + 1}`, "idle"),
+      room_id: room.room_id,
+      room_name: room.name,
+    })),
+  )
+  const agents: PersonAgents = {
+    rows,
+    totals: { working: 0, waiting: 0, blocked: 0, done: 0, idle: rows.length },
+    groups: { machines: [{ id: kernelId, name: "studio" }], projects: [], rooms },
+  }
+  const choices: AgentsPanelChoices = { group: "room", filters: noAgentsPanelFilters }
+  const emptyDeletes: readonly never[] = []
+  const emptyStore = { get: () => emptyDeletes, subscribe: () => () => {} }
+  const emptyKernels = { order: [] as KernelId[], byId: {} }
+  const emptyRooms = {}
+  const navigator = {
+    prompts: { pendingDeletes: emptyStore },
+    kernels: { get: () => emptyKernels, subscribe: () => () => {} },
+    rooms: { get: () => emptyRooms, subscribe: () => () => {} },
+  } as unknown as Navigator
+  const emptyHolders: readonly never[] = []
+  const fakeStore = { subscribe: () => () => {}, snapshot: () => undefined, peek: () => undefined, holders: () => emptyHolders } as unknown as DataStore
+  const baseProps = {
+    navigator,
+    agents,
+    choices,
+    change() {},
+    search: "",
+    onSearch() {},
+    selected: null,
+    takeFocus: false,
+    startButton: () => null,
+    onOpen() {},
+    changeRoom: async () => true,
+    onSeeArchive() {},
+    favoriteRooms: [],
+    toggleFavorite() {},
+    openRoom() {},
+    openProject() {},
+    pinnedProjects: [],
+    toggleProjectPin() {},
+  }
+
+  // 1. Phone AgentsPanelFirstPaint marks its first-frame rows across sections (8 rows across 2 rooms).
+  await act(async () => {
+    root.render(
+      <AgentsPanelFirstPaint
+        agents={agents}
+        choices={choices}
+        place={{ width: "compact", pinned: true, phone: {}, setWidth() {}, setPinned() {}, close() {} }}
+        selected={null}
+        open={{ agent() {}, room() {}, project() {} }}
+        failed={false}
+        showAll={() => {}}
+      />,
+    )
+  })
+  const firstPaintItems = [...host.querySelectorAll<HTMLElement>(".agents-item")]
+  assert.equal(firstPaintItems.length, 8, "phone first paint renders 8 rows across sections")
+  assert.equal(firstPaintItems.every(el => el.dataset.firstPaintRow === "true"), true, "all phone first-paint rows carry data-first-paint-row='true'")
+
+  // 2. Phone AgentsPanel marks ONLY its Frame 1 rows (<= 16 globally) before full-list expansion,
+  // then releases data-first-paint-row once all 200 rows mount so content-visibility: auto skips off-screen rows.
+  await act(async () => {
+    root.render(
+      <DataProvider store={fakeStore}>
+        <AgentsPanel {...baseProps} place={{ width: "compact", pinned: true, phone: {}, setWidth() {}, setPinned() {}, close() {} }} />
+      </DataProvider>,
+    )
+  })
+  const frame1PhoneItems = [...host.querySelectorAll<HTMLElement>(".agents-item")]
+  assert.equal(frame1PhoneItems.length, 8, "phone Frame 1 mounts initial 8 rows across 2 Room sections")
+  assert.equal(frame1PhoneItems.every(el => el.dataset.firstPaintRow === "true"), true, "all phone Frame 1 rows carry data-first-paint-row='true'")
+
+  while (rafQueue.length > 0) {
+    const batch = rafQueue.splice(0, rafQueue.length)
+    await act(async () => { for (const cb of batch) cb(performance.now()) })
+  }
+  const phoneItems = [...host.querySelectorAll<HTMLElement>(".agents-item")]
+  assert.equal(phoneItems.length, 200, "phone full render mounts all 200 rows across 50 Room sections")
+  assert.equal(phoneItems.filter(el => el.dataset.firstPaintRow === "true").length, 0, "after full 200-row expansion, all rows return to content-visibility: auto")
+
+  // 3. Desktop AgentsPanel marks 0 rows.
+  await act(async () => {
+    root.render(
+      <DataProvider store={fakeStore}>
+        <AgentsPanel {...baseProps} place={{ width: "compact", pinned: true, setWidth() {}, setPinned() {}, close() {} }} />
+      </DataProvider>,
+    )
+  })
+  const desktopItems = [...host.querySelectorAll<HTMLElement>(".agents-item")]
+  assert.equal(desktopItems.length, 200)
+  assert.equal(desktopItems.filter(el => el.dataset.firstPaintRow === "true").length, 0, "desktop panel marks 0 rows with data-first-paint-row")
 })

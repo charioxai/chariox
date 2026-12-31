@@ -205,8 +205,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-toggle { min-height: var(--touch-target); padding-inline-end: var(--density-gap); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-item { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 60); }
   /* Cover the full visible list on the tallest supported phone (440x956 / 430x932: <= 672px below panel chrome & header,
-     ceil(672 / 44px min row) = 16 rows per section) across single or multiple status headings; :nth-of-type ignores <header>. */
-  .terminal-os .agents-panel[data-phone-start-panel] .agents-item:nth-of-type(-n + 16) { content-visibility: visible; }
+     ceil(672 / 44px min row) = 16 rows total across all sections) while keeping layout/style/paint containment. */
+  .terminal-os .agents-panel[data-phone-start-panel] .agents-item[data-first-paint-row="true"] { content-visibility: visible; contain: layout style paint; }
   .terminal-os .shell > .provider-menu { z-index: calc(var(--z-toast) * 4); }
   .terminal-os .phone-room-menu-list { min-height: 0; overflow: auto; overscroll-behavior: contain; }
   .terminal-os .phone-room-menu .nav-row { width: 100%; min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }

@@ -5,7 +5,7 @@ import { existsSync } from "node:fs"
 import test from "node:test"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 
-test("phone Agents Panel keeps time labels uncut ([data-has-time=true] width: auto) and paints rows 1-16 per section on Frame 1", () => {
+test("phone Agents Panel keeps time labels uncut ([data-has-time=true] width: auto) and paints marked first-paint rows via data-first-paint-row with containment", () => {
   assert.match(
     phoneShellStyles,
     /\.agents-panel\[data-phone-start-panel\]\s+\.room-agent-primary\[data-idle-dot="true"\]\s*\{\s*--room-agent-state-width:\s*var\(--density-row-compact\);/,
@@ -23,12 +23,17 @@ test("phone Agents Panel keeps time labels uncut ([data-has-time=true] width: au
   )
   assert.match(
     phoneShellStyles,
-    /\.agents-panel\[data-phone-start-panel\]\s+\.agents-item:nth-of-type\(-n \+ 16\)\s*\{\s*content-visibility:\s*visible;\s*\}/,
-    "first 16 .agents-item rows per section (ceil(672px / 44px) for tallest phone 440x956) override content-visibility to visible, ignoring <header class='agents-section-header'>",
+    /\.agents-panel\[data-phone-start-panel\]\s+\.agents-item\[data-first-paint-row="true"\]\s*\{\s*content-visibility:\s*visible;\s*contain:\s*layout style paint;\s*\}/,
+    "first 16 .agents-item rows across the whole list override content-visibility to visible via data-first-paint-row while preserving layout/style/paint containment",
+  )
+  assert.doesNotMatch(
+    phoneShellStyles,
+    /\.agents-item:nth-of-type\(/,
+    "must not use per-section :nth-of-type, which paints every row when grouped into small Room sections",
   )
 })
 
-test("phone Agents Panel real browser (390x844, 430x932, 440x956): multiple status headings and rows 1-16 stay content-visibility: visible while row 17+ stays auto", async () => {
+test("phone Agents Panel real browser (390x844, 430x932, 440x956): only the first 16 rows of the whole list are content-visibility: visible in both status and 50-room-x-4 / 200-room-x-1 groupings", async () => {
   const chromePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium"]
     .find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)))
   if (!chromePath) {
@@ -40,32 +45,53 @@ test("phone Agents Panel real browser (390x844, 430x932, 440x956): multiple stat
   const { chromium } = await import("playwright-core")
   const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
   try {
+    const buildSections = (specs: readonly [string, number][]) => {
+      let globalIndex = 0
+      return specs.map(([name, count]) => {
+        const rows = Array.from({ length: count }, (_, i) => {
+          const mark = globalIndex < 16 ? ` data-first-paint-row="true"` : ""
+          globalIndex += 1
+          return `<div class="room-agent-item agents-item" data-sec="${name}" data-idx="${i + 1}"${mark} style="min-height:44px">Agent ${name} ${i + 1}</div>`
+        }).join("")
+        return `<section class="agents-section"><header class="agents-section-header" style="min-height:44px">${name}</header>${rows}</section>`
+      }).join("")
+    }
+    const shapes: readonly [string, readonly [string, number][]][] = [
+      ["status", [["working", 3], ["waiting", 3], ["idle", 25]]],
+      ["rooms-50x4", Array.from({ length: 50 }, (_, i) => [`room-${i + 1}`, 4] as [string, number])],
+      ["rooms-200x1", Array.from({ length: 200 }, (_, i) => [`room-${i + 1}`, 1] as [string, number])],
+    ]
     for (const [width, height] of [[390, 844], [430, 932], [440, 956]] as const) {
-      const page = await browser.newPage({ viewport: { width, height }, isMobile: true, hasTouch: true })
-      const section = (name: string, count: number) => `<section class="agents-section"><header class="agents-section-header" style="min-height:44px">${name}</header>${Array.from({ length: count }, (_, i) => `<div class="room-agent-item agents-item" data-sec="${name}" data-idx="${i + 1}" style="min-height:44px">Agent ${name} ${i + 1}</div>`).join("")}</section>`
-      // Model the real phone Start panel chrome above the list (~240px for search + assistants + room agents header/filters)
-      await page.setContent(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>:root{--px:1px;--touch-target:44px;}${phoneShellStyles}</style></head><body style="margin:0"><div class="terminal-os"><div class="agents-panel" data-phone-start-panel="true"><div style="height:240px"></div>${section("working", 3)}${section("waiting", 3)}${section("idle", 25)}</div></div></body></html>`)
-      const res = await page.evaluate(() => {
-        const items = [...document.querySelectorAll<HTMLElement>(".agents-item")]
-        const idle = items.filter(el => el.dataset.sec === "idle")
-        const visibleBottom = items
-          .filter(el => getComputedStyle(el).contentVisibility === "visible")
-          .reduce((max, el) => Math.max(max, el.getBoundingClientRect().bottom), 0)
-        return {
-          workingAllVisible: items.filter(el => el.dataset.sec === "working").every(el => getComputedStyle(el).contentVisibility === "visible"),
-          waitingAllVisible: items.filter(el => el.dataset.sec === "waiting").every(el => getComputedStyle(el).contentVisibility === "visible"),
-          idle1To16Visible: idle.slice(0, 16).every(el => getComputedStyle(el).contentVisibility === "visible"),
-          idle17Auto: getComputedStyle(idle[16]!).contentVisibility,
-          visibleBottom: Math.round(visibleBottom),
-          viewportHeight: window.innerHeight,
-        }
-      })
-      assert.equal(res.workingAllVisible, true, `${width}x${height}: Working rows all visible`)
-      assert.equal(res.waitingAllVisible, true, `${width}x${height}: Waiting rows all visible`)
-      assert.equal(res.idle1To16Visible, true, `${width}x${height}: Idle rows 1..16 all visible (ignoring <header>)`)
-      assert.equal(res.idle17Auto, "auto", `${width}x${height}: Idle row 17 keeps content-visibility: auto`)
-      assert.ok(res.visibleBottom >= res.viewportHeight, `${width}x${height}: visible rows cover full viewport height (${res.visibleBottom} >= ${res.viewportHeight})`)
-      await page.close()
+      for (const [shapeName, specs] of shapes) {
+        const page = await browser.newPage({ viewport: { width, height }, isMobile: true, hasTouch: true })
+        await page.setContent(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>:root{--px:1px;--touch-target:44px;}${phoneShellStyles}</style></head><body style="margin:0"><div class="terminal-os"><div class="agents-panel" data-phone-start-panel="true"><div style="height:240px"></div>${buildSections(specs)}</div></div></body></html>`)
+        const res = await page.evaluate(() => {
+          const items = [...document.querySelectorAll<HTMLElement>(".agents-item")]
+          const visible = items.filter(el => getComputedStyle(el).contentVisibility === "visible")
+          const visibleBottom = visible.reduce((max, el) => Math.max(max, el.getBoundingClientRect().bottom), 0)
+          const first16AllVisible = items.slice(0, 16).every(el => getComputedStyle(el).contentVisibility === "visible")
+          const first16Contained = items.slice(0, 16).every(el => {
+            const c = getComputedStyle(el).contain
+            return c === "content" || (c.includes("layout") && c.includes("style") && c.includes("paint"))
+          })
+          const restAllAuto = items.slice(16).every(el => getComputedStyle(el).contentVisibility === "auto")
+          return {
+            total: items.length,
+            visibleCount: visible.length,
+            first16AllVisible,
+            first16Contained,
+            restAllAuto,
+            visibleBottom: Math.round(visibleBottom),
+            viewportHeight: window.innerHeight,
+          }
+        })
+        assert.equal(res.visibleCount, 16, `${width}x${height} ${shapeName}: exactly 16 rows painted (got ${res.visibleCount} of ${res.total})`)
+        assert.equal(res.first16AllVisible, true, `${width}x${height} ${shapeName}: first 16 rows of whole list are content-visibility: visible`)
+        assert.equal(res.first16Contained, true, `${width}x${height} ${shapeName}: first 16 rows preserve contain: layout style paint`)
+        assert.equal(res.restAllAuto, true, `${width}x${height} ${shapeName}: rows 17..${res.total} keep content-visibility: auto`)
+        assert.ok(res.visibleBottom >= res.viewportHeight, `${width}x${height} ${shapeName}: visible rows cover full viewport height (${res.visibleBottom} >= ${res.viewportHeight})`)
+        await page.close()
+      }
     }
   } finally {
     await browser.close()
