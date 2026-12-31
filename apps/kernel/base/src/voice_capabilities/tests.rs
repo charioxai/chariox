@@ -861,6 +861,14 @@ fn row_2521_response_created_with_conversation_none_is_out_of_band() {
     );
     assert_eq!(
         parse(r#"{"type":"response.created","response":{"conversation_id":"conv_live"}}"#),
-        Some(DuplexEvent::InBandResponseStarted)
+        Some(DuplexEvent::InBandResponseStarted { readback_id: None })
+    );
+    assert_eq!(
+        parse(
+            r#"{"type":"response.created","response":{"conversation_id":"conv_live","metadata":{"chariox_readback_id":"42"}}}"#
+        ),
+        Some(DuplexEvent::InBandResponseStarted {
+            readback_id: Some(42)
+        })
     );
 }

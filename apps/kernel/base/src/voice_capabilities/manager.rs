@@ -1369,16 +1369,21 @@ async fn run_duplex_session(
         ToolResultResponse { readback_id: Option<u64> },
     }
 
-    fn queue_pending_response(
-        slot: &mut Option<Option<u64>>,
+    fn record_expected_metadata(
+        expected: &mut HashSet<u64>,
+        supports_metadata: bool,
         readback_id: Option<u64>,
-    ) -> Option<u64> {
-        match slot {
-            Some(Some(existing)) => Some(*existing),
-            Some(None) | None => {
-                *slot = Some(readback_id);
-                readback_id
+    ) {
+        if !supports_metadata {
+            return;
+        }
+        if let Some(id) = readback_id {
+            if expected.len() >= 64 {
+                if let Some(&oldest) = expected.iter().min() {
+                    expected.remove(&oldest);
+                }
             }
+            expected.insert(id);
         }
     }
 
@@ -1398,7 +1403,9 @@ async fn run_duplex_session(
     let mut muted_calls: HashSet<String> = HashSet::new();
     let mut out_of_band_queue: VecDeque<OutOfBandUtterance> = VecDeque::new();
     let mut pending_tool_completions: VecDeque<ToolCompletion> = VecDeque::new();
-    let mut pending_response_request: Option<Option<u64>> = None;
+    let mut pending_response_requests: VecDeque<Option<u64>> = VecDeque::new();
+    let mut pending_spoken_guidance: VecDeque<DuplexGuidance> = VecDeque::new();
+    let mut expected_metadata_readbacks: HashSet<u64> = HashSet::new();
     // A released reply's events, handled before anything newer from the service.
     let mut released: VecDeque<DuplexEvent> = VecDeque::new();
     let send = |action: DuplexAction| {
@@ -1427,27 +1434,57 @@ async fn run_duplex_session(
                             break;
                         }
                     }
+                } else if let Some(readback_id) = pending_response_requests.pop_front() {
+                    if uplink
+                        .request_response_with_readback(readback_id)
+                        .await
+                        .is_ok()
+                    {
+                        record_expected_metadata(
+                            &mut expected_metadata_readbacks,
+                            uplink.supports_response_metadata(),
+                            readback_id,
+                        );
+                        in_flight_request = Some(InFlightRequest::ResponseRequest { readback_id });
+                    } else {
+                        tool_tasks.abort_all();
+                        let _ = uplink.close().await;
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed {
+                            reason: Some("Could not ask live voice to answer.".to_owned()),
+                        });
+                        break;
+                    }
                 } else if let Some(pending) = pending_tool_completions.pop_front() {
-                    let send_res = if muted_calls.contains(&pending.call_id) {
+                    let is_muted = muted_calls.contains(&pending.call_id);
+                    let stored_in_pane = pending.stored_in_pane && !is_muted;
+                    let readback_id = if stored_in_pane {
+                        let id = next_readback_id;
+                        next_readback_id += 1;
+                        Some(id)
+                    } else {
+                        None
+                    };
+                    let send_res = if is_muted {
                         uplink
                             .send_tool_result_only(&pending.call_id, &pending.output)
                             .await
                     } else {
                         uplink
-                            .send_tool_result(&pending.call_id, &pending.output)
+                            .send_tool_result_with_readback(
+                                &pending.call_id,
+                                &pending.output,
+                                readback_id,
+                            )
                             .await
                     };
                     if send_res.is_ok() {
-                        let is_muted = muted_calls.contains(&pending.call_id);
-                        let stored_in_pane = pending.stored_in_pane && !is_muted;
-                        let readback_id = if stored_in_pane {
-                            let id = next_readback_id;
-                            next_readback_id += 1;
-                            Some(id)
-                        } else {
-                            None
-                        };
                         if !is_muted {
+                            record_expected_metadata(
+                                &mut expected_metadata_readbacks,
+                                uplink.supports_response_metadata(),
+                                readback_id,
+                            );
                             in_flight_request =
                                 Some(InFlightRequest::ToolResultResponse { readback_id });
                         }
@@ -1467,15 +1504,26 @@ async fn run_duplex_session(
                         });
                         break;
                     }
-                } else if let Some(readback_id) = pending_response_request.take() {
-                    if uplink.request_response().await.is_ok() {
-                        in_flight_request = Some(InFlightRequest::ResponseRequest { readback_id });
+                } else if let Some(guidance) = pending_spoken_guidance.pop_front() {
+                    if uplink.send_guidance(&guidance).await.is_ok() {
+                        held.open_for_guidance();
+                        record_expected_metadata(
+                            &mut expected_metadata_readbacks,
+                            uplink.supports_response_metadata(),
+                            guidance.readback_id,
+                        );
+                        in_flight_request = Some(InFlightRequest::ResponseRequest {
+                            readback_id: guidance.readback_id,
+                        });
+                        send(DuplexAction::GuidanceApplied {
+                            text: guidance.text,
+                        });
                     } else {
                         tool_tasks.abort_all();
                         let _ = uplink.close().await;
                         lines.flush_all().into_iter().for_each(send);
                         send(DuplexAction::Closed {
-                            reason: Some("Could not ask live voice to answer.".to_owned()),
+                            reason: Some("Could not send call guidance to live voice.".to_owned()),
                         });
                         break;
                     }
@@ -1501,46 +1549,44 @@ async fn run_duplex_session(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(SessionCommand::SendGuidance { guidance, reply }) => {
-                        let defer_response = guidance.speak_now
-                            && uplink.supports_out_of_band()
-                            && (response_active
-                                || in_flight_request.is_some()
-                                || !out_of_band_queue.is_empty());
-                        let to_send = if defer_response {
-                            DuplexGuidance {
-                                speak_now: false,
-                                ..guidance.clone()
-                            }
+                        let busy = response_active
+                            || in_flight_request.is_some()
+                            || !out_of_band_queue.is_empty()
+                            || !pending_response_requests.is_empty()
+                            || !pending_tool_completions.is_empty()
+                            || !pending_spoken_guidance.is_empty();
+                        if guidance.speak_now && busy {
+                            pending_spoken_guidance.push_back(guidance);
+                            let _ = reply.send(Ok(()));
                         } else {
-                            guidance.clone()
-                        };
-                        let result = uplink.send_guidance(&to_send).await;
-                        if result.is_ok() {
-                            if guidance.speak_now {
-                                held.open_for_guidance();
-                                if defer_response {
-                                    queue_pending_response(
-                                        &mut pending_response_request,
+                            let result = uplink.send_guidance(&guidance).await;
+                            if result.is_ok() {
+                                if guidance.speak_now {
+                                    held.open_for_guidance();
+                                    record_expected_metadata(
+                                        &mut expected_metadata_readbacks,
+                                        uplink.supports_response_metadata(),
                                         guidance.readback_id,
                                     );
-                                } else if !response_active && in_flight_request.is_none() {
                                     in_flight_request = Some(InFlightRequest::ResponseRequest {
                                         readback_id: guidance.readback_id,
                                     });
                                 }
+                                send(DuplexAction::GuidanceApplied {
+                                    text: guidance.text,
+                                });
                             }
-                            send(DuplexAction::GuidanceApplied {
-                                text: guidance.text,
-                            });
+                            let _ = reply.send(result);
                         }
-                        let _ = reply.send(result);
                     }
                     Some(SessionCommand::BargeIn { reply }) => {
                         for call_id in &active_tool_calls {
                             muted_calls.insert(call_id.clone());
                         }
                         out_of_band_queue.clear();
-                        pending_response_request = None;
+                        pending_response_requests.clear();
+                        pending_spoken_guidance.clear();
+                        expected_metadata_readbacks.clear();
                         let result = uplink.cancel_response().await;
                         if result.is_ok() {
                             interrupted = true;
@@ -1558,7 +1604,9 @@ async fn run_duplex_session(
                             muted_calls.insert(call_id.clone());
                         }
                         out_of_band_queue.clear();
-                        pending_response_request = None;
+                        pending_response_requests.clear();
+                        pending_spoken_guidance.clear();
+                        expected_metadata_readbacks.clear();
                         while let Some(pending) = pending_tool_completions.pop_front() {
                             let _ = uplink
                                 .send_tool_result_only(&pending.call_id, &pending.output)
@@ -1586,12 +1634,16 @@ async fn run_duplex_session(
                         let result = if response_active
                             || in_flight_request.is_some()
                             || !out_of_band_queue.is_empty()
-                            || pending_response_request.is_some()
+                            || !pending_response_requests.is_empty()
+                            || !pending_tool_completions.is_empty()
+                            || !pending_spoken_guidance.is_empty()
                         {
-                            queue_pending_response(&mut pending_response_request, None);
+                            if !pending_response_requests.contains(&None) {
+                                pending_response_requests.push_back(None);
+                            }
                             Ok(())
                         } else {
-                            let res = uplink.request_response().await;
+                            let res = uplink.request_response_with_readback(None).await;
                             if res.is_ok() {
                                 in_flight_request = Some(InFlightRequest::ResponseRequest {
                                     readback_id: None,
@@ -1701,27 +1753,27 @@ async fn run_duplex_session(
                 } else if response_active
                     || in_flight_request.is_some()
                     || !out_of_band_queue.is_empty()
+                    || !pending_response_requests.is_empty()
+                    || !pending_tool_completions.is_empty()
+                    || !pending_spoken_guidance.is_empty()
                 {
-                    if uplink.supports_out_of_band() {
+                    if uplink.supports_out_of_band()
+                        && pending_response_requests.is_empty()
+                        && pending_tool_completions.is_empty()
+                        && pending_spoken_guidance.is_empty()
+                    {
                         let send_res = uplink
                             .send_tool_result_only(&completion.call_id, &completion.output)
                             .await;
                         if send_res.is_ok() {
                             let readback_id = if completion.stored_in_pane {
-                                if let Some(Some(existing)) = pending_response_request {
-                                    Some(existing)
-                                } else {
-                                    let id = next_readback_id;
-                                    next_readback_id += 1;
-                                    queue_pending_response(
-                                        &mut pending_response_request,
-                                        Some(id),
-                                    )
-                                }
+                                let id = next_readback_id;
+                                next_readback_id += 1;
+                                Some(id)
                             } else {
-                                queue_pending_response(&mut pending_response_request, None);
                                 None
                             };
+                            pending_response_requests.push_back(readback_id);
                             send(DuplexAction::AgentToolCompleted {
                                 call_id: completion.call_id,
                                 prompt: completion.prompt,
@@ -1746,17 +1798,26 @@ async fn run_duplex_session(
                         flush_out_of_band_and_completions!();
                     }
                 } else {
+                    let readback_id = if completion.stored_in_pane {
+                        let id = next_readback_id;
+                        next_readback_id += 1;
+                        Some(id)
+                    } else {
+                        None
+                    };
                     let send_res = uplink
-                        .send_tool_result(&completion.call_id, &completion.output)
+                        .send_tool_result_with_readback(
+                            &completion.call_id,
+                            &completion.output,
+                            readback_id,
+                        )
                         .await;
                     if send_res.is_ok() {
-                        let readback_id = if completion.stored_in_pane {
-                            let id = next_readback_id;
-                            next_readback_id += 1;
-                            Some(id)
-                        } else {
-                            None
-                        };
+                        record_expected_metadata(
+                            &mut expected_metadata_readbacks,
+                            uplink.supports_response_metadata(),
+                            readback_id,
+                        );
                         in_flight_request =
                             Some(InFlightRequest::ToolResultResponse { readback_id });
                         send(DuplexAction::AgentToolCompleted {
@@ -1809,7 +1870,7 @@ async fn run_duplex_session(
                 match event_res {
                     Ok(Some(
                         event @ (DuplexEvent::ResponseStarted
-                        | DuplexEvent::InBandResponseStarted
+                        | DuplexEvent::InBandResponseStarted { .. }
                         | DuplexEvent::OutOfBandResponseStarted),
                     )) => {
                         response_active = true;
@@ -1821,12 +1882,37 @@ async fn run_duplex_session(
                                 out_of_band_response_pending = false;
                                 true
                             }
-                            DuplexEvent::InBandResponseStarted => false,
+                            DuplexEvent::InBandResponseStarted { .. } => false,
                             _ => std::mem::take(&mut out_of_band_response_pending),
                         };
                         let mark = if is_out_of_band {
                             active_response_readback_id = None;
                             DuplexMark::OutOfBandResponseStarted
+                        } else if uplink.supports_response_metadata() {
+                            let matched = match event {
+                                DuplexEvent::InBandResponseStarted {
+                                    readback_id: Some(id),
+                                } if expected_metadata_readbacks.remove(&id) => {
+                                    if let Some(
+                                        InFlightRequest::ToolResultResponse { readback_id }
+                                        | InFlightRequest::ResponseRequest { readback_id },
+                                    ) = &mut in_flight_request
+                                    {
+                                        if *readback_id == Some(id) {
+                                            *readback_id = None;
+                                        }
+                                    }
+                                    Some(id)
+                                }
+                                _ => None,
+                            };
+                            active_response_readback_id = matched;
+                            match matched {
+                                Some(readback_id) => {
+                                    DuplexMark::ReadbackResponseStarted { readback_id }
+                                }
+                                None => DuplexMark::ResponseStarted,
+                            }
                         } else {
                             let readback_id = match &mut in_flight_request {
                                 Some(
@@ -1884,10 +1970,11 @@ async fn run_duplex_session(
                                 ) => {
                                     let retry_readback =
                                         readback_id.or_else(|| active_response_readback_id.take());
-                                    queue_pending_response(
-                                        &mut pending_response_request,
-                                        retry_readback,
-                                    );
+                                    if retry_readback.is_some()
+                                        || !pending_response_requests.contains(&None)
+                                    {
+                                        pending_response_requests.push_front(retry_readback);
+                                    }
                                 }
                                 None => {}
                             }
@@ -1949,6 +2036,12 @@ async fn run_duplex_session(
                                 }
                                 interrupted = true;
                                 response_active = false;
+                                in_flight_request = None;
+                                active_response_readback_id = None;
+                                out_of_band_response_pending = false;
+                            } else if !uplink.supports_response_metadata() {
+                                in_flight_request = None;
+                                active_response_readback_id = None;
                             }
                             send(DuplexAction::StopPlayback);
                         }

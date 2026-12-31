@@ -236,8 +236,11 @@ impl AgentReadbackState {
     }
 
     fn on_readback_response_started(&mut self, readback_id: u64) {
-        let _ = self.pending_readbacks.remove(&readback_id);
-        self.active_response = Some(ActiveResponse::Readback);
+        if self.pending_readbacks.remove(&readback_id) {
+            self.active_response = Some(ActiveResponse::Readback);
+        } else {
+            self.active_response = Some(ActiveResponse::Mirror);
+        }
     }
 
     fn on_out_of_band_response_started(&mut self) {

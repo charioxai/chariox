@@ -2328,8 +2328,12 @@ async fn row_2521_manager_numbers_readbacks_so_intervening_inband_reply_never_st
         // 4) Manager retries response.create #2 with readback_id #1 still preserved.
         let retry_create = next_ws_json(&mut ws).await;
         assert_eq!(retry_create["type"], "response.create");
+        let retry_meta = retry_create["response"]["metadata"].clone();
         for frame in [
-            json!({ "type": "response.created", "response": { "conversation_id": "conv_1" } }),
+            json!({
+                "type": "response.created",
+                "response": { "conversation_id": "conv_1", "metadata": retry_meta }
+            }),
             json!({
                 "type": "response.output_audio_transcript.done",
                 "transcript": "All green."

@@ -645,8 +645,23 @@ impl StandInRealtime {
                                 } else if kind == "response.create" {
                                     let delta = base64::engine::general_purpose::STANDARD
                                         .encode(vec![0x10u8; 4800]);
+                                    let mut created_resp = serde_json::Map::new();
+                                    if val["response"]["conversation"] == "none" {
+                                        created_resp.insert("conversation".into(), json!("none"));
+                                    } else {
+                                        created_resp
+                                            .insert("conversation_id".into(), json!("conv_standin"));
+                                    }
+                                    if let Some(meta) = val["response"].get("metadata") {
+                                        if !meta.is_null() {
+                                            created_resp.insert("metadata".into(), meta.clone());
+                                        }
+                                    }
                                     for frame in [
-                                        json!({ "type": "response.created" }),
+                                        json!({
+                                            "type": "response.created",
+                                            "response": Value::Object(created_resp),
+                                        }),
                                         json!({ "type": "response.output_audio.delta", "delta": delta }),
                                         json!({ "type": "response.output_audio_transcript.done", "transcript": "Spoken on reconnected session." }),
                                         json!({ "type": "response.done" }),
