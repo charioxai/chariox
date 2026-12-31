@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
 import test, { type TestContext } from "node:test"
 import { themeById, tokenDeclarations, themeDeclarations } from "@chariox/terminal-os-model"
+import { paneStripStyles } from "./pane-strip-styles.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import { prototypeStyles } from "./prototype-styles.js"
 import { terminalOsStyles } from "./styles.js"
@@ -37,11 +38,14 @@ test("row 1600 (real Chrome 390px): .room-footer-settings hits across a 44x44 px
       :root { ${tokenDeclarations()} ${decls} }
       ${terminalOsStyles}
       ${prototypeStyles}
+      ${paneStripStyles}
       ${phoneShellStyles}
     </style></head><body style="margin:0">
       <div class="terminal-os" data-look="${theme.id}">
         <div class="shell variant-a" style="position:relative;width:390px;height:600px;display:flex;flex-direction:column;justify-content:center;">
           <footer class="app-kernel-footer room-window-footer" id="footer">
+            <div class="room-footer-context"><span class="room-footer-field"><span class="room-footer-value">studio</span></span></div>
+            <button type="button" class="pane-action room-footer-overview" id="overview" aria-label="Overview">⊞</button>
             <button type="button" class="pane-action room-footer-settings" id="gear" aria-label="Room settings">⚙</button>
           </footer>
         </div>
@@ -50,8 +54,10 @@ test("row 1600 (real Chrome 390px): .room-footer-settings hits across a 44x44 px
 
     const result = await page.evaluate(() => {
       const footer = document.getElementById("footer")!
+      const overview = document.getElementById("overview")!
       const gear = document.getElementById("gear")!
       const footerRect = footer.getBoundingClientRect()
+      const overviewRect = overview.getBoundingClientRect()
       const gearRect = gear.getBoundingClientRect()
       const cx = gearRect.left + gearRect.width / 2
       const cy = gearRect.top + gearRect.height / 2
@@ -66,6 +72,8 @@ test("row 1600 (real Chrome 390px): .room-footer-settings hits across a 44x44 px
         hitBottom: hitAt(cx, cy + 20),
         hitLeft: hitAt(footerRect.right - 42, cy),
         hitRight: hitAt(footerRect.right - 2, cy),
+        overviewRightEdgeHitsOverview: document.elementFromPoint(overviewRect.right - 1, cy) === overview,
+        overviewCenterHitsOverview: document.elementFromPoint(overviewRect.left + overviewRect.width / 2, cy) === overview,
       }
     })
     assert.ok(result.footerHeight <= 36, `footer bar must stay compact, got ${result.footerHeight}px`)
@@ -76,6 +84,8 @@ test("row 1600 (real Chrome 390px): .room-footer-settings hits across a 44x44 px
     assert.equal(result.hitBottom, true, "20px below center (44px vertical span) hits gear")
     assert.equal(result.hitLeft, true, "42px from right edge (44px horizontal span) hits gear")
     assert.equal(result.hitRight, true, "2px from right edge hits gear")
+    assert.equal(result.overviewRightEdgeHitsOverview, true, "overview right edge stays clickable and is not overlapped by gear ::after")
+    assert.equal(result.overviewCenterHitsOverview, true, "overview center hits overview")
   } finally {
     await page.close()
   }
