@@ -466,6 +466,8 @@ def start(command):
         loopback.reset()
         next_try = 0
 
+    screen.set_recover_page(lambda: manual(None))
+
     panel = None
 
     def leave():

@@ -1159,6 +1159,62 @@ class KioskScreenTests(unittest.TestCase):
         self.assertTrue(ctrl.cover_visible)
         self.assertEqual(ctrl.on_page_shows((True, False), 12.9), "drawn")
 
+    def test_row_3294_wedged_neutral_cover_recovers_page_with_cooldown_without_uncovering(self):
+        recovered = []
+        recover_timers = []
+        ctrl, events, _scheduled, _releases = self._make_controller(
+            recover_page=lambda: recovered.append("recover"),
+            schedule_neutral_recover=lambda secs: recover_timers.append(("schedule", secs)),
+            cancel_neutral_recover=lambda: recover_timers.append(("cancel", None)),
+        )
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_lock_changed(True, False, 10.0)
+        self.assertEqual(ctrl.on_power_key(1, 10.9), None)
+        self.assertEqual(ctrl.on_power_key(0, 11.0), "wake")
+        events.clear()
+        self.assertEqual(ctrl.on_cover_release_timeout(11.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertEqual(recover_timers[-1], ("schedule", ks.NEUTRAL_RECOVER_AFTER_SECS))
+        self.assertTrue(ctrl.cover_visible)
+        # Before the recovery deadline, nothing restarts yet.
+        self.assertIsNone(ctrl.on_neutral_recover_timeout(11.0 + ks.NEUTRAL_AFTER_SECS + 1.0))
+        self.assertEqual(recovered, [])
+        # At the deadline, recovery triggers ONCE while keeping the cover up (zero unlocked flash).
+        t_rec = 11.0 + ks.NEUTRAL_AFTER_SECS + ks.NEUTRAL_RECOVER_AFTER_SECS
+        self.assertEqual(ctrl.on_neutral_recover_timeout(t_rec), "recover_page")
+        self.assertEqual(recovered, ["recover"])
+        self.assertTrue(ctrl.cover_visible)
+        self.assertNotIn("hide_cover", events)
+        # Second wake within cooldown must NOT loop-restart Chromium.
+        ctrl._request_blank(t_rec + 1.0)
+        ctrl.on_cover_committed(t_rec + 1.05)
+        ctrl.on_power_key(1, t_rec + 2.0)
+        ctrl.on_power_key(0, t_rec + 2.1)
+        self.assertEqual(ctrl.on_cover_release_timeout(t_rec + 2.1 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertIsNone(
+            ctrl.on_neutral_recover_timeout(t_rec + 2.1 + ks.NEUTRAL_AFTER_SECS + ks.NEUTRAL_RECOVER_AFTER_SECS)
+        )
+        self.assertEqual(recovered, ["recover"])
+
+    def test_row_3294_neutral_recovery_cancels_when_lock_screen_arrives_in_time(self):
+        recovered = []
+        recover_timers = []
+        ctrl, _events, _scheduled, releases = self._make_controller(
+            recover_page=lambda: recovered.append("recover"),
+            schedule_neutral_recover=lambda secs: recover_timers.append(("schedule", secs)),
+            cancel_neutral_recover=lambda: recover_timers.append(("cancel", None)),
+        )
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_lock_changed(True, False, 10.0)
+        ctrl.on_power_key(1, 10.9)
+        ctrl.on_power_key(0, 11.0)
+        self.assertEqual(ctrl.on_cover_release_timeout(11.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        # Page catches up and draws the lock screen before NEUTRAL_RECOVER_AFTER_SECS.
+        self.assertEqual(ctrl.on_page_shows((True, False), 13.0), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(13.0 + releases[-1][1]), "hide_cover")
+        self.assertIn(("cancel", None), recover_timers)
+        self.assertIsNone(ctrl.on_neutral_recover_timeout(20.0))
+        self.assertEqual(recovered, [])
+
     def test_row_1617_a_page_without_marks_or_loaded_anew_leaves_the_cover_to_the_clock(self):
         ctrl, _events, releases = self._woken_after_lock(reports=False)
         self.assertEqual(ctrl.on_cover_release_timeout(10.0 + ks.LOCK_COVER_MIN_LOCK_AGE_SECS), "hide_cover")
