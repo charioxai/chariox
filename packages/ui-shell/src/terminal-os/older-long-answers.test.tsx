@@ -23,7 +23,7 @@ const longRow = (sequence: number, kind: string, whole: string) => ({
 })
 
 /** Five settled turns with long answers; the page brought the whole text of the fourth along, as the kernel's 1 MB of prefetched text does. */
-async function openConversation(t: TestContext, longPromptOf?: number, missing: ReadonlySet<string> = new Set(), pass = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)), waitForOlder?: Promise<void>) {
+async function openConversation(t: TestContext, longPromptOf?: number, missing: ReadonlySet<string> = new Set(), pass = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)), waitForOlder?: Promise<void>, inline = false) {
   const contents = new Map<string, unknown>()
   const turns = [1, 2, 3, 4, 5].map(turn => {
     const reply = longRow(turn * 10 + 1, "provider_output", answer(turn))
@@ -34,10 +34,10 @@ async function openConversation(t: TestContext, longPromptOf?: number, missing: 
     return {
       turn_id: `turn-${turn}`, prompt_id: `turn-${turn}`, started_at_ms: turn * 10, completed_at_ms: turn * 10 + 1, lifecycle: "completed",
       user_prompt: long ? prompt.row : { entry_index: turn * 10, entry: { kind: "user_prompt", agent_id: "agent-1", text: `Question ${turn}` } },
-      entries: [reply.row], blobs: long ? [prompt.blob, reply.blob] : [reply.blob],
+      entries: inline ? [{ entry_index: turn * 10 + 1, entry: { kind: "provider_output", agent_id: "agent-1", text: "word ".repeat(1020) + `Answer ${turn} ends` } }] : [reply.row], blobs: inline ? [] : long ? [prompt.blob, reply.blob] : [reply.blob],
     }
   })
-  const history = { SessionHistoryOutline: { agents: [{ agent_id: "agent-1", turns, next_cursor: undefined, prefetched_blobs: [contents.get(blobOf(41))] }] } }
+  const history = { SessionHistoryOutline: { agents: [{ agent_id: "agent-1", turns, next_cursor: undefined, prefetched_blobs: inline ? [] : [contents.get(blobOf(41))] }] } }
   const asked: string[] = []
   const page = await mount(t, {
     localKernelId: id("k1"),
@@ -235,4 +235,19 @@ test("row 2815: Copy during Select All waits for the full text", async t => {
   assert.equal(copied.length, 1)
   assert.ok(copied[0]!.includes("Answer 1 ends"))
   assert.doesNotMatch(copied[0]!, /Loading the rest/)
+})
+
+test("row 2815: inline answers keep native Select All without watchers or extra reads", async t => {
+  const view = await openConversation(t, undefined, undefined, undefined, undefined, true)
+  assert.deepEqual(view.whole(), [1, 2, 3, 4, 5])
+  const pane = view.page.doc.querySelector("[data-room-pane='agent-1'] .agent-terminal")!
+  const win = pane.ownerDocument.defaultView!
+  for (const metaKey of [true, false]) {
+    const event = new win.KeyboardEvent("keydown", { key: "a", ctrlKey: !metaKey, metaKey, bubbles: true, cancelable: true })
+    await act(async () => { pane.dispatchEvent(event) })
+    assert.equal(event.defaultPrevented, false)
+  }
+  assert.equal(view.watchers().size, 0)
+  assert.equal(pane.querySelector("[data-answer-rest]"), null)
+  assert.deepEqual(view.asked, [])
 })
