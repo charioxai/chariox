@@ -1428,6 +1428,7 @@ async fn an_unreadable_account_entry_leaves_the_room_and_account_lists() {
     }
 
     // The person removes the damaged account; its file goes aside and the other account stays.
+    fixture.unlock(PASSPHRASE).await.unwrap();
     fixture
         .send(
             serde_json::from_value(serde_json::json!({ "RemoveProviderAccountProfile": {

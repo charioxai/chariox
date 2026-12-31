@@ -329,6 +329,72 @@ pub fn set_aside_unreadable_account_entry(
     )
 }
 
+/// The sign-in of a damaged account on its way out. Dropped without `finish`, its token goes back
+/// into the Vault and its file to its place: a removal that fails leaves the sign-in as it was.
+pub struct UnreadableSignInRemoval {
+    aside: Option<crate::credential::SetAsideEntry>,
+    token: Option<(
+        crate::secret::RuntimeSecretService,
+        zeroize::Zeroizing<String>,
+    )>,
+    credential_id: String,
+}
+
+impl UnreadableSignInRemoval {
+    pub fn finish(mut self) {
+        self.token = None;
+        if let Some(aside) = self.aside.take() {
+            aside.keep();
+        }
+    }
+}
+
+impl Drop for UnreadableSignInRemoval {
+    fn drop(&mut self) {
+        if let Some((service, token)) = self.token.take() {
+            if let Err(error) = service.set_vault_secret(&self.credential_id, &token) {
+                tracing::error!(%error, id = self.credential_id, "a sign-in could not be put back");
+            }
+        }
+    }
+}
+
+/// Takes the sign-in of an account whose entry cannot be read: the file goes aside, and the token
+/// leaves the Vault as that of any removed account does, because nobody could see or delete it
+/// afterwards. A token that another entry uses too stays. `None` when the entry can be read.
+pub fn remove_unreadable_provider_account_credential(
+    config: &DaemonConfig,
+    owner_user_id: &str,
+    provider: &str,
+    profile_id: &str,
+) -> Result<Option<UnreadableSignInRemoval>, DaemonError> {
+    let credential_id = provider_account_credential_id(owner_user_id, provider, profile_id);
+    let registry = crate::credential::CharioxCredentialRegistry::user()?;
+    let Some(aside) = registry.set_aside_unreadable(&credential_id)? else {
+        return Ok(None);
+    };
+    let mut removal = UnreadableSignInRemoval {
+        aside: Some(aside),
+        token: None,
+        credential_id,
+    };
+    let id = removal.credential_id.as_str();
+    if registry.other_handle_using_vault_key(id, id)?.is_some()
+        || !crate::managed_context::target_vault::target_vault_exists(config)?
+    {
+        return Ok(Some(removal));
+    }
+    let service = crate::secret::RuntimeSecretService::with_vault_config(
+        Vec::new(),
+        &config.user_config.credential_vault,
+    )?;
+    if let Some(token) = service.vault_secret_for_dictation(id)? {
+        let (service, _) = removal.token.insert((service, token));
+        service.delete_vault_secret(&removal.credential_id)?;
+    }
+    Ok(Some(removal))
+}
+
 /// Removes the account's Vault credential and its record, as an undone transfer leaves none.
 pub fn remove_provider_account_credential(
     config: &DaemonConfig,
