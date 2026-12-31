@@ -1,6 +1,7 @@
 // MP-08/MP-10/MP-11:536 is the default-crop activation floor, not a519 region bump.
 import test from 'node:test';import assert from 'node:assert/strict';
 import {attachBrowserDisplay} from './presenter.mjs';
+import {displayGeometryMatches,regionBindingCurrent} from './region-binding.mjs';
 const result={source_kind:'region',binding_id:'r',document_id:'d',sequence:3,generation:2,subscription_id:'s',codec:'avc1.420033',bitrate:8000000,device_scale_factor:1,css_width:1264,css_height:712};
 for(const version of [535,536])test(`MP-08/MP-10/MP-11 default crop floor${version}`,async()=>{
  const ops=[],document=Object.assign(new EventTarget(),{hidden:false});
@@ -67,4 +68,34 @@ for(const [capabilities,expected] of [[undefined,undefined],[[],undefined],[['vi
  const stream=await attachBrowserDisplay(canvas,transport,{tab_id:'t',generation:2},{codec:'avc1.420033'});
  try{assert.equal(commands.find(c=>c.op==='display_subscribe').resize_rebind,expected);assert.equal(stream.binding.resize_rebind,expected);}
  finally{await stream.close();}
+});
+// Row 3241 (C1): a Retina (scale=2) region encodes motion at CSS size (motion=1); compare against the
+// 2560x1600 encoded-picture bound (matching wholePageBindingCurrent) without raising the limit.
+test('Row 3241 C1: admits 1290x768 region at scale 2 and still refuses pictures above 2560x1600',async()=>{
+ const wide={...result,source_kind:'region',binding_id:'b-wide',document_id:'doc',sequence:1,device_scale_factor:2,css_width:1290,css_height:768,region_offset:{x:0,y:0}};
+ assert.equal(regionBindingCurrent(wide),true,'1290x768 at scale 2 fits within 2560x1600 encoded bound');
+ assert.equal(displayGeometryMatches(wide,{document_id:'doc',css_width:1290,css_height:768,device_scale_factor:2}),true);
+ const ops=[],document=Object.assign(new EventTarget(),{hidden:false});
+ const canvas={ownerDocument:document,width:1,height:1,getContext:()=>({})};
+ const target={kind:'region',mirror_subscription_id:'m',document_id:'doc',sequence:1,region_id:'n1'};
+ const transport={kernelProtocolVersion:1067,displayEventEncoding:'CXD1',onEvent:()=>()=>{},
+  request:async({KernelBrowser:{command}})=>{ops.push(command.op);return {KernelBrowser:{result:command.op==='display_subscribe'?wide:{}}}}};
+ const stream=await attachBrowserDisplay(canvas,transport,{tab_id:'t',generation:2,target},{codec:'avc1.420033',deviceScaleFactor:2,target});
+ try{assert.equal(stream.binding.css_width,1290);assert.equal(stream.binding.css_height,768);assert.equal(stream.binding.device_scale_factor,2);}
+ finally{await stream.close();}
+ assert.deepEqual(ops,['display_subscribe','unsubscribe']);
+
+ for(const [css_width,css_height,scale] of [[2562,768,2],[1290,1602,2],[2562,768,1],[1290,1602,1]]){
+  const oversized={...wide,css_width,css_height,device_scale_factor:scale};
+  assert.equal(regionBindingCurrent(oversized),false,`${css_width}x${css_height} at scale ${scale} must remain refused`);
+  const badOps=[];
+  const badTransport={kernelProtocolVersion:1067,displayEventEncoding:'CXD1',onEvent:()=>()=>{},
+   request:async({KernelBrowser:{command}})=>{badOps.push(command.op);return {KernelBrowser:{result:command.op==='display_subscribe'?oversized:{}}}}};
+  await assert.rejects(
+   attachBrowserDisplay(canvas,badTransport,{tab_id:'t',generation:2,target},{codec:'avc1.420033',deviceScaleFactor:scale,target}),
+   /invalid region negotiation/,
+   `oversized ${css_width}x${css_height} at scale ${scale} must be refused and unsubscribed`,
+  );
+  assert.deepEqual(badOps,['display_subscribe','unsubscribe']);
+ }
 });
