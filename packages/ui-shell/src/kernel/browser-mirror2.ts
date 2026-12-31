@@ -2820,42 +2820,55 @@ export class BrowserMirror2Renderer {
           this.wheelTakeMode = null
         }
         if (taken === 'scrolled') event.preventDefault()
-        this.localScrollAt = performance.now(); this.scrollCooldownSuppressed = false
-        if (rootDoc && (this.wheel.rootTarget(rootDoc) || Boolean(rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry)))) this.localRootScrollAt = this.localScrollAt
-        if (taken !== 'page' && !wheel.ctrlKey) {
-          // Row 2564: a wheel before any pointer move is the first word of where the pointer rests.
-          if (!wheel.buttons && !this.pointerReported && this.pendingMove === null) this.queueHoverMove(doc, wheel.clientX, wheel.clientY, null)
-          const moved = this.wheel.lastMoved()
-          const rootMoved = (doc === this.doc && this.wheel.rootTarget(doc) !== null) || view.scrollX !== x || view.scrollY !== y
-          const dx = wheel.shiftKey && !wheel.deltaX ? wheel.deltaY : wheel.deltaX
-          const dy = wheel.shiftKey && !wheel.deltaX ? 0 : wheel.deltaY
-          // A wheel chained from a child frame into the top document leaves the child unmoved: the top document owns it.
-          const topMoved = !!rootDoc && rootDoc !== doc && Boolean(this.wheel.rootTarget(rootDoc) || rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry))
-          const ownerEl = moved ?? (rootMoved ? doc.scrollingElement ?? doc.documentElement : topMoved ? rootDoc!.scrollingElement ?? rootDoc!.documentElement : this.wheelOwner(hitTarget, doc, dx, dy))
-          if (ownerEl) {
-            const od = ownerEl.ownerDocument, ownerDoc = ownerEl === od.scrollingElement || ownerEl === od.documentElement || (ownerEl === od.body && !isIndependentBodyScroller(ownerEl)) ? od : null
-            const owner: Node = ownerDoc ?? ownerEl
-            if (observeMode) this.observedWheelScrollers.add(owner)
-            else this.observedWheelScrollers.delete(owner)
-            this.localScrollByTarget.set(owner, this.localScrollAt)
-            this.applied.delete(owner)
-            if (ownerDoc === this.doc) {
-              this.localRootScrollAt = this.localScrollAt
-              this.deferredRoot = null
-            } else {
-              this.deferred.delete(ownerEl)
-              if (ownerDoc) this.deferred.delete(ownerDoc.documentElement)
+        // Row 3277: in observe mode (`chariox-wheel="2"`), native-delegated wheel gestures (Shift+wheel,
+        // line/page deltas, scroll-snap scrollers) must forward via `scroll` with preventDefault() instead of
+        // letting the browser scroll natively and emit a trailing `fromWheel=false` `scroll_to` that would
+        // overwrite a conditional listener's cancellation.
+        if (observeMode && taken === 'native') {
+          if (view.scrollX !== x || view.scrollY !== y) this.applied.set(doc, [view.scrollX, view.scrollY])
+          const movedEl = this.wheel.lastMoved()
+          if (movedEl && movedEl.isConnected && movedEl !== doc.scrollingElement && movedEl !== doc.documentElement) {
+            this.applied.set(movedEl, [movedEl.scrollLeft, movedEl.scrollTop])
+          }
+          forward = true
+        } else {
+          this.localScrollAt = performance.now(); this.scrollCooldownSuppressed = false
+          if (rootDoc && (this.wheel.rootTarget(rootDoc) || Boolean(rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry)))) this.localRootScrollAt = this.localScrollAt
+          if (taken !== 'page' && !wheel.ctrlKey) {
+            // Row 2564: a wheel before any pointer move is the first word of where the pointer rests.
+            if (!wheel.buttons && !this.pointerReported && this.pendingMove === null) this.queueHoverMove(doc, wheel.clientX, wheel.clientY, null)
+            const moved = this.wheel.lastMoved()
+            const rootMoved = (doc === this.doc && this.wheel.rootTarget(doc) !== null) || view.scrollX !== x || view.scrollY !== y
+            const dx = wheel.shiftKey && !wheel.deltaX ? wheel.deltaY : wheel.deltaX
+            const dy = wheel.shiftKey && !wheel.deltaX ? 0 : wheel.deltaY
+            // A wheel chained from a child frame into the top document leaves the child unmoved: the top document owns it.
+            const topMoved = !!rootDoc && rootDoc !== doc && Boolean(this.wheel.rootTarget(rootDoc) || rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry))
+            const ownerEl = moved ?? (rootMoved ? doc.scrollingElement ?? doc.documentElement : topMoved ? rootDoc!.scrollingElement ?? rootDoc!.documentElement : this.wheelOwner(hitTarget, doc, dx, dy))
+            if (ownerEl) {
+              const od = ownerEl.ownerDocument, ownerDoc = ownerEl === od.scrollingElement || ownerEl === od.documentElement || (ownerEl === od.body && !isIndependentBodyScroller(ownerEl)) ? od : null
+              const owner: Node = ownerDoc ?? ownerEl
+              if (observeMode) this.observedWheelScrollers.add(owner)
+              else this.observedWheelScrollers.delete(owner)
+              this.localScrollByTarget.set(owner, this.localScrollAt)
+              this.applied.delete(owner)
+              if (ownerDoc === this.doc) {
+                this.localRootScrollAt = this.localScrollAt
+                this.deferredRoot = null
+              } else {
+                this.deferred.delete(ownerEl)
+                if (ownerDoc) this.deferred.delete(ownerDoc.documentElement)
+              }
+            }
+            if (observeMode && hit) {
+              const restKey = observeWheelId ?? hit.id
+              if (this.wheelRestTarget !== restKey) { this.wheelRest = new WheelScrollAccumulator(); this.wheelRestTarget = restKey }
+              const delta = this.wheelRest.take(wheelX, wheelY, wheel.deltaMode, viewport)
+              if (delta) this.enqueue({ kind: 'scroll', node_id: hit.id, ...offset(hit.el, wheel), ...delta }, undefined, undefined, undefined, undefined, undefined, observeWheelId)
             }
           }
-          if (observeMode && hit) {
-            const restKey = observeWheelId ?? hit.id
-            if (this.wheelRestTarget !== restKey) { this.wheelRest = new WheelScrollAccumulator(); this.wheelRestTarget = restKey }
-            const delta = this.wheelRest.take(wheelX, wheelY, wheel.deltaMode, viewport)
-            if (delta) this.enqueue({ kind: 'scroll', node_id: hit.id, ...offset(hit.el, wheel), ...delta }, undefined, undefined, undefined, undefined, undefined, observeWheelId)
-          }
+          // Nothing here scrolls (a map page): the kernel's page owns the wheel, as it does for a tile.
+          forward = taken === 'page'
         }
-        // Nothing here scrolls (a map page): the kernel's page owns the wheel, as it does for a tile.
-        forward = taken === 'page'
       }
       if (!hit || !forward) return
       forwardStep(hit)
@@ -3238,7 +3251,7 @@ export class BrowserMirror2Renderer {
     this.scrollTargets = new Set()
     for (const el of settled) {
       const doc = el.ownerDocument, target: Node = el === doc.scrollingElement || el === doc.documentElement || (el === doc.body && !isIndependentBodyScroller(el)) ? doc : el
-      this.sendScrollPosition(target)
+      if (!this.observedWheelScrollers.has(target)) this.sendScrollPosition(target)
     }
     for (const target of targets) {
       this.applied.set(target, target.nodeType === 9 ? [(target as Document).defaultView?.scrollX ?? 0, (target as Document).defaultView?.scrollY ?? 0] : [(target as Element).scrollLeft, (target as Element).scrollTop])

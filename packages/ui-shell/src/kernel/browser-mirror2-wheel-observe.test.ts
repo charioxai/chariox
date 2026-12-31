@@ -170,19 +170,24 @@ function makeObserveEnv(latency = 0) {
   const emit = (type: string, event: Record<string, unknown>) => {
     for (const fn of docListeners.get(type) ?? []) fn(event)
   }
-  const wheelEvent = (target: Record<string, unknown>, path: Array<Record<string, unknown>>, deltaY: number) => ({
-    target,
-    clientX: 40,
-    clientY: 40,
-    deltaX: 0,
-    deltaY,
-    deltaMode: 0,
-    ctrlKey: false,
-    shiftKey: false,
-    buttons: 0,
-    preventDefault() {},
-    composedPath: () => [...path, doc, view],
-  })
+  const wheelEvent = (target: Record<string, unknown>, path: Array<Record<string, unknown>>, deltaY: number, extra: Record<string, unknown> = {}) => {
+    const ev: Record<string, unknown> = {
+      target,
+      clientX: 40,
+      clientY: 40,
+      deltaX: 0,
+      deltaY,
+      deltaMode: 0,
+      ctrlKey: false,
+      shiftKey: false,
+      buttons: 0,
+      defaultPrevented: false,
+      preventDefault() { ev.defaultPrevented = true },
+      composedPath: () => [...path, doc, view],
+      ...extra,
+    }
+    return ev
+  }
   const cleanup = () => {
     renderer.close()
     globalThis.requestAnimationFrame = origRaf
@@ -336,6 +341,67 @@ test('re-promotion (page_wheel false->true or chariox-wheel 2->1) cancels local 
       ops: [{ op: 'attr', id: 'n6', name: 'chariox-wheel', value: '1' }],
     })
     assert.equal(env.getScrollY(), 0, 'subtree chariox-wheel 2->1 promotion must snap outer page back to prevented scroll y=0')
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('observe-mode Shift+wheel and scroll-snap turns forward via scroll with preventDefault and never emit scroll_to', async () => {
+  const env = makeObserveEnv(0)
+  try {
+    // 1. Make root horizontally scrollable so Shift+wheel returns 'native' from Mirror2Wheel.take().
+    env.docEl.scrollWidth = 2400
+    const origGetStyle = env.view.getComputedStyle
+    let snapY = false
+    env.view.getComputedStyle = (el: unknown) => {
+      const base = origGetStyle(el) as Record<string, string>
+      if (el === env.docEl) {
+        const merged: Record<string, string> = { ...base, overflowX: 'auto', scrollSnapType: snapY ? 'y mandatory' : 'none' }
+        return new Proxy(merged, { get: (t, k) => (typeof k === 'string' && k in t ? t[k] : '') })
+      }
+      return base
+    }
+
+    // Start an observed vertical glide first, then send Shift+wheel (native path):
+    // must preventDefault (no native scroll_to), settle without emitting scroll_to, and forward delta_x: 120.
+    env.emit('wheel', env.wheelEvent(env.p1, [env.p1, env.body, env.docEl], 120))
+    await pause(25)
+    env.flushRafs()
+    env.sent.length = 0
+
+    const shiftEv = env.wheelEvent(env.p1, [env.p1, env.body, env.docEl], 120, { shiftKey: true })
+    env.emit('wheel', shiftEv)
+    await pause(10)
+
+    assert.equal(shiftEv.defaultPrevented, true, 'observe-mode Shift+wheel must preventDefault to avoid native scroll_to echo')
+    assert.equal(env.sent.filter(a => a.kind === 'scroll_to').length, 0, 'observe-mode Shift+wheel must never emit scroll_to')
+    const shiftWheels = env.sent.filter(a => a.kind === 'scroll')
+    assert.equal(shiftWheels.length, 1)
+    assert.equal(shiftWheels[0]!.delta_x, 120)
+    assert.equal(shiftWheels[0]!.delta_y, 0)
+
+    // 2. Scroll-snap scroller (scroll-snap-type: y mandatory) returns 'native' from Mirror2Wheel.take():
+    // must preventDefault and forward real scroll without emitting scroll_to.
+    env.sent.length = 0
+    snapY = true
+    const snapEv = env.wheelEvent(env.p1, [env.p1, env.body, env.docEl], 120)
+    env.emit('wheel', snapEv)
+    await pause(10)
+
+    assert.equal(snapEv.defaultPrevented, true, 'observe-mode snap-scroller wheel must preventDefault')
+    assert.equal(env.sent.filter(a => a.kind === 'scroll_to').length, 0, 'observe-mode snap-scroller wheel must never emit scroll_to')
+    const snapWheels = env.sent.filter(a => a.kind === 'scroll')
+    assert.equal(snapWheels.length, 1)
+    assert.equal(snapWheels[0]!.delta_y, 120)
+
+    // 3. Genuine scrollbar drag afterwards still sends pure scroll_to.
+    env.sent.length = 0
+    env.setScrollY(1400)
+    env.emit('scroll', { target: env.doc })
+    await pause(10)
+    const drags = env.sent.filter(a => a.kind === 'scroll_to')
+    assert.equal(drags.length, 1)
+    assert.equal(drags[0]!.y, 1400)
   } finally {
     env.cleanup()
   }
