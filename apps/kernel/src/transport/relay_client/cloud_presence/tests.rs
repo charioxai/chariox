@@ -95,11 +95,40 @@ async fn a_newer_intent_replaces_a_failing_one_instead_of_waiting_for_its_retry(
 }
 
 #[test]
-fn presence_retry_delay_is_prompt_and_bounded() {
+fn presence_retry_delay_is_prompt_and_backs_off_during_offline_outages() {
     assert_eq!(presence_retry_delay(0), Duration::from_secs(1));
     assert_eq!(presence_retry_delay(1), Duration::from_secs(2));
     assert_eq!(presence_retry_delay(2), Duration::from_secs(4));
-    assert_eq!(presence_retry_delay(9), Duration::from_secs(5));
+    assert_eq!(presence_retry_delay(3), Duration::from_secs(8));
+    assert_eq!(presence_retry_delay(6), Duration::from_secs(64));
+    assert_eq!(presence_retry_delay(9), Duration::from_secs(300));
+    assert_eq!(presence_retry_delay(20), Duration::from_secs(300));
+}
+
+#[tokio::test(start_paused = true)]
+async fn prolonged_offline_outage_backs_off_and_recovers_immediately_on_new_intent() {
+    let cloud = Arc::new(FakeCloud::default());
+    *cloud.failures_left.lock().unwrap() = 50;
+    let publisher = fake_publisher(Arc::clone(&cloud));
+
+    publisher.publish(false, "relay socket disconnected");
+    settle().await;
+    // Advance 10 minutes while offline: exponential backoff (1, 2, 4, 8, 16, 32, 64, 128, 256, 300)
+    // must keep attempts small instead of hammering every 5 seconds (~120 attempts).
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    settle().await;
+    let remaining = *cloud.failures_left.lock().unwrap();
+    let attempts = 50 - remaining;
+    assert!(
+        attempts <= 12,
+        "expected <= 12 offline presence attempts in 10 min, got {attempts}"
+    );
+
+    // Network returns: a new online intent must publish promptly without waiting for the 300 s sleep.
+    *cloud.failures_left.lock().unwrap() = 0;
+    publisher.publish(true, "relay registration sent");
+    settle().await;
+    assert_eq!(*cloud.published.lock().unwrap(), vec![true]);
 }
 
 #[tokio::test(start_paused = true)]

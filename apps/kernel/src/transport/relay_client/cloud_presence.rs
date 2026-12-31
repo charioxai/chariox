@@ -26,7 +26,9 @@ const CLOUD_PRESENCE_SHUTDOWN_TIMEOUT: Duration =
         .saturating_mul(2);
 
 const CLOUD_PRESENCE_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
-const CLOUD_PRESENCE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+// Keep the first retries prompt (1s, 2s, 4s) for transient drops, then back off up to 5 minutes
+// during prolonged offline / flight-mode outages so the phone does not wake every 5 s for hours.
+const CLOUD_PRESENCE_RETRY_MAX_DELAY: Duration = Duration::from_secs(300);
 const CLOUD_PRESENCE_OFFLINE_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -269,7 +271,7 @@ where
 
 fn presence_retry_delay(attempt: u32) -> Duration {
     CLOUD_PRESENCE_RETRY_BASE_DELAY
-        .saturating_mul(1_u32 << attempt.min(3))
+        .saturating_mul(1_u32 << attempt.min(9))
         .min(CLOUD_PRESENCE_RETRY_MAX_DELAY)
 }
 
