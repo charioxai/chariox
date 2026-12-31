@@ -100,6 +100,8 @@ export function startKernelInventoryStore(deps: InventoryStoreDeps): KernelInven
 
   const read = (): Promise<void> => {
     locked = false
+    retrying?.()
+    retrying = null
     if (reading) { again = true; return reading }
     const run = async () => {
       do {

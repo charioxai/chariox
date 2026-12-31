@@ -16,6 +16,7 @@ import { widthFromDrag, type WindowTab } from "@chariox/terminal-os-model"
 import { AgentDot } from "../agent-pane.js"
 import { Icon } from "../icon.js"
 import { KernelStatus, LiveKernelStatus, rowConnectivity } from "../kernel-status.js"
+import { ListLoadFailed, useDirectoryListState } from "../list-load-state.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { OptionChooser } from "../option-chooser.js"
 import { ProviderIcon } from "../provider-icon.js"
@@ -91,6 +92,12 @@ export const AssistantsWindow = memo(function AssistantsWindow({
     [assistants, activeMachineFilter],
   )
   const minuteNow = useMinuteNow(panelVisible && visibleAssistants.length > 0)
+
+  const assistantsList = useDirectoryListState(navigator, {
+    hasItems: visibleAssistants.length > 0,
+    roomKernels: kernels,
+    roomKernelFilter: activeMachineFilter,
+  })
 
   const defaultAssistant = useMemo(() => defaultAssistantOf(assistants), [assistants])
   const defaultKey = defaultAssistant ? assistantKey(defaultAssistant) : null
@@ -220,7 +227,11 @@ export const AssistantsWindow = memo(function AssistantsWindow({
             </div>
 
             <div className="assistants-panel-list" role="group" aria-label="Assistants">
-              {visibleAssistants.length === 0 ? (
+              {assistantsList.state === "loading" ? (
+                <p className="assistants-panel-empty" data-deferred-loading="true" data-assistants-loading="true">Loading assistants…</p>
+              ) : assistantsList.state === "failed" ? (
+                <p className="assistants-panel-empty" data-assistants-panel-error>Couldn’t load assistants.</p>
+              ) : assistantsList.state === "empty" ? (
                 <p className="assistants-panel-empty">
                   {activeMachineLabel ? `No assistants on ${activeMachineLabel}.` : "No assistants yet."}
                 </p>
@@ -280,6 +291,18 @@ export const AssistantsWindow = memo(function AssistantsWindow({
             session={sessionFor?.(selectedAssistant) ?? null}
             roomBrowser={roomBrowser}
             onOpenBrowserTab={onOpenBrowserTab}
+          />
+        ) : !selectedRemoved && assistantsList.state === "loading" ? (
+          <div className="assistants-empty-canvas" data-assistants-loading="true" data-deferred-loading="true">
+            <p>Loading assistants…</p>
+          </div>
+        ) : !selectedRemoved && assistantsList.state === "failed" ? (
+          <ListLoadFailed
+            message="Couldn’t load assistants."
+            onRetry={assistantsList.retry}
+            className="assistants-empty-canvas"
+            retryAction="assistants-retry"
+            wrapperProps={{ "data-assistants-error": "" }}
           />
         ) : (
           <div className="assistants-empty-canvas" data-assistants-empty data-assistant-removed={selectedRemoved || undefined}>

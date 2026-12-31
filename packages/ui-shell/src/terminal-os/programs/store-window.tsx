@@ -10,6 +10,7 @@ import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
 import { AppIconArtwork } from "../app-icon.js"
 import { Icon } from "../icon.js"
 import { LiveKernelStatus } from "../kernel-status.js"
+import { ListLoadFailed, useDirectoryListState } from "../list-load-state.js"
 import { OptionChooser } from "../lazy-surfaces.js"
 import type { UninstallAppTarget, WatchReinstall } from "../uninstall-app-confirm.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
@@ -81,6 +82,7 @@ export const StoreWindow = memo(function StoreWindow({
 }) {
   ensureStoreStyles()
   const kernelStore = useStore(navigator.kernels)
+  const directoryList = useDirectoryListState(navigator, { hasItems: false })
   const ownKernels = useMemo(() => kernels.filter(k => !k.shared), [kernels])
   const userPickedRef = useRef(false)
   const [unusableKernelIds, setUnusableKernelIds] = useState<ReadonlySet<KernelId>>(() => new Set())
@@ -233,12 +235,24 @@ export const StoreWindow = memo(function StoreWindow({
 
       <div className="store-body">
         {!targetKernel ? (
-          <div className="store-empty" data-store-no-machine>
-            <p>Connect a machine to browse and install Apps from the Store.</p>
-          </div>
+          directoryList.state === "loading" ? (
+            <div className="store-empty" data-deferred-loading="true" data-store-loading="true"><p>Loading Store…</p></div>
+          ) : directoryList.state === "failed" ? (
+            <ListLoadFailed
+              message="Couldn’t load the Store."
+              onRetry={directoryList.retry}
+              className="store-empty"
+              retryAction="store-retry"
+              messageProps={{ "data-store-error": "" }}
+            />
+          ) : (
+            <div className="store-empty" data-store-no-machine>
+              <p>Connect a machine to browse and install Apps from the Store.</p>
+            </div>
+          )
         ) : selectedAppId ? (
           detailLoading && !detail ? (
-            <div className="store-empty"><p>Loading App details…</p></div>
+            <div className="store-empty" data-deferred-loading="true" data-store-detail-loading="true"><p>Loading App details…</p></div>
           ) : detail ? (
             <div className="store-detail" data-store-detail={detail.appId}>
               <div className="store-detail-top">
@@ -352,16 +366,20 @@ export const StoreWindow = memo(function StoreWindow({
             </div>
 
             {error && apps.length === 0 && !notConfigured ? (
-              <div className="store-empty" data-store-locked={locked ? "true" : undefined}>
-                <p role="alert" data-store-error>{error}</p>
-                <ActionButton kind="secondary" onClick={retry}>Retry</ActionButton>
-              </div>
+              <ListLoadFailed
+                message={error}
+                onRetry={retry}
+                className="store-empty"
+                retryAction="store-retry"
+                wrapperProps={{ "data-store-locked": locked ? "true" : undefined }}
+                messageProps={{ "data-store-error": "" }}
+              />
             ) : notConfigured ? (
               <div className="store-empty" data-store-not-configured>
                 <p>{notConfigured}</p>
               </div>
             ) : loading && apps.length === 0 ? (
-              <div className="store-empty"><p>Loading Store…</p></div>
+              <div className="store-empty" data-deferred-loading="true" data-store-loading="true"><p>Loading Store…</p></div>
             ) : visibleApps.length === 0 ? (
               <div className="store-empty" data-store-empty>
                 <p>{filter === "installed" ? `No Store Apps installed on ${targetKernel.name} yet.` : "No matching Apps found."}</p>

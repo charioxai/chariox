@@ -22,7 +22,9 @@ export const assistantsStyles = `
 .terminal-os .assistant-window-row-machine { display: inline-flex; min-width: 0; align-items: center; gap: var(--density-pad-block); color: var(--muted); }
 .terminal-os .assistant-window-row-machine .kernel-status-dot { width: calc(var(--density-pad-block) * 1.75); height: calc(var(--density-pad-block) * 1.75); flex: none; }
 .terminal-os .assistant-window-row-machine-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@keyframes assistants-deferred-reveal { from { opacity: 0; } to { opacity: 1; } }
 .terminal-os .assistants-panel-empty { margin: 0; padding: var(--density-pad-block); color: var(--muted); }
+.terminal-os :is(.assistants-panel-empty, .assistants-empty-canvas)[data-deferred-loading="true"] { animation: assistants-deferred-reveal var(--motion-120) ease calc(var(--ms) * 300) both; }
 .terminal-os .assistants-workspace { display: flex; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; }
 .terminal-os .assistants-thread-host { display: flex; min-width: 0; min-height: 0; flex: 1 1 auto; flex-direction: column; overflow: hidden; padding: var(--density-gap); }
 .terminal-os .assistants-thread-host > .agent-pane,

@@ -418,6 +418,10 @@ const STORE_CSS = `
   gap: var(--density-pad-block);
   line-height: 1.45;
 }
+@keyframes store-deferred-reveal {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
 .store-empty {
   padding: calc(var(--density-gap) * 4) calc(var(--density-gap) * 2);
   text-align: center;
@@ -425,6 +429,9 @@ const STORE_CSS = `
   display: grid;
   gap: var(--density-gap);
   justify-items: center;
+}
+.store-empty[data-deferred-loading="true"] {
+  animation: store-deferred-reveal var(--motion-120) ease calc(var(--ms) * 300) both;
 }
 /* The button, the ring and Open take turns in one place of one size: as wide as its widest label, as high as the ring. */
 .store-action {
