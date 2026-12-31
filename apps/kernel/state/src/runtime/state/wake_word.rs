@@ -544,6 +544,11 @@ impl KernelRuntimeState {
 
             let Some((source, stopped_kind, replaced_by_press, seen_ended_up_to)) = capture_outcome
             else {
+                // cal1 1028655 #2: if capture close timed out (or ended without a FinishSource),
+                // release our card and report active:false under `talk_owner` (never touching a
+                // newer talk).
+                device.clear_talk_for(talk_owner);
+                device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
                 continue;
             };
 
@@ -1509,6 +1514,152 @@ mod tests {
         assert!(
             device.talk().is_none(),
             "Hey phone answer must NOT remain readable on locked screen after re-lock"
+        );
+    }
+
+    /// cal1 1028655 #2 + test (b):
+    /// 1) Power stops a `"Hey phone"` listening capture via real `DeviceServices` `TalkKeySignal`
+    ///    (`E >= S` with `S = begin_unkeyed_talk_start_ms()`), closing `FinishableAudio` cleanly
+    ///    with `ListenEndReason::Power` (never `Limit`) so spoken words are preserved.
+    /// 2) If capture close times out (`capture_outcome == None`), cleanup under `talk_owner`
+    ///    clears `device.talk()`, `device.talk_in_progress()`, and writes `active: false` with
+    ///    `started_ms = S` in `chariox-kiosk-talk-state` without touching a newer talk owner.
+    #[tokio::test]
+    async fn cal1_1028655_power_ends_hey_phone_while_listening_and_close_timeout_clears_state() {
+        use crate::calls::{CallFuture, CallTranscriber};
+        use crate::device::{DeviceEnvironment, DeviceServices};
+        use crate::local::{LockTalk, LockTalkState};
+        use crate::runtime::state::press_to_talk::FinishableAudio;
+        use crate::voice::press_to_talk::{capture_auto_end, finish_auto_end, ListenEndReason};
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt as _;
+
+        struct ConstantStt;
+        impl CallTranscriber for ConstantStt {
+            fn early_decode(&self) -> bool {
+                false
+            }
+            fn decodes_slowly(&self) -> bool {
+                false
+            }
+            fn transcribe_16khz_pcm<'a>(&'a self, _sound: &'a [u8]) -> CallFuture<'a, String> {
+                Box::pin(async { Ok("turn on the porch light".to_owned()) })
+            }
+        }
+
+        let dir = crate::test_support::TestTempDir::new("chariox-cal1-1028655-hey-phone-power");
+        let talk_state_file = dir.path().join("chariox-kiosk-talk-state");
+        let mut env = DeviceEnvironment::without_buses(dir.path());
+        env.runtime_dir = Some(dir.path().to_path_buf());
+        let device = Arc::new(DeviceServices::new(env));
+
+        // Simulate an older key talk N0=1000 so Hey phone S > N0 comes from the same boot clock.
+        let wake_start_ms = device.begin_unkeyed_talk_start_ms().max(1_001);
+        let talk_owner = device.claim_talk_display();
+        device.show_talk_for(talk_owner, Some(LockTalk::new(LockTalkState::Listening)));
+        device.report_kiosk_talk_state_for(talk_owner, true, Some(wake_start_ms));
+
+        let mut signal = device.subscribe_talk_signal();
+        let post_wake_press_base = device.taken_talk_press();
+        let mut locked = device.subscribe_lock_changes();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut stop_tx = Some(stop_tx);
+        let external_reason: Arc<std::sync::Mutex<Option<ListenEndReason>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        // 20 ms of loud speech tone (-18 dBFS) streamed continuously until Power closes the stream.
+        let mut chunk = Vec::with_capacity(640);
+        for i in 0..320usize {
+            let v = ((i as f32 * 0.25).sin() * 6000.0) as i16;
+            chunk.extend_from_slice(&v.to_le_bytes());
+        }
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let feeder = tokio::spawn(async move {
+            loop {
+                if writer.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let stream = FinishableAudio::new(reader, stop_rx);
+        let stt: Arc<dyn CallTranscriber> = Arc::new(ConstantStt);
+        let cap_fut = capture_auto_end(
+            stream,
+            stt,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&external_reason)),
+            |_| {},
+        );
+        tokio::pin!(cap_fut);
+
+        // Press Power 120 ms into Hey phone listening via real `DeviceServices::stop_talk_from_power`.
+        let dev_stopper = Arc::clone(&device);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            dev_stopper.stop_talk_from_power();
+        });
+
+        let outcome = run_post_wake(
+            &mut cap_fut,
+            std::future::pending::<()>(),
+            &mut signal,
+            post_wake_press_base,
+            wake_start_ms,
+            0,
+            &mut locked,
+            false,
+            || {},
+        )
+        .await;
+        assert!(
+            matches!(outcome, PostWakeOutcome::Stopped(TalkStopSource::Power)),
+            "Power must stop Hey phone via E >= S"
+        );
+        *external_reason.lock().unwrap() = Some(ListenEndReason::Power);
+        if let Some(tx) = stop_tx.take() {
+            let _ = tx.send(());
+        }
+        let captured = tokio::time::timeout(Duration::from_secs(2), &mut cap_fut)
+            .await
+            .expect("closing FinishableAudio must return CapturedAutoEnd promptly");
+        feeder.abort();
+        assert_eq!(
+            captured.end_reason(),
+            ListenEndReason::Power,
+            "Power stop must record ListenEndReason::Power (not Limit)"
+        );
+        let finished = finish_auto_end(captured, Duration::from_secs(5), |_| {}).await;
+        assert_eq!(finished.state, LockTalkState::Heard);
+        assert_eq!(finished.words, "turn on the porch light");
+
+        // 2. Close-timeout fallback (`cal1` 1028655 #2): clear_talk_for + report active:false
+        //    clears card, clears talk_in_progress, and writes active:false with S = wake_start_ms.
+        let saw_clear = Arc::new(AtomicBool::new(false));
+        device.clear_talk_for(talk_owner);
+        device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+        saw_clear.store(device.talk().is_none(), Ordering::SeqCst);
+        assert!(saw_clear.load(Ordering::SeqCst));
+        assert!(!device.talk_in_progress());
+        let raw = std::fs::read_to_string(&talk_state_file).expect("talk state file written");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.get("active"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            parsed.get("talk_pressed_ms"),
+            Some(&serde_json::Value::from(wake_start_ms))
+        );
+
+        // And if a newer talk already claimed ownership, stale `talk_owner` cleanup is a no-op!
+        let newer = device.claim_talk_display();
+        device.show_talk_for(newer, Some(LockTalk::new(LockTalkState::Listening)));
+        device.clear_talk_for(talk_owner);
+        assert_eq!(
+            device.talk().map(|t| t.state),
+            Some(LockTalkState::Listening),
+            "stale Hey phone cleanup must never clear a newer talk"
         );
     }
 }

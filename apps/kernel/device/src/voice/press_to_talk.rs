@@ -1531,6 +1531,7 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
 
     let (mut first_sound, mut onset_at, mut voiced_at) = (None, None, started);
     let mut last_speech_at = started;
+    let mut consecutive_empty_commits: usize = 0;
     let mut spoke_any = false;
     let mut total_speech_frames: usize = 0;
     let mut end_reason = ListenEndReason::RecorderGone;
@@ -1600,6 +1601,8 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                                     piece.min_words = 0;
                                     drained_segments_dropped += segments_dropped;
                                     piece.status = PieceStatus::AllStranger;
+                                    consecutive_empty_commits =
+                                        consecutive_empty_commits.saturating_add(1);
                                 }
                                 WorkerCommitResult::Words { text, segments_dropped } => {
                                     if segments_dropped > 0 {
@@ -1615,10 +1618,13 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                                         drained_segments_dropped += segments_dropped;
                                         piece.status = PieceStatus::Ready(text);
                                         spoke_any = true;
+                                        consecutive_empty_commits = 0;
                                         last_speech_at = Instant::now();
                                     }
                                 }
                                 WorkerCommitResult::Empty { segments_dropped } => {
+                                    consecutive_empty_commits =
+                                        consecutive_empty_commits.saturating_add(1);
                                     if segments_dropped > 0 {
                                         piece.shown.clear();
                                         piece.min_words = 0;
@@ -1666,6 +1672,7 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                             if grows {
                                 if text != active_preview {
                                     spoke_any = true;
+                                    consecutive_empty_commits = 0;
                                     last_speech_at = Instant::now();
                                 }
                                 active_preview = text;
@@ -1745,10 +1752,14 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
         }
         if established {
             spoke_any = true;
-            // cal1 1023255 Line 4: keep the -22 dB floor cap untouched so speech over loud noise
-            // stays voiced, and simply stop resetting the 2-minute safety clock once steady_frames
-            // reaches MID_TALK_STEADY_FRAMES; newly recognized words still reset last_speech_at.
-            if clock.steady_frames < ManualSpeechClock::MID_TALK_STEADY_FRAMES {
+            // cal1 1023255 Line 4 + live-kit C5: keep the -22 dB floor cap untouched so speech
+            // over loud noise stays voiced, and stop resetting the 2-minute safety clock once
+            // steady_frames reaches MID_TALK_STEADY_FRAMES OR >= 2 consecutive pieces decoded to
+            // empty/stranger (e.g. room noise with periodic door bumps); newly recognized words
+            // still reset both `consecutive_empty_commits` and `last_speech_at`.
+            if clock.steady_frames < ManualSpeechClock::MID_TALK_STEADY_FRAMES
+                && consecutive_empty_commits < 2
+            {
                 last_speech_at = Instant::now();
             }
         }

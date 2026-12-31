@@ -4346,10 +4346,32 @@ mod row_2557_finishable_audio_tests {
             "F5: both Talk 1 (interrupted while showing words) and Talk 2 must arrive in FIFO order"
         );
 
-        // Dismiss Talk 2 card cleanly.
+        // Dismiss Talk 2 card cleanly and verify BOTH `active: false` in talk-state file AND
+        // `device.talk_in_progress() == false` (cal1 1028655 test a).
+        let talk_state_file = run_dir.join("chariox-kiosk-talk-state");
         let e2_dismiss = e2 + 1;
         write_kiosk(Some(p2), Some(e2_dismiss), false);
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let settle2_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut t2_settled = false;
+        while std::time::Instant::now() < settle2_deadline {
+            if let Ok(raw) = std::fs::read_to_string(&talk_state_file) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if v.get("active") == Some(&serde_json::Value::Bool(false))
+                        && !device.talk_in_progress()
+                    {
+                        t2_settled = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            t2_settled,
+            "chariox-kiosk-talk-state must report active=false and talk_in_progress==false after Talk 2 ends (file={:?})",
+            std::fs::read_to_string(&talk_state_file)
+        );
+        assert!(!device.talk_in_progress());
 
         // 4. F3: Unlocked Talk 3 shows live words -> phone locks (LockedInBetween -> WaitsForUnlock) ->
         //    kiosk writes E3 >= N3 and screen_blanked=true -> WaitsForUnlock MUST stay alive (ignores E!)
@@ -4425,6 +4447,34 @@ mod row_2557_finishable_audio_tests {
             ],
             "F3: unlocking after WaitsForUnlock must deliver preserved words"
         );
+
+        // Dismiss Talk 3's card and assert BOTH `active: false` in talk-state file AND
+        // `device.talk_in_progress() == false` (cal1 1028655 test a).
+        let e4 = crate::device_interface::since_boot_ms()
+            .unwrap()
+            .max(e3 + 1);
+        write_kiosk(Some(p3), Some(e4), false);
+        let settle3_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut t3_settled = false;
+        while std::time::Instant::now() < settle3_deadline {
+            if let Ok(raw) = std::fs::read_to_string(&talk_state_file) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if v.get("active") == Some(&serde_json::Value::Bool(false))
+                        && !device.talk_in_progress()
+                    {
+                        t3_settled = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            t3_settled,
+            "chariox-kiosk-talk-state must report active=false and talk_in_progress==false after Talk 3 ends (file={:?})",
+            std::fs::read_to_string(&talk_state_file)
+        );
+        assert!(!device.talk_in_progress());
 
         ptt_task.abort();
         watch_task.abort();

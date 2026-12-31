@@ -1710,7 +1710,7 @@ pub mod linux {
     /// Matches `TALK_SECOND_PRESS_SECS = 0.35` in `kiosk_screen.py` (row 2429 / row 3218 F1).
     pub const POWER_DOUBLE_PRESS_WINDOW: std::time::Duration =
         std::time::Duration::from_millis(350);
-    const TALK_END_LOCK_GRACE: std::time::Duration = POWER_DOUBLE_PRESS_WINDOW;
+    pub(super) const TALK_END_LOCK_GRACE: std::time::Duration = POWER_DOUBLE_PRESS_WINDOW;
     pub const POWER_KEY_TALK_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1915,7 +1915,7 @@ pub mod linux {
         paths
     }
 
-    async fn watch_power_key_device(
+    pub(super) async fn watch_power_key_device(
         path: std::path::PathBuf,
         controller: LockController,
         tell: Tell,
@@ -2014,6 +2014,10 @@ pub mod linux {
                                         match outcome {
                                             PowerKeyOutcome::PendingLock if !controller.is_locked() => {
                                                 if controller.has_own_screen() {
+                                                    seen_press = talk_signal_rx
+                                                        .borrow_and_update()
+                                                        .newest_press
+                                                        .unwrap_or(0);
                                                     pending_lock_deadline = Some(
                                                         tokio::time::Instant::now()
                                                             + POWER_DOUBLE_PRESS_WINDOW,
@@ -2716,5 +2720,130 @@ mod row_1409_talk_stop_tests {
             true
         }));
         assert!(active_ran);
+    }
+
+    /// cal1 1028655 #1: through the REAL `watch_power_key_device` loop:
+    /// 1) N1 taken on locked phone and never ended by E, then unlocked -> a single short Power
+    ///    press MUST still lock (stale N1 must not cancel `pending_lock_deadline`).
+    /// 2) A NEW press N2 arriving after `pending_lock_deadline` is set MUST still cancel the lock.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[tokio::test]
+    async fn cal1_1028655_watch_power_key_device_stale_press_does_not_cancel_lock_while_new_press_does(
+    ) {
+        use std::ffi::CString;
+        use std::io::Write as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::time::Duration;
+
+        let dir = TestTempDir::new("chariox-cal1-1028655-power-loop");
+        let fifo = dir.path().join("power-key.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path inside our private TestTempDir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let mut writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+
+        let lock = LockController::new(dir.path().join("lock.json"));
+        lock.set_own_screen_for_test();
+        lock.run_command(
+            LockCommand::SetPin {
+                current_pin: None,
+                new_pin: DevicePin::new("1234"),
+            },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+        lock.run_command(LockCommand::Lock, None, async { false })
+            .await
+            .unwrap();
+        assert!(lock.is_locked());
+
+        let (tell_tx, _tell_rx) = tokio::sync::mpsc::channel(4);
+        let (_retry_tx, retry_rx) = tokio::sync::watch::channel(0u64);
+        let watcher = tokio::spawn(linux::watch_power_key_device(
+            fifo.clone(),
+            lock.clone(),
+            super::super::Tell::from_sender(tell_tx),
+            retry_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let write_power_ev = |w: &mut std::fs::File, value: i32| {
+            let tv_len = std::mem::size_of::<libc::timeval>();
+            let mut bytes = vec![0u8; std::mem::size_of::<libc::input_event>()];
+            bytes[tv_len..tv_len + 2].copy_from_slice(&1u16.to_ne_bytes()); // EV_KEY
+            bytes[tv_len + 2..tv_len + 4].copy_from_slice(&116u16.to_ne_bytes()); // KEY_POWER
+            bytes[tv_len + 4..tv_len + 8].copy_from_slice(&value.to_ne_bytes());
+            w.write_all(&bytes).unwrap();
+            w.flush().unwrap();
+        };
+
+        // 1. Double press N1 on locked phone, taken, answer ends by itself (no E written), then
+        //    user unlocks with PIN and waits past TALK_END_LOCK_GRACE.
+        lock.apply_kiosk_talk_state(Some(5_000), false, None);
+        lock.note_talk_press_taken(5_000);
+        lock.run_command(
+            LockCommand::Unlock {
+                pin: DevicePin::new("1234"),
+            },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+        assert!(!lock.is_locked());
+        tokio::time::sleep(linux::TALK_END_LOCK_GRACE + Duration::from_millis(50)).await;
+
+        // One short Power press on the open phone MUST lock after POWER_DOUBLE_PRESS_WINDOW.
+        write_power_ev(&mut writer, 1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        write_power_ev(&mut writer, 0);
+        let lock_deadline = std::time::Instant::now()
+            + linux::POWER_DOUBLE_PRESS_WINDOW
+            + Duration::from_millis(400);
+        while std::time::Instant::now() < lock_deadline {
+            if lock.is_locked() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            lock.is_locked(),
+            "stale N1 taken before unlock must NOT cancel PendingLock on a later short Power press"
+        );
+
+        // 2. Unlock again; send a short Power press, then send a NEW N2 before the window ends ->
+        //    the new press MUST cancel PendingLock so the phone stays unlocked.
+        lock.run_command(
+            LockCommand::Unlock {
+                pin: DevicePin::new("1234"),
+            },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+        assert!(!lock.is_locked());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        write_power_ev(&mut writer, 1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        write_power_ev(&mut writer, 0);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        lock.apply_kiosk_talk_state(Some(6_000), false, None);
+        tokio::time::sleep(linux::POWER_DOUBLE_PRESS_WINDOW + Duration::from_millis(150)).await;
+        assert!(
+            !lock.is_locked(),
+            "a NEW press N2 after PendingLock starts must still cancel the pending lock"
+        );
+
+        watcher.abort();
     }
 }

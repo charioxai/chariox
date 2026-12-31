@@ -4830,3 +4830,69 @@ async fn r3150_part2_auto_end_distinguishes_30s_limit_from_power_stop() {
     assert_eq!(res.state, LockTalkState::Heard);
     assert_eq!(res.words, "check my mail");
 }
+
+/// Live-kit C5 regression: quiet startup followed by -42 dBFS room noise with +4.1 dB door bumps
+/// every 3.2 s (shorter than `MID_TALK_STEADY_FRAMES = 7 s`) must NOT keep the 2-minute safety
+/// timer open forever when STT decodes empty pieces.
+#[tokio::test(start_paused = true)]
+async fn r3150_part2_room_noise_with_periodic_bumps_ends_after_two_minutes() {
+    struct NoiseOnlyStt;
+    impl CallTranscriber for NoiseOnlyStt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn decodes_slowly(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, _sound: &'a [u8]) -> CallFuture<'a, String> {
+            Box::pin(async { Ok(String::new()) })
+        }
+    }
+
+    let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+    let feeder = tokio::spawn(async move {
+        // 400 ms quiet startup (-68 dBFS -> seeds floor low), then 145 s of -42 dBFS noise with
+        // 40 ms +4.1 dB door bumps every 3.2 s (never reaching 7 s steady_frames).
+        let make_frame = |amp: f32| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(640);
+            for i in 0..320usize {
+                let s = ((i as f32 * 0.25).sin() * amp) as i16;
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            buf
+        };
+        let quiet = make_frame(15.0);
+        let noise = make_frame(370.0);
+        let bump = make_frame(600.0);
+        for _ in 0..20 {
+            if writer.write_all(&quiet).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for tick in 0..7_250usize {
+            let frame = if tick % 160 < 2 { &bump } else { &noise };
+            if writer.write_all(frame).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let started = tokio::time::Instant::now();
+    let cap = capture_manual_stop(reader, Arc::new(NoiseOnlyStt), None, None, None, |_| {}).await;
+    let elapsed = started.elapsed();
+    feeder.abort();
+
+    assert_eq!(
+        cap.end_reason,
+        ListenEndReason::LongSilence,
+        "room noise with periodic 3.2 s bumps must end via LongSilence, not stay open"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(120) && elapsed <= Duration::from_secs(140),
+        "expected LongSilence near 2 min + empty-commit settle, got {elapsed:?}"
+    );
+    let done = finish_manual_stop(cap, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    assert_eq!(done.state, LockTalkState::NothingHeard);
+}
