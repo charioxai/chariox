@@ -130,6 +130,13 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     }
     anchor.current = found
   }
+  // Our scroll adjustment can report scroll and scrollend after a skipped turn gets its real
+  // height but before ResizeObserver runs again. Keep the same line until the reader moves.
+  const rememberScroll = () => {
+    const current = anchor.current
+    if (current?.element.isConnected && current.measuredScrollTop === area.current?.scrollTop && current.scrollTop === current.measuredScrollTop) return
+    remember()
+  }
   const publish = () => {
     const pane = area.current
     if (!pane) return
@@ -351,7 +358,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
       if (scrollFlushTimer.current !== null) { clearTimeout(scrollFlushTimer.current); scrollFlushTimer.current = null }
       scrollingUntil.current = -Infinity
       sentPrompt.current = null
-      if (!state.current.following) remember()
+      if (!state.current.following) rememberScroll()
       publish()
     }
     pane.addEventListener("scrollend", scrolled)
@@ -549,7 +556,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
           const currentAnchor = anchor.current
           const driftedFar = !currentAnchor || Math.abs(scrollTop - currentAnchor.measuredScrollTop) > Math.max(120, pane.clientHeight * 0.5)
           if (atBoundary || driftedFar || now - lastRememberAt.current >= 80) {
-            remember(true)
+            rememberScroll()
           } else if (now >= anchorUntil.current || !currentAnchor.element.isConnected) {
             // Keep anchor.top exact in O(1) for the scroll delta while throttled so mid-scroll resize() never snaps scrollTop back.
             const delta = scrollTop - currentAnchor.scrollTop
@@ -568,7 +575,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
           scrollFlushTimer.current = setTimeout(() => {
             scrollFlushTimer.current = null
             lastScrollPublishAt.current = Date.now()
-            if (!state.current.following) remember(true)
+            if (!state.current.following) rememberScroll()
             publish()
           }, 80 - elapsed)
         }
