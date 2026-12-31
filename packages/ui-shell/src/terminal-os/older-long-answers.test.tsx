@@ -240,12 +240,15 @@ test("row 2815: Copy during Select All waits for the full text", async t => {
 test("row 2815: inline answers keep native Select All without watchers or extra reads", async t => {
   const view = await openConversation(t, undefined, undefined, undefined, undefined, true)
   assert.deepEqual(view.whole(), [1, 2, 3, 4, 5])
-  const pane = view.page.doc.querySelector("[data-room-pane='agent-1'] .agent-terminal")!
-  const win = pane.ownerDocument.defaultView!
+  const pane = view.page.doc.querySelector<HTMLElement>("[data-room-pane='agent-1'] .agent-terminal")!
+  const selection = pane.ownerDocument.getSelection()!
+  await act(async () => { pane.focus() })
   for (const metaKey of [true, false]) {
-    const event = new win.KeyboardEvent("keydown", { key: "a", ctrlKey: !metaKey, metaKey, bubbles: true, cancelable: true })
-    await act(async () => { pane.dispatchEvent(event) })
-    assert.equal(event.defaultPrevented, false)
+    await view.press("a", metaKey)
+    assert.ok(selection.anchorNode === pane, "Select All stays in the conversation instead of focusing the prompt")
+    const copied = selection.toString()
+    assert.ok(copied.includes("Question 1") && copied.includes("Answer 5 ends"))
+    await act(async () => { selection.removeAllRanges() })
   }
   assert.equal(view.watchers().size, 0)
   assert.equal(pane.querySelector("[data-answer-rest]"), null)
