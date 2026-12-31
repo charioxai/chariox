@@ -27,8 +27,8 @@ const shiftDebounceMs = 50
 const verticalLockPx = 12
 /** Minimum accumulated opposite-direction distance (px) required before a direction reversal reopens `"switched"`. */
 const reversalCommitPx = 24
-/** Gap above normal 60 Hz frame jitter (2 * 16.7 ms = 33.4 ms) that starts a clean speed window without dividing by gap dt. */
-const gapThresholdMs = 38
+/** Gap above loaded 20-30 FPS frame intervals (and just below `silenceGapMs`) that starts a clean speed window without dividing by gap dt. */
+const gapThresholdMs = 55
 /** Real silence between fingers lifting and a new stroke landing when the page did not stall. */
 const silenceGapMs = 60
 /** Maximum per-frame interval (ms) considered normal trackpad cadence (60-120 Hz with browser jitter). */
@@ -64,6 +64,7 @@ export interface WheelGesture {
   readonly totalAbsDy: number
   readonly peakSpeed?: number
   readonly valleySpeed?: number
+  readonly valleyFrameDx?: number
   readonly inDecay?: boolean
   readonly gapMs?: number
   readonly firstGapDx?: number
@@ -175,16 +176,19 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
       let peakSpeed = current.peakSpeed ?? (absDxSample / defaultFrameDtMs)
       let inDecay = current.inDecay === true
       let valleySpeed = current.valleySpeed ?? peakSpeed
+      let valleyFrameDx = current.valleyFrameDx ?? absDxSample
 
       if (stalled || dt >= gapThresholdMs) {
         // Flush a meaningful trailing pre-gap frame (>= 12 px, normal cadence) into valleySpeed; never divide by gap dt.
         const prevWinDx = current.winDx ?? 0
         const prevWinDt = current.winDt ?? 0
+        const prevWinFrames = current.winFrames ?? 0
         if (!stalled && prevWinDx >= verticalLockPx && prevWinDt > 0 && prevWinDt <= trackpadFrameMaxMs) {
           const tailSpeed = prevWinDx / Math.max(4, prevWinDt)
           if (tailSpeed < peakSpeed) {
             inDecay = true
             valleySpeed = Math.min(valleySpeed, tailSpeed)
+            if (prevWinFrames > 0) valleyFrameDx = Math.min(valleyFrameDx, prevWinDx / prevWinFrames)
           }
         }
         return {
@@ -198,6 +202,7 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
             gapMs: stalled ? 0 : dt,
             firstGapDx: stalled ? 0 : absDxSample,
             valleySpeed,
+            valleyFrameDx,
             winDx: absDxSample,
             winDy: absDySample,
             winDt: 0,
@@ -244,6 +249,7 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
 
       const spanMs = gapMs > 0 ? (winDt * winFrames) / Math.max(1, winFrames - 1) : winDt
       const speed = winDx / Math.max(4, spanMs)
+      const avgFrameDx = winDx / winFrames
       const mult = gapMs > 0 ? postGapRiseMultiplier : riseMultiplier
       const avgDt = winDt / Math.max(1, winFrames - 1)
       // After real silence (>= 60 ms, not stalled), a non-decaying accelerating stroke at trackpad cadence is a fresh swipe.
@@ -254,11 +260,13 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
         if (speed >= peakSpeed * decayEnterRatio) {
           peakSpeed = Math.max(peakSpeed, speed)
           valleySpeed = peakSpeed
+          valleyFrameDx = Math.max(valleyFrameDx, avgFrameDx)
         } else {
           inDecay = true
           valleySpeed = speed
+          valleyFrameDx = avgFrameDx
         }
-      } else if (clearlyHorizontal && (crispBurstAfterSilence || freshRisingAfterSilence || speed > valleySpeed * mult)) {
+      } else if (clearlyHorizontal && (crispBurstAfterSilence || freshRisingAfterSilence || (speed > valleySpeed * mult && avgFrameDx > valleyFrameDx))) {
         current = {
           phase: "pending",
           startedAt: sample.at,
@@ -270,6 +278,7 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
         }
       } else {
         valleySpeed = Math.min(valleySpeed, speed)
+        valleyFrameDx = Math.min(valleyFrameDx, avgFrameDx)
       }
 
       if (current.phase === "switched") {
@@ -284,6 +293,7 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
             gapMs: 0,
             firstGapDx: 0,
             valleySpeed,
+            valleyFrameDx,
             winDx: 0,
             winDy: 0,
             winDt: 0,
@@ -338,6 +348,7 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
         totalAbsDy,
         peakSpeed: switchSpeed,
         valleySpeed: switchSpeed,
+        valleyFrameDx: absDxSample,
         inDecay: false,
         gapMs: 0,
         firstGapDx: 0,

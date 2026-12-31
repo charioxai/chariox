@@ -627,3 +627,61 @@ test("Row 3289: real-browser frame-interval jitter (+-6ms) during a second swipe
   ]
   assert.deepEqual(runSamples(jitteredSecondSwipe, 0, 5).switches, [1, 1])
 })
+
+test("Row 3289: consecutive swipes under loaded 20-26 FPS (38-50ms) and mixed frame intervals switch cleanly while single hard 25 FPS run-out stays at 1 pane", () => {
+  const swipeDeltas = [52, 68, 72, 64, 48, 28, 18, 12, 8, 5, 4, 3, 2, 2, 2, 2]
+
+  // 1) Consecutive same-direction swipes at 38, 40, 45, and 50 ms cadence (20-26 FPS) must switch 3 times.
+  for (const frameDt of [38, 40, 45, 50]) {
+    const samples: WheelSample[] = []
+    let at = 0
+    for (let rep = 0; rep < 3; rep += 1) {
+      for (const dx of swipeDeltas) {
+        samples.push({ at, dx, dy: 0, paneWidth: 560 })
+        at += frameDt
+      }
+    }
+    assert.deepEqual(runSamples(samples, 0, 5).switches, [1, 1, 1], `3x swipe at ${frameDt}ms must switch 3 times`)
+  }
+
+  // 2) Mixed loaded-machine frame intervals (20 permutations): 1 swipe always = 1, 2 swipes always = 2.
+  const baseMix = [17, 42, 17, 60, 33, 24, 48, 16, 39, 52]
+  let mixSeed = 3289
+  const mixRand = () => { mixSeed = (mixSeed * 48271) % 2147483647; return mixSeed / 2147483647 }
+  for (let order = 0; order < 20; order += 1) {
+    const pattern = [...baseMix]
+    for (let i = pattern.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(mixRand() * (i + 1))
+      ;[pattern[i], pattern[j]] = [pattern[j]!, pattern[i]!]
+    }
+    let at1 = 0
+    const single = swipeDeltas.map((dx, i) => {
+      const s: WheelSample = { at: at1, dx, dy: 0, paneWidth: 560 }
+      at1 += pattern[i % pattern.length]!
+      return s
+    })
+    assert.deepEqual(runSamples(single, 0, 5).switches, [1], `mixed-frame single #${order + 1} must switch once`)
+
+    let at2 = 0
+    const pair = [...swipeDeltas, ...swipeDeltas].map((dx, i) => {
+      const s: WheelSample = { at: at2, dx, dy: 0, paneWidth: 560 }
+      at2 += pattern[i % pattern.length]!
+      return s
+    })
+    assert.deepEqual(runSamples(pair, 0, 5).switches, [1, 1], `mixed-frame 2x #${order + 1} must switch twice`)
+  }
+
+  // 3) Single hard swipe at 25 FPS (40ms) with long decaying run-out must never move a second pane.
+  for (const active of [[70, 90, 85, 70], [120, 160, 140, 110], [200, 320, 280, 220]]) {
+    const samples: WheelSample[] = []
+    let at = 0
+    for (const dx of active) { samples.push({ at, dx, dy: 1, paneWidth: 560 }); at += 40 }
+    let mag = active[active.length - 1]! * 0.8
+    while (at <= 1800 && mag >= 1) {
+      samples.push({ at, dx: Math.round(mag), dy: 0, paneWidth: 560 })
+      at += 40
+      mag *= 0.78
+    }
+    assert.deepEqual(runSamples(samples, 0, 5).switches, [1], `hard 25fps swipe ${active.join(",")} must switch strictly once`)
+  }
+})
