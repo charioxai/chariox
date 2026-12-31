@@ -63,7 +63,9 @@ test('a picture the page had not loaded when it was read ahead is read again', a
   } finally { page.stop(); }
 });
 
-test('the characters of the page are asked for once for all fonts of a packet', async () => {
+test('the characters of the page are asked for once for all fonts of a packet', async t => {
+  // Keep all three reads in the same packet even when the font worker starts slowly.
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   const font = readFileSync(new URL('./fixtures/fonts/LiberationSans-Regular.woff2', import.meta.url)), asked = [];
   const page = busyPage({ body: () => font, evaluate: expression => { asked.push(expression); return [...'Hello world'].map(c => c.codePointAt(0)); } });
   const entries = [1, 2, 3].map(n => ({ ...image(n, `https://site.example/${n}.woff2`), kind: 'font' }));
@@ -73,4 +75,24 @@ test('the characters of the page are asked for once for all fonts of a packet', 
     assert.equal(asked.length, 1);
     assert.ok(page.pauses <= 3, `three fonts took ${page.pauses} pauses of the page`);
   } finally { page.stop(); page.mirror.fontSubsets.close(); }
+});
+
+test('a font that uses the packet budget leaves the other fonts for the next credit', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const font = readFileSync(new URL('./fixtures/fonts/LiberationSans-Regular.woff2', import.meta.url));
+  const page = busyPage({ body: () => font });
+  const entries = [1, 2, 3].map(n => ({ ...image(n, `https://site.example/${n}.woff2`), kind: 'font' }));
+  const stream = { ...streamOf(entries), frameSlots: new Map() };
+  let first = true;
+  page.mirror.subsetFont = async (_world, bytes) => {
+    if (first) { first = false; t.mock.timers.tick(100); }
+    return bytes;
+  };
+  try {
+    const packet = () => page.mirror.materialize(world, stream, 'font', 1);
+    assert.deepEqual((await packet()).map(r => r.key), ['r1']);
+    stream.issued++;
+    assert.deepEqual((await packet()).map(r => r.key), ['r2', 'r3']);
+    assert.equal(page.reads.length, 3);
+  } finally { page.stop(); }
 });
