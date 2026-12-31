@@ -8,9 +8,9 @@ const styles = `
 .terminal-os .agent-picker-scrim[data-field-picker] { background: transparent; }
 .terminal-os .recipient-menu {
   --field-gap: var(--density-pad-block);
-  --menu-width: min(max(var(--field-width), var(--panel-compact)), 100% - var(--density-gap) * 2);
+  --menu-width: min(max(var(--field-width), var(--panel-compact)), 100% - var(--density-pad-inline) * 2);
   position: absolute; z-index: var(--z-chrome); display: flex; flex-direction: column;
-  left: clamp(var(--density-gap), var(--field-left), 100% - var(--menu-width) - var(--density-gap));
+  left: clamp(var(--density-pad-inline), var(--field-left), 100% - var(--menu-width) - var(--density-pad-inline));
   width: var(--menu-width); max-height: calc(100% - var(--field-edge) - var(--density-gap) * 2);
   overflow: hidden; background: var(--panel); color: var(--ink); border: var(--rule);
   border-radius: var(--density-radius); box-shadow: var(--lift); outline: none;

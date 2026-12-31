@@ -13,7 +13,12 @@ const styles = `
 .terminal-os [data-recipients] { display: flex; flex-direction: column; min-height: 0; color: var(--ink); }
 .terminal-os [data-recipients] header { display: flex; justify-content: space-between; align-items: center; padding: var(--density-gap) var(--density-pad-inline); border-bottom: var(--rule); }
 .terminal-os [data-recipients] .agents-search { flex: none; margin: var(--density-gap) var(--density-pad-inline) 0; }
-.terminal-os [data-recipients] .recipient-list { overflow: auto; padding: 0 var(--density-gap) var(--density-gap); }
+.terminal-os [data-recipients] .recipient-list {
+  overflow: auto; padding: 0 var(--density-gap) var(--density-gap); margin-bottom: var(--density-gap);
+  background:
+    linear-gradient(transparent, var(--panel) 70%) bottom / 100% calc(var(--density-gap) * 3) no-repeat local,
+    linear-gradient(transparent, color-mix(in srgb, var(--ink) 18%, transparent)) bottom / 100% var(--density-gap) no-repeat scroll;
+}
 .terminal-os [data-recipients] section + section { border-top: var(--rule); margin-top: var(--density-gap); }
 .terminal-os [data-recipients] :is(h3, p) { font-size: inherit; margin: var(--density-gap) var(--density-pad-block); color: var(--muted); }
 .terminal-os [data-recipient] { display: flex; width: 100%; gap: var(--density-gap); align-items: baseline; justify-content: space-between; text-align: left; min-height: var(--density-row); padding: var(--density-pad-block); font: inherit; color: inherit; background: transparent; border: 0; border-radius: var(--density-radius); cursor: var(--cursor-pointer); overflow-wrap: anywhere; }
