@@ -413,6 +413,9 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         prompt: &crate::session::PromptQueueItem,
     ) -> Result<bool, DaemonError> {
+        if prompt.id().starts_with("task-catalog:") {
+            return Ok(false);
+        }
         let (Some(workflow_run_id), Some(workflow_node_run_id)) =
             (prompt.workflow_run_id(), prompt.workflow_node_run_id())
         else {

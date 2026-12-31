@@ -1536,3 +1536,388 @@ async fn row3310_workflow_missing_output_without_matching_owed_start_still_fails
         .id()
         .starts_with(crate::app::workflow_output_follow_up::FOLLOW_UP_PREFIX));
 }
+
+#[tokio::test]
+async fn row3310_workflow_prompt_in_reload_gap_keeps_conversation_and_instructions() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let f = setup_workflow_loader_fixture("row3310-gap-prompt").await;
+    let _hold_poller = f
+        .runtime
+        .owned
+        .pending_mcp_continuations
+        .pollers
+        .claim(&f.agent_id);
+
+    // Record step-specific instructions & output schema into the workflow node's prepared turn
+    // (as real workflow dispatch does) so we verify the in-memory continuation carries them even
+    // after an ordinary user prompt runs in the reload gap.
+    let step_instructions = "NODE_STEP_RULE_3310: return JSON with row3310_verdict";
+    let rendered_with_instructions = format!(
+        "<node-instructions>\n{step_instructions}\n</node-instructions>\n<endpoint-prompt>\nInspect the local page and report.\n</endpoint-prompt>\n<delivery-token>workflow-ack:{}</delivery-token>",
+        f.node_run_id
+    );
+    f.runtime
+        .owned
+        .session_store
+        .write()
+        .prepare_workflow_turn(
+            &f.session_id,
+            &f.workflow_run_id,
+            &f.node_run_id,
+            format!("workflow-ack:{}", f.node_run_id),
+            rendered_with_instructions,
+            None,
+            None,
+        )
+        .expect("workflow turn envelope should update");
+
+    f.runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &f.auth_token,
+            "chariox.load_kernel_browser",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("load_kernel_browser should succeed");
+    let saved_pending = f
+        .runtime
+        .owned
+        .pending_mcp_continuations
+        .write()
+        .get(&f.agent_id)
+        .cloned()
+        .expect("pending continuation should be armed");
+    set_agent_provider(&f.app, &f.agent_id, "dev-stub").await;
+
+    settle_turn(&f.runtime, &f.session_id, &f.provider_run_id).await;
+
+    // Hold the continuation while a person sends a prompt during the reload gap, which starts
+    // an ordinary provider run (without workflow_tools_enabled or workflow_fresh_context_node_run_id).
+    f.runtime
+        .owned
+        .pending_mcp_continuations
+        .write()
+        .remove(&f.agent_id);
+    let _ = f
+        .runtime
+        .owned
+        .provider_store
+        .terminate_run_provider_only(&f.session_id, &f.provider_run_id);
+    let ordinary_run = f
+        .app
+        .lock()
+        .await
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                &f.session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(&f.agent_id),
+        )
+        .expect("ordinary provider run should launch in the gap");
+    assert!(
+        !ordinary_run.workflow_tools_enabled()
+            && ordinary_run.workflow_fresh_context_node_run_id().is_none(),
+        "gap provider run must be an ordinary run without workflow marks"
+    );
+    f.runtime
+        .owned
+        .provider_run_projection
+        .update(ordinary_run.clone());
+
+    // A catalog continuation prompt must NEVER be classified as requiring a fresh context wipe,
+    // even when flush_agent_context_before_run is true and the gap run lacks workflow marks.
+    let expected_continuation_id = format!("task-catalog:{}", f.prompt_id);
+    let probe_prompt = crate::session::PromptQueueItem::new(
+        expected_continuation_id.clone(),
+        crate::scheduler::runtime::workflow_prompt_source_attachment_id(&f.workflow_run_id),
+        &f.agent_id,
+        "Inspect the local page and report.",
+        crate::session::PromptStatus::Queued,
+    )
+    .with_workflow_context(&f.workflow_run_id, &f.node_run_id);
+    assert!(
+        !f.runtime
+            .owned
+            .workflow_prompt_requires_fresh_provider_context(
+                &f.session_id,
+                &f.agent_id,
+                &probe_prompt,
+            )
+            .expect("fresh-context check should succeed"),
+        "catalog continuation must never count as a fresh context wipe after a gap turn"
+    );
+
+    // Restore the pending continuation and let the in-memory continuation path run.
+    f.runtime
+        .owned
+        .pending_mcp_continuations
+        .write()
+        .insert(f.agent_id.clone(), saved_pending);
+    f.runtime
+        .run_pending_mcp_continuation_after_completion(&f.session_id, &f.agent_id)
+        .await
+        .expect("in-memory continuation after gap turn should succeed");
+
+    let continued = wait_for_active_prompt_id(
+        &f.runtime,
+        &f.session_id,
+        &f.agent_id,
+        &expected_continuation_id,
+    )
+    .await;
+    assert_eq!(
+        continued.workflow_run_id(),
+        Some(f.workflow_run_id.as_str())
+    );
+    assert_eq!(
+        continued.workflow_node_run_id(),
+        Some(f.node_run_id.as_str())
+    );
+    assert!(
+        continued
+            .hidden_system_context()
+            .contains(step_instructions),
+        "in-memory continuation must carry the recorded workflow step instructions and schema: {}",
+        continued.hidden_system_context()
+    );
+
+    let workflow_run_after = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.session_id, &f.agent_id)
+        .expect("continuation must run on an active provider run");
+    assert!(
+        workflow_run_after.workflow_tools_enabled(),
+        "continuation after an ordinary gap run must run on a workflow-tools-enabled provider run"
+    );
+    let token = workflow_run_after
+        .runtime_mcp_auth_token()
+        .expect("workflow run must have runtime MCP token")
+        .to_string();
+    let submitted = f
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &token,
+            crate::transport::runtime_tools::VALIDATE_AND_SUBMIT_WORKFLOW_RUN_OUTPUT_TOOL,
+            serde_json::json!({
+                "workflow_output_json": "{\"row3310_verdict\":\"ok\"}",
+                "delivery_token": format!("workflow-ack:{}", f.node_run_id),
+            }),
+        )
+        .await
+        .expect("output submission should succeed");
+    assert!(
+        submitted.ok,
+        "submit output payload={:?}",
+        submitted.payload
+    );
+    settle_turn(&f.runtime, &f.session_id, workflow_run_after.id()).await;
+
+    let completed = resolve_workflow_run_any(&f.runtime, &f.session_id, &f.workflow_run_id);
+    assert_eq!(
+        completed.status(),
+        crate::session::WorkflowRunStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn row3310_durable_catalog_rows_cleared_on_completion_failure_and_room_purge() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+
+    // Case A: normal step completion clears workflow_catalog_no_new_tool_rounds and armed row.
+    let f_ok = setup_workflow_loader_fixture("row3310-cleanup-complete").await;
+    let _hold_ok = f_ok
+        .runtime
+        .owned
+        .pending_mcp_continuations
+        .pollers
+        .claim(&f_ok.agent_id);
+    f_ok.runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &f_ok.auth_token,
+            "chariox.load_kernel_browser",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("load_kernel_browser should succeed");
+    assert!(f_ok
+        .runtime
+        .owned
+        .load_armed_catalog_continuation(&f_ok.agent_id)
+        .is_some());
+    set_agent_provider(&f_ok.app, &f_ok.agent_id, "dev-stub").await;
+    settle_turn(&f_ok.runtime, &f_ok.session_id, &f_ok.provider_run_id).await;
+    let cont_id = format!("task-catalog:{}", f_ok.prompt_id);
+    wait_for_active_prompt_id(&f_ok.runtime, &f_ok.session_id, &f_ok.agent_id, &cont_id).await;
+    assert!(
+        f_ok.runtime
+            .owned
+            .load_workflow_catalog_no_new_tool_rounds(&f_ok.node_run_id)
+            .is_some(),
+        "round count row should exist while step is active"
+    );
+    let submitted = f_ok
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &f_ok.auth_token,
+            crate::transport::runtime_tools::VALIDATE_AND_SUBMIT_WORKFLOW_RUN_OUTPUT_TOOL,
+            serde_json::json!({
+                "workflow_output_json": "{\"summary\":\"done\"}",
+                "delivery_token": format!("workflow-ack:{}", f_ok.node_run_id),
+            }),
+        )
+        .await
+        .expect("output submission should succeed");
+    assert!(submitted.ok);
+    settle_turn(&f_ok.runtime, &f_ok.session_id, &f_ok.provider_run_id).await;
+    assert_eq!(
+        f_ok.runtime
+            .owned
+            .load_workflow_catalog_no_new_tool_rounds(&f_ok.node_run_id),
+        None,
+        "workflow_catalog_no_new_tool_rounds must be cleared when step completes"
+    );
+    assert_eq!(
+        f_ok.runtime
+            .owned
+            .load_armed_catalog_continuation(&f_ok.agent_id),
+        None,
+        "armed_catalog_continuations must be empty after step completes"
+    );
+
+    // Case B: failed turn clears both armed_catalog_continuations and workflow_catalog_no_new_tool_rounds.
+    let f_fail = setup_workflow_loader_fixture("row3310-cleanup-fail").await;
+    let _hold_fail = f_fail
+        .runtime
+        .owned
+        .pending_mcp_continuations
+        .pollers
+        .claim(&f_fail.agent_id);
+    f_fail
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &f_fail.auth_token,
+            "chariox.load_kernel_browser",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("load_kernel_browser should succeed");
+    f_fail.runtime.owned.record_workflow_catalog_round(
+        &f_fail.session_id,
+        &f_fail.node_run_id,
+        &f_fail.prompt_id,
+        false,
+        super::provider_mcp_continuation_runtime::MAX_WORKFLOW_CATALOG_NO_NEW_TOOL_ROUNDS,
+    );
+    assert!(f_fail
+        .runtime
+        .owned
+        .load_armed_catalog_continuation(&f_fail.agent_id)
+        .is_some());
+    assert!(f_fail
+        .runtime
+        .owned
+        .load_workflow_catalog_no_new_tool_rounds(&f_fail.node_run_id)
+        .is_some());
+    f_fail
+        .runtime
+        .fail_owned_provider_prompt_with_termination_if_matches(
+            &f_fail.session_id,
+            &f_fail.provider_run_id,
+            "provider crashed during loader turn",
+            false,
+            Some(&f_fail.prompt_id),
+            None,
+            None,
+        )
+        .await
+        .expect("turn failure should settle");
+    assert_eq!(
+        f_fail
+            .runtime
+            .owned
+            .load_armed_catalog_continuation(&f_fail.agent_id),
+        None,
+        "armed_catalog_continuations must be cleared when the turn fails"
+    );
+    assert_eq!(
+        f_fail
+            .runtime
+            .owned
+            .load_workflow_catalog_no_new_tool_rounds(&f_fail.node_run_id),
+        None,
+        "workflow_catalog_no_new_tool_rounds must be cleared when the step fails"
+    );
+
+    // Case C: Room purge removes both armed_catalog_continuations and workflow_catalog_no_new_tool_rounds.
+    let f_purge = setup_workflow_loader_fixture("row3310-cleanup-purge").await;
+    let _hold_purge = f_purge
+        .runtime
+        .owned
+        .pending_mcp_continuations
+        .pollers
+        .claim(&f_purge.agent_id);
+    f_purge
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &f_purge.auth_token,
+            "chariox.load_kernel_browser",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("load_kernel_browser should succeed");
+    f_purge.runtime.owned.record_workflow_catalog_round(
+        &f_purge.session_id,
+        &f_purge.node_run_id,
+        &f_purge.prompt_id,
+        false,
+        super::provider_mcp_continuation_runtime::MAX_WORKFLOW_CATALOG_NO_NEW_TOOL_ROUNDS,
+    );
+    assert!(f_purge
+        .runtime
+        .owned
+        .load_armed_catalog_continuation(&f_purge.agent_id)
+        .is_some());
+    assert!(f_purge
+        .runtime
+        .owned
+        .load_workflow_catalog_no_new_tool_rounds(&f_purge.node_run_id)
+        .is_some());
+    let owner_id = f_purge
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f_purge.session_id)
+        .expect("session should exist")
+        .host_daemon_id()
+        .to_string();
+    f_purge
+        .runtime
+        .owned
+        .durable_state_store
+        .purge_deleted_session_rows(&owner_id, &f_purge.session_id, &[f_purge.agent_id.clone()])
+        .expect("session purge should succeed");
+    assert_eq!(
+        f_purge
+            .runtime
+            .owned
+            .load_armed_catalog_continuation(&f_purge.agent_id),
+        None,
+        "Room purge must delete armed_catalog_continuations rows for the session"
+    );
+    assert_eq!(
+        f_purge
+            .runtime
+            .owned
+            .load_workflow_catalog_no_new_tool_rounds(&f_purge.node_run_id),
+        None,
+        "Room purge must delete workflow_catalog_no_new_tool_rounds rows for the session"
+    );
+}

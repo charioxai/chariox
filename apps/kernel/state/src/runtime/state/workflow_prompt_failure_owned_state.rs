@@ -400,6 +400,7 @@ impl KernelRuntimeOwnedState {
             workflow_run_id,
             workflow_node_run_id,
         );
+        self.clear_workflow_catalog_no_new_tool_rounds(&[workflow_node_run_id.to_string()]);
         // A step that needs help is told through the run's outcome, not a notice.
         if kind == crate::session::WorkflowFailureKind::ProviderFailure {
             self.record_error_notice(

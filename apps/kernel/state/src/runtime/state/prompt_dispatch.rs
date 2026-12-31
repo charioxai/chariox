@@ -995,11 +995,19 @@ impl KernelRuntimeState {
                         )
                         .is_some();
                 }
-                let has_run = owned
+                let existing_run = owned
                     .provider_store
-                    .get_run_for_agent(&session_id, &target_agent_id)
-                    .is_some();
-                if has_active || has_run {
+                    .get_run_for_agent(&session_id, &target_agent_id);
+                let has_run = existing_run.is_some();
+                let needs_workflow_run = !has_active
+                    && !prepared.force_queue
+                    && crate::scheduler::runtime::is_workflow_prompt_attachment(&attachment_id)
+                    && prepared.prompt.id().starts_with("task-catalog:")
+                    && existing_run.as_ref().is_some_and(|run| {
+                        !run.workflow_tools_enabled()
+                            && run.state() != crate::provider::ProviderRunState::Starting
+                    });
+                if (has_active || has_run) && !needs_workflow_run {
                     authorize()?;
                     if let Some(mut submission) = owned
                         .submit_local_prepared_prompt_with_queue_policy(&prepared, allow_queue)?
@@ -1972,6 +1980,7 @@ impl KernelRuntimeState {
             .settle_task_of_completed_prompt(session_id, agent_id, provider_run_id, completed)
             .await;
         if bound_catalog_continuation {
+            owned.clear_pending_mcp_continuation(session_id, agent_id, completed.id());
             Box::pin(self.continue_catalog_task_of_retired_loader(
                 session_id,
                 agent_id,

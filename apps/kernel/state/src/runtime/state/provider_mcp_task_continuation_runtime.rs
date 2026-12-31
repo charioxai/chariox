@@ -54,12 +54,32 @@ impl KernelRuntimeState {
             && task.pending_prompt_id.as_deref()
                 == Some(format!("task-catalog:{}", task.prompt_id).as_str())
         {
+            let mut context = hidden_system_context;
+            if let Some((run, node)) = self.owned.agent_workflow_task_context(&task)? {
+                let session = self
+                    .owned
+                    .session_store
+                    .get_session(&continuation.session_id)?;
+                if let Some(turn) =
+                    super::restart_recovery_runtime::workflow_node_turn_rendered_prompt(
+                        &session, &run, &node,
+                    )
+                {
+                    let recovery =
+                        super::restart_recovery_runtime::workflow_turn_recovery_context(&turn);
+                    if !context.contains(&recovery) {
+                        context = super::restart_recovery_runtime::join_restart_recovery_context(
+                            &context, &recovery,
+                        );
+                    }
+                }
+            }
             let attachment = self.ensure_mcp_continuation_attachment(&continuation)?;
             self.dispatch_task_continuation_with_context(
                 &task,
                 &attachment,
                 continuation.previous_prompt,
-                Some(hidden_system_context),
+                Some(context),
             )
             .await?;
             return Ok(());
@@ -258,6 +278,7 @@ impl KernelRuntimeState {
             return Ok(false);
         }
         self.owned.cancel_working_workflow_catalog_task(&task)?;
+        self.remember_pending_provider_catalog_reload(session_id, agent_id);
         Ok(true)
     }
 
@@ -673,7 +694,6 @@ impl KernelRuntimeOwnedState {
                 }
                 let reload_reason = if let Some(entry) = removed {
                     self.pending_mcp_continuations.note_changed();
-                    withdrew_catalog_work = true;
                     Some(entry.reload_reason)
                 } else if withdrew_catalog_work {
                     Some(ProviderReloadReason::RuntimeToolCatalog)

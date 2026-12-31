@@ -683,12 +683,6 @@ impl KernelRuntimeState {
         if workflow_catalog_continuation
             == super::provider_mcp_continuation_runtime::WorkflowCatalogContinuationDecision::LimitExceeded
         {
-            owned.clear_pending_mcp_continuation(session_id, &agent_id, active_prompt.id());
-            if let Some(workflow_node_run_id) = active_prompt.workflow_node_run_id() {
-                owned.clear_workflow_catalog_no_new_tool_rounds(&[
-                    workflow_node_run_id.to_string(),
-                ]);
-            }
             let reason =
                 super::provider_mcp_continuation_runtime::WORKFLOW_CATALOG_CONTINUATION_LIMIT_REASON;
             let outcome = crate::provider::TurnOutcome::new(
@@ -707,6 +701,12 @@ impl KernelRuntimeState {
                     Some(outcome),
                 )
                 .await?;
+            owned.clear_pending_mcp_continuation(session_id, &agent_id, active_prompt.id());
+            if let Some(workflow_node_run_id) = active_prompt.workflow_node_run_id() {
+                owned.clear_workflow_catalog_no_new_tool_rounds(&[
+                    workflow_node_run_id.to_string(),
+                ]);
+            }
             return Ok(crate::app::ProviderRunExitSessionSummary {
                 had_active_prompt,
                 cancelled_prompt: false,

@@ -969,6 +969,26 @@ impl KernelRuntimeState {
                         .agent_store
                         .set_agent_state(agent_id, crate::agent::AgentState::Error)?;
                 }
+                let removed_pending = {
+                    let mut pending = owned.pending_mcp_continuations.write();
+                    let matches = pending
+                        .get(agent_id)
+                        .is_some_and(|entry| entry.source_prompt_id.as_deref() == Some(prompt_id));
+                    if matches {
+                        pending.remove(agent_id).is_some()
+                    } else {
+                        false
+                    }
+                };
+                if removed_pending {
+                    owned.pending_mcp_continuations.note_changed();
+                }
+                if owned
+                    .load_armed_catalog_continuation(agent_id)
+                    .is_some_and(|record| record.source_prompt_id == prompt_id)
+                {
+                    owned.clear_armed_catalog_continuation(agent_id);
+                }
                 let released_claim = owned.clear_prompt_activity(provider_run.id());
                 if failed {
                     // Refresh the cached session projection after marking the agent Error so

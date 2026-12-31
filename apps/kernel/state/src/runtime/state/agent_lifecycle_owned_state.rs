@@ -524,6 +524,7 @@ impl KernelRuntimeOwnedState {
         self.prompt_state_owner.unfence_for_deletion([agent_id]);
         let _ = self.retract_stale_task_owner_interactions(&session_id);
         self.forget_leased_computer_grant(agent_id);
+        self.clear_armed_catalog_continuation(agent_id);
         self.external_provider_sessions
             .detach_agent(&session_id, agent_id);
         self.attached_provider_transcript_cursors

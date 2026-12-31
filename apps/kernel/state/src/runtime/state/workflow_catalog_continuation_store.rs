@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS armed_catalog_continuations (
 );
 CREATE TABLE IF NOT EXISTS workflow_catalog_no_new_tool_rounds (
     workflow_node_run_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     last_prompt_id TEXT NOT NULL,
     rounds INTEGER NOT NULL
 );
@@ -213,23 +214,26 @@ impl KernelRuntimeOwnedState {
     /// `false` when consecutive no-new-tool rounds exceed `max_no_new_tool_rounds`.
     pub fn record_workflow_catalog_round(
         &self,
+        session_id: &str,
         workflow_node_run_id: &str,
         prompt_id: &str,
         brought_new_tools: bool,
         max_no_new_tool_rounds: usize,
     ) -> bool {
+        let session = session_id.to_string();
         let node_id = workflow_node_run_id.to_string();
         let prompt = prompt_id.to_string();
         match self.catalog_continuation_write(move |connection| {
             ensure_schema(connection)?;
             if brought_new_tools {
                 connection.execute(
-                    "INSERT INTO workflow_catalog_no_new_tool_rounds(workflow_node_run_id, last_prompt_id, rounds)
-                     VALUES(?1, ?2, 0)
+                    "INSERT INTO workflow_catalog_no_new_tool_rounds(workflow_node_run_id, session_id, last_prompt_id, rounds)
+                     VALUES(?1, ?2, ?3, 0)
                      ON CONFLICT(workflow_node_run_id) DO UPDATE SET
+                        session_id = excluded.session_id,
                         last_prompt_id = excluded.last_prompt_id,
                         rounds = 0",
-                    params![node_id, prompt],
+                    params![node_id, session, prompt],
                 )?;
                 return Ok(true);
             }
@@ -255,12 +259,13 @@ impl KernelRuntimeOwnedState {
                 return Ok(false);
             }
             connection.execute(
-                "INSERT INTO workflow_catalog_no_new_tool_rounds(workflow_node_run_id, last_prompt_id, rounds)
-                 VALUES(?1, ?2, ?3)
+                "INSERT INTO workflow_catalog_no_new_tool_rounds(workflow_node_run_id, session_id, last_prompt_id, rounds)
+                 VALUES(?1, ?2, ?3, ?4)
                  ON CONFLICT(workflow_node_run_id) DO UPDATE SET
+                    session_id = excluded.session_id,
                     last_prompt_id = excluded.last_prompt_id,
                     rounds = excluded.rounds",
-                params![node_id, prompt, next as i64],
+                params![node_id, session, prompt, next as i64],
             )?;
             Ok(true)
         }) {
@@ -278,6 +283,28 @@ impl KernelRuntimeOwnedState {
                 true
             }
         }
+    }
+
+    pub fn load_workflow_catalog_no_new_tool_rounds(
+        &self,
+        workflow_node_run_id: &str,
+    ) -> Option<usize> {
+        let connection = self
+            .durable_state_store
+            .lock_connection("workflow catalog round count read")
+            .ok()?;
+        connection
+            .query_row(
+                "SELECT rounds
+                 FROM workflow_catalog_no_new_tool_rounds
+                 WHERE workflow_node_run_id = ?1",
+                params![workflow_node_run_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|rounds| rounds.max(0) as usize)
     }
 
     pub fn clear_workflow_catalog_no_new_tool_rounds(&self, workflow_node_run_ids: &[String]) {

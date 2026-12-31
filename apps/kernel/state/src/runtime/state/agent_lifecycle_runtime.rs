@@ -534,6 +534,7 @@ impl KernelRuntimeOwnedState {
             return WorkflowCatalogContinuationDecision::None;
         }
         if !self.record_workflow_catalog_round(
+            room,
             workflow_node_run_id,
             prompt_id,
             record.brought_new_tools,
@@ -688,10 +689,10 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         };
         let reason = crate::secret_redaction::redact_secrets(reason);
-        Ok(
-            ledger::end_failed_turn(&self.durable_state_store, &task, reason.into_owned())?
-                .map(|ended| (ended, false)),
-        )
+        let ended = ledger::end_failed_turn(&self.durable_state_store, &task, reason.into_owned())?
+            .map(|ended| (ended, false));
+        self.clear_pending_mcp_continuation(room, agent, prompt.id());
+        Ok(ended)
     }
     /// Binds the loader turn's task to the continuation it was promised. An
     /// already prepared, blocked, waiting or finished task comes back unchanged.
@@ -738,6 +739,7 @@ impl KernelRuntimeOwnedState {
             Some((
                 record.armed_provider_tool_keys,
                 record.armed_provider_output_chars,
+                Some(record.brought_new_tools),
             ))
         } else {
             self.pending_mcp_continuations
@@ -751,10 +753,13 @@ impl KernelRuntimeOwnedState {
                     (
                         pending.armed_provider_tool_keys.clone(),
                         pending.armed_provider_output_chars,
+                        None,
                     )
                 })
         };
-        let Some((armed_provider_tool_keys, armed_provider_output_chars)) = armed else {
+        let Some((armed_provider_tool_keys, armed_provider_output_chars, brought_new_tools)) =
+            armed
+        else {
             return Ok(None);
         };
         // Row 1426: ONLY an explicit waiting-for-reload handoff may bind a replay
@@ -771,6 +776,27 @@ impl KernelRuntimeOwnedState {
         ) {
             self.downgrade_mcp_continuation_to_idle_reload(room, agent, prompt);
             return Ok(None);
+        }
+        if let Some(brought_new_tools) = brought_new_tools {
+            if let Some(task) = self
+                .durable_state_store
+                .agent_turn_task(room, agent, prompt)?
+            {
+                if let Some((_, workflow_node_run_id)) = self
+                    .durable_state_store
+                    .agent_task_workflow(&task.task_id)?
+                {
+                    if !self.record_workflow_catalog_round(
+                        room,
+                        &workflow_node_run_id,
+                        prompt,
+                        brought_new_tools,
+                        super::provider_mcp_continuation_runtime::MAX_WORKFLOW_CATALOG_NO_NEW_TOOL_ROUNDS,
+                    ) {
+                        return Ok(None);
+                    }
+                }
+            }
         }
         let task = self.prepare_catalog_continuation(room, agent, prompt, run)?;
         self.clear_armed_catalog_continuation(agent);
