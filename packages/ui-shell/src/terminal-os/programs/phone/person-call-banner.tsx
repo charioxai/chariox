@@ -87,9 +87,12 @@ export const personCallBannerStyles = `
 .terminal-os .person-call-banner-collapse { display: inline-flex; align-items: center; gap: calc(var(--px) * 4); height: calc(var(--px) * 26); padding: 0 calc(var(--px) * 10); border: var(--rule); border-radius: calc(var(--density-radius) * 0.75); background: var(--paper); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); }
 @media (max-width: 700px) {
   .terminal-os .person-call-dock-layer > .person-call-banner { padding-inline: var(--density-gap); }
-  .terminal-os .person-call-banner-actions { display: flex; flex-wrap: wrap; width: 100%; min-width: 0; gap: calc(var(--px) * 6); }
+  /* Fixed tracks keep Mute, Speaker, hand-over, and Hang up at stable coordinates across label/busy state changes from 320px up, so another control can never slide into Hang up's place. */
+  .terminal-os .person-call-banner-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; min-width: 0; gap: calc(var(--px) * 6); }
   .terminal-os .person-call-banner-actions > button,
-  .terminal-os .person-call-banner-actions > button.button-danger.button-danger { flex: 1 0 auto; max-width: 100%; box-sizing: border-box; height: auto; min-height: var(--touch-target); min-width: var(--touch-target); padding: 0 calc(var(--density-pad-inline) + var(--px) * 2); gap: calc(var(--px) * 5); overflow: hidden; }
+  .terminal-os .person-call-banner-actions > button.button-danger.button-danger { width: 100%; max-width: 100%; box-sizing: border-box; height: auto; min-height: var(--touch-target); min-width: var(--touch-target); padding: 0 calc(var(--px) * 4); gap: calc(var(--px) * 4); overflow: hidden; }
+  .terminal-os .person-call-banner-actions > .person-call-control[data-action="phone-hand-to-agent"],
+  .terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"] { grid-column: 1 / -1; }
   .terminal-os .person-call-banner-actions > button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .terminal-os .person-call-banner-collapse { height: auto; min-height: var(--touch-target); }
 }

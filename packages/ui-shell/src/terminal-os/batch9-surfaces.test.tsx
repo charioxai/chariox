@@ -110,6 +110,14 @@ test("Batch 9 #62: CompactPersonCallBanner phone 44px controls override base com
   const afterBase = personCallBannerStyles.slice(Math.max(baseActionsIndex, baseCollapseIndex))
   assert.match(
     afterBase,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.terminal-os\s+\.person-call-banner-actions\s*\{[^}]*display:\s*grid;\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/,
+  )
+  assert.match(
+    afterBase,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.terminal-os\s+\.person-call-banner-actions\s*>\s*\.person-call-control\[data-action="phone-hand-to-agent"\],\s*\.terminal-os\s+\.person-call-banner-actions\s*>\s*\.button-danger\[data-action="phone-hangup"\]\s*\{[^}]*grid-column:\s*1\s*\/\s*-1;/,
+  )
+  assert.match(
+    afterBase,
     /@media \(max-width: 700px\)\s*\{[\s\S]*\.terminal-os\s+\.person-call-banner-actions\s*>\s*button,\s*\.terminal-os\s+\.person-call-banner-actions\s*>\s*button\.button-danger\.button-danger\s*\{[^}]*height:\s*auto;\s*min-height:\s*var\(--touch-target\);/,
   )
   assert.match(
@@ -136,7 +144,7 @@ test("Batch 9 #63: SimUnlockSheet gives phone SIM PIN input and visibility toggl
   )
 })
 
-test("Batch 9 #62/#63 real browser (390/360/320px, light & dark, English/Muted/German/Finnish): call banner wraps cleanly with zero spill/overlap, accurate edge clicks, full readable labels >= 44px, red/main buttons >= 44px, SIM PIN >= 44px", async t => {
+test("Batch 9 #62/#63 real browser (390/360/344/320px, light & dark, English/Muted/German/Finnish + live state transitions): call banner keeps Hang up in a fixed place across Mute/Speaker/Hold/busy changes with zero spill/overlap, accurate edge clicks, full readable labels >= 44px, red/main buttons >= 44px, SIM PIN >= 44px", async t => {
   const chromePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium"]
     .find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)))
   if (!chromePath) {
@@ -160,8 +168,8 @@ test("Batch 9 #62/#63 real browser (390/360/320px, light & dark, English/Muted/G
     call_id: "c-4989",
     direction: "incoming",
     state: "active",
-    number: "+15550199",
-    contact_name: null,
+    number: "+1 555 0199",
+    contact_name: "Test caller",
     started_at_ms: 1_000,
     answered_at_ms: 1_000,
     muted: false,
@@ -246,7 +254,7 @@ test("Batch 9 #62/#63 real browser (390/360/320px, light & dark, English/Muted/G
   const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
   try {
     for (const [theme, look] of [["light", "original"], ["dark", "catppuccin-mocha"]] as const) {
-      for (const width of [390, 360, 320] as const) {
+      for (const width of [390, 360, 344, 320] as const) {
         const page = await browser.newPage({ viewport: { width, height: 1600 }, isMobile: true, hasTouch: true, colorScheme: theme })
         await page.setContent(`<!doctype html><html data-theme="${theme}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${allCss}</style></head><body style="margin:0"><div class="terminal-os" data-look="${look}" data-density="comfortable"><div class="shell variant-a" data-has-call-dock="true"><div class="person-call-dock-layer">${compactBannerHtml}${longNameBannerHtml}${mutedBannerHtml}${germanBannerHtml}${finnishBannerHtml}${expandedBannerHtml}</div><div style="position:fixed;bottom:16px;left:16px;display:flex;gap:8px;"><button type="button" class="button-danger" data-solid="true" data-standalone-danger="true">Delete</button><button type="button" class="button-danger button-compact" data-standalone-danger-compact="true">Remove</button><button type="button" class="button-inverted" data-standalone-primary="true">Save</button><button type="button" class="button-inverted button-compact" data-standalone-primary-compact="true">Apply</button></div></div></div></body></html>`)
         const banner = await page.evaluate(() => {
@@ -285,8 +293,54 @@ test("Batch 9 #62/#63 real browser (390/360/320px, light & dark, English/Muted/G
               head: rect(`[data-person-call-banner="${id}"] .person-call-banner-head`),
             }
           }
+          const root = document.querySelector<HTMLElement>('[data-person-call-banner="c-4989"]')!
+          const muteBtn = root.querySelector<HTMLButtonElement>('[data-action="phone-mute"]')!
+          const muteSpan = muteBtn.querySelector<HTMLElement>("span")!
+          const speakerBtn = root.querySelector<HTMLButtonElement>('[data-action="phone-speaker"]')!
+          const hangupBtn = root.querySelector<HTMLButtonElement>('[data-action="phone-hangup"]')!
+          const meta = root.querySelector<HTMLElement>(".person-call-banner-meta")!
+          const snapRects = () => Object.fromEntries(
+            [...root.querySelectorAll<HTMLButtonElement>(".person-call-banner-actions > button")].map(btn => {
+              const r = btn.getBoundingClientRect()
+              return [btn.getAttribute("data-action") ?? "", { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }]
+            }),
+          )
+          const transitions: Array<readonly [string, ReturnType<typeof snapRects>]> = [["initial", snapRects()]]
+          // Toggle Mute (busy -> Unmute)
+          muteBtn.setAttribute("aria-busy", "true")
+          transitions.push(["mute-busy", snapRects()])
+          muteBtn.removeAttribute("aria-busy")
+          muteBtn.setAttribute("aria-pressed", "true")
+          muteSpan.textContent = "Muted"
+          transitions.push(["muted", snapRects()])
+          // Toggle Speaker (busy -> active)
+          speakerBtn.setAttribute("aria-busy", "true")
+          transitions.push(["speaker-busy", snapRects()])
+          speakerBtn.removeAttribute("aria-busy")
+          speakerBtn.setAttribute("aria-pressed", "true")
+          transitions.push(["speaker-on", snapRects()])
+          // Hold / Reconnecting state change in banner header
+          root.setAttribute("data-reconnecting", "true")
+          const sep = document.createElement("span")
+          sep.setAttribute("aria-hidden", "true")
+          sep.textContent = "·"
+          const reconn = document.createElement("span")
+          reconn.setAttribute("data-call-reconnecting", "")
+          reconn.textContent = "Reconnecting"
+          meta.append(sep, reconn)
+          transitions.push(["hold-reconnecting", snapRects()])
+          // Hang up busy spinner
+          hangupBtn.setAttribute("aria-busy", "true")
+          transitions.push(["hangup-busy", snapRects()])
+          // Restore initial state before static variant checks
+          hangupBtn.removeAttribute("aria-busy")
+          sep.remove(); reconn.remove(); root.removeAttribute("data-reconnecting")
+          speakerBtn.setAttribute("aria-pressed", "false")
+          muteBtn.setAttribute("aria-pressed", "false")
+          muteSpan.textContent = "Mute"
           return {
             scrollWidth: document.documentElement.scrollWidth,
+            transitions,
             variants: [
               ["number", measureBanner("c-4989")],
               ["longName", measureBanner("c-4989-long")],
@@ -302,6 +356,32 @@ test("Batch 9 #62/#63 real browser (390/360/320px, light & dark, English/Muted/G
           }
         })
         assert.ok(banner.scrollWidth <= width, `${theme}@${width}: no horizontal overflow (scrollWidth=${banner.scrollWidth})`)
+        const baseState = banner.transitions[0]![1]
+        const baseHangup = baseState["phone-hangup"]!
+        for (const [stateName, rects] of banner.transitions) {
+          const curHangup = rects["phone-hangup"]!
+          for (const key of ["left", "top", "right", "bottom", "width", "height"] as const) {
+            assert.ok(
+              Math.abs(curHangup[key] - baseHangup[key]) <= 0.5,
+              `${theme}@${width} transition "${stateName}": Hang up ${key} moved (${baseHangup[key]} -> ${curHangup[key]})`,
+            )
+          }
+          for (const [action, r] of Object.entries(rects)) {
+            if (action === "phone-hangup") continue
+            const separated = r.right <= baseHangup.left + 0.5 || baseHangup.right <= r.left + 0.5 || r.bottom <= baseHangup.top + 0.5 || baseHangup.bottom <= r.top + 0.5
+            assert.ok(
+              separated,
+              `${theme}@${width} transition "${stateName}": ${action} [${r.left},${r.top},${r.right},${r.bottom}] entered Hang up's place [${baseHangup.left},${baseHangup.top},${baseHangup.right},${baseHangup.bottom}]`,
+            )
+            const baseR = baseState[action]!
+            for (const key of ["left", "top", "right", "bottom"] as const) {
+              assert.ok(
+                Math.abs(r[key] - baseR[key]) <= 0.5,
+                `${theme}@${width} transition "${stateName}": ${action} ${key} shifted (${baseR[key]} -> ${r[key]})`,
+              )
+            }
+          }
+        }
         for (const [kind, b] of banner.variants) {
           assert.equal(b.buttons.length, 4, `${theme}@${width} ${kind}: 4 call actions rendered`)
           assert.ok(b.head && b.head.right <= width, `${theme}@${width} ${kind}: caller head fits inside ${width}px viewport`)
