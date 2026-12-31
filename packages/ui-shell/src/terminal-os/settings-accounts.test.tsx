@@ -253,12 +253,11 @@ test("row 2585: account rows with Sign-in not checked (unknown) offer an inline 
     "clicking inline Sign in starts provider login for antigravity",
   )
 
-  // Menu keeps unknown accounts usable for default/copy actions.
+  // Default account hides the redundant "Use by default" menu item ("Default" is already shown on the row).
   await act(async () => { host.querySelector<HTMLElement>('[data-settings-account="codex-1"] [data-action="account-options"]')!.click() })
   await settle()
-  const useDefaultItem = document.querySelector<HTMLButtonElement>('[data-account-action="default"]')
-  assert.equal(useDefaultItem !== null, true)
-  assert.equal(useDefaultItem?.getAttribute("data-tooltip"), null, "unknown account stays usable in options menu")
+  assert.equal(document.querySelector<HTMLButtonElement>('[data-account-action="default"]'), null, "default account hides Use by default")
+  assert.ok(document.querySelector<HTMLButtonElement>('[data-account-action="sign-in"]'), "Sign in remains in menu")
 })
 
 test("row 2585: Sign-in not checked inline Sign in button is disabled while disconnected", async t => {
@@ -360,12 +359,13 @@ test("row 3288: optional AddDialog name, push-only Use on another machine menu, 
   await act(async () => { accountsModel.show(profiles as never) })
   await settle()
 
-  // 3. AddDialog allows blank Name.
+  // 3. AddDialog allows blank Name with concise "Optional" placeholder.
   await act(async () => { host.querySelector<HTMLElement>('[data-account-provider="claude"] [data-action="add-account"]')!.click() })
   await settle()
   const form = document.querySelector<HTMLFormElement>("form[data-add-account]")!
   const nameInput = form.querySelector<HTMLInputElement>('input[aria-label="Name"]')!
   assert.equal(nameInput.required, false, "AddDialog Name must be optional")
+  assert.equal(nameInput.placeholder, "Optional", "AddDialog Name placeholder stays short for 390px phone")
   const submitBtn = form.querySelector<HTMLButtonElement>('button[type="submit"]')!
   assert.equal(submitBtn.disabled, false, "Add & sign in must be enabled with blank Name")
   await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
@@ -375,10 +375,11 @@ test("row 3288: optional AddDialog name, push-only Use on another machine menu, 
   await act(async () => { document.querySelector<HTMLButtonElement>("[data-account-login] button")?.click() })
   await settle()
 
-  // 4. AccountMenu keeps Sign in, uses "Use on another machine", and Rename has "Change it everywhere" ticked ON.
+  // 4. AccountMenu hides "Use by default" on the default account, keeps Sign in, uses "Use on another machine", and Rename has "Change it everywhere" ticked ON.
   await act(async () => { host.querySelector<HTMLElement>('[data-action="account-options"]')!.click() })
   await settle()
   const menuEl = document.querySelector("[data-account-menu]")!
+  assert.equal(menuEl.querySelector('[data-account-action="default"]'), null, "default account omits Use by default")
   assert.ok(menuEl.querySelector('[data-account-action="sign-in"]'), "Sign in stays in menu")
   const copyBtn = menuEl.querySelector<HTMLButtonElement>('[data-account-action="copy"]')!
   assert.equal(copyBtn.textContent, "Use on another machine")

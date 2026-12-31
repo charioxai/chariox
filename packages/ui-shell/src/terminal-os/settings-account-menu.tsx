@@ -166,7 +166,7 @@ export const AccountMenu = memo(function AccountMenu({ trigger, name, chosen, us
         </>
       ) : (
         <>
-          <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="default" disabled={chosen || !usable} data-tooltip={!usable ? "Sign in before using this account by default" : undefined} onClick={() => onChoose("default")}><Icon name="star" /><span>Use by default</span></NavRowButton>
+          {!chosen ? <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="default" disabled={!usable} data-tooltip={!usable ? "Sign in before using this account by default" : undefined} onClick={() => onChoose("default")}><Icon name="star" /><span>Use by default</span></NavRowButton> : null}
           <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="sign-in" onClick={() => onChoose("sign-in")}><Icon name="popout" /><span>Sign in</span></NavRowButton>
           {onSetAlert ? <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="usage-alert" onClick={() => { setDraft(alert ? String(alert.threshold) : ""); setError(null); setSubview("alert") }}><Icon name="bell" /><span>{alert ? "Edit usage alert" : "Usage alert"}</span></NavRowButton> : null}
           {onCopyTo && copyTargets.length > 0 ? <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="copy" disabled={!canCopy} data-tooltip={!usable ? "Sign in before using this account on another machine" : undefined} onClick={() => setSubview("copy")}><Icon name="copy" /><span>Use on another machine</span></NavRowButton> : null}

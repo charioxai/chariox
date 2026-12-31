@@ -331,7 +331,7 @@ const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, on
           <label className="room-setup-row"><span className="room-setup-label">Provider</span>
             <select className="ui-select" aria-label="Provider" disabled={busy} value={provider} onChange={event => { setProvider(event.target.value); setMethod(null); setError(null) }}>{options.map(entry => <option key={entry.id} value={entry.id}>{entry.label}</option>)}</select></label>
           <label className="room-setup-row"><span className="room-setup-label">Name</span>
-            <input className="ui-input" aria-label="Name" placeholder="Optional — uses account email" data-autofocus disabled={busy} maxLength={80} autoComplete="off" value={label} onChange={event => { setLabel(event.target.value); setError(null) }} /></label>
+            <input className="ui-input" aria-label="Name" placeholder="Optional" data-autofocus disabled={busy} maxLength={80} autoComplete="off" value={label} onChange={event => { setLabel(event.target.value); setError(null) }} /></label>
           <label className="room-setup-row"><span className="room-setup-label">Sign in with</span>
             {methods.length > 1
               ? <select className="ui-select" aria-label="Sign in with" disabled={busy} value={chosen.value} onChange={event => { setMethod(event.target.value); setError(null) }}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select>
