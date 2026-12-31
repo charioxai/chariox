@@ -10198,3 +10198,136 @@ test('a failed credit without changes, or on a page that is leaving, asks for no
   leaving.now = false; host.browser.documentIdsByTarget.set('T', 'D2'); mirror.received(stream, { turn: 3, ops: [{ op: 'text', id: 'n2', text: 'b' }] }, 0, false); mirror.creditFailed(stream);
   assert.equal(stream.resetAt, 1, 'a new document starts with a snapshot anyway');
 });
+
+test('Row 2652: wheel over a detached/offscreen moving target falls back to mouse viewport anchor without calling reveal() while clicks stay strict', async () => {
+  const tab = { tab_id: 't1', target_id: 'T1', document_id: 'D1' };
+  const world = { connection: { isOpen: () => true }, sessionId: 'S1', ref: 'obs', frame: { loaderId: 'D1' } };
+  const stream = {
+    wire: 2, tab_id: 't1', document_id: 'D1', policy: 'p', fallback: null, issued: 5,
+    world, frameSlots: new Map(), attrSequence: new Map(), identity: new Map(),
+    ownScrolls: new Map(), lastPointer: { document_id: 'D1', node_id: 'n9', ox: 10, oy: 10, x: 640, y: 317, scrollEpoch: 0 },
+  };
+  const service = { require: () => stream, streams: new Map([['sub-1', stream]]) };
+  const host = {
+    protection: 'p',
+    pageSize: () => ({ width: 1280, height: 640 }),
+    browser: { connection: world.connection, documentIdsByTarget: new Map([['T1', 'D1']]) },
+  };
+  const mirror = new Mirror2({ ...service, host });
+  const evals = [];
+  mirror.evaluate = async (_w, expr) => {
+    evals.push(expr);
+    if (expr.includes('.reveal(')) throw new Error('wheel must never call reveal()');
+    if (expr.includes('.point(')) throw Object.assign(new Error('mirror2 stale node'), { mirrorReason: 'stale_node' });
+    if (expr.includes('.hitCheck(')) return true;
+    return null;
+  };
+
+  const resolved = await mirror.resolveInput(
+    stream, tab,
+    { subscription_id: 'sub-1', sequence: 5, action: { kind: 'scroll', node_id: 'n9', x: 40, y: 12, delta_x: 0, delta_y: 120 } },
+    'owner',
+  );
+  assert.deepEqual(resolved.input, { kind: 'scroll', x: 640, y: 317, delta_x: 0, delta_y: 120 });
+  await resolved.guard();
+  assert.ok(evals.some(e => e.includes('.hitCheck({"x":640,"y":317},"n9",true)')), 'wheel guard passes wheel=true to hitCheck');
+  assert.ok(!evals.some(e => e.includes('.reveal(')), 'wheel must never reveal()');
+
+  // Click on the same detached node still rejects with stale_element_reference.
+  await assert.rejects(
+    mirror.resolveInput(stream, tab, { subscription_id: 'sub-1', sequence: 5, action: { kind: 'click', node_id: 'n9', x: 40, y: 12 } }, 'owner'),
+    err => err?.code === 'stale_element_reference',
+    'detached click target must still reject as stale',
+  );
+});
+
+test('Row 2652: observer clip() and hitCheck() keep wheel inside visible clip box at mouse position and tolerate detached wheel targets', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1',
+    position: 'static', overflowX: 'visible', overflowY: 'visible',
+    transform: 'none', perspective: 'none', filter: 'none', backdropFilter: 'none',
+    rotate: 'none', scale: 'none', translate: 'none', contain: 'none', willChange: 'auto',
+    contentVisibility: 'visible', mixBlendMode: 'normal', fontFamily: 'sans-serif',
+    paddingLeft: '0px', paddingTop: '0px',
+  };
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'row-2652-unit',
+    baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    activeElement: null, addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+    visibilityState: 'visible',
+  };
+  const all = [];
+  const makeNode = (tag, parent, rectFn, style = {}) => {
+    const node = {
+      nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      attributes: [], childNodes: [], children: [],
+      validity: { customError: false }, validationMessage: '',
+      parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null,
+      ownerDocument: doc, isConnected: true, assignedSlot: null,
+      scrollLeft: 0, scrollTop: 0, clientLeft: 0, clientTop: 0,
+      get scrollWidth() { return rectFn().width; }, get scrollHeight() { return rectFn().height; },
+      get clientWidth() { return rectFn().width; }, get clientHeight() { return rectFn().height; },
+      get offsetWidth() { return rectFn().width; }, get offsetHeight() { return rectFn().height; },
+      getAttribute: () => null, hasAttribute: () => false, getRootNode: () => doc,
+      getBoundingClientRect: () => { const r = rectFn(); return { x: r.x, y: r.y, left: r.x, top: r.y, width: r.width, height: r.height, right: r.x + r.width, bottom: r.y + r.height }; },
+      matches: () => false, querySelectorAll: () => [],
+      _style: { ...defaultStyle, ...style },
+    };
+    if (parent) { parent.childNodes.push(node); parent.children.push(node); }
+    all.push(node);
+    return node;
+  };
+  let cardLeft = -220;
+  const html = makeNode('html', null, () => ({ x: 0, y: 0, width: 1280, height: 4000 }));
+  const body = makeNode('body', html, () => ({ x: 0, y: 0, width: 1280, height: 4000 }));
+  doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
+  doc.getElementsByTagName = () => all;
+  const strip = makeNode('div', body, () => ({ x: 100, y: 260, width: 1000, height: 80 }), { overflowX: 'hidden', overflowY: 'hidden' });
+  const card = makeNode('div', strip, () => ({ x: cardLeft, y: 270, width: 160, height: 60 }), { overflowX: 'hidden', overflowY: 'hidden' });
+  const logo = makeNode('span', card, () => ({ x: cardLeft + 10, y: 280, width: 140, height: 40 }));
+
+  const win = {
+    document: doc, innerWidth: 1280, innerHeight: 640, scrollX: 0, scrollY: 0, devicePixelRatio: 1,
+    MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    getComputedStyle: el => el._style ?? defaultStyle,
+    addEventListener() {}, removeEventListener() {},
+    requestAnimationFrame: () => 1, cancelAnimationFrame() {},
+    setTimeout: () => 1, clearTimeout() {},
+    performance: { now: () => 0, getEntriesByType: () => [] },
+    CSS: { escape: s => String(s) },
+  };
+  win.URL = URL; win.TextEncoder = TextEncoder; win.AbortController = AbortController; win.Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
+  const ctx = vm.createContext(win);
+  vm.runInContext('window = self = parent = top = globalThis; document.defaultView = window;', ctx);
+  vm.runInContext(mirror2ObserverExpression(), ctx);
+  const obs = vm.runInContext(`__charioxMirror2.get('s2652')`, ctx);
+  try {
+    obs.snapshot([]);
+    const logoId = obs.idOfNode.call(logo);
+
+    // Moving logo's own overflow:hidden card slid completely off left edge (cardLeft=-220):
+    // wheel must stay inside viewport at mouse fallback (600, 300), never returning negative x!
+    const pt = obs.point({ node_id: logoId, x: 50, y: 20, wheel: true, fallback: { x: 600, y: 300 } });
+    assert.deepEqual({ x: pt.x, y: pt.y }, { x: 600, y: 300 });
+
+    // Moving card is clipped by visible strip [100,1100)x[260,340), while stale fallback is outside strip (y=500):
+    // x uses in-box fallback (600) while y stays clamped inside the visible clip box [260,340) (never jumping to y=500).
+    cardLeft = -100;
+    const pt2 = obs.point({ node_id: logoId, x: 50, y: 20, wheel: true, fallback: { x: 600, y: 500 } });
+    assert.equal(pt2.x, 600);
+    assert.ok(pt2.y >= 260 && pt2.y < 340, `y=${pt2.y} must stay inside visible clip box`);
+
+    // Detaching the moving logo between point() and hitCheck() fails click hitCheck but passes wheel hitCheck.
+    logo.isConnected = false;
+    assert.throws(() => obs.hitCheck(pt, logoId), /stale node/);
+    assert.equal(obs.hitCheck(pt, logoId, true), true);
+  } finally {
+    obs.dispose();
+  }
+});

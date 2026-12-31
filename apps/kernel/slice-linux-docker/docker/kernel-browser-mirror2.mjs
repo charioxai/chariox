@@ -3353,7 +3353,7 @@ export class Mirror2 {
       this.cancelPostScrollRehover(stream);
       return {
         input: { kind: 'leave' },
-        guard: async () => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); stream.lastPointer = null; },
+        guard: async () => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); stream.lastPointer = null; stream.lastWheelPoint = null; },
       };
     }
     // B3: a hover move aims like a click but never scrolls the page (or a frame) to its node and has no hit fence. A node off
@@ -3391,16 +3391,42 @@ export class Mirror2 {
           assertEpoch();
           assertNotCancelled(signal);
           this.cancelPostScrollRehover(stream);
-          stream.lastPointer = { document_id: tab.document_id, x: pt.x, y: pt.y, scrollEpoch: stream.hoverScrollEpoch ?? 0 };
+          stream.lastPointer = { document_id: tab.document_id, node_id: action.node_id, ox: action.x, oy: action.y, x: pt.x, y: pt.y, scrollEpoch: stream.hoverScrollEpoch ?? 0 };
+          stream.lastWheelPoint = null;
         },
       };
     }
     if (action.kind === 'click' || action.kind === 'scroll') {
       this.cancelPostScrollRehover(stream);
       const entry = frameOf(action.node_id);
+      const isScroll = action.kind === 'scroll';
+      const wheelAnchor = isScroll
+        ? (stream.lastWheelPoint?.document_id === tab.document_id ? stream.lastWheelPoint : stream.lastPointer?.document_id === tab.document_id ? stream.lastPointer : null)
+        : null;
+      const wheelFallback = wheelAnchor ? { x: wheelAnchor.x, y: wheelAnchor.y } : null;
+      const preferWheelFallback = Boolean(
+        wheelAnchor
+        && wheelAnchor.node_id === action.node_id
+        && (!Number.isFinite(action.x) || !Number.isFinite(wheelAnchor.ox) || Math.abs(wheelAnchor.ox - action.x) <= 2)
+        && (!Number.isFinite(action.y) || !Number.isFinite(wheelAnchor.oy) || Math.abs(wheelAnchor.oy - action.y) <= 2),
+      );
+      const clampedWheelFallback = () => {
+        if (!wheelFallback) return null;
+        const { width, height } = this.host.pageSize(tab.tab_id);
+        if (!(width > 0 && height > 0)) return null;
+        return { x: Math.min(Math.max(Math.floor(wheelFallback.x), 0), width - 1), y: Math.min(Math.max(Math.floor(wheelFallback.y), 0), height - 1), visible: true };
+      };
       const askPage = async () => {
-        const pointAt = () => call(`${m}.point(${JSON.stringify({ node_id: action.node_id, x: action.x, y: action.y, ...(action.kind === 'scroll' ? { wheel: true } : {}) })})`);
-        try { return await retryOffscreen(pointAt); } catch (error) {
+        const pointAt = () => call(`${m}.point(${JSON.stringify({ node_id: action.node_id, x: action.x, y: action.y, ...(isScroll ? { wheel: true, ...(wheelFallback ? { fallback: wheelFallback } : {}), ...(preferWheelFallback ? { preferFallback: true } : {}) } : {}) })})`);
+        try { return await (isScroll ? pointAt() : retryOffscreen(pointAt)); } catch (error) {
+          // Row 2652: a wheel step whose moving target detached, hid, or slid offscreen applies where the mouse rests
+          // instead of snapping the page backwards with reveal() or dropping the notch.
+          if (isScroll) {
+            const recoverable = error?.code === 'stale_element_reference' || error?.mirrorReason === 'offscreen_node' || error?.mirrorReason === 'stale_node' || error?.message === 'MP-11: changed mirror input target';
+            const fb = recoverable ? clampedWheelFallback() : null;
+            if (fb) return fb;
+            throw error;
+          }
           // Still outside the native viewport: scroll the native page to the node the viewer showed (the echo is this viewer's own).
           if (error?.mirrorReason !== 'offscreen_node') throw error;
           stream.ownScrolls.set(null, JSON.stringify(await call(`${m}.reveal(${JSON.stringify({ node_id: action.node_id })})`))); stream.ownRootTarget = null; stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream, null);
@@ -3415,7 +3441,7 @@ export class Mirror2 {
         return {
           input: { kind: 'click' }, fenced: true,
           aim: async again => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); const at = await askPage(); recheck = again; return pt = { x: at.x, y: at.y }; },
-          guard: async () => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); if (recheck) await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`); recheck = false; },
+          guard: async () => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); if (recheck) await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`); recheck = false; stream.lastWheelPoint = null; },
           after: focusAfter,
         };
       }
@@ -3434,7 +3460,8 @@ export class Mirror2 {
           // Level by level, inside out: the point in each host's viewport, the page's last.
           let point = local;
           for (const level of chain.toReversed()) {
-            const origin = await retryOffscreen(() => onHost(level, `${m}.frameOrigin(${JSON.stringify(ownerOf(level))},${JSON.stringify([point.x, point.y])}${wheel ? ',true' : ''})`));
+            const topFallback = wheel && !level.hostSlot && wheelFallback ? `,${JSON.stringify(wheelFallback)},${preferWheelFallback ? 'true' : 'false'}` : '';
+            const origin = await retryOffscreen(() => onHost(level, `${m}.frameOrigin(${JSON.stringify(ownerOf(level))},${JSON.stringify([point.x, point.y])}${wheel ? `,true${topFallback}` : ''})`));
             point = { x: origin[4], y: origin[5] }; hostPoints.unshift(point);
           }
           return point;
@@ -3460,8 +3487,9 @@ export class Mirror2 {
       // physical event; release stays paired even if the page reacts.
       const guard = async () => {
         assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); if (checked) return;
-        if (entry) { for (const [depth, level] of chain.entries()) await onHost(level, `${m}.hitCheck(${JSON.stringify(depth ? hostPoints[depth] : pt)},${JSON.stringify(ownerOf(level))})`); await inFrame(entry, `${m}.hitCheck(${JSON.stringify(local)},${JSON.stringify(localId(action.node_id))})`); }
-        else await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`);
+        const wheelArg = isScroll ? ',true' : '';
+        if (entry) { for (const [depth, level] of chain.entries()) await onHost(level, `${m}.hitCheck(${JSON.stringify(depth ? hostPoints[depth] : pt)},${JSON.stringify(ownerOf(level))}${wheelArg})`); await inFrame(entry, `${m}.hitCheck(${JSON.stringify(local)},${JSON.stringify(localId(action.node_id))}${wheelArg})`); }
+        else await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)}${wheelArg})`);
         checked = true;
       };
       // B4 / Row 662: Chrome's own menu would open in the kernel's window, where no viewer shows it: a one-shot
@@ -3471,7 +3499,7 @@ export class Mirror2 {
         input: { kind: 'click', ...pt, button: 'right' },
         fenced: true,
         ...(visible ? { visible: true } : {}),
-        guard: async () => { await guard(); if (entry) await inFrame(entry, `${m}.menuOff(${JSON.stringify(localId(action.node_id))})`); else await call(`${m}.menuOff(${JSON.stringify(action.node_id)})`); },
+        guard: async () => { await guard(); stream.lastWheelPoint = null; if (entry) await inFrame(entry, `${m}.menuOff(${JSON.stringify(localId(action.node_id))})`); else await call(`${m}.menuOff(${JSON.stringify(action.node_id)})`); },
         after: async () => {
           try {
             const menu = entry ? await inFrame(entry, `${m}.menuResult()`) : await call(`${m}.menuResult()`);
@@ -3481,9 +3509,13 @@ export class Mirror2 {
           }
         },
       };
-      if (action.kind === 'click') return { input: { kind: 'click', ...pt, ...(action.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, ...(visible ? { visible: true } : {}), guard, after: focusAfter };
+      if (action.kind === 'click') return { input: { kind: 'click', ...pt, ...(action.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, ...(visible ? { visible: true } : {}), guard: async () => { await guard(); stream.lastWheelPoint = null; }, after: focusAfter };
       if (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) throw new Error('MP-11: invalid mirror input');
-      return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, ...(visible ? { visible: true } : {}), guard };
+      const wheelGuard = async () => {
+        await guard();
+        stream.lastWheelPoint = { document_id: tab.document_id, node_id: action.node_id, ox: action.x, oy: action.y, x: pt.x, y: pt.y };
+      };
+      return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, ...(visible ? { visible: true } : {}), guard: wheelGuard };
     }
     if (action.kind === 'scroll_to') {
       if (action.node_id !== undefined && action.node_id !== null && !validId(action.node_id) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || Math.abs(action.x) > 1e7 || Math.abs(action.y) > 1e7) throw new Error('MP-11: invalid mirror input');
