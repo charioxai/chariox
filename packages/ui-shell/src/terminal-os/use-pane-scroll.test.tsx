@@ -658,7 +658,7 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
     const place = (top: () => number, height: () => number) => (el: HTMLElement | null) => { if (el) el.getBoundingClientRect = () => box(top() - scrollTop, 390, height()) }
     function Harness({ whole }: { readonly whole: boolean }) {
       const area = useRef<HTMLDivElement | null>(null)
-      const follow = usePaneScroll(area, whole ? "whole" : "cut", "t-1", false)
+      const follow = usePaneScroll(area, whole ? `whole-${rest}` : "cut", "t-1", false)
       return <div className="agent-terminal ap" {...follow.events} ref={node => {
         area.current = node
         if (!node) return
@@ -689,5 +689,17 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
     rest = REST
     await act(async () => { root.render(<Harness whole />); frames.flush() })
     assert.equal(scrollTop, at + moves)
+    if (moves) {
+      // A prepended turn above the reader gets its actual height after the first scroll adjustment.
+      // Chrome delivers the adjustment's scroll events before ResizeObserver sees this second layout.
+      rest += 6000
+      await act(async () => {
+        pane.dispatchEvent(new View.Event("scroll"))
+        pane.dispatchEvent(new View.Event("scrollend"))
+        root.render(<Harness whole />)
+        frames.flush()
+      })
+      assert.equal(scrollTop, at + moves + 6000, "the second layout must keep the original prompt in place")
+    }
   })
 })
