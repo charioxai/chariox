@@ -483,8 +483,64 @@ pub async fn listen_with_mode<S: AsyncRead + Unpin>(
     }
 }
 
-/// Hands-free `"Hey phone"` (`AutoEnd`): `main`'s exact timing, detector, and early-decode path.
-async fn listen_auto_end<S: AsyncRead + Unpin>(
+/// Half 1 (LISTENING) output of hands-free `"Hey phone"` (`AutoEnd`): owns only the captured PCM,
+/// in-flight decode/voice futures, and detector stats; the microphone recorder is already dropped
+/// so a manual press can take the microphone immediately while `"Hey phone"` finishes in the FIFO
+/// queue (F5, `cal1` 1023255 Line 3).
+pub struct CapturedAutoEnd {
+    heard: Vec<u8>,
+    cuts: Vec<usize>,
+    kept: String,
+    words: String,
+    piece: usize,
+    before: Option<(String, usize)>,
+    decoded: usize,
+    understood: usize,
+    without_words: usize,
+    voiced_until: usize,
+    tried: bool,
+    keep: Option<usize>,
+    decode: Option<Early<String>>,
+    recognise: Option<Early<(VoiceMatch, Option<Instant>)>>,
+    compared: usize,
+    whose: Option<usize>,
+    microphone_works: bool,
+    spoke: bool,
+    end_reason: ListenEndReason,
+    hit_longest: bool,
+    started: Instant,
+    first_sound: Option<Duration>,
+    onset_at: Option<Instant>,
+    voiced_at: Instant,
+    noise_floor_dbfs: f32,
+    floor_min_dbfs: f32,
+    floor_max_dbfs: f32,
+    onset_threshold_dbfs: f32,
+    continue_threshold_dbfs: f32,
+    speech_frames: usize,
+    transcriber: Arc<dyn CallTranscriber>,
+    owner: Option<Arc<dyn CallerVoiceCheck>>,
+    owner_filter: Option<Arc<dyn CallerVoiceCheck>>,
+}
+
+impl CapturedAutoEnd {
+    pub fn shown_words(&self) -> &str {
+        &self.words
+    }
+
+    pub fn spoke(&self) -> bool {
+        self.spoke
+    }
+
+    pub fn end_reason(&self) -> ListenEndReason {
+        self.end_reason
+    }
+}
+
+/// Hands-free `"Hey phone"` (`AutoEnd`) Half 1 (LISTENING): drops the microphone recorder before
+/// returning `CapturedAutoEnd` (`main`'s exact timing, detector, and early-decode path).
+#[allow(clippy::too_many_arguments)]
+pub async fn capture_auto_end<S: AsyncRead + Unpin>(
     recorder: S,
     transcriber: Arc<dyn CallTranscriber>,
     owner: Option<Arc<dyn CallerVoiceCheck>>,
@@ -492,7 +548,7 @@ async fn listen_auto_end<S: AsyncRead + Unpin>(
     initial_noise_floor_dbfs: Option<f32>,
     external_end_reason: Option<Arc<Mutex<Option<ListenEndReason>>>>,
     show: impl Fn(LockTalk),
-) -> LockTalk {
+) -> CapturedAutoEnd {
     use LockTalkState::*;
     let started = Instant::now();
     let mut recorder = Some(recorder);
@@ -688,7 +744,6 @@ async fn listen_auto_end<S: AsyncRead + Unpin>(
         }
     };
     drop(recorder);
-    let end_noticed = voiced_at.elapsed();
     let speech_frames = if detector.is_speaking() {
         detector.utterance_speech_frames()
     } else {
@@ -696,6 +751,52 @@ async fn listen_auto_end<S: AsyncRead + Unpin>(
             .last_utterance_stats()
             .map_or(0, |stats| stats.speech_frames)
     };
+    CapturedAutoEnd {
+        heard,
+        cuts,
+        kept,
+        words,
+        piece,
+        before,
+        decoded,
+        understood,
+        without_words,
+        voiced_until,
+        tried,
+        keep,
+        decode,
+        recognise,
+        compared,
+        whose,
+        microphone_works,
+        spoke,
+        end_reason,
+        hit_longest,
+        started,
+        first_sound,
+        onset_at,
+        voiced_at,
+        noise_floor_dbfs: detector.noise_floor_dbfs(),
+        floor_min_dbfs,
+        floor_max_dbfs,
+        onset_threshold_dbfs: detector.onset_threshold_dbfs(),
+        continue_threshold_dbfs: detector.continue_threshold_dbfs(),
+        speech_frames,
+        transcriber,
+        owner,
+        owner_filter,
+    }
+}
+
+/// Hands-free `"Hey phone"` (`AutoEnd`) Half 2 (FINISHING): runs without holding the microphone,
+/// bounded by `timeout` so a hung recogniser never blocks the shared FIFO finish worker.
+pub async fn finish_auto_end(
+    mut cap: CapturedAutoEnd,
+    timeout: Duration,
+    show: impl Fn(LockTalk),
+) -> LockTalk {
+    use LockTalkState::*;
+    let end_noticed = cap.voiced_at.elapsed();
     let round_tenth = |db: f32| (f64::from(db) * 10.0).round() / 10.0;
     let measured = |words_ready: Option<Duration>, voice_known: Option<Duration>| {
         let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
@@ -705,26 +806,26 @@ async fn listen_auto_end<S: AsyncRead + Unpin>(
             "the locked phone listened",
             serde_json::json!({
                 "mode": ListenMode::AutoEnd.as_str(),
-                "end_reason": end_reason.as_str(),
-                "first_sound_ms": first_sound.map(ms),
-                "onset_ms": onset_at.map(|at| ms(at.saturating_duration_since(started))),
-                "end_noticed_ms": spoke.then(|| ms(end_noticed)),
+                "end_reason": cap.end_reason.as_str(),
+                "first_sound_ms": cap.first_sound.map(ms),
+                "onset_ms": cap.onset_at.map(|at| ms(at.saturating_duration_since(cap.started))),
+                "end_noticed_ms": cap.spoke.then(|| ms(end_noticed)),
                 "words_ready_ms": words_ready.map(ms),
                 "voice_known_ms": voice_known.map(ms),
-                "noise_floor_dbfs": round_tenth(detector.noise_floor_dbfs()),
-                "noise_floor_min_dbfs": round_tenth(floor_min_dbfs),
-                "noise_floor_max_dbfs": round_tenth(floor_max_dbfs),
-                "onset_threshold_dbfs": round_tenth(detector.onset_threshold_dbfs()),
-                "continue_threshold_dbfs": round_tenth(detector.continue_threshold_dbfs()),
-                "speech_frames": speech_frames,
-                "hit_longest": hit_longest,
+                "noise_floor_dbfs": round_tenth(cap.noise_floor_dbfs),
+                "noise_floor_min_dbfs": round_tenth(cap.floor_min_dbfs),
+                "noise_floor_max_dbfs": round_tenth(cap.floor_max_dbfs),
+                "onset_threshold_dbfs": round_tenth(cap.onset_threshold_dbfs),
+                "continue_threshold_dbfs": round_tenth(cap.continue_threshold_dbfs),
+                "speech_frames": cap.speech_frames,
+                "hit_longest": cap.hit_longest,
             }),
         );
     };
-    if !spoke {
+    if !cap.spoke {
         measured(None, None);
         return talk(
-            if microphone_works {
+            if cap.microphone_works {
                 NothingHeard
             } else {
                 NoMicrophone
@@ -732,7 +833,29 @@ async fn listen_auto_end<S: AsyncRead + Unpin>(
             "",
         );
     }
-    show(talk(Understanding, &words));
+    show(talk(Understanding, &cap.words));
+    let slow = cap.transcriber.decodes_slowly();
+    let nothing_in =
+        |words: &str, sound: usize, tried: bool| words.is_empty() && !tried && sound < MOST_AGAIN;
+    let fallback_words = cap.words.clone();
+    let has_owner = cap.owner.is_some();
+    let heard = &cap.heard;
+    let cuts = &cap.cuts;
+    let transcriber = &cap.transcriber;
+    let owner_filter = &cap.owner_filter;
+    let owner = &cap.owner;
+    let voiced_at = cap.voiced_at;
+    let voiced_until = cap.voiced_until;
+    let decoded = cap.decoded;
+    let understood = cap.understood;
+    let without_words = cap.without_words;
+    let keep = cap.keep;
+    let mut kept = cap.kept;
+    let mut piece = cap.piece;
+    let mut before = cap.before;
+    let mut tried = cap.tried;
+    let mut decode = cap.decode;
+    let words = cap.words;
     let understand = async {
         // When an owner voice print filter is active on the locked phone, drop any segments that
         // are surely not the owner (e.g. a second person speaking at -6 dB). If nothing was
@@ -750,7 +873,7 @@ async fn listen_auto_end<S: AsyncRead + Unpin>(
                 if filtered.pcm.is_empty() {
                     return (Ok(String::new()), voiced_at.elapsed(), true);
                 }
-                let clean = decode_words(&transcriber, filtered.pcm).result().await;
+                let clean = decode_words(transcriber, filtered.pcm).result().await;
                 return (clean, voiced_at.elapsed(), false);
             }
         }
@@ -771,8 +894,8 @@ async fn listen_auto_end<S: AsyncRead + Unpin>(
                 tried = empty;
             }
             decode = Some(decode_words(
-                &transcriber,
-                piece_of(&heard, piece, heard.len(), &cuts),
+                transcriber,
+                piece_of(heard, piece, heard.len(), cuts),
             ));
         }
         let said = match decode {
@@ -784,8 +907,8 @@ async fn listen_auto_end<S: AsyncRead + Unpin>(
         if slow && first_try && cuts.contains(&piece) && said.as_ref().is_ok_and(String::is_empty) {
             let short = |(_, from): &(String, usize)| voiced_until - from <= MOST_AGAIN;
             if let Some((earlier, from)) = before.filter(short) {
-                let sound = piece_of(&heard, from, heard.len(), &cuts);
-                let again = decode_words(&transcriber, sound).result().await;
+                let sound = piece_of(heard, from, heard.len(), cuts);
+                let again = decode_words(transcriber, sound).result().await;
                 // Without an answer, the words that were understood before stay.
                 if let Some(again) = again.ok().filter(|words| !words.is_empty()) {
                     return (Ok(joined(&earlier, &again)), voiced_at.elapsed(), false);
@@ -795,12 +918,14 @@ async fn listen_auto_end<S: AsyncRead + Unpin>(
         let said = said.map(|last| joined(&kept, &last));
         (said, voiced_at.elapsed(), false)
     };
-    let whose = whose.unwrap_or(heard.len());
+    let whose = cap.whose.unwrap_or(heard.len());
+    let compared = cap.compared;
     let recognise = async {
         let Some(owner) = owner.as_ref() else {
             return Ok((VoiceMatch::Fits, None));
         };
-        if let Some(last) = recognise
+        if let Some(last) = cap
+            .recognise
             .as_mut()
             .filter(|_| compared >= voiced_until.min(whose))
         {
@@ -811,7 +936,19 @@ async fn listen_auto_end<S: AsyncRead + Unpin>(
         // Nothing was compared yet, or it failed while the person spoke.
         compare_voice(owner, &heard[..whose]).result().await
     };
-    let ((words, words_ready, dropped_all_stranger), voice) = tokio::join!(understand, recognise);
+    let Ok(((words, words_ready, dropped_all_stranger), voice)) =
+        tokio::time::timeout(timeout, async { tokio::join!(understand, recognise) }).await
+    else {
+        tracing::warn!(
+            timeout_s = timeout.as_secs(),
+            "timed out finishing auto-end speech recognition"
+        );
+        measured(Some(voiced_at.elapsed()), None);
+        if has_owner || fallback_words.is_empty() {
+            return talk(Failed, "");
+        }
+        return talk(Heard, &fallback_words);
+    };
     let (words, (voice, known_at)) = match (words, voice) {
         (Ok(words), Ok(voice)) => (words, voice),
         (Err(error), _) | (_, Err(error)) => {
@@ -833,6 +970,29 @@ async fn listen_auto_end<S: AsyncRead + Unpin>(
     } else {
         talk(Heard, &words)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn listen_auto_end<S: AsyncRead + Unpin>(
+    recorder: S,
+    transcriber: Arc<dyn CallTranscriber>,
+    owner: Option<Arc<dyn CallerVoiceCheck>>,
+    owner_filter: Option<Arc<dyn CallerVoiceCheck>>,
+    initial_noise_floor_dbfs: Option<f32>,
+    external_end_reason: Option<Arc<Mutex<Option<ListenEndReason>>>>,
+    show: impl Fn(LockTalk),
+) -> LockTalk {
+    let captured = capture_auto_end(
+        recorder,
+        transcriber,
+        owner,
+        owner_filter,
+        initial_noise_floor_dbfs,
+        external_end_reason,
+        &show,
+    )
+    .await;
+    finish_auto_end(captured, MANUAL_FINISH_TIMEOUT, show).await
 }
 
 // -----------------------------------------------------------------------------
@@ -1435,10 +1595,17 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                         if let Some(piece) = pieces.get_mut(index) {
                             match result {
                                 WorkerCommitResult::AllStranger { segments_dropped } => {
+                                    // F6: clear unfiltered preview so stranger words can never be re-injected.
+                                    piece.shown.clear();
+                                    piece.min_words = 0;
                                     drained_segments_dropped += segments_dropped;
                                     piece.status = PieceStatus::AllStranger;
                                 }
                                 WorkerCommitResult::Words { text, segments_dropped } => {
+                                    if segments_dropped > 0 {
+                                        piece.shown.clear();
+                                        piece.min_words = 0;
+                                    }
                                     let got_words = text.split_whitespace().count();
                                     if got_words < piece.min_words {
                                         // Rule 2 & cal1 #3: shorter than shown -> mark NeedsRetry
@@ -1452,11 +1619,15 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                                     }
                                 }
                                 WorkerCommitResult::Empty { segments_dropped } => {
-                                    if piece.has_speech {
+                                    if segments_dropped > 0 {
+                                        piece.shown.clear();
+                                        piece.min_words = 0;
+                                        drained_segments_dropped += segments_dropped;
+                                        piece.status = PieceStatus::Ready(String::new());
+                                    } else if piece.has_speech {
                                         // Rule 2: empty on spoken piece -> mark only, retry once at end.
                                         piece.status = PieceStatus::NeedsRetry(None);
                                     } else {
-                                        drained_segments_dropped += segments_dropped;
                                         piece.status = PieceStatus::Ready(String::new());
                                     }
                                 }
@@ -1574,7 +1745,12 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
         }
         if established {
             spoke_any = true;
-            last_speech_at = Instant::now();
+            // cal1 1023255 Line 4: keep the -22 dB floor cap untouched so speech over loud noise
+            // stays voiced, and simply stop resetting the 2-minute safety clock once steady_frames
+            // reaches MID_TALK_STEADY_FRAMES; newly recognized words still reset last_speech_at.
+            if clock.steady_frames < ManualSpeechClock::MID_TALK_STEADY_FRAMES {
+                last_speech_at = Instant::now();
+            }
         }
         if clock.speaking && clock.silence_frames <= SHORT_GAP && whose.is_none() {
             spoken_for_voice += sound.len();
@@ -1612,13 +1788,14 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                 .min(heard.len());
             if split_at > queued_end {
                 let same_tail = queued_end == preview_start && !active_preview.is_empty();
-                let shown = if same_tail {
+                let covers_preview =
+                    same_tail && split_at >= active_preview_end.min(last_voiced_end);
+                let shown = if covers_preview {
                     active_preview.clone()
                 } else {
                     String::new()
                 };
-                let min_words = if same_tail && split_at >= active_preview_end.min(last_voiced_end)
-                {
+                let min_words = if covers_preview {
                     let prev_words = active_preview.split_whitespace().count();
                     if saw_breath_since_preview
                         && last_voiced_end > active_preview_end + 5 * VAD_FRAME_BYTES
@@ -1659,12 +1836,15 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
             if cut_at > queued_end {
                 cuts.push(cut_at);
                 let same_tail = queued_end == preview_start && !active_preview.is_empty();
-                let shown = if same_tail {
+                // F6: attach preview words only when this cut covers the preview end so boundary
+                // words belonging to the next piece are never duplicated across the cut.
+                let covers_preview = same_tail && cut_at >= active_preview_end;
+                let shown = if covers_preview {
                     active_preview.clone()
                 } else {
                     String::new()
                 };
-                let min_words = if same_tail && cut_at >= active_preview_end {
+                let min_words = if covers_preview {
                     let prev_words = active_preview.split_whitespace().count();
                     if saw_breath_since_preview
                         && last_voiced_end > active_preview_end + 5 * VAD_FRAME_BYTES
@@ -1731,7 +1911,9 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
     };
 
     drop(recorder);
-    drop(preview_tx.take());
+    if let Some(tx) = preview_tx.take() {
+        let _ = tx.send_replace(None);
+    }
     let clock_stats = ManualClockSnapshot {
         noise_floor_db: clock.noise_floor_db,
         floor_min_db: clock.floor_min_db,
@@ -1892,6 +2074,8 @@ pub async fn finish_manual_stop(
                 if let Some(piece) = pieces_ref.get_mut(index) {
                     match result {
                         WorkerCommitResult::AllStranger { segments_dropped } => {
+                            piece.shown.clear();
+                            piece.min_words = 0;
                             *drained_dropped_ref += segments_dropped;
                             piece.status = PieceStatus::AllStranger;
                         }
@@ -1899,6 +2083,10 @@ pub async fn finish_manual_stop(
                             text,
                             segments_dropped,
                         } => {
+                            if segments_dropped > 0 {
+                                piece.shown.clear();
+                                piece.min_words = 0;
+                            }
                             if text.split_whitespace().count() < piece.min_words {
                                 piece.status = PieceStatus::NeedsRetry(Some(text));
                             } else {
@@ -1907,10 +2095,14 @@ pub async fn finish_manual_stop(
                             }
                         }
                         WorkerCommitResult::Empty { segments_dropped } => {
-                            if piece.has_speech {
+                            if segments_dropped > 0 {
+                                piece.shown.clear();
+                                piece.min_words = 0;
+                                *drained_dropped_ref += segments_dropped;
+                                piece.status = PieceStatus::Ready(String::new());
+                            } else if piece.has_speech {
                                 piece.status = PieceStatus::NeedsRetry(None);
                             } else {
-                                *drained_dropped_ref += segments_dropped;
                                 piece.status = PieceStatus::Ready(String::new());
                             }
                         }
@@ -1944,6 +2136,8 @@ pub async fn finish_manual_stop(
                     if got == index {
                         match result {
                             WorkerCommitResult::AllStranger { segments_dropped } => {
+                                piece.shown.clear();
+                                piece.min_words = 0;
                                 *drained_dropped_ref += segments_dropped;
                                 piece.status = PieceStatus::AllStranger;
                             }
@@ -1951,15 +2145,29 @@ pub async fn finish_manual_stop(
                                 text,
                                 segments_dropped,
                             } => {
+                                if segments_dropped > 0 {
+                                    piece.shown.clear();
+                                    piece.min_words = 0;
+                                }
                                 *drained_dropped_ref += segments_dropped;
-                                let chosen =
-                                    best_candidate(&piece.shown, fallback.as_deref(), Some(&text));
+                                let chosen = if segments_dropped > 0 {
+                                    text
+                                } else {
+                                    best_candidate(&piece.shown, fallback.as_deref(), Some(&text))
+                                };
                                 piece.status = PieceStatus::Ready(chosen);
                             }
                             WorkerCommitResult::Empty { segments_dropped } => {
+                                if segments_dropped > 0 {
+                                    piece.shown.clear();
+                                    piece.min_words = 0;
+                                }
                                 *drained_dropped_ref += segments_dropped;
-                                let chosen =
-                                    best_candidate(&piece.shown, fallback.as_deref(), None);
+                                let chosen = if segments_dropped > 0 {
+                                    String::new()
+                                } else {
+                                    best_candidate(&piece.shown, fallback.as_deref(), None)
+                                };
                                 piece.status = PieceStatus::Ready(chosen);
                             }
                             WorkerCommitResult::Failed(err) => {
@@ -2029,10 +2237,12 @@ pub async fn finish_manual_stop(
     let joined_res =
         tokio::time::timeout(timeout, async { tokio::join!(understand, recognise_fut) }).await;
 
+    // F10 (`cal1` 1023255 Line 4): drop commit_tx and abort the decode worker AFTER step 3 retries
+    // have completed inside `timeout`, so `finish_manual_stop` never blocks on an unbounded join.
     drop(cap.commit_tx.take());
+    cap.worker_handle.abort();
     match joined_res {
         Ok(((words, words_ready, dropped_all_stranger), voice)) => {
-            let _ = cap.worker_handle.await;
             let (words, (voice, known_at)) = match (words, voice) {
                 (Ok(words), Ok(voice)) => (words, voice),
                 (Err(error), _) | (_, Err(error)) => {
@@ -2055,10 +2265,10 @@ pub async fn finish_manual_stop(
             }
         }
         Err(_) => {
-            cap.worker_handle.abort();
             let fallback = {
-                // cal1 1022357 #2b: keep every resolved/shown piece AND any shown tail preview
+                // cal1 1022357 #2b & F6: keep every resolved/shown piece AND any shown tail preview
                 // (never returning AllStranger or unfiltered text if stranger segments were dropped).
+                let allow_unfiltered_shown = cap.drained_segments_dropped == 0;
                 let from_pieces = cap
                     .pieces
                     .iter()
@@ -2066,10 +2276,17 @@ pub async fn finish_manual_stop(
                         PieceStatus::AllStranger => None,
                         PieceStatus::Ready(t) if !t.is_empty() => Some(t.clone()),
                         PieceStatus::NeedsRetry(first) => {
-                            let best = best_candidate(&p.shown, first.as_deref(), None);
+                            let shown = if allow_unfiltered_shown {
+                                p.shown.as_str()
+                            } else {
+                                ""
+                            };
+                            let best = best_candidate(shown, first.as_deref(), None);
                             (!best.is_empty()).then_some(best)
                         }
-                        PieceStatus::Pending | PieceStatus::Ready(_) if !p.shown.is_empty() => {
+                        PieceStatus::Pending | PieceStatus::Ready(_)
+                            if allow_unfiltered_shown && !p.shown.is_empty() =>
+                        {
                             Some(p.shown.clone())
                         }
                         _ => None,

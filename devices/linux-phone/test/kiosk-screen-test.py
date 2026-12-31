@@ -556,7 +556,13 @@ class KioskScreenTests(unittest.TestCase):
             guard._write_state(True)
             self.assertEqual(json.loads(guard.screen_state_path.read_text())["talk_pressed_ms"], pressed)
             guard._talk(False)
-            self.assertNotIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text()))
+            # PART 2: talk_pressed_ms is monotonic ("newest key talk") and never reset to null;
+            # kiosk-decided ends advance talk_stop_ms >= talk_pressed_ms instead.
+            self.assertEqual(json.loads(guard.screen_state_path.read_text())["talk_pressed_ms"], pressed)
+            guard._stop_talk()
+            state = json.loads(guard.screen_state_path.read_text())
+            self.assertEqual(state["talk_pressed_ms"], pressed)
+            self.assertGreaterEqual(state["talk_stop_ms"], pressed)
 
     def test_screen_guard_syncs_wayland_cover_commit_before_dpms_off(self):
         # Integration test of ScreenGuard GTK/Wayland ordering without a live compositor.
@@ -1478,7 +1484,7 @@ class KioskScreenTests(unittest.TestCase):
         guard._input_watches = {}
         guard._retry_attempts = 0
         guard._retry_source = None
-        ctrl, events, _scheduled, _releases = self._make_controller(talk=guard._talk)
+        ctrl, events, _scheduled, _releases = self._make_controller(talk=guard._talk, stop_talk=guard._stop_talk)
         ctrl.set_initial_lock(locked, True, 0.0)
         ctrl.on_page_shows((locked, False), 0.0)
         guard.controller = ctrl
@@ -1817,16 +1823,29 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_page_listens(True, 10.30)
         self.assertEqual(talks, [True])
 
-        # Second double press while page_listens is still True (150 ms gap): never blanks, restarts talk.
+        # Row 3218 (F1): two quick presses on Power that END a talk are used up and start nothing
+        # (neither starting Talk 2 nor blanking/locking). A fresh double press afterwards starts Talk 2.
         self.assertIsNone(ctrl.on_power_key(1, 15.0))
         self.assertEqual(ctrl.on_power_key(0, 15.04), "stop_talk")
-        self.assertEqual(ctrl.on_power_key(1, 15.19), "talk")
+        self.assertEqual(ctrl.on_power_key(1, 15.19), "stop_talk_second_press")
         self.assertIsNone(ctrl.on_power_key(0, 15.23))
+        self.assertEqual(talks, [True, False])
+        self.assertEqual((events, ctrl.cover_visible, ctrl.screen_off, ctrl.talking), ([], False, False, False))
+
+        # Fresh double press right afterwards starts Talk 2 cleanly while page_listens is still True.
+        self.assertIsNone(ctrl.on_power_key(1, 15.50))
+        self.assertEqual(ctrl.on_power_key(0, 15.54), "stop_talk")
+        # Once page_listens is cleared by kernel end or after stop_talk, a fresh double press starts Talk 2.
+        ctrl.on_page_listens(False, 15.60)
+        self.assertIsNone(ctrl.on_power_key(1, 16.00))
+        self.assertEqual(ctrl.on_power_key(0, 16.04), "pending_blank")
+        self.assertEqual(ctrl.on_power_key(1, 16.19), "talk")
+        self.assertIsNone(ctrl.on_power_key(0, 16.23))
         self.assertEqual(talks, [True, False, True])
         self.assertEqual((events, ctrl.cover_visible, ctrl.screen_off, ctrl.talking), ([], False, False, True))
 
         # Slow page or missing listens mark never ends Talk early; only the kernel's own ended state does.
-        ctrl.on_page_listens(False, 16.0)
+        ctrl.on_page_listens(False, 16.5)
         self.assertTrue(ctrl.talking, "stale listens=False before new panel reports must not cancel restarted Talk")
         self.assertEqual(talks, [True, False, True])
         ctrl.on_page_listens(True, 18.2)
@@ -1862,9 +1881,16 @@ class KioskScreenTests(unittest.TestCase):
         self.assertIsNone(ctrl.on_power_key(1, 40.55))
         self.assertEqual(ctrl.on_power_key(0, 40.59), "stop_talk")
         self.assertEqual((events, ctrl.cover_visible, ctrl.screen_off, ctrl.talking), ([], False, False, False))
-        # Not stuck: a fresh quick press (within 0.35 s) starts talk again.
-        self.assertEqual(ctrl.on_power_key(1, 40.75), "talk")
+        # Row 3218 (F1): second quick press within 0.35 s after stop_talk is absorbed (starts nothing,
+        # never blanks); a fresh double press right afterwards starts talk again.
+        self.assertEqual(ctrl.on_power_key(1, 40.75), "stop_talk_second_press")
         self.assertIsNone(ctrl.on_power_key(0, 40.79))
+        self.assertFalse(ctrl.talking)
+        self.assertFalse(ctrl.screen_off)
+        self.assertIsNone(ctrl.on_power_key(1, 40.95))
+        self.assertEqual(ctrl.on_power_key(0, 40.99), "pending_blank")
+        self.assertEqual(ctrl.on_power_key(1, 41.15), "talk")
+        self.assertIsNone(ctrl.on_power_key(0, 41.19))
         self.assertTrue(ctrl.talking)
         self.assertFalse(ctrl.screen_off)
 
@@ -1875,16 +1901,20 @@ class KioskScreenTests(unittest.TestCase):
             orig_monotonic = ks.time.monotonic
             try:
                 # Even if two talk starts happen within the same millisecond, ScreenGuard._talk(True)
-                # must emit a strictly larger talk_pressed_ms so the kernel's watch channel sees a change.
+                # must emit a strictly larger talk_pressed_ms (and > talk_stop_ms) without ever resetting to null.
                 ks.time.monotonic = lambda: 50.0001
                 guard._talk(True)
                 first_ms = json.loads(guard.screen_state_path.read_text())["talk_pressed_ms"]
+                guard._stop_talk()
+                stop_ms = json.loads(guard.screen_state_path.read_text())["talk_stop_ms"]
+                self.assertGreaterEqual(stop_ms, first_ms)
                 guard._talk(False)
-                self.assertNotIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text()))
+                self.assertEqual(json.loads(guard.screen_state_path.read_text())["talk_pressed_ms"], first_ms)
                 ks.time.monotonic = lambda: 50.0004
                 guard._talk(True)
                 second_ms = json.loads(guard.screen_state_path.read_text())["talk_pressed_ms"]
                 self.assertGreater(second_ms, first_ms)
+                self.assertGreater(second_ms, stop_ms)
             finally:
                 ks.time.monotonic = orig_monotonic
 
@@ -2086,15 +2116,24 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_power_key(0, 10.22)
         ctrl.on_page_listens(True, 10.30)
 
-        # Double press restarts Talk while page_listens remains True.
+        # Row 3218 (F1): double press to end Talk 1 uses up both presses without restarting Talk 2.
         ctrl.on_power_key(1, 15.0)
         self.assertEqual(ctrl.on_power_key(0, 15.04), "stop_talk")
-        self.assertEqual(ctrl.on_power_key(1, 15.19), "talk")
+        self.assertEqual(ctrl.on_power_key(1, 15.19), "stop_talk_second_press")
         ctrl.on_power_key(0, 15.23)
+        self.assertFalse(ctrl.talking)
+        ctrl.on_page_listens(False, 15.40)
+
+        # A fresh double press starts Talk 2; panel mark dropping alone never ends Talk 2, and
+        # kernel ending Talk 2 clears talking cleanly so the next single press locks/blanks.
+        ctrl.on_power_key(1, 16.0)
+        self.assertEqual(ctrl.on_power_key(0, 16.04), "pending_blank")
+        self.assertEqual(ctrl.on_power_key(1, 16.19), "talk")
+        ctrl.on_power_key(0, 16.23)
+        ctrl.on_page_listens(True, 16.30)
         self.assertTrue(ctrl.talking)
         self.assertTrue(ctrl.page_listens)
 
-        # Panel mark dropping alone never ends Talk; kernel ending Talk clears talking cleanly.
         ctrl.on_page_listens(False, 18.0)
         self.assertTrue(ctrl.talking, "missing listens mark must not end restarted Talk")
         ctrl.on_kernel_talk_ended(18.2)
@@ -2215,11 +2254,14 @@ class KioskScreenTests(unittest.TestCase):
             self.assertTrue(ctrl.talking)
             self.assertTrue(ctrl.kernel_talk_active)
 
-            # User restarts talk (T2 > T1); stale active=false for T1 arrives after T2 and must be ignored.
+            # User stops T1 and starts a fresh double press T2 > T1; stale active=false for T1 arrives
+            # after T2 and must be ignored (F9: S < N).
             ctrl.on_power_key(1, 12.0)
             self.assertEqual(ctrl.on_power_key(0, 12.04), "stop_talk")
-            self.assertEqual(ctrl.on_power_key(1, 12.18), "talk")
-            ctrl.on_power_key(0, 12.22)
+            ctrl.on_power_key(1, 12.50)
+            self.assertEqual(ctrl.on_power_key(0, 12.54), "pending_blank")
+            self.assertEqual(ctrl.on_power_key(1, 12.68), "talk")
+            ctrl.on_power_key(0, 12.72)
             t2 = json.loads(guard.screen_state_path.read_text(encoding="utf-8"))["talk_pressed_ms"]
             self.assertGreater(t2, t1)
 
@@ -2230,14 +2272,17 @@ class KioskScreenTests(unittest.TestCase):
             self.assertTrue(ctrl.talking, "stale end for T1 must not cancel fresh double press T2")
             self.assertEqual(json.loads(guard.screen_state_path.read_text(encoding="utf-8"))["talk_pressed_ms"], t2)
 
-            # Matching kernel end for T2 (e.g. person tapped Stop/Close -> kernel handled LockCommand::Talk(false)).
+            # Matching kernel end for T2: clears talking WITHOUT writing talk_stop_ms or clearing talk_pressed_ms.
+            stop_before = json.loads(guard.screen_state_path.read_text(encoding="utf-8")).get("talk_stop_ms")
             state_file.write_text(json.dumps({
                 "pid": os.getpid(), "active": False, "talk_pressed_ms": t2, "updated_ms": t2 + 10,
             }), encoding="utf-8")
             guard._sync_talk_state_file()
             self.assertFalse(ctrl.talking)
             self.assertFalse(ctrl.kernel_talk_active)
-            self.assertNotIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text(encoding="utf-8")))
+            after_state = json.loads(guard.screen_state_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_state["talk_pressed_ms"], t2)
+            self.assertEqual(after_state.get("talk_stop_ms"), stop_before, "kernel-ended talk must not bump talk_stop_ms")
             guard._unwatch_kernel_pid()
 
             # Directory monitor dispatch routes chariox-kiosk-talk-state events directly to _sync_talk_state_file.
@@ -2257,7 +2302,7 @@ class KioskScreenTests(unittest.TestCase):
             }), encoding="utf-8")
             guard._on_wake_talk_dir_event(None, FakeFileObj(ks.TALK_STATE_FILENAME), None, None)
             self.assertFalse(ctrl.talking)
-            self.assertNotIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text(encoding="utf-8")))
+            self.assertEqual(json.loads(guard.screen_state_path.read_text(encoding="utf-8"))["talk_pressed_ms"], t3)
             guard._unwatch_kernel_pid()
 
     def test_row_3150_kernel_gone_or_restarted_clears_talking_without_guessing(self):
@@ -2280,7 +2325,7 @@ class KioskScreenTests(unittest.TestCase):
             }), encoding="utf-8")
             guard._sync_talk_state_file()
             self.assertFalse(ctrl.talking, "restarted kernel writing active=false clears talking")
-            self.assertNotIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text(encoding="utf-8")))
+            self.assertEqual(json.loads(guard.screen_state_path.read_text(encoding="utf-8"))["talk_pressed_ms"], t1)
             guard._unwatch_kernel_pid()
 
         # 2. Kernel dies (SIGKILL, never writes active=false): pidfd becomes readable and clears talking.
@@ -2322,7 +2367,7 @@ class KioskScreenTests(unittest.TestCase):
                 cb(pidfd, PidGLib.IOCondition.IN, *args)
                 self.assertFalse(ctrl.talking, "kernel crash/SIGKILL must clear talking immediately")
                 self.assertFalse(ctrl.kernel_talk_active)
-                self.assertNotIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text(encoding="utf-8")))
+                self.assertEqual(json.loads(guard.screen_state_path.read_text(encoding="utf-8"))["talk_pressed_ms"], t1)
             finally:
                 if child.poll() is None:
                     child.kill()
@@ -2347,7 +2392,7 @@ class KioskScreenTests(unittest.TestCase):
             }), encoding="utf-8")
             guard._sync_talk_state_file()
             self.assertFalse(ctrl.talking, "already-dead kernel PID must clear talking immediately")
-            self.assertNotIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text(encoding="utf-8")))
+            self.assertEqual(json.loads(guard.screen_state_path.read_text(encoding="utf-8"))["talk_pressed_ms"], t1)
 
     def test_row_3150_unanswered_or_refused_press_ends_and_locked_screen_goes_dark_again(self):
         # 1. Refused press (Talk while locked is off / no agent / call): kernel writes active=false ->
@@ -2490,6 +2535,144 @@ class KioskScreenTests(unittest.TestCase):
             self.assertTrue(ctrl.kernel_talk_active)
             self.assertTrue(ctrl.talking)
             guard._unwatch_kernel_pid()
+
+    def test_part2_f1_double_press_to_end_is_used_up_locked_and_unlocked(self):
+        # Row 3218 (F1): two quick Power presses while talking end Talk 1 and start nothing (nor blank).
+        # A fresh double press afterwards starts Talk 2 as always.
+        for locked in (False, True):
+            with self.subTest(locked=locked):
+                talks = []
+                stops = []
+                ctrl, _events, _sched, _rel = self._make_controller(
+                    talk=talks.append,
+                    stop_talk=lambda: stops.append(1),
+                )
+                ctrl.set_initial_lock(locked, True, 0.0)
+                ctrl.on_page_shows((locked, False), 0.0)
+                if locked:
+                    ctrl.on_cover_release_timeout(1.0)
+                ctrl.on_power_key(1, 10.0)
+                ctrl.on_power_key(0, 10.04)
+                self.assertEqual(ctrl.on_power_key(1, 10.18), "talk")
+                ctrl.on_power_key(0, 10.22)
+                if locked:
+                    ctrl.on_cover_release_timeout(10.40)
+                self.assertTrue(ctrl.talking)
+
+                # User double-presses to end Talk 1 (press 1 at 12.0, press 2 at 12.16).
+                ctrl.on_power_key(1, 12.0)
+                self.assertEqual(ctrl.on_power_key(0, 12.04), "stop_talk")
+                self.assertEqual(ctrl.on_power_key(1, 12.16), "stop_talk_second_press")
+                self.assertIsNone(ctrl.on_power_key(0, 12.20))
+                self.assertFalse(ctrl.talking, "double press to end must NOT start Talk 2")
+                self.assertFalse(ctrl.screen_off, "second press of end gesture must NOT blank screen")
+                self.assertEqual(len(stops), 1)
+                self.assertEqual(talks, [True, False])
+
+                # Fresh double press right afterwards (12.40 + 12.56) starts Talk 2 as always!
+                ctrl.on_power_key(1, 12.40)
+                ctrl.on_power_key(0, 12.44)
+                self.assertEqual(ctrl.on_power_key(1, 12.56), "talk")
+                ctrl.on_power_key(0, 12.60)
+                self.assertTrue(ctrl.talking)
+                self.assertEqual(talks, [True, False, True])
+
+    def test_part2_f9_hey_phone_late_end_does_not_touch_newer_key_talk_and_normal_end_is_heard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard, ctrl, _events, FakeGLib = self._make_input_guard(tmp, locked=True)
+            guard._GLib = FakeGLib
+            state_file = pathlib.Path(tmp) / ks.TALK_STATE_FILENAME
+
+            # 1. Key talk N1 ends normally.
+            ctrl.on_power_key(1, 10.0)
+            ctrl.on_power_key(0, 10.04)
+            self.assertEqual(ctrl.on_power_key(1, 10.18), "talk")
+            ctrl.on_power_key(0, 10.22)
+            n1 = json.loads(guard.screen_state_path.read_text(encoding="utf-8"))["talk_pressed_ms"]
+            state_file.write_text(json.dumps({
+                "pid": os.getpid(), "active": False, "talk_pressed_ms": n1, "updated_ms": n1 + 5,
+            }), encoding="utf-8")
+            guard._sync_talk_state_file()
+            self.assertFalse(ctrl.talking)
+
+            # 2. "Hey phone" starts later with S_wake > N1, then finishes normally -> kiosk MUST hear it!
+            s_wake1 = n1 + 100
+            state_file.write_text(json.dumps({
+                "pid": os.getpid(), "active": True, "talk_pressed_ms": s_wake1, "updated_ms": s_wake1,
+            }), encoding="utf-8")
+            guard._sync_talk_state_file()
+            self.assertTrue(ctrl.kernel_talk_active)
+            state_file.write_text(json.dumps({
+                "pid": os.getpid(), "active": False, "talk_pressed_ms": s_wake1, "updated_ms": s_wake1 + 50,
+            }), encoding="utf-8")
+            guard._sync_talk_state_file()
+            self.assertFalse(ctrl.kernel_talk_active, "Hey phone ending (S >= old N) must be heard")
+
+            # 3. Second "Hey phone" starts at S_wake2, then user double-presses -> N2 > S_wake2.
+            #    Late active=false for S_wake2 (S_wake2 < N2) must NOT cancel key talk N2 (F9)!
+            s_wake2 = s_wake1 + 100
+            state_file.write_text(json.dumps({
+                "pid": os.getpid(), "active": True, "talk_pressed_ms": s_wake2, "updated_ms": s_wake2,
+            }), encoding="utf-8")
+            guard._sync_talk_state_file()
+            self.assertTrue(ctrl.kernel_talk_active)
+            t_stop = time.monotonic() + 1.0
+            ctrl.on_power_key(1, t_stop)
+            self.assertEqual(ctrl.on_power_key(0, t_stop + 0.04), "stop_talk")
+            ctrl.on_power_key(1, t_stop + 0.50)
+            ctrl.on_power_key(0, t_stop + 0.54)
+            self.assertEqual(ctrl.on_power_key(1, t_stop + 0.68), "talk")
+            ctrl.on_power_key(0, t_stop + 0.72)
+            n2 = json.loads(guard.screen_state_path.read_text(encoding="utf-8"))["talk_pressed_ms"]
+            self.assertGreater(n2, s_wake2)
+            state_file.write_text(json.dumps({
+                "pid": os.getpid(), "active": False, "talk_pressed_ms": s_wake2, "updated_ms": n2 + 5,
+            }), encoding="utf-8")
+            guard._sync_talk_state_file()
+            self.assertTrue(ctrl.talking, "Hey phone late active=false (S < N2) must not touch newer key talk")
+            guard._unwatch_kernel_pid()
+
+    def test_part2_kiosk_restart_writes_stop_now_and_kiosk_decided_ends_write_talk_stop_ms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Kiosk restart writes E = max(now, prev_N, prev_E+1) and next double press has N > E.
+            guard, ctrl, _events, _FakeGLib = self._make_input_guard(tmp, locked=True)
+            ctrl.on_power_key(1, 10.0)
+            ctrl.on_power_key(0, 10.04)
+            self.assertEqual(ctrl.on_power_key(1, 10.18), "talk")
+            ctrl.on_power_key(0, 10.22)
+            prev_n = json.loads(guard.screen_state_path.read_text(encoding="utf-8"))["talk_pressed_ms"]
+
+            restarted = ks.ScreenGuard.__new__(ks.ScreenGuard)
+            restarted.screen_state_path = guard.screen_state_path
+            restarted.use = None
+            restarted._blanked = False
+            restarted._init_talk_clock()
+            restarted._write_state()
+            after_restart = json.loads(guard.screen_state_path.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(after_restart["talk_stop_ms"], prev_n)
+            restarted._talk(True)
+            next_n = json.loads(guard.screen_state_path.read_text(encoding="utf-8"))["talk_pressed_ms"]
+            self.assertGreater(next_n, after_restart["talk_stop_ms"])
+
+            # 2. Every kiosk-decided end (dark screen, incoming call, 10 s ack timeout) advances talk_stop_ms >= N.
+            for kind in ("dark", "call", "ack_timeout"):
+                with self.subTest(end=kind):
+                    g2, c2, _ev, _fg = self._make_input_guard(tmp, locked=True)
+                    c2.on_page_shows((True, False), 0.0)
+                    c2.on_cover_release_timeout(1.0)
+                    c2.on_power_key(1, 10.0)
+                    c2.on_power_key(0, 10.04)
+                    self.assertEqual(c2.on_power_key(1, 10.18), "talk")
+                    c2.on_power_key(0, 10.22)
+                    n = json.loads(g2.screen_state_path.read_text(encoding="utf-8"))["talk_pressed_ms"]
+                    if kind == "dark":
+                        c2._request_blank(11.0)
+                    elif kind == "call":
+                        c2.on_call_state(True, False, 11.0)
+                    else:
+                        self.assertEqual(c2.on_talk_ack_timeout(10.18 + ks.TALK_ACK_TIMEOUT_SECS), "talk_ack_timeout")
+                    st = json.loads(g2.screen_state_path.read_text(encoding="utf-8"))
+                    self.assertGreaterEqual(st.get("talk_stop_ms", 0), n, f"{kind} must write talk_stop_ms >= N")
 
 if __name__ == "__main__":
     unittest.main()

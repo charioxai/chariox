@@ -101,7 +101,7 @@ pub fn modem_was_silent(error: &DaemonError) -> bool {
 
 pub use event_kinds::{BatteryQuestion, DeviceCondition, DeviceEvent, DeviceSignal};
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-pub use lock::{TalkDisplayToken, TalkStopSource};
+pub use lock::{TalkDisplayToken, TalkKeySignal, TalkStopSource};
 pub use pairing::{PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT};
 pub use panel::{Followed, PanelWatch};
 use panel::{Panels, Tell};
@@ -790,14 +790,28 @@ impl DeviceServices {
         self.lock.subscribe_pin_wait_cancelled()
     }
 
-    pub fn subscribe_talk_stop(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.lock.subscribe_talk_stop()
+    pub fn subscribe_talk_signal(&self) -> tokio::sync::watch::Receiver<lock::TalkKeySignal> {
+        self.lock.subscribe_talk_signal()
     }
 
-    pub fn subscribe_talk_stop_event(
-        &self,
-    ) -> tokio::sync::watch::Receiver<(u64, lock::TalkStopSource)> {
-        self.lock.subscribe_talk_stop_event()
+    pub fn talk_signal(&self) -> lock::TalkKeySignal {
+        self.lock.talk_signal()
+    }
+
+    pub fn taken_talk_press(&self) -> u64 {
+        self.lock.taken_talk_press()
+    }
+
+    pub fn note_talk_press_taken(&self, pressed_ms: u64) {
+        self.lock.note_talk_press_taken(pressed_ms);
+    }
+
+    pub fn begin_unkeyed_talk_start_ms(&self) -> u64 {
+        self.lock.begin_unkeyed_talk_start_ms()
+    }
+
+    pub fn stop_talk_from_power(&self) {
+        self.lock.stop_talk_from_power();
     }
 
     /// Signals `kiosk_screen.py` to wake the locked display for an accepted "Hey phone" turn.
@@ -855,14 +869,6 @@ impl DeviceServices {
             self.call_active_tx.subscribe(),
         )
         .await;
-    }
-
-    pub fn subscribe_talk_press(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
-        self.lock.subscribe_talk_press()
-    }
-
-    pub fn clear_talk_press_if(&self, pressed_ms: u64) -> bool {
-        self.lock.clear_talk_press_if(pressed_ms)
     }
 
     pub fn talk_active_or_just_ended(&self, grace: std::time::Duration) -> bool {

@@ -9,11 +9,11 @@ use std::sync::Arc;
 
 use super::KernelRuntimeState;
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-use crate::device::{TalkDisplayToken, TalkStopSource};
+use crate::device::{TalkDisplayToken, TalkKeySignal, TalkStopSource};
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use crate::local::{LockTalk, LockTalkState};
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-use crate::voice::press_to_talk::{ListenEndReason, ListenMode};
+use crate::voice::press_to_talk::ListenEndReason;
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use std::future::Future as _;
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -21,15 +21,12 @@ use std::sync::Mutex as StdMutex;
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use std::time::{Duration, Instant};
 
-/// Power press within 300 ms of starting listening is debounced as key bounce from the double
-/// press. Tapping Done speaking counts at any time, including < 300 ms (Row 3150).
+/// Upper bound waiting for the microphone mutex or closing `pw-record` into FINISHING (`cal1` 1023255 Line 3).
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-pub(super) const TALK_POWER_STOP_DEBOUNCE: Duration = Duration::from_millis(300);
+pub(super) const MIC_LOCK_WAIT: Duration = Duration::from_secs(1);
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-pub(super) fn should_ignore_listening_stop(source: TalkStopSource, elapsed: Duration) -> bool {
-    source == TalkStopSource::Power && elapsed < TALK_POWER_STOP_DEBOUNCE
-}
+pub(super) const CAPTURE_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(super) fn stop_source_to_end_reason(source: TalkStopSource) -> ListenEndReason {
@@ -41,72 +38,137 @@ pub(super) fn stop_source_to_end_reason(source: TalkStopSource) -> ListenEndReas
 }
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnExit {
+    Ended,
+    Replaced,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+async fn wait_notice_dismiss(
+    signal: &mut tokio::sync::watch::Receiver<TalkKeySignal>,
+    pressed_ms: u64,
+) -> TurnExit {
+    let seen = signal.borrow_and_update().ended_up_to;
+    loop {
+        let sig = *signal.borrow_and_update();
+        if sig.pending_press(pressed_ms).is_some() {
+            return TurnExit::Replaced;
+        }
+        if sig.ended_up_to > seen && sig.ended_talk(pressed_ms) {
+            return TurnExit::Ended;
+        }
+        if signal.changed().await.is_err() {
+            return TurnExit::Ended;
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenEndKind {
+    Natural,
+    Stopped(TalkStopSource),
+    NewPress,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 enum UnlockedListenOutcome<T> {
     Finished {
-        heard: T,
-        finished_source: Option<TalkStopSource>,
+        heard: Option<T>,
+        end_kind: ListenEndKind,
+        seen_ended_up_to: u64,
     },
     LockedInBetween,
-    Cancelled(TalkStopSource),
+    CallOpened,
     Closed,
 }
 
-/// Races an unlocked listening future (owning `Recorder` and `_mic_guard`) against external lock
-/// and Stop/Power events. Returns as soon as external lock fires so `listen` drops immediately
-/// (tearing down `pw-record` and releasing `mic_owner`) before any `WaitsForUnlock` wait begins.
+/// Races an unlocked listening future (owning `Recorder` and `_mic_guard`) against external lock,
+/// incoming calls, and `TalkKeySignal` (stops with `E >= S` and new presses with `N2 > S && N2 > E`).
+/// - On external lock or incoming call: drops `listen` immediately (tearing down `pw-record` and
+///   releasing `mic_owner`) before returning.
+/// - On Power/Button/DarkScreen/NewPress: closes the recorder via `finish_tx` and lets `listen`
+///   return cleanly within `CAPTURE_CLOSE_TIMEOUT` so its captured words ALWAYS enter FINISHING
+///   (`cal1` 1023255 Line 3).
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-async fn race_unlocked_listen<T, L, K>(
+#[allow(clippy::too_many_arguments)]
+async fn race_unlocked_listen<T, L, K, C>(
     listen: L,
     locked_in_between: K,
-    talk_stops: &mut tokio::sync::watch::Receiver<(u64, TalkStopSource)>,
+    call_opens: C,
+    signal: &mut tokio::sync::watch::Receiver<TalkKeySignal>,
+    started_ms: u64,
     finish_tx: &mut Option<tokio::sync::oneshot::Sender<()>>,
     external_end_reason: &Arc<StdMutex<Option<ListenEndReason>>>,
-    listen_started: Instant,
 ) -> UnlockedListenOutcome<T>
 where
     L: std::future::Future<Output = T>,
     K: std::future::Future<Output = ()>,
+    C: std::future::Future<Output = ()>,
 {
-    let mut finished_source: Option<TalkStopSource> = None;
     tokio::pin!(listen);
     tokio::pin!(locked_in_between);
+    tokio::pin!(call_opens);
+
+    let close_for = |reason: ListenEndReason,
+                     finish_tx: &mut Option<tokio::sync::oneshot::Sender<()>>| {
+        if let Ok(mut slot) = external_end_reason.lock() {
+            *slot = Some(reason);
+        }
+        if let Some(tx) = finish_tx.take() {
+            let _ = tx.send(());
+        }
+    };
+
     loop {
+        let sig = *signal.borrow_and_update();
+        if sig.pending_press(started_ms).is_some() {
+            let reason = if sig.ended_talk(started_ms) {
+                stop_source_to_end_reason(sig.end_source)
+            } else {
+                ListenEndReason::Power
+            };
+            close_for(reason, finish_tx);
+            let heard = tokio::time::timeout(CAPTURE_CLOSE_TIMEOUT, &mut listen)
+                .await
+                .ok();
+            return UnlockedListenOutcome::Finished {
+                heard,
+                end_kind: ListenEndKind::NewPress,
+                seen_ended_up_to: sig.ended_up_to,
+            };
+        }
+        if sig.ended_talk(started_ms) {
+            let source = sig.end_source;
+            close_for(stop_source_to_end_reason(source), finish_tx);
+            let heard = tokio::time::timeout(CAPTURE_CLOSE_TIMEOUT, &mut listen)
+                .await
+                .ok();
+            return UnlockedListenOutcome::Finished {
+                heard,
+                end_kind: ListenEndKind::Stopped(source),
+                seen_ended_up_to: sig.ended_up_to,
+            };
+        }
         tokio::select! {
             biased;
-            // While actively recording, an external lock tears down the recorder immediately.
-            // Once Power/Done has already closed the recorder, let capture return immediately.
-            () = &mut locked_in_between, if finished_source.is_none() => {
+            () = &mut call_opens => {
+                return UnlockedListenOutcome::CallOpened;
+            }
+            () = &mut locked_in_between => {
                 return UnlockedListenOutcome::LockedInBetween;
             }
-            changed = talk_stops.changed() => {
+            changed = signal.changed() => {
                 if changed.is_err() {
                     return UnlockedListenOutcome::Closed;
-                }
-                let source = talk_stops.borrow_and_update().1;
-                if should_ignore_listening_stop(source, listen_started.elapsed()) {
-                    continue;
-                }
-                match source {
-                    TalkStopSource::Button | TalkStopSource::Power if finished_source.is_none() => {
-                        finished_source = Some(source);
-                        if let Ok(mut slot) = external_end_reason.lock() {
-                            *slot = Some(stop_source_to_end_reason(source));
-                        }
-                        if let Some(tx) = finish_tx.take() {
-                            let _ = tx.send(());
-                        }
-                    }
-                    TalkStopSource::Button | TalkStopSource::Power => {}
-                    TalkStopSource::DarkScreen if finished_source.is_some() => {}
-                    TalkStopSource::DarkScreen => {
-                        return UnlockedListenOutcome::Cancelled(source);
-                    }
                 }
             }
             heard = &mut listen => {
                 return UnlockedListenOutcome::Finished {
-                    heard,
-                    finished_source,
+                    heard: Some(heard),
+                    end_kind: ListenEndKind::Natural,
+                    seen_ended_up_to: signal.borrow_and_update().ended_up_to,
                 };
             }
         }
@@ -416,6 +478,7 @@ pub(super) type TalkFinishSender = tokio::sync::mpsc::UnboundedSender<FinishJob>
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(super) enum FinishSource {
     Manual(Box<crate::voice::press_to_talk::CapturedManualTalk>),
+    AutoEnd(Box<crate::voice::press_to_talk::CapturedAutoEnd>),
     Ready(LockTalk),
 }
 
@@ -583,6 +646,14 @@ impl KernelRuntimeState {
                 )
                 .await
             }
+            FinishSource::AutoEnd(cap) => {
+                crate::voice::press_to_talk::finish_auto_end(
+                    *cap,
+                    crate::voice::press_to_talk::MANUAL_FINISH_TIMEOUT,
+                    |_| {},
+                )
+                .await
+            }
             FinishSource::Ready(heard) => heard,
         };
         if heard.agent.is_empty() {
@@ -697,7 +768,7 @@ impl KernelRuntimeState {
     /// `started_locked || !is_locked()` (`cal1` 1022357 #1: unlocking while locked answers aloud
     /// to the end as on main; only an open-ended talk that locked afterwards stays silent).
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn present_finished_turn(
+    pub(super) async fn present_finished_turn(
         &self,
         owner: &str,
         finished: FinishedTurn,
@@ -795,21 +866,21 @@ impl KernelRuntimeState {
         }
     }
 
-    /// Enqueues an already-finished `"Hey phone"` talk into the shared FIFO queue without drawing
-    /// or speaking when a manual press has already taken over (`cal1` 1022357 small #1).
+    /// Enqueues a captured or ready talk into the shared FIFO queue in the background (dropping its
+    /// presentation receiver so it never draws or speaks, only delivers in order).
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    pub(super) fn enqueue_background_ready(
+    pub(super) fn enqueue_background_source(
         &self,
         finish_tx: &TalkFinishSender,
         owner: &str,
         focus: TalkFocus,
         agent_name: &str,
-        heard: LockTalk,
+        source: FinishSource,
         deliver_locked: bool,
     ) {
         let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
         let _ = finish_tx.send(FinishJob {
-            source: FinishSource::Ready(heard),
+            source,
             owner: owner.to_owned(),
             focus,
             agent_name: agent_name.to_owned(),
@@ -901,19 +972,16 @@ impl KernelRuntimeState {
     async fn show_press_notice(
         &self,
         pressed_ms: u64,
-        presses: &mut tokio::sync::watch::Receiver<Option<u64>>,
-        talk_stops: &mut tokio::sync::watch::Receiver<u64>,
+        signal: &mut tokio::sync::watch::Receiver<TalkKeySignal>,
         notice: &str,
         stop_on_call: bool,
     ) -> Option<bool> {
         let device = self.device_services();
         let talk_owner = device.claim_talk_display();
-        device.clear_talk_press_if(pressed_ms);
         // Refused press: tell kiosk immediately that no talk is active so `talking` clears and a
         // locked screen can darken again without waiting for the 10 s ack timeout.
         device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
-        let _ = *presses.borrow_and_update();
-        let _ = *talk_stops.borrow_and_update();
+        let seen_ended = signal.borrow_and_update().ended_up_to;
         device.show_talk_for(
             talk_owner,
             Some(LockTalk {
@@ -922,21 +990,28 @@ impl KernelRuntimeState {
             }),
         );
         let mut re_pressed = false;
-        tokio::select! {
-            biased;
-            changed = presses.changed() => {
-                if changed.is_err() {
-                    return None;
-                }
-                re_pressed = presses.borrow().is_some();
+        let timeout = tokio::time::sleep(PRESS_NOTICE_DURATION);
+        tokio::pin!(timeout);
+        loop {
+            let sig = *signal.borrow_and_update();
+            if sig.pending_press(pressed_ms).is_some() {
+                re_pressed = true;
+                break;
             }
-            changed = talk_stops.changed() => {
-                if changed.is_err() {
-                    return None;
-                }
+            if sig.ended_up_to > seen_ended && sig.ended_talk(pressed_ms) {
+                break;
             }
-            () = self.call_opens(), if stop_on_call => {}
-            () = tokio::time::sleep(PRESS_NOTICE_DURATION) => {}
+            tokio::select! {
+                biased;
+                changed = signal.changed() => {
+                    if changed.is_err() {
+                        device.clear_talk_for(talk_owner);
+                        return None;
+                    }
+                }
+                () = self.call_opens(), if stop_on_call => break,
+                () = &mut timeout => break,
+            }
         }
         device.clear_talk_for(talk_owner);
         Some(re_pressed)
@@ -949,11 +1024,13 @@ impl KernelRuntimeState {
         finish_tx: &TalkFinishSender,
     ) {
         let device = self.device_services();
-        let mut presses = device.subscribe_talk_press();
-        let mut talk_stops = device.subscribe_talk_stop();
+        let mut signal = device.subscribe_talk_signal();
+        let mut last_taken = device.taken_talk_press();
         loop {
-            let pressed = *presses.borrow_and_update();
-            if let Some(pressed_ms) = pressed {
+            let sig = *signal.borrow_and_update();
+            if let Some(pressed_ms) = sig.pending_press(last_taken) {
+                last_taken = pressed_ms;
+                device.note_talk_press_taken(pressed_ms);
                 if is_fresh(pressed_ms) {
                     let owner = self.kernel_owner_user_id();
                     if self.owned.calls.call_open() {
@@ -961,8 +1038,7 @@ impl KernelRuntimeState {
                         let Some(re_pressed) = self
                             .show_press_notice(
                                 pressed_ms,
-                                &mut presses,
-                                &mut talk_stops,
+                                &mut signal,
                                 "Finish the call to talk.",
                                 false,
                             )
@@ -973,7 +1049,7 @@ impl KernelRuntimeState {
                         if re_pressed {
                             continue;
                         }
-                        if presses.changed().await.is_err() {
+                        if signal.changed().await.is_err() {
                             return;
                         }
                         continue;
@@ -988,8 +1064,7 @@ impl KernelRuntimeState {
                         let Some(re_pressed) = self
                             .show_press_notice(
                                 pressed_ms,
-                                &mut presses,
-                                &mut talk_stops,
+                                &mut signal,
                                 "Talk is already open.",
                                 true,
                             )
@@ -1000,7 +1075,7 @@ impl KernelRuntimeState {
                         if re_pressed {
                             continue;
                         }
-                        if presses.changed().await.is_err() {
+                        if signal.changed().await.is_err() {
                             return;
                         }
                         continue;
@@ -1011,52 +1086,31 @@ impl KernelRuntimeState {
                     let talk_owner = device.claim_talk_display();
                     device.report_kiosk_talk_state_for(talk_owner, true, Some(pressed_ms));
                     let read_aloud_pause = self.voice_conversations().suspend_read_aloud(&owner);
-                    let turn_started = Instant::now();
-                    let mut replaced = false;
-                    // ROW3150_FINISH_SHAPE.md: a new press takes the microphone and screen at once
-                    // as on main (no waiting for finalizing). Any talk that already finished
-                    // LISTENING is in the FIFO finish worker, so its words still send in order.
-                    tokio::select! {
-                        biased;
-                        changed = presses.wait_for(|next| next.is_some() && *next != pressed) => {
-                            if changed.is_err() {
-                                device.clear_talk_for(talk_owner);
-                                device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
-                                return;
-                            }
-                            log_talk_end("turn", "double_press", "new_press", turn_started.elapsed());
-                            replaced = true;
-                        }
-                        () = self.call_opens() => {
-                            log_talk_end("turn", "double_press", "call", turn_started.elapsed());
-                        }
-                        () = async {
-                            if started_unlocked {
-                                self.talk_while_unlocked(
-                                    read_aloud_pause,
-                                    mic_owner,
-                                    finish_tx,
-                                    talk_owner,
-                                    pressed_ms,
-                                )
-                                .await;
-                            } else {
-                                self.talk_on_lock_screen(
-                                    read_aloud_pause,
-                                    mic_owner,
-                                    finish_tx,
-                                    talk_owner,
-                                    pressed_ms,
-                                )
-                                .await;
-                            }
-                        } => {}
-                    }
-                    device.clear_talk_press_if(pressed_ms);
-                    if replaced {
-                        // ROW3150_FINISH_SHAPE.md #5 & cal1 #1: if the new press was withdrawn
-                        // before we start it, clear the screen and report inactive.
-                        if presses.borrow().is_none() {
+                    // cal1 1023255 Line 3: do NOT cancel a listening talk from an outer select;
+                    // `talk_while_unlocked` and `talk_on_lock_screen` close the recorder and hand
+                    // the FinishJob into `finish_tx` before returning `TurnExit::Replaced`.
+                    let exit = if started_unlocked {
+                        self.talk_while_unlocked(
+                            read_aloud_pause,
+                            mic_owner,
+                            finish_tx,
+                            talk_owner,
+                            pressed_ms,
+                        )
+                        .await
+                    } else {
+                        self.talk_on_lock_screen(
+                            read_aloud_pause,
+                            mic_owner,
+                            finish_tx,
+                            talk_owner,
+                            pressed_ms,
+                        )
+                        .await
+                    };
+                    if exit == TurnExit::Replaced {
+                        // If the newer press was already ended before we start it, clear & report inactive.
+                        if signal.borrow().pending_press(last_taken).is_none() {
                             device.clear_talk_for(talk_owner);
                             device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
                         }
@@ -1064,14 +1118,15 @@ impl KernelRuntimeState {
                     }
                     device.clear_talk_for(talk_owner);
                     device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
+                    if signal.borrow().pending_press(last_taken).is_some() {
+                        continue;
+                    }
                 } else {
-                    // Stale press: clear card + press and report inactive (`ROW3150_FINISH_SHAPE` #5).
-                    device.clear_talk_press_if(pressed_ms);
-                    device.show_talk(None);
+                    // Stale press: report inactive for that press without clobbering a newer talk.
                     device.report_kiosk_talk_state(false, Some(pressed_ms));
                 }
             }
-            if presses.changed().await.is_err() {
+            if signal.changed().await.is_err() {
                 return;
             }
         }
@@ -1120,10 +1175,10 @@ impl KernelRuntimeState {
         finish_tx: &TalkFinishSender,
         talk_owner: TalkDisplayToken,
         pressed_ms: u64,
-    ) {
+    ) -> TurnExit {
         let device = self.device_services();
-        let mut talk_stops = device.subscribe_talk_stop_event();
-        let _ = *talk_stops.borrow_and_update();
+        let mut signal = device.subscribe_talk_signal();
+        let _ = *signal.borrow_and_update();
         device.lock_to_talk().await;
         device.wake_talk_screen();
         let unlocked = async {
@@ -1136,14 +1191,15 @@ impl KernelRuntimeState {
             log_talk_end("listening", "double_press", "turned_off", Duration::ZERO);
             device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
             device.show_talk_for(talk_owner, Some(LockTalk::new(LockTalkState::TurnedOff)));
-            tokio::select! {
+            let exit = tokio::select! {
                 biased;
-                () = &mut unlocked => {}
-                _ = talk_stops.changed() => {}
-                () = tokio::time::sleep(PRESS_NOTICE_DURATION) => {}
-            }
+                () = self.call_opens() => TurnExit::Ended,
+                () = &mut unlocked => TurnExit::Ended,
+                exit = wait_notice_dismiss(&mut signal, pressed_ms) => exit,
+                () = tokio::time::sleep(PRESS_NOTICE_DURATION) => TurnExit::Ended,
+            };
             device.clear_talk_for(talk_owner);
-            return;
+            return exit;
         }
         let owner = self.kernel_owner_user_id();
         let agent = self.talk_focus(&owner);
@@ -1151,14 +1207,15 @@ impl KernelRuntimeState {
             log_talk_end("listening", "double_press", "no_agent", Duration::ZERO);
             device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
             device.show_talk_for(talk_owner, Some(LockTalk::new(LockTalkState::NoAgent)));
-            tokio::select! {
+            let exit = tokio::select! {
                 biased;
-                () = &mut unlocked => {}
-                _ = talk_stops.changed() => {}
-                () = tokio::time::sleep(PRESS_NOTICE_DURATION) => {}
-            }
+                () = self.call_opens() => TurnExit::Ended,
+                () = &mut unlocked => TurnExit::Ended,
+                exit = wait_notice_dismiss(&mut signal, pressed_ms) => exit,
+                () = tokio::time::sleep(PRESS_NOTICE_DURATION) => TurnExit::Ended,
+            };
             device.clear_talk_for(talk_owner);
-            return;
+            return exit;
         }
         // Behind a PIN the phone answers its owner only. Without one, a swipe opens it for anybody.
         let voice = if device.is_pin_configured() {
@@ -1178,14 +1235,15 @@ impl KernelRuntimeState {
                     talk_owner,
                     Some(LockTalk::new(LockTalkState::VoiceNotRecorded)),
                 );
-                tokio::select! {
+                let exit = tokio::select! {
                     biased;
-                    () = &mut unlocked => {}
-                    _ = talk_stops.changed() => {}
-                    () = tokio::time::sleep(PRESS_NOTICE_DURATION) => {}
-                }
+                    () = self.call_opens() => TurnExit::Ended,
+                    () = &mut unlocked => TurnExit::Ended,
+                    exit = wait_notice_dismiss(&mut signal, pressed_ms) => exit,
+                    () = tokio::time::sleep(PRESS_NOTICE_DURATION) => TurnExit::Ended,
+                };
                 device.clear_talk_for(talk_owner);
-                return;
+                return exit;
             };
             Some(voice)
         } else {
@@ -1196,81 +1254,173 @@ impl KernelRuntimeState {
         let name = self.prepare_talk(&agent).to_owned();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let mut stop_tx = Some(stop_tx);
-        let mut finished_source: Option<TalkStopSource> = None;
         let mut unlocked_during_listen = false;
         let external_end_reason = Arc::new(StdMutex::new(None));
         let listen_started = Instant::now();
-        // Half 1 (LISTENING): drops recorder + `_mic_guard` before returning `FinishSource`.
-        let source = {
-            let capture = async {
-                let _mic_guard = mic_owner.lock().await;
-                self.capture_manual_talk(
-                    &name,
-                    true,
-                    voice,
-                    stop_rx,
-                    Arc::clone(&external_end_reason),
-                    talk_owner,
-                )
-                .await
+        // Half 1 (LISTENING): drops recorder + `_mic_guard` before returning `(source, end_kind, seen_ended)`.
+        let (source, end_kind, seen_ended_up_to) = {
+            // Bounded microphone-lock acquisition (`cal1` 1023255 Line 3): cancel cleanly before
+            // opening the microphone if a call, stop, or newer press arrives first.
+            let mic_guard = {
+                let wait_mic = tokio::time::timeout(MIC_LOCK_WAIT, mic_owner.lock());
+                tokio::pin!(wait_mic);
+                loop {
+                    let sig = *signal.borrow_and_update();
+                    if sig.pending_press(pressed_ms).is_some() {
+                        return TurnExit::Replaced;
+                    }
+                    if sig.ended_talk(pressed_ms) {
+                        return TurnExit::Ended;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = self.call_opens() => {
+                            log_talk_end("listening", "double_press", "call", listen_started.elapsed());
+                            return TurnExit::Ended;
+                        }
+                        changed = signal.changed() => {
+                            if changed.is_err() {
+                                return TurnExit::Ended;
+                            }
+                        }
+                        acquired = &mut wait_mic => match acquired {
+                            Ok(guard) => break guard,
+                            Err(_) => {
+                                log_talk_end("listening", "double_press", "mic_busy", listen_started.elapsed());
+                                return TurnExit::Ended;
+                            }
+                        },
+                    }
+                }
             };
+            let capture = self.capture_manual_talk(
+                &name,
+                true,
+                voice,
+                stop_rx,
+                Arc::clone(&external_end_reason),
+                talk_owner,
+            );
             tokio::pin!(capture);
-            loop {
+            let call_opens = self.call_opens();
+            tokio::pin!(call_opens);
+            let close_capture =
+                |reason: ListenEndReason,
+                 stop_tx: &mut Option<tokio::sync::oneshot::Sender<()>>| {
+                    if let Ok(mut slot) = external_end_reason.lock() {
+                        *slot = Some(reason);
+                    }
+                    if let Some(tx) = stop_tx.take() {
+                        let _ = tx.send(());
+                    }
+                };
+            let res = loop {
+                let sig = *signal.borrow_and_update();
+                if sig.pending_press(pressed_ms).is_some() {
+                    let reason = if sig.ended_talk(pressed_ms) {
+                        stop_source_to_end_reason(sig.end_source)
+                    } else {
+                        ListenEndReason::Power
+                    };
+                    close_capture(reason, &mut stop_tx);
+                    let captured = tokio::time::timeout(CAPTURE_CLOSE_TIMEOUT, &mut capture)
+                        .await
+                        .ok();
+                    log_talk_end(
+                        "listening",
+                        "double_press",
+                        "new_press",
+                        listen_started.elapsed(),
+                    );
+                    break Some((captured, ListenEndKind::NewPress, sig.ended_up_to));
+                }
+                if sig.ended_talk(pressed_ms) {
+                    let source = sig.end_source;
+                    close_capture(stop_source_to_end_reason(source), &mut stop_tx);
+                    let captured = tokio::time::timeout(CAPTURE_CLOSE_TIMEOUT, &mut capture)
+                        .await
+                        .ok();
+                    log_talk_end(
+                        "listening",
+                        "double_press",
+                        source.as_str(),
+                        listen_started.elapsed(),
+                    );
+                    break Some((captured, ListenEndKind::Stopped(source), sig.ended_up_to));
+                }
                 tokio::select! {
                     biased;
+                    // orch21 1023263 #2 (Row 3215): incoming call during LISTENING sends nothing.
+                    () = &mut call_opens => {
+                        log_talk_end("listening", "double_press", "call", listen_started.elapsed());
+                        break None;
+                    }
                     () = &mut unlocked, if !unlocked_during_listen => {
                         // Row 3150: unlocking while listening keeps the session and words alive.
                         unlocked_during_listen = true;
                     }
-                    changed = talk_stops.changed() => {
+                    changed = signal.changed() => {
                         if changed.is_err() {
                             log_talk_end("listening", "double_press", "closed", listen_started.elapsed());
-                            return;
-                        }
-                        let source = talk_stops.borrow_and_update().1;
-                        if should_ignore_listening_stop(source, listen_started.elapsed()) {
-                            continue;
-                        }
-                        match source {
-                            TalkStopSource::Button | TalkStopSource::Power if finished_source.is_none() => {
-                                finished_source = Some(source);
-                                if let Ok(mut slot) = external_end_reason.lock() {
-                                    *slot = Some(stop_source_to_end_reason(source));
-                                }
-                                if let Some(tx) = stop_tx.take() {
-                                    let _ = tx.send(());
-                                }
-                            }
-                            TalkStopSource::Button | TalkStopSource::Power => {}
-                            TalkStopSource::DarkScreen if finished_source.is_some() => {}
-                            TalkStopSource::DarkScreen => {
-                                log_talk_end(
-                                    "listening",
-                                    "double_press",
-                                    source.as_str(),
-                                    listen_started.elapsed(),
-                                );
-                                device.clear_talk_for(talk_owner);
-                                return;
-                            }
+                            break None;
                         }
                     }
                     captured = &mut capture => {
-                        let reason = finished_source
-                            .map(TalkStopSource::as_str)
-                            .unwrap_or_else(|| match &captured {
-                                FinishSource::Manual(_) => "limit",
-                                FinishSource::Ready(t) => listening_result_reason(t.state),
-                            });
+                        let reason = match &captured {
+                            FinishSource::Manual(_) => "limit",
+                            FinishSource::AutoEnd(c) => c.end_reason().as_str(),
+                            FinishSource::Ready(t) => listening_result_reason(t.state),
+                        };
                         log_talk_end("listening", "double_press", reason, listen_started.elapsed());
-                        break captured;
+                        break Some((
+                            Some(captured),
+                            ListenEndKind::Natural,
+                            signal.borrow_and_update().ended_up_to,
+                        ));
                     }
                 }
-            }
+            };
+            drop(mic_guard);
+            let Some((captured, end_kind, seen_ended)) = res else {
+                device.clear_talk_for(talk_owner);
+                return TurnExit::Ended;
+            };
+            let source = match captured {
+                Some(source) => source,
+                None => {
+                    // Capture did not close within 1 s; preserve any shown words as fallback if present.
+                    let shown = device.talk().map(|t| t.words).unwrap_or_default();
+                    if !shown.trim().is_empty() && !device.is_pin_configured() {
+                        FinishSource::Ready(LockTalk {
+                            words: shown,
+                            agent: name.clone(),
+                            ..LockTalk::new(LockTalkState::Heard)
+                        })
+                    } else {
+                        return if end_kind == ListenEndKind::NewPress {
+                            TurnExit::Replaced
+                        } else {
+                            TurnExit::Ended
+                        };
+                    }
+                }
+            };
+            (source, end_kind, seen_ended)
         };
         // Microphone is already released; take FIFO finish slot synchronously right now!
-        device.clear_talk_press_if(pressed_ms);
         let deliver_locked = device.is_locked() && !unlocked_during_listen;
+        if end_kind == ListenEndKind::NewPress {
+            self.enqueue_background_source(finish_tx, &owner, agent, &name, source, deliver_locked);
+            drop(read_aloud_pause);
+            return TurnExit::Replaced;
+        }
+        if end_kind == ListenEndKind::Stopped(TalkStopSource::DarkScreen) {
+            // cal1 1023255 Line 3: dark screen still hands spoken words into the FIFO finish queue.
+            self.enqueue_background_source(finish_tx, &owner, agent, &name, source, deliver_locked);
+            drop(read_aloud_pause);
+            device.clear_talk_for(talk_owner);
+            return TurnExit::Ended;
+        }
         if let FinishSource::Manual(ref cap) = source {
             if cap.spoke() && device.is_locked() == deliver_locked {
                 device.show_talk_for(
@@ -1296,11 +1446,19 @@ impl KernelRuntimeState {
         if finish_tx.send(job).is_err() {
             drop(read_aloud_pause);
             device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
-            return;
+            return TurnExit::Ended;
         }
+        if signal.borrow().pending_press(pressed_ms).is_some() {
+            drop(reply_rx);
+            drop(read_aloud_pause);
+            return TurnExit::Replaced;
+        }
+        // Phase B (PRESENTING): FinishJob is already queued, so dropping presentation on new press
+        // or incoming call is safe and never drops spoken words.
         let reading_started = Instant::now();
         let mut answer_relock = device.subscribe_lock_changes();
         let _ = *answer_relock.borrow_and_update();
+        let mut answer_signal = signal.clone();
         let answer = async {
             let present = async {
                 let Ok(finished) = reply_rx.await else {
@@ -1310,67 +1468,121 @@ impl KernelRuntimeState {
                     .await
             };
             tokio::pin!(present);
-            tokio::select! {
-                biased;
-                _ = answer_relock.wait_for(|locked| *locked), if !deliver_locked => {
-                    // cal1 1022357 #3 & orch21 1022389 #3: begun locked, unlocked during listening,
-                    // then re-locked -> clear display & voice immediately.
+            let call_opens = self.call_opens();
+            tokio::pin!(call_opens);
+            let exit = loop {
+                let sig = *answer_signal.borrow_and_update();
+                if sig.pending_press(pressed_ms).is_some() {
                     log_talk_end(
                         "reading",
                         "double_press",
-                        "lock",
+                        "new_press",
+                        reading_started.elapsed(),
+                    );
+                    break TurnExit::Replaced;
+                }
+                if sig.ended_up_to > seen_ended_up_to && sig.ended_talk(pressed_ms) {
+                    log_talk_end(
+                        "reading",
+                        "double_press",
+                        sig.end_source.as_str(),
                         reading_started.elapsed(),
                     );
                     device.clear_talk_for(talk_owner);
+                    break TurnExit::Ended;
                 }
-                changed = talk_stops.changed() => {
-                    if changed.is_ok() {
-                        let source = talk_stops.borrow_and_update().1;
+                tokio::select! {
+                    biased;
+                    () = &mut call_opens => {
+                        log_talk_end("reading", "double_press", "call", reading_started.elapsed());
+                        device.clear_talk_for(talk_owner);
+                        break TurnExit::Ended;
+                    }
+                    _ = answer_relock.wait_for(|locked| *locked), if !deliver_locked => {
+                        // cal1 1022357 #3 & orch21 1022389 #3: begun locked, unlocked during listening,
+                        // then re-locked -> clear display & voice immediately.
                         log_talk_end(
                             "reading",
                             "double_press",
-                            source.as_str(),
+                            "lock",
                             reading_started.elapsed(),
                         );
+                        device.clear_talk_for(talk_owner);
+                        break TurnExit::Ended;
                     }
-                    device.clear_talk_for(talk_owner);
-                }
-                was_prompt = &mut present => {
-                    if was_prompt {
-                        log_talk_end(
-                            "reading",
-                            "double_press",
-                            "finished",
-                            reading_started.elapsed(),
-                        );
+                    changed = answer_signal.changed() => {
+                        if changed.is_err() {
+                            device.clear_talk_for(talk_owner);
+                            break TurnExit::Ended;
+                        }
+                    }
+                    was_prompt = &mut present => {
+                        if was_prompt {
+                            log_talk_end(
+                                "reading",
+                                "double_press",
+                                "finished",
+                                reading_started.elapsed(),
+                            );
+                        }
+                        break TurnExit::Ended;
                     }
                 }
-            }
+            };
             drop(read_aloud_pause);
-            // Listening and reading are over; tell kiosk Talk is no longer active so the locked
-            // screen can darken naturally while the final card remains visible until dismissed.
-            device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
+            if exit != TurnExit::Replaced {
+                // Listening and reading are over; tell kiosk Talk is no longer active so the locked
+                // screen can darken naturally while the final card remains visible until dismissed.
+                device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
+            }
+            exit
         };
-        let mut dismiss_stops = device.subscribe_talk_stop_event();
-        let _ = *dismiss_stops.borrow_and_update();
+        let mut dismiss_signal = device.subscribe_talk_signal();
+        let _ = *dismiss_signal.borrow_and_update();
         let mut dismiss_relock = device.subscribe_lock_changes();
         let _ = *dismiss_relock.borrow_and_update();
         let dismiss_or_unlock = async {
-            tokio::select! {
-                biased;
-                () = &mut unlocked, if !unlocked_during_listen => {
-                    device.clear_talk_for(talk_owner);
+            let call_opens = self.call_opens();
+            tokio::pin!(call_opens);
+            loop {
+                let sig = *dismiss_signal.borrow_and_update();
+                if sig.pending_press(pressed_ms).is_some() {
+                    return TurnExit::Replaced;
                 }
-                _ = dismiss_relock.wait_for(|locked| *locked), if !deliver_locked => {
-                    // cal1 1022357 #3: never leave an open-talk answer readable after re-lock.
+                if sig.ended_up_to > seen_ended_up_to && sig.ended_talk(pressed_ms) {
                     device.clear_talk_for(talk_owner);
+                    return TurnExit::Ended;
                 }
-                _ = dismiss_stops.changed() => {
-                    device.clear_talk_for(talk_owner);
+                tokio::select! {
+                    biased;
+                    () = &mut call_opens => {
+                        device.clear_talk_for(talk_owner);
+                        return TurnExit::Ended;
+                    }
+                    () = &mut unlocked, if !unlocked_during_listen => {
+                        device.clear_talk_for(talk_owner);
+                        return TurnExit::Ended;
+                    }
+                    _ = dismiss_relock.wait_for(|locked| *locked), if !deliver_locked => {
+                        // cal1 1022357 #3: never leave an open-talk answer readable after re-lock.
+                        device.clear_talk_for(talk_owner);
+                        return TurnExit::Ended;
+                    }
+                    changed = dismiss_signal.changed() => {
+                        if changed.is_err() {
+                            device.clear_talk_for(talk_owner);
+                            return TurnExit::Ended;
+                        }
+                    }
                 }
             }
         };
-        tokio::join!(answer, dismiss_or_unlock);
+        let (a_exit, d_exit) = tokio::join!(answer, dismiss_or_unlock);
+        if a_exit == TurnExit::Replaced || d_exit == TurnExit::Replaced {
+            TurnExit::Replaced
+        } else {
+            TurnExit::Ended
+        }
     }
 
     /// Test hook returning the exact `(session_id, agent_id, name)` that double press resolves to.
@@ -1386,8 +1598,10 @@ impl KernelRuntimeState {
 
     /// Preserves heard words across an external lock during unlocked Talk: immediately reports
     /// `active: false` so the locked screen can go dark normally, shows `WaitsForUnlock` with the
-    /// kept words, and enqueues the answer into the shared FIFO queue once unlocked (dismissible
-    /// by Power OR Done tap, `cal1` small #2).
+    /// kept words, and enqueues the answer into the shared FIFO queue once unlocked.
+    /// F3 (`cal1` 1023255): `WaitsForUnlock` ignores `ended_up_to` (`E`); only unlocking, Done
+    /// (`pin_wait_cancelled`), an incoming call, or a new talk (`N2 > S`) ends that wait.
+    /// F8: after unlock, answering still cancels and clears if the phone re-locks.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     #[allow(clippy::too_many_arguments)]
     async fn preserve_until_unlock_and_answer(
@@ -1399,14 +1613,14 @@ impl KernelRuntimeState {
         preserved: String,
         talk_owner: TalkDisplayToken,
         pressed_ms: u64,
-        talk_stops: &mut tokio::sync::watch::Receiver<(u64, TalkStopSource)>,
-    ) {
+        signal: &mut tokio::sync::watch::Receiver<TalkKeySignal>,
+    ) -> TurnExit {
         let device = self.device_services();
         // Listening is over; let the locked screen darken while the preserved words stay kept.
         device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
         if preserved.trim().is_empty() {
             device.clear_talk_for(talk_owner);
-            return;
+            return TurnExit::Ended;
         }
         device.show_talk_for(
             talk_owner,
@@ -1419,53 +1633,115 @@ impl KernelRuntimeState {
         let mut unlock_wait = device.subscribe_lock_changes();
         let mut pin_cancel = device.subscribe_pin_wait_cancelled();
         let _ = *pin_cancel.borrow_and_update();
-        let unlocked_after_preserve = tokio::select! {
-            biased;
-            changed = unlock_wait.wait_for(|locked| !*locked) => changed.is_ok(),
-            _ = talk_stops.changed() => false,
-            _ = pin_cancel.changed() => false,
-        };
-        if unlocked_after_preserve && !device.is_locked() {
-            let reading_started = Instant::now();
-            let heard = LockTalk {
-                words: preserved,
-                agent: name.to_owned(),
-                ..LockTalk::new(LockTalkState::Heard)
-            };
+        let call_opens = self.call_opens();
+        tokio::pin!(call_opens);
+        let wait_result = loop {
+            if signal
+                .borrow_and_update()
+                .pending_press(pressed_ms)
+                .is_some()
+            {
+                break Err(TurnExit::Replaced);
+            }
             tokio::select! {
                 biased;
-                changed = talk_stops.changed() => {
-                    let reason = if changed.is_ok() {
-                        talk_stops.borrow_and_update().1.as_str()
-                    } else {
-                        "closed"
-                    };
-                    log_talk_end(
-                        "reading",
-                        "double_press_unlocked",
-                        reason,
-                        reading_started.elapsed(),
-                    );
+                () = &mut call_opens => break Err(TurnExit::Ended),
+                changed = unlock_wait.wait_for(|locked| !*locked) => {
+                    if changed.is_ok() {
+                        break Ok(());
+                    }
+                    break Err(TurnExit::Ended);
                 }
-                () = self.finish_and_answer_ready(
-                    finish_tx,
-                    owner,
-                    agent,
-                    name,
-                    heard,
-                    false,
-                    talk_owner,
-                ) => {
-                    log_talk_end(
-                        "reading",
-                        "double_press_unlocked",
-                        "finished",
-                        reading_started.elapsed(),
-                    );
+                _ = pin_cancel.changed() => break Err(TurnExit::Ended),
+                changed = signal.changed() => {
+                    if changed.is_err() {
+                        break Err(TurnExit::Ended);
+                    }
                 }
             }
+        };
+        let exit = match wait_result {
+            Err(exit) => exit,
+            Ok(()) if !device.is_locked() => {
+                let reading_started = Instant::now();
+                let seen_ended_after_unlock = signal.borrow_and_update().ended_up_to;
+                let mut relock_wait = device.subscribe_lock_changes();
+                let _ = *relock_wait.borrow_and_update();
+                let heard = LockTalk {
+                    words: preserved,
+                    agent: name.to_owned(),
+                    ..LockTalk::new(LockTalkState::Heard)
+                };
+                let answer_fut = self.finish_and_answer_ready(
+                    finish_tx, owner, agent, name, heard, false, talk_owner,
+                );
+                tokio::pin!(answer_fut);
+                let answer_call = self.call_opens();
+                tokio::pin!(answer_call);
+                loop {
+                    let sig = *signal.borrow_and_update();
+                    if sig.pending_press(pressed_ms).is_some() {
+                        log_talk_end(
+                            "reading",
+                            "double_press_unlocked",
+                            "new_press",
+                            reading_started.elapsed(),
+                        );
+                        break TurnExit::Replaced;
+                    }
+                    if sig.ended_up_to > seen_ended_after_unlock && sig.ended_talk(pressed_ms) {
+                        log_talk_end(
+                            "reading",
+                            "double_press_unlocked",
+                            sig.end_source.as_str(),
+                            reading_started.elapsed(),
+                        );
+                        break TurnExit::Ended;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut answer_call => {
+                            log_talk_end(
+                                "reading",
+                                "double_press_unlocked",
+                                "call",
+                                reading_started.elapsed(),
+                            );
+                            break TurnExit::Ended;
+                        }
+                        _ = relock_wait.wait_for(|locked| *locked) => {
+                            // F8: re-lock while answering preserved open-talk words stops playback & clears card.
+                            log_talk_end(
+                                "reading",
+                                "double_press_unlocked",
+                                "lock",
+                                reading_started.elapsed(),
+                            );
+                            break TurnExit::Ended;
+                        }
+                        changed = signal.changed() => {
+                            if changed.is_err() {
+                                break TurnExit::Ended;
+                            }
+                        }
+                        () = &mut answer_fut => {
+                            log_talk_end(
+                                "reading",
+                                "double_press_unlocked",
+                                "finished",
+                                reading_started.elapsed(),
+                            );
+                            break TurnExit::Ended;
+                        }
+                    }
+                }
+            }
+            Ok(()) => TurnExit::Ended,
+        };
+        if exit != TurnExit::Replaced {
+            device.clear_talk_for(talk_owner);
         }
-        device.clear_talk_for(talk_owner);
+        exit
     }
 
     /// Row 2429: double press on an unlocked phone talks to the focused agent without locking it.
@@ -1480,10 +1756,10 @@ impl KernelRuntimeState {
         finish_tx: &TalkFinishSender,
         talk_owner: TalkDisplayToken,
         pressed_ms: u64,
-    ) {
+    ) -> TurnExit {
         let device = self.device_services();
-        let mut talk_stops = device.subscribe_talk_stop_event();
-        let _ = *talk_stops.borrow_and_update();
+        let mut signal = device.subscribe_talk_signal();
+        let _ = *signal.borrow_and_update();
         let locked_in_between = async {
             let mut locked = device.subscribe_lock_changes();
             let _ = locked.wait_for(|locked| *locked).await;
@@ -1500,105 +1776,197 @@ impl KernelRuntimeState {
             );
             device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
             device.show_talk_for(talk_owner, Some(LockTalk::new(LockTalkState::NoAgent)));
-            tokio::select! {
-                biased;
-                () = &mut locked_in_between => {}
-                _ = talk_stops.changed() => {}
-                () = tokio::time::sleep(PRESS_NOTICE_DURATION) => {}
-            }
+            let seen_ended = signal.borrow_and_update().ended_up_to;
+            let timeout = tokio::time::sleep(PRESS_NOTICE_DURATION);
+            tokio::pin!(timeout);
+            let exit = loop {
+                let sig = *signal.borrow_and_update();
+                if sig.pending_press(pressed_ms).is_some() {
+                    break TurnExit::Replaced;
+                }
+                if sig.ended_up_to > seen_ended && sig.ended_talk(pressed_ms) {
+                    break TurnExit::Ended;
+                }
+                tokio::select! {
+                    biased;
+                    () = self.call_opens() => break TurnExit::Ended,
+                    () = &mut locked_in_between => break TurnExit::Ended,
+                    changed = signal.changed() => {
+                        if changed.is_err() {
+                            break TurnExit::Ended;
+                        }
+                    }
+                    () = &mut timeout => break TurnExit::Ended,
+                }
+            };
             device.clear_talk_for(talk_owner);
-            return;
+            return exit;
         }
         let name = self.prepare_talk(&agent).to_owned();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let mut stop_tx = Some(stop_tx);
         let external_end_reason = Arc::new(StdMutex::new(None));
         let listen_started = Instant::now();
-        // Half 1 (LISTENING): drops recorder + `_mic_guard` before returning `FinishSource`.
-        let outcome = race_unlocked_listen(
-            async {
-                let _mic_guard = mic_owner.lock().await;
-                self.capture_manual_talk(
-                    &name,
-                    false,
-                    None,
-                    stop_rx,
-                    Arc::clone(&external_end_reason),
-                    talk_owner,
-                )
-                .await
-            },
-            &mut locked_in_between,
-            &mut talk_stops,
-            &mut stop_tx,
-            &external_end_reason,
-            listen_started,
-        )
-        .await;
-        let source = match outcome {
-            UnlockedListenOutcome::Finished {
-                heard,
-                finished_source,
-            } => {
-                let reason = finished_source
-                    .map(TalkStopSource::as_str)
-                    .unwrap_or_else(|| match &heard {
-                        FinishSource::Manual(_) => "limit",
-                        FinishSource::Ready(t) => listening_result_reason(t.state),
-                    });
-                log_talk_end(
-                    "listening",
-                    "double_press_unlocked",
-                    reason,
-                    listen_started.elapsed(),
-                );
-                heard
-            }
-            UnlockedListenOutcome::LockedInBetween => {
-                log_talk_end(
-                    "listening",
-                    "double_press_unlocked",
-                    "lock",
-                    listen_started.elapsed(),
-                );
-                let preserved = device.talk().map(|t| t.words).unwrap_or_default();
-                self.preserve_until_unlock_and_answer(
-                    finish_tx,
-                    &owner,
-                    agent,
-                    &name,
-                    preserved,
-                    talk_owner,
-                    pressed_ms,
-                    &mut talk_stops,
-                )
-                .await;
-                drop(read_aloud_pause);
-                return;
-            }
-            UnlockedListenOutcome::Cancelled(source) => {
-                log_talk_end(
-                    "listening",
-                    "double_press_unlocked",
-                    source.as_str(),
-                    listen_started.elapsed(),
-                );
-                device.clear_talk_for(talk_owner);
-                return;
-            }
-            UnlockedListenOutcome::Closed => {
-                log_talk_end(
-                    "listening",
-                    "double_press_unlocked",
-                    "closed",
-                    listen_started.elapsed(),
-                );
-                return;
+        // Half 1 (LISTENING): drops recorder + `_mic_guard` before returning `(source, end_kind, seen_ended)`.
+        let (source, end_kind, seen_ended_up_to) = {
+            let mic_guard = {
+                let wait_mic = tokio::time::timeout(MIC_LOCK_WAIT, mic_owner.lock());
+                tokio::pin!(wait_mic);
+                loop {
+                    let sig = *signal.borrow_and_update();
+                    if sig.pending_press(pressed_ms).is_some() {
+                        return TurnExit::Replaced;
+                    }
+                    if sig.ended_talk(pressed_ms) {
+                        return TurnExit::Ended;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = self.call_opens() => {
+                            log_talk_end("listening", "double_press_unlocked", "call", listen_started.elapsed());
+                            return TurnExit::Ended;
+                        }
+                        () = &mut locked_in_between => {
+                            log_talk_end("listening", "double_press_unlocked", "lock", listen_started.elapsed());
+                            return TurnExit::Ended;
+                        }
+                        changed = signal.changed() => {
+                            if changed.is_err() {
+                                return TurnExit::Ended;
+                            }
+                        }
+                        acquired = &mut wait_mic => match acquired {
+                            Ok(guard) => break guard,
+                            Err(_) => {
+                                log_talk_end("listening", "double_press_unlocked", "mic_busy", listen_started.elapsed());
+                                return TurnExit::Ended;
+                            }
+                        },
+                    }
+                }
+            };
+            let outcome = race_unlocked_listen(
+                async {
+                    let _mic_guard = mic_guard;
+                    self.capture_manual_talk(
+                        &name,
+                        false,
+                        None,
+                        stop_rx,
+                        Arc::clone(&external_end_reason),
+                        talk_owner,
+                    )
+                    .await
+                },
+                &mut locked_in_between,
+                self.call_opens(),
+                &mut signal,
+                pressed_ms,
+                &mut stop_tx,
+                &external_end_reason,
+            )
+            .await;
+            match outcome {
+                UnlockedListenOutcome::Finished {
+                    heard,
+                    end_kind,
+                    seen_ended_up_to,
+                } => {
+                    let reason = match end_kind {
+                        ListenEndKind::Stopped(s) => s.as_str(),
+                        ListenEndKind::NewPress => "new_press",
+                        ListenEndKind::Natural => match &heard {
+                            Some(FinishSource::Manual(_)) => "limit",
+                            Some(FinishSource::AutoEnd(c)) => c.end_reason().as_str(),
+                            Some(FinishSource::Ready(t)) => listening_result_reason(t.state),
+                            None => "timeout",
+                        },
+                    };
+                    log_talk_end(
+                        "listening",
+                        "double_press_unlocked",
+                        reason,
+                        listen_started.elapsed(),
+                    );
+                    let source = match heard {
+                        Some(source) => source,
+                        None => {
+                            let shown = device.talk().map(|t| t.words).unwrap_or_default();
+                            if !shown.trim().is_empty() {
+                                FinishSource::Ready(LockTalk {
+                                    words: shown,
+                                    agent: name.clone(),
+                                    ..LockTalk::new(LockTalkState::Heard)
+                                })
+                            } else {
+                                return if end_kind == ListenEndKind::NewPress {
+                                    TurnExit::Replaced
+                                } else {
+                                    TurnExit::Ended
+                                };
+                            }
+                        }
+                    };
+                    (source, end_kind, seen_ended_up_to)
+                }
+                UnlockedListenOutcome::LockedInBetween => {
+                    log_talk_end(
+                        "listening",
+                        "double_press_unlocked",
+                        "lock",
+                        listen_started.elapsed(),
+                    );
+                    let preserved = device.talk().map(|t| t.words).unwrap_or_default();
+                    let exit = self
+                        .preserve_until_unlock_and_answer(
+                            finish_tx,
+                            &owner,
+                            agent,
+                            &name,
+                            preserved,
+                            talk_owner,
+                            pressed_ms,
+                            &mut signal,
+                        )
+                        .await;
+                    drop(read_aloud_pause);
+                    return exit;
+                }
+                UnlockedListenOutcome::CallOpened => {
+                    // orch21 1023263 #2 (Row 3215): incoming call during LISTENING sends nothing.
+                    log_talk_end(
+                        "listening",
+                        "double_press_unlocked",
+                        "call",
+                        listen_started.elapsed(),
+                    );
+                    device.clear_talk_for(talk_owner);
+                    return TurnExit::Ended;
+                }
+                UnlockedListenOutcome::Closed => {
+                    log_talk_end(
+                        "listening",
+                        "double_press_unlocked",
+                        "closed",
+                        listen_started.elapsed(),
+                    );
+                    return TurnExit::Ended;
+                }
             }
         };
         // Microphone is already released; take FIFO finish slot synchronously right now!
         // Per orch21 1014784 #1: talk ended on open phone -> send at once even if phone locks next.
-        device.clear_talk_press_if(pressed_ms);
+        if end_kind == ListenEndKind::NewPress {
+            self.enqueue_background_source(finish_tx, &owner, agent, &name, source, false);
+            drop(read_aloud_pause);
+            return TurnExit::Replaced;
+        }
+        if end_kind == ListenEndKind::Stopped(TalkStopSource::DarkScreen) {
+            self.enqueue_background_source(finish_tx, &owner, agent, &name, source, false);
+            drop(read_aloud_pause);
+            device.clear_talk_for(talk_owner);
+            return TurnExit::Ended;
+        }
         if let FinishSource::Manual(ref cap) = source {
             if cap.spoke() && !device.is_locked() {
                 device.show_talk_for(
@@ -1624,7 +1992,12 @@ impl KernelRuntimeState {
         if finish_tx.send(job).is_err() {
             drop(read_aloud_pause);
             device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
-            return;
+            return TurnExit::Ended;
+        }
+        if signal.borrow().pending_press(pressed_ms).is_some() {
+            drop(reply_rx);
+            drop(read_aloud_pause);
+            return TurnExit::Replaced;
         }
         let reading_started = Instant::now();
         let mut stopped_during_answer = false;
@@ -1635,60 +2008,114 @@ impl KernelRuntimeState {
             self.present_finished_turn(&owner, finished, false, talk_owner)
                 .await
         };
-        tokio::select! {
-            biased;
-            () = &mut locked_in_between => {
-                // Phone locked after talk ended: prompt still finishes and sends in FIFO worker,
-                // while we clear unlocked screen & audio immediately (`orch21` 1014784 #1).
+        tokio::pin!(present);
+        let call_opens = self.call_opens();
+        tokio::pin!(call_opens);
+        let exit = loop {
+            let sig = *signal.borrow_and_update();
+            if sig.pending_press(pressed_ms).is_some() {
                 log_talk_end(
                     "reading",
                     "double_press_unlocked",
-                    "lock",
+                    "new_press",
                     reading_started.elapsed(),
                 );
-                drop(read_aloud_pause);
-                device.clear_talk_for(talk_owner);
-                device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
-                return;
+                break TurnExit::Replaced;
             }
-            changed = talk_stops.changed() => {
-                let reason = if changed.is_ok() {
-                    talk_stops.borrow_and_update().1.as_str()
-                } else {
-                    "closed"
-                };
+            if sig.ended_up_to > seen_ended_up_to && sig.ended_talk(pressed_ms) {
                 log_talk_end(
                     "reading",
                     "double_press_unlocked",
-                    reason,
+                    sig.end_source.as_str(),
                     reading_started.elapsed(),
                 );
                 stopped_during_answer = true;
+                break TurnExit::Ended;
             }
-            was_prompt = present => {
-                if was_prompt {
+            tokio::select! {
+                biased;
+                () = &mut call_opens => {
                     log_talk_end(
                         "reading",
                         "double_press_unlocked",
-                        "finished",
+                        "call",
                         reading_started.elapsed(),
                     );
+                    stopped_during_answer = true;
+                    break TurnExit::Ended;
+                }
+                () = &mut locked_in_between => {
+                    // Phone locked after talk ended: prompt still finishes and sends in FIFO worker,
+                    // while we clear unlocked screen & audio immediately (`orch21` 1014784 #1).
+                    log_talk_end(
+                        "reading",
+                        "double_press_unlocked",
+                        "lock",
+                        reading_started.elapsed(),
+                    );
+                    drop(read_aloud_pause);
+                    device.clear_talk_for(talk_owner);
+                    device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
+                    return TurnExit::Ended;
+                }
+                changed = signal.changed() => {
+                    if changed.is_err() {
+                        stopped_during_answer = true;
+                        break TurnExit::Ended;
+                    }
+                }
+                was_prompt = &mut present => {
+                    if was_prompt {
+                        log_talk_end(
+                            "reading",
+                            "double_press_unlocked",
+                            "finished",
+                            reading_started.elapsed(),
+                        );
+                    }
+                    break TurnExit::Ended;
                 }
             }
-        }
+        };
         drop(read_aloud_pause);
+        if exit == TurnExit::Replaced {
+            return TurnExit::Replaced;
+        }
         device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
         if stopped_during_answer {
             device.clear_talk_for(talk_owner);
-            return;
+            return TurnExit::Ended;
         }
-        // Keep the answer visible until the person ends it via Stop/Power/new press or the phone locks.
-        tokio::select! {
-            biased;
-            () = &mut locked_in_between => {}
-            _ = talk_stops.changed() => {}
+        // Keep the answer visible until the person ends it via Stop/Power/new press, call, or lock.
+        let dismiss_call = self.call_opens();
+        tokio::pin!(dismiss_call);
+        loop {
+            let sig = *signal.borrow_and_update();
+            if sig.pending_press(pressed_ms).is_some() {
+                return TurnExit::Replaced;
+            }
+            if sig.ended_up_to > seen_ended_up_to && sig.ended_talk(pressed_ms) {
+                device.clear_talk_for(talk_owner);
+                return TurnExit::Ended;
+            }
+            tokio::select! {
+                biased;
+                () = &mut dismiss_call => {
+                    device.clear_talk_for(talk_owner);
+                    return TurnExit::Ended;
+                }
+                () = &mut locked_in_between => {
+                    device.clear_talk_for(talk_owner);
+                    return TurnExit::Ended;
+                }
+                changed = signal.changed() => {
+                    if changed.is_err() {
+                        device.clear_talk_for(talk_owner);
+                        return TurnExit::Ended;
+                    }
+                }
+            }
         }
-        device.clear_talk_for(talk_owner);
     }
 
     /// Half 1 (LISTENING) for manual-stop double-press (locked or unlocked): captures PCM & live
@@ -1887,19 +2314,20 @@ impl KernelRuntimeState {
             .map_or(TalkFocus::None, TalkFocus::Local)
     }
 
+    /// Half 1 (LISTENING) for hands-free `"Hey phone"` (`AutoEnd`): captures PCM & early decode
+    /// and drops the recorder before returning `FinishSource` (F5, `cal1` 1023255 Line 3).
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn listen_on_lock_screen_from<S: tokio::io::AsyncRead + Unpin>(
+    pub(super) async fn capture_auto_end_on_lock_screen<S: tokio::io::AsyncRead + Unpin>(
         &self,
         agent: &str,
         recorder: S,
         voice: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
         initial_noise_floor_dbfs: Option<f32>,
-        mode: ListenMode,
         external_end_reason: Option<Arc<StdMutex<Option<ListenEndReason>>>>,
         talk_owner: TalkDisplayToken,
-    ) -> LockTalk {
-        use crate::voice::press_to_talk::listen_with_mode;
+    ) -> FinishSource {
+        use crate::voice::press_to_talk::capture_auto_end;
         let device = self.device_services();
         let named = |talk| LockTalk {
             agent: agent.to_owned(),
@@ -1907,7 +2335,7 @@ impl KernelRuntimeState {
         };
         let dictation = self.dictation_service();
         if !dictation.model_ready() {
-            return named(LockTalk::new(LockTalkState::NoSpeechModel));
+            return FinishSource::Ready(named(LockTalk::new(LockTalkState::NoSpeechModel)));
         }
         let owner = self.kernel_owner_user_id();
         let owner_filter = self
@@ -1922,19 +2350,18 @@ impl KernelRuntimeState {
         let locked = self.device_services_arc();
         self.load_speech(voice.clone(), move || locked.is_locked());
         let show = |talk| device.show_talk_for(talk_owner, Some(named(talk)));
-        named(
-            listen_with_mode(
+        FinishSource::AutoEnd(Box::new(
+            capture_auto_end(
                 recorder,
                 transcriber,
                 voice,
                 owner_filter,
                 initial_noise_floor_dbfs,
-                mode,
                 external_end_reason,
                 show,
             )
             .await,
-        )
+        ))
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -2288,27 +2715,10 @@ mod row_2557_finishable_audio_tests {
     }
 
     #[test]
-    fn row_3150_power_stop_debounces_under_300ms_while_button_counts_at_any_time() {
+    fn row_3150_stop_source_maps_to_expected_end_reason() {
         use crate::device::TalkStopSource;
         use crate::voice::press_to_talk::ListenEndReason;
-        use std::time::Duration;
 
-        assert!(super::should_ignore_listening_stop(
-            TalkStopSource::Power,
-            Duration::from_millis(120)
-        ));
-        assert!(!super::should_ignore_listening_stop(
-            TalkStopSource::Power,
-            Duration::from_millis(300)
-        ));
-        assert!(!super::should_ignore_listening_stop(
-            TalkStopSource::Button,
-            Duration::from_millis(10)
-        ));
-        assert!(!super::should_ignore_listening_stop(
-            TalkStopSource::DarkScreen,
-            Duration::from_millis(10)
-        ));
         assert_eq!(
             super::stop_source_to_end_reason(TalkStopSource::Power),
             ListenEndReason::Power
@@ -2317,11 +2727,15 @@ mod row_2557_finishable_audio_tests {
             super::stop_source_to_end_reason(TalkStopSource::Button),
             ListenEndReason::Stop
         );
+        assert_eq!(
+            super::stop_source_to_end_reason(TalkStopSource::DarkScreen),
+            ListenEndReason::Cancelled
+        );
     }
 
     #[tokio::test]
     async fn row_3150_external_lock_drops_recorder_and_releases_mic_guard_before_unlock_wait() {
-        use crate::device::TalkStopSource;
+        use crate::device::TalkKeySignal;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex as StdMutex};
 
@@ -2336,8 +2750,10 @@ mod row_2557_finishable_audio_tests {
         let recorder_dropped = Arc::new(AtomicBool::new(false));
         let recorder_flag = Arc::clone(&recorder_dropped);
         let (lock_tx, mut lock_rx) = tokio::sync::watch::channel(false);
-        let (_stop_tx, mut talk_stops) =
-            tokio::sync::watch::channel((0_u64, TalkStopSource::Button));
+        let (_sig_tx, mut signal) = tokio::sync::watch::channel(TalkKeySignal {
+            newest_press: Some(1_000),
+            ..TalkKeySignal::default()
+        });
         let (finish_tx, _finish_rx) = tokio::sync::oneshot::channel();
         let mut finish_tx = Some(finish_tx);
         let external_end_reason = Arc::new(StdMutex::new(None));
@@ -2356,10 +2772,11 @@ mod row_2557_finishable_audio_tests {
         let outcome = super::race_unlocked_listen(
             listen,
             locked_in_between,
-            &mut talk_stops,
+            std::future::pending::<()>(),
+            &mut signal,
+            1_000,
             &mut finish_tx,
             &external_end_reason,
-            std::time::Instant::now(),
         )
         .await;
 
@@ -3137,7 +3554,7 @@ mod row_2557_finishable_audio_tests {
                     .voice
                     .replies()
                     .publish_turn_complete_for_prompt(&session_id, &agent_id, Some(&pid));
-                let _ = state_for_emit.complete_local_prompt_without_advance(
+                let _ = state_for_emit.owned.complete_local_prompt_without_advance(
                     &session_id,
                     &agent_id,
                     None,
@@ -3229,18 +3646,22 @@ mod row_2557_finishable_audio_tests {
         std::fs::create_dir_all(&run_dir).unwrap();
         std::fs::create_dir_all(&bin_dir).unwrap();
         let pw_path = bin_dir.join("pw-record");
-        let script = "#!/usr/bin/env python3\n\
-             import math, struct, sys, time\n\
-             quiet = b''.join(struct.pack('<h', int(math.sin(i * 0.13) * 40)) for i in range(320))\n\
-             voiced = b''.join(struct.pack('<h', int(math.sin(i * 0.25) * 5500)) for i in range(320))\n\
-             out = sys.stdout.buffer\n\
-             try:\n\
-                 for _ in range(10):\n\
-                     out.write(quiet); out.flush(); time.sleep(0.015)\n\
-                 while True:\n\
-                     out.write(voiced); out.flush(); time.sleep(0.015)\n\
-             except BrokenPipeError:\n\
-                 pass\n";
+        let script = [
+            "#!/usr/bin/env python3",
+            "import math, struct, sys, time",
+            "quiet = b''.join(struct.pack('<h', int(math.sin(i * 0.13) * 40)) for i in range(320))",
+            "voiced = b''.join(struct.pack('<h', int(math.sin(i * 0.25) * 5500)) for i in range(320))",
+            "out = sys.stdout.buffer",
+            "try:",
+            "    for _ in range(10):",
+            "        out.write(quiet); out.flush(); time.sleep(0.015)",
+            "    while True:",
+            "        out.write(voiced); out.flush(); time.sleep(0.015)",
+            "except BrokenPipeError:",
+            "    pass",
+            "",
+        ]
+        .join("\n");
         std::fs::write(&pw_path, script).unwrap();
         std::fs::set_permissions(&pw_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -3250,7 +3671,7 @@ mod row_2557_finishable_audio_tests {
         let device = Arc::new(crate::device::DeviceServices::new(env));
         device.set_own_screen_for_test();
         let state = Arc::get_mut(&mut f.state).expect("unique state");
-        Arc::get_mut(&mut state.owned).expect("unique owned").device = Arc::clone(&device);
+        state.owned.device = Arc::clone(&device);
 
         // Enable Talk while locked (no PIN needed to verify locked -> unlock during listen -> relock).
         device
@@ -3379,7 +3800,7 @@ mod row_2557_finishable_audio_tests {
                 &f.agent.agent_id,
                 Some(&active_pid),
             );
-        let _ = f.state.complete_local_prompt_without_advance(
+        let _ = f.state.owned.complete_local_prompt_without_advance(
             &f.agent.session_id,
             &f.agent.agent_id,
             None,
@@ -3501,25 +3922,27 @@ mod row_2557_finishable_audio_tests {
             // continuous speech tagged by invocation number (Talk 1 = peak 5000, Talk 2 = peak 8500).
             let pw_path = bin_dir.join("pw-record");
             let count_path = run_dir.join("pw_count");
-            let script = format!(
-                "#!/usr/bin/env python3\n\
-                 import math, pathlib, struct, sys, time\n\
-                 p = pathlib.Path({count:?})\n\
-                 n = (int(p.read_text()) if p.exists() else 0) + 1\n\
-                 p.write_text(str(n))\n\
-                 amp = 5000 if n == 1 else 8500\n\
-                 quiet = b''.join(struct.pack('<h', int(math.sin(i * 0.13) * 40)) for i in range(320))\n\
-                 voiced = b''.join(struct.pack('<h', int(math.sin(i * 0.25) * amp)) for i in range(320))\n\
-                 out = sys.stdout.buffer\n\
-                 try:\n\
-                     for _ in range(10):\n\
-                         out.write(quiet); out.flush(); time.sleep(0.015)\n\
-                     while True:\n\
-                         out.write(voiced); out.flush(); time.sleep(0.015)\n\
-                 except BrokenPipeError:\n\
-                     pass\n",
-                count = count_path.display().to_string()
-            );
+            let count_line = format!("p = pathlib.Path({:?})", count_path.display().to_string());
+            let script = [
+                "#!/usr/bin/env python3",
+                "import math, pathlib, struct, sys, time",
+                &count_line,
+                "n = (int(p.read_text()) if p.exists() else 0) + 1",
+                "p.write_text(str(n))",
+                "amp = 5000 if n == 1 else 8500",
+                "quiet = b''.join(struct.pack('<h', int(math.sin(i * 0.13) * 40)) for i in range(320))",
+                "voiced = b''.join(struct.pack('<h', int(math.sin(i * 0.25) * amp)) for i in range(320))",
+                "out = sys.stdout.buffer",
+                "try:",
+                "    for _ in range(10):",
+                "        out.write(quiet); out.flush(); time.sleep(0.015)",
+                "    while True:",
+                "        out.write(voiced); out.flush(); time.sleep(0.015)",
+                "except BrokenPipeError:",
+                "    pass",
+                "",
+            ]
+            .join("\n");
             std::fs::write(&pw_path, script).unwrap();
             std::fs::set_permissions(&pw_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -3528,7 +3951,7 @@ mod row_2557_finishable_audio_tests {
             env.tool_path = Some(bin_dir.into_os_string());
             let device = Arc::new(crate::device::DeviceServices::new(env));
             let state = Arc::get_mut(&mut f.state).expect("unique state");
-            Arc::get_mut(&mut state.owned).expect("unique owned").device = Arc::clone(&device);
+            state.owned.device = Arc::clone(&device);
 
             device
                 .handle(DeviceCommand::Lock(LockCommand::TalkTo {
@@ -3600,17 +4023,18 @@ mod row_2557_finishable_audio_tests {
                 Some(LockTalkState::Listening),
                 "gap={gap_ms}ms: Talk 1 must reach Listening via kiosk file"
             );
-            // Let Talk 1 run > 350 ms past Power debounce, then arm slowed finish and press Power!
-            tokio::time::sleep(Duration::from_millis(450)).await;
+            // Let Talk 1 run briefly, then arm slowed finish and press Power!
+            tokio::time::sleep(Duration::from_millis(250)).await;
             talk1_finishing.store(true, Ordering::SeqCst);
-            let s1 = crate::device_interface::since_boot_ms().unwrap();
+            let s1 = crate::device_interface::since_boot_ms().unwrap().max(p1);
             write_kiosk(Some(p1), Some(s1));
 
-            // 2. Wait exact `gap_ms` (100 ms or 350 ms), then send Press 2 via kiosk file!
+            // 2. Wait exact `gap_ms` (100 ms or 350 ms), then send Press 2 (N2 > E1) via kiosk file!
             tokio::time::sleep(Duration::from_millis(gap_ms)).await;
             let p2 = crate::device_interface::since_boot_ms()
                 .unwrap()
-                .max(p1 + 1);
+                .max(p1 + 1)
+                .max(s1 + 1);
             write_kiosk(Some(p2), Some(s1));
 
             // Verify Talk 2 shows its first live word BEFORE Talk 1's 1.2 s finish completes!
@@ -3637,11 +4061,12 @@ mod row_2557_finishable_audio_tests {
                 "gap={gap_ms}ms: Talk 2 must show live words BEFORE Talk 1's slowed finish ends"
             );
 
-            // 3. Power ends Talk 2 (after 350 ms debounce).
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            // 3. Power ends Talk 2 (E2 >= N2).
+            tokio::time::sleep(Duration::from_millis(200)).await;
             let s2 = crate::device_interface::since_boot_ms()
                 .unwrap()
-                .max(s1 + 1);
+                .max(s1 + 1)
+                .max(p2);
             write_kiosk(Some(p2), Some(s2));
 
             // 4. Wait for BOTH prompts to arrive in exact FIFO order `[T1, T2]`, each once!
@@ -3661,13 +4086,13 @@ mod row_2557_finishable_audio_tests {
                 "gap={gap_ms}ms: Talk 1 must arrive once BEFORE Talk 2 via real run_press_to_talk"
             );
 
-            // 5. Dismiss Talk 2's Thinking card via Power stop and assert BOTH promises
+            // 5. Dismiss Talk 2's Thinking card via Power stop (E3 > E2) and assert BOTH promises
             //    (`cal1` 1022743): `chariox-kiosk-talk-state` reports `active: false` AND
             //    `device.talk_in_progress() == false`.
             let s3 = crate::device_interface::since_boot_ms()
                 .unwrap()
                 .max(s2 + 1);
-            write_kiosk(None, Some(s3));
+            write_kiosk(Some(p2), Some(s3));
             let settle_deadline = std::time::Instant::now() + Duration::from_secs(4);
             let mut active_false_seen = false;
             while std::time::Instant::now() < settle_deadline {
@@ -3696,5 +4121,312 @@ mod row_2557_finishable_audio_tests {
             ptt_task.abort();
             watch_task.abort();
         }
+    }
+
+    /// PART 2 real key-path proof (`cal1` 1023255 & `orch21` 1022961 #5):
+    /// 1. Start and end in ONE reading (`N <= E`) NEVER opens `pw-record` (`pw_count == 0`).
+    /// 2. Kernel restart seeing pre-existing `E` in `chariox-kiosk-screen.json` accepts the very
+    ///    first new press (`N1 > E`) immediately without a spurious stop (F2).
+    /// 3. New press (`N2 > N1`) while Talk 1 is STILL LISTENING with live shown words closes Talk 1
+    ///    into FINISHING, starts Talk 2 immediately, and delivers BOTH `[T1, T2]` in FIFO order (F5).
+    /// 4. Unlocked Talk locked mid-listening enters `WaitsForUnlock` and IGNORES `E` (`talk_stop_ms`)
+    ///    so dark-screen / Power stops do not drop preserved words, which still send on unlock (F3).
+    #[tokio::test]
+    async fn r3150_part2_real_key_path_same_read_f2_restart_f5_new_press_and_f3_waits_for_unlock() {
+        use crate::local::{DeviceCommand, DevicePin, LockCommand, LockTalkAgent, LockTalkState};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct TestTranscriberGuard;
+        impl Drop for TestTranscriberGuard {
+            fn drop(&mut self) {
+                *super::TEST_TRANSCRIBER_OVERRIDE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+
+        struct PeakTaggedStt;
+        impl crate::calls::CallTranscriber for PeakTaggedStt {
+            fn early_decode(&self) -> bool {
+                true
+            }
+            fn decodes_slowly(&self) -> bool {
+                false
+            }
+            fn transcribe_16khz_pcm<'a>(
+                &'a self,
+                sound: &'a [u8],
+            ) -> crate::calls::CallFuture<'a, String> {
+                let peak = sound
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b).unsigned_abs())
+                    .max()
+                    .unwrap_or(0);
+                let text = if peak >= 9_000 {
+                    "third preserved words"
+                } else if peak >= 7_000 {
+                    "second live message"
+                } else {
+                    "first live message"
+                };
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(text.to_owned())
+                })
+            }
+        }
+
+        let _serial = super::TEST_TRANSCRIBER_LOCK.lock().await;
+        let mut f = TalkStateFixture::new("r3150-part2-real-key");
+        let run_dir = f._dir.path().join("run");
+        let bin_dir = f._dir.path().join("bin");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let pw_path = bin_dir.join("pw-record");
+        let count_path = run_dir.join("pw_count");
+        let count_line = format!("p = pathlib.Path({:?})", count_path.display().to_string());
+        let script = [
+            "#!/usr/bin/env python3",
+            "import math, pathlib, struct, sys, time",
+            &count_line,
+            "n = (int(p.read_text()) if p.exists() else 0) + 1",
+            "p.write_text(str(n))",
+            "amp = 5000 if n == 1 else (7800 if n == 2 else 9800)",
+            "quiet = b''.join(struct.pack('<h', int(math.sin(i * 0.13) * 40)) for i in range(320))",
+            "voiced = b''.join(struct.pack('<h', int(math.sin(i * 0.25) * amp)) for i in range(320))",
+            "out = sys.stdout.buffer",
+            "try:",
+            "    for _ in range(8):",
+            "        out.write(quiet); out.flush(); time.sleep(0.015)",
+            "    while True:",
+            "        out.write(voiced); out.flush(); time.sleep(0.015)",
+            "except BrokenPipeError:",
+            "    pass",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&pw_path, script).unwrap();
+        std::fs::set_permissions(&pw_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let kiosk_file = run_dir.join(crate::device_interface::KIOSK_SCREEN_STATE_FILE);
+        let pid = std::process::id();
+        let write_kiosk = |pressed_ms: Option<u64>, stop_ms: Option<u64>, blanked: bool| {
+            let tmp = run_dir.join("kiosk-screen.tmp");
+            let body = serde_json::json!({
+                "screen_blanked": blanked,
+                "pid": pid,
+                "in_use": !blanked,
+                "uses": 1,
+                "talk_pressed_ms": pressed_ms,
+                "talk_stop_ms": stop_ms,
+            });
+            std::fs::write(&tmp, body.to_string()).unwrap();
+            std::fs::rename(&tmp, &kiosk_file).unwrap();
+        };
+        // F2: seed file BEFORE kernel starts with an old press + old stop (simulating kernel restart).
+        let old_base = crate::device_interface::since_boot_ms()
+            .unwrap()
+            .saturating_sub(5_000);
+        write_kiosk(Some(old_base), Some(old_base + 500), false);
+
+        let mut env = crate::device::DeviceEnvironment::without_buses(f._dir.path());
+        env.runtime_dir = Some(run_dir.clone());
+        env.tool_path = Some(bin_dir.into_os_string());
+        let device = Arc::new(crate::device::DeviceServices::new(env));
+        let state = Arc::get_mut(&mut f.state).expect("unique state");
+        state.owned.device = Arc::clone(&device);
+
+        device
+            .handle(DeviceCommand::Lock(LockCommand::SetPin {
+                current_pin: None,
+                new_pin: DevicePin::new("1234"),
+            }))
+            .await
+            .unwrap();
+        device
+            .handle(DeviceCommand::Lock(LockCommand::TalkTo {
+                agent: Some(LockTalkAgent {
+                    kernel_id: None,
+                    session_id: f.agent.session_id.clone(),
+                    agent_id: f.agent.agent_id.clone(),
+                    name: Some(f.agent.name.clone()),
+                    follows_default: Some(false),
+                }),
+            }))
+            .await
+            .unwrap();
+
+        let _guard = TestTranscriberGuard;
+        *super::TEST_TRANSCRIBER_OVERRIDE.lock().unwrap() = Some(Arc::new(PeakTaggedStt));
+
+        let watch_dev = Arc::clone(&device);
+        let watch_task = tokio::spawn(async move {
+            watch_dev.watch_lock_state().await;
+        });
+        let ptt_state = Arc::clone(&f.state);
+        let ptt_task = tokio::spawn(async move {
+            ptt_state.run_press_to_talk().await;
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // 1. Start and its own end in ONE reading (N <= E) -> pw-record MUST NOT open!
+        let p0 = crate::device_interface::since_boot_ms().unwrap();
+        write_kiosk(Some(p0), Some(p0), false);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(
+            !count_path.exists(),
+            "start and end in one reading (N <= E) must never open pw-record"
+        );
+
+        // 2. First real press after kernel restart (F2): N1 > E opens immediately and shows live words.
+        let p1 = crate::device_interface::since_boot_ms()
+            .unwrap()
+            .max(p0 + 1);
+        write_kiosk(Some(p1), Some(p0), false);
+        let d1 = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < d1 {
+            if device.talk().is_some_and(|t| {
+                t.state == LockTalkState::Listening && t.words.contains("first live")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            device
+                .talk()
+                .is_some_and(|t| t.words.contains("first live")),
+            "F2: first press after kernel restart must show live words, got {:?}",
+            device.talk()
+        );
+
+        // 3. F5: New press (N2 > N1) arrives WHILE Talk 1 is still listening with shown words
+        //    (and also simulates End 1 + Start 2 in one reading)! Talk 1 MUST enter FINISHING and
+        //    deliver BEFORE Talk 2, and Talk 2 must take mic immediately!
+        let e1 = crate::device_interface::since_boot_ms().unwrap().max(p1);
+        let p2 = e1 + 1;
+        write_kiosk(Some(p2), Some(e1), false);
+        let d2 = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < d2 {
+            if device.talk().is_some_and(|t| {
+                t.state == LockTalkState::Listening && t.words.contains("second live")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            device
+                .talk()
+                .is_some_and(|t| t.words.contains("second live")),
+            "F5: Talk 2 must take mic & screen immediately, got {:?}",
+            device.talk()
+        );
+        let e2 = crate::device_interface::since_boot_ms().unwrap().max(p2);
+        write_kiosk(Some(p2), Some(e2), false);
+
+        let d_fifo = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < d_fifo {
+            if f.delivered_prompts().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            f.delivered_prompts(),
+            vec![
+                "first live message".to_owned(),
+                "second live message".to_owned(),
+            ],
+            "F5: both Talk 1 (interrupted while showing words) and Talk 2 must arrive in FIFO order"
+        );
+
+        // Dismiss Talk 2 card cleanly.
+        let e2_dismiss = e2 + 1;
+        write_kiosk(Some(p2), Some(e2_dismiss), false);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // 4. F3: Unlocked Talk 3 shows live words -> phone locks (LockedInBetween -> WaitsForUnlock) ->
+        //    kiosk writes E3 >= N3 and screen_blanked=true -> WaitsForUnlock MUST stay alive (ignores E!)
+        //    and unlocking afterwards MUST deliver the preserved words!
+        let p3 = crate::device_interface::since_boot_ms()
+            .unwrap()
+            .max(e2_dismiss + 1);
+        write_kiosk(Some(p3), Some(e2_dismiss), false);
+        let d3 = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < d3 {
+            if device.talk().is_some_and(|t| {
+                t.state == LockTalkState::Listening && t.words.contains("third preserved")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            device
+                .talk()
+                .is_some_and(|t| t.words.contains("third preserved")),
+            "Talk 3 must show live words before lock"
+        );
+        device
+            .handle(DeviceCommand::Lock(LockCommand::Lock))
+            .await
+            .unwrap();
+        let d_wait = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < d_wait {
+            if device
+                .talk()
+                .is_some_and(|t| t.state == LockTalkState::WaitsForUnlock)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            device.talk().map(|t| t.state),
+            Some(LockTalkState::WaitsForUnlock)
+        );
+
+        // Kiosk blanks screen & bumps E3 >= p3 while WaitsForUnlock is active: MUST NOT cancel!
+        let e3 = crate::device_interface::since_boot_ms().unwrap().max(p3);
+        write_kiosk(Some(p3), Some(e3), true);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(
+            device.talk().map(|t| t.state),
+            Some(LockTalkState::WaitsForUnlock),
+            "F3: WaitsForUnlock must ignore E (talk_stop_ms / dark screen)"
+        );
+
+        // Unlock -> preserved words are delivered!
+        device
+            .handle(DeviceCommand::Lock(LockCommand::Unlock {
+                pin: DevicePin::new("1234"),
+            }))
+            .await
+            .unwrap();
+        let d_unlock = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < d_unlock {
+            if f.delivered_prompts().len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            f.delivered_prompts(),
+            vec![
+                "first live message".to_owned(),
+                "second live message".to_owned(),
+                "third preserved words".to_owned(),
+            ],
+            "F3: unlocking after WaitsForUnlock must deliver preserved words"
+        );
+
+        ptt_task.abort();
+        watch_task.abort();
     }
 }

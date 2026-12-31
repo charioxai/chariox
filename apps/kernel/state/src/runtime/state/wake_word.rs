@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncRead;
 
 use super::press_to_talk::{
-    listening_result_reason, log_talk_end, should_ignore_listening_stop, stop_source_to_end_reason,
-    FinishableAudio,
+    listening_result_reason, log_talk_end, stop_source_to_end_reason, FinishJob, FinishSource,
+    FinishableAudio, FinishedTurn, CAPTURE_CLOSE_TIMEOUT,
 };
 use super::KernelRuntimeState;
 use crate::calls::caller_voice::CallerVoiceCheck;
-use crate::device::{DeviceServices, TalkStopSource};
+use crate::device::{DeviceServices, TalkKeySignal, TalkStopSource};
 use crate::local::{LockTalk, LockTalkState};
-use crate::voice::press_to_talk::{record_pinned, ListenMode};
+use crate::voice::press_to_talk::{record_pinned, ListenEndReason};
 use crate::voice::wake_word::{
     failed_listen_spoken_for_language, refused_voice_spoken_for_language, wait_for_wake, BoxFuture,
     KwsModelPaths, PreRollAudio, PrefixedVoiceCheck, ProcessKwsWorkerFactory, WakeOutcome,
@@ -72,14 +72,14 @@ impl KernelRuntimeState {
         let device = self.device_services_arc();
         let mut hey_phone = device.subscribe_hey_phone_changes();
         let mut locked = device.subscribe_lock_changes();
-        let mut presses = device.subscribe_talk_press();
-        let mut talk_stops = device.subscribe_talk_stop_event();
+        let mut signal = device.subscribe_talk_signal();
         let mut pinned_source: Option<String> = None;
 
         loop {
             let _ = *hey_phone.borrow_and_update();
             let _ = *locked.borrow_and_update();
-            let press_active = presses.borrow_and_update().is_some();
+            let sig_now = *signal.borrow_and_update();
+            let press_active = sig_now.pending_press(device.taken_talk_press()).is_some();
 
             if !device.hey_phone_while_locked() {
                 pinned_source = None;
@@ -222,7 +222,7 @@ impl KernelRuntimeState {
                 tokio::select! {
                     changed = hey_phone.changed() => if changed.is_err() { return; },
                     changed = locked.changed() => if changed.is_err() { return; },
-                    changed = presses.changed() => if changed.is_err() { return; },
+                    changed = signal.changed() => if changed.is_err() { return; },
                     () = tokio::time::sleep(PAUSE_RECHECK) => {}
                 }
                 continue;
@@ -267,12 +267,13 @@ impl KernelRuntimeState {
             let status_device = Arc::clone(&device);
             let lock_device = Arc::clone(&device);
 
-            // Consume any state updates emitted during setup/download before entering wake wait,
-            // including talk_stops so any Stop tap during verification is preserved afterward.
+            // Snapshot baseline N and E before entering wake wait so any new press or stop arriving
+            // during verification is detected cleanly via the single `TalkKeySignal`.
             let _ = *hey_phone.borrow_and_update();
             let _ = *locked.borrow_and_update();
-            let _ = *presses.borrow_and_update();
-            let _ = *talk_stops.borrow_and_update();
+            let base_sig = *signal.borrow_and_update();
+            let baseline_press = base_sig.newest_press.unwrap_or(0);
+            let baseline_stop = base_sig.ended_up_to;
             // Never wait on `mic_owner` blindly if the phone unlocks, Hey phone turns off, a call
             // opens, or a double-press arrives while another listener holds the microphone.
             let mic_guard = {
@@ -301,13 +302,10 @@ impl KernelRuntimeState {
                         pinned_source = None;
                         continue;
                     }
-                    changed = presses.wait_for(|pressed| pressed.is_some()) => {
-                        if changed.is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                    changed = talk_stops.changed() => {
+                    changed = signal.wait_for(|s| {
+                        s.pending_press(baseline_press).is_some()
+                            || s.ended_up_to > baseline_stop
+                    }) => {
                         if changed.is_err() {
                             return;
                         }
@@ -320,7 +318,10 @@ impl KernelRuntimeState {
             if !device.is_locked()
                 || !device.hey_phone_while_locked()
                 || self.owned.calls.call_open()
-                || presses.borrow().is_some()
+                || signal
+                    .borrow()
+                    .pending_press(device.taken_talk_press())
+                    .is_some()
             {
                 drop(mic_guard);
                 continue;
@@ -335,6 +336,10 @@ impl KernelRuntimeState {
                     }
                 }
             };
+
+            let wake_base = *signal.borrow_and_update();
+            let wake_base_press = wake_base.newest_press.unwrap_or(0);
+            let wake_base_stop = wake_base.ended_up_to;
 
             let outcome = tokio::select! {
                 biased;
@@ -351,13 +356,9 @@ impl KernelRuntimeState {
                     pinned_source = None;
                     WakeOutcome::Stopped
                 }
-                changed = presses.wait_for(|pressed| pressed.is_some()) => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    WakeOutcome::Stopped
-                }
-                changed = talk_stops.changed() => {
+                changed = signal.wait_for(|s| {
+                    s.pending_press(wake_base_press).is_some() || s.ended_up_to > wake_base_stop
+                }) => {
                     if changed.is_err() {
                         return;
                     }
@@ -388,24 +389,19 @@ impl KernelRuntimeState {
                 continue;
             };
 
-            // Do NOT consume `talk_stops` here: a Stop tap that arrived during owner-voice
-            // verification or right before recording must cancel the wake instead of being lost.
+            // Check whether a Stop, unlock, toggle-off, incoming call, or manual press arrived
+            // during owner-voice verification right before post-wake recording begins.
             match check_post_wake_handoff(
                 device.is_locked(),
                 device.hey_phone_while_locked(),
                 self.owned.calls.call_open(),
-                &presses,
-                &talk_stops,
+                &signal,
+                wake_base_press,
+                wake_base_stop,
             ) {
                 PostWakeHandoff::Proceed => {}
-                PostWakeHandoff::Stopped => {
-                    let _ = *talk_stops.borrow_and_update();
-                    // "Hey phone" has not claimed or shown Talk yet, so never clear display here.
-                    drop(recorder);
-                    drop(mic_guard);
-                    continue;
-                }
-                PostWakeHandoff::Yield => {
+                PostWakeHandoff::Stopped | PostWakeHandoff::Yield => {
+                    let _ = *signal.borrow_and_update();
                     drop(recorder);
                     drop(mic_guard);
                     continue;
@@ -415,13 +411,13 @@ impl KernelRuntimeState {
             // The page can change focus while the wake listener waits.
             let agent = self.talk_focus(&owner);
             let name = self.prepare_talk(&agent).to_owned();
-            // Claim monotonic Talk display ownership ONLY now that "Hey phone" has actually woken
-            // and is about to show Listening; any subsequent manual press claims a newer token so
-            // this turn can never clear or overwrite a double-press Talk.
+            // Allocate a boot-clock start number S for this "Hey phone" turn (`cal1` 1023255):
+            // Power/Done/DarkScreen ends it whenever E >= S, and kiosk ignores our late active=false
+            // ONLY if S < a newer key talk N (F9), while normal "Hey phone" endings are always heard!
+            let wake_start_ms = device.begin_unkeyed_talk_start_ms();
+            let post_wake_press_base = signal.borrow_and_update().newest_press.unwrap_or(0);
             let talk_owner = device.claim_talk_display();
-            device.report_kiosk_talk_state_for(talk_owner, true, None);
-            // Light the physical panel the same way double press does and show the listening page
-            // immediately while staying locked.
+            device.report_kiosk_talk_state_for(talk_owner, true, Some(wake_start_ms));
             device.wake_talk_screen();
             device.show_talk_for(
                 talk_owner,
@@ -433,7 +429,6 @@ impl KernelRuntimeState {
             let _read_aloud_pause = self.voice_conversations().suspend_read_aloud(&owner);
             let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
             let mut stop_tx = Some(stop_tx);
-            let mut finished_source: Option<TalkStopSource> = None;
             let external_end_reason = Arc::new(StdMutex::new(None));
             let unlocked_during_listen = Arc::new(AtomicBool::new(false));
             let listen_started = Instant::now();
@@ -446,30 +441,42 @@ impl KernelRuntimeState {
                 .and_then(|v| v.check_for_microphone(&owner))
             else {
                 device.clear_talk_for(talk_owner);
-                device.report_kiosk_talk_state_for(talk_owner, false, None);
+                device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
                 drop(mic_guard);
                 continue;
             };
             let sentence_voice =
                 Some(Arc::new(PrefixedVoiceCheck::new(trigger_pcm, inner))
                     as Arc<dyn CallerVoiceCheck>);
-            let listen = self.listen_on_lock_screen_from(
-                &name,
-                stream,
-                sentence_voice,
-                room_noise_floor_dbfs,
-                ListenMode::AutoEnd,
-                Some(Arc::clone(&external_end_reason)),
-                talk_owner,
-            );
-            tokio::pin!(listen);
-            let unlocked_flag = Arc::clone(&unlocked_during_listen);
-            let talk_result = loop {
+            let (capture_outcome, channel_closed) = {
+                let capture = self.capture_auto_end_on_lock_screen(
+                    &name,
+                    stream,
+                    sentence_voice,
+                    room_noise_floor_dbfs,
+                    Some(Arc::clone(&external_end_reason)),
+                    talk_owner,
+                );
+                tokio::pin!(capture);
+                let unlocked_flag = Arc::clone(&unlocked_during_listen);
+                let close_wake_capture =
+                    |reason: ListenEndReason,
+                     stop_tx: &mut Option<tokio::sync::oneshot::Sender<()>>| {
+                        if let Ok(mut slot) = external_end_reason.lock() {
+                            *slot = Some(reason);
+                        }
+                        if let Some(tx) = stop_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    };
+                // Half 1 (LISTENING): drops recorder + `capture` before `mic_guard` is released.
                 match run_post_wake(
-                    &mut listen,
+                    &mut capture,
                     self.call_opens(),
-                    &mut presses,
-                    &mut talk_stops,
+                    &mut signal,
+                    post_wake_press_base,
+                    wake_start_ms,
+                    0,
                     &mut locked,
                     false,
                     || {
@@ -479,263 +486,365 @@ impl KernelRuntimeState {
                 )
                 .await
                 {
-                    PostWakeOutcome::Finished(heard) => {
-                        let reason = finished_source
-                            .map(TalkStopSource::as_str)
-                            .unwrap_or_else(|| listening_result_reason(heard.state));
-                        log_talk_end("listening", "hey_phone", reason, listen_started.elapsed());
-                        break Some(heard);
+                    PostWakeOutcome::Finished(source) => {
+                        let seen_e = signal.borrow_and_update().ended_up_to;
+                        (Some((source, None, false, seen_e)), false)
                     }
                     PostWakeOutcome::ManualPress => {
+                        // F5 (`cal1` 1023255 Line 3): close recorder cleanly so any spoken words
+                        // finish in FIFO order ahead of the new manual press, then release mic.
+                        close_wake_capture(ListenEndReason::Power, &mut stop_tx);
+                        let source = tokio::time::timeout(CAPTURE_CLOSE_TIMEOUT, &mut capture)
+                            .await
+                            .ok();
                         log_talk_end(
                             "listening",
                             "hey_phone",
                             "new_press",
                             listen_started.elapsed(),
                         );
-                        break None;
+                        let seen_e = signal.borrow_and_update().ended_up_to;
+                        (source.map(|s| (s, None, true, seen_e)), false)
                     }
-                    PostWakeOutcome::CallOpened => {
-                        log_talk_end("listening", "hey_phone", "call", listen_started.elapsed());
-                        device.clear_talk_for(talk_owner);
-                        device.report_kiosk_talk_state_for(talk_owner, false, None);
-                        break None;
-                    }
-                    PostWakeOutcome::Stopped(
-                        source @ (TalkStopSource::Button | TalkStopSource::Power),
-                    ) => {
-                        if should_ignore_listening_stop(source, listen_started.elapsed()) {
-                            continue;
-                        }
-                        if finished_source.is_none() {
-                            finished_source = Some(source);
-                            if let Ok(mut slot) = external_end_reason.lock() {
-                                *slot = Some(stop_source_to_end_reason(source));
-                            }
-                            if let Some(tx) = stop_tx.take() {
-                                let _ = tx.send(());
-                            }
-                        }
-                    }
-                    PostWakeOutcome::Stopped(source) => {
+                    PostWakeOutcome::Stopped(source_kind) => {
+                        let seen_e = signal.borrow_and_update().ended_up_to;
+                        close_wake_capture(stop_source_to_end_reason(source_kind), &mut stop_tx);
+                        let source = tokio::time::timeout(CAPTURE_CLOSE_TIMEOUT, &mut capture)
+                            .await
+                            .ok();
                         log_talk_end(
                             "listening",
                             "hey_phone",
-                            source.as_str(),
+                            source_kind.as_str(),
                             listen_started.elapsed(),
                         );
+                        (source.map(|s| (s, Some(source_kind), false, seen_e)), false)
+                    }
+                    PostWakeOutcome::CallOpened => {
+                        // orch21 1023263 #2 (Row 3215): incoming call during LISTENING sends nothing.
+                        log_talk_end("listening", "hey_phone", "call", listen_started.elapsed());
                         device.clear_talk_for(talk_owner);
-                        device.report_kiosk_talk_state_for(talk_owner, false, None);
-                        break None;
+                        device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                        (None, false)
                     }
-                    PostWakeOutcome::Unlocked => {
-                        unlocked_during_listen.store(true, Ordering::SeqCst);
-                    }
+                    PostWakeOutcome::Unlocked => (None, false),
                     PostWakeOutcome::ChannelClosed => {
                         log_talk_end("listening", "hey_phone", "closed", listen_started.elapsed());
                         device.clear_talk_for(talk_owner);
-                        device.report_kiosk_talk_state_for(talk_owner, false, None);
-                        return;
+                        device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                        (None, true)
                     }
                 }
             };
-            // Release microphone ownership as soon as dictation ends or is cancelled.
+            // Release microphone ownership immediately now that `capture` and its recorder are dropped.
             drop(mic_guard);
+            if channel_closed {
+                return;
+            }
 
-            if let Some(heard) = talk_result {
-                if heard.state == LockTalkState::Heard {
-                    let deliver_locked =
-                        device.is_locked() && !unlocked_during_listen.load(Ordering::SeqCst);
-                    if presses.borrow().is_some() {
-                        // cal1 1022357 small #1: words already finished while a manual press
-                        // arrived -> enqueue into the shared FIFO queue without drawing or speaking.
-                        self.enqueue_background_ready(
-                            finish_tx,
-                            &owner,
-                            agent,
-                            &name,
-                            heard,
-                            deliver_locked,
-                        );
-                        device.report_kiosk_talk_state_for(talk_owner, false, None);
-                        continue;
-                    }
-                    let reading_started = Instant::now();
-                    let mut clear_on_unlock = device.subscribe_lock_changes();
-                    let mut answer_relock = device.subscribe_lock_changes();
-                    let _ = *answer_relock.borrow_and_update();
-                    let answer_or_relock = run_answer_with_relock_guard(
-                        self.finish_and_answer_ready(
-                            finish_tx,
-                            &owner,
-                            agent,
-                            &name,
-                            heard,
-                            deliver_locked,
-                            talk_owner,
-                        ),
-                        &mut answer_relock,
+            let Some((source, stopped_kind, replaced_by_press, seen_ended_up_to)) = capture_outcome
+            else {
+                continue;
+            };
+
+            // voiceid 1023161 / orch21 1023263: "Hey phone" reaching its 30 s Limit drops silently
+            // without handing off into FINISHING (Power/Stop before 30 s still hands off).
+            if let FinishSource::AutoEnd(ref cap) = source {
+                if cap.end_reason() == ListenEndReason::Limit {
+                    log_talk_end("listening", "hey_phone", "limit", listen_started.elapsed());
+                    device.clear_talk_for(talk_owner);
+                    device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                    continue;
+                }
+                if stopped_kind.is_none() && !replaced_by_press {
+                    log_talk_end(
+                        "listening",
+                        "hey_phone",
+                        cap.end_reason().as_str(),
+                        listen_started.elapsed(),
+                    );
+                }
+            } else if let FinishSource::Ready(ref t) = source {
+                if stopped_kind.is_none() && !replaced_by_press {
+                    log_talk_end(
+                        "listening",
+                        "hey_phone",
+                        listening_result_reason(t.state),
+                        listen_started.elapsed(),
+                    );
+                }
+            }
+
+            let deliver_locked =
+                device.is_locked() && !unlocked_during_listen.load(Ordering::SeqCst);
+            let dark_end = stopped_kind == Some(TalkStopSource::DarkScreen);
+            let has_newer_press = replaced_by_press
+                || signal
+                    .borrow()
+                    .pending_press(post_wake_press_base)
+                    .is_some();
+
+            // Background handoff if a manual press already took over or screen went dark (F5).
+            if has_newer_press || dark_end {
+                let should_enqueue = match &source {
+                    FinishSource::AutoEnd(cap) => cap.spoke(),
+                    FinishSource::Ready(t) => t.state == LockTalkState::Heard,
+                    FinishSource::Manual(cap) => cap.spoke(),
+                };
+                if should_enqueue {
+                    self.enqueue_background_source(
+                        finish_tx,
+                        &owner,
+                        agent,
+                        &name,
+                        source,
                         deliver_locked,
                     );
-                    match run_post_wake(
-                        answer_or_relock,
-                        self.call_opens(),
-                        &mut presses,
-                        &mut talk_stops,
-                        &mut clear_on_unlock,
-                        false,
-                        || {
-                            device.clear_talk_for(talk_owner);
-                        },
-                    )
-                    .await
+                }
+                if dark_end {
+                    device.clear_talk_for(talk_owner);
+                }
+                device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                continue;
+            }
+
+            // Show Understanding while the shared FIFO finish worker runs STT + voice check (F5).
+            if let FinishSource::AutoEnd(ref cap) = source {
+                if cap.spoke() && device.is_locked() == deliver_locked {
+                    device.show_talk_for(
+                        talk_owner,
+                        Some(LockTalk {
+                            words: cap.shown_words().to_owned(),
+                            agent: name.clone(),
+                            ..LockTalk::new(LockTalkState::Understanding)
+                        }),
+                    );
+                }
+            }
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let job = FinishJob {
+                source,
+                owner: owner.clone(),
+                focus: agent,
+                agent_name: name.clone(),
+                started_locked: deliver_locked,
+                reply_tx,
+                _finishing_guard: device.begin_finishing_talk(),
+            };
+            if finish_tx.send(job).is_err() {
+                device.clear_talk_for(talk_owner);
+                device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                continue;
+            }
+
+            // Phase B (PRESENTING): FinishJob is already queued in FIFO order! Wait for finish
+            // outcome & present inside `run_post_wake`, so any new press/call/Power/re-lock
+            // cancels display & playback immediately without losing spoken words.
+            let reading_started = Instant::now();
+            let mut clear_on_unlock = device.subscribe_lock_changes();
+            let mut answer_relock = device.subscribe_lock_changes();
+            let _ = *answer_relock.borrow_and_update();
+            let finish_and_present = async {
+                let Ok(finished) = reply_rx.await else {
+                    return PostWakeFinished::Done;
+                };
+                match finished {
+                    FinishedTurn::NoPrompt(heard) => PostWakeFinished::NoPrompt(heard),
+                    other => {
+                        let _ = self
+                            .present_finished_turn(&owner, other, deliver_locked, talk_owner)
+                            .await;
+                        PostWakeFinished::Done
+                    }
+                }
+            };
+            let guarded_present = run_answer_with_relock_guard(
+                finish_and_present,
+                &mut answer_relock,
+                deliver_locked,
+            );
+            match run_post_wake(
+                guarded_present,
+                self.call_opens(),
+                &mut signal,
+                post_wake_press_base,
+                wake_start_ms,
+                seen_ended_up_to,
+                &mut clear_on_unlock,
+                false,
+                || {
+                    device.clear_talk_for(talk_owner);
+                },
+            )
+            .await
+            {
+                PostWakeOutcome::Finished(Ok(PostWakeFinished::Done)) => {
+                    log_talk_end(
+                        "reading",
+                        "hey_phone",
+                        "finished",
+                        reading_started.elapsed(),
+                    );
+                    if !deliver_locked || !device.is_locked() {
+                        device.clear_talk_for(talk_owner);
+                    }
+                    device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                }
+                PostWakeOutcome::Finished(Err(())) => {
+                    // Re-locked during open-ended answer (`!deliver_locked`, cal1 1022743 #2).
+                    log_talk_end("reading", "hey_phone", "lock", reading_started.elapsed());
+                    device.clear_talk_for(talk_owner);
+                    device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                }
+                PostWakeOutcome::Finished(Ok(PostWakeFinished::NoPrompt(heard))) => {
+                    if signal
+                        .borrow()
+                        .pending_press(post_wake_press_base)
+                        .is_some()
                     {
-                        PostWakeOutcome::Finished(relocked) => {
-                            log_talk_end(
-                                "reading",
-                                "hey_phone",
-                                if relocked { "lock" } else { "finished" },
-                                reading_started.elapsed(),
-                            );
-                            // cal1 1022743 #2: if unlocked during listening (`!deliver_locked`) and
-                            // re-locked during/after answer, always clear card and stop playback.
-                            if relocked || !deliver_locked || !device.is_locked() {
+                        device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                        continue;
+                    }
+                    if heard.state == LockTalkState::AnotherVoice {
+                        let lang = self.owned.voice.owner_language(&owner);
+                        let notice = refused_voice_spoken_for_language(&lang);
+                        let mut status_unlock = device.subscribe_lock_changes();
+                        match run_post_wake(
+                            self.speak_locked_status_aloud(
+                                &owner,
+                                &name,
+                                &heard.words,
+                                LockTalkState::AnotherVoice,
+                                notice,
+                                talk_owner,
+                            ),
+                            self.call_opens(),
+                            &mut signal,
+                            post_wake_press_base,
+                            wake_start_ms,
+                            seen_ended_up_to,
+                            &mut status_unlock,
+                            true,
+                            || {
+                                device.clear_talk_for(talk_owner);
+                            },
+                        )
+                        .await
+                        {
+                            PostWakeOutcome::Stopped(_)
+                            | PostWakeOutcome::Unlocked
+                            | PostWakeOutcome::CallOpened => {
                                 device.clear_talk_for(talk_owner);
                             }
-                            device.report_kiosk_talk_state_for(talk_owner, false, None);
+                            PostWakeOutcome::Finished(()) | PostWakeOutcome::ManualPress => {}
+                            PostWakeOutcome::ChannelClosed => {
+                                device.clear_talk_for(talk_owner);
+                                device.report_kiosk_talk_state_for(
+                                    talk_owner,
+                                    false,
+                                    Some(wake_start_ms),
+                                );
+                                return;
+                            }
                         }
-                        PostWakeOutcome::Stopped(source) => {
-                            log_talk_end(
-                                "reading",
-                                "hey_phone",
-                                source.as_str(),
-                                reading_started.elapsed(),
-                            );
-                            device.clear_talk_for(talk_owner);
-                            device.report_kiosk_talk_state_for(talk_owner, false, None);
+                        device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                    } else if heard.state == LockTalkState::Failed {
+                        let lang = self.owned.voice.owner_language(&owner);
+                        let notice = failed_listen_spoken_for_language(&lang);
+                        let mut status_unlock = device.subscribe_lock_changes();
+                        match run_post_wake(
+                            self.speak_locked_status_aloud(
+                                &owner,
+                                &name,
+                                &heard.words,
+                                LockTalkState::Failed,
+                                notice,
+                                talk_owner,
+                            ),
+                            self.call_opens(),
+                            &mut signal,
+                            post_wake_press_base,
+                            wake_start_ms,
+                            seen_ended_up_to,
+                            &mut status_unlock,
+                            true,
+                            || {
+                                device.clear_talk_for(talk_owner);
+                            },
+                        )
+                        .await
+                        {
+                            PostWakeOutcome::Stopped(_)
+                            | PostWakeOutcome::Unlocked
+                            | PostWakeOutcome::CallOpened => {
+                                device.clear_talk_for(talk_owner);
+                            }
+                            PostWakeOutcome::Finished(()) | PostWakeOutcome::ManualPress => {}
+                            PostWakeOutcome::ChannelClosed => {
+                                device.clear_talk_for(talk_owner);
+                                device.report_kiosk_talk_state_for(
+                                    talk_owner,
+                                    false,
+                                    Some(wake_start_ms),
+                                );
+                                return;
+                            }
                         }
-                        PostWakeOutcome::CallOpened => {
-                            log_talk_end("reading", "hey_phone", "call", reading_started.elapsed());
-                            device.clear_talk_for(talk_owner);
-                            device.report_kiosk_talk_state_for(talk_owner, false, None);
-                        }
-                        PostWakeOutcome::ManualPress | PostWakeOutcome::Unlocked => {}
-                        PostWakeOutcome::ChannelClosed => {
-                            log_talk_end(
-                                "reading",
-                                "hey_phone",
-                                "closed",
-                                reading_started.elapsed(),
-                            );
-                            device.clear_talk_for(talk_owner);
-                            device.report_kiosk_talk_state_for(talk_owner, false, None);
-                            return;
-                        }
+                        device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                    } else {
+                        finish_hey_phone_non_heard(&device, talk_owner, heard, wake_start_ms);
                     }
-                } else if presses.borrow().is_some() {
-                    continue;
-                } else if heard.state == LockTalkState::AnotherVoice {
-                    // Whole-sentence check refused the speaker: show and speak strictly inside
-                    // `run_post_wake` so Stop, a ring, or a new Talk press cancels immediately
-                    // without letting a stale status overwrite the display.
-                    let lang = self.owned.voice.owner_language(&owner);
-                    let notice = refused_voice_spoken_for_language(&lang);
-                    let mut clear_on_unlock = device.subscribe_lock_changes();
-                    match run_post_wake(
-                        self.speak_locked_status_aloud(
-                            &owner,
-                            &name,
-                            &heard.words,
-                            LockTalkState::AnotherVoice,
-                            notice,
-                            talk_owner,
-                        ),
-                        self.call_opens(),
-                        &mut presses,
-                        &mut talk_stops,
-                        &mut clear_on_unlock,
-                        true,
-                        || {
-                            device.clear_talk_for(talk_owner);
-                        },
-                    )
-                    .await
-                    {
-                        PostWakeOutcome::Stopped(_)
-                        | PostWakeOutcome::Unlocked
-                        | PostWakeOutcome::CallOpened => {
-                            device.clear_talk_for(talk_owner);
-                        }
-                        PostWakeOutcome::Finished(()) | PostWakeOutcome::ManualPress => {}
-                        PostWakeOutcome::ChannelClosed => {
-                            device.clear_talk_for(talk_owner);
-                            device.report_kiosk_talk_state_for(talk_owner, false, None);
-                            return;
-                        }
-                    }
-                    device.report_kiosk_talk_state_for(talk_owner, false, None);
-                } else if heard.state == LockTalkState::Failed {
-                    let lang = self.owned.voice.owner_language(&owner);
-                    let notice = failed_listen_spoken_for_language(&lang);
-                    let mut clear_on_unlock = device.subscribe_lock_changes();
-                    match run_post_wake(
-                        self.speak_locked_status_aloud(
-                            &owner,
-                            &name,
-                            &heard.words,
-                            LockTalkState::Failed,
-                            notice,
-                            talk_owner,
-                        ),
-                        self.call_opens(),
-                        &mut presses,
-                        &mut talk_stops,
-                        &mut clear_on_unlock,
-                        true,
-                        || {
-                            device.clear_talk_for(talk_owner);
-                        },
-                    )
-                    .await
-                    {
-                        PostWakeOutcome::Stopped(_)
-                        | PostWakeOutcome::Unlocked
-                        | PostWakeOutcome::CallOpened => {
-                            device.clear_talk_for(talk_owner);
-                        }
-                        PostWakeOutcome::Finished(()) | PostWakeOutcome::ManualPress => {}
-                        PostWakeOutcome::ChannelClosed => {
-                            device.clear_talk_for(talk_owner);
-                            device.report_kiosk_talk_state_for(talk_owner, false, None);
-                            return;
-                        }
-                    }
-                    device.report_kiosk_talk_state_for(talk_owner, false, None);
-                } else {
-                    finish_hey_phone_non_heard(&device, talk_owner, heard);
+                }
+                PostWakeOutcome::Stopped(source) => {
+                    log_talk_end(
+                        "reading",
+                        "hey_phone",
+                        source.as_str(),
+                        reading_started.elapsed(),
+                    );
+                    device.clear_talk_for(talk_owner);
+                    device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                }
+                PostWakeOutcome::CallOpened => {
+                    log_talk_end("reading", "hey_phone", "call", reading_started.elapsed());
+                    device.clear_talk_for(talk_owner);
+                    device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                }
+                PostWakeOutcome::ManualPress => {
+                    device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                }
+                PostWakeOutcome::Unlocked => {}
+                PostWakeOutcome::ChannelClosed => {
+                    log_talk_end("reading", "hey_phone", "closed", reading_started.elapsed());
+                    device.clear_talk_for(talk_owner);
+                    device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                    return;
                 }
             }
         }
     }
 }
 
+enum PostWakeFinished {
+    Done,
+    NoPrompt(LockTalk),
+}
+
 /// Runs a `"Hey phone"` answer future while watching for re-lock when the phone was unlocked
-/// during listening (`!deliver_locked`, `cal1` 1022743 #2). Returns `true` if re-lock interrupted
-/// and dropped the answer/playback future, `false` if the answer finished normally.
-async fn run_answer_with_relock_guard<F>(
+/// during listening (`!deliver_locked`, `cal1` 1022743 #2). Returns `Err(())` if re-lock
+/// interrupted and dropped the answer/playback future, `Ok(value)` if it finished normally.
+async fn run_answer_with_relock_guard<T, F>(
     answer: F,
     relock: &mut tokio::sync::watch::Receiver<bool>,
     deliver_locked: bool,
-) -> bool
+) -> Result<T, ()>
 where
-    F: std::future::Future<Output = ()>,
+    F: std::future::Future<Output = T>,
 {
     tokio::select! {
         biased;
-        changed = relock.wait_for(|locked| *locked), if !deliver_locked => {
-            changed.is_ok()
-        }
-        () = answer => false,
+        _ = relock.wait_for(|locked| *locked), if !deliver_locked => Err(()),
+        value = answer => Ok(value),
     }
 }
 
@@ -746,13 +855,14 @@ fn finish_hey_phone_non_heard(
     device: &DeviceServices,
     talk_owner: crate::device::TalkDisplayToken,
     heard: LockTalk,
+    wake_start_ms: u64,
 ) {
     if device.is_locked() {
         device.show_talk_for(talk_owner, Some(heard));
     } else {
         device.clear_talk_for(talk_owner);
     }
-    device.report_kiosk_talk_state_for(talk_owner, false, None);
+    device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -764,19 +874,19 @@ enum PostWakeHandoff {
 
 /// Checks whether a Stop tap, unlock, toggle-off, incoming call, or manual Talk press arrived
 /// during owner-voice verification or right before post-wake recording begins.
-/// Never consumes `talk_stops` when returning `Proceed`, so `run_post_wake` still sees any
-/// Stop arriving on the boundary.
 fn check_post_wake_handoff(
     locked: bool,
     hey_phone_on: bool,
     call_open: bool,
-    presses: &tokio::sync::watch::Receiver<Option<u64>>,
-    talk_stops: &tokio::sync::watch::Receiver<(u64, TalkStopSource)>,
+    signal: &tokio::sync::watch::Receiver<TalkKeySignal>,
+    baseline_press: u64,
+    baseline_stop: u64,
 ) -> PostWakeHandoff {
-    if call_open || presses.borrow().is_some() {
+    let sig = *signal.borrow();
+    if call_open || sig.pending_press(baseline_press).is_some() {
         return PostWakeHandoff::Yield;
     }
-    if !locked || !hey_phone_on || talk_stops.has_changed().unwrap_or(true) {
+    if !locked || !hey_phone_on || sig.ended_up_to > baseline_stop {
         return PostWakeHandoff::Stopped;
     }
     PostWakeHandoff::Proceed
@@ -793,15 +903,16 @@ enum PostWakeOutcome<T> {
 }
 
 /// Races a post-wake step (lock-screen listening, spoken answer, or voice-refusal notice)
-/// against incoming calls, a manual Talk press/tap (`presses` becoming `Some`), an explicit
-/// Stop (`talk_stops`), and unlock. When `stop_on_unlock` is `false` (answer aloud), unlock
-/// invokes `on_unlock` once and lets the spoken answer finish unless interrupted by call,
-/// manual Talk press, or Stop.
+/// against incoming calls, a newer manual Talk press (`N > baseline_press && N > E`), an explicit
+/// Stop (`E > seen_ended_up_to && E >= wake_start_ms`), and unlock.
+#[allow(clippy::too_many_arguments)]
 async fn run_post_wake<T, W, C, U>(
     work: W,
     call_opens: C,
-    presses: &mut tokio::sync::watch::Receiver<Option<u64>>,
-    talk_stops: &mut tokio::sync::watch::Receiver<(u64, TalkStopSource)>,
+    signal: &mut tokio::sync::watch::Receiver<TalkKeySignal>,
+    baseline_press: u64,
+    wake_start_ms: u64,
+    seen_ended_up_to: u64,
     locked: &mut tokio::sync::watch::Receiver<bool>,
     stop_on_unlock: bool,
     mut on_unlock: U,
@@ -815,22 +926,20 @@ where
     tokio::pin!(call_opens);
     let mut unlocked_notified = false;
     loop {
+        let sig = *signal.borrow_and_update();
+        if sig.pending_press(baseline_press).is_some() {
+            return PostWakeOutcome::ManualPress;
+        }
+        if sig.ended_up_to > seen_ended_up_to && sig.ended_talk(wake_start_ms) {
+            return PostWakeOutcome::Stopped(sig.end_source);
+        }
         tokio::select! {
             biased;
             () = &mut call_opens => return PostWakeOutcome::CallOpened,
-            changed = presses.wait_for(|pressed| pressed.is_some()) => {
-                return if changed.is_err() {
-                    PostWakeOutcome::ChannelClosed
-                } else {
-                    PostWakeOutcome::ManualPress
-                };
-            }
-            changed = talk_stops.changed() => {
-                return if changed.is_err() {
-                    PostWakeOutcome::ChannelClosed
-                } else {
-                    PostWakeOutcome::Stopped(talk_stops.borrow_and_update().1)
-                };
+            changed = signal.changed() => {
+                if changed.is_err() {
+                    return PostWakeOutcome::ChannelClosed;
+                }
             }
             changed = locked.wait_for(|is_locked| !*is_locked), if !unlocked_notified => {
                 if changed.is_err() {
@@ -849,15 +958,14 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{run_post_wake, PostWakeOutcome, TalkStopSource};
+    use super::{run_post_wake, PostWakeOutcome, TalkKeySignal, TalkStopSource};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::sync::watch;
 
     #[tokio::test]
     async fn row_1409_post_wake_yields_on_manual_talk_press_without_clearing_talk() {
-        let (press_tx, mut presses) = watch::channel(None);
-        let (_stop_tx, mut stops) = watch::channel((0_u64, TalkStopSource::Button));
+        let (sig_tx, mut signal) = watch::channel(TalkKeySignal::default());
         let (_lock_tx, mut locked) = watch::channel(true);
         let cleared = Arc::new(AtomicUsize::new(0));
         let cleared_hook = Arc::clone(&cleared);
@@ -866,8 +974,10 @@ mod tests {
             run_post_wake(
                 std::future::pending::<()>(),
                 std::future::pending::<()>(),
-                &mut presses,
-                &mut stops,
+                &mut signal,
+                0,
+                100,
+                0,
                 &mut locked,
                 true,
                 move || {
@@ -878,7 +988,7 @@ mod tests {
         });
 
         tokio::task::yield_now().await;
-        press_tx.send_replace(Some(1_234));
+        sig_tx.send_modify(|s| s.newest_press = Some(1_234));
         let outcome = task.await.expect("task joins");
         assert_eq!(outcome, PostWakeOutcome::ManualPress);
         assert_eq!(
@@ -890,8 +1000,7 @@ mod tests {
 
     #[tokio::test]
     async fn row_1409_post_wake_answer_clears_on_unlock_and_yields_on_manual_press() {
-        let (press_tx, mut presses) = watch::channel(None);
-        let (_stop_tx, mut stops) = watch::channel((0_u64, TalkStopSource::Button));
+        let (sig_tx, mut signal) = watch::channel(TalkKeySignal::default());
         let (lock_tx, mut locked) = watch::channel(true);
         let cleared = Arc::new(AtomicUsize::new(0));
         let cleared_hook = Arc::clone(&cleared);
@@ -900,8 +1009,10 @@ mod tests {
             run_post_wake(
                 std::future::pending::<()>(),
                 std::future::pending::<()>(),
-                &mut presses,
-                &mut stops,
+                &mut signal,
+                0,
+                100,
+                0,
                 &mut locked,
                 false,
                 move || {
@@ -919,7 +1030,7 @@ mod tests {
             1,
             "unlock clears lock-screen card once while answer continues aloud"
         );
-        press_tx.send_replace(Some(5_678));
+        sig_tx.send_modify(|s| s.newest_press = Some(5_678));
         let outcome = task.await.expect("task joins");
         assert_eq!(outcome, PostWakeOutcome::ManualPress);
         assert_eq!(cleared.load(Ordering::SeqCst), 1);
@@ -929,28 +1040,23 @@ mod tests {
     async fn row_2536_stop_between_verification_and_recording_is_not_swallowed() {
         use super::{check_post_wake_handoff, PostWakeHandoff};
 
-        let (_press_tx, mut presses) = watch::channel(None);
-        let (stop_tx, mut stops) = watch::channel((0_u64, TalkStopSource::Button));
+        let (sig_tx, mut signal) = watch::channel(TalkKeySignal::default());
         let (_lock_tx, mut locked) = watch::channel(true);
 
-        // Snapshot before wait_for_wake begins.
-        let _ = *stops.borrow_and_update();
-
-        // User taps Stop while owner-voice verification is running (before recording starts).
-        stop_tx.send_modify(|(seq, kind)| {
-            *seq += 1;
-            *kind = TalkStopSource::Power;
+        // User presses Power while owner-voice verification is running (before recording starts).
+        sig_tx.send_modify(|s| {
+            s.ended_up_to = 500;
+            s.end_source = TalkStopSource::Power;
         });
 
-        // Handoff gate sees the pending Stop and aborts before recording starts.
+        // Handoff gate sees the advanced stop watermark and aborts before recording starts.
         assert_eq!(
-            check_post_wake_handoff(true, true, false, &presses, &stops),
+            check_post_wake_handoff(true, true, false, &signal, 0, 0),
             PostWakeHandoff::Stopped
         );
 
-        // Even if Stop lands right on the boundary as run_post_wake begins (without
-        // calling borrow_and_update), run_post_wake immediately returns Stopped and never
-        // executes the recording work.
+        // Even if Stop lands right on the boundary as run_post_wake begins (E >= wake_start_ms),
+        // run_post_wake immediately returns Stopped and never executes the recording work.
         let recorded = Arc::new(AtomicUsize::new(0));
         let recorded_hook = Arc::clone(&recorded);
         let outcome = run_post_wake(
@@ -959,8 +1065,10 @@ mod tests {
                 recorded_hook.fetch_add(1, Ordering::SeqCst);
             },
             std::future::pending::<()>(),
-            &mut presses,
-            &mut stops,
+            &mut signal,
+            0,
+            400,
+            0,
             &mut locked,
             true,
             || {},
@@ -979,8 +1087,7 @@ mod tests {
     ) {
         // Case A: Stop cancels spoken failure notice before trailing display update runs.
         {
-            let (_press_tx, mut presses) = watch::channel(None);
-            let (stop_tx, mut stops) = watch::channel((0_u64, TalkStopSource::Button));
+            let (sig_tx, mut signal) = watch::channel(TalkKeySignal::default());
             let (_lock_tx, mut locked) = watch::channel(true);
             let display_overwritten = Arc::new(AtomicUsize::new(0));
             let flag = Arc::clone(&display_overwritten);
@@ -993,8 +1100,10 @@ mod tests {
                         flag.fetch_add(1, Ordering::SeqCst);
                     },
                     std::future::pending::<()>(),
-                    &mut presses,
-                    &mut stops,
+                    &mut signal,
+                    0,
+                    200,
+                    0,
                     &mut locked,
                     true,
                     || {},
@@ -1002,9 +1111,9 @@ mod tests {
                 .await
             });
             speaking_rx.await.unwrap();
-            stop_tx.send_modify(|(seq, kind)| {
-                *seq += 1;
-                *kind = TalkStopSource::Button;
+            sig_tx.send_modify(|s| {
+                s.ended_up_to = 250;
+                s.end_source = TalkStopSource::Button;
             });
             assert_eq!(
                 task.await.unwrap(),
@@ -1015,8 +1124,7 @@ mod tests {
 
         // Case B: Incoming call cancels spoken failure notice immediately.
         {
-            let (_press_tx, mut presses) = watch::channel(None);
-            let (_stop_tx, mut stops) = watch::channel((0_u64, TalkStopSource::Button));
+            let (_sig_tx, mut signal) = watch::channel(TalkKeySignal::default());
             let (_lock_tx, mut locked) = watch::channel(true);
             let display_overwritten = Arc::new(AtomicUsize::new(0));
             let flag = Arc::clone(&display_overwritten);
@@ -1032,8 +1140,10 @@ mod tests {
                     async move {
                         let _ = ring_rx.await;
                     },
-                    &mut presses,
-                    &mut stops,
+                    &mut signal,
+                    0,
+                    200,
+                    0,
                     &mut locked,
                     true,
                     || {},
@@ -1048,8 +1158,7 @@ mod tests {
 
         // Case C: New Talk press cancels spoken failure notice without overwriting display.
         {
-            let (press_tx, mut presses) = watch::channel(None);
-            let (_stop_tx, mut stops) = watch::channel((0_u64, TalkStopSource::Button));
+            let (sig_tx, mut signal) = watch::channel(TalkKeySignal::default());
             let (_lock_tx, mut locked) = watch::channel(true);
             let display_overwritten = Arc::new(AtomicUsize::new(0));
             let flag = Arc::clone(&display_overwritten);
@@ -1062,8 +1171,10 @@ mod tests {
                         flag.fetch_add(1, Ordering::SeqCst);
                     },
                     std::future::pending::<()>(),
-                    &mut presses,
-                    &mut stops,
+                    &mut signal,
+                    0,
+                    200,
+                    0,
                     &mut locked,
                     true,
                     || {},
@@ -1071,7 +1182,7 @@ mod tests {
                 .await
             });
             speaking_rx.await.unwrap();
-            press_tx.send_replace(Some(9_999));
+            sig_tx.send_modify(|s| s.newest_press = Some(9_999));
             assert_eq!(task.await.unwrap(), PostWakeOutcome::ManualPress);
             assert_eq!(display_overwritten.load(Ordering::SeqCst), 0);
         }
@@ -1288,7 +1399,7 @@ mod tests {
             LockTalkState::NoSpeechModel,
         ] {
             device.show_talk_for(talk_owner, Some(LockTalk::new(LockTalkState::Listening)));
-            super::finish_hey_phone_non_heard(&device, talk_owner, LockTalk::new(terminal));
+            super::finish_hey_phone_non_heard(&device, talk_owner, LockTalk::new(terminal), 500);
             assert!(
                 device.talk().is_none(),
                 "unlocked {terminal:?} must clear Listening card"
@@ -1338,8 +1449,7 @@ mod tests {
             }),
         );
 
-        let (_press_tx, mut presses) = watch::channel(None);
-        let (_stop_tx, mut stops) = watch::channel((0_u64, TalkStopSource::Button));
+        let (_sig_tx, mut signal) = watch::channel(TalkKeySignal::default());
         let mut clear_on_unlock = device.subscribe_lock_changes();
         let mut answer_relock = device.subscribe_lock_changes();
         let _ = *answer_relock.borrow_and_update();
@@ -1358,8 +1468,10 @@ mod tests {
                     false,
                 ),
                 std::future::pending::<()>(),
-                &mut presses,
-                &mut stops,
+                &mut signal,
+                0,
+                500,
+                0,
                 &mut clear_on_unlock,
                 false,
                 || {
@@ -1367,7 +1479,8 @@ mod tests {
                 },
             )
             .await;
-            if let PostWakeOutcome::Finished(relocked) = outcome {
+            if let PostWakeOutcome::Finished(res) = outcome {
+                let relocked = res.is_err();
                 if relocked || !dev_for_task.is_locked() {
                     dev_for_task.clear_talk_for(talk_owner);
                 }

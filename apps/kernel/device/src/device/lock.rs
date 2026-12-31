@@ -116,8 +116,9 @@ impl LockRuntime {
 }
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TalkStopSource {
+    #[default]
     Button,
     Power,
     DarkScreen,
@@ -131,6 +132,32 @@ impl TalkStopSource {
             Self::Power => "power",
             Self::DarkScreen => "dark_screen",
         }
+    }
+}
+
+/// Single watched state for kiosk / UI talk key presses and stops (`cal1` 1023255):
+/// - `newest_press` (`N`): monotonic `CLOCK_BOOTTIME` ms of the newest double-press or tap; never cleared.
+/// - `ended_up_to` (`E`): monotonic `CLOCK_BOOTTIME` ms; every talk with start `S <= E` has ended.
+/// - `end_source`: source of the latest advancement of `ended_up_to`.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TalkKeySignal {
+    pub newest_press: Option<u64>,
+    pub ended_up_to: u64,
+    pub end_source: TalkStopSource,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl TalkKeySignal {
+    /// Returns a pending new press `N` strictly newer than `last_taken` and not already ended (`N > E`).
+    pub fn pending_press(&self, last_taken: u64) -> Option<u64> {
+        self.newest_press
+            .filter(|&n| n > last_taken && n > self.ended_up_to)
+    }
+
+    /// True when a talk started at `started_ms` (`S`) has been ended by `E >= S`.
+    pub fn ended_talk(&self, started_ms: u64) -> bool {
+        self.ended_up_to >= started_ms
     }
 }
 
@@ -169,11 +196,11 @@ struct LockInner {
     lock_changes: tokio::sync::watch::Sender<bool>,
     pin_wait_cancelled: tokio::sync::watch::Sender<u64>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    talk_press: tokio::sync::watch::Sender<Option<u64>>,
+    talk_signal: tokio::sync::watch::Sender<TalkKeySignal>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    talk_stop: tokio::sync::watch::Sender<u64>,
+    taken_talk_press: std::sync::atomic::AtomicU64,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    talk_stop_event: tokio::sync::watch::Sender<(u64, TalkStopSource)>,
+    last_talk_started_ms: std::sync::atomic::AtomicU64,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk: Mutex<(u64, Option<crate::local::LockTalk>)>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -224,11 +251,11 @@ impl LockController {
             lock_changes,
             pin_wait_cancelled,
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-            talk_press: tokio::sync::watch::channel(None).0,
+            talk_signal: tokio::sync::watch::channel(TalkKeySignal::default()).0,
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-            talk_stop: tokio::sync::watch::channel(0u64).0,
+            taken_talk_press: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-            talk_stop_event: tokio::sync::watch::channel((0u64, TalkStopSource::Button)).0,
+            last_talk_started_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk: Mutex::new((0, None)),
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -278,38 +305,100 @@ impl LockController {
         }
     }
 
-    /// Follows the double press of the power key: its moment, or `None` once the phone is to stop listening.
+    /// Single watched channel for talk key presses (`newest_press`) and ends (`ended_up_to`, `end_source`).
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    pub fn subscribe_talk_press(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
-        self.0.talk_press.subscribe()
+    pub fn subscribe_talk_signal(&self) -> tokio::sync::watch::Receiver<TalkKeySignal> {
+        self.0.talk_signal.subscribe()
     }
 
-    /// Fires whenever a human stops lock-screen talk (Stop button or power key), even for "Hey phone" turns.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    pub fn subscribe_talk_stop(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.0.talk_stop.subscribe()
+    pub fn talk_signal(&self) -> TalkKeySignal {
+        *self.0.talk_signal.borrow()
     }
 
-    /// Fires alongside `talk_stop` with the exact source (`Button`, `Power`, or `DarkScreen`).
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    pub fn subscribe_talk_stop_event(&self) -> tokio::sync::watch::Receiver<(u64, TalkStopSource)> {
-        self.0.talk_stop_event.subscribe()
+    pub fn taken_talk_press(&self) -> u64 {
+        self.0
+            .taken_talk_press
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Records that `listen_to_presses` has taken key/tap press `pressed_ms` so it is no longer pending.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn note_talk_press_taken(&self, pressed_ms: u64) {
+        self.0
+            .taken_talk_press
+            .fetch_max(pressed_ms, std::sync::atomic::Ordering::SeqCst);
+        self.0
+            .last_talk_started_ms
+            .fetch_max(pressed_ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Allocates a strictly monotonic `CLOCK_BOOTTIME` ms start number `S` for a talk that did not
+    /// come from a key press (e.g. `"Hey phone"`), above any prior press or stop watermark.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn begin_unkeyed_talk_start_ms(&self) -> u64 {
+        let sig = *self.0.talk_signal.borrow();
+        let prev_started = self
+            .0
+            .last_talk_started_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let floor = sig
+            .newest_press
+            .unwrap_or(0)
+            .max(sig.ended_up_to)
+            .max(prev_started);
+        let started = crate::device_interface::since_boot_ms()
+            .unwrap_or(1)
+            .max(floor.saturating_add(1));
+        self.0
+            .last_talk_started_ms
+            .fetch_max(started, std::sync::atomic::Ordering::SeqCst);
+        started
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn start_talk_from_tap(&self) -> u64 {
+        let floor = self
+            .0
+            .last_talk_started_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let now_ms = crate::device_interface::since_boot_ms().unwrap_or(1);
+        let mut started = 0u64;
+        self.0.talk_signal.send_modify(|sig| {
+            let next_n = now_ms
+                .max(sig.newest_press.unwrap_or(0).saturating_add(1))
+                .max(sig.ended_up_to.saturating_add(1))
+                .max(floor.saturating_add(1));
+            sig.newest_press = Some(next_n);
+            started = next_n;
+        });
+        self.0
+            .last_talk_started_ms
+            .fetch_max(started, std::sync::atomic::Ordering::SeqCst);
+        started
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn record_talk_stop(&self, source: TalkStopSource) {
+        let floor = self
+            .0
+            .last_talk_started_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let now_ms = crate::device_interface::since_boot_ms().unwrap_or(1);
+        self.0.talk_signal.send_modify(|sig| {
+            let next_e = now_ms
+                .max(sig.ended_up_to.saturating_add(1))
+                .max(sig.newest_press.unwrap_or(0))
+                .max(floor);
+            sig.ended_up_to = next_e;
+            sig.end_source = source;
+        });
         *self
             .0
             .last_talk_ended_at
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
-        self.0
-            .talk_stop
-            .send_modify(|seq| *seq = seq.wrapping_add(1));
-        self.0.talk_stop_event.send_modify(|(seq, kind)| {
-            *seq = seq.wrapping_add(1);
-            *kind = source;
-        });
         crate::logging::info_with_fields(
             "voice.press_to_talk",
             "talk stop received",
@@ -318,21 +407,8 @@ impl LockController {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    fn clear_talk_press_and_stop(&self, source: TalkStopSource) {
-        self.0.talk_press.send_if_modified(|known| {
-            if known.is_some() {
-                *known = None;
-                true
-            } else {
-                false
-            }
-        });
-        self.record_talk_stop(source);
-    }
-
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub fn stop_talk_from_power(&self) {
-        self.clear_talk_press_and_stop(TalkStopSource::Power);
+        self.record_talk_stop(TalkStopSource::Power);
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -340,68 +416,111 @@ impl LockController {
         is_talk_in_progress(self.talk().as_ref())
     }
 
+    /// Seeds initial `N` and `E` seen in `chariox-kiosk-screen.json` at kernel startup before
+    /// attaching `notify`, so old pre-restart presses or stops never fire spuriously (F2).
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    fn set_talk_press(&self, pressed_ms: Option<u64>) {
-        self.update_talk_press(pressed_ms, false);
-    }
-
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    fn update_talk_press(&self, pressed_ms: Option<u64>, went_dark: bool) {
-        let mut ended = false;
-        self.0.talk_press.send_if_modified(|known| {
-            let changed = *known != pressed_ms;
-            if known.is_some() && pressed_ms.is_none() {
-                ended = true;
+    pub(crate) fn seed_kiosk_talk_state(&self, pressed_ms: Option<u64>, stop_ms: Option<u64>) {
+        let seed_e = stop_ms.unwrap_or(0).max(pressed_ms.unwrap_or(0));
+        self.0.talk_signal.send_if_modified(|sig| {
+            let mut changed = false;
+            if let Some(n) = pressed_ms {
+                if sig.newest_press.is_none_or(|prev| n > prev) {
+                    sig.newest_press = Some(n);
+                    changed = true;
+                }
             }
-            *known = pressed_ms;
+            if seed_e > sig.ended_up_to {
+                sig.ended_up_to = seed_e;
+                changed = true;
+            }
             changed
         });
-        if !ended && went_dark && pressed_ms.is_none() && self.talk_in_progress() {
-            ended = true;
-        }
-        if ended {
-            let source = if went_dark {
-                TalkStopSource::DarkScreen
-            } else {
-                TalkStopSource::Power
-            };
-            self.record_talk_stop(source);
+        if let Some(n) = pressed_ms {
+            self.0
+                .taken_talk_press
+                .fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+            self.0
+                .last_talk_started_ms
+                .fetch_max(n, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
-    /// Clears a handled or cancelled press without incrementing `talk_stop` and without
-    /// clobbering a newer press that arrived concurrently.
-    /// Clears a handled, ignored, or interrupted Talk press only if it is still the same
-    /// timestamp (never clobbering a newer concurrent press and never emitting a spurious Stop).
+    /// Atomically applies one reading of `chariox-kiosk-screen.json` to `talk_signal`.
+    /// `newest_press` (`N`) and `ended_up_to` (`E`) advance independently and monotonically;
+    /// `None`/`null` never ends anything and never clobbers a newer press (`cal1` 1023255).
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    pub fn clear_talk_press_if(&self, pressed_ms: u64) -> bool {
-        let mut cleared = false;
-        self.0.talk_press.send_if_modified(|known| {
-            if *known == Some(pressed_ms) {
-                *known = None;
-                cleared = true;
-                true
-            } else {
-                false
+    pub(crate) fn apply_kiosk_talk_state(
+        &self,
+        pressed_ms: Option<u64>,
+        went_dark: bool,
+        stop_ms: Option<u64>,
+    ) {
+        let floor = self
+            .0
+            .last_talk_started_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let mut stopped_source: Option<TalkStopSource> = None;
+        self.0.talk_signal.send_if_modified(|sig| {
+            let mut changed = false;
+            if let Some(n) = pressed_ms {
+                if sig.newest_press.is_none_or(|prev| n > prev) {
+                    sig.newest_press = Some(n);
+                    changed = true;
+                }
             }
+            let mut next_e = sig.ended_up_to;
+            let mut next_source = None;
+            if let Some(e) = stop_ms {
+                if e > next_e {
+                    next_e = e;
+                    next_source = Some(if went_dark {
+                        TalkStopSource::DarkScreen
+                    } else {
+                        TalkStopSource::Power
+                    });
+                }
+            }
+            if went_dark && next_source.is_none() {
+                let dark_e = crate::device_interface::since_boot_ms()
+                    .unwrap_or(1)
+                    .max(sig.ended_up_to.saturating_add(1))
+                    .max(sig.newest_press.unwrap_or(0))
+                    .max(floor);
+                next_e = dark_e;
+                next_source = Some(TalkStopSource::DarkScreen);
+            }
+            if let Some(src) = next_source {
+                sig.ended_up_to = next_e;
+                sig.end_source = src;
+                stopped_source = Some(src);
+                changed = true;
+            }
+            changed
         });
-        if cleared {
+        if let Some(source) = stopped_source {
             *self
                 .0
                 .last_talk_ended_at
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
+            crate::logging::info_with_fields(
+                "voice.press_to_talk",
+                "talk stop received",
+                serde_json::json!({ "source": source.as_str() }),
+            );
         }
-        cleared
     }
 
-    /// True while Talk is active, a Talk press is pending, or Talk ended within `grace`.
+    /// True while Talk is active, an un-taken Talk press is pending, or Talk ended within `grace`.
     /// Prevents double-press Talk from accidentally locking the screen while letting a later
-    /// short power press lock cleanly once an ignored/interrupted Talk press has been cleared
-    /// and the grace period has elapsed.
+    /// short power press lock cleanly once Talk has been taken/ended and the grace period elapses.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub fn talk_active_or_just_ended(&self, grace: std::time::Duration) -> bool {
-        if self.talk().is_some() || self.0.talk_press.borrow().is_some() {
+        if self.talk().is_some() {
+            return true;
+        }
+        let sig = *self.0.talk_signal.borrow();
+        if sig.pending_press(self.taken_talk_press()).is_some() {
             return true;
         }
         self.0
@@ -827,11 +946,11 @@ impl LockController {
                     self.cancel_pin_wait();
                     if !waiting_for_pin {
                         #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-                        self.clear_talk_press_and_stop(TalkStopSource::Button);
+                        self.record_talk_stop(TalkStopSource::Button);
                     }
                 } else {
                     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-                    self.set_talk_press(crate::device_interface::since_boot_ms());
+                    let _ = self.start_talk_from_tap();
                 }
                 Ok(self.snapshot())
             }
@@ -1588,10 +1707,10 @@ pub mod linux {
     /// `<linux/input.h>`: `_IOW('E', 0xa0, int)` — stamp evdev events on `CLOCK_MONOTONIC`.
     const EVIOCSCLOCKID: libc::Ioctl = 0x4004_45a0 as libc::Ioctl;
     pub const POWER_SHORT_PRESS_MAX: std::time::Duration = std::time::Duration::from_millis(1500);
-    /// Matches `TALK_SECOND_PRESS_SECS = 0.35` in `kiosk_screen.py` (row 2429).
+    /// Matches `TALK_SECOND_PRESS_SECS = 0.35` in `kiosk_screen.py` (row 2429 / row 3218 F1).
     pub const POWER_DOUBLE_PRESS_WINDOW: std::time::Duration =
         std::time::Duration::from_millis(350);
-    const TALK_END_LOCK_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
+    const TALK_END_LOCK_GRACE: std::time::Duration = POWER_DOUBLE_PRESS_WINDOW;
     pub const POWER_KEY_TALK_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1856,13 +1975,18 @@ pub mod linux {
             let mut tracker = PowerKeyTracker::default();
             let fallback_origin = std::time::Instant::now();
             let mut pending_lock_deadline: Option<tokio::time::Instant> = None;
-            let mut talk_press_rx = controller.subscribe_talk_press();
+            let mut talk_signal_rx = controller.subscribe_talk_signal();
+            let mut seen_press = talk_signal_rx.borrow_and_update().newest_press.unwrap_or(0);
             loop {
                 tokio::select! {
                     biased;
-                    changed = talk_press_rx.changed(), if pending_lock_deadline.is_some() => {
-                        if changed.is_ok() && talk_press_rx.borrow_and_update().is_some() {
-                            pending_lock_deadline = None;
+                    changed = talk_signal_rx.changed(), if pending_lock_deadline.is_some() => {
+                        if changed.is_ok() {
+                            let sig = *talk_signal_rx.borrow_and_update();
+                            if let Some(n) = sig.pending_press(seen_press) {
+                                seen_press = n;
+                                pending_lock_deadline = None;
+                            }
                         }
                     }
                     readable = async_fd.readable() => {
@@ -2070,21 +2194,27 @@ pub mod linux {
         };
         let said = tell.clone();
         let (presses, state_dir) = (controller.clone(), dir.to_path_buf());
-        // Read here, not after the slower question to the desktop: a person talks at once after the double press.
-        // Only what the key handler changes counts: listening can also have begun with a tap, which it does not know.
-        let handler = std::sync::Mutex::new((None, false, None));
-        let read_press = move || {
-            let now = crate::device_interface::KioskScreenFile::read_talk_state(&state_dir);
-            let mut before = handler.lock().unwrap_or_else(|error| error.into_inner());
-            let went_dark = now.1 && !before.1;
-            let power_stop = now.2.is_some() && now.2 != before.2;
-            if power_stop {
-                presses.stop_talk_from_power();
-            } else if now.0 != before.0 || went_dark {
-                presses.update_talk_press(now.0, went_dark);
-            }
-            *before = now;
-        };
+        // Seed initial N, E, and blanked from the file BEFORE attaching notify so pre-restart
+        // stops/presses never fire spuriously, then read once more right AFTER attaching notify
+        // so a press written in between is never lost (F2, cal1 1023255).
+        let (init_n, init_blanked, init_e) =
+            crate::device_interface::KioskScreenFile::read_talk_state(&state_dir);
+        presses.seed_kiosk_talk_state(init_n, init_e);
+        let last_blanked = std::sync::Mutex::new(init_blanked);
+        let read_press = std::sync::Arc::new(move || {
+            let (pressed_ms, blanked, stop_ms) =
+                crate::device_interface::KioskScreenFile::read_talk_state(&state_dir);
+            let went_dark = {
+                let mut prev = last_blanked
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let dark = blanked && !*prev;
+                *prev = blanked;
+                dark
+            };
+            presses.apply_kiosk_talk_state(pressed_ms, went_dark, stop_ms);
+        });
+        let read_on_event = std::sync::Arc::clone(&read_press);
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let relevant =
                 match event {
@@ -2100,7 +2230,7 @@ pub mod linux {
                     Err(_) => true,
                 };
             if relevant {
-                read_press();
+                read_on_event();
                 said.changed();
             }
         });
@@ -2109,6 +2239,7 @@ pub mod linux {
             Ok(watcher)
         });
         if let Ok(_watcher) = watching {
+            read_press();
             tell.changed();
             std::future::pending::<()>().await;
         }
@@ -2310,71 +2441,79 @@ mod row_1409_talk_stop_tests {
     async fn cancelling_pin_pad_keeps_conversation_open_while_stop_ends_hey_phone_turn() {
         let dir = TestTempDir::new("chariox-row1409-talk-stop");
         let lock = LockController::new(dir.path().join("lock.json"));
-        let mut presses = lock.subscribe_talk_press();
+        let mut signal = lock.subscribe_talk_signal();
         let mut pin_cancel = lock.subscribe_pin_wait_cancelled();
-        let mut talk_stop = lock.subscribe_talk_stop();
 
         // Start a talk turn, then enter WaitsForUnlock (PIN pad open).
         lock.run_command(LockCommand::Talk { on: true }, None, async { false })
             .await
             .unwrap();
-        assert!(presses.borrow_and_update().is_some());
+        let started_ms = signal
+            .borrow_and_update()
+            .pending_press(0)
+            .expect("tap starts talk");
         lock.set_talk(Some(LockTalk::new(LockTalkState::WaitsForUnlock)));
         let _ = *pin_cancel.borrow_and_update();
-        let _ = *talk_stop.borrow_and_update();
 
         // Closing the PIN pad (Talk { on: false } during WaitsForUnlock) cancels the held PIN wait
-        // WITHOUT tearing down talk_press or talk_stop, so the agent can speak its short refusal.
+        // WITHOUT advancing ended_up_to, so the agent can speak its short refusal.
         lock.run_command(LockCommand::Talk { on: false }, None, async { false })
             .await
             .unwrap();
         assert!(pin_cancel.has_changed().unwrap());
         assert!(
-            presses.borrow().is_some(),
-            "closing PIN pad must not abort the active conversation"
-        );
-        assert!(
-            !talk_stop.has_changed().unwrap(),
-            "closing PIN pad must not fire talk_stop"
+            !signal.borrow().ended_talk(started_ms),
+            "closing PIN pad must not advance ended_up_to"
         );
 
-        // Once back in normal listening (even with talk_press=None, as in "Hey phone"),
-        // Talk { on: false } fires talk_stop immediately.
+        // Once back in normal listening (even for "Hey phone" started via begin_unkeyed_talk_start_ms),
+        // Talk { on: false } advances ended_up_to >= wake_start_ms immediately.
         lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
-        lock.set_talk_press(None);
-        let _ = *talk_stop.borrow_and_update();
+        let wake_start_ms = lock.begin_unkeyed_talk_start_ms();
+        let _ = *signal.borrow_and_update();
         lock.run_command(LockCommand::Talk { on: false }, None, async { false })
             .await
             .unwrap();
+        let sig = *signal.borrow_and_update();
         assert!(
-            talk_stop.has_changed().unwrap(),
-            "stopping a Hey phone turn must fire talk_stop even when talk_press was None"
+            sig.ended_talk(wake_start_ms),
+            "stopping a Hey phone turn must advance ended_up_to >= S"
         );
+        assert_eq!(sig.end_source, TalkStopSource::Button);
     }
 
     #[tokio::test]
     async fn row_2557_talk_stop_event_distinguishes_button_power_and_dark_screen() {
         let dir = TestTempDir::new("chariox-row2557-talk-stop-source");
         let lock = LockController::new(dir.path().join("lock.json"));
-        let mut stop_event = lock.subscribe_talk_stop_event();
-        let _ = *stop_event.borrow_and_update();
+        let mut signal = lock.subscribe_talk_signal();
+        let _ = *signal.borrow_and_update();
 
         // 1. UI button tap -> Button
+        let s1 = lock.begin_unkeyed_talk_start_ms();
         lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
         lock.run_command(LockCommand::Talk { on: false }, None, async { false })
             .await
             .unwrap();
-        assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::Button);
+        let sig = *signal.borrow_and_update();
+        assert!(sig.ended_talk(s1));
+        assert_eq!(sig.end_source, TalkStopSource::Button);
 
-        // 2. Explicit power stop (even when talk_press is already None after button tap) -> Power
+        // 2. Explicit power stop -> Power
+        let s2 = lock.begin_unkeyed_talk_start_ms();
         lock.set_talk(Some(LockTalk::new(LockTalkState::Answering)));
         lock.stop_talk_from_power();
-        assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::Power);
+        let sig = *signal.borrow_and_update();
+        assert!(sig.ended_talk(s2));
+        assert_eq!(sig.end_source, TalkStopSource::Power);
 
         // 3. Screen goes dark during Hey phone / Answering -> DarkScreen
+        let s3 = lock.begin_unkeyed_talk_start_ms();
         lock.set_talk(Some(LockTalk::new(LockTalkState::Answering)));
-        lock.update_talk_press(None, true);
-        assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::DarkScreen);
+        lock.apply_kiosk_talk_state(None, true, None);
+        let sig = *signal.borrow_and_update();
+        assert!(sig.ended_talk(s3));
+        assert_eq!(sig.end_source, TalkStopSource::DarkScreen);
 
         // 4. KioskScreenFile wake-talk & talk_stop_ms roundtrip
         let runtime = TestTempDir::new("chariox-row2557-kiosk-state");
@@ -2403,8 +2542,7 @@ mod row_1409_talk_stop_tests {
     }
 
     #[tokio::test]
-    async fn row_2536_clearing_interrupted_press_allows_short_power_key_lock_after_grace_with_hey_phone_off(
-    ) {
+    async fn row_2536_taking_press_allows_short_power_key_lock_after_grace_with_hey_phone_off() {
         let dir = TestTempDir::new("chariox-row2536-power-key-after-talk");
         let lock = LockController::new(dir.path().join("lock.json"));
         assert!(
@@ -2412,23 +2550,17 @@ mod row_1409_talk_stop_tests {
             "test exercises the Hey phone disabled path"
         );
 
-        // Talk press starts, then an incoming ring interrupts Talk and clears show_talk(None).
+        // Talk press starts, is taken by listen_to_presses, then ends and clears show_talk(None).
         let pressed_ms = 42_000_u64;
-        lock.set_talk_press(Some(pressed_ms));
+        lock.apply_kiosk_talk_state(Some(pressed_ms), false, None);
+        let grace = std::time::Duration::from_millis(25);
+        assert!(
+            lock.talk_active_or_just_ended(grace),
+            "untaken press keeps talk_active_or_just_ended true"
+        );
+        lock.note_talk_press_taken(pressed_ms);
         lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
         lock.set_talk(None);
-
-        // Before clearing the interrupted press, talk_active_or_just_ended stays permanently true
-        // and blocks a short power press from locking even after the grace window.
-        let grace = std::time::Duration::from_millis(25);
-        assert!(lock.talk_active_or_just_ended(grace));
-
-        // Clearing the interrupted press (even with Hey phone off) starts the grace window
-        // without emitting a spurious talk_stop.
-        let mut talk_stop = lock.subscribe_talk_stop();
-        let _ = *talk_stop.borrow_and_update();
-        assert!(lock.clear_talk_press_if(pressed_ms));
-        assert!(!talk_stop.has_changed().unwrap());
 
         // Inside the grace window, short power press is still suppressed.
         let mut tracker = linux::PowerKeyTracker::default();
@@ -2464,17 +2596,43 @@ mod row_1409_talk_stop_tests {
         ));
     }
 
-    #[tokio::test]
-    async fn row_2536_clear_talk_press_if_does_not_clobber_newer_press() {
-        let dir = TestTempDir::new("chariox-row2536-clear-if");
+    #[test]
+    fn part2_talk_key_signal_handles_same_read_start_and_end_and_end1_plus_start2() {
+        let dir = TestTempDir::new("chariox-part2-talk-signal");
         let lock = LockController::new(dir.path().join("lock.json"));
-        let presses = lock.subscribe_talk_press();
-        lock.set_talk_press(Some(100));
-        lock.set_talk_press(Some(200));
-        assert!(!lock.clear_talk_press_if(100));
-        assert_eq!(*presses.borrow(), Some(200));
-        assert!(lock.clear_talk_press_if(200));
-        assert_eq!(*presses.borrow(), None);
+
+        // 1. Start and its own end in ONE reading (N <= E) -> NOT pending (mic must not open).
+        lock.apply_kiosk_talk_state(Some(5_000), false, Some(5_000));
+        let sig = lock.talk_signal();
+        assert_eq!(sig.pending_press(0), None, "N <= E must not open mic");
+        assert!(sig.ended_talk(5_000));
+
+        // 2. Talk 1 starts at N1=5100, then End 1 (E1=5200) + Start 2 (N2=5300) arrive in ONE reading!
+        lock.apply_kiosk_talk_state(Some(5_100), false, Some(5_000));
+        assert_eq!(lock.talk_signal().pending_press(0), Some(5_100));
+        lock.note_talk_press_taken(5_100);
+        lock.apply_kiosk_talk_state(Some(5_300), false, Some(5_200));
+        let sig = lock.talk_signal();
+        assert!(sig.ended_talk(5_100), "E1=5200 must end Talk 1 (S=5100)");
+        assert_eq!(
+            sig.pending_press(5_100),
+            Some(5_300),
+            "N2=5300 > E1=5200 must start Talk 2 in the same reading"
+        );
+        assert!(
+            !sig.ended_talk(5_300),
+            "E1=5200 must NOT end Talk 2 (S=5300)"
+        );
+
+        // 3. Seeded kernel restart with old E=9000 does not swallow first new press N=9100.
+        let lock2 = LockController::new(dir.path().join("lock2.json"));
+        lock2.seed_kiosk_talk_state(Some(8_000), Some(9_000));
+        assert_eq!(lock2.talk_signal().pending_press(0), None);
+        lock2.apply_kiosk_talk_state(Some(9_100), false, Some(9_000));
+        assert_eq!(
+            lock2.talk_signal().pending_press(lock2.taken_talk_press()),
+            Some(9_100)
+        );
     }
 
     #[tokio::test]

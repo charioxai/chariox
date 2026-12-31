@@ -4203,9 +4203,9 @@ async fn r3150_shape_f_preview_after_needs_retry_stays_bounded() {
 async fn r3150_cal1_p2a_piece1_good_tail_shown_then_fails_or_empty_twice_keeps_both() {
     #[derive(Clone, Copy)]
     enum TailFault {
-        FailTwice,
-        EmptyTwice,
-        ShorterTwice,
+        Fail,
+        Empty,
+        Shorter,
     }
 
     struct TwoPieceTailFaultStt {
@@ -4231,9 +4231,9 @@ async fn r3150_cal1_p2a_piece1_good_tail_shown_then_fails_or_empty_twice_keeps_b
                     Ok("call the plumber".to_owned())
                 } else {
                     match self.mode {
-                        TailFault::FailTwice => Err(crate::voice::refuse("stt_fail", "boom", true)),
-                        TailFault::EmptyTwice => Ok(String::new()),
-                        TailFault::ShorterTwice => Ok("call".to_owned()),
+                        TailFault::Fail => Err(crate::voice::refuse("stt_fail", "boom", true)),
+                        TailFault::Empty => Ok(String::new()),
+                        TailFault::Shorter => Ok("call".to_owned()),
                     }
                 }
             } else {
@@ -4257,9 +4257,9 @@ async fn r3150_cal1_p2a_piece1_good_tail_shown_then_fails_or_empty_twice_keeps_b
     ];
 
     for (label, mode) in [
-        ("fail_twice", TailFault::FailTwice),
-        ("empty_twice", TailFault::EmptyTwice),
-        ("shorter_twice", TailFault::ShorterTwice),
+        ("fail_twice", TailFault::Fail),
+        ("empty_twice", TailFault::Empty),
+        ("shorter_twice", TailFault::Shorter),
     ] {
         let last = listen_manual(
             finite_microphone(&parts, Duration::ZERO),
@@ -4292,7 +4292,7 @@ async fn r3150_cal1_p2a_piece1_good_tail_shown_then_fails_or_empty_twice_keeps_b
             Duration::ZERO,
         ),
         Arc::new(TwoPieceTailFaultStt {
-            mode: TailFault::FailTwice,
+            mode: TailFault::Fail,
             tail_calls: std::sync::atomic::AtomicUsize::new(0),
         }),
         None,
@@ -4441,4 +4441,392 @@ async fn r3150_cal1_1022743_p1_short_first_phrase_pause_cut_never_drops_shown_wo
         last.words, "one two three four five",
         "short first phrase cut at +120 ms after +240 ms preview must never lose shown words"
     );
+}
+
+/// F6 part A: when `owner_filter` drops a stranger segment from a piece whose unfiltered live
+/// preview was longer (`"stranger secret owner hello"`), `piece.shown` and `piece.min_words` MUST
+/// be cleared so `finish_manual_stop` returns ONLY the owner words (`"owner hello"`) and NEVER
+/// re-injects stranger words from `piece.shown`!
+#[tokio::test(start_paused = true)]
+async fn r3150_part2_f6_partial_stranger_filter_clears_shown_and_never_reinjects_stranger_words() {
+    struct PartialStrangerFilter;
+    impl CallerVoiceCheck for PartialStrangerFilter {
+        fn prepare(&self) {}
+        fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            let peak = speech
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b).unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            // Word 1 (higher amp) = stranger; Word 2 (lower amp) = owner.
+            let m = if peak >= level_for_word(2) as u16 + 50 {
+                VoiceMatch::AnotherVoice
+            } else {
+                VoiceMatch::Fits
+            };
+            Box::pin(async move { Ok(m) })
+        }
+    }
+
+    struct MixedVoiceStt;
+    impl CallTranscriber for MixedVoiceStt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn decodes_slowly(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            let words = decode_numbered_words(sound);
+            let has_stranger = words.iter().any(|w| w == "w005");
+            let has_owner = words.iter().any(|w| w == "w001");
+            let out = match (has_stranger, has_owner) {
+                (true, true) => "stranger secret owner hello".to_owned(),
+                (true, false) => "stranger secret".to_owned(),
+                (false, true) => "owner hello".to_owned(),
+                (false, false) => String::new(),
+            };
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(out)
+            })
+        }
+    }
+
+    // Preview runs over unfiltered [w005 (stranger, 700 ms >= MIN_CHECK_VOICED_FRAMES) + 700 ms gap
+    // (>= PAUSE_SPLIT_FRAMES) + w001 (owner, 700 ms)] -> stays in ONE tail piece (< KEPT at pause),
+    // shows 4 words on live preview, then `owner_filter` splits into 2 segments, drops w005, and
+    // keeps only w001 (2 words).
+    let parts = [
+        (ROOM, 200_u64),
+        (level_for_word(5), 700),
+        (ROOM, 700),
+        (level_for_word(1), 700),
+        (ROOM, 200),
+    ];
+    let last = listen_manual_with_owner_filter(
+        finite_microphone(&parts, Duration::ZERO),
+        Arc::new(MixedVoiceStt),
+        None,
+        Some(Arc::new(PartialStrangerFilter)),
+        |_| {},
+    )
+    .await;
+    assert_eq!(last.state, LockTalkState::Heard, "{last:?}");
+    assert_eq!(
+        last.words, "owner hello",
+        "filtered stranger words must NEVER be re-injected from piece.shown"
+    );
+}
+
+/// F6 part B: when `needs_no_breath_cut` splits at `cut_at < active_preview_end`, Piece 1 must
+/// NOT attach `active_preview` (which includes words after `cut_at`) as `piece.shown`, so boundary
+/// words are never duplicated across the cut.
+#[tokio::test(start_paused = true)]
+async fn r3150_part2_f6_no_breath_cut_never_duplicates_boundary_words() {
+    struct NoBreathStt {
+        piece1_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl CallTranscriber for NoBreathStt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn decodes_slowly(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            let words = decode_numbered_words(sound);
+            let has_w1 = words.iter().any(|w| w == "w001");
+            let has_w2 = words.iter().any(|w| w == "w002");
+            let out = match (has_w1, has_w2) {
+                (true, true) => "alpha beta gamma delta".to_owned(),
+                (true, false) => {
+                    let _ = self.piece1_calls.fetch_add(1, Ordering::SeqCst);
+                    // Committing Piece 1 returns its true words ("alpha beta") — shorter than
+                    // the 4-word preview that had spanned past `cut_at` into Piece 2!
+                    "alpha beta".to_owned()
+                }
+                (false, true) => "gamma delta".to_owned(),
+                (false, false) => String::new(),
+            };
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(out)
+            })
+        }
+    }
+
+    // Continuous speech > NO_BREATH (5 s) with a quiet dip at 4.3 s (inside quietest()'s last 1.2 s
+    // LOOK_BACK window) so the 5.0 s live preview covers [w001 + w002] ("alpha beta gamma delta")
+    // and then needs_no_breath_cut at 5.2 s picks cut_at ~= 4.4 s < active_preview_end (5.0 s)!
+    let parts = [
+        (ROOM, 200_u64),
+        (level_for_word(1), 4_100),
+        (1_200_i16, 200), // quietest dip inside LOOK_BACK (no 240 ms silence)
+        (level_for_word(2), 1_200),
+        (ROOM, 300),
+    ];
+    let last = listen_manual(
+        finite_microphone(&parts, Duration::ZERO),
+        Arc::new(NoBreathStt {
+            piece1_calls: std::sync::atomic::AtomicUsize::new(0),
+        }),
+        None,
+        |_| {},
+    )
+    .await;
+    assert_eq!(last.state, LockTalkState::Heard, "{last:?}");
+    assert_eq!(
+        last.words, "alpha beta gamma delta",
+        "no-breath cut must not duplicate boundary words from active_preview: {:?}",
+        last.words
+    );
+}
+
+/// cal1 1023255 Line 4: steady -18 dBFS noise starting mid-talk (at second 20) MUST end after
+/// ~2 minutes with `LongSilence` (keeping the words from t=1..5 s), AND modulated speech over
+/// that same -18 dBFS noise MUST still be detected, keep the talk open, and deliver every word!
+#[tokio::test(start_paused = true)]
+async fn r3150_part2_cal1_mid_talk_minus18db_steady_noise_ends_and_speech_over_it_is_sent() {
+    use tokio::io::AsyncWriteExt as _;
+
+    // Helper: 20 ms frame of flat steady tone at amplitude `amp` (amp=5800 -> ~-18 dBFS RMS).
+    fn steady_frame(amp: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(VAD_FRAME_BYTES);
+        for i in 0..(VAD_FRAME_BYTES / 2) {
+            let s = ((i as f32 * 0.25).sin() * amp) as i16;
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    // 1. Quiet startup + speech at t=0.4..2.4 s + quiet until t=20 s + steady -18 dBFS noise for
+    //    3 minutes -> MUST end cleanly via LongSilence (~2 min after steady noise stabilizes) and
+    //    deliver the speech from t=0.4..2.4 s!
+    let (mut w1, r1) = tokio::io::duplex(128 * 1024);
+    let writer1 = tokio::spawn(async move {
+        let quiet = steady_frame(40.0); // ~-58 dBFS
+        let speech = steady_frame(level_for_word(1) as f32);
+        let loud_noise = steady_frame(5_800.0); // ~-18 dBFS flat steady noise
+        for _ in 0..20 {
+            if w1.write_all(&quiet).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for _ in 0..100 {
+            if w1.write_all(&speech).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for _ in 0..880 {
+            if w1.write_all(&quiet).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // From t=20 s onward: 180 s of flat steady -18 dBFS noise.
+        for _ in 0..9_000 {
+            if w1.write_all(&loud_noise).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    struct OnlyWord1Stt;
+    impl CallTranscriber for OnlyWord1Stt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn decodes_slowly(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            let words = decode_numbered_words(sound);
+            let out = if words.iter().any(|w| w == "w001") {
+                "early words before fan".to_owned()
+            } else {
+                String::new()
+            };
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    let cap1 = tokio::time::timeout(
+        Duration::from_secs(160),
+        capture_manual_stop(r1, Arc::new(OnlyWord1Stt), None, None, None, |_| {}),
+    )
+    .await
+    .expect("steady -18 dBFS noise from second 20 must end after 2 minutes, not stay open forever");
+    writer1.abort();
+    assert_eq!(cap1.end_reason, ListenEndReason::LongSilence);
+    let res1 = finish_manual_stop(cap1, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    assert_eq!(res1.state, LockTalkState::Heard);
+    assert_eq!(res1.words, "early words before fan");
+
+    // 2. Quiet startup + steady -18 dBFS noise from t=20 s + modulated speech OVER that noise at
+    //    t=30 s and t=95 s -> must NOT end early, and BOTH spoken parts must be delivered!
+    let (mut w2, r2) = tokio::io::duplex(128 * 1024);
+    let writer2 = tokio::spawn(async move {
+        let quiet = steady_frame(40.0);
+        let loud_noise = steady_frame(5_800.0); // -18 dBFS
+        let loud_speech_hi = steady_frame(14_000.0); // speech peak over -18 dBFS noise
+        let loud_speech_lo = steady_frame(6_200.0);
+        // 20 s quiet
+        for _ in 0..1_000 {
+            if w2.write_all(&quiet).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // 10 s steady -18 dBFS noise (reaches MID_TALK_STEADY_FRAMES = 350 = 7 s)
+        for _ in 0..500 {
+            if w2.write_all(&loud_noise).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // t=30..32 s: modulated speech over -18 dBFS noise
+        for f in 0..100 {
+            let frame = if f % 4 < 2 {
+                &loud_speech_hi
+            } else {
+                &loud_speech_lo
+            };
+            if w2.write_all(frame).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // 60 s steady -18 dBFS noise
+        for _ in 0..3_000 {
+            if w2.write_all(&loud_noise).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // t=92..94 s: second modulated speech over -18 dBFS noise, then Power stop (EOF)
+        for f in 0..100 {
+            let frame = if f % 4 < 2 {
+                &loud_speech_hi
+            } else {
+                &loud_speech_lo
+            };
+            if w2.write_all(frame).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(w2);
+    });
+
+    struct LoudSpeechStt;
+    impl CallTranscriber for LoudSpeechStt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn decodes_slowly(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            let peak = sound
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b).unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            let out = if peak >= 11_000 {
+                "spoken over loud fan".to_owned()
+            } else {
+                String::new()
+            };
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    let cap2 = capture_manual_stop(r2, Arc::new(LoudSpeechStt), None, None, None, |_| {}).await;
+    let _ = writer2.await;
+    assert_ne!(
+        cap2.end_reason,
+        ListenEndReason::LongSilence,
+        "speech over -18 dBFS noise must keep the talk open until Power stop"
+    );
+    let res2 = finish_manual_stop(cap2, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    assert_eq!(res2.state, LockTalkState::Heard, "{res2:?}");
+    assert!(
+        res2.words.contains("spoken over loud fan"),
+        "speech over -18 dBFS noise must be delivered, got {:?}",
+        res2.words
+    );
+}
+
+/// voiceid 1023161 & F5: `capture_auto_end` reports `ListenEndReason::Limit` when the 30 s cap
+/// fires (so `"Hey phone"` drops silently), while an early Power/Stop/NewPress close reports
+/// `ListenEndReason::Power` and `finish_auto_end` delivers the spoken words!
+#[tokio::test(start_paused = true)]
+async fn r3150_part2_auto_end_distinguishes_30s_limit_from_power_stop() {
+    use tokio::io::AsyncWriteExt as _;
+
+    struct SimpleAutoStt;
+    impl CallTranscriber for SimpleAutoStt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn decodes_slowly(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, _sound: &'a [u8]) -> CallFuture<'a, String> {
+            Box::pin(async { Ok("check my mail".to_owned()) })
+        }
+    }
+
+    // 1. 35 s continuous speech without pause -> hits 30 s LONGEST Limit.
+    let (mut w_lim, r_lim) = tokio::io::duplex(64 * 1024);
+    let w_task = tokio::spawn(async move {
+        let mut frame = Vec::with_capacity(VAD_FRAME_BYTES);
+        for i in 0..(VAD_FRAME_BYTES / 2) {
+            let s = ((i as f32 * 0.25).sin() * 6_000.0) as i16;
+            frame.extend_from_slice(&s.to_le_bytes());
+        }
+        for _ in 0..1_800 {
+            if w_lim.write_all(&frame).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let cap_lim = capture_auto_end(
+        r_lim,
+        Arc::new(SimpleAutoStt),
+        None,
+        None,
+        None,
+        None,
+        |_| {},
+    )
+    .await;
+    w_task.abort();
+    assert_eq!(cap_lim.end_reason(), ListenEndReason::Limit);
+
+    // 2. 1.2 s speech closed by external Power stop -> end_reason is Power and finish_auto_end hears words.
+    let ext = Arc::new(Mutex::new(Some(ListenEndReason::Power)));
+    let cap_pow = capture_auto_end(
+        finite_microphone(&[(ROOM, 200), (6_000, 1_200)], Duration::ZERO),
+        Arc::new(SimpleAutoStt),
+        None,
+        None,
+        None,
+        Some(ext),
+        |_| {},
+    )
+    .await;
+    assert_eq!(cap_pow.end_reason(), ListenEndReason::Power);
+    let res = finish_auto_end(cap_pow, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    assert_eq!(res.state, LockTalkState::Heard);
+    assert_eq!(res.words, "check my mail");
 }

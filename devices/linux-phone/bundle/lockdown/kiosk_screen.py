@@ -518,6 +518,7 @@ class ScreenController:
         self._power_down_at = None
         self._power_down_screen_off = None
         self._short_press_ended_at = None
+        self._talk_stopped_at = None
         self._blanked_by_lock_at = None
         self._idle_deadline = None
         self._cover_release_deadline = None
@@ -612,7 +613,8 @@ class ScreenController:
             self._talk_ack_deadline = None
             self._cancel_talk_ack()
 
-    def _end_talk(self):
+    def _end_talk(self, *, write_stop=False):
+        was_active = self.talking or self.kernel_talk_active or self.page_listens
         self._cancel_talk_ack_timer()
         self._talk_acked = False
         self._talk_started_unlocked = False
@@ -621,10 +623,12 @@ class ScreenController:
         if self.talking:
             self.talking = False
             self._talk(False)
+        if write_stop and was_active:
+            self._stop_talk()
 
     def _request_blank(self, now):
         self._cancel_unlocked_blank_timer()
-        self._end_talk()
+        self._end_talk(write_stop=True)
         self._disarm_idle()
         self._cancel_release()
         self.screen_off = True
@@ -739,7 +743,7 @@ class ScreenController:
         self.page_lock, self.page_call = report or (False, False)
         self._page_lock_is_old = self._page_lock_is_old and self.page_lock
         if self.page_call:
-            self._end_talk()
+            self._end_talk(write_stop=True)
         if not self.locked:
             return None
         if self.page_lock and not self._page_lock_is_old:
@@ -807,7 +811,7 @@ class ScreenController:
     def on_kernel_talk_ended(self, now):
         """The kernel says the talk is over (finished, Close/Stop tapped, or kernel gone/restarted)."""
         self.page_listens = False
-        self._end_talk()
+        self._end_talk(write_stop=False)
         if self.locked and not self.screen_off:
             self._arm_idle(now)
 
@@ -822,7 +826,7 @@ class ScreenController:
         self._talk_ack_deadline = None
         if not self.talking or self._talk_acked or self.kernel_talk_active:
             return None
-        self._end_talk()
+        self._end_talk(write_stop=True)
         if self.locked and not self.screen_off:
             self._arm_idle(now)
         return "talk_ack_timeout"
@@ -844,7 +848,7 @@ class ScreenController:
         if self.locked and not prev_locked:
             self._cancel_unlocked_blank_timer()
             if self._talk_started_unlocked:
-                self._end_talk()
+                self._end_talk(write_stop=True)
             self._lock_pending = False
             if self._locked_at is None:
                 self._locked_at = now
@@ -896,7 +900,17 @@ class ScreenController:
     def on_power_key(self, value, now, *, event_at=None):
         at = now if event_at is None else event_at
         if value == 1:
+            stopped_at, self._talk_stopped_at = self._talk_stopped_at, None
             first_ended_at, self._short_press_ended_at = self._short_press_ended_at, None
+            if (
+                stopped_at is not None
+                and 0.0 <= (at - stopped_at) <= TALK_SECOND_PRESS_SECS
+            ):
+                # Row 3218 (F1): two quick presses on Power that end a talk are used up and start
+                # nothing (nor blank/lock). A fresh double press afterwards starts Talk as always.
+                self._power_down_at = None
+                self._power_down_screen_off = None
+                return "stop_talk_second_press"
             if (
                 first_ended_at is not None
                 and 0.0 <= (at - first_ended_at) <= TALK_SECOND_PRESS_SECS
@@ -937,11 +951,11 @@ class ScreenController:
                 return "talk_debounced"
             if self._talk_started_unlocked:
                 self._cancel_unlocked_blank_timer()
-            self._stop_talk()
-            self._end_talk()
-            # Remember this release so a second press within TALK_SECOND_PRESS_SECS
-            # restarts Talk cleanly instead of falling through as a lone blanking press.
-            self._short_press_ended_at = at
+            self._end_talk(write_stop=True)
+            # Row 3218 (F1): absorb a follow-up press within TALK_SECOND_PRESS_SECS so double-
+            # pressing Power to end Talk 1 never starts Talk 2 or blanks the screen.
+            self._short_press_ended_at = None
+            self._talk_stopped_at = at
             return "stop_talk"
         self._short_press_ended_at = at
         if not started_off:
@@ -999,6 +1013,7 @@ class ScreenController:
     def _start_talk(self, now, *, started_at=None):
         """The second press: the phone listens, with the screen lit. Unlocked phones stay unlocked."""
         self._cancel_unlocked_blank_timer()
+        self._talk_stopped_at = None
         self.talking = True
         self._talk_acked = False
         self._talk_started_unlocked = not self.locked
@@ -1064,7 +1079,7 @@ class ScreenController:
         self.call_active = call_active
         if ringing_in:
             self._cancel_unlocked_blank_timer()
-            self._end_talk()
+            self._end_talk(write_stop=True)
             self._disarm_idle()
             if self.screen_off:
                 self._wake(now, absorb_touch=False)
@@ -1250,6 +1265,7 @@ class ScreenGuard:
             stop_talk=self._stop_talk,
         )
         self.use = ScreenUse(self._write_state)
+        self._init_talk_clock()
         self._write_state()
         locked, pin_configured = parse_lock_state_file(self.lock_state_path)
         self.controller.set_initial_lock(locked, pin_configured, time.monotonic())
@@ -1302,20 +1318,43 @@ class ScreenGuard:
             talk_stop_ms=self._talk_stop_ms,
         )
 
+    def _init_talk_clock(self):
+        """On kiosk startup/restart, advance talk_stop_ms to boot-clock now so any talk kiosk no
+        longer knows stops cleanly, while keeping N and E strictly monotonic across restarts."""
+        now_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+        prev_n = 0
+        prev_e = 0
+        try:
+            data = json.loads(self.screen_state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if isinstance(data.get("talk_pressed_ms"), int):
+                    prev_n = data["talk_pressed_ms"]
+                if isinstance(data.get("talk_stop_ms"), int):
+                    prev_e = data["talk_stop_ms"]
+        except (OSError, ValueError):
+            pass
+        self._talk_stop_ms = max(now_ms, prev_n, prev_e + 1 if prev_e > 0 else 0)
+        self._last_talk_pressed_ms = max(prev_n, self._talk_stop_ms)
+        self._talk_pressed_ms = prev_n if prev_n > 0 else None
+
     def _talk(self, on):
-        if on:
-            now_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
-            self._talk_pressed_ms = max(now_ms, self._last_talk_pressed_ms + 1)
-            self._last_talk_pressed_ms = self._talk_pressed_ms
-        else:
-            self._talk_pressed_ms = None
+        if not on:
+            # talk_pressed_ms is monotonic ("newest key talk") and is never cleared back to null.
+            return
+        now_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+        floor_ms = max(self._last_talk_pressed_ms, self._talk_stop_ms or 0)
+        self._talk_pressed_ms = max(now_ms, floor_ms + 1)
+        self._last_talk_pressed_ms = self._talk_pressed_ms
         self._write_state()
 
     def _stop_talk(self):
         now_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
-        if self._talk_stop_ms is not None and now_ms <= self._talk_stop_ms:
-            now_ms = self._talk_stop_ms + 1
-        self._talk_stop_ms = now_ms
+        prev_stop = self._talk_stop_ms
+        floor_ms = max(
+            prev_stop + 1 if prev_stop is not None else 0,
+            self._talk_pressed_ms or 0,
+        )
+        self._talk_stop_ms = max(now_ms, floor_ms)
         self._write_state()
 
     def _wake_talk_path(self):
@@ -1426,14 +1465,27 @@ class ScreenGuard:
                 return
             restarted = prev_pid is not None and prev_pid != pid
         if active:
-            if file_press_ms is None or self._talk_pressed_ms is None or file_press_ms == self._talk_pressed_ms:
-                self.controller.on_kernel_talk_state(True, time.monotonic())
+            if (
+                isinstance(file_press_ms, int)
+                and self._talk_pressed_ms is not None
+                and file_press_ms < self._talk_pressed_ms
+            ):
+                return
+            if (
+                isinstance(file_press_ms, int)
+                and file_press_ms <= now_boot_ms + 5_000
+                and file_press_ms > self._last_talk_pressed_ms
+            ):
+                self._last_talk_pressed_ms = file_press_ms
+            self.controller.on_kernel_talk_state(True, time.monotonic())
             return
-        # Authoritative inactive/ended from the kernel: ignore only stale ends that predate a newer press.
+        # Authoritative inactive/ended from the kernel: ignore only stale ends whose S < newest N
+        # (F9), so "Hey phone" endings (S > older N) are always heard while stale ends never cancel
+        # a newer double press.
         if (
             isinstance(file_press_ms, int)
             and self._talk_pressed_ms is not None
-            and file_press_ms != self._talk_pressed_ms
+            and file_press_ms < self._talk_pressed_ms
         ):
             return
         if (

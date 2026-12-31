@@ -278,7 +278,11 @@ impl Phone<'_> {
         let mut cancel = device.subscribe_pin_wait_cancelled();
         cancel.borrow_and_update();
         let mut lock = device.subscribe_lock_changes();
+        let may_speak = || self.locked || !device.is_locked();
         loop {
+            if !may_speak() {
+                return Ok(answer);
+            }
             let read = Operation::Read {
                 root: root.clone(),
                 after,
@@ -288,6 +292,9 @@ impl Phone<'_> {
                 return Err(Offline);
             };
             for (seq, text) in page.pieces {
+                if !may_speak() {
+                    return Ok(answer);
+                }
                 if seq <= after {
                     continue;
                 }
