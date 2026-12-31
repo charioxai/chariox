@@ -6531,6 +6531,74 @@ test('row 1374: passive mirror leave/blur does not hijack pendingActive after fo
   }
 }));
 
+test('Row 3123: scroll/wheel on opener after popup takes front never pulls Chrome back, while scrolling an unrelated background tab still claims front', () => using(async ({ host, connection, sent, pages }) => {
+  await host.request({ op: 'start' });
+  let activeNative = null;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Target.activateTarget' && params?.targetId) activeNative = params.targetId;
+    return await origSend(method, params, session);
+  };
+  host.tabGroups = {
+    personSelection: async () => {},
+    active: async () => activeNative,
+    close() {},
+  };
+  const opener = await host.request({ op: 'open', url: 'https://example.com/src' });
+  const other = await host.request({ op: 'open', url: 'https://example.com/other-pdf' });
+  const openerTab = host.tabs.get(opener.tab_id);
+  const otherTab = host.tabs.get(other.tab_id);
+  activeNative = openerTab.target_id;
+  await host.request({ op: 'show_tab', tab_id: opener.tab_id, generation: opener.generation });
+  assert.equal(host.activeTarget, openerTab.target_id);
+
+  // Page click in opener creates a new popup target (e.g. PDF/video) that Chrome activates before the viewer switches.
+  const popupTarget = 'target-popup-pdf';
+  pages.set(popupTarget, { targetId: popupTarget, url: 'https://example.com/sample.pdf', title: 'sample.pdf', openerId: openerTab.target_id, documentId: 'doc-popup' });
+  activeNative = popupTarget;
+  await host.reconcile();
+  assert.equal(host.activeTarget, popupTarget, 'reconcile adopts newly opened popup target as activeTarget');
+
+  // 1. Scroll/wheel/move continuing on the superseded opener must NOT pull Chrome back from the new popup.
+  host.mirror.resolveInput = async () => ({ perform: (_send, mark) => { mark?.(); return {}; } });
+  const openerInputs = [
+    ['mirror scroll_to', { kind: 'mirror', action: { kind: 'scroll_to', node_id: null, x: 0, y: 120 } }],
+    ['mirror scroll', { kind: 'mirror', action: { kind: 'scroll', node_id: 'n1', delta_x: 0, delta_y: 80 } }],
+    ['mirror move', { kind: 'mirror', action: { kind: 'move', node_id: 'n1', x: 10, y: 10 } }],
+    ['coordinate scroll', { kind: 'scroll', x: 100, y: 100, delta_x: 0, delta_y: 80 }],
+    ['coordinate move', { kind: 'move', x: 100, y: 100 }],
+  ];
+  for (const [label, input] of openerInputs) {
+    const before = sent.length;
+    await host.request({
+      op: 'input',
+      tab_id: opener.tab_id,
+      generation: opener.generation,
+      document_id: openerTab.document_id,
+      input,
+    });
+    assert.equal(host.pendingActive, null, `${label} on superseded opener must not set pendingActive`);
+    await host.reconcile();
+    const pulled = sent.slice(before).filter(c => c.method === 'Target.activateTarget').map(c => c.params?.targetId);
+    assert.deepEqual(pulled, [], `${label} on superseded opener must not send Target.activateTarget`);
+    assert.equal(host.activeTarget, popupTarget, `${label} on superseded opener must keep popup active`);
+  }
+
+  // 2. Condition B: scrolling an UNRELATED background tab (e.g. 2nd viewer or agent-backgrounded PDF/video) MUST still bring it to front as on main.
+  const beforeOther = sent.length;
+  await host.request({
+    op: 'input',
+    tab_id: other.tab_id,
+    generation: other.generation,
+    document_id: otherTab.document_id,
+    input: { kind: 'scroll', x: 100, y: 100, delta_x: 0, delta_y: 80 },
+  });
+  await host.reconcile();
+  const pulledOther = sent.slice(beforeOther).filter(c => c.method === 'Target.activateTarget').map(c => c.params?.targetId);
+  assert.ok(pulledOther.includes(otherTab.target_id), 'scrolling an unrelated background tab still brings it to front in Chrome');
+  assert.equal(host.activeTarget, otherTab.target_id);
+}));
+
 test("row 1374: show_tab updates activeTarget and active_tab_id even when tabGroups extension is absent", () => using(async ({ host }) => {
   await host.request({ op: "start" });
   host.tabGroups = null;

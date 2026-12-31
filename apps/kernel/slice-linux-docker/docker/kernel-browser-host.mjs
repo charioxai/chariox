@@ -122,8 +122,17 @@ const LEAVING_PROBE_MS = 250;
 export const PERSON_IDLE_MS = 2000;
 // B3: a viewer's hover move or leave (no button) is the person's pointer, not the person acting in the Tab.
 const hoverMove = command => command.op === 'input' && command.input?.kind === 'mirror' && ['move', 'leave'].includes(command.input.action?.kind);
-// Passive DOM-mirror teardown/hover/selection signals must not hijack pendingActive after a foreground open or show_tab.
-const passiveMirrorInput = command => command.op === 'input' && command.input?.kind === 'mirror' && ['move', 'leave', 'blur', 'selection'].includes(command.input.action?.kind);
+// Passive DOM-mirror teardown/hover/selection and pointer move signals must not hijack pendingActive after a foreground open or show_tab.
+const passiveMirrorInput = command => command.op === 'input' && (
+  command.input?.kind === 'move'
+  || (command.input?.kind === 'mirror' && ['move', 'leave', 'blur', 'selection'].includes(command.input.action?.kind))
+);
+// Scroll/wheel inputs still claim foreground for a background tab (2nd viewer, agent tab, reconnect),
+// except on an opener tab whose newly opened popup currently owns Chrome's foreground.
+const isScrollInput = command => command.op === 'input' && (
+  command.input?.kind === 'scroll'
+  || (command.input?.kind === 'mirror' && ['scroll', 'scroll_to'].includes(command.input.action?.kind))
+);
 const SHOW_TAB_WAIT_MS = 1000;
 // The answer to a Show tab carries the state read if it finishes in time; a busy renderer of another Tab never holds it.
 const SHOW_TAB_OBSERVE_MS = 500;
@@ -384,6 +393,7 @@ export class KernelBrowserHost {
     this.lastCrashAtMs = null;
     this.pendingCrashExit = null;
     this.adoptedByInput = new WeakSet();
+    this.supersededByPopup = new Map();
     this.keepaliveTarget = null;
     this.replacingKeepalive = null;
     this.keepaliveReplacements = 0;
@@ -1998,6 +2008,18 @@ export class KernelBrowserHost {
     if (observation < this.observed) return this.tabState();
     const fallbackActive = previous && [...this.tabs.values()].some(tab => tab.target_id === previous) ? previous : null;
     this.activeTarget = restored?.target_id ?? nativeActive ?? fallbackActive;
+    const activeTab = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget) ?? null;
+    if (activeTab && !byTarget.has(activeTab.target_id) && activeTab.opened_by?.kind !== 'agent') {
+      const openerTabId = intent?.tab_id
+        ?? (typeof activeTab.opener_target_id === 'string' ? tabIdByTarget.get(activeTab.opener_target_id) : null)
+        ?? (previous ? tabIdByTarget.get(previous) : null);
+      if (openerTabId && openerTabId !== activeTab.tab_id) {
+        this.supersededByPopup.set(openerTabId, activeTab.target_id);
+      }
+    }
+    for (const [openerId, popupTarget] of [...this.supersededByPopup]) {
+      if (!this.tabs.has(openerId) || popupTarget !== this.activeTarget) this.supersededByPopup.delete(openerId);
+    }
     if (this.activeTarget !== previous) {
       await this.retireNativeForeground(this.activeTarget);
       this.holdWatchedBackground(previous);
@@ -2055,6 +2077,7 @@ export class KernelBrowserHost {
     // Only after an admitted foreground open succeeds, supersede stale pendingActive so open() can take the fast path.
     if (!background && tab && !this.restoring && this.pendingActive) {
       this.pendingActive = null;
+      this.supersededByPopup.delete(tab.tab_id);
     }
     const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);
     const committedDoc = frame?.frame?.loaderId ?? (tab && this.browser?.committedPageDocument?.(tab.target_id)?.document_id);
@@ -4032,6 +4055,7 @@ export class KernelBrowserHost {
       try { await (await this.browser.ensureConnection()).send("Target.activateTarget", { targetId: tab.target_id }); }
       catch (error) { throw /no target/i.test(error?.message) ? new UserDomainRefusal("stale_reference", "display_retired") : error; }
       this.pendingActive = null;
+      this.supersededByPopup.delete(tab.tab_id);
       // The answer names the Tab Chrome now shows: wait (bounded) until its own report agrees.
       // When the tabGroups extension is absent, Target.activateTarget already confirmed the activation.
       let confirmed = !this.tabGroups;
@@ -4072,6 +4096,7 @@ export class KernelBrowserHost {
           this.activeTarget = tab.target_id;
           this.observed = ++this.observations;
           this.pendingActive = null;
+          this.supersededByPopup.delete(tab.tab_id);
           this.holdWatchedBackground(previousTarget);
           await this.releaseBackground(tab.target_id).catch(() => {});
           void this.save().catch(() => {});
@@ -4196,6 +4221,12 @@ export class KernelBrowserHost {
         // MP-08/MP-10/MP-11: CDP can type into a background window. Its
         // admitted human selection supersedes older native restore intent.
         if (agentRequest || command._agent_input || command.focused_agent || passiveMirrorInput(command)) return;
+        if (isScrollInput(command)) {
+          if (this.supersededByPopup.get(tab.tab_id) === this.activeTarget) return;
+          if (this.pendingActive?.tab_id === tab.tab_id) return;
+        } else {
+          this.supersededByPopup.delete(tab.tab_id);
+        }
         // A newer observation that adopted a popup retired this intent for good.
         if (selection && (this.pendingActive === selection || this.adoptedByInput.has(selection))) return;
         const intent = this.pendingActive;

@@ -86,7 +86,7 @@ export class SurfacePlayback {
 }
 
 const LOST_TYPING_NOTICE_MS=12_000
-export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,suspended=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
+export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,suspended=false,frozen=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
   /** "top": the page hangs from the Chrome band above it instead of floating centred in a taller panel. */
   view: BrowserView; anchor?: "center"|"top"
   /** The shown, interactive Tab: it takes the person's input and sizes the shared browser window; a retained Tab follows when it becomes current. */
@@ -95,6 +95,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   covered?: boolean
   /** Row 2253: phone off-screen/locked/blanked suspension: release streams immediately while keeping the painted frame hidden for instant return. */
   suspended?: boolean
+  /** Row 3123: true while this surface holds a frozen visual cover over a newly opened loading tab (no scroll jumps or wheel glide). */
+  frozen?: boolean
   /** The layout around the page settled (Chrome's band painted or gave up). Sizing waits for it, the person's input does not:
    *  keys typed on the painted page while the band is still coming must reach the page (VF-R11). */
   layoutSettled?: boolean
@@ -354,6 +356,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       }
     }
   },[suspended,view.tab.document_id,view.tab.url])
+  useLayoutEffect(()=>{runtime.current?.setScrollFrozen(frozen)},[frozen])
   useLayoutEffect(()=>{if(!current||covered||suspended){setContextMenu(null);if(!current||suspended)deactivateSize.current?.()}},[current,covered,suspended])
   const wasInteractive=useRef(current&&!covered)
   // A selected cached page must own its keyboard before its first visible frame.
