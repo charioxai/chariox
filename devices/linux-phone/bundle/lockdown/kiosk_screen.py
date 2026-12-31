@@ -537,6 +537,14 @@ class ScreenController:
             return False
         return True
 
+    def _schedule_wake_touch_hold_timeout(self, now):
+        """Ensures the cover still releases after WAKE_TOUCH_MAX_HOLD_SECS if a touch-up is ever missed."""
+        self._cover_waiting_touch_lift = True
+        started = self._wake_touch_started_at
+        remaining = WAKE_TOUCH_MAX_HOLD_SECS if started is None else max(0.001, (started + WAKE_TOUCH_MAX_HOLD_SECS) - now)
+        self._cover_release_deadline = now + remaining
+        self._schedule_cover_release(remaining)
+
     @property
     def in_call(self):
         return self.ringing_in or self.call_active
@@ -713,8 +721,9 @@ class ScreenController:
         elif self.locked:
             self._lock_paint_confirmed = True
         if self._holding_wake_touch(now):
-            self._cover_waiting_touch_lift = True
+            self._schedule_wake_touch_hold_timeout(now)
             return "hold_wake_touch"
+        self._cover_waiting_touch_lift = False
         self._lock_pending = False
         self._hide_cover_now()
         self._arm_idle(now)
@@ -728,8 +737,9 @@ class ScreenController:
         if self.screen_off or not self.cover_visible:
             return "confirmed"
         if self._holding_wake_touch(now):
-            self._cover_waiting_touch_lift = True
+            self._schedule_wake_touch_hold_timeout(now)
             return "hold_wake_touch"
+        self._cover_waiting_touch_lift = False
         remaining = max(0.0, self._absorb_until - now)
         if remaining <= 1e-6:
             self._hide_cover_now()
@@ -1209,6 +1219,8 @@ class ScreenGuard:
         self._retry_attempts = 0
         self._proximity = None
         self._pocket_probe_pending = False
+        self._touch_contact_down = False
+        self._probe_touch_lifted = False
 
         self.controller = ScreenController(
             show_cover=self._show_cover,
@@ -1255,16 +1267,26 @@ class ScreenGuard:
 
     def _handle_touch(self, is_down):
         now = time.monotonic()
+        self._touch_contact_down = bool(is_down)
+        if not is_down and self._pocket_probe_pending:
+            self._probe_touch_lifted = True
+            return
         if is_down and self.controller.screen_off and self._proximity is not None:
             if self._pocket_probe_pending:
                 return
             self._pocket_probe_pending = True
+            self._probe_touch_lifted = False
 
             def after_probe(near):
+                lifted = self._probe_touch_lifted or not self._touch_contact_down
                 self._pocket_probe_pending = False
+                self._probe_touch_lifted = False
                 if near or not self.controller.screen_off:
                     return
-                self.controller.on_touch(True, time.monotonic())
+                wake_now = time.monotonic()
+                self.controller.on_touch(True, wake_now)
+                if lifted:
+                    self.controller.on_touch(False, wake_now)
 
             self._proximity.check_pocket_before_wake(after_probe)
             return

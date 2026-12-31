@@ -2041,5 +2041,67 @@ class KioskScreenTests(unittest.TestCase):
         self.assertTrue(ctrl.display_off)
         self.assertEqual(lit_states[-1], False)
 
+    def test_row3293_short_tap_lift_during_delayed_pocket_probe_releases_cover_normally(self):
+        # Touch down + touch up completes BEFORE the delayed proximity probe answers "far":
+        # wake touch must not stay stuck active, so the cover hides as soon as absorb/settle ends.
+        ctrl, _events, _scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((True, False), 0.0)
+        ctrl.on_lock_changed(True, False, 1.0)
+        self.assertTrue(ctrl.screen_off)
+
+        guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+        guard.controller = ctrl
+        guard._pocket_probe_pending = False
+        guard._touch_contact_down = False
+        guard._probe_touch_lifted = False
+        probe_cbs = []
+
+        class DelayedFarProximity:
+            def check_pocket_before_wake(self, cb):
+                probe_cbs.append(cb)
+
+        guard._proximity = DelayedFarProximity()
+
+        clock = [10.0]
+        orig_monotonic = ks.time.monotonic
+        try:
+            ks.time.monotonic = lambda: clock[0]
+            guard._handle_touch(True)
+            self.assertEqual(len(probe_cbs), 1)
+            clock[0] = 10.03
+            guard._handle_touch(False)
+            self.assertTrue(ctrl.screen_off)
+            clock[0] = 10.08
+            probe_cbs[0](False)
+        finally:
+            ks.time.monotonic = orig_monotonic
+
+        self.assertFalse(ctrl.screen_off)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertFalse(ctrl._wake_touch_active, "lift during pending probe must clear wake-touch hold")
+        self.assertEqual(ctrl.on_cover_release_timeout(10.08 + releases[-1][1]), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
+
+    def test_row3293_missed_touch_up_recovers_via_scheduled_max_hold_timer(self):
+        # Even if a touch-up event is dropped completely, the controller schedules a real timer
+        # for WAKE_TOUCH_MAX_HOLD_SECS and uncovers automatically with zero further input.
+        ctrl, _events, _scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((True, False), 0.0)
+        ctrl.on_lock_changed(True, False, 1.0)
+        self.assertEqual(ctrl.on_touch(True, 5.0), "wake")
+        self.assertTrue(ctrl.cover_visible)
+        # First release timer fires while finger is still down -> holds cover AND schedules max-hold timer.
+        t_first = 5.0 + releases[-1][1]
+        before_count = len(releases)
+        self.assertEqual(ctrl.on_cover_release_timeout(t_first), "hold_wake_touch")
+        self.assertTrue(ctrl.cover_visible)
+        self.assertGreater(len(releases), before_count, "must schedule a real max-hold release timer")
+        t_max = t_first + releases[-1][1]
+        self.assertAlmostEqual(t_max, 5.0 + ks.WAKE_TOUCH_MAX_HOLD_SECS, places=3)
+        # Max-hold timer fires with no touch-up ever arriving -> cover releases and idle arms.
+        self.assertEqual(ctrl.on_cover_release_timeout(t_max), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
+        self.assertFalse(ctrl._wake_touch_active)
+
 if __name__ == "__main__":
     unittest.main()
