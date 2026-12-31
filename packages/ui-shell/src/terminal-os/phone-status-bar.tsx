@@ -311,11 +311,11 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
           ) : mobile?.sim.state === "carrier_locked" ? (
             <span className="phone-sim-badge" data-sim-indicator="carrier_locked">SIM locked</span>
           ) : (
-            <Clock />
+            <Clock compact />
           )
         ) : (
           <>
-            <Clock calendar={calendar && { navigator, app: calendar, openCalendar: navigation => openApp(calendar, navigation) }} />
+            <Clock compact calendar={calendar && { navigator, app: calendar, openCalendar: navigation => openApp(calendar, navigation) }} />
             {mobile?.sim.state === "missing" ? (
               <span className="phone-sim-badge" data-sim-indicator="missing">No SIM</span>
             ) : mobile?.sim.state === "pin_required" ? (

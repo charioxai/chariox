@@ -6,7 +6,7 @@ import test from "node:test"
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import type { ComponentProps } from "react"
 import type { AppNavigationRequest } from "./app-deep-links.js"
-import { Clock } from "./calendar-clock.js"
+import { Clock, formatSystemBarClock } from "./calendar-clock.js"
 
 const calendar = {
   app: { key: "calendar", kernel: "studio" }, openCalendar: () => {}, navigator: { requestKernel: async () => ({}) },
@@ -71,4 +71,49 @@ test("Open Calendar sends a day navigation request for the chosen date", async (
   assert.equal(parsed2.getFullYear(), today.getFullYear())
   assert.equal(parsed2.getMonth(), today.getMonth())
   assert.equal(parsed2.getDate(), 1)
+})
+
+test("row 1447: desktop clock formats weekday, day, month and locale 12h/24h time, while compact mode stays HH:MM DD/MM", () => {
+  const sample = new Date(2026, 11, 31, 17, 5)
+  const us = formatSystemBarClock(sample, "en-US")
+  assert.match(us.date, /Thu.*Dec.*31|Thu.*31.*Dec/)
+  assert.match(us.time, /5:05\s*PM/i)
+  assert.equal(us.isoTime, "17:05")
+
+  const gb = formatSystemBarClock(sample, "en-GB")
+  assert.match(gb.date, /Thu.*31.*Dec/)
+  assert.equal(gb.time, "17:05")
+  assert.equal(gb.isoTime, "17:05")
+
+  const es = formatSystemBarClock(sample, "es-ES")
+  assert.match(es.date, /31/)
+  assert.equal(es.time, "17:05")
+
+  const { container } = render(<Clock compact />)
+  assert.match(container.textContent!, /^\d{2}:\d{2} \d{2}\/\d{2}$/)
+})
+
+test("row 1447: New entry in the clock popover opens Calendar with the chosen day pre-filled for creation", async () => {
+  const opened: (AppNavigationRequest | undefined)[] = []
+  const tracked = {
+    ...calendar,
+    openCalendar: (navigation?: AppNavigationRequest) => { opened.push(navigation) },
+  }
+  const today = new Date()
+  const nextMonth = new Date(today.getFullYear(), today.getMonth() + 1, 1)
+  render(<Clock calendar={tracked} locale="en-GB" />)
+  const clock = screen.getByRole("button", { name: /Calendar/ })
+  await act(async () => { fireEvent.pointerEnter(clock); await import("./calendar-popover.js"); await new Promise(resolve => setTimeout(resolve, 0)) })
+  fireEvent.click(clock)
+  const panel = screen.getByRole("dialog")
+  fireEvent.click(screen.getByRole("button", { name: "Next month" }))
+  fireEvent.click(within(panel).getByText("15"))
+  fireEvent.click(screen.getByRole("button", { name: "New entry" }))
+  assert.equal(opened.length, 1)
+  assert.equal(opened[0]?.route, "/calendar/new")
+  assert.equal(opened[0]?.params.create, "1")
+  const parsed = new Date(opened[0]!.params.startMs)
+  assert.equal(parsed.getFullYear(), nextMonth.getFullYear())
+  assert.equal(parsed.getMonth(), nextMonth.getMonth())
+  assert.equal(parsed.getDate(), 15)
 })

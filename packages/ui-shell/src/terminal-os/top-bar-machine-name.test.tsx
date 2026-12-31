@@ -279,9 +279,11 @@ test("row 3006: system bar clock stays one line at 1440/1066/768 (with Instrumen
       const bar = document.querySelector<HTMLElement>(".system-bar")!
       const barRect = bar.getBoundingClientRect()
       const clock = bar.querySelector<HTMLElement>(".status-time")!
+      const chip = bar.querySelector<HTMLElement>(".machine-chip")!
       const time = clock.querySelector<HTMLElement>("time")!
       const date = clock.querySelector<HTMLElement>("small")!
       const clockRect = clock.getBoundingClientRect()
+      const chipRect = chip.getBoundingClientRect()
       const timeRect = time.getBoundingClientRect()
       const dateRect = date.getBoundingClientRect()
       const visibleDividers = [...bar.querySelectorAll<HTMLElement>(".system-divider")].filter(el => {
@@ -304,20 +306,28 @@ test("row 3006: system bar clock stays one line at 1440/1066/768 (with Instrumen
         clockTop: clockRect.top,
         clockBottom: clockRect.bottom,
         clockHeight: clockRect.height,
+        clockRight: clockRect.right,
+        chipLeft: chipRect.left,
         timeTop: timeRect.top,
         timeBottom: timeRect.bottom,
+        timeLeft: timeRect.left,
         timeRight: timeRect.right,
         dateTop: dateRect.top,
         dateBottom: dateRect.bottom,
         dateLeft: dateRect.left,
+        dateRight: dateRect.right,
         visibleDividerCount: visibleDividers.length,
         betweenDesksAndPinCount: betweenDesksAndPin.length,
       }
     })
     assert.ok(measured.barOverflow <= 1, `system bar must not overflow at ${width}: ${JSON.stringify(measured)}`)
     assert.ok(
-      measured.dateLeft >= measured.timeRight - 1 && Math.abs(measured.timeTop - measured.dateTop) <= 4,
-      `clock time and date must sit on one line at ${width}: ${JSON.stringify(measured)}`,
+      measured.clockRight <= measured.chipLeft + 1,
+      `clock must sit left of the machine chip at ${width}: ${JSON.stringify(measured)}`,
+    )
+    assert.ok(
+      measured.timeLeft >= measured.dateRight - 1 && Math.abs(measured.timeTop - measured.dateTop) <= 4,
+      `clock date and time must sit on one line (date then time) at ${width}: ${JSON.stringify(measured)}`,
     )
     assert.ok(
       measured.clockTop > measured.barTop + 2 && measured.clockBottom < measured.barBottom - 2,

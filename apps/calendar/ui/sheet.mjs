@@ -249,7 +249,7 @@ export function eventSheet(invoke, refresh) {
     clearRepeatScope();
     dialog.querySelector('[role=alert]').textContent = '';
     options();
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
     dialog.scrollTop = 0;
     el('title').focus();
   }

@@ -556,7 +556,11 @@ test("the desktop clock follows the selected machine and clears the previous age
   }
   await select("k1")
   const button = ".system-bar .calendar-clock"
-  assert.match(shell.doc.querySelector(button)?.textContent ?? "", /^\d{2}:\d{2} \d{2}\/\d{2}$/)
+  const clockEl = shell.doc.querySelector(button)!
+  const chipEl = shell.doc.querySelector(".system-bar [data-machine-chip]")!
+  assert.ok(clockEl.compareDocumentPosition(chipEl) & Node.DOCUMENT_POSITION_FOLLOWING, "desktop clock sits left of the machine chip")
+  assert.match(clockEl.textContent ?? "", /\d{1,2}:\d{2}/)
+  assert.ok((clockEl.querySelector("small")?.textContent ?? "").length >= 4, "desktop clock shows locale weekday/day/month")
   await shell.click(button)
   await settle()
   const dialog = "[role=dialog][aria-label=Calendar]"

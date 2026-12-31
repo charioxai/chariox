@@ -1959,3 +1959,69 @@ test('row 1447: Month view fits 5 and 6 weeks without cutoff, switches to dots a
   assert.ok(dotMetrics.chipWidth <= 8 && dotMetrics.chipHeight <= 8, 'short window renders compact event dots');
   await small.context.close();
 });
+
+test('row 1447: /calendar/new navigation pre-fills the chosen day on both cold open and warm open', async (t) => {
+  const fixedNow = '2026-12-29T10:00:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  const uiDir = new URL('../ui/', import.meta.url);
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  t.after(() => browser.close());
+
+  const context = await browser.newContext({ timezoneId: 'UTC', locale: 'en-US', viewport: { width: 1060, height: 660 } });
+  const page = await context.newPage();
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(3000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  await page.exposeFunction('invoke', async (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/**', (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const file = pathname === '/' ? 'index.html' : pathname.slice(1);
+    const contentType = file.endsWith('.css')
+      ? 'text/css; charset=utf-8'
+      : file.endsWith('.mjs')
+        ? 'text/javascript; charset=utf-8'
+        : 'text/html; charset=utf-8';
+    return route.fulfill({ contentType, body: readFileSync(new URL(file, uiDir), 'utf8') });
+  });
+  // Cold open: buffered /calendar/new navigation fires as soon as onNavigate registers (before calendars load).
+  await page.addInitScript(() => {
+    let listener = null;
+    window.__dispatchNav = (nav) => listener?.(nav);
+    window.chariox = {
+      call: (...args) => window.invoke(...args),
+      onNavigate: (fn) => {
+        listener = fn;
+        fn({ route: '/calendar/new', params: { startMs: '2026-12-15T00:00:00', create: '1' } });
+      },
+    };
+  });
+  await page.goto('https://calendar.test/');
+  await page.locator('#editor[open]').waitFor();
+  assert.equal(await page.inputValue('#startDate'), '2026-12-15');
+  assert.equal(await page.inputValue('#endDate'), '2026-12-15');
+  assert.ok((await page.locator('#calendar option').count()) >= 1, 'writable calendar must be loaded on cold open');
+
+  // Warm open while #editor is STILL open: switches day cleanly to 2026-12-22 without InvalidStateError.
+  await page.evaluate(() => {
+    window.__dispatchNav({ route: '/calendar/new', params: { startMs: '2026-12-22T00:00:00', create: '1' } });
+  });
+  await page.waitForFunction(() => document.getElementById('startDate')?.value === '2026-12-22');
+  assert.equal(await page.inputValue('#endDate'), '2026-12-22');
+  await page.fill('#title', 'Booked from popover');
+  await page.click('#save');
+  await page.locator('#editor[open]').waitFor({ state: 'detached' });
+  await page.getByText('Booked from popover', { exact: false }).first().waitFor();
+  assert.deepEqual(errors, []);
+  await context.close();
+});

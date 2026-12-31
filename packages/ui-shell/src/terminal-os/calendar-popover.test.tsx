@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { type ComponentProps } from "react"
-import { CalendarPopover } from "./calendar-popover.js"
+import { CalendarPopover, firstDayOfWeekForLocale, weekdayHeadersForLocale } from "./calendar-popover.js"
 
 const now = new Date(2028, 1, 29, 13)
 const day = (date: number, hour = 0) => new Date(2028, 1, date, hour).getTime()
@@ -263,4 +263,99 @@ test("row 1447: clicking an Upcoming agenda row opens Calendar on that event's c
     opened.map(d => [d.getFullYear(), d.getMonth(), d.getDate()]),
     [[2028, 2, 1], [2028, 2, 3], [2028, 1, 29]],
   )
+})
+
+test("row 1447: first weekday follows the person's region and week numbers never duplicate", async () => {
+  assert.equal(firstDayOfWeekForLocale("en-US"), 0)
+  assert.equal(firstDayOfWeekForLocale("en-GB"), 1)
+  assert.equal(firstDayOfWeekForLocale("es-ES"), 1)
+  assert.equal(firstDayOfWeekForLocale("de-DE"), 1)
+  assert.equal(weekdayHeadersForLocale("en-US").labels[0]?.day, 0)
+  assert.equal(weekdayHeadersForLocale("en-GB").labels[0]?.day, 1)
+
+  const renderFor = async (locale: string) => {
+    cleanup()
+    render(<div className="terminal-os"><div className="shell">
+      <button>Clock</button>
+      <CalendarPopover now={now} locale={locale} loadEvents={async () => []} onDismiss={() => {}} openCalendar={() => {}} />
+    </div></div>)
+    await screen.findByText("No events")
+    return screen.getByRole("dialog")
+  }
+
+  // en-US: Sunday-first -> Feb 1, 2028 (Tuesday) starts in gridColumn 4 (col 1 = W5, col 2 = Sun, col 3 = Mon, col 4 = Tue).
+  const usPanel = await renderFor("en-US")
+  const usHeaders = [...usPanel.querySelectorAll(".calendar-weekday")].map(el => el.textContent)
+  assert.equal(usHeaders[0], "Sun")
+  assert.equal(usHeaders[6], "Sat")
+  const usFirst = within(usPanel).getAllByRole("button").find(btn => btn.textContent === "1")!
+  assert.equal(usFirst.style.gridColumn, "4")
+  const usWeeks = [...usPanel.querySelectorAll("[data-iso-week]")].map(el => el.getAttribute("data-iso-week"))
+  assert.deepEqual(usWeeks, ["5", "6", "7", "8", "9"])
+
+  // en-GB: Monday-first -> Feb 1, 2028 (Tuesday) starts in gridColumn 3 (col 1 = W5, col 2 = Mon, col 3 = Tue).
+  const gbPanel = await renderFor("en-GB")
+  const gbHeaders = [...gbPanel.querySelectorAll(".calendar-weekday")].map(el => el.textContent)
+  assert.equal(gbHeaders[0], "Mon")
+  assert.equal(gbHeaders[6], "Sun")
+  const gbFirst = within(gbPanel).getAllByRole("button").find(btn => btn.textContent === "1")!
+  assert.equal(gbFirst.style.gridColumn, "3")
+  const gbWeeks = [...gbPanel.querySelectorAll("[data-iso-week]")].map(el => el.getAttribute("data-iso-week"))
+  assert.deepEqual(gbWeeks, ["5", "6", "7", "8", "9"])
+})
+
+test("row 1447: wheel steps through months, pressing 't' or the month heading jumps to today, and New entry passes the chosen day", async () => {
+  const actions: string[] = []
+  const created: Date[] = []
+  render(<div className="terminal-os"><div className="shell">
+    <button>Clock</button>
+    <CalendarPopover
+      now={now}
+      locale="en-GB"
+      loadEvents={async () => []}
+      onDismiss={() => actions.push("dismiss")}
+      openCalendar={() => actions.push("open")}
+      createEvent={picked => { actions.push("create"); created.push(picked) }}
+    />
+  </div></div>)
+  await screen.findByText("No events")
+  const panel = screen.getByRole("dialog")
+  const grid = within(panel).getByRole("grid")
+
+  // Today circle markup is present.
+  const todayBtn = panel.querySelector<HTMLButtonElement>('[aria-current="date"]')!
+  assert.ok(todayBtn.querySelector(".calendar-day-num"), "today wraps its digit in .calendar-day-num for the circle")
+
+  // Mouse wheel down advances a month; immediate rapid burst in same direction stays on March; wheel up returns to February.
+  fireEvent.wheel(grid, { deltaY: 120 })
+  assert.ok(panel.textContent!.includes("March 2028"))
+  fireEvent.wheel(grid, { deltaY: 120 })
+  assert.ok(panel.textContent!.includes("March 2028"), "same-direction burst within cooldown steps once")
+  fireEvent.wheel(grid, { deltaY: -120 })
+  assert.ok(panel.textContent!.includes("February 2028"))
+
+  // Clicking the month heading button jumps back to today from another month.
+  fireEvent.click(screen.getByRole("button", { name: "Next month" }))
+  assert.ok(panel.textContent!.includes("March 2028"))
+  const headingBtn = panel.querySelector<HTMLButtonElement>(".calendar-heading-button")!
+  fireEvent.click(headingBtn)
+  assert.ok(panel.textContent!.includes("February 2028"))
+  assert.equal(panel.querySelector('[aria-pressed="true"]')?.textContent, "29")
+
+  // Pressing 't' even while focused on Next month (outside the grid) jumps back to today and focuses today's day button.
+  const nextBtn = screen.getByRole("button", { name: "Next month" })
+  fireEvent.click(nextBtn)
+  assert.ok(panel.textContent!.includes("March 2028"))
+  nextBtn.focus()
+  fireEvent.keyDown(nextBtn, { key: "t" })
+  assert.ok(panel.textContent!.includes("February 2028"))
+  assert.equal(panel.querySelector('[aria-pressed="true"]')?.textContent, "29")
+  assert.equal(document.activeElement, panel.querySelector('[aria-pressed="true"]'))
+
+  // Choosing a day and clicking New entry dismisses and passes the chosen day to createEvent.
+  fireEvent.click(within(panel).getByText("14"))
+  fireEvent.click(screen.getByRole("button", { name: "New entry" }))
+  assert.deepEqual(actions, ["dismiss", "create"])
+  assert.equal(created.length, 1)
+  assert.deepEqual([created[0]!.getFullYear(), created[0]!.getMonth(), created[0]!.getDate()], [2028, 1, 14])
 })

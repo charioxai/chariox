@@ -681,12 +681,33 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label),
 }
 .terminal-os .topbar-pin .icon { transition: transform var(--motion-140) ease; }
 .terminal-os .topbar-pin.pinned .icon { transform: rotate(90deg); }
-.terminal-os .system-bar .calendar-clock { display: inline-flex; align-items: center; flex: 0 1 auto; min-width: min-content; max-width: max-content; overflow: hidden; border: 0; background: transparent; padding: 0; color: inherit; font: inherit; cursor: var(--cursor-pointer); border-radius: var(--density-radius); }
+.terminal-os .system-bar > :is(.calendar-clock, .status-time) { flex: 0 1e5 auto; }
+.terminal-os .system-bar .calendar-clock { display: inline-flex; align-items: center; min-width: min-content; max-width: max-content; overflow: hidden; border: 0; background: transparent; padding: 0; color: inherit; font: inherit; cursor: var(--cursor-pointer); border-radius: var(--density-radius); }
 .terminal-os .system-bar .calendar-clock:is(:hover, [aria-expanded=true]) { background: var(--surface-hover); }
-.terminal-os .system-bar .status-time { display: inline-flex; flex-wrap: wrap; align-items: center; align-content: flex-start; justify-content: flex-end; column-gap: calc(4 * var(--px)); row-gap: 0; height: 1.4em; line-height: 1.4; overflow: hidden; flex: 0 1 auto; min-width: min-content; padding: 0 calc(4 * var(--px)); font-variant-numeric: tabular-nums; }
-.terminal-os .system-bar .status-time > :is(time, small) { display: inline-flex; align-items: center; height: 100%; flex: 0 0 auto; white-space: nowrap; }
-.terminal-os .system-accounts { display: flex; align-items: center; gap: var(--size-2); margin-left: auto; flex: 0 1e5 auto; min-width: min-content; }
-.terminal-os .system-accounts > :not(.calendar-clock, .status-time) { flex: 0 0 auto; }
+.terminal-os .system-bar .status-time { display: inline-flex; flex-flow: row-reverse wrap; align-items: center; align-content: flex-start; justify-content: flex-end; column-gap: calc(6 * var(--px)); row-gap: 0; height: 1.4em; line-height: 1.4; overflow: hidden; min-width: min-content; padding: 0 calc(6 * var(--px)); font-variant-numeric: tabular-nums; }
+.terminal-os .system-bar .status-time > time { display: inline-flex; align-items: center; height: 100%; flex: 0 0 auto; white-space: nowrap; }
+.terminal-os .system-bar .status-time > small { display: inline-flex; align-items: center; height: 100%; flex: 0 0 auto; min-width: 0; font-size: inherit; color: color-mix(in srgb, var(--ink) 78%, var(--muted)); white-space: nowrap; }
+.terminal-os .calendar-popover .calendar-popover-header { justify-content: space-between; }
+.terminal-os .calendar-popover .calendar-heading-button { display: inline-flex; align-items: center; border: 0; border-radius: var(--density-radius); background: transparent; padding: calc(var(--px) * 2) calc(var(--px) * 6); margin-inline-start: calc(var(--px) * -6); color: var(--ink); font: inherit; cursor: var(--cursor-pointer); text-align: left; }
+.terminal-os .calendar-popover .calendar-heading-button:hover { background: var(--surface-hover); }
+.terminal-os .calendar-popover .calendar-grid { display: grid; grid-template-columns: auto repeat(7, minmax(0, 1fr)); align-items: center; text-align: center; row-gap: calc(var(--px) * 2); }
+.terminal-os .calendar-popover .calendar-weekday { padding-bottom: calc(var(--px) * 3); color: var(--muted); font-size: 0.78em; font-weight: 500; }
+.terminal-os .calendar-popover .calendar-week-num { grid-column: 1; align-self: center; padding-inline-end: calc(var(--px) * 6); color: var(--muted); opacity: 0.68; font-size: 0.75em; font-variant-numeric: tabular-nums; user-select: none; }
+.terminal-os .calendar-popover .calendar-day-cell { position: relative; display: flex; flex-direction: column; justify-content: flex-start; align-items: center; gap: 0; width: 100%; min-width: 0; min-height: calc(var(--px) * 32); padding: calc(var(--px) * 3) calc(var(--px) * 2) calc(var(--px) * 7); border: 0; border-radius: var(--density-radius); background: transparent; color: color-mix(in srgb, var(--ink) 88%, var(--muted)); font: inherit; font-variant-numeric: tabular-nums; cursor: var(--cursor-pointer); }
+.terminal-os .calendar-popover .calendar-day-cell:hover { background: var(--surface-hover); color: var(--ink); }
+.terminal-os .calendar-popover .calendar-day-cell.active:not([aria-current="date"]) { background: var(--surface-selected); color: var(--ink); font-weight: 600; }
+.terminal-os .calendar-popover .calendar-day-num { display: inline-grid; place-items: center; width: calc(var(--px) * 24); height: calc(var(--px) * 24); border-radius: 50%; line-height: 1; }
+.terminal-os .calendar-popover .calendar-day-cell[aria-current="date"] .calendar-day-num { box-shadow: inset 0 0 0 calc(var(--px) * 1.5) var(--accent); color: var(--ink); font-weight: 600; }
+.terminal-os .calendar-popover .calendar-day-cell[aria-current="date"][aria-pressed="true"] { background: transparent; }
+.terminal-os .calendar-popover .calendar-day-cell[aria-current="date"][aria-pressed="true"]:hover { background: var(--surface-hover); }
+.terminal-os .calendar-popover .calendar-day-cell[aria-current="date"][aria-pressed="true"] .calendar-day-num { background: var(--action-fill); color: var(--action-label); box-shadow: none; font-weight: 600; }
+.terminal-os .calendar-popover .calendar-day-dot { position: absolute; bottom: calc(var(--px) * 2); width: calc(var(--px) * 4); height: calc(var(--px) * 4); border-radius: 50%; background: var(--accent); }
+.terminal-os .calendar-popover .calendar-popover-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--density-gap); padding-top: var(--density-pad-block); margin-top: var(--density-pad-block); border-top: var(--rule); }
+.terminal-os .calendar-popover .calendar-popover-actions .nav-row { justify-content: center; gap: var(--size-5); padding-inline: var(--size-6); white-space: nowrap; }
+.terminal-os .calendar-popover .calendar-popover-actions .calendar-new-entry { background: var(--action-fill); color: var(--action-label); font-weight: 500; }
+.terminal-os .calendar-popover .calendar-popover-actions .calendar-new-entry:hover { background: color-mix(in srgb, var(--action-fill) 90%, var(--action-label)); color: var(--action-label); }
+.terminal-os .system-accounts { display: flex; align-items: center; gap: var(--size-2); margin-left: auto; flex: 0 0 auto; min-width: min-content; }
+.terminal-os .system-accounts > * { flex: 0 0 auto; }
 .terminal-os .provider-divider { flex: 0 0 var(--size-1); }
 .terminal-os .system-divider { flex: 0 0 var(--size-1); width: var(--size-1); height: var(--size-16); margin: 0 var(--size-3); background: var(--line); }
 .terminal-os .agent-config-details { position: static; display: block; flex: 0 0 auto; }

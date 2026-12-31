@@ -26,7 +26,8 @@ let selected = day(new Date()),
   calendars = [],
   sequence = 0,
   loaded = false,
-  following = false;
+  following = false,
+  pendingCreateDay = null;
 const sheet = eventSheet(invoke, async (event) => {
   if (event.startMs != null) selected = displayDay(event);
   await render();
@@ -298,6 +299,12 @@ async function render() {
   loaded = true;
   const retry = el('retry');
   if (retry) retry.hidden = true;
+  if (pendingCreateDay) {
+    const target = pendingCreateDay;
+    pendingCreateDay = null;
+    for (const openDialog of document.querySelectorAll('dialog[open]')) openDialog.close();
+    add(defaultStart(target));
+  }
   el('status').textContent = list.uncertain ? 'A change is unconfirmed. Sync Calendars before retrying.' : '';
 }
 const showingCalendars = () => panel.open && !el('sync').hidden;
@@ -712,8 +719,29 @@ dates.addEventListener('touchend', (e) => {
   if (Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(target.clientY - touch.clientY)) move(dx > 0 ? -1 : 1);
   touch = null;
 });
-window.chariox.onNavigate?.(({ params }) => {
-  if (params?.startMs) openDate(displayDay(params), 'day');
+window.chariox.onNavigate?.(({ route, params } = {}) => {
+  const wantsCreate = route === '/calendar/new' || params?.create === '1';
+  if (!params?.startMs && !wantsCreate) return;
+  const target = params?.startMs ? displayDay(params) : selected;
+  if (wantsCreate) {
+    if (loaded) {
+      for (const openDialog of document.querySelectorAll('dialog[open]')) openDialog.close();
+      openDate(target, 'day');
+      add(defaultStart(target));
+    } else {
+      pendingCreateDay = target;
+      selected = day(target);
+      mode = 'day';
+      if (sequence > 0) render().catch(showError);
+    }
+    return;
+  }
+  pendingCreateDay = null;
+  if (sequence > 0) openDate(target, 'day');
+  else {
+    selected = day(target);
+    mode = 'day';
+  }
 });
 async function follow() {
   let revision = 0;
