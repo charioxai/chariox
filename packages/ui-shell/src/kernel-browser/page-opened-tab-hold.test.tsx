@@ -288,11 +288,11 @@ test("Row 3123 (single truth + visual cover): click-opened tab switches current 
   harness.setTabs([{ ...tab1, active: false }, tab2, tab3], "tab-2")
   await act(async () => { await controller.refreshWindowAccess(true) })
 
-  // 1. SINGLE TRUTH: controller.current, tab strip, address bar, Back, and deliberate Chrome show_tab ALL switch to tab-2 at once.
+  // 1. SINGLE TRUTH: controller.current, tab strip, address bar, and Back ALL switch to tab-2 at once without a racing show_tab.
   assert.equal(controller.current?.tab.tab_id, "tab-2", "controller.current switches at once")
   await wait(20)
   const shows = harness.commands.slice(beforeCmds).filter(c => c.op === "show_tab").map(c => c.tab_id)
-  assert.deepEqual(shows, ["tab-2"], "new tab is claimed once deliberately in Chrome")
+  assert.deepEqual(shows, [], "popup adoption sends no racing show_tab (Chrome already activated tab-2)")
   assert.equal(dom.window.document.querySelector<HTMLButtonElement>('[role="tab"][data-tab-id="tab-2"]')?.getAttribute("aria-selected"), "true", "tab strip marks tab-2 at once")
   assert.equal(dom.window.document.querySelector<HTMLInputElement>("input.kernel-browser-omnibox")?.value, "https://pkg.go.dev/search-help", "address bar shows tab-2 at once")
   assert.equal(dom.window.document.querySelector<HTMLButtonElement>('button[aria-label="Back"]')?.disabled, true, "Back button reflects tab-2 at once")
@@ -538,4 +538,81 @@ test("Row 3123 (l22net Cases 1-4): wheel never sends show_tab, 2nd viewer follow
   await cNative.refreshWindowAccess(true)
   assert.equal(cNative.current?.tab.tab_id, "l22-video")
   assert.equal(cNative.current?.coverOpenerTabId, undefined, "nativeBand never holds opener cover")
+})
+
+test("Row 3123 (cal1 #1 & #2): Room withoutBand wheel still claims when another Room tab is active in Chrome after refreshWindowAccess; popup adoption sends no racing show_tab", async t => {
+  const { dom, onCleanup } = setupDom(t)
+  resetForegroundClaim()
+
+  // 1. cal1 #1: Room Browser (withoutBand) shows roomA-tab, Chrome active_tab_id is roomB-tab (another Room).
+  // After refreshWindowAccess(true) between selectTab and wheel, scrolling over roomA-tab MUST still send show_tab(roomA-tab).
+  const roomATab: Tab & { owner_room_id?: string } = { tab_id: "cal1-room-a", url: "https://site.example/video", title: "Room A Video", document_id: "doc-a", generation: 1, active: false, ready: true, can_go_back: false, can_go_forward: false, owner_room_id: "room-a" }
+  const roomBTab: Tab & { owner_room_id?: string } = { tab_id: "cal1-room-b", url: "https://site.example/other", title: "Room B", document_id: "doc-b", generation: 1, active: true, ready: true, can_go_back: false, can_go_forward: false, owner_room_id: "room-b" }
+  const hRoom = createHarness([roomATab, roomBTab], "cal1-room-b")
+  const cRoom = new KernelBrowserController({ client: () => hRoom.client, bindingKey: () => "owner/cal1-room", roomId: "room-a", withoutBand: true, focused: true })
+  onCleanup(() => { hRoom.cleanup(); cRoom.dispose() })
+  await cRoom.refreshWindowAccess(true)
+  cRoom.selectTab("cal1-room-a")
+  // One refreshWindowAccess(true) between selectTab and the wheel (roomB-tab is still Chrome's active_tab_id).
+  await cRoom.refreshWindowAccess(true)
+  const beforeRoomWheel = hRoom.commands.length
+  cRoom.claimTab("cal1-room-a", false, false)
+  await wait(15)
+  assert.deepEqual(
+    hRoom.commands.slice(beforeRoomWheel).filter(c => c.op === "show_tab").map(c => c.tab_id),
+    ["cal1-room-a"],
+    "wheel in withoutBand Room Browser still claims Chrome foreground when another Room tab is active in Chrome",
+  )
+
+  // 2. cal1 #2: popup adoption in refreshWindowAccess must NOT send an unconditional show_tab(popup1)
+  // that would yank Chrome back from either (a) a second popup opened right after, or (b) another device returning to opener.
+  const opener: Tab = { tab_id: "cal1-p-src", url: "https://site.example/src", title: "Src", document_id: "doc-1", generation: 1, active: true, ready: true, can_go_back: false, can_go_forward: false }
+  const pop1: Tab = { tab_id: "cal1-p-1", url: "https://site.example/pop1", title: "Pop 1", document_id: "doc-2", generation: 1, active: true, ready: true, can_go_back: false, can_go_forward: false, opener_tab_id: "cal1-p-src" }
+  const pop2: Tab = { tab_id: "cal1-p-2", url: "https://site.example/pop2", title: "Pop 2", document_id: "doc-3", generation: 1, active: true, ready: true, can_go_back: false, can_go_forward: false, opener_tab_id: "cal1-p-src" }
+
+  // Order (a): two windows from one press — Chrome has already moved to pop2 while this viewer processes the state naming pop1.
+  const hOrderA = createHarness([opener], "cal1-p-src")
+  let now = 90_000
+  const cOrderA = new KernelBrowserController({ client: () => hOrderA.client, bindingKey: () => "owner/cal1-oa", ownerScope: "person", withoutBand: true, focused: true, now: () => now })
+  onCleanup(() => { hOrderA.cleanup(); cOrderA.dispose() })
+  await cOrderA.refreshWindowAccess(true)
+  cOrderA.presented(cOrderA.current?.attachmentRevision)
+  cOrderA.claimTab("cal1-p-src", false, true)
+  now += 40
+  const beforeA = hOrderA.commands.length
+  hOrderA.setTabs([{ ...opener, active: false }, pop1], "cal1-p-1")
+  await cOrderA.refreshWindowAccess(true)
+  // Meanwhile Chrome opens pop2 and activates pop2 before any late show_tab could arrive.
+  hOrderA.setTabs([{ ...opener, active: false }, { ...pop1, active: false }, pop2], "cal1-p-2")
+  await wait(20)
+  assert.deepEqual(
+    hOrderA.commands.slice(beforeA).filter(c => c.op === "show_tab"),
+    [],
+    "adopting pop1 must not send an unconditional show_tab(pop1) that yanks Chrome back from pop2",
+  )
+  await cOrderA.refreshWindowAccess(true)
+  assert.equal(cOrderA.current?.tab.tab_id, "cal1-p-2", "later pop2 stays in front")
+
+  // Order (b): another device switches Chrome back to opener before this viewer's adopt finishes.
+  const hOrderB = createHarness([opener], "cal1-p-src")
+  const cOrderB = new KernelBrowserController({ client: () => hOrderB.client, bindingKey: () => "owner/cal1-ob", ownerScope: "person", withoutBand: true, focused: true, now: () => now })
+  onCleanup(() => { hOrderB.cleanup(); cOrderB.dispose() })
+  await cOrderB.refreshWindowAccess(true)
+  cOrderB.presented(cOrderB.current?.attachmentRevision)
+  cOrderB.claimTab("cal1-p-src", false, true)
+  now += 40
+  const beforeB = hOrderB.commands.length
+  hOrderB.setTabs([{ ...opener, active: false }, pop1], "cal1-p-1")
+  await cOrderB.refreshWindowAccess(true)
+  // Another device deliberately activates opener in Chrome.
+  hOrderB.setTabs([opener, { ...pop1, active: false }], "cal1-p-src")
+  await wait(20)
+  assert.deepEqual(
+    hOrderB.commands.slice(beforeB).filter(c => c.op === "show_tab"),
+    [],
+    "adopting pop1 must not send an unconditional show_tab(pop1) that pulls Chrome back from another device's choice",
+  )
+  await cOrderB.refreshWindowAccess(true)
+  assert.equal(cOrderB.current?.tab.tab_id, "cal1-p-src", "other device's return to opener stays in front")
+  void dom
 })
