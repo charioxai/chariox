@@ -586,6 +586,8 @@ test("Row 2476: resize() during rapid scroll burst never snaps scrollTop back, s
   const expectedAfterWheel = TURN_COUNT * TURN_HEIGHT - VIEW_HEIGHT - 80
   assert.equal(scrollTop, expectedAfterWheel, "streaming resize() within 80 ms of wheel scroll must not rubber-band scrollTop")
 
+  assert.equal(pane.style.overflowAnchor, "", "inline turns keep native scroll anchoring")
+
   // Multiple rapid touchmove + scroll steps interleaved with streaming resize() every step.
   await act(async () => {
     for (let step = 1; step <= 4; step++) {
@@ -663,7 +665,7 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
     function Harness({ whole }: { readonly whole: boolean }) {
       const area = useRef<HTMLDivElement | null>(null)
       const follow = usePaneScroll(area, whole ? `whole-${rest}` : "cut", "t-1", false)
-      return <div className="agent-terminal ap" {...follow.events} ref={node => {
+      return <div className="agent-terminal ap" data-long-answers {...follow.events} ref={node => {
         area.current = node
         if (!node) return
         Object.defineProperty(node, "clientWidth", { configurable: true, get: () => 390 })
