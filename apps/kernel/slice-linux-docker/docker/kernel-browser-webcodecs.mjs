@@ -2,7 +2,7 @@
 import {PortableEncoder} from './kernel-browser-display.mjs';
 import {randomUUID} from 'node:crypto';
 function codecRuntime() {
- let encoder,pending,configuration,encoderShape,selected,busy=false,lastTimestamp=0,hardwareFailed=false,vp8NeedsBt709=false,i420Canvas=null,i420Ctx=null,i420Buffer=null;
+ let encoder,pending,configuration,encoderShape,selected,busy=false,lastTimestamp=0,hardwareFailed=false,vp8NeedsBt709=false,i420Canvas=null,i420Ctx=null,i420Buffer=null,cropCanvas=null,cropCtx=null;
  const finish=(error,value)=>{const p=pending;pending=null;if(!p)return;clearTimeout(p.timer);error?p.reject(error):p.resolve(value)};
  const base64=bytes=>{let text='';for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(text)};
  const decodeBase64=image=>{if(typeof Uint8Array.fromBase64==='function')return Uint8Array.fromBase64(image);const text=atob(image),bytes=new Uint8Array(text.length);for(let i=0;i<text.length;i++)bytes[i]=text.charCodeAt(i);return bytes};
@@ -80,7 +80,7 @@ function codecRuntime() {
   return clean;
  };
  const codec={
-  close(){resetEncoder();i420Canvas=null;i420Ctx=null;i420Buffer=null;finish(Error('closed'));selected=null;lastTimestamp=0},
+  close(){resetEncoder();i420Canvas=null;i420Ctx=null;i420Buffer=null;cropCanvas=null;cropCtx=null;finish(Error('closed'));selected=null;lastTimestamp=0},
   async probe({codec,preferSoftware}){
    if(typeof VideoEncoder==='undefined')return false;
    const useSoftware=Boolean(preferSoftware||hardwareFailed);
@@ -92,15 +92,33 @@ function codecRuntime() {
   async encode({image,bitrate,codec,reset,crop,preferSoftware}){
    if(busy)throw Error('encoder busy');busy=true;
    const bytes=decodeBase64(image);
-   let full,bitmap;
+   let full,bitmap,closeBitmap=true;
    try{
     full=await createImageBitmap(new Blob([bytes]));
     if(crop){
-     const {x,y,width,height}=crop;
-     if(!Number.isSafeInteger(x)||!Number.isSafeInteger(y)||!Number.isSafeInteger(width)||!Number.isSafeInteger(height))throw Error('crop bound');
-     const cw=width-(width%2),ch=height-(height%2);
-     if(x<0||y<0||cw<2||ch<2||x+cw>full.width||y+ch>full.height||cw>2560||ch>2560||cw*ch>2560*1600)throw Error('crop bound');
-     bitmap=await createImageBitmap(full,x,y,cw,ch);
+     const {x,y,width,height,dstX,dstY,frameWidth,frameHeight}=crop;
+     const partial=dstX!==undefined||dstY!==undefined||frameWidth!==undefined||frameHeight!==undefined;
+     if(partial){
+      if(typeof OffscreenCanvas==='undefined'||![x,y,width,height,dstX,dstY,frameWidth,frameHeight].every(Number.isSafeInteger))throw Error('crop bound');
+      if(x<0||y<0||width<1||height<1||x+width>full.width||y+height>full.height)throw Error('crop bound');
+      if(frameWidth<2||frameHeight<2||frameWidth%2!==0||frameHeight%2!==0||frameWidth>2560||frameHeight>2560||frameWidth*frameHeight>2560*1600)throw Error('crop bound');
+      if(dstX<0||dstY<0||dstX+width>frameWidth||dstY+height>frameHeight)throw Error('crop bound');
+      if(!cropCanvas||cropCanvas.width!==frameWidth||cropCanvas.height!==frameHeight){
+       cropCanvas=new OffscreenCanvas(frameWidth,frameHeight);
+       cropCtx=cropCanvas.getContext('2d',{alpha:false});
+      }
+      if(!cropCtx)throw Error('crop bound');
+      cropCtx.fillStyle='#000';
+      cropCtx.fillRect(0,0,frameWidth,frameHeight);
+      cropCtx.drawImage(full,x,y,width,height,dstX,dstY,width,height);
+      bitmap=cropCanvas;
+      closeBitmap=false;
+     }else{
+      if(!Number.isSafeInteger(x)||!Number.isSafeInteger(y)||!Number.isSafeInteger(width)||!Number.isSafeInteger(height))throw Error('crop bound');
+      const cw=width-(width%2),ch=height-(height%2);
+      if(x<0||y<0||cw<2||ch<2||x+cw>full.width||y+ch>full.height||cw>2560||ch>2560||cw*ch>2560*1600)throw Error('crop bound');
+      bitmap=await createImageBitmap(full,x,y,cw,ch);
+     }
     }else{
      if(full.width>2560||full.height>2560||full.width*full.height>2560*1600)throw Error('geometry bound');
      bitmap=full;
@@ -130,7 +148,7 @@ function codecRuntime() {
      selected={signature:JSON.stringify([codec,bitmap.width,bitmap.height,bitrate,true]),config:swConfig};
      return {...await encodeWithBt709Check(bitmap,swConfig,true,5000),softwareFallback:true};
     }
-   }finally{bitmap?.close();full?.close();busy=false}
+   }finally{if(closeBitmap)bitmap?.close();full?.close();busy=false}
   }
  };return codec;
 }

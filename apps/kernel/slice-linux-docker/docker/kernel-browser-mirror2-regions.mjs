@@ -247,7 +247,7 @@ export class Mirror2Regions {
     const records = stream.regionRecords;
     const drop = key => { const r=records.get(key); if(!r)return; records.delete(key); stream.shadowHostAttrSequence?.delete(key); for(const child of r.children) drop(child); };
     const add = list => {
-      for (const r of list ?? []) records.set(r.id, {parent:r.parent,kind:r.kind,foreign:r.foreign === true,children:new Set()});
+      for (const r of list ?? []) records.set(r.id, {parent:r.parent,kind:r.kind,tag:r.tag??null,foreign:r.foreign === true,children:new Set()});
       for (const r of list ?? []) records.get(r.parent)?.children.add(r.id);
     };
     add(packet.nodes);
@@ -433,6 +433,14 @@ export class Mirror2Regions {
             verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=leaseMoved;
             return true;
           }
+          if(now.composited===measured.composited&&same(now.viewport,measured.viewport)&&typeof display?.moveRegionCropSync==='function'&&display.moveRegionCropSync(now)===true){
+            measured=now;
+            const nextOrigin=pageOriginOf(box.page_origin);
+            if(nextOrigin)sampledOrigin=nextOrigin;
+            scrollPinned=false;
+            verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=leaseMoved;
+            return true;
+          }
         } catch {}
         leaseMoved++;scrollPinned=false;display?.endLease?.();return false;
       };
@@ -467,12 +475,22 @@ export class Mirror2Regions {
         if (!box) return false;
         try {
           const now = { box: box.box, rect: clipped(box.clip ?? box.box, viewport), viewport, composited: box.distorted || false };
-          if (!same(now, measured)) return false;
+          if (!same(now, measured)) {
+            if (now.composited === measured.composited && same(now.viewport, measured.viewport) && typeof display?.moveRegionCropSync === 'function' && display.moveRegionCropSync(now) === true) {
+              measured = now;
+              const nextOrigin = pageOriginOf(box.page_origin);
+              if (nextOrigin) sampledOrigin = nextOrigin;
+              scrollPinned = false;
+              verifiedAt = performance.now(); verifiedAttrSeq = attrStamp(); verifiedMoved = leaseMoved;
+              return true;
+            }
+            return false;
+          }
           verifiedAt = performance.now(); verifiedAttrSeq = attrStamp(); verifiedMoved = leaseMoved;
           return true;
         } catch { return false; }
       };
-      const lease=Object.freeze({binding_id,...request,tab_id:tab.tab_id,rect:Object.freeze(measured.rect),
+      const lease=Object.freeze({binding_id,...request,tab_id:tab.tab_id,rect:Object.freeze(measured.rect),box:Object.freeze([...measured.box]),composited:Boolean(measured.composited),isVideo:stream.regionRecords?.get(request.region_id)?.tag==='video',
         // Private placement before the producer's inward codec rounding. The
         // viewport clip may start inside an offscreen/ancestor-clipped tile.
         element_offset:Object.freeze({x:measured.rect.x-measured.box[0],y:measured.rect.y-measured.box[1]}),css_width:measured.viewport.width,css_height:measured.viewport.height,
@@ -547,13 +565,23 @@ export class Mirror2Regions {
           display=current; this.host.displays.set(current.subscription_id,current);
         },
         resolveInput:(input,caller,{signal:inputSignal}={})=>this.locked(stream,async()=>{
+          const fullElem=display?.fullElementPlacement===true;
           if(caller !== scope || input?._agent_input || !input || !['click','scroll'].includes(input.kind) || !Number.isFinite(input.x) || !Number.isFinite(input.y) ||
-            input.x < 0 || input.y < 0 || input.x >= measured.rect.width || input.y >= measured.rect.height) refuse('region_input');
+            input.x < 0 || input.y < 0) refuse('region_input');
+          if(fullElem){
+            const vx=measured.box[0]+input.x,vy=measured.box[1]+input.y;
+            if(input.x >= measured.box[2] || input.y >= measured.box[3] ||
+              vx < measured.rect.x || vy < measured.rect.y ||
+              vx >= measured.rect.x+measured.rect.width || vy >= measured.rect.y+measured.rect.height) refuse('region_input');
+          }else if(input.x >= measured.rect.width || input.y >= measured.rect.height){
+            refuse('region_input');
+          }
           if(!await validate()) refuse('region_retired');
           const applied={...request,sequence:input.sequence}; this.check(applied,scope,stream);
           if(this.mirror.isLeaving?.(tab,stream.world)){
             if(input.kind === 'scroll' && (!Number.isInteger(input.delta_x) || !Number.isInteger(input.delta_y))) refuse('region_input');
-            const x = Math.floor(measured.rect.x + input.x), y = Math.floor(measured.rect.y + input.y);
+            const x = Math.floor((fullElem ? measured.box[0] : measured.rect.x) + input.x);
+            const y = Math.floor((fullElem ? measured.box[1] : measured.rect.y) + input.y);
             if(x < 0 || y < 0 || x >= measured.viewport.width || y >= measured.viewport.height) refuse('region_input');
             const resolvedInput = input.kind === 'scroll'
               ? { kind: 'scroll', x, y, delta_x: input.delta_x, delta_y: input.delta_y }
@@ -570,7 +598,7 @@ export class Mirror2Regions {
               },
             };
           }
-          const action={kind:input.kind,node_id:request.region_id,x:measured.rect.x+input.x-measured.box[0],y:measured.rect.y+input.y-measured.box[1]};
+          const action={kind:input.kind,node_id:request.region_id,x:fullElem?input.x:measured.rect.x+input.x-measured.box[0],y:fullElem?input.y:measured.rect.y+input.y-measured.box[1]};
           if(input.kind === 'scroll'){action.delta_x=input.delta_x;action.delta_y=input.delta_y;}
           const resolved=await this.mirror.resolveInput(stream,tab,{subscription_id:stream.id,sequence:input.sequence,action},scope,inputSignal);
           const guard=resolved.guard;

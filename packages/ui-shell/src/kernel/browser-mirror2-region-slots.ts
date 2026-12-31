@@ -69,6 +69,7 @@ export class Mirror2RegionSlots {
   // Intersecting with an empty clipped box: the observer reports no further change when the box gains pixels.
   private empty = new Set<string>()
   private scrollSuspended = new Set<string>()
+  private scrollDeferLayout = new Set<string>()
   private scrollSettleTimer?: ReturnType<typeof setTimeout>
   private scrollSettleDue = false
   private recheck?: ReturnType<typeof setTimeout>
@@ -104,19 +105,24 @@ export class Mirror2RegionSlots {
   remove(id: string): void {
     if (!this.ids.has(id)) return
     const node = this.context.node(id); if (node) this.observer.unobserve(node as Element)
-    this.ids.delete(id); this.visible.delete(id); this.empty.delete(id); this.slots.delete(id); this.scrollSuspended.delete(id); this.compositedDirty.delete(id)
+    this.ids.delete(id); this.visible.delete(id); this.empty.delete(id); this.slots.delete(id); this.scrollSuspended.delete(id); this.scrollDeferLayout.delete(id); this.compositedDirty.delete(id)
     if (node) { this.restoreCanvas(node as HTMLElement); releasePatch(node as Element) }
   }
   suspendForScroll(target: Node, settleMs = SCROLL_SETTLE_MS): void {
-    const affected: string[] = []
+    const affected: { id: string; video: boolean }[] = []
     for (const id of this.ids) {
       const node = this.context.node(id)
-      if (node && node.nodeType === 1 && scrollAffects(target, node as Element, this.context.owner)) affected.push(id)
+      if (node && node.nodeType === 1 && scrollAffects(target, node as Element, this.context.owner)) {
+        affected.push({ id, video: (node as Element).localName === 'video' })
+      }
     }
     if (!affected.length) return
     let changed = false
-    for (const id of affected) {
-      if (!this.scrollSuspended.has(id)) { this.scrollSuspended.add(id); changed = true }
+    for (const { id, video } of affected) {
+      // Keep <video> slots live during scroll so playback continues without teardown/re-subscribe;
+      // still defer synchronous compositedSize() layout reads until scroll settles.
+      if (video) this.scrollDeferLayout.add(id)
+      else if (!this.scrollSuspended.has(id)) { this.scrollSuspended.add(id); changed = true }
     }
     this.scrollSettleDue = false
     clearTimeout(this.scrollSettleTimer)
@@ -129,16 +135,22 @@ export class Mirror2RegionSlots {
     if (changed) this.publish()
   }
   scrollSynced(): void {
-    if (this.scrollSettleDue && this.scrollSuspended.size > 0) this.tryResumeScroll()
+    if (this.scrollSettleDue && (this.scrollSuspended.size > 0 || this.scrollDeferLayout.size > 0)) this.tryResumeScroll()
   }
   private tryResumeScroll(): void {
-    if (!this.scrollSuspended.size || this.context.scrollSyncPending?.()) return
+    if ((!this.scrollSuspended.size && !this.scrollDeferLayout.size) || this.context.scrollSyncPending?.()) return
     this.scrollSettleDue = false
+    const hadSuspended = this.scrollSuspended.size > 0
+    let hadDirtyDeferred = false
+    for (const id of this.scrollDeferLayout) {
+      if (this.compositedDirty.has(id)) { hadDirtyDeferred = true; break }
+    }
     this.scrollSuspended.clear()
-    this.publish()
+    this.scrollDeferLayout.clear()
+    if (hadSuspended || hadDirtyDeferred) this.publish()
   }
   retire(): void {
-    clearTimeout(this.scrollSettleTimer); this.scrollSettleTimer = undefined; this.scrollSettleDue = false; this.scrollSuspended.clear(); this.compositedDirty.clear()
+    clearTimeout(this.scrollSettleTimer); this.scrollSettleTimer = undefined; this.scrollSettleDue = false; this.scrollSuspended.clear(); this.scrollDeferLayout.clear(); this.compositedDirty.clear()
     this.slots.clear(); this.changed([])
   }
   reset(): void {
@@ -249,9 +261,9 @@ export class Mirror2RegionSlots {
       const layout = [...record.size] as [number, number]
       const old = this.slots.get(id)
       if (mayAffectStyle || !old || old.layout[0] !== layout[0] || old.layout[1] !== layout[1]) this.compositedDirty.add(id)
-      // Defer synchronous compositedSize() layout reads for off-screen and scroll-suspended
-      // regions until they become visible and active in publish().
-      const active = this.visible.has(id) && !this.scrollSuspended.has(id)
+      // Defer synchronous compositedSize() layout reads for off-screen, scroll-suspended,
+      // and scroll-deferred video regions until they become visible and scroll settles.
+      const active = this.visible.has(id) && !this.scrollSuspended.has(id) && !this.scrollDeferLayout.has(id)
       this.syncSlot(id, element, layout, meta, active && this.compositedDirty.has(id))
     }
     this.canvasLayoutDirty = false
@@ -270,7 +282,7 @@ export class Mirror2RegionSlots {
         continue
       }
       let current = slot
-      if (this.compositedDirty.has(id) && this.lastPacketMeta) {
+      if (this.compositedDirty.has(id) && !this.scrollDeferLayout.has(id) && this.lastPacketMeta) {
         const record = this.context.record(id)
         if (record?.size) {
           this.syncSlot(id, node as HTMLElement, [...record.size] as [number, number], this.lastPacketMeta, true)

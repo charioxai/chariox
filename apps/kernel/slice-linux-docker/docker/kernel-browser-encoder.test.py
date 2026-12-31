@@ -208,4 +208,29 @@ class EncoderTest(unittest.TestCase):
         decoded=av.CodecContext.create('h264','r').decode(av.Packet(base64.b64decode(result['data_base64'])))
         self.assertEqual(len(decoded),1)
 
+    def test_row3241_c2_partial_crop_places_visible_slice_inside_full_element_frame(self):
+        import base64
+        from fractions import Fraction
+        import numpy as np
+        # Solid green source at [100:500, 0:113] inside 640x400 viewport, red elsewhere.
+        arr=np.zeros((400,640,3),dtype=np.uint8)
+        arr[:,:,0]=220
+        arr[0:113,100:500]=(0,220,0)
+        jpeg=av.CodecContext.create('mjpeg','w');jpeg.width=640;jpeg.height=400;jpeg.pix_fmt='yuvj420p';jpeg.time_base=Fraction(1,1)
+        image=base64.b64encode(bytes(jpeg.encode(av.VideoFrame.from_ndarray(arr,format='rgb24').reformat(format='yuvj420p'))[0])).decode()
+        crop={'x':100,'y':0,'width':400,'height':113,'dstX':0,'dstY':111,'frameWidth':400,'frameHeight':224}
+        run=subprocess.run([sys.executable,'-u',str(path)],input=json.dumps({'png':image,'codec':'avc1.420033','bitrate':2000000,'reset':True,'crop':crop}).encode()+b'\n',stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20)
+        reply=json.loads(run.stdout.splitlines()[0])
+        self.assertIn('data_base64',reply,reply)
+        decoded=av.CodecContext.create('h264','r').decode(av.Packet(base64.b64decode(reply['data_base64'])))[0].to_ndarray(format='rgb24')
+        self.assertEqual((decoded.shape[1],decoded.shape[0]),(400,224))
+        # Top padded region (y=20) is black; bottom visible slice (y=160) is green with no leaked red.
+        self.assertLess(int(decoded[20,200].max()),32)
+        self.assertGreater(int(decoded[160,200,1]),150)
+        self.assertLess(int(decoded[160,200,0]),60)
+        # Out-of-bounds dstY+height > frameHeight must be refused.
+        bad={'x':100,'y':0,'width':400,'height':120,'dstX':0,'dstY':120,'frameWidth':400,'frameHeight':224}
+        run_bad=subprocess.run([sys.executable,'-u',str(path)],input=json.dumps({'png':image,'codec':'avc1.420033','bitrate':2000000,'reset':True,'crop':bad}).encode()+b'\n',stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20)
+        self.assertNotIn('data_base64',json.loads(run_bad.stdout.splitlines()[0]))
+
 if __name__=='__main__':unittest.main()

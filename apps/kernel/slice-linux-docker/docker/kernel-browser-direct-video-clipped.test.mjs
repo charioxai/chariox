@@ -1813,3 +1813,148 @@ test('Row 1301 P2: deep composed slot+wrapper tree exceeding 512 flat-tree steps
     for (const s of [...h.host.displays.values()]) await s.close();
   }
 });
+
+test('Row 3241 C2: uncomposited <video> stays alive across half-outside scroll, scrolling-box clip, layout delta, and scroll back up with zero retirements', async () => {
+  const h = makeRegionHarness({
+    viewport: { width: 800, height: 600 },
+    box: [40, 100, 400, 225],
+  });
+  // Real Mirror2 observer emits tag:'video' on <video> tile records.
+  h.regions.record(h.stream, {
+    reset: true,
+    nodes: [
+      { id: 'doc', parent: null, kind: 'document' },
+      { id: 'n1', parent: 'doc', kind: 'tile', tag: 'video' },
+    ],
+  });
+  let regionBoxCalls = 0;
+  const origRegionBox = h.regions.mirror.regionBox;
+  h.regions.mirror.regionBox = async (...args) => { regionBoxCalls++; return origRegionBox(...args); };
+  let resolvedInputAction = null;
+  h.regions.mirror.resolveInput = async (_stream, _tab, req) => {
+    resolvedInputAction = req.action;
+    return { input: req.action, guard: async () => {} };
+  };
+
+  const result = await subscribeScreencastRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    undefined,
+    { Screencast: h.FakeScreencast },
+  );
+  try {
+    const stream = h.host.displays.get(result.subscription_id);
+    assert.ok(stream);
+    assert.equal(h.getScreencastStarts(), 0, 'uncomposited video must stay on DirectVideoCapture');
+    assert.equal(result.css_width, 400);
+    assert.equal(result.css_height, 224);
+    assert.deepEqual(result.region_offset, { x: 0, y: 0 });
+    assert.equal(h.drawCalls.length, 0, 'full-element DirectVideoCapture keeps zero-copy VideoFrame(el) path');
+
+    const callsBeforeScroll = regionBoxCalls;
+    // 1) Scroll down so video is half outside the top of the viewport.
+    h.setGeometry({ box: [40, -112, 400, 225], clip: null, pageOrigin: { pageX: 0, pageY: 212, scale: 1, scroll_gen: 1 } });
+    h.regions.prepareScroll(h.stream, null);
+    h.regions.reconcileScroll(h.stream, [{ id: 'n1', box: [40, -112, 400, 225], clip: [40, -112, 400, 225], distorted: false, page_origin: { pageX: 0, pageY: 212, scale: 1, scroll_gen: 1 } }], Date.now(), null);
+    assert.equal(stream.regionLease.isAlive(), true, 'video half outside top must stay alive');
+    assert.equal(stream.regionLease.isSteady(), true, 'reconcileScrollBox must verify synchronously without invalidating steady state');
+    assert.equal(regionBoxCalls, callsBeforeScroll, 'reconcileScrollBox must not need an extra CDP regionBox round-trip');
+
+    // Click inside visible bottom half (y=150 in element space, visible is 112..225) must map to element-local y=150.
+    const clickRes = await stream.regionLease.resolveInput({ kind: 'click', x: 50, y: 150, sequence: 1 }, 'scope-1');
+    assert.ok(clickRes);
+    assert.equal(resolvedInputAction.x, 50);
+    assert.equal(resolvedInputAction.y, 150);
+    // Click in clipped-off top half (y=20 in element space, clipped at viewport top y=0 -> elem y=112) must be refused.
+    await assert.rejects(() => stream.regionLease.resolveInput({ kind: 'click', x: 50, y: 20, sequence: 1 }, 'scope-1'), /region_input/);
+
+    // 2) Sibling layout delta while video sits half outside the bottom of the viewport must reconcile in place.
+    h.setGeometry({ box: [40, 488, 400, 225], clip: null, pageOrigin: { pageX: 0, pageY: 400, scale: 1, scroll_gen: 2 } });
+    const reconciled = stream.regionLease.reconcileBoxes(
+      [{ id: 'n1', box: [40, 488, 400, 225], clip: [40, 488, 400, 225], distorted: false, page_origin: { pageX: 0, pageY: 400, scale: 1, scroll_gen: 2 } }],
+      { width: 800, height: 600 },
+    );
+    assert.equal(reconciled, true, 'reconcileBoxes must keep video alive across layout delta while half outside bottom');
+
+    // 3) Scroll back up into full view: still alive, zero retirements.
+    h.setGeometry({ box: [40, 100, 400, 225], clip: null, pageOrigin: { pageX: 0, pageY: 0, scale: 1, scroll_gen: 3 } });
+    h.regions.prepareScroll(h.stream, null);
+    h.regions.reconcileScroll(h.stream, [{ id: 'n1', box: [40, 100, 400, 225], clip: [40, 100, 400, 225], distorted: false, page_origin: { pageX: 0, pageY: 0, scale: 1, scroll_gen: 3 } }], Date.now(), null);
+    assert.equal(stream.regionLease.isAlive(), true);
+    assert.equal(stream.regionLease.isSteady(), true);
+    assert.equal(h.host.displays.get(result.subscription_id), stream);
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+test('Row 3241 C2: screencast <video> inside scrolling box updates partial crop in place, skips exact capture while clipped, and restores zero-copy crop on scroll back up', async () => {
+  const { ScreencastRegionCapture } = await import('./kernel-browser-screencast-region.mjs');
+  const h = makeRegionHarness({
+    viewport: { width: 800, height: 600 },
+    box: [20, 40, 400, 224],
+    clip: [20, 40, 400, 120], // clipped inside an overflow-y:auto scrolling box (only top 120px visible)
+  });
+  h.regions.record(h.stream, {
+    reset: true,
+    nodes: [
+      { id: 'doc', parent: null, kind: 'document' },
+      { id: 'n1', parent: 'doc', kind: 'tile', tag: 'video' },
+    ],
+  });
+  // Force RegionScreencast path (models cross-origin video refused by DirectVideoCapture).
+  const prevDirect = process.env.CHARIOX_BROWSER_DIRECT_VIDEO;
+  process.env.CHARIOX_BROWSER_DIRECT_VIDEO = '0';
+  let screenshotCalls = 0;
+  h.host.screenshot = async () => { screenshotCalls++; throw Error('unexpected screenshot while clipped'); };
+  try {
+    const result = await subscribeScreencastRegion(
+      h.host,
+      {
+        op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+        codecs: ['chariox-relay-binary-v96'],
+        target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+      },
+      'scope-1',
+      undefined,
+      { Screencast: ScreencastRegionCapture },
+    );
+    const stream = h.host.displays.get(result.subscription_id);
+    assert.ok(stream);
+    assert.equal(result.css_width, 400, 'full-element width negotiated even when opened clipped inside scrolling box');
+    assert.equal(result.css_height, 224);
+    assert.deepEqual(result.region_offset, { x: 0, y: 0 });
+
+    // Initial clipped frame must carry partial crop strictly inside visible [20..420, 40..160].
+    const f1 = stream.regionSource.crop({ data_base64: 'AA==', width: 800, height: 600 });
+    assert.deepEqual(f1.crop, { x: 20, y: 40, width: 400, height: 120, dstX: 0, dstY: 0, frameWidth: 400, frameHeight: 224 });
+    // Exact PNG capture must hold off with busy:true while partially clipped.
+    await assert.rejects(() => stream.regionSource.exactCapture(), err => err?.busy === true);
+    assert.equal(screenshotCalls, 0);
+
+    // Scroll down inside the scrolling box so top 80px is clipped off (box y=-40, visible clip y=40..184).
+    h.setGeometry({ box: [20, -40, 400, 224], clip: [20, 40, 400, 144], pageOrigin: { pageX: 0, pageY: 0, scale: 1, scroll_gen: 1 } });
+    h.regions.prepareScroll(h.stream, null);
+    h.regions.reconcileScroll(h.stream, [{ id: 'n1', box: [20, -40, 400, 224], clip: [20, 40, 400, 144], distorted: false, page_origin: { pageX: 0, pageY: 0, scale: 1, scroll_gen: 1 } }], Date.now(), null);
+    assert.equal(stream.regionLease.isAlive(), true);
+    const f2 = stream.regionSource.crop({ data_base64: 'AA==', width: 800, height: 600 });
+    assert.deepEqual(f2.crop, { x: 20, y: 40, width: 400, height: 144, dstX: 0, dstY: 80, frameWidth: 400, frameHeight: 224 });
+
+    // Scroll back up to fully visible: switches back to zero-copy unpadded crop!
+    h.setGeometry({ box: [20, 40, 400, 224], clip: [20, 40, 400, 224], pageOrigin: { pageX: 0, pageY: 0, scale: 1, scroll_gen: 2 } });
+    h.regions.prepareScroll(h.stream, null);
+    h.regions.reconcileScroll(h.stream, [{ id: 'n1', box: [20, 40, 400, 224], clip: [20, 40, 400, 224], distorted: false, page_origin: { pageX: 0, pageY: 0, scale: 1, scroll_gen: 2 } }], Date.now(), null);
+    assert.equal(stream.regionLease.isAlive(), true);
+    const f3 = stream.regionSource.crop({ data_base64: 'AA==', width: 800, height: 600 });
+    assert.deepEqual(f3.crop, { x: 20, y: 40, width: 400, height: 224 });
+  } finally {
+    if (prevDirect === undefined) delete process.env.CHARIOX_BROWSER_DIRECT_VIDEO;
+    else process.env.CHARIOX_BROWSER_DIRECT_VIDEO = prevDirect;
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});

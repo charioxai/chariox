@@ -166,11 +166,29 @@ def main():
                 # coordinates: a crop never carries them (a region's raw screencast only runs with no Vault value or target).
                 crop=request.get('crop')
                 if crop is not None:
-                    x,y,cw,ch=(crop.get(k) for k in ('x','y','width','height')) if isinstance(crop,dict) else (None,)*4
-                    if regions or not all(isinstance(v,int) and not isinstance(v,bool) for v in (x,y,cw,ch)) or x<0 or y<0 or cw<2 or ch<2 or x+cw>frame.width or y+ch>frame.height:
+                    if not isinstance(crop,dict) or regions:
                         raise ValueError('crop bound')
-                    cw-=cw%2;ch-=ch%2
-                    frame=av.VideoFrame.from_ndarray(frame.to_ndarray(format='rgb24')[y:y+ch,x:x+cw],format='rgb24')
+                    x,y,cw,ch=(crop.get(k) for k in ('x','y','width','height'))
+                    partial=any(k in crop for k in ('dstX','dstY','frameWidth','frameHeight'))
+                    if partial:
+                        dx,dy,fw,fh=(crop.get(k) for k in ('dstX','dstY','frameWidth','frameHeight'))
+                        if not all(isinstance(v,int) and not isinstance(v,bool) for v in (x,y,cw,ch,dx,dy,fw,fh)):
+                            raise ValueError('crop bound')
+                        if x<0 or y<0 or cw<1 or ch<1 or x+cw>frame.width or y+ch>frame.height:
+                            raise ValueError('crop bound')
+                        if fw<2 or fh<2 or fw%2!=0 or fh%2!=0 or fw>2560 or fh>2816 or fw*fh>2560*2816:
+                            raise ValueError('crop bound')
+                        if dx<0 or dy<0 or dx+cw>fw or dy+ch>fh:
+                            raise ValueError('crop bound')
+                        import numpy as np
+                        out=np.zeros((fh,fw,3),dtype=np.uint8)
+                        out[dy:dy+ch,dx:dx+cw]=frame.to_ndarray(format='rgb24')[y:y+ch,x:x+cw]
+                        frame=av.VideoFrame.from_ndarray(out,format='rgb24')
+                    else:
+                        if not all(isinstance(v,int) and not isinstance(v,bool) for v in (x,y,cw,ch)) or x<0 or y<0 or cw<2 or ch<2 or x+cw>frame.width or y+ch>frame.height:
+                            raise ValueError('crop bound')
+                        cw-=cw%2;ch-=ch%2
+                        frame=av.VideoFrame.from_ndarray(frame.to_ndarray(format='rgb24')[y:y+ch,x:x+cw],format='rgb24')
             if request.get('operation')!='stripes' and (frame.width > 2560 or frame.height > 2816 or frame.width * frame.height > 2560 * 2816):
                 raise ValueError('geometry bound')
             if request.get('operation')=='stripes':

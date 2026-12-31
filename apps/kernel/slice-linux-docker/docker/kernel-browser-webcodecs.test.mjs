@@ -496,3 +496,77 @@ test('Row 1610: VP8 keeps zero-copy ImageBitmap path when browser VideoEncoder a
  scope.charioxDisplayCodec.close();
  await f.encoder.close();
 });
+
+test('Row 3241 C2: BrowserEncoder supports partial viewport crop placed at dstX/dstY inside full-element frameWidth/frameHeight and rejects out-of-bounds crops', async () => {
+ const f = fixture();
+ await f.encoder.encode('AA==', 4_000_000);
+ const install = f.calls.find(c => c.method === 'Runtime.evaluate').params.expression;
+ const drawCalls = [];
+ const configs = [];
+ let opts;
+ const fullBitmap = { width: 800, height: 600, close() {} };
+ const scope = {
+  setTimeout, clearTimeout, atob, btoa, Blob, Uint8Array, performance,
+  createImageBitmap: async (src, sx, sy, sw, sh) => {
+   if (sw !== undefined) return { width: sw, height: sh, close() {} };
+   return fullBitmap;
+  },
+  OffscreenCanvas: class {
+   constructor(w, h) { this.width = w; this.height = h; }
+   getContext() {
+    return {
+     fillStyle: '#000',
+     fillRect: (x, y, w, h) => { drawCalls.push({ op: 'fillRect', x, y, w, h, canvas: [this.width, this.height] }); },
+     drawImage: (_img, sx, sy, sw, sh, dx, dy, dw, dh) => {
+      drawCalls.push({ op: 'drawImage', sx, sy, sw, sh, dx, dy, dw, dh, canvas: [this.width, this.height] });
+     },
+    };
+   }
+  },
+  VideoFrame: class {
+   constructor(src, init) { this.src = src; this.init = init; }
+   close() {}
+  },
+  VideoEncoder: class {
+   static async isConfigSupported() { return { supported: true }; }
+   constructor(o) { opts = o; }
+   configure(c) { configs.push(c); }
+   encode() {
+    queueMicrotask(() => opts.output(
+     { type: 'key', byteLength: 1, copyTo(dst) { dst.set([42]); } },
+     { decoderConfig: { colorSpace: { matrix: 'bt709' } } },
+    ));
+   }
+   close() {}
+  },
+ };
+ vm.runInNewContext(install, scope);
+ const encoded = await scope.charioxDisplayCodec.encode({
+  image: 'AA==',
+  bitrate: 4_000_000,
+  codec: 'avc1.420033',
+  reset: true,
+  preferSoftware: true,
+  crop: { x: 100, y: 0, width: 400, height: 113, dstX: 0, dstY: 111, frameWidth: 400, frameHeight: 224 },
+ });
+ assert.equal(Buffer.from(encoded.data_base64, 'base64')[0], 42);
+ assert.equal(configs[0].width, 400);
+ assert.equal(configs[0].height, 224);
+ const draw = drawCalls.find(c => c.op === 'drawImage');
+ assert.deepEqual(draw, {
+  op: 'drawImage',
+  sx: 100, sy: 0, sw: 400, sh: 113,
+  dx: 0, dy: 111, dw: 400, dh: 113,
+  canvas: [400, 224],
+ });
+ await assert.rejects(
+  () => scope.charioxDisplayCodec.encode({
+   image: 'AA==', bitrate: 4_000_000, codec: 'avc1.420033', reset: false, preferSoftware: true,
+   crop: { x: 100, y: 0, width: 400, height: 120, dstX: 0, dstY: 120, frameWidth: 400, frameHeight: 224 },
+  }),
+  /crop bound/,
+  'dstY + height exceeding frameHeight must be refused',
+ );
+ scope.charioxDisplayCodec.close();
+ await f.encoder.close();
+});

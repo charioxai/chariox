@@ -841,7 +841,9 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     }
     return nextTrack.writable
   }
-  const unclippedVideo = video === element && !clippedVideo.has(element) && !!videoRect && !clippedAtOpen
+  // Uncomposited <video> negotiates full-element size even when partially clipped by the viewport or an overflow scroller;
+  // if a clipped binding still arrives, !fitsUnclippedVideo below safely reopens on the offset surface (or pads via sinkSlotSize).
+  const unclippedVideo = video === element && !clippedVideo.has(element) && !!videoRect
   const canPadWorkerTrack = Boolean(originalVideo && !overlay && typeof ownerApi?.OffscreenCanvas === 'function')
   if ((overlay || unclippedVideo || canPadWorkerTrack) && ownerApi?.Worker && ownerApi.MediaStreamTrackGenerator && ownerApi.MediaStream && ownerApi.VideoFrame) {
     try {

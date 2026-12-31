@@ -64,26 +64,61 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   // the lossless exact still at rest keeps the viewer's density.
   const scale=lease.device_scale_factor,motion=1,r=lease.rect;
   // Inside the canonical clip, even dimensions (as a native region); the page is the screencast's whole frame.
-  const left=Math.ceil(r.x*motion),top=Math.ceil(r.y*motion),width=2*Math.floor((Math.floor((r.x+r.width)*motion)-left)/2),height=2*Math.floor((Math.floor((r.y+r.height)*motion)-top)/2);
+  const left=Math.ceil(r.x*motion),top=Math.ceil(r.y*motion),visWidth=2*Math.floor((Math.floor((r.x+r.width)*motion)-left)/2),visHeight=2*Math.floor((Math.floor((r.y+r.height)*motion)-top)/2);
+  // Uncomposited <video> renders in-place in the mirrored DOM where the viewer's viewport and overflow ancestors
+  // clip it natively. Negotiating full-element dimensions keeps the stream alive as it scrolls across edges.
+  const elemBox=Array.isArray(lease.box)&&lease.box.length===4?lease.box:null;
+  const rawFullW=elemBox?2*Math.floor((elemBox[2]*motion)/2):0;
+  const rawFullH=elemBox?2*Math.floor((elemBox[3]*motion)/2):0;
+  const fullElementPlacement=Boolean(
+   lease.isVideo&&!lease.composited&&elemBox&&rawFullW>=2&&rawFullH>=2&&
+   rawFullW<=2560&&rawFullH<=1600&&rawFullW*rawFullH<=2560*1600&&
+   ((rawFullW*scale<=2560&&rawFullH*scale<=1600)||visWidth*scale>2560||visHeight*scale>1600)
+  );
+  const width=fullElementPlacement?rawFullW:visWidth,height=fullElementPlacement?rawFullH:visHeight;
   if(width<2||height<2)refuse();
-  let cropLeft=left,cropTop=top,cropRevision=0,exactMeasuring=0;
-  const updateCropOrigin=(newLeft,newTop)=>{
-   if(newLeft!==cropLeft||newTop!==cropTop){
-    cropLeft=newLeft;cropTop=newTop;cropRevision++;
+  const elemW=elemBox?elemBox[2]:r.width,elemH=elemBox?elemBox[3]:r.height;
+  const partialCropFor=(nb,nr,vp)=>{
+   const vpW=Math.floor((vp?.width??lease.css_width)*motion),vpH=Math.floor((vp?.height??lease.css_height)*motion);
+   const isElemClipped=Math.abs(nr.x-nb[0])>=1||Math.abs(nr.y-nb[1])>=1||Math.abs(nr.width-nb[2])>=1||Math.abs(nr.height-nb[3])>=1;
+   if(!isElemClipped&&width<=vpW&&height<=vpH){
+    const vl=Math.max(0,Math.min(vpW-width,Math.round(nr.x*motion)));
+    const vt=Math.max(0,Math.min(vpH-height,Math.round(nr.y*motion)));
+    return {left:vl,top:vt,width,height,cropWidth:width,cropHeight:height,dstX:0,dstY:0,clipped:false};
+   }
+   const vl=Math.max(0,Math.ceil(nr.x*motion)),vt=Math.max(0,Math.ceil(nr.y*motion));
+   const vr=Math.min(vpW,Math.floor((nr.x+nr.width)*motion)),vb=Math.min(vpH,Math.floor((nr.y+nr.height)*motion));
+   const rawW=vr-vl,rawH=vb-vt;
+   if(rawW<1||rawH<1)return null;
+   const dstX=Math.max(0,Math.min(width-1,Math.round(vl-nb[0]*motion)));
+   const dstY=Math.max(0,Math.min(height-1,Math.round(vt-nb[1]*motion)));
+   const cw=Math.min(rawW,width-dstX),ch=Math.min(rawH,height-dstY);
+   if(cw<1||ch<1)return null;
+   const clipped=dstX>0||dstY>0||cw<width||ch<height;
+   return {left:vl,top:vt,width,height,cropWidth:cw,cropHeight:ch,dstX,dstY,clipped};
+  };
+  const initialPartial=fullElementPlacement?partialCropFor(elemBox,r,{width:lease.css_width,height:lease.css_height}):null;
+  if(fullElementPlacement&&!initialPartial)refuse();
+  let cropLeft=initialPartial?initialPartial.left:left,cropTop=initialPartial?initialPartial.top:top,cropRevision=0,exactMeasuring=0;
+  let currentlyClipped=Boolean(initialPartial?.clipped);
+  const updateCropOrigin=(newLeft,newTop,nextClipped=currentlyClipped)=>{
+   if(newLeft!==cropLeft||newTop!==cropTop||nextClipped!==currentlyClipped){
+    cropLeft=newLeft;cropTop=newTop;currentlyClipped=nextClipped;cropRevision++;
     if(exactMeasuring===0)stream?.refiner?.invalidate();
    }
   };
-  const offset={x:left/motion-r.x,y:top/motion-r.y};
+  const offset=fullElementPlacement?{x:0,y:0}:{x:left/motion-r.x,y:top/motion-r.y};
   // As a native region: the mirror clip origin is relative to the opaque element; paint uses both offsets (placement, captured
   // here), input only the inward rounding (offset).
   const element=lease.element_offset;
   if(!element||![element.x,element.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
-  const placement=Object.freeze({x:element.x+offset.x,y:element.y+offset.y});
+  const placement=fullElementPlacement?Object.freeze({x:0,y:0}):Object.freeze({x:element.x+offset.x,y:element.y+offset.y});
   if(![placement.x,placement.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
   const allowed=p=>host.protection===p&&!screencastProtected(host,tab,p)&&host.generation===generation;
   const originMatches=(a,b)=>a&&b&&a.scale===1&&b.scale===1&&Math.abs(a.pageX-b.pageX)<=1e-3&&Math.abs(a.pageY-b.pageY)<=1e-3;
   const sampleMatches=(a,b)=>originMatches(a,b)&&a.scroll_gen===b.scroll_gen;
   const makeExact=getTarget=>async()=>{
+   if(fullElementPlacement&&currentlyClipped)throw Object.assign(Error('MP-08: screencast region partially clipped'),{busy:true});
    // Row 1301: remeasure live geometry (and its co-sampled viewport page origin) before exact
    // readback so a paused video scrolled in-place—or scrolled and returned before post-readback
    // validation—never combines a displaced Page.getLayoutMetrics origin with an earlier viewport crop.
@@ -91,6 +126,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    try{
     if(!await lease.isCurrent())throw Object.assign(Error('MP-08: screencast region retired before exact capture'),{busy:true});
    }finally{exactMeasuring--;}
+   if(fullElementPlacement&&currentlyClipped)throw Object.assign(Error('MP-08: screencast region partially clipped'),{busy:true});
    const rev=cropRevision,snapLeft=cropLeft,snapTop=cropTop;
    const sampled=typeof lease.pageOrigin==='function'?lease.pageOrigin():null;
    if(sampled&&!(sampled.scale===1&&Number.isFinite(sampled.pageX)&&Number.isFinite(sampled.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});
@@ -138,7 +174,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   // intersections >= 16px on each axis), capture VideoFrame(video) directly inside the Mirror2 isolated
   // world with WebCodecs H.264 before starting a full-page Page.startScreencast.
   const directTarget=process.env.CHARIOX_BROWSER_DIRECT_VIDEO!=='0'&&typeof lease.directElement==='function'?lease.directElement():null;
-  const directClipped=Boolean(directTarget?.clipped);
+  const directClipped=!fullElementPlacement&&Boolean(directTarget?.clipped);
   if(directTarget&&!(directClipped&&(width<16||height<16))&&allowed(policy)){
    host.directVideoRegions??=new Set();
    const candidate=new DirectVideoCapture({
@@ -168,7 +204,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    encoder=host.portableEncoderUnavailable?null:regionEncoder(host);
    const shared=await host.screencastFor(tab,motion);
    assertNotCancelled(signal);
-   source=new Screencast({shared,tab,scale:motion,policy,rect:{left,top,width,height},
+   source=new Screencast({shared,tab,scale:motion,policy,rect:initialPartial??{left,top,width,height},
     // No pixels for a guest while a Vault-filled field is on the page (R1c).
     allowed,validateCurrent:()=>lease.isCurrent(),timing:host.timing,
     // The lossless still at rest: the protected capture cropped to this region (CSS pixels), never the whole viewport.
@@ -197,12 +233,25 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   // A screencast region has no window: its frames are current while its source is (policy, document and fences).
   // Row 1218: wire steady-state publishCurrent (4 Hz + immediate on attr/scroll) for per-frame publication checks
   // like headed regions do, keeping full live isCurrent for startup and input.
-  Object.assign(stream,{regionScreencast:true,regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCropRevision:()=>cropRevision,regionCurrent:lease.isCurrent,...(typeof lease.publishCurrent==='function'?{regionFrameCurrent:usedDirect&&lease.publishBeside||lease.publishCurrent}:{}),regionWindow:{isCurrent:()=>source.valid()}});
-  // Row 1218 Fix 4/6: follow pure crop-origin translations and sub-pixel/DPR rounding in-place so
-  // benign layout/scroll shifts never retire and reconnect the headless/Mac region stream for ~1 s.
-  stream.moveRegionCrop=async now=>{
-   const nr=now?.rect;
+  Object.assign(stream,{regionScreencast:true,fullElementPlacement,regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCropRevision:()=>cropRevision,regionCurrent:lease.isCurrent,...(typeof lease.publishCurrent==='function'?{regionFrameCurrent:usedDirect&&lease.publishBeside||lease.publishCurrent}:{}),regionWindow:{isCurrent:()=>source.valid()}});
+  // Row 1218 Fix 4/6 & Row 3241 C2: follow crop-origin translations and partial viewport/scroller clips in-place
+  // synchronously during scroll reconciliation so scrolling videos never retire and reconnect.
+  const moveRegionCropSync=now=>{
+   const nr=now?.rect,nb=now?.box;
    if(!nr)return false;
+   if(fullElementPlacement){
+    if(now.composited||!Array.isArray(nb)||nb.length!==4)return false;
+    if(Math.abs(nb[2]-elemW)>1+1e-6||Math.abs(nb[3]-elemH)>1+1e-6)return false;
+    const next=partialCropFor(nb,nr,now.viewport);
+    if(!next)return false;
+    if(!usedDirect){
+     if(typeof source.moveCrop!=='function')return false;
+     source.moveCrop(next);
+    }
+    updateCropOrigin(next.left,next.top,next.clipped);
+    stream.regionOffset={x:0,y:0};
+    return true;
+   }
    if(usedDirect){
     if(now.composited)return false;
     const nowClipped=Math.abs(nr.x-now.box[0])>=1||Math.abs(nr.y-now.box[1])>=1||Math.abs(nr.width-now.box[2])>=1||Math.abs(nr.height-now.box[3])>=1;
@@ -250,6 +299,8 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    stream.regionOffset=newOffset;
    return true;
   };
+  stream.moveRegionCropSync=moveRegionCropSync;
+  stream.moveRegionCrop=async now=>moveRegionCropSync(now);
   const close=stream.close.bind(stream);
   let closing;
   stream.close=()=>closing??=(async()=>{
@@ -283,8 +334,17 @@ export class ScreencastRegionCapture {
  get regionRevision(){return this.source.regionRevision;}
  get changedAt(){return this.source.changedAt;}
  // The crop in the encoder's terms (device pixels): PortableEncoder.encode(..., {crop}) crops the shared image after decoding.
- moveCrop({left,top}){this.rect={...this.rect,left,top};}
- crop(frame){return frame&&{...frame,width:this.rect.width,height:this.rect.height,crop:{x:this.rect.left,y:this.rect.top,width:this.rect.width,height:this.rect.height},motion:true};}
+ moveCrop(next){
+  this.rect={...this.rect,left:next.left,top:next.top,
+   ...(next.clipped?{clipped:true,cropWidth:next.cropWidth,cropHeight:next.cropHeight,dstX:next.dstX,dstY:next.dstY}:{clipped:false,cropWidth:this.rect.width,cropHeight:this.rect.height,dstX:0,dstY:0})};
+ }
+ crop(frame){
+  if(!frame)return frame;
+  const crop=this.rect.clipped
+   ?{x:this.rect.left,y:this.rect.top,width:this.rect.cropWidth,height:this.rect.cropHeight,dstX:this.rect.dstX,dstY:this.rect.dstY,frameWidth:this.rect.width,frameHeight:this.rect.height}
+   :{x:this.rect.left,y:this.rect.top,width:this.rect.width,height:this.rect.height};
+  return {...frame,width:this.rect.width,height:this.rect.height,crop,motion:true};
+ }
  async start(){
   if(this.closed)throw Error('MD-DISPLAY: region source closed');
   await this.shared.ready;
