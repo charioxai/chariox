@@ -4,12 +4,13 @@
 import { SettingButton } from "../../design-system/SettingButton.js"
 import { SearchInput } from "../../design-system/SearchInput.js"
 import { ActionButton } from "../../design-system/ActionButton.js"
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { isSystemAppId, pickDefaultStoreKernel, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
 import { AppIconArtwork } from "../app-icon.js"
 import { Icon } from "../icon.js"
 import { LiveKernelStatus } from "../kernel-status.js"
+import { ListLoadFailed, useDirectoryListState } from "../list-load-state.js"
 import { OptionChooser } from "../lazy-surfaces.js"
 import type { UninstallAppTarget, WatchReinstall } from "../uninstall-app-confirm.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
@@ -21,7 +22,6 @@ ensureStoreStyles()
 type FilterTab = "all" | "installed"
 
 const RING_RADIUS = 13
-const noopSubscribe = () => () => {}
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 const INDETERMINATE_OFFSET = RING_CIRCUMFERENCE * 0.72
 
@@ -82,10 +82,7 @@ export const StoreWindow = memo(function StoreWindow({
 }) {
   ensureStoreStyles()
   const kernelStore = useStore(navigator.kernels)
-  const directoryState = useSyncExternalStore(
-    navigator.directoryPhase?.subscribe ?? noopSubscribe,
-    () => navigator.directoryPhase?.get().state ?? "ready",
-  )
+  const directoryList = useDirectoryListState(navigator, { hasItems: false })
   const ownKernels = useMemo(() => kernels.filter(k => !k.shared), [kernels])
   const userPickedRef = useRef(false)
   const [unusableKernelIds, setUnusableKernelIds] = useState<ReadonlySet<KernelId>>(() => new Set())
@@ -238,8 +235,16 @@ export const StoreWindow = memo(function StoreWindow({
 
       <div className="store-body">
         {!targetKernel ? (
-          directoryState === "loading" ? (
+          directoryList.state === "loading" ? (
             <div className="store-empty" data-deferred-loading="true" data-store-loading="true"><p>Loading Store…</p></div>
+          ) : directoryList.state === "failed" ? (
+            <ListLoadFailed
+              message="Couldn’t load the Store."
+              onRetry={directoryList.retry}
+              className="store-empty"
+              retryAction="store-retry"
+              messageProps={{ "data-store-error": "" }}
+            />
           ) : (
             <div className="store-empty" data-store-no-machine>
               <p>Connect a machine to browse and install Apps from the Store.</p>
@@ -361,10 +366,14 @@ export const StoreWindow = memo(function StoreWindow({
             </div>
 
             {error && apps.length === 0 && !notConfigured ? (
-              <div className="store-empty" data-store-locked={locked ? "true" : undefined}>
-                <p role="alert" data-store-error>{error}</p>
-                <ActionButton kind="secondary" onClick={retry}>Retry</ActionButton>
-              </div>
+              <ListLoadFailed
+                message={error}
+                onRetry={retry}
+                className="store-empty"
+                retryAction="store-retry"
+                wrapperProps={{ "data-store-locked": locked ? "true" : undefined }}
+                messageProps={{ "data-store-error": "" }}
+              />
             ) : notConfigured ? (
               <div className="store-empty" data-store-not-configured>
                 <p>{notConfigured}</p>

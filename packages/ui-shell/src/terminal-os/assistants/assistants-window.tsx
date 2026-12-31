@@ -16,6 +16,7 @@ import { widthFromDrag, type WindowTab } from "@chariox/terminal-os-model"
 import { AgentDot } from "../agent-pane.js"
 import { Icon } from "../icon.js"
 import { KernelStatus, LiveKernelStatus, rowConnectivity } from "../kernel-status.js"
+import { ListLoadFailed, useDirectoryListState } from "../list-load-state.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { OptionChooser } from "../option-chooser.js"
 import { ProviderIcon } from "../provider-icon.js"
@@ -92,23 +93,11 @@ export const AssistantsWindow = memo(function AssistantsWindow({
   )
   const minuteNow = useMinuteNow(panelVisible && visibleAssistants.length > 0)
 
-  const directoryState = useSyncExternalStore(
-    navigator.directoryPhase?.subscribe ?? noopSubscribe,
-    () => navigator.directoryPhase?.get().state ?? "ready",
-  )
-  const loadingRooms = useSyncExternalStore(
-    navigator.rooms?.subscribe ?? noopSubscribe,
-    () => {
-      if (!navigator.rooms) return false
-      const state = navigator.rooms.get()
-      return kernels.some(kernel => {
-        if (!kernel.availability.listed) return false
-        if (activeMachineFilter && kernel.id !== activeMachineFilter) return false
-        return roomsOf(state, kernel.id).phase.state === "loading"
-      })
-    },
-  )
-  const loadingAssistants = visibleAssistants.length === 0 && (directoryState === "loading" || loadingRooms)
+  const assistantsList = useDirectoryListState(navigator, {
+    hasItems: visibleAssistants.length > 0,
+    roomKernels: kernels,
+    roomKernelFilter: activeMachineFilter,
+  })
 
   const defaultAssistant = useMemo(() => defaultAssistantOf(assistants), [assistants])
   const defaultKey = defaultAssistant ? assistantKey(defaultAssistant) : null
@@ -238,14 +227,14 @@ export const AssistantsWindow = memo(function AssistantsWindow({
             </div>
 
             <div className="assistants-panel-list" role="group" aria-label="Assistants">
-              {visibleAssistants.length === 0 ? (
-                loadingAssistants ? (
-                  <p className="assistants-panel-empty" data-deferred-loading="true" data-assistants-loading="true">Loading assistants…</p>
-                ) : (
-                  <p className="assistants-panel-empty">
-                    {activeMachineLabel ? `No assistants on ${activeMachineLabel}.` : "No assistants yet."}
-                  </p>
-                )
+              {assistantsList.state === "loading" ? (
+                <p className="assistants-panel-empty" data-deferred-loading="true" data-assistants-loading="true">Loading assistants…</p>
+              ) : assistantsList.state === "failed" ? (
+                <p className="assistants-panel-empty" data-assistants-panel-error>Couldn’t load assistants.</p>
+              ) : assistantsList.state === "empty" ? (
+                <p className="assistants-panel-empty">
+                  {activeMachineLabel ? `No assistants on ${activeMachineLabel}.` : "No assistants yet."}
+                </p>
               ) : (
                 visibleAssistants.map(row => {
                   const key = assistantKey(row)
@@ -303,10 +292,18 @@ export const AssistantsWindow = memo(function AssistantsWindow({
             roomBrowser={roomBrowser}
             onOpenBrowserTab={onOpenBrowserTab}
           />
-        ) : loadingAssistants && !selectedRemoved ? (
+        ) : !selectedRemoved && assistantsList.state === "loading" ? (
           <div className="assistants-empty-canvas" data-assistants-loading="true" data-deferred-loading="true">
             <p>Loading assistants…</p>
           </div>
+        ) : !selectedRemoved && assistantsList.state === "failed" ? (
+          <ListLoadFailed
+            message="Couldn’t load assistants."
+            onRetry={assistantsList.retry}
+            className="assistants-empty-canvas"
+            retryAction="assistants-retry"
+            wrapperProps={{ "data-assistants-error": "" }}
+          />
         ) : (
           <div className="assistants-empty-canvas" data-assistants-empty data-assistant-removed={selectedRemoved || undefined}>
             <h2>{selectedRemoved ? "This assistant was removed" : "No assistant selected"}</h2>

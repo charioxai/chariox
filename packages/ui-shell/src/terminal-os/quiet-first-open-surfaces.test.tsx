@@ -5,7 +5,17 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import { createDataStore, type ClientStorage, type KernelId, type KernelsState, type Navigator, type OutlineKernel, type RoomsState } from "@chariox/terminal-domain"
+import {
+  createDataStore,
+  desktopAppsResource,
+  type ClientStorage,
+  type KernelId,
+  type KernelsState,
+  type Navigator,
+  type OutlineKernel,
+  type PersonAssistantRow,
+  type RoomsState,
+} from "@chariox/terminal-domain"
 import { initialShellState, type WindowTab } from "@chariox/terminal-os-model"
 
 import { DataProvider } from "./data/data-context.js"
@@ -46,13 +56,35 @@ const listedConnectedKernel = (id: KernelId, name: string): OutlineKernel => ({
   capabilities: { canCreateRooms: true, canListWorkspaces: true },
 }) as unknown as OutlineKernel
 
-test("StoreWindow stays quiet with data-deferred-loading while directory or catalog loads, never flashing Connect a machine", async t => {
+const sampleAssistant = (kernelId: KernelId, machine: string): PersonAssistantRow => ({
+  id: "asst-1",
+  kernel_id: kernelId,
+  machine,
+  unreachable: false,
+  name: "Desk helper",
+  is_default: true,
+  default_since_ms: 1_000,
+  status: "idle",
+  provider: "claude",
+  model: "claude-opus-4-6",
+  account_profile: null,
+  last_active_ms: 1_000,
+  session_id: null,
+  agent_id: null,
+})
+
+test("StoreWindow treats failed directory as its own retryable state, never flashing Connect a machine, and uses Try again on catalog failure", async t => {
   const dir = storeOf<{ state: "loading" | "ready" | "failed"; reason?: string }>({ state: "loading" })
   const kernels = storeOf(emptyKernelsState())
+  let refreshCount = 0
+  let catalogMode: "hang" | "fail" = "hang"
   const navigator = {
     directoryPhase: dir,
     kernels,
-    requestKernel: () => new Promise(() => {}),
+    refreshDirectory: async () => { refreshCount += 1 },
+    requestKernel: () => catalogMode === "fail"
+      ? Promise.reject(new Error("store offline"))
+      : new Promise(() => {}),
   } as unknown as Navigator
   const host = document.createElement("div")
   document.body.append(host)
@@ -73,13 +105,25 @@ test("StoreWindow stays quiet with data-deferred-loading while directory or cata
   assert.equal(host.querySelector("[data-store-no-machine]") === null, true, "must not flash Connect a machine while directory is loading")
   assert.ok(host.querySelector("[data-store-loading='true'][data-deferred-loading='true']") !== null, "renders deferred Store loader while directory loads")
 
+  // Directory failed: must render plain error + Try again, never false "Connect a machine" and never spin forever.
   await act(async () => { dir.set({ state: "failed", reason: "directory unavailable" }) })
-  assert.ok(host.querySelector("[data-store-no-machine]") !== null, "shows fallback rather than spinning forever when directory fails")
+  assert.equal(host.querySelector("[data-store-no-machine]") === null, true, "must never show Connect a machine when directory fails")
   assert.equal(host.querySelector("[data-store-loading='true']") === null, true, "clears Store loading state when directory fails")
+  const dirAlert = host.querySelector("[role='alert']")
+  const dirRetry = host.querySelector<HTMLButtonElement>("[data-action='store-retry']")
+  assert.ok(dirAlert !== null, "renders alert when Store directory fails")
+  assert.match(dirAlert.textContent ?? "", /Couldn’t load the Store\./)
+  assert.ok(dirRetry !== null && dirRetry.textContent?.trim() === "Try again", "offers Try again when Store directory fails")
 
+  await act(async () => { dirRetry.click() })
+  assert.equal(refreshCount, 1, "Try again invokes navigator.refreshDirectory()")
+
+  // Settled empty: real Connect a machine renders once directory is ready with zero machines.
   await act(async () => { dir.set({ state: "ready" }) })
+  assert.equal(host.querySelector("[data-action='store-retry']") === null, true, "clears directory error once ready")
   assert.ok(host.querySelector("[data-store-no-machine]") !== null, "shows Connect a machine once directory settles with no machines")
 
+  // Recovery with a real machine: cold catalog load carries deferred-loading, and catalog error uses Try again.
   const k1 = listedConnectedKernel(kid("k-store"), "Mac Mini")
   await act(async () => {
     root.render(
@@ -94,13 +138,33 @@ test("StoreWindow stays quiet with data-deferred-loading while directory or cata
   })
   assert.ok(host.querySelector("[data-store-loading='true'][data-deferred-loading='true']") !== null, "cold catalog load carries data-deferred-loading=true")
   assert.match(host.textContent ?? "", /Loading Store…/)
+
+  catalogMode = "fail"
+  const k2 = listedConnectedKernel(kid("k-store-2"), "Studio")
+  await act(async () => {
+    root.render(
+      <StoreWindow
+        navigator={navigator}
+        kernels={[k2]}
+        initialKernelId={k2.id}
+        compact={false}
+        openApp={() => {}}
+      />,
+    )
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+  const catalogRetry = host.querySelector<HTMLButtonElement>("[data-action='store-retry']")
+  assert.ok(host.querySelector("[data-store-error]") !== null, "renders catalog error text")
+  assert.ok(catalogRetry !== null && catalogRetry.textContent?.trim() === "Try again", "Store catalog error button reads Try again (not Retry)")
 })
 
-test("SettingsNotificationsPage stays quiet while directory loads and only shows Connect a machine once settled empty", async t => {
+test("SettingsNotificationsPage treats failed directory as its own retryable state and recovers cleanly after Try again", async t => {
   const dir = storeOf<{ state: "loading" | "ready" | "failed"; reason?: string }>({ state: "loading" })
+  let refreshCount = 0
   const navigator = {
     directoryPhase: dir,
     kernels: storeOf(emptyKernelsState()),
+    refreshDirectory: async () => { refreshCount += 1 },
   } as unknown as Navigator
   const host = document.createElement("div")
   document.body.append(host)
@@ -108,31 +172,57 @@ test("SettingsNotificationsPage stays quiet while directory loads and only shows
   t.after(() => { act(() => { root.unmount() }); host.remove() })
 
   const dataStore = createDataStore({ principal: "owner-1", persistence: null })
-  await act(async () => {
-    root.render(
-      <DataProvider store={dataStore}>
-        <SettingsNotificationsPage
-          navigator={navigator}
-          kernels={[]}
-          storage={emptyMemoryStorage()}
-          principal="owner-1"
-        />
-      </DataProvider>,
-    )
-  })
+  const renderWith = async (kernels: readonly OutlineKernel[]) => {
+    await act(async () => {
+      root.render(
+        <DataProvider store={dataStore}>
+          <SettingsNotificationsPage
+            navigator={navigator}
+            kernels={kernels}
+            storage={emptyMemoryStorage()}
+            principal="owner-1"
+          />
+        </DataProvider>,
+      )
+    })
+  }
+
+  await renderWith([])
   assert.doesNotMatch(host.textContent ?? "", /Connect a machine to manage App notifications/)
   assert.ok(host.querySelector("[data-notifications-loading='true'][data-deferred-loading='true']") !== null)
 
+  // Directory failed: plain sentence + Try again, never false "Connect a machine".
   await act(async () => { dir.set({ state: "failed", reason: "directory unavailable" }) })
-  assert.match(host.textContent ?? "", /Connect a machine to manage App notifications/)
-  assert.equal(host.querySelector("[data-notifications-loading='true']") === null, true, "clears App notifications loading state when directory fails")
+  assert.doesNotMatch(host.textContent ?? "", /Connect a machine to manage App notifications/, "must not show Connect a machine when directory fails")
+  assert.equal(host.querySelector("[data-notifications-loading='true']") === null, true, "clears loading state when directory fails")
+  const notifAlert = host.querySelector("[data-notifications-error]")
+  const notifRetry = host.querySelector<HTMLButtonElement>("[data-action='notifications-retry']")
+  assert.ok(notifAlert !== null && notifAlert.getAttribute("role") === "alert")
+  assert.match(notifAlert.textContent ?? "", /Couldn’t load App notifications\./)
+  assert.ok(notifRetry !== null && notifRetry.textContent?.trim() === "Try again")
 
-  await act(async () => { dir.set({ state: "ready" }) })
+  await act(async () => { notifRetry.click() })
+  assert.equal(refreshCount, 1, "Try again invokes navigator.refreshDirectory()")
+
+  // Recovering with a listed machine + installed app shows the real notification card with no failure notice.
+  const k1 = listedConnectedKernel(kid("k-notif"), "Mac Mini")
+  await act(async () => {
+    dataStore.put(desktopAppsResource, k1.id, undefined, [
+      { installationId: "inst-todo", appId: "com.chariox.todo", name: "ToDo", icon: null },
+    ])
+    dir.set({ state: "ready" })
+  })
+  await renderWith([k1])
+  assert.equal(host.querySelector("[data-notifications-error]") === null, true, "clears failure notice after recovery")
+  assert.ok(host.querySelector("[data-app-rule-row='com.chariox.todo']") !== null, "renders real app notification card after recovery")
+
+  // Settled empty: real Connect a machine copy renders only when directory is ready and empty.
+  await renderWith([])
   assert.match(host.textContent ?? "", /Connect a machine to manage App notifications/)
   assert.equal(host.querySelector("[data-notifications-loading='true']") === null, true)
 })
 
-test("AssistantsWindow stays quiet while directory or machine rooms load, never flashing No assistants yet", async t => {
+test("AssistantsWindow treats failed directory and failed machine rooms as retryable states, never flashing No assistants yet", async t => {
   const dir = storeOf<{ state: "loading" | "ready" | "failed"; reason?: string }>({ state: "loading" })
   const k1 = listedConnectedKernel(kid("k-asst"), "Studio")
   const rooms = storeOf({
@@ -142,37 +232,65 @@ test("AssistantsWindow stays quiet while directory or machine rooms load, never 
       phase: { state: "loading" },
     },
   } as unknown as RoomsState)
+  let refreshCount = 0
+  const reconnected: KernelId[] = []
   const navigator = {
     directoryPhase: dir,
     kernels: storeOf(emptyKernelsState()),
     rooms,
+    launch: storeOf({ byKernel: {} }),
+    stops: { turns: storeOf([]) },
+    prompts: {
+      creationIssues: storeOf({}),
+      pending: storeOf([]),
+      failures: storeOf([]),
+      settingRefusals: storeOf([]),
+      shown: () => {},
+      dismissFailure: () => {},
+    },
+    refreshDirectory: async () => { refreshCount += 1 },
+    reconnectKernel: (id: KernelId) => { reconnected.push(id) },
   } as unknown as Navigator
   const tab: WindowTab = { id: "win-asst", kind: "feature", feature: "assistants", title: "Assistants" } as unknown as WindowTab
+  const prevRaf = window.requestAnimationFrame
+  const prevCaf = window.cancelAnimationFrame
+  window.requestAnimationFrame = cb => Number(setTimeout(() => cb(Date.now()), 0))
+  window.cancelAnimationFrame = id => clearTimeout(id)
   const host = document.createElement("div")
   document.body.append(host)
   const root = createRoot(host)
-  t.after(() => { act(() => { root.unmount() }); host.remove() })
-
-  await act(async () => {
-    root.render(
-      <AssistantsWindow
-        tab={tab}
-        navigator={navigator}
-        kernels={[k1]}
-        assistants={[]}
-        selectedKey={null}
-        focused={true}
-        onSelect={() => {}}
-        onCreate={() => {}}
-        onSetDefault={() => {}}
-      />,
-    )
+  t.after(() => {
+    act(() => { root.unmount() })
+    host.remove()
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCaf
   })
+
+  const renderAssistants = async (assistants: readonly PersonAssistantRow[]) => {
+    await act(async () => {
+      root.render(
+        <AssistantsWindow
+          tab={tab}
+          navigator={navigator}
+          kernels={[k1]}
+          assistants={assistants}
+          selectedKey={null}
+          focused={true}
+          onSelect={() => {}}
+          onCreate={() => {}}
+          onSetDefault={() => {}}
+          sessionFor={() => null}
+        />,
+      )
+    })
+  }
+
+  await renderAssistants([])
   assert.doesNotMatch(host.textContent ?? "", /No assistants yet/)
   assert.doesNotMatch(host.textContent ?? "", /No assistant selected/)
   assert.equal(host.querySelectorAll("[data-assistants-loading='true'][data-deferred-loading='true']").length, 2)
 
-  // Directory failed and rooms settled: must show fallback, never spin on "Loading assistants…".
+  // Case 1: directory failed while rooms settled -> plain failed sentence + Try again (never "No assistants yet" or "No assistant selected").
   await act(async () => {
     dir.set({ state: "failed", reason: "directory unavailable" })
     rooms.set({
@@ -183,12 +301,53 @@ test("AssistantsWindow stays quiet while directory or machine rooms load, never 
       },
     } as unknown as RoomsState)
   })
-  assert.match(host.textContent ?? "", /No assistants yet\./)
+  assert.doesNotMatch(host.textContent ?? "", /No assistants yet/, "directory failure must not claim No assistants yet")
+  assert.doesNotMatch(host.textContent ?? "", /No assistant selected/, "directory failure must not claim No assistant selected")
   assert.equal(host.querySelector("[data-assistants-loading='true']") === null, true, "clears Assistants loading state when directory fails")
+  assert.ok(host.querySelector("[data-assistants-panel-error]") !== null, "panel shows failed line instead of empty text")
+  const asstAlert = host.querySelector("[data-assistants-error]")
+  const asstRetry = host.querySelector<HTMLButtonElement>("[data-action='assistants-retry']")
+  assert.ok(asstAlert !== null && asstAlert.getAttribute("role") === "alert")
+  assert.match(asstAlert.textContent ?? "", /Couldn’t load assistants\./)
+  assert.ok(asstRetry !== null && asstRetry.textContent?.trim() === "Try again")
 
-  // Restore loading rooms and verify directory ready still waits for rooms.
+  await act(async () => { asstRetry.click() })
+  assert.equal(refreshCount, 1, "Try again invokes navigator.refreshDirectory() on directory failure")
+
+  // Case 2: directory ready, machine rooms failed -> plain failed sentence + Try again invokes navigator.reconnectKernel(k1.id).
   await act(async () => {
     dir.set({ state: "ready" })
+    rooms.set({
+      [k1.id]: {
+        projects: [],
+        rooms: [],
+        phase: { state: "failed", reason: "connection lost" },
+      },
+    } as unknown as RoomsState)
+  })
+  assert.doesNotMatch(host.textContent ?? "", /No assistants yet/, "rooms failure must not claim No assistants yet")
+  assert.doesNotMatch(host.textContent ?? "", /No assistant selected/, "rooms failure must not claim No assistant selected")
+  const roomsRetry = host.querySelector<HTMLButtonElement>("[data-action='assistants-retry']")
+  assert.ok(roomsRetry !== null && roomsRetry.textContent?.trim() === "Try again")
+  await act(async () => { roomsRetry.click() })
+  assert.deepEqual(reconnected, [k1.id], "Try again invokes navigator.reconnectKernel() for failed machine rooms")
+
+  // Recovery after Try again: rooms ready + assistant row -> failure notice clears and real assistant renders.
+  await act(async () => {
+    rooms.set({
+      [k1.id]: {
+        projects: [],
+        rooms: [],
+        phase: { state: "ready" },
+      },
+    } as unknown as RoomsState)
+  })
+  await renderAssistants([sampleAssistant(k1.id, k1.name)])
+  assert.equal(host.querySelector("[data-assistants-error]") === null, true, "clears failure notice once assistant loads")
+  assert.ok(host.querySelector("[data-assistant-item]") !== null, "renders real assistant row after recovery")
+
+  // Loading rooms while directory ready still waits quietly.
+  await act(async () => {
     rooms.set({
       [k1.id]: {
         projects: [],
@@ -197,6 +356,7 @@ test("AssistantsWindow stays quiet while directory or machine rooms load, never 
       },
     } as unknown as RoomsState)
   })
+  await renderAssistants([])
   assert.doesNotMatch(host.textContent ?? "", /No assistants yet/)
 
   // Once k1 rooms settle ready with 0 assistants, real empty state renders.
@@ -259,5 +419,5 @@ test("ExtensionsWindow defers placeholder visibility while Room apps are not yet
       },
     } as unknown as RoomsState)
   })
-  assert.equal(host.querySelector("[data-extensions-window][data-deferred-loading='true']") === null, true, "clears deferred marker once noRoomConfirmed")
+  assert.equal(host.querySelector("[data-extensions-window][data-deferred-loading='true']"), null, "clears deferred marker once noRoomConfirmed")
 })

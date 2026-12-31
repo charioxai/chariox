@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Notifications (lazy-loaded chunk): per-App and per-agent-kind notification delivery switches (Allow, Banner, Sound).
 import { Switch } from "../design-system/Switch.js"
-import { memo, useMemo, useSyncExternalStore } from "react"
+import { memo, useMemo } from "react"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
   desktopAppsResource,
@@ -18,6 +18,7 @@ import { useNotificationPreferences } from "./data/use-notification-preferences.
 import { useOptionalHolders } from "./data/use-resource.js"
 import { AppIconArtwork } from "./app-icon.js"
 import { Icon } from "./icon.js"
+import { ListLoadFailed, useDirectoryListState } from "./list-load-state.js"
 import { originIconName } from "./notification-center/origin-badge.js"
 
 const settingsNotificationsStyles = `
@@ -75,8 +76,6 @@ function NotificationSwitchRow({
   )
 }
 
-const noopSubscribe = () => () => {}
-
 const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
   navigator,
   kernels,
@@ -88,10 +87,6 @@ const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
   readonly storage: ClientStorage
   readonly principal: string | null
 }) {
-  const directoryState = useSyncExternalStore(
-    navigator.directoryPhase?.subscribe ?? noopSubscribe,
-    () => navigator.directoryPhase?.get().state ?? "ready",
-  )
   const appRules = usePersonInboxAppRules(kernels, "all")
   const setAppRule = useSetAppNotificationRule(navigator)
   const appHolders = useOptionalHolders(desktopAppsResource)
@@ -126,6 +121,7 @@ const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
     }
     return [...byId.values()]
   }, [appRules, appHolders, kernels])
+  const appListState = useDirectoryListState(navigator, { hasItems: mergedApps.length > 0 })
 
   const setAppEnabled = (kernelIds: readonly KernelId[], appId: string, displayName: string, nextEnabled: boolean) => {
     const nextRule: AppNotificationRule = nextEnabled ? "banner_and_sound" : "off"
@@ -163,12 +159,19 @@ const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
       <p className="settings-notif-note">Choose which Apps and agents can notify you, and whether they show a banner or play a sound.</p>
 
       <h4 className="settings-window-section">Apps</h4>
-      {mergedApps.length === 0 ? (
-        directoryState === "loading" ? (
-          <p className="settings-notif-note" data-deferred-loading="true" data-notifications-loading="true">Loading App notifications…</p>
-        ) : (
-          <p className="settings-notif-note">Connect a machine to manage App notifications.</p>
-        )
+      {appListState.state === "loading" ? (
+        <p className="settings-notif-note" data-deferred-loading="true" data-notifications-loading="true">Loading App notifications…</p>
+      ) : appListState.state === "failed" ? (
+        <ListLoadFailed
+          layout="inline"
+          message="Couldn’t load App notifications."
+          onRetry={appListState.retry}
+          className="settings-notif-note"
+          retryAction="notifications-retry"
+          wrapperProps={{ "data-notifications-error": "" }}
+        />
+      ) : appListState.state === "empty" ? (
+        <p className="settings-notif-note">Connect a machine to manage App notifications.</p>
       ) : (
         <div className="settings-notif-list" role="list" aria-label="App notifications">
           {mergedApps.map(row => {
