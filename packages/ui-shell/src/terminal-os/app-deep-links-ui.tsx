@@ -17,16 +17,20 @@ import { AppIconArtwork } from "./app-icon.js"
 import { Icon } from "./icon.js"
 
 const appLinkStyles = `
-.terminal-os .ap-app-link-group { display: inline-flex; align-items: stretch; max-width: 100%; border: var(--rule); border-radius: var(--tooltip-radius); background: var(--panel); vertical-align: baseline; overflow: hidden; }
+.terminal-os .ap-app-link-group { display: inline-flex; align-items: stretch; max-width: 100%; border: var(--rule); border-radius: var(--tooltip-radius); background: var(--panel); vertical-align: baseline; }
 .terminal-os .ap-app-link-group:has(.ap-app-link:hover, .ap-app-link:focus-visible, .ap-app-link-external:hover, .ap-app-link-external:focus-visible) { border-color: var(--accent); }
-.terminal-os .ap-app-link { display: inline-flex; align-items: center; gap: var(--tooltip-offset); min-width: 0; max-width: 100%; padding: calc(var(--density-pad-block) / 4) var(--tooltip-pad-inline); border: var(--rule); border-radius: var(--tooltip-radius); background: var(--panel); color: var(--ink); text-decoration: none; vertical-align: baseline; }
-.terminal-os .ap-app-link-group > .ap-app-link { border: 0; border-radius: 0; background: transparent; }
+.terminal-os .ap-app-link { position: relative; display: inline-flex; align-items: center; gap: var(--tooltip-offset); min-width: 0; max-width: 100%; padding: calc(var(--density-pad-block) / 4) var(--tooltip-pad-inline); border: var(--rule); border-radius: var(--tooltip-radius); background: var(--panel); color: var(--ink); text-decoration: none; vertical-align: baseline; }
+.terminal-os .ap-app-link-group > .ap-app-link { border: 0; border-radius: var(--tooltip-radius) 0 0 var(--tooltip-radius); background: transparent; }
 .terminal-os .ap-app-link:hover, .terminal-os .ap-app-link:focus-visible { background: var(--surface-hover); border-color: var(--accent); outline: 0; }
 .terminal-os .ap-app-link-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .ap-app-link-icon, .terminal-os .ap-app-link .icon { width: var(--ap-small); height: var(--ap-small); flex: 0 0 auto; object-fit: contain; }
-.terminal-os .ap-app-link-external { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; padding: calc(var(--density-pad-block) / 4) calc(var(--tooltip-pad-inline) * 0.8); border-left: var(--rule); color: var(--muted); text-decoration: none; }
+.terminal-os .ap-app-link-external { position: relative; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; padding: calc(var(--density-pad-block) / 4) calc(var(--tooltip-pad-inline) * 0.8); border-left: var(--rule); border-radius: 0 var(--tooltip-radius) var(--tooltip-radius) 0; color: var(--muted); text-decoration: none; }
 .terminal-os .ap-app-link-external:hover, .terminal-os .ap-app-link-external:focus-visible { background: var(--surface-hover); color: var(--ink); outline: 0; }
 .terminal-os .ap-app-link-external .icon { width: var(--ap-small); height: var(--ap-small); flex: 0 0 auto; }
+@media (max-width: 700px), (pointer: coarse) {
+  .terminal-os .ap-app-link-external { min-width: 44px; }
+  .terminal-os .ap-app-link::after, .terminal-os .ap-app-link-external::after { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 44px; transform: translateY(-50%); }
+}
 `
 
 function ensureAppLinkStyles() {

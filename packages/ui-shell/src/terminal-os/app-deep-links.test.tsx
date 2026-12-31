@@ -166,6 +166,12 @@ test("row 3316: AppDeepLinkChip opens App on plain click, keeps real href for mo
   assert.equal(external.getAttribute("target"), "_blank")
   assert.equal(external.getAttribute("aria-label"), "Open chariox #5071 in browser")
 
+  // Phone / coarse-pointer touch target stays 44x44 without inflating line height or overlapping the chip.
+  const linkStyles = document.getElementById("chariox-app-link-styles")?.textContent ?? ""
+  assert.doesNotMatch(linkStyles, /\.ap-app-link-group\s*\{[^}]*overflow:\s*hidden/, "group must not clip the 44px vertical touch pseudo-element")
+  assert.match(linkStyles, /@media \(max-width: 700px\), \(pointer: coarse\)\s*\{[^}]*\.terminal-os \.ap-app-link-external\s*\{\s*min-width:\s*44px;\s*\}/)
+  assert.match(linkStyles, /\.terminal-os \.ap-app-link::after,\s*\.terminal-os \.ap-app-link-external::after\s*\{[^}]*left:\s*0;\s*right:\s*0;[^}]*height:\s*44px;/)
+
   // Plain left click opens the App and prevents browser navigation.
   const plainClick = new window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })
   await act(async () => { chip.dispatchEvent(plainClick) })
