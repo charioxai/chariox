@@ -2236,7 +2236,7 @@ export class Mirror2 {
   // Row 2271: and until this viewer's mouse gives a reason (wantWheel) after the last question.
   wheelRefreshDeferred(stream) {
     const now = Date.now();
-    return (stream.wheelWantedAt ?? -1) <= (stream.wheelAt ?? 0)
+    return ((stream.wheelAt ?? 0) > 0 && (stream.wheelWantedAt ?? -1) <= stream.wheelAt)
       || this.recentInput(stream)
       || now - (stream.movedAt ?? 0) < QUIET_MS
       || now - (stream.scrollInputAt ?? 0) < QUIET_MS;
@@ -2253,9 +2253,10 @@ export class Mirror2 {
   // The viewer's own scroll position coming back is not news to that viewer.
   // Y3-C1a: whether the page takes the wheel is asked on a snapshot, after the page's script changed its DOM (a library sets
   // itself up) at most once a second, and otherwise every WHEEL_RECHECK_MS (a listener added or removed by a timer).
-  async askWheel(stream, world) {
+  async askWheel(stream, world, reset = false) {
     const since = Date.now() - (stream.wheelAt ?? 0);
-    if (this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
+    if (reset) stream.wheelNodes = new Set();
+    else if (this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
     // A busy renderer that does not answer keeps the last answer.
     const next = await pageWheelTargets(world).catch(() => null);
