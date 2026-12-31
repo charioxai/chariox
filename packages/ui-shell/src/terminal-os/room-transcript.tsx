@@ -250,8 +250,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   const whole = !comeNear || wholeAnswers || latest || readOnly || turn.lifecycle === "open"
   // Every Room update renders every turn; a turn whose rows and loaded blobs are unchanged keeps its projection.
   const inputs: unknown[] = [turn, agentId, catalog, ...(turn.blobs ?? []).map(blob => transcript.blobs[blob.blob_id])]
-  if (comeNear) inputs.push(whole)
-  const { absorbed, entries, content } = useUnchanged(inputs, () => turnContent(turn, transcript, agentId, catalog, whole))
+  const { absorbed, entries, content, replaced } = useUnchanged(inputs, () => turnContent(turn, transcript, agentId, catalog))
   const prompt = entries.find(entry => entry.role === "user")
   const usageResumePrompt = isUsageResumePrompt(turn, prompt?.sourceText ?? prompt?.text ?? "")
   const wakePrompt = prompt !== undefined && !usageResumePrompt ? visibleKernelWakePrompt(turn, prompt.sourceText ?? prompt.text) : undefined
@@ -386,7 +385,9 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
         const { item } = part.item
         const unconfirmed = item.kind === "entry" && item.entry.role === "user" && item.entry.promptRole === "steering" && followedByUnconfirmedSteer(flow, part.item.index, transcript, agentId, turn.turn_id)
         const nextUnconfirmed = item.kind === "blob" && followedByUnconfirmedSteer(flow, part.item.index, transcript, agentId, turn.turn_id)
-        body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} unconfirmed={unconfirmed} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly && !wholeAnswers} live={turn.lifecycle === "open"} comeNear={!whole && isAnswer(item.message) ? comeNear : undefined} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} nextUnconfirmed={nextUnconfirmed} />
+        if (!whole && comeNear && item.kind === "entry" && item.entry.role === "assistant" && replaced.has(item.entry.sequence)) {
+          body = <AnswerText entry={item.entry} comeNear={comeNear} />
+        } else body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} unconfirmed={unconfirmed} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly && !wholeAnswers} live={turn.lifecycle === "open"} comeNear={!whole && isAnswer(item.message) ? comeNear : undefined} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} nextUnconfirmed={nextUnconfirmed} />
       } else {
         // The open turn's last call keeps its spinner between calls. Consecutive calls and thoughts fold under one line that says what
         // they did; a plan or a picture is never folded and splits them.
@@ -774,22 +775,28 @@ const RestOfMessage = memo(function RestOfMessage({ message, agentId, transcript
   }, [visible, comeNear, row])
   const missing = message.blobs.filter(blob => !transcript.blobs[blob.blob_id])
   const key = missing.map(blob => blob.blob_id).join()
-  useEffect(() => { if (visible) for (const blob of missing) void session.loadBlob(agentId, blob.blob_id) }, [session, agentId, key, visible])
+  const [asked, setAsked] = useState({ times: 1, round: 0 })
+  // An interrupted read leaves no blob error. Ask again when the new link is ready.
+  const ready = useSyncExternalStore(session.state.subscribe, () => session.state.get().phase === "ready")
+  useEffect(() => {
+    if (!ready || !visible || !key) return
+    setAsked({ times: 1, round: 0 })
+    for (const blob of missing) void session.loadBlob(agentId, blob.blob_id)
+  }, [session, agentId, key, visible, ready])
   const failed = missing.filter(blob => transcript.blobErrors[blob.blob_id])
   // A failed load is asked again quietly, every few seconds and a few times; `round` re-arms the timer when the same blobs fail again.
   // Time without a connection does not count: nobody could answer.
-  const [asked, setAsked] = useState({ times: 1, round: 0 })
   const ask = () => { for (const blob of failed) void session.loadBlob(agentId, blob.blob_id) }
   const gone = failed.length > 0 && asked.times > REST_ASKS
   useEffect(() => {
-    if (!visible || failed.length === 0 || gone) return
+    if (!ready || !visible || failed.length === 0 || gone) return
     const timer = setTimeout(() => {
       const away = session.state.get().phase === "offline"
       if (!away && asked.times < REST_ASKS) ask()
       setAsked({ times: asked.times + (away ? 0 : 1), round: asked.round + 1 })
     }, 5000)
     return () => clearTimeout(timer)
-  }, [session, agentId, failed.map(blob => blob.blob_id).join(), asked, gone, visible])
+  }, [session, agentId, failed.map(blob => blob.blob_id).join(), asked, gone, visible, ready])
   const answer = isAnswer(message)
   if (gone) return <p className="pane-transcript-progress" role="status" data-answer-rest>The rest of this {answer ? "answer" : "message"} could not be loaded. <ActionControl action="pane.disclosure"><button type="button" className="button-secondary button-compact" data-action="load-message-rest" onClick={() => { setAsked({ times: 1, round: asked.round + 1 }); ask() }}>Try again</button></ActionControl></p>
   // Said in words, so a copy across an answer that is not whole yet shows where it was cut.
@@ -914,6 +921,18 @@ const UserPrompt = memo(function UserPrompt({ entry, system: systemTurn = false,
 })
 
 
+// A single text node keeps a loaded answer available to native readers without
+// retaining a potentially large Markdown tree for every turn in the Room.
+function AnswerText({ entry, comeNear }: { entry: TerminalOutputEntry; comeNear: (article: HTMLElement) => void }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const element = ref.current
+    const article = element?.closest<HTMLElement>(".ap-turn")
+    if (element && article) return watchOutput(element, "100% 0px", near => { if (near) comeNear(article) })
+  }, [comeNear])
+  return <div ref={ref} data-answer-text data-entry-key={entry.key} data-seq={entryHistorySequences(entry)} className="pane-transcript-reply">{entry.sourceText ?? entry.text}</div>
+}
+
 const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false, unconfirmed = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly unconfirmed?: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const library = useMarkdownLibrary()
@@ -987,13 +1006,11 @@ function deliveryNote(entry: Pick<TerminalOutputEntry, "noticeReason">): boolean
   return entry.noticeReason === "steer_unconfirmed" || entry.noticeReason === "prompt_unconfirmed" || entry.noticeReason === "agent_deadline_reached"
 }
 
-/** `whole`: false keeps a long answer at its outline row, also when the page that brought the turn brought its text along. */
-function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, agentId: string, catalog: ProviderCatalog | null | undefined, whole: boolean) {
+function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, agentId: string, catalog: ProviderCatalog | null | undefined) {
   const messages = longMessages(turn, transcript)
   const absorbed = new Set(messages.flatMap(message => message.blobs))
   // A message replaces its truncated row only once all of its blobs are here; a part of it would show less than the row does.
-  const drawn = (message: LongMessage) => message.complete && (whole || !isAnswer(message))
-  const complete = messages.filter(drawn)
+  const complete = messages.filter(message => message.complete)
   const replaced = new Set(complete.map(message => message.sequence))
   const rows = turnRows(turn).filter(row => !replaced.has(record(row)?.entry_index as number))
   // What a loaded blob holds beyond the messages' own text is another message; hiding it with the blob would lose it.
@@ -1001,13 +1018,13 @@ function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, ag
   const inline = new Set(turnRows(turn).map(row => record(row)?.entry_index))
   const others = [...absorbed].flatMap(blob => (transcript.blobs[blob.blob_id]?.entries ?? []).filter(entry => !taken.has(entry) && !inline.has(record(entry)?.entry_index)))
   const entries = joinCallRecords(historyEntries([...rows, ...complete.flatMap(message => message.rows), ...others], agentId, turn.turn_id, catalog))
-  const waiting = messages.filter(message => !drawn(message))
+  const waiting = messages.filter(message => !message.complete)
   const content = [
     ...entries.map(entry => ({ kind: "entry" as const, sequence: entry.sequence, entry })),
     ...waiting.map(message => ({ kind: "rest" as const, sequence: message.sequence + 0.5, message })),
     ...(turn.blobs ?? []).filter(blob => !absorbed.has(blob)).map(blob => ({ kind: "blob" as const, sequence: blob.sequence_start, blob })),
   ].sort((a, b) => a.sequence - b.sequence)
-  return { absorbed, entries, content }
+  return { absorbed, entries, content, replaced }
 }
 
 /** `useMemo` over inputs whose number varies: the value is derived again only when one of them is a different object. */
