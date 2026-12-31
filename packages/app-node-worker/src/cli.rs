@@ -428,7 +428,7 @@ mod probe_classification_tests {
             let err = classify_probe_spawn_error(io::Error::from_raw_os_error(errno), false);
             assert!(
                 !err.to_string().contains("APP_NODE_PROBE_UNUSABLE:"),
-                "transient errno {errno} must not be marked cacheably unusable: {err}"
+                "transient errno {errno} must not be marked unusable: {err}"
             );
         }
 
@@ -452,7 +452,7 @@ mod probe_classification_tests {
             classify_probe_exit_status(exit_status)
                 .to_string()
                 .contains("APP_NODE_PROBE_UNUSABLE:"),
-            "deterministic non-zero exit must carry APP_NODE_PROBE_UNUSABLE"
+            "non-zero exit must carry APP_NODE_PROBE_UNUSABLE"
         );
 
         let signal_status = Command::new("/bin/sh")

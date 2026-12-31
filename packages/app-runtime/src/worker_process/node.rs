@@ -58,25 +58,19 @@ struct ProbeCacheKey {
     node_stamp: FileStamp,
 }
 
-#[derive(Debug, Clone)]
-enum ProbeCacheEntry {
-    Verified(NodeRuntimeIdentity),
-    Incompatible,
-}
-
-fn probe_cache() -> &'static Mutex<HashMap<ProbeCacheKey, ProbeCacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<ProbeCacheKey, ProbeCacheEntry>>> = OnceLock::new();
+fn probe_cache() -> &'static Mutex<HashMap<ProbeCacheKey, NodeRuntimeIdentity>> {
+    static CACHE: OnceLock<Mutex<HashMap<ProbeCacheKey, NodeRuntimeIdentity>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn record_probe_cache(key: ProbeCacheKey, entry: ProbeCacheEntry) {
+fn record_probe_cache(key: ProbeCacheKey, identity: NodeRuntimeIdentity) {
     let mut cache = probe_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if cache.len() >= PROBE_CACHE_LIMIT && !cache.contains_key(&key) {
         cache.clear();
     }
-    cache.insert(key, entry);
+    cache.insert(key, identity);
 }
 
 fn parse_supported_node_major(version: &str) -> Option<u32> {
@@ -384,31 +378,26 @@ impl NodeRuntime {
             node_path: canonical_node.clone(),
             node_stamp,
         };
-        if let Some(cached) = probe_cache()
+        // Cache only verified identities; never negatively cache failures so
+        // external recoveries (such as a restored shared library) succeed on retry.
+        if let Some(identity) = probe_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&cache_key)
             .cloned()
         {
-            return match cached {
-                ProbeCacheEntry::Verified(identity) => {
-                    #[cfg(target_os = "macos")]
-                    let (executable, copy, _) = super::wasm::pinned::PrivateCopy::create(
-                        &mut installed,
-                        &std::env::temp_dir(),
-                    )?;
-                    #[cfg(target_os = "linux")]
-                    let executable = installed;
-                    Ok(Self {
-                        executable,
-                        #[cfg(target_os = "macos")]
-                        copy,
-                        node_binary: canonical_node,
-                        identity,
-                    })
-                }
-                ProbeCacheEntry::Incompatible => Err(AotError::Incompatible),
-            };
+            #[cfg(target_os = "macos")]
+            let (executable, copy, _) =
+                super::wasm::pinned::PrivateCopy::create(&mut installed, &std::env::temp_dir())?;
+            #[cfg(target_os = "linux")]
+            let executable = installed;
+            return Ok(Self {
+                executable,
+                #[cfg(target_os = "macos")]
+                copy,
+                node_binary: canonical_node,
+                identity,
+            });
         }
 
         let expected_node_sha = sha256_file(&canonical_node)?;
@@ -439,7 +428,6 @@ impl NodeRuntime {
             match compile::run(&verified, &["identity", "--node", node_arg], &[], 16 * 1024) {
                 Ok(output) => output,
                 Err(AotError::Compile(stderr)) if is_unusable_node_probe(&stderr) => {
-                    record_probe_cache(cache_key, ProbeCacheEntry::Incompatible);
                     return Err(AotError::Incompatible);
                 }
                 Err(err) => return Err(err),
@@ -450,10 +438,9 @@ impl NodeRuntime {
             return Err(AotError::Integrity);
         }
         if parse_supported_node_major(&identity.node_version).is_none() {
-            record_probe_cache(cache_key, ProbeCacheEntry::Incompatible);
             return Err(AotError::Incompatible);
         }
-        record_probe_cache(cache_key, ProbeCacheEntry::Verified(identity.clone()));
+        record_probe_cache(cache_key, identity.clone());
         Ok(Self {
             executable,
             #[cfg(target_os = "macos")]
