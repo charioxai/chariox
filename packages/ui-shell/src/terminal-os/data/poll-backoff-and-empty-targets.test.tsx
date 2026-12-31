@@ -17,7 +17,7 @@ import { createDataStore, type KernelAccessGrantsService, type KernelId, type Na
 import { setPageScreenBlanked } from "../page-screen-blank.js"
 import { DataProvider } from "./data-context.js"
 import { useAgentAccess } from "./use-agent-access.js"
-import { useNotificationSources } from "./use-notification-sources.js"
+import { useNotificationSources, type SourcesInventory } from "./use-notification-sources.js"
 
 function connectedKernel(id: string, protocol = 9999): OutlineKernel {
   return {
@@ -392,6 +392,52 @@ test("row 2766: one failing kernel backs off alone without slowing healthy kerne
     assert.equal(okReads >= 12, true, `healthy kernel must keep 5s cadence while another kernel fails (got ${okReads} reads in 60s)`)
   } finally {
     t.mock.timers.reset()
+    await act(async () => { root.unmount() })
+    host.remove()
+    setPageScreenBlanked(false)
+    if (prevVis) Object.defineProperty(document, "visibilityState", prevVis)
+  }
+})
+
+test("row 2766: useNotificationSources stays loading when machine A answers empty while machine B is still in flight, then shows B's source", async () => {
+  const prevVis = Object.getOwnPropertyDescriptor(document, "visibilityState")
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" })
+  setPageScreenBlanked(false)
+
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+
+  try {
+    let resolveB!: (value: Record<string, unknown>) => void
+    const bPending = new Promise<Record<string, unknown>>(resolve => { resolveB = resolve })
+    const nav = {
+      requestKernel: async (kernelId: KernelId) => {
+        if (kernelId === ("k-a" as KernelId)) return { Watchers: { watchers: [], followers: [] } }
+        return bPending
+      },
+    } as unknown as Navigator
+
+    let latestInventory: SourcesInventory | null = null
+    function InventoryProbe() {
+      latestInventory = useNotificationSources(nav, [connectedKernel("k-a"), connectedKernel("k-b")]).inventory
+      return null
+    }
+    await act(async () => {
+      root.render(<DataProvider store={store}><InventoryProbe /></DataProvider>)
+    })
+    await act(async () => { await flushMicrotasks() })
+    assert.equal(latestInventory, null, "empty answer from machine A while machine B is still reading must keep inventory null")
+
+    resolveB({ Watchers: { watchers: [{ watcher_id: "w-b1" }], followers: [] } })
+    await act(async () => { await flushMicrotasks() })
+    assert.ok(latestInventory !== null, "once machine B answers with a source, inventory must be shown")
+    assert.deepEqual(
+      (latestInventory as SourcesInventory).watchers.map(entry => `${entry.kernelId}:${entry.watcher.watcher_id}`),
+      ["k-b:w-b1"],
+    )
+  } finally {
     await act(async () => { root.unmount() })
     host.remove()
     setPageScreenBlanked(false)

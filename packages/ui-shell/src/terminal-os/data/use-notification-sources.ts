@@ -97,8 +97,12 @@ export function useNotificationSources(navigator: Navigator, outline: readonly O
   // Sources stay listed while their kernel reconnects: only a kernel gone from the outline drops its rows.
   const shown = new Set(outline.map(kernel => kernel.id as string))
   const current = holders.filter(holder => shown.has(holder.kernel ?? ""))
-  const inventory: SourcesInventory | null = read || current.length > 0 ? {
-    watchers: current.flatMap(holder => (holder.data as KernelSources).watchers.map(watcher => ({ kernelId: holder.kernel as KernelId, watcher }))),
+  const watchers = current.flatMap(holder => (holder.data as KernelSources).watchers.map(watcher => ({ kernelId: holder.kernel as KernelId, watcher })))
+  const stored = new Set(current.map(holder => holder.kernel))
+  const activeSources = sourceKernels(outline)
+  const allStored = activeSources.length > 0 && activeSources.every(kernel => stored.has(kernel.id))
+  const inventory: SourcesInventory | null = read || watchers.length > 0 || allStored ? {
+    watchers,
     subscriptions: current.flatMap(holder => (holder.data as KernelSources).subscriptions),
   } : null
   const change = useAction("notification-sources.change", async (work: (sources: KernelWatcherSources) => Promise<void>) => {
