@@ -21,6 +21,7 @@ import { WindowAppIcons, windowAppIcons } from "./window-icon.js"
 import { roomContextLabel } from "./window-title.js"
 import { lookKit, filesLocationOf, filesSplitOf, setFilesLocation, setFilesSplit, swapWindows, toggleWindowMaximized } from "@chariox/terminal-os-model"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
+import { discardEarlyPromptTyping, startEarlyPromptTyping } from "../platform/early-prompt-typing.js"
 // The OS-shaped Web terminal.
 // It takes the signed-in person and client storage from the composition root,
 // so it runs the same over Chariox Cloud or without it.
@@ -31,7 +32,7 @@ import { createRoot } from "react-dom/client"
 import { cloudSignedOut, createStore, deviceLockResource, isAssistantsLoading, localSessionRestarted, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type PersonInbox, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, assistantStatusDot, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type CallAgentRemedy, type PersonAssistantRow } from "@chariox/terminal-domain"
 import {
   deskName, activeDesk, activeTabForFrame, bringTabForward, closeWindow, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, shownRoomTab, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
-  loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, type Desk, type ShellState, type WindowFrame, type WindowTab,
+  loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, loadShellState, type Desk, type ShellState, type WindowFrame, type WindowTab,
 } from "@chariox/terminal-os-model"
 
 import { PasskeyContext } from "./passkey-context.js"
@@ -406,6 +407,27 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   // A locked phone starts locked: the live state, not the end of a wait, opens it.
   const lock = options.localKernelId && options.screenLock ? deviceLockResource.sanitize(options.screenLock) : undefined
   if (lock?.locked) options.data.put(deviceLockResource, options.localKernelId!, undefined, lock)
+  // Row 2924 / 3153: arm the off-screen early typing sink from first paint until PromptBar mounts (dropped on lock, popout or missing principal).
+  const initialPrincipal = options.identity.lastPrincipal()
+  if (lock?.locked || windowPopoutTarget(document.URL) || !initialPrincipal) {
+    discardEarlyPromptTyping(document)
+  } else {
+    const savedFocus = options.storage.read(focusKey(initialPrincipal))
+    const restored = loadShellState(options.storage, initialPrincipal)
+    const front = restored.kind === "restored" ? shellPromptContext(restored.state) : null
+    const expectedRecipient = front?.window?.kind === "room"
+      ? front.window.activeAgentId
+        ? `agent:${front.window.room.kernelId}/${front.window.room.sessionId}/${front.window.activeAgentId}`
+        : savedFocus?.kind === "room" && savedFocus.agent.kernelId === front.window.room.kernelId && savedFocus.agent.sessionId === front.window.room.sessionId
+          ? `agent:${savedFocus.agent.kernelId}/${savedFocus.agent.sessionId}/${savedFocus.agent.agentId}`
+          : null
+      : savedFocus?.kind === "assistant"
+        ? `assistant:${savedFocus.key}`
+        : savedFocus?.kind === "room"
+          ? `agent:${savedFocus.agent.kernelId}/${savedFocus.agent.sessionId}/${savedFocus.agent.agentId}`
+          : null
+    startEarlyPromptTyping(document, { expectedPrincipal: initialPrincipal, expectedRecipient, locked: false })
+  }
   const reactRoot = createRoot(root)
   // Owned here, not by a render: the first render opens the remembered Rooms, and React may start that render over, which must reuse them.
   const roomViews = new RoomViewRegistry()
@@ -416,6 +438,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   reactRoot.render(<DataProvider store={options.data}>{shell}</DataProvider>)
   return () => {
     disposed = true
+    discardEarlyPromptTyping(document)
     switchAbort?.abort()
     landscape.dispose()
     stopPresses()
@@ -428,7 +451,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
 
 function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringingCalls, assistants: providedAssistants, pageUpdate, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, onRevealListener, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void; readonly onRevealListener?: (listener: () => void) => void }) {
   const [shellRevealed, setShellRevealed] = useState(false)
-  useEffect(() => { onRevealListener?.(() => setShellRevealed(true)) }, [onRevealListener])
+  useLayoutEffect(() => { onRevealListener?.(() => setShellRevealed(true)) }, [onRevealListener])
   // The press-opened surfaces' styles are asked for at once, not at the first idle moment, so that an early press does not wait for them.
   useEffect(() => { void pressStylesReady(); prefetchLazySurfaces() }, [])
   useCloseShellRegistries(navigator)
@@ -1342,6 +1365,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     setPageScreenBlanked(screenBlanked)
     return () => setPageScreenBlanked(false)
   }, [screenBlanked])
+  useLayoutEffect(() => {
+    if (hideKeptContent || session.status === "failed" || (session.status === "ready" && popouts.child && !shown)) {
+      discardEarlyPromptTyping(host.ownerDocument)
+    }
+  }, [hideKeptContent, session.status, popouts.child, shown, host])
   const desktopCalendar = !compact && !enforcedLock && !popouts.child && session.status === "ready"
     ? calendarFor(selectedMachine.kernel?.id ?? null) : undefined
   const [lockEmergencyCall, setLockEmergencyCall] = useState<{ readonly callId: string | null; readonly placing: boolean }>({ callId: null, placing: false })
@@ -2055,7 +2083,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       {needsEnvironmentBridge ? <Suspense fallback={null}><LazyEnvironmentPopoutsBridge navigator={navigator} kernels={outline} state={environmentState} onState={handleEnvironmentState} /></Suspense> : null}
       {needsPopoutsBridge ? <Suspense fallback={null}><LazyWindowPopoutsBridge session={session} href={href} content={environment.content} initialPopups={initialPopups} onState={handlePopoutsState} /></Suspense> : null}
       {shown ? <ReadyDesktop shellRevealed={shellRevealed} directoryReady={directoryState === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} withdraw={withdraw} dictationRecorder={dictation} openDictationSettings={openDictationSettings} openVault={onDeskOpenVault} favorites={favorites} favoriteActions={stableFavoriteActions} builtins={desktopBuiltins} machineApps={machineApps} onAppUninstalled={handleAppUninstalled} appUninstallRevision={appUninstallRevision} roomViews={roomViews} openRoom={openRoom} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={popOutWindowForDesktop} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} desktopCovered={overlay !== null || Boolean(phoneAssistant?.focused) || uninstallTarget !== null || windowClose.confirmation !== null} navigator={navigator} data={data} outline={desktopNeedsFullOutline(shown) ? outline : kernelChoicesOutline} kernelChoices={kernelChoicesOutline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} providerUsageState={providerUsageState} files={filesRegistry} inbox={inbox} focusedInboxCardId={focusedInboxCardId} clearFocusedInboxCard={clearFocusedInboxCard} onNewRoom={onNewRoom} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onClearDefaultAssistant={clearDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} hasCharioxUpdateForKernel={componentUpdates.hasCharioxUpdateForKernel} onOpenAppSettings={openAppSettings} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={registerBannerOpenApp} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
-      {session.status === "ready" && (!popouts.child || shown) ? <PromptBar machineContributions={machines} assistants={assistantRows} assistantFocus={exposed ? null : assistantFocus} exposed={exposed} lockKernel={lockKernel} shellPerson={shellPerson}
+      {session.status === "ready" && (!popouts.child || shown) ? <PromptBar shellRevealed={shellRevealed} machineContributions={machines} assistants={assistantRows} assistantFocus={exposed ? null : assistantFocus} exposed={exposed} lockKernel={lockKernel} shellPerson={shellPerson}
         desktopPromptHidden={effectiveDesktopPromptHidden}
         desktopPromptHidePending={desktopPromptHidePending}
         desktopPromptWantsHidden={desktopPromptWantsHidden}

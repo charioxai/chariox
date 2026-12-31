@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { lookKit, lookOwnerStorageName, lookStorageKey, lookStorageName, phoneMediaQuery, type PersonLook } from "@chariox/terminal-os-model"
 import { preloadLandscape } from "@chariox/ui-shell/landscape"
+import { startEarlyPromptTyping } from "@chariox/ui-shell/platform/early-prompt-typing"
 import { isLocalUiBootCandidate } from "@chariox/ui-web-platform/local-ui-boot"
 import { connectLocalUi } from "@chariox/ui-web-platform/local-ui-session"
 import { isFailedLoad, mayReloadForScreens, startLoadFailedEvent } from "./start-reload.js"
@@ -55,6 +56,7 @@ export async function startTerminalOs(document: Document, onFailure = showTermin
       } catch { /* ignore unavailable storage */ }
     }
     const hasValidOwnedLook = storedLook !== undefined && storedOwner !== null
+    if (hasValidOwnedLook) startEarlyPromptTyping(document, { expectedPrincipal: storedOwner })
     // Warm the predicted full background image at t=0 only from browser Cache Storage (never over the network)
     // so a cached wallpaper adds ~0 ms to reveal without contending with boot JS bundles on slow lines.
     const preloadTheme = hasValidOwnedLook

@@ -1,0 +1,463 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act } from "react"
+import { promptDraftId, savePromptDraft } from "@chariox/terminal-domain"
+import { activeTabForFrame, initialShellState, openWindow, saveShellState, selectWindowPromptTarget, shellStateStorageName, type ShellState } from "@chariox/terminal-os-model"
+import { startOsViewFirstPaint } from "../platform/os-view-cache-page.js"
+import { terminalViewCacheInvalidatedEvent, terminalViewStorageEpoch } from "../terminal/terminal-view-cache-store.js"
+import { desktopPromptVisibilityKey, resetFloatingPromptRuntimeForTests } from "./floating-prompt-pref.js"
+import { focusKey } from "./prompt-focus.js"
+import { id, memoryStorage, mount } from "./shell-test-support.js"
+
+const connected = { state: "ready", protocol: 1144 } as const
+const roomOneOpen = openWindow(initialShellState(), { id: "", kind: "room", title: "Demo App", kernel: "k1", roomId: "room-1" })
+const roomOneAgentTwo = (() => {
+  const base = openWindow(initialShellState(), { id: "", kind: "room", title: "Demo App", kernel: "k1", roomId: "room-1" })
+  const win = base.desks[0]!.windows[0]!
+  return selectWindowPromptTarget(base, win.id, activeTabForFrame(win).id, "promptAgentId", "agent-2")
+})()
+
+const lockedScreenState = {
+  pin_configured: true,
+  locked: true,
+  chariox_locked: true,
+  shell_locked: false,
+  screen_blanked: false,
+  auto_lock_secs: 300,
+  failed_attempts: 0,
+  enforced_for_client: true,
+  do_not_disturb: false,
+} as const
+
+/** Models a real browser's keydown -> default text insertion / Backspace / caret update on the active field. */
+function browserKey(doc: Document, key: string, init: KeyboardEventInit = {}) {
+  const view = doc.defaultView!
+  const target = (doc.activeElement as HTMLElement | null) ?? doc.body
+  const event = new view.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init })
+  target.dispatchEvent(event)
+  if (event.defaultPrevented) return event
+  const active = doc.activeElement
+  if (!(active instanceof view.HTMLTextAreaElement || active instanceof view.HTMLInputElement)) return event
+  if (active.disabled || active.readOnly) return event
+  const start = active.selectionStart ?? active.value.length
+  const end = active.selectionEnd ?? start
+  if (!init.ctrlKey && !init.metaKey && !init.altKey && key.length === 1) {
+    active.value = active.value.slice(0, start) + key + active.value.slice(end)
+    active.setSelectionRange(start + 1, start + 1)
+    active.dispatchEvent(new view.Event("input", { bubbles: true }))
+  } else if (key === "Backspace" && !init.ctrlKey && !init.metaKey && !init.altKey) {
+    const from = start === end ? Math.max(0, start - 1) : start
+    active.value = active.value.slice(0, from) + active.value.slice(end)
+    active.setSelectionRange(from, from)
+    active.dispatchEvent(new view.Event("input", { bubbles: true }))
+  } else if (key === "ArrowLeft" && !init.shiftKey) {
+    const pos = Math.max(0, start - 1)
+    active.setSelectionRange(pos, pos)
+  } else if (key === "ArrowRight" && !init.shiftKey) {
+    const pos = Math.min(active.value.length, end + 1)
+    active.setSelectionRange(pos, pos)
+  }
+  return event
+}
+
+function browserType(doc: Document, text: string) {
+  for (const ch of text) browserKey(doc, ch)
+}
+
+async function until(check: () => boolean, label: string, timeoutMs = 2500) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (check()) return
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.ok(check(), `never happened: ${label}`)
+}
+
+async function startDeferredShell(t: test.TestContext, options: {
+  readonly lastPrincipal: string | null
+  readonly shell?: ShellState
+  readonly resolvedShell?: ShellState
+  readonly hidden?: boolean
+  readonly storage?: ReturnType<typeof memoryStorage>
+  readonly screenLock?: unknown
+  readonly compact?: boolean
+  readonly url?: string
+  readonly moreAgents?: readonly string[]
+  readonly beforeStart?: (ctx: { readonly doc: Document }) => void
+}) {
+  const storage = options.storage ?? memoryStorage()
+  const principalKey = options.lastPrincipal ?? "person-1"
+  if (options.shell) saveShellState(storage, principalKey, options.shell)
+  if (options.hidden) storage.write(desktopPromptVisibilityKey(principalKey), "hidden")
+  let resolvePrincipal!: (principal: string) => void
+  const principalPromise = new Promise<string>(resolve => { resolvePrincipal = resolve })
+
+  const shell = await mount(t, {
+    principal: principalKey,
+    storage,
+    compact: options.compact,
+    url: options.url ?? "https://app.chariox.test/terminal",
+    localKernelId: id("k1"),
+    screenLock: options.screenLock,
+    identity: {
+      principal: () => principalPromise,
+      lastPrincipal: () => options.lastPrincipal,
+      userId: () => options.lastPrincipal,
+    },
+    beforeStart: ({ doc, kernel }) => {
+      kernel.startedPromptId = "prompt-2"
+      if (options.moreAgents) kernel.moreAgents = options.moreAgents
+      options.beforeStart?.({ doc })
+    },
+  })
+  await act(async () => { shell.kernel.setStatus(connected) })
+  return {
+    ...shell,
+    resolvePrincipal: async (principal: string) => {
+      if (options.resolvedShell) saveShellState(storage, principal, options.resolvedShell)
+      await act(async () => {
+        resolvePrincipal(principal)
+        await new Promise(resolve => setTimeout(resolve, 25))
+      })
+    },
+  }
+}
+
+test("row 2924 / 3153 (R1): typing while shell is revealed in loading preview with bar hidden and window open keeps every letter, caret and focus in one handoff", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: true,
+  })
+  const { doc } = shell
+  const view = doc.defaultView!
+
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "shell preview revealed")
+  assert.equal(doc.querySelector("[data-prompt-input]"), null, "PromptBar not mounted while session is loading")
+
+  browserType(doc, "hello")
+  const sink = doc.querySelector<HTMLTextAreaElement>("[data-early-prompt-sink]")
+  assert.ok(sink, "off-screen early typing field exists")
+  assert.equal(doc.activeElement, sink, "first printable key focused off-screen field")
+  assert.equal(sink.value, "hello")
+  for (let i = 0; i < view.localStorage.length; i++) {
+    const k = view.localStorage.key(i)!
+    assert.ok(!(view.localStorage.getItem(k) ?? "").includes("hello"), "early text never written to localStorage")
+  }
+  for (let i = 0; i < view.sessionStorage.length; i++) {
+    const k = view.sessionStorage.key(i)!
+    assert.ok(!(view.sessionStorage.getItem(k) ?? "").includes("hello"), "early text never written to sessionStorage")
+  }
+
+  await shell.resolvePrincipal("person-1")
+  await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
+  const bar = doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(doc.querySelector("[data-early-prompt-sink]"), null, "off-screen field removed after handoff")
+  assert.equal(input.value, "hello", "all early letters preserved in order")
+  assert.equal(input.selectionStart, 5)
+  assert.equal(input.selectionEnd, 5)
+  assert.equal(doc.activeElement, input, "focus transferred to PromptBar textarea")
+  assert.ok(bar.dataset.desktopFloating === "true" || bar.dataset.desktopHidden === undefined, "box is visible for typing")
+
+  await act(async () => { browserType(doc, "!") })
+  assert.equal(input.value, "hello!")
+})
+
+for (const hidden of [false, true] as const) {
+  test(`row 2924 (R2, hidden=${hidden}): typing during cached first paint (before startTerminalOs) survives both Gap A and Gap B`, async t => {
+    let releaseChunk: (() => void) | null = null
+    if (hidden) {
+      resetFloatingPromptRuntimeForTests(() => new Promise(resolve => {
+        releaseChunk = () => { void import("./floating-prompt-runtime.js").then(resolve) }
+      }))
+    } else {
+      resetFloatingPromptRuntimeForTests()
+    }
+    const storage = memoryStorage()
+    saveShellState(storage, "person-1", roomOneOpen)
+    const rawShell = storage.values.get(`${shellStateStorageName}:person-1`) ?? null
+
+    const shell = await startDeferredShell(t, {
+      lastPrincipal: "person-1",
+      shell: roomOneOpen,
+      hidden,
+      storage,
+      beforeStart: ({ doc }) => {
+        const view = doc.defaultView!
+        view.localStorage.setItem("chariox.browser-cache-principal-v1", "person-1")
+        if (rawShell) view.localStorage.setItem(`${shellStateStorageName}:person-1`, rawShell)
+        view.sessionStorage.setItem("chariox.os.painted-view.v1", JSON.stringify({
+          principal: "person-1",
+          epoch: terminalViewStorageEpoch(),
+          path: "/terminal",
+          shell: rawShell,
+          width: view.innerWidth,
+          height: view.innerHeight,
+          recipient: "agent:k1/room-1/agent-1",
+          panes: [{ window: null, kind: "dock", html: "<div>dock</div>", rect: { x: 0, y: 0, width: 64, height: 900 } }],
+        }))
+        const sym = Symbol.for("chariox.page.os-view-first-paint")
+        const st = (globalThis as Record<symbol, { overlays?: Map<unknown, HTMLElement>; started?: boolean }>)[sym]
+        if (st) { st.overlays?.clear(); st.started = false }
+        startOsViewFirstPaint()
+        // Gap A: type BEFORE startTerminalOs is called!
+        browserType(doc, "abc")
+      },
+    })
+    const { doc } = shell
+    await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+    // Gap B: type MORE while session.status === "loading"
+    browserType(doc, "de")
+
+    await shell.resolvePrincipal("person-1")
+    await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
+    const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+    assert.equal(input.value, "abcde", `all Gap A + Gap B letters preserved (hidden=${hidden})`)
+    assert.equal(input.selectionStart, 5)
+    assert.equal(doc.activeElement, input)
+    assert.equal(doc.querySelector("[data-early-prompt-sink]"), null)
+    if (releaseChunk) {
+      await act(async () => { releaseChunk!(); await new Promise(r => setTimeout(r, 20)) })
+      assert.equal(input.value, "abcde", "text survives floating chunk arrival")
+    }
+  })
+}
+
+test("row 2924 (R3): accents/dead-key IME composition across mount, Backspace, and caret position are preserved", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: true,
+  })
+  const { doc } = shell
+  const view = doc.defaultView!
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+
+  browserType(doc, "abx")
+  browserKey(doc, "Backspace")
+  browserKey(doc, "ArrowLeft")
+  browserType(doc, "ñ")
+  const sink = doc.querySelector<HTMLTextAreaElement>("[data-early-prompt-sink]")!
+  assert.ok(sink, "off-screen sink exists")
+  assert.equal(sink.value, "añb")
+  assert.equal(sink.selectionStart, 2)
+
+  sink.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Dead", bubbles: true, cancelable: true }))
+  sink.dispatchEvent(new view.Event("compositionstart", { bubbles: true }))
+
+  await shell.resolvePrincipal("person-1")
+  await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
+  assert.ok(doc.querySelector("[data-early-prompt-sink]"), "waits for compositionend before removing sink")
+
+  await act(async () => {
+    sink.value = sink.value.slice(0, 2) + "ä" + sink.value.slice(2)
+    sink.setSelectionRange(3, 3)
+    sink.dispatchEvent(new view.Event("compositionend", { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+
+  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(doc.querySelector("[data-early-prompt-sink]"), null, "sink removed after compositionend handoff")
+  assert.equal(input.value, "añäb")
+  assert.equal(input.selectionStart, 3)
+  assert.equal(input.selectionEnd, 3)
+  assert.equal(doc.activeElement, input)
+})
+
+test("row 2924 (R4): stored draft from before is kept and early letters go behind it", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+  const agentKey = promptDraftId({ kind: "agent", source: "window", agent: { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" } })
+  savePromptDraft(storage, "person-1", agentKey, { text: "earlier ", attachments: [] })
+
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: false,
+    storage,
+  })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  browserType(doc, "later")
+
+  await shell.resolvePrincipal("person-1")
+  await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
+  await until(() => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")?.value === "earlier later", "stored draft combined behind early letters")
+  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(input.value, "earlier later")
+  assert.equal(input.selectionStart, "earlier later".length)
+})
+
+test("row 2924 (R5a): early Enter sends once with stored draft when chosen agent matches first picture", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+  const agentRef = { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }
+  storage.write(focusKey("person-1"), { kind: "room", agent: agentRef })
+  savePromptDraft(storage, "person-1", promptDraftId({ kind: "agent", source: "window", agent: agentRef }), { text: "hi ", attachments: [] })
+
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: true,
+    storage,
+  })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  browserType(doc, "there")
+  browserKey(doc, "Enter")
+
+  await shell.resolvePrincipal("person-1")
+  await until(() => shell.kernel.requests.some(r => "SubmitPrompt" in r), "early Enter submitted once to matching agent")
+  const submits = shell.kernel.requests.filter(r => "SubmitPrompt" in r)
+  assert.equal(submits.length, 1, "sent exactly once")
+  const sent = (submits[0] as { SubmitPrompt: { session_id: string; target_agent_id: string; prompt: string } }).SubmitPrompt
+  assert.equal(sent.session_id, "room-1")
+  assert.equal(sent.target_agent_id, "agent-1")
+  assert.equal(sent.prompt, "hi there")
+})
+
+test("row 2924 (R5b): early Enter does NOT send and leaves text in box when chosen agent differs after loading", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+  saveShellState(storage, "person-1", roomOneAgentTwo)
+  const rawShell = storage.values.get(`${shellStateStorageName}:person-1`) ?? null
+
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneAgentTwo,
+    hidden: true,
+    storage,
+    moreAgents: ["agent-2"],
+    beforeStart: ({ doc }) => {
+      const view = doc.defaultView!
+      view.localStorage.setItem("chariox.browser-cache-principal-v1", "person-1")
+      if (rawShell) view.localStorage.setItem(`${shellStateStorageName}:person-1`, rawShell)
+      view.sessionStorage.setItem("chariox.os.painted-view.v1", JSON.stringify({
+        principal: "person-1",
+        epoch: terminalViewStorageEpoch(),
+        path: "/terminal",
+        shell: rawShell,
+        width: view.innerWidth,
+        height: view.innerHeight,
+        recipient: "agent:k1/room-1/agent-1",
+        panes: [{ window: null, kind: "dock", html: "<div>dock</div>", rect: { x: 0, y: 0, width: 64, height: 900 } }],
+      }))
+      const sym = Symbol.for("chariox.page.os-view-first-paint")
+      const st = (globalThis as Record<symbol, { overlays?: Map<unknown, HTMLElement>; started?: boolean }>)[sym]
+      if (st) { st.overlays?.clear(); st.started = false }
+      startOsViewFirstPaint()
+      // First picture showed agent-1; user types + presses Enter early before agent-2 loads.
+      browserType(doc, "wrong target")
+      browserKey(doc, "Enter")
+    },
+  })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+
+  await shell.resolvePrincipal("person-1")
+  await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
+  await new Promise(resolve => setTimeout(resolve, 120))
+  const submits = shell.kernel.requests.filter(r => "SubmitPrompt" in r)
+  assert.equal(submits.length, 0, "must NOT auto-send when loaded recipient differs from first picture")
+  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(input.value, "wrong target", "text kept in box when recipient changed")
+})
+
+test("row 2924 (R6a): locked page never captures early keys", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: true,
+    screenLock: lockedScreenState,
+  })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready" || doc.querySelector("[data-device-lock-screen]") !== null, "locked boot revealed")
+  browserType(doc, "1234")
+  assert.equal(doc.querySelector("[data-early-prompt-sink]"), null, "locked page never creates early sink")
+})
+
+test("row 2924 (R6b): visible password / Vault / dialog field blocks early capture", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const shell = await startDeferredShell(t, { lastPrincipal: "person-1", shell: roomOneOpen, hidden: true })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  const pw = doc.createElement("input")
+  pw.type = "password"
+  doc.body.append(pw)
+  browserType(doc, "s3cr3t")
+  assert.equal(doc.querySelector("[data-early-prompt-sink]"), null, "password field on page blocks early sink")
+  pw.remove()
+})
+
+test("row 2924 (R6c): another person signed in drops buffered text with zero leak", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const shell = await startDeferredShell(t, { lastPrincipal: "person-A", shell: roomOneOpen, hidden: false })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  browserType(doc, "private to A")
+  assert.equal(doc.querySelector<HTMLTextAreaElement>("[data-early-prompt-sink]")?.value, "private to A")
+  await shell.resolvePrincipal("person-B")
+  await until(() => doc.querySelector("[data-prompt-input]") !== null, "Person B PromptBar mounted")
+  assert.equal(doc.querySelector("[data-early-prompt-sink]"), null)
+  assert.equal(doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.value, "", "Person B must never receive Person A's early typing")
+})
+
+test("row 2924 (R6d): sign-out / cache invalidation event wipes and removes early sink", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const shell = await startDeferredShell(t, { lastPrincipal: "person-1", shell: roomOneOpen, hidden: false })
+  const { doc } = shell
+  const view = doc.defaultView!
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  browserType(doc, "wipeme")
+  assert.ok(doc.querySelector("[data-early-prompt-sink]"))
+  view.dispatchEvent(new view.Event(terminalViewCacheInvalidatedEvent))
+  assert.equal(doc.querySelector("[data-early-prompt-sink]"), null, "sign-out/invalidation removes sink immediately")
+})
+
+test("row 2924 (R6e): clicked input field keeps its keys and is never stolen on PromptBar mount", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const shell = await startDeferredShell(t, { lastPrincipal: "person-1", shell: roomOneOpen, hidden: false })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  const search = doc.createElement("input")
+  search.type = "text"
+  doc.body.append(search)
+  search.focus()
+  browserType(doc, "findme")
+  assert.equal(search.value, "findme", "clicked input kept all its keys")
+  assert.equal(doc.querySelector("[data-early-prompt-sink]"), null)
+  await shell.resolvePrincipal("person-1")
+  await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
+  assert.equal(doc.activeElement, search, "PromptBar mount must not steal focus from clicked field")
+  assert.equal(doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.value, "")
+})
+
+test("row 2924 (R7a): Ctrl/Alt/Cmd combinations, Escape, Tab, arrows and empty Backspace stay untouched", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const shell = await startDeferredShell(t, { lastPrincipal: "person-1", shell: roomOneOpen, hidden: true })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  browserKey(doc, "k", { ctrlKey: true })
+  browserKey(doc, "k", { metaKey: true })
+  browserKey(doc, "f", { altKey: true })
+  browserKey(doc, "Escape")
+  browserKey(doc, "Tab")
+  browserKey(doc, "ArrowDown")
+  browserKey(doc, "Backspace")
+  assert.equal(doc.querySelector("[data-early-prompt-sink]"), null, "shortcuts and nav keys never focus early sink")
+})
+
+test("row 2924 (R7b): phone viewport opens no keyboard by itself on load", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const shell = await startDeferredShell(t, { lastPrincipal: "person-1", shell: roomOneOpen, hidden: false, compact: true, url: "https://app.chariox.test/terminal?top_inset=44" })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "phone preview revealed")
+  assert.equal(doc.activeElement, doc.body, "phone never focuses any field on load")
+  assert.equal(doc.querySelector("[data-early-prompt-sink]"), null)
+})
