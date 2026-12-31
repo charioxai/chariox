@@ -2221,9 +2221,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                     return;
                 }
             };
-            if !crate::runtime::command_latency::is_quiet_success_command_type(
-                &command.command_type,
-            ) {
+            if !crate::runtime::command_latency::is_quiet_success_kernel_command(&command) {
                 crate::logging::info_with_fields(
                     "daemon.runtime_transport",
                     "kernel command accepted",

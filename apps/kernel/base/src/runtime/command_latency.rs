@@ -85,6 +85,15 @@ impl CommandTrace {
         &self.trace_id
     }
 
+    pub fn is_quiet_success(&self) -> bool {
+        is_quiet_success_command_type(&self.command_type)
+            || (self.command_type == "kernel_browser"
+                && self
+                    .browser_op
+                    .as_deref()
+                    .is_some_and(is_quiet_success_browser_op))
+    }
+
     fn fields_at(&self, now_ms: u64) -> Value {
         self.base_fields(now_ms)
     }
@@ -206,7 +215,7 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn log_command_received(trace: &CommandTrace) {
-    if is_quiet_success_command_type(trace.command_type()) || !sampled(trace.command_id()) {
+    if trace.is_quiet_success() || !sampled(trace.command_id()) {
         return;
     }
     crate::logging::info_with_fields(
@@ -220,9 +229,7 @@ pub fn log_command_completed(
     trace: &CommandTrace,
     result: &Result<LocalDaemonResponse, DaemonError>,
 ) {
-    if result.is_ok()
-        && (is_quiet_success_command_type(trace.command_type()) || !sampled(trace.command_id()))
-    {
+    if result.is_ok() && (trace.is_quiet_success() || !sampled(trace.command_id())) {
         return;
     }
     let now_ms = now_ms();
@@ -259,6 +266,30 @@ pub fn is_quiet_success_command_type(command_type: &str) -> bool {
             | "slice.list"
             | "provider.catalog.get"
     )
+}
+
+/// High-frequency Browser streaming/long-poll operations whose routine `Ok` completions otherwise
+/// flood `journald` during video playback (Row 2271 / 2285). Errors and lifecycle/input ops still log.
+pub fn is_quiet_success_browser_op(op: &str) -> bool {
+    matches!(
+        op,
+        "mirror_next"
+            | "display_next"
+            | "display_park"
+            | "display_focus"
+            | "display_film"
+            | "state_wait"
+            | "downloads_wait"
+    )
+}
+
+pub fn is_quiet_success_kernel_command(command: &KernelCommand) -> bool {
+    is_quiet_success_command_type(&command.command_type)
+        || (command.command_type == "kernel_browser"
+            && browser_labels(command)
+                .0
+                .as_deref()
+                .is_some_and(is_quiet_success_browser_op))
 }
 
 pub fn log_lane_enqueued(
@@ -795,6 +826,68 @@ mod tests {
     #[test]
     fn mp08_local_browser_renewals_are_quiet_on_success() {
         assert!(is_quiet_success_command_type("local_browser_renew"));
+    }
+
+    #[test]
+    fn row_2271_high_frequency_browser_streaming_ops_are_quiet_on_success_but_input_is_not() {
+        let make_cmd = |payload: Value| {
+            let mut command = KernelCommand::from_local_request(
+                "cmd-browser-quiet",
+                None,
+                None,
+                &LocalDaemonRequest::GetDaemonHealth(GetDaemonHealthRequest),
+            );
+            command.command_type = "kernel_browser".to_string();
+            command.payload = payload;
+            command
+        };
+
+        for op in [
+            "mirror_next",
+            "display_next",
+            "display_park",
+            "display_focus",
+            "display_film",
+            "state_wait",
+            "downloads_wait",
+        ] {
+            let cmd = make_cmd(json!({"KernelBrowser": {"command": {"op": op, "tab_id": "t1"}}}));
+            assert!(
+                is_quiet_success_kernel_command(&cmd),
+                "{op} should be quiet on success"
+            );
+            assert!(CommandTrace::from_command(&cmd).is_quiet_success());
+        }
+
+        // Room-wrapped mirror_next is also quiet; user/lifecycle ops remain logged.
+        let room_mirror = make_cmd(json!({
+            "KernelBrowser": {
+                "command": {
+                    "op": "room",
+                    "session_id": "s1",
+                    "command": {"op": "mirror_next", "tab_id": "t1"}
+                }
+            }
+        }));
+        assert!(is_quiet_success_kernel_command(&room_mirror));
+        assert!(CommandTrace::from_command(&room_mirror).is_quiet_success());
+
+        for op in [
+            "input",
+            "navigate",
+            "open",
+            "close",
+            "mirror_subscribe",
+            "display_subscribe",
+            "paste_secret",
+        ] {
+            let cmd = make_cmd(json!({"KernelBrowser": {"command": {"op": op, "tab_id": "t1"}}}));
+            assert!(
+                !is_quiet_success_kernel_command(&cmd),
+                "{op} must remain logged"
+            );
+            assert!(!CommandTrace::from_command(&cmd).is_quiet_success());
+        }
     }
 
     #[test]
