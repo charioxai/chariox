@@ -1083,6 +1083,7 @@ async fn run_daemon_relay_connector_inner(
         // says nothing about the new one, so renewal and reconnect start over without delay.
         if path.take_change() {
             crate::runtime::cloud_api_client::reset_cloud_json_agent();
+            crate::runtime::cloud_api_client::shared_cloud_http_gate().clear_429_pauses();
             crate::outbound_dial::clear_connected_addresses();
             crate::logging::info_with_fields(
                 "daemon.relay_client",
@@ -1745,6 +1746,8 @@ async fn run_daemon_relay_connector_inner(
                             // leaves this socket's address in place is no reason to reconnect.
                             if moved && socket_local.is_some_and(|local| path.current().moved_away_from(local)) {
                                 crate::runtime::cloud_api_client::reset_cloud_json_agent();
+                                crate::runtime::cloud_api_client::shared_cloud_http_gate()
+                                    .clear_429_pauses();
                                 crate::outbound_dial::clear_connected_addresses();
                                 crate::logging::info_with_fields(
                                     "daemon.relay_client",

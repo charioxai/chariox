@@ -52,35 +52,32 @@ struct UndoUnlinkResponse {
 pub async fn list_account_kernels(
     profile: PersistedCloudRelayProfile,
 ) -> Result<Vec<AccountKernel>, DaemonError> {
-    tokio::task::spawn_blocking(move || {
-        let response = post_with_kernel_enrollment(
-            &profile,
-            "/kernels/account/list",
-            &serde_json::json!({"accountId": profile.account_id}),
-        )?;
-        let directory: AccountKernelDirectory = decode_cloud_response(response)?;
-        Ok(directory
-            .targets
-            .into_iter()
-            .map(|target| AccountKernel {
-                target_id: target.id,
-                kernel_id: target.daemon_id,
-                name: target.name,
-                status: match target.status {
-                    DirectoryStatus::Online => AccountKernelStatus::Online,
-                    DirectoryStatus::Offline => AccountKernelStatus::Offline,
-                    DirectoryStatus::Stale => AccountKernelStatus::Stale,
-                    DirectoryStatus::Draining => AccountKernelStatus::Draining,
-                    DirectoryStatus::PendingRemoval => AccountKernelStatus::PendingRemoval,
-                },
-                last_seen_at: target.last_heartbeat_at,
-                removed_at: target.removed_at,
-                undo_until: target.undo_until,
-            })
-            .collect())
-    })
-    .await
-    .map_err(join_error)?
+    let response = post_with_kernel_enrollment(
+        &profile,
+        "/kernels/account/list",
+        &serde_json::json!({"accountId": profile.account_id}),
+    )
+    .await?;
+    let directory: AccountKernelDirectory = decode_cloud_response(response)?;
+    Ok(directory
+        .targets
+        .into_iter()
+        .map(|target| AccountKernel {
+            target_id: target.id,
+            kernel_id: target.daemon_id,
+            name: target.name,
+            status: match target.status {
+                DirectoryStatus::Online => AccountKernelStatus::Online,
+                DirectoryStatus::Offline => AccountKernelStatus::Offline,
+                DirectoryStatus::Stale => AccountKernelStatus::Stale,
+                DirectoryStatus::Draining => AccountKernelStatus::Draining,
+                DirectoryStatus::PendingRemoval => AccountKernelStatus::PendingRemoval,
+            },
+            last_seen_at: target.last_heartbeat_at,
+            removed_at: target.removed_at,
+            undo_until: target.undo_until,
+        })
+        .collect())
 }
 
 pub async fn unlink_account_kernel(
@@ -88,16 +85,13 @@ pub async fn unlink_account_kernel(
     target_id: String,
     agent_id: String,
 ) -> Result<AccountKernelUnlinkReceipt, DaemonError> {
-    tokio::task::spawn_blocking(move || {
-        let response = post_with_kernel_enrollment(
-            &profile,
-            "/kernels/account/unlink",
-            &serde_json::json!({"accountId": profile.account_id, "targetId": target_id, "agentId": agent_id}),
-        )?;
-        decode_cloud_response(response)
-    })
-    .await
-    .map_err(join_error)?
+    let response = post_with_kernel_enrollment(
+        &profile,
+        "/kernels/account/unlink",
+        &serde_json::json!({"accountId": profile.account_id, "targetId": target_id, "agentId": agent_id}),
+    )
+    .await?;
+    decode_cloud_response(response)
 }
 
 pub async fn undo_unlink_account_kernel(
@@ -105,22 +99,12 @@ pub async fn undo_unlink_account_kernel(
     target_id: String,
     agent_id: String,
 ) -> Result<String, DaemonError> {
-    tokio::task::spawn_blocking(move || {
-        let response = post_with_kernel_enrollment(
-            &profile,
-            "/kernels/account/undo-unlink",
-            &serde_json::json!({"accountId": profile.account_id, "targetId": target_id, "agentId": agent_id}),
-        )?;
-        let undone: UndoUnlinkResponse = decode_cloud_response(response)?;
-        Ok(undone.target_id)
-    })
-    .await
-    .map_err(join_error)?
-}
-
-fn join_error(error: tokio::task::JoinError) -> DaemonError {
-    DaemonError::LocalTransport {
-        operation: "manage linked kernels",
-        message: error.to_string(),
-    }
+    let response = post_with_kernel_enrollment(
+        &profile,
+        "/kernels/account/undo-unlink",
+        &serde_json::json!({"accountId": profile.account_id, "targetId": target_id, "agentId": agent_id}),
+    )
+    .await?;
+    let undone: UndoUnlinkResponse = decode_cloud_response(response)?;
+    Ok(undone.target_id)
 }

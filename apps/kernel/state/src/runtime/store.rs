@@ -124,11 +124,6 @@ fn http_agent() -> ureq::Agent {
     crate::outbound_dial::agent_builder()
         .timeout(STORE_HTTP_TIMEOUT)
         .redirects(0)
-        .middleware(
-            crate::runtime::cloud_api_client::cloud_http_gate_middleware(
-                crate::runtime::cloud_api_client::CloudHttpPriority::Background,
-            ),
-        )
         .build()
 }
 
@@ -332,11 +327,8 @@ fn download_package(
     on_received: &dyn Fn(u64),
 ) -> Result<Vec<u8>, DaemonError> {
     download_package_with(
-        crate::outbound_dial::agent_builder().middleware(
-            crate::runtime::cloud_api_client::cloud_http_gate_middleware(
-                crate::runtime::cloud_api_client::CloudHttpPriority::Background,
-            ),
-        ),
+        crate::outbound_dial::agent_builder()
+            .middleware(crate::runtime::cloud_api_client::cloud_http_observer_middleware()),
         default_store_tls_config(),
         endpoint,
         package_bytes,
@@ -496,6 +488,20 @@ fn fetch_package_body(
 ) -> Result<Vec<u8>, DaemonError> {
     let response = match agent.get(endpoint).call() {
         Ok(res) => res,
+        Err(ureq::Error::Status(429, res)) => {
+            let pause = crate::runtime::cloud_api_client::gate::parse_retry_after_header(
+                res.header("Retry-After"),
+            );
+            let code = if pause <= crate::runtime::cloud_api_client::CLOUD_HTTP_MAX_429_RETRY_WAIT {
+                "store_rate_limited"
+            } else {
+                "store_unavailable"
+            };
+            return Err(store_error(
+                code,
+                "Store package download returned HTTP 429",
+            ));
+        }
         Err(ureq::Error::Status(code, _)) => {
             return Err(store_error(
                 "store_unavailable",
@@ -873,6 +879,7 @@ fn classify_store_http_response(
 
 async fn fetch_verified_catalog(
     registry: StoreRegistry,
+    priority: crate::runtime::cloud_api_client::CloudHttpPriority,
 ) -> Result<(String, SignedCatalogV1, TrustedPublisher), DaemonError> {
     let StoreRegistry {
         url: store_url,
@@ -908,109 +915,145 @@ async fn fetch_verified_catalog(
             sig_text: String,
         },
     }
-    let outcome = tokio::task::spawn_blocking(move || -> Result<FetchOutcome, DaemonError> {
-        let agent = http_agent();
-        let catalog_endpoint = format!("{fetch_url}/v1/catalog.json");
-        let mut req = agent.get(&catalog_endpoint);
-        if let Some(ref etag) = if_none_match {
-            req = req.set("If-None-Match", etag);
-        }
-        let cat_res = match req.call() {
-            Ok(res) => res,
-            Err(ureq::Error::Status(304, _)) => return Ok(FetchOutcome::NotModified),
-            Err(ureq::Error::Status(404, _)) => {
-                return Err(store_error("store_unavailable", CATALOG_NOT_FOUND_MESSAGE));
+    let catalog_endpoint = format!("{fetch_url}/v1/catalog.json");
+    let cat_req_url = catalog_endpoint.clone();
+    let cat_etag = if_none_match.clone();
+    let cat_result = crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+        &catalog_endpoint,
+        crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(priority),
+        "store_unavailable",
+        move || {
+            let agent = http_agent();
+            let mut req = agent.get(&cat_req_url);
+            if let Some(ref etag) = cat_etag {
+                req = req.set("If-None-Match", etag);
             }
-            Err(ureq::Error::Status(code, res)) => {
-                if let Some(auth_err) = classify_store_http_response(
-                    code,
-                    res.header("location"),
-                    res.header("www-authenticate"),
+            req.call().map_err(Box::new)
+        },
+    )
+    .await?;
+
+    let outcome = match cat_result.map_err(|e| *e) {
+        Err(ureq::Error::Status(304, _)) => FetchOutcome::NotModified,
+        Err(ureq::Error::Status(404, _)) => {
+            return Err(store_error("store_unavailable", CATALOG_NOT_FOUND_MESSAGE));
+        }
+        Err(ureq::Error::Status(code, res)) => {
+            if let Some(auth_err) = classify_store_http_response(
+                code,
+                res.header("location"),
+                res.header("www-authenticate"),
+                &fetch_url,
+                "Store catalog",
+            ) {
+                return Err(auth_err);
+            }
+            return Err(store_error(
+                "store_unavailable",
+                format!("Store catalog returned HTTP {code}"),
+            ));
+        }
+        Err(ureq::Error::Transport(err)) => {
+            return Err(store_error(
+                "store_unavailable",
+                format!("failed to reach Store at {fetch_url}: {err}"),
+            ));
+        }
+        Ok(cat_res) => {
+            if cat_res.status() == 304 {
+                FetchOutcome::NotModified
+            } else {
+                if let Some(status_err) = classify_store_http_response(
+                    cat_res.status(),
+                    cat_res.header("location"),
+                    cat_res.header("www-authenticate"),
                     &fetch_url,
                     "Store catalog",
                 ) {
-                    return Err(auth_err);
+                    return Err(status_err);
                 }
-                return Err(store_error(
-                    "store_unavailable",
-                    format!("Store catalog returned HTTP {code}"),
-                ));
-            }
-            Err(ureq::Error::Transport(err)) => {
-                return Err(store_error(
-                    "store_unavailable",
-                    format!("failed to reach Store at {fetch_url}: {err}"),
-                ));
-            }
-        };
-        if cat_res.status() == 304 {
-            return Ok(FetchOutcome::NotModified);
-        }
-        if let Some(status_err) = classify_store_http_response(
-            cat_res.status(),
-            cat_res.header("location"),
-            cat_res.header("www-authenticate"),
-            &fetch_url,
-            "Store catalog",
-        ) {
-            return Err(status_err);
-        }
-        let cat_content_type = cat_res.header("content-type").map(str::to_owned);
-        let etag = cat_res.header("etag").map(str::to_owned);
-        let catalog_bytes = read_bounded_bytes(cat_res, MAX_CATALOG_BYTES, "Store catalog")?;
-        if html_body_asks_for_sign_in(cat_content_type.as_deref(), &catalog_bytes) {
-            return Err(store_auth_required_error(&fetch_url));
-        }
+                let cat_content_type = cat_res.header("content-type").map(str::to_owned);
+                let etag = cat_res.header("etag").map(str::to_owned);
+                let catalog_bytes = tokio::task::spawn_blocking(move || {
+                    read_bounded_bytes(cat_res, MAX_CATALOG_BYTES, "Store catalog")
+                })
+                .await
+                .map_err(|_| {
+                    store_error("store_unavailable", "Store catalog read task failed")
+                })??;
+                if html_body_asks_for_sign_in(cat_content_type.as_deref(), &catalog_bytes) {
+                    return Err(store_auth_required_error(&fetch_url));
+                }
 
-        let sig_endpoint = format!("{fetch_url}/v1/catalog.sig");
-        let sig_res = match agent.get(&sig_endpoint).call() {
-            Ok(res) => res,
-            Err(ureq::Error::Status(code, res)) => {
-                if let Some(auth_err) = classify_store_http_response(
-                    code,
-                    res.header("location"),
-                    res.header("www-authenticate"),
+                let sig_endpoint = format!("{fetch_url}/v1/catalog.sig");
+                let sig_req_url = sig_endpoint.clone();
+                let sig_result = crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+                    &sig_endpoint,
+                    crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(
+                        priority,
+                    ),
+                    "store_unavailable",
+                    move || http_agent().get(&sig_req_url).call().map_err(Box::new),
+                )
+                .await?;
+                let sig_res = match sig_result.map_err(|e| *e) {
+                    Ok(res) => res,
+                    Err(ureq::Error::Status(code, res)) => {
+                        if let Some(auth_err) = classify_store_http_response(
+                            code,
+                            res.header("location"),
+                            res.header("www-authenticate"),
+                            &fetch_url,
+                            "Store catalog signature",
+                        ) {
+                            return Err(auth_err);
+                        }
+                        return Err(store_error(
+                            "store_signature_missing",
+                            format!("Store catalog signature returned HTTP {code}"),
+                        ));
+                    }
+                    Err(ureq::Error::Transport(err)) => {
+                        return Err(store_error(
+                            "store_unavailable",
+                            format!("failed to fetch Store catalog signature: {err}"),
+                        ));
+                    }
+                };
+                if let Some(status_err) = classify_store_http_response(
+                    sig_res.status(),
+                    sig_res.header("location"),
+                    sig_res.header("www-authenticate"),
                     &fetch_url,
                     "Store catalog signature",
                 ) {
-                    return Err(auth_err);
+                    return Err(status_err);
                 }
-                return Err(store_error(
-                    "store_signature_missing",
-                    format!("Store catalog signature returned HTTP {code}"),
-                ));
+                let sig_content_type = sig_res.header("content-type").map(str::to_owned);
+                let sig_bytes = tokio::task::spawn_blocking(move || {
+                    read_bounded_bytes(sig_res, 1024, "Store catalog signature")
+                })
+                .await
+                .map_err(|_| {
+                    store_error(
+                        "store_unavailable",
+                        "Store catalog signature read task failed",
+                    )
+                })??;
+                if html_body_asks_for_sign_in(sig_content_type.as_deref(), &sig_bytes) {
+                    return Err(store_auth_required_error(&fetch_url));
+                }
+                let sig_text = String::from_utf8(sig_bytes).map_err(|_| {
+                    store_error("store_signature_invalid", "Store signature is not UTF-8")
+                })?;
+                FetchOutcome::Fresh {
+                    etag,
+                    catalog_bytes,
+                    sig_text,
+                }
             }
-            Err(ureq::Error::Transport(err)) => {
-                return Err(store_error(
-                    "store_unavailable",
-                    format!("failed to fetch Store catalog signature: {err}"),
-                ));
-            }
-        };
-        if let Some(status_err) = classify_store_http_response(
-            sig_res.status(),
-            sig_res.header("location"),
-            sig_res.header("www-authenticate"),
-            &fetch_url,
-            "Store catalog signature",
-        ) {
-            return Err(status_err);
         }
-        let sig_content_type = sig_res.header("content-type").map(str::to_owned);
-        let sig_bytes = read_bounded_bytes(sig_res, 1024, "Store catalog signature")?;
-        if html_body_asks_for_sign_in(sig_content_type.as_deref(), &sig_bytes) {
-            return Err(store_auth_required_error(&fetch_url));
-        }
-        let sig_text = String::from_utf8(sig_bytes)
-            .map_err(|_| store_error("store_signature_invalid", "Store signature is not UTF-8"))?;
-        Ok(FetchOutcome::Fresh {
-            etag,
-            catalog_bytes,
-            sig_text,
-        })
-    })
-    .await
-    .map_err(|_| store_error("store_unavailable", "Store catalog fetch task failed"))??;
+    };
 
     match outcome {
         FetchOutcome::NotModified => {
@@ -1167,10 +1210,11 @@ fn auto_update_request_id(installation_id: &str, generation: u64, package_digest
 
 async fn resolve_verified_catalog(
     config: &DaemonConfig,
+    priority: crate::runtime::cloud_api_client::CloudHttpPriority,
 ) -> Result<Option<(String, SignedCatalogV1, TrustedPublisher)>, DaemonError> {
     let store_config = &config.user_config.store;
     if let Some(LinkedCloudStore { registry, assumed }) = linked_cloud_store(config)? {
-        match fetch_verified_catalog(registry).await {
+        match fetch_verified_catalog(registry, priority).await {
             // This Cloud has no Store of its own.
             Err(DaemonError::LocalTransport { message, .. })
                 if assumed && message == CATALOG_NOT_FOUND_MESSAGE => {}
@@ -1180,7 +1224,7 @@ async fn resolve_verified_catalog(
     let Some(registry) = resolve_store(store_config)? else {
         return Ok(None);
     };
-    Ok(Some(fetch_verified_catalog(registry).await?))
+    Ok(Some(fetch_verified_catalog(registry, priority).await?))
 }
 
 /// Automatically updates any installed Release-channel App whose active release
@@ -1214,7 +1258,12 @@ pub async fn auto_update_incompatible_apps(
     if incompatible.is_empty() {
         return;
     }
-    let (store_url, catalog, verified_key) = match resolve_verified_catalog(config).await {
+    let (store_url, catalog, verified_key) = match resolve_verified_catalog(
+        config,
+        crate::runtime::cloud_api_client::CloudHttpPriority::Background,
+    )
+    .await
+    {
         Ok(Some(fetched)) => fetched,
         Ok(None) => return,
         Err(error) => {
@@ -1274,6 +1323,7 @@ pub async fn auto_update_incompatible_apps(
             request_id: request_id.clone(),
             target_session: String::new(),
             owner_turn_consent: None,
+            priority: crate::runtime::cloud_api_client::CloudHttpPriority::Background,
         };
         let run = runtime.app_control().store_installs().begin(
             owner,
@@ -1451,7 +1501,12 @@ async fn execute_with_consent(
             result: StoreResponse::Progress { installs },
         });
     }
-    let Some((store_url, catalog, verified_key)) = resolve_verified_catalog(config).await? else {
+    let Some((store_url, catalog, verified_key)) = resolve_verified_catalog(
+        config,
+        crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+    )
+    .await?
+    else {
         return Ok(LocalDaemonResponse::Store {
             result: StoreResponse::NotConfigured {
                 message: STORE_NOT_CONFIGURED_MESSAGE.into(),
@@ -1626,6 +1681,7 @@ async fn execute_with_consent(
                 request_id: request_id.clone(),
                 target_session,
                 owner_turn_consent,
+                priority: crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
             };
             let run = runtime.app_control().store_installs().begin(
                 &owner,
@@ -1686,6 +1742,7 @@ struct StoreInstall {
     request_id: String,
     target_session: String,
     owner_turn_consent: Option<crate::durable_state::app_installation_operations::OwnerTurnConsent>,
+    priority: crate::runtime::cloud_api_client::CloudHttpPriority,
 }
 
 impl StoreInstall {
@@ -1704,20 +1761,56 @@ impl StoreInstall {
             request_id,
             target_session,
             owner_turn_consent,
+            priority,
         } = self;
         let max_bytes = usize::try_from(MAX_UPLOAD_ARCHIVE_BYTES).unwrap_or(64 * 1024 * 1024);
-        let on_received = run.meter(package_bytes);
-        let archive_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, DaemonError> {
-            download_package(
-                &package_url,
-                package_bytes,
-                max_bytes,
-                STORE_PACKAGE_DOWNLOAD,
-                &on_received,
-            )
-        })
-        .await
-        .map_err(|_| store_error("store_unavailable", "Store package download task failed"))??;
+        let archive_bytes = {
+            let mut attempt = 0usize;
+            loop {
+                let slot = crate::runtime::cloud_api_client::acquire_cloud_http_slot(
+                    &package_url,
+                    priority,
+                )
+                .await
+                .map_err(|error| error.into_daemon_error("store_unavailable"))?;
+                let attempt_url = package_url.clone();
+                let on_received = run.meter(package_bytes);
+                let result =
+                    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, DaemonError> {
+                        let _slot = slot;
+                        download_package(
+                            &attempt_url,
+                            package_bytes,
+                            max_bytes,
+                            STORE_PACKAGE_DOWNLOAD,
+                            &on_received,
+                        )
+                    })
+                    .await
+                    .map_err(|_| {
+                        store_error("store_unavailable", "Store package download task failed")
+                    })?;
+                match result {
+                    Ok(bytes) => break bytes,
+                    Err(DaemonError::LocalTransport {
+                        operation: "store_rate_limited",
+                        ..
+                    }) if attempt
+                        < crate::runtime::cloud_api_client::CLOUD_HTTP_MAX_429_RETRIES =>
+                    {
+                        attempt += 1;
+                        continue;
+                    }
+                    Err(DaemonError::LocalTransport {
+                        operation: "store_rate_limited",
+                        message,
+                    }) => {
+                        return Err(store_error("store_unavailable", message));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
         run.checking();
         let actual_sha = format!("sha256:{:x}", Sha256::digest(&archive_bytes));
         if actual_sha != package_sha256 {
@@ -3360,19 +3453,24 @@ pub mod tests {
         };
 
         // 1. With custom pin configured, catalog verifies and populates ETag cache.
-        let (_, catalog, verified_key) =
-            fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap())
-                .await
-                .expect("catalog should verify while custom pin is configured");
+        let (_, catalog, verified_key) = fetch_verified_catalog(
+            resolve_store(&store_cfg).unwrap().unwrap(),
+            crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+        )
+        .await
+        .expect("catalog should verify while custom pin is configured");
         assert_eq!(catalog.publisher.id, "com.custom.revoked");
         assert_eq!(verified_key.key_id, "revoked-key-1");
 
         // 2. Unsetting the first pin field immediately revokes trust and must not reuse
         //    the cached ETag / 304 Not Modified response.
         store_cfg.publisher_id = None;
-        let err = fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap())
-            .await
-            .expect_err("revoking first custom pin field must reject cached catalog");
+        let err = fetch_verified_catalog(
+            resolve_store(&store_cfg).unwrap().unwrap(),
+            crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+        )
+        .await
+        .expect_err("revoking first custom pin field must reject cached catalog");
         assert!(
             err.to_string().contains("not a trusted publisher pin"),
             "expected untrusted publisher error, got: {err}"
@@ -3457,9 +3555,12 @@ pub mod tests {
                     key_id: None,
                     public_key_base64: None,
                 };
-                let err = fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap())
-                    .await
-                    .expect_err("sign-in gated Store must fail");
+                let err = fetch_verified_catalog(
+                    resolve_store(&store_cfg).unwrap().unwrap(),
+                    crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+                )
+                .await
+                .expect_err("sign-in gated Store must fail");
                 let _ = server_thread.join();
                 assert!(
                     matches!(

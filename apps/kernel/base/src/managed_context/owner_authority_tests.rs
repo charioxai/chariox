@@ -9,14 +9,40 @@ async fn cloud_fixture(status: u16) -> (PersistedCloudRelayProfile, tokio::task:
         ..Default::default()
     };
     let server = tokio::spawn(async move {
-        // A second response lets the old exporter fall back, exposing lost retryability.
-        for code in [status, 403] {
-            let (mut stream, _) = listener.accept().await.unwrap();
+        // Return `status` for the initial route (including automatic 429 retries),
+        // and 403 for any fallback route so lost retryability on fallback is still exposed.
+        let mut initial_route: Option<String> = None;
+        for _ in 0..6 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
             let mut request = [0; 16384];
-            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let read = stream.read(&mut request).await.unwrap();
+            assert!(read > 0);
+            let route = String::from_utf8_lossy(&request[..read])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let first = initial_route.get_or_insert_with(|| route.clone());
+            let code = if *first == route { status } else { 403 };
+            let extra_headers = if code == 429 {
+                "Retry-After: 0\r\n"
+            } else {
+                ""
+            };
             let body =
                 r#"{"error":{"code":"fixture_failure","message":"synthetic-private-payload"}}"#;
-            stream.write_all(format!("HTTP/1.1 {code} Failure\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {code} Failure\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
         }
     });
     (profile, server)

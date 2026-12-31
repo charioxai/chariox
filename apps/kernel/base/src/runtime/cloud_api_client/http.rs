@@ -1,8 +1,12 @@
 //! Cloud API HTTP transport, URL encoding, and error classification.
 
+#[cfg(test)]
+use super::gate::{acquire_cloud_http_slot_blocking_timeout, observe_cloud_http_result};
 use super::gate::{
-    acquire_cloud_http_slot, acquire_cloud_http_slot_blocking, cloud_http_observer_middleware,
-    priority_for_cloud_path, CloudHttpPriority, CloudHttpSlotGuard,
+    acquire_cloud_http_slot_with_options, cloud_http_observer_middleware,
+    coalesce_key_for_cloud_path, observe_boxed_cloud_http_result, priority_for_cloud_path,
+    run_cloud_ureq_with_429_retry, CloudHttpPriority, CloudHttpRequestOptions,
+    CLOUD_HTTP_MAX_429_RETRIES, CLOUD_HTTP_MAX_429_RETRY_WAIT,
 };
 use crate::error::DaemonError;
 
@@ -46,24 +50,16 @@ pub async fn post_cloud_json<T>(
 where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
-    let priority = priority_for_cloud_path(path);
-    let slot = acquire_cloud_http_slot(&api_url, priority).await;
-    tokio::task::spawn_blocking(move || {
-        post_cloud_json_blocking_inner(
-            api_url,
-            path,
-            body,
-            CLOUD_API_REQUEST_TIMEOUT,
-            false,
-            priority,
-            Some(slot),
-        )
-    })
+    post_cloud_json_async_inner(
+        api_url,
+        path,
+        body,
+        CLOUD_API_REQUEST_TIMEOUT,
+        false,
+        priority_for_cloud_path(path),
+        coalesce_key_for_cloud_path(path),
+    )
     .await
-    .map_err(|error| DaemonError::LocalTransport {
-        operation: "post cloud relay json",
-        message: error.to_string(),
-    })?
 }
 
 pub async fn post_cloud_json_with_timeout<T>(
@@ -95,23 +91,192 @@ pub async fn post_cloud_json_with_priority_and_timeout<T>(
 where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
-    let slot = acquire_cloud_http_slot(&api_url, priority).await;
-    tokio::task::spawn_blocking(move || {
-        post_cloud_json_blocking_inner(
-            api_url,
-            path,
-            body,
-            timeout,
-            timeout >= CLOUD_JSON_RETRY_THRESHOLD,
-            priority,
-            Some(slot),
-        )
-    })
+    post_cloud_json_async_inner(
+        api_url,
+        path,
+        body,
+        timeout,
+        timeout >= CLOUD_JSON_RETRY_THRESHOLD,
+        priority,
+        coalesce_key_for_cloud_path(path),
+    )
     .await
-    .map_err(|error| DaemonError::LocalTransport {
-        operation: "post cloud relay json",
-        message: error.to_string(),
-    })?
+}
+
+async fn post_cloud_json_async_inner<T>(
+    api_url: String,
+    path: &'static str,
+    body: serde_json::Value,
+    timeout: std::time::Duration,
+    retry_allowed: bool,
+    priority: CloudHttpPriority,
+    coalesce_key: Option<&'static str>,
+) -> Result<T, DaemonError>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
+    let url = format!("{api_url}{path}");
+    let serialized = body.to_string();
+    let first_timeout = if retry_allowed { timeout / 2 } else { timeout };
+    let mut first_dispatch: Option<std::time::Instant> = None;
+
+    for attempt_429 in 0..=CLOUD_HTTP_MAX_429_RETRIES {
+        let first_slot = acquire_cloud_http_slot_with_options(&url, priority, coalesce_key, None)
+            .await
+            .map_err(|error| error.into_daemon_error("post cloud relay json"))?;
+        let started = std::time::Instant::now();
+        let overall_started = *first_dispatch.get_or_insert(started);
+        let req_url = url.clone();
+        let req_body = serialized.clone();
+        let first = tokio::task::spawn_blocking(move || {
+            let _slot = first_slot;
+            cloud_json_agent()
+                .post(&req_url)
+                .timeout(first_timeout)
+                .set("content-type", "application/json")
+                .send_string(&req_body)
+                .map_err(Box::new)
+        })
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "post cloud relay json",
+            message: error.to_string(),
+        })?;
+
+        let first = match first {
+            Err(error) if matches!(*error, ureq::Error::Status(429, _)) => {
+                let ureq::Error::Status(429, response) = *error else {
+                    unreachable!()
+                };
+                let retry_after_header = response.header("Retry-After").map(str::to_owned);
+                let body_text = response.into_string().unwrap_or_default();
+                let pause = if retry_after_header.is_some() {
+                    super::gate::shared_cloud_http_gate()
+                        .record_429_pause(&url, retry_after_header.as_deref())
+                } else if let Some(hint) = crate::boundary_helpers::cloud_retry_hint(&body_text) {
+                    super::gate::shared_cloud_http_gate().record_pause_duration(&url, hint);
+                    hint
+                } else {
+                    super::gate::shared_cloud_http_gate().record_429_pause(&url, None)
+                };
+                let remaining_overall = timeout.saturating_sub(overall_started.elapsed());
+                if attempt_429 < CLOUD_HTTP_MAX_429_RETRIES
+                    && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
+                    && remaining_overall > pause + CLOUD_JSON_RETRY_MIN_REMAINING
+                {
+                    continue;
+                }
+                let mut status_err = cloud_status_error(429, body_text);
+                if let (Some(secs), DaemonError::LocalTransport { message, .. }) = (
+                    retry_after_header
+                        .as_deref()
+                        .and_then(|v| v.parse::<u64>().ok()),
+                    &mut status_err,
+                ) {
+                    if crate::boundary_helpers::cloud_retry_hint(message).is_none() {
+                        *message = format!("{message}; retry in {secs} seconds");
+                    }
+                }
+                return Err(status_err);
+            }
+            other => other,
+        };
+
+        if let Some(pause) = observe_boxed_cloud_http_result(&url, &first) {
+            let remaining_overall = timeout.saturating_sub(overall_started.elapsed());
+            if attempt_429 < CLOUD_HTTP_MAX_429_RETRIES
+                && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
+                && remaining_overall > pause + CLOUD_JSON_RETRY_MIN_REMAINING
+            {
+                continue;
+            }
+        }
+
+        let response = match first {
+            Ok(response) => response,
+            Err(error) if retry_allowed && is_retryable_cloud_transport_error(&error) => {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining < CLOUD_JSON_RETRY_MIN_REMAINING + CLOUD_JSON_RETRY_DELAY {
+                    return Err(cloud_transport_error(*error));
+                }
+                tokio::time::sleep(CLOUD_JSON_RETRY_DELAY).await;
+                let retry_deadline =
+                    started + timeout.saturating_sub(CLOUD_JSON_RETRY_MIN_REMAINING);
+                let retry_slot = match acquire_cloud_http_slot_with_options(
+                    &url,
+                    priority,
+                    coalesce_key,
+                    Some(retry_deadline),
+                )
+                .await
+                {
+                    Ok(slot) => slot,
+                    Err(_) => return Err(cloud_transport_error(*error)),
+                };
+                let retry_budget = timeout.saturating_sub(started.elapsed());
+                if retry_budget < CLOUD_JSON_RETRY_MIN_REMAINING {
+                    retry_slot.cancel_unused();
+                    return Err(cloud_transport_error(*error));
+                }
+                let retry_url = url.clone();
+                let retry_body = serialized.clone();
+                // Use a fresh unpooled agent so a NAT-blackholed keep-alive socket or transient
+                // TLS EAGAIN is replaced immediately on retry.
+                let retry_result = tokio::task::spawn_blocking(move || {
+                    let _slot = retry_slot;
+                    let fresh_agent = crate::outbound_dial::agent_builder()
+                        .timeout_connect(retry_budget.min(CLOUD_HTTP_CONNECT_TIMEOUT))
+                        .redirects(0)
+                        .middleware(cloud_http_observer_middleware())
+                        .build();
+                    fresh_agent
+                        .post(&retry_url)
+                        .timeout(retry_budget)
+                        .set("content-type", "application/json")
+                        .send_string(&retry_body)
+                        .map_err(Box::new)
+                })
+                .await
+                .map_err(|join_error| DaemonError::LocalTransport {
+                    operation: "post cloud relay json",
+                    message: join_error.to_string(),
+                })?;
+                if let Some(pause) = observe_boxed_cloud_http_result(&url, &retry_result) {
+                    let remaining_overall = timeout.saturating_sub(overall_started.elapsed());
+                    if attempt_429 < CLOUD_HTTP_MAX_429_RETRIES
+                        && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
+                        && remaining_overall > pause + CLOUD_JSON_RETRY_MIN_REMAINING
+                    {
+                        continue;
+                    }
+                }
+                retry_result.map_err(|e| cloud_transport_error(*e))?
+            }
+            Err(error) => return Err(cloud_transport_error(*error)),
+        };
+
+        let status = response.status();
+        if !(200..300).contains(&status) {
+            return Err(DaemonError::LocalTransport {
+                operation: "cloud relay request",
+                message: format!(
+                    "cloud relay request failed with {status}: POST {} (redirects disabled)",
+                    path.split('?').next().unwrap_or_default(),
+                ),
+            });
+        }
+        let payload = response
+            .into_string()
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "read cloud relay response",
+                message: error.to_string(),
+            })?;
+        return serde_json::from_str::<T>(&payload).map_err(|error| DaemonError::LocalTransport {
+            operation: "decode cloud relay response",
+            message: error.to_string(),
+        });
+    }
+    unreachable!("loop always returns on the final attempt")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,23 +290,44 @@ pub async fn post_cloud_acknowledged_outcome(
     path: &'static str,
     body: serde_json::Value,
 ) -> Result<CloudAcknowledgementOutcome, DaemonError> {
-    let priority = priority_for_cloud_path(path);
-    let slot = acquire_cloud_http_slot(&api_url, priority).await;
-    tokio::task::spawn_blocking(move || {
-        post_cloud_acknowledged_outcome_blocking_inner(
-            api_url,
-            path,
-            body,
-            CLOUD_API_REQUEST_TIMEOUT,
-            priority,
-            Some(slot),
-        )
-    })
-    .await
-    .map_err(|error| DaemonError::LocalTransport {
-        operation: "acknowledge cloud relay request",
-        message: error.to_string(),
-    })?
+    let url = format!("{api_url}{path}");
+    let serialized = body.to_string();
+    let req_url = url.clone();
+    let result = run_cloud_ureq_with_429_retry(
+        &url,
+        CloudHttpRequestOptions::for_path(path),
+        "acknowledge cloud relay request",
+        move || {
+            crate::outbound_dial::agent_builder()
+                .timeout(CLOUD_API_REQUEST_TIMEOUT)
+                .redirects(0)
+                .build()
+                .post(&req_url)
+                .set("content-type", "application/json")
+                .send_string(&serialized)
+                .map_err(Box::new)
+        },
+    )
+    .await?;
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => match *error {
+            ureq::Error::Status(status, response) => {
+                let body = response.into_string().unwrap_or_default();
+                return Err(cloud_status_error(status, body));
+            }
+            ureq::Error::Transport(error) => {
+                return Ok(CloudAcknowledgementOutcome::Unreachable(error.to_string()));
+            }
+        },
+    };
+    match response.status() {
+        200 | 204 => Ok(CloudAcknowledgementOutcome::Acknowledged),
+        status => Err(DaemonError::LocalTransport {
+            operation: "acknowledge cloud relay request",
+            message: format!("Cloud did not acknowledge completed logout (HTTP {status})"),
+        }),
+    }
 }
 
 pub async fn post_cloud_acknowledged(
@@ -161,39 +347,38 @@ pub async fn post_cloud_acknowledged(
 pub async fn get_cloud_kernel_directory(
     profile: &crate::config::PersistedCloudRelayProfile,
 ) -> Result<serde_json::Value, DaemonError> {
-    let profile = profile.clone();
-    let _slot = acquire_cloud_http_slot(&profile.api_url, CloudHttpPriority::Background).await;
-    tokio::task::spawn_blocking(move || {
-        let _slot = _slot;
-        let url = format!(
-            "{}/relay/targets?accountId={}&realmId={}",
-            profile.api_url,
-            cloud_url_component(&profile.account_id),
-            cloud_url_component(&profile.realm_id)
-        );
-        let credential =
-            profile
-                .kernel_credential
-                .as_deref()
-                .ok_or_else(|| DaemonError::LocalTransport {
-                    operation: "read My kernels",
-                    message: "independent kernel enrollment is required".into(),
-                })?;
-        let response = crate::outbound_dial::agent_builder()
-            .timeout(CLOUD_API_REQUEST_TIMEOUT)
-            .middleware(cloud_http_observer_middleware())
-            .build()
-            .get(&url)
-            .set("x-chariox-kernel-credential", credential)
-            .call()
-            .map_err(cloud_transport_error)?;
-        decode_cloud_response(response)
-    })
-    .await
-    .map_err(|error| DaemonError::LocalTransport {
-        operation: "read My kernels",
-        message: error.to_string(),
-    })?
+    let credential = profile
+        .kernel_credential
+        .as_deref()
+        .ok_or_else(|| DaemonError::LocalTransport {
+            operation: "read My kernels",
+            message: "independent kernel enrollment is required".into(),
+        })?
+        .to_string();
+    let url = format!(
+        "{}/relay/targets?accountId={}&realmId={}",
+        profile.api_url,
+        cloud_url_component(&profile.account_id),
+        cloud_url_component(&profile.realm_id)
+    );
+    let req_url = url.clone();
+    let result = run_cloud_ureq_with_429_retry(
+        &url,
+        CloudHttpRequestOptions::with_priority(CloudHttpPriority::Background),
+        "read My kernels",
+        move || {
+            crate::outbound_dial::agent_builder()
+                .timeout(CLOUD_API_REQUEST_TIMEOUT)
+                .build()
+                .get(&req_url)
+                .set("x-chariox-kernel-credential", &credential)
+                .call()
+                .map_err(Box::new)
+        },
+    )
+    .await?;
+    let response = result.map_err(|e| cloud_transport_error(*e))?;
+    decode_cloud_response(response)
 }
 
 pub async fn post_cloud_json_authenticated<T>(
@@ -205,17 +390,27 @@ pub async fn post_cloud_json_authenticated<T>(
 where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
-    let priority = priority_for_cloud_path(&path);
-    let _slot = acquire_cloud_http_slot(&api_url, priority).await;
-    tokio::task::spawn_blocking(move || {
-        let _slot = _slot;
-        post_cloud_json_authenticated_blocking(api_url, &path, &bearer_token, body)
-    })
-    .await
-    .map_err(|error| DaemonError::LocalTransport {
-        operation: "post authenticated cloud json",
-        message: error.to_string(),
-    })?
+    let url = format!("{api_url}{path}");
+    let serialized = body.to_string();
+    let req_url = url.clone();
+    let result = run_cloud_ureq_with_429_retry(
+        &url,
+        CloudHttpRequestOptions::for_path(&path),
+        "post authenticated cloud json",
+        move || {
+            crate::outbound_dial::agent_builder()
+                .timeout(CLOUD_API_REQUEST_TIMEOUT)
+                .build()
+                .post(&req_url)
+                .set("authorization", &format!("Bearer {bearer_token}"))
+                .set("content-type", "application/json")
+                .send_string(&serialized)
+                .map_err(Box::new)
+        },
+    )
+    .await?;
+    let response = result.map_err(|e| cloud_transport_error(*e))?;
+    decode_cloud_response(response)
 }
 
 /// Streams a Cloud response body into `destination` (via a `.partial` file),
@@ -227,44 +422,35 @@ fn post_cloud_acknowledged_outcome_blocking_with_timeout(
     body: serde_json::Value,
     timeout: std::time::Duration,
 ) -> Result<CloudAcknowledgementOutcome, DaemonError> {
-    post_cloud_acknowledged_outcome_blocking_inner(
-        api_url,
-        path,
-        body,
-        timeout,
+    let url = format!("{api_url}{path}");
+    let serialized = body.to_string();
+    let result = super::gate::run_cloud_ureq_blocking_with_429_retry(
+        &url,
         priority_for_cloud_path(path),
-        None,
-    )
-}
-
-fn post_cloud_acknowledged_outcome_blocking_inner(
-    api_url: String,
-    path: &str,
-    body: serde_json::Value,
-    timeout: std::time::Duration,
-    priority: CloudHttpPriority,
-    slot_preacquired: Option<CloudHttpSlotGuard>,
-) -> Result<CloudAcknowledgementOutcome, DaemonError> {
-    let _slot =
-        slot_preacquired.unwrap_or_else(|| acquire_cloud_http_slot_blocking(&api_url, priority));
-    let agent = crate::outbound_dial::agent_builder()
-        .timeout(timeout)
-        .redirects(0)
-        .middleware(cloud_http_observer_middleware())
-        .build();
-    let response = match agent
-        .post(&format!("{api_url}{path}"))
-        .set("content-type", "application/json")
-        .send_string(&body.to_string())
-    {
+        timeout,
+        "acknowledge cloud relay request",
+        |io_budget| {
+            crate::outbound_dial::agent_builder()
+                .timeout(io_budget)
+                .redirects(0)
+                .build()
+                .post(&url)
+                .set("content-type", "application/json")
+                .send_string(&serialized)
+                .map_err(Box::new)
+        },
+    )?;
+    let response = match result {
         Ok(response) => response,
-        Err(ureq::Error::Status(status, response)) => {
-            let body = response.into_string().unwrap_or_default();
-            return Err(cloud_status_error(status, body));
-        }
-        Err(ureq::Error::Transport(error)) => {
-            return Ok(CloudAcknowledgementOutcome::Unreachable(error.to_string()));
-        }
+        Err(error) => match *error {
+            ureq::Error::Status(status, response) => {
+                let body = response.into_string().unwrap_or_default();
+                return Err(cloud_status_error(status, body));
+            }
+            ureq::Error::Transport(error) => {
+                return Ok(CloudAcknowledgementOutcome::Unreachable(error.to_string()));
+            }
+        },
     };
     match response.status() {
         200 | 204 => Ok(CloudAcknowledgementOutcome::Acknowledged),
@@ -351,116 +537,105 @@ fn post_cloud_json_blocking_with_timeout<T>(
 where
     T: serde::de::DeserializeOwned,
 {
-    post_cloud_json_blocking_inner(
-        api_url,
-        path,
-        body,
-        timeout,
-        timeout >= CLOUD_JSON_RETRY_THRESHOLD,
-        priority_for_cloud_path(path),
-        None,
-    )
-}
-
-fn post_cloud_json_blocking_inner<T>(
-    api_url: String,
-    path: &str,
-    body: serde_json::Value,
-    timeout: std::time::Duration,
-    retry_allowed: bool,
-    priority: CloudHttpPriority,
-    slot_preacquired: Option<CloudHttpSlotGuard>,
-) -> Result<T, DaemonError>
-where
-    T: serde::de::DeserializeOwned,
-{
+    let retry_allowed = timeout >= CLOUD_JSON_RETRY_THRESHOLD;
+    let priority = priority_for_cloud_path(path);
     let url = format!("{api_url}{path}");
-    let first_slot =
-        slot_preacquired.unwrap_or_else(|| acquire_cloud_http_slot_blocking(&url, priority));
     let serialized = body.to_string();
-    let started = std::time::Instant::now();
     let first_timeout = if retry_allowed { timeout / 2 } else { timeout };
-    let first = cloud_json_agent()
-        .post(&url)
-        .timeout(first_timeout)
-        .set("content-type", "application/json")
-        .send_string(&serialized);
-    drop(first_slot);
-    let response = match first {
-        Ok(response) => response,
-        Err(error) if retry_allowed && is_retryable_cloud_transport_error(&error) => {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            if remaining < CLOUD_JSON_RETRY_MIN_REMAINING {
-                return Err(cloud_transport_error(error));
+
+    for attempt_429 in 0..=CLOUD_HTTP_MAX_429_RETRIES {
+        let first_slot = acquire_cloud_http_slot_blocking_timeout(&url, priority, timeout)
+            .map_err(|error| error.into_daemon_error("post cloud relay json"))?;
+        let started = std::time::Instant::now();
+        let first = cloud_json_agent()
+            .post(&url)
+            .timeout(first_timeout)
+            .set("content-type", "application/json")
+            .send_string(&serialized);
+        drop(first_slot);
+        if let Some(pause) = observe_cloud_http_result(&url, &first) {
+            if attempt_429 < CLOUD_HTTP_MAX_429_RETRIES
+                && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
+                && timeout > pause + std::time::Duration::from_millis(500)
+            {
+                continue;
             }
-            std::thread::sleep(CLOUD_JSON_RETRY_DELAY);
-            let _retry_slot = acquire_cloud_http_slot_blocking(&url, priority);
-            let retry_budget = timeout.saturating_sub(started.elapsed());
-            if retry_budget < CLOUD_JSON_RETRY_MIN_REMAINING {
-                return Err(cloud_transport_error(error));
-            }
-            // Use a fresh unpooled agent so a NAT-blackholed keep-alive socket or transient
-            // TLS EAGAIN is replaced immediately on retry.
-            let fresh_agent = crate::outbound_dial::agent_builder()
-                .timeout_connect(retry_budget.min(CLOUD_HTTP_CONNECT_TIMEOUT))
-                .redirects(0)
-                .middleware(cloud_http_observer_middleware())
-                .build();
-            fresh_agent
-                .post(&url)
-                .timeout(retry_budget)
-                .set("content-type", "application/json")
-                .send_string(&serialized)
-                .map_err(cloud_transport_error)?
         }
-        Err(error) => return Err(cloud_transport_error(error)),
-    };
-    let status = response.status();
-    if !(200..300).contains(&status) {
-        return Err(DaemonError::LocalTransport {
-            operation: "cloud relay request",
-            message: format!(
-                "cloud relay request failed with {status}: POST {} (redirects disabled)",
-                path.split('?').next().unwrap_or_default(),
-            ),
+        let response = match first {
+            Ok(response) => response,
+            Err(error) if retry_allowed && is_retryable_cloud_transport_error(&error) => {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining < CLOUD_JSON_RETRY_MIN_REMAINING + CLOUD_JSON_RETRY_DELAY {
+                    return Err(cloud_transport_error(error));
+                }
+                std::thread::sleep(CLOUD_JSON_RETRY_DELAY);
+                let acquire_budget = timeout
+                    .saturating_sub(started.elapsed())
+                    .saturating_sub(CLOUD_JSON_RETRY_MIN_REMAINING);
+                if acquire_budget.is_zero() {
+                    return Err(cloud_transport_error(error));
+                }
+                let retry_slot = match acquire_cloud_http_slot_blocking_timeout(
+                    &url,
+                    priority,
+                    acquire_budget,
+                ) {
+                    Ok(slot) => slot,
+                    Err(_) => return Err(cloud_transport_error(error)),
+                };
+                let retry_budget = timeout.saturating_sub(started.elapsed());
+                if retry_budget < CLOUD_JSON_RETRY_MIN_REMAINING {
+                    retry_slot.cancel_unused();
+                    return Err(cloud_transport_error(error));
+                }
+                let fresh_agent = crate::outbound_dial::agent_builder()
+                    .timeout_connect(retry_budget.min(CLOUD_HTTP_CONNECT_TIMEOUT))
+                    .redirects(0)
+                    .middleware(cloud_http_observer_middleware())
+                    .build();
+                let retry_result = fresh_agent
+                    .post(&url)
+                    .timeout(retry_budget)
+                    .set("content-type", "application/json")
+                    .send_string(&serialized);
+                drop(retry_slot);
+                if let Some(pause) = observe_cloud_http_result(&url, &retry_result) {
+                    if attempt_429 < CLOUD_HTTP_MAX_429_RETRIES
+                        && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
+                        && timeout > pause + std::time::Duration::from_millis(500)
+                    {
+                        continue;
+                    }
+                }
+                retry_result.map_err(cloud_transport_error)?
+            }
+            Err(error) => return Err(cloud_transport_error(error)),
+        };
+        let status = response.status();
+        if !(200..300).contains(&status) {
+            return Err(DaemonError::LocalTransport {
+                operation: "cloud relay request",
+                message: format!(
+                    "cloud relay request failed with {status}: POST {} (redirects disabled)",
+                    path.split('?').next().unwrap_or_default(),
+                ),
+            });
+        }
+        let payload = response
+            .into_string()
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "read cloud relay response",
+                message: error.to_string(),
+            })?;
+        return serde_json::from_str::<T>(&payload).map_err(|error| DaemonError::LocalTransport {
+            operation: "decode cloud relay response",
+            message: error.to_string(),
         });
     }
-    let payload = response
-        .into_string()
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "read cloud relay response",
-            message: error.to_string(),
-        })?;
-    serde_json::from_str::<T>(&payload).map_err(|error| DaemonError::LocalTransport {
-        operation: "decode cloud relay response",
-        message: error.to_string(),
-    })
+    unreachable!("loop always returns on the final attempt")
 }
 
-fn post_cloud_json_authenticated_blocking<T>(
-    api_url: String,
-    path: &str,
-    bearer_token: &str,
-    body: serde_json::Value,
-) -> Result<T, DaemonError>
-where
-    T: serde::de::DeserializeOwned,
-{
-    let url = format!("{api_url}{path}");
-    let agent = crate::outbound_dial::agent_builder()
-        .timeout(CLOUD_API_REQUEST_TIMEOUT)
-        .middleware(cloud_http_observer_middleware())
-        .build();
-    let response = agent
-        .post(&url)
-        .set("authorization", &format!("Bearer {bearer_token}"))
-        .set("content-type", "application/json")
-        .send_string(&body.to_string())
-        .map_err(cloud_transport_error)?;
-    decode_cloud_response(response)
-}
-
-pub fn post_with_kernel_enrollment(
+pub async fn post_with_kernel_enrollment(
     profile: &crate::config::PersistedCloudRelayProfile,
     path: &str,
     body: &serde_json::Value,
@@ -472,16 +647,27 @@ pub fn post_with_kernel_enrollment(
         .ok_or_else(|| DaemonError::LocalTransport {
             operation: "manage linked kernels",
             message: "Enroll this kernel to manage the owner's linked kernels".into(),
-        })?;
+        })?
+        .to_string();
     let url = format!("{}{path}", profile.api_url);
-    let _slot = acquire_cloud_http_slot_blocking(&url, priority_for_cloud_path(path));
-    let response = cloud_json_agent()
-        .post(&url)
-        .timeout(CLOUD_API_REQUEST_TIMEOUT)
-        .set("x-chariox-kernel-credential", credential)
-        .set("content-type", "application/json")
-        .send_string(&body.to_string())
-        .map_err(cloud_transport_error)?;
+    let serialized = body.to_string();
+    let req_url = url.clone();
+    let result = run_cloud_ureq_with_429_retry(
+        &url,
+        CloudHttpRequestOptions::for_path(path),
+        "manage linked kernels",
+        move || {
+            cloud_json_agent()
+                .post(&req_url)
+                .timeout(CLOUD_API_REQUEST_TIMEOUT)
+                .set("x-chariox-kernel-credential", &credential)
+                .set("content-type", "application/json")
+                .send_string(&serialized)
+                .map_err(Box::new)
+        },
+    )
+    .await?;
+    let response = result.map_err(|e| cloud_transport_error(*e))?;
     if !(200..300).contains(&response.status()) {
         return Err(cloud_status_error(response.status(), String::new()));
     }
@@ -1394,7 +1580,10 @@ mod tests {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        // 1. Shared 429 Retry-After pause across independent Cloud callers to the same address.
+        // 1. Shared 429 Retry-After pause + transparent wait-and-retry:
+        //    When Cloud answers 429 Retry-After: 2, BOTH the original caller (which retries
+        //    automatically instead of failing with an error) AND any concurrent caller on
+        //    another path wait out the full shared 2s pause and succeed cleanly.
         let pause_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let pause_addr = pause_listener.local_addr().unwrap();
         let pause_hits = Arc::new(AtomicUsize::new(0));
@@ -1404,7 +1593,7 @@ mod tests {
         let pause_server = std::thread::spawn(move || {
             pause_listener.set_nonblocking(true).unwrap();
             let mut first_hit: Option<Instant> = None;
-            let mut second_hit_after: Option<Duration> = None;
+            let mut subsequent_delays: Vec<Duration> = Vec::new();
             while !server_stop.load(Ordering::SeqCst) {
                 match pause_listener.accept() {
                     Ok((mut stream, _)) => {
@@ -1417,7 +1606,9 @@ mod tests {
                                 b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
                             );
                         } else {
-                            second_hit_after = first_hit.map(|t| t.elapsed());
+                            if let Some(t0) = first_hit {
+                                subsequent_delays.push(t0.elapsed());
+                            }
                             let _ = stream.write_all(
                                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
                             );
@@ -1429,38 +1620,58 @@ mod tests {
                     Err(_) => break,
                 }
             }
-            second_hit_after
+            subsequent_delays
         });
 
         let pause_base = format!("http://{pause_addr}");
-        let first = post_cloud_json::<serde_json::Value>(
-            pause_base.clone(),
-            "/v1/kernels/activity",
-            serde_json::json!({"sequence": 1}),
-        )
-        .await;
-        assert!(first.is_err(), "first request should receive 429");
+        let first_base = pause_base.clone();
+        let first_task = tokio::spawn(async move {
+            post_cloud_json::<serde_json::Value>(
+                first_base,
+                "/control-plane",
+                serde_json::json!({"action": "capabilities"}),
+            )
+            .await
+        });
+        // Wait until hit #1 (429) has been observed, then fire a second independent caller.
+        while pause_hits.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let second_task = tokio::spawn(async move {
+            post_cloud_json::<serde_json::Value>(
+                pause_base,
+                "/relay/targets",
+                serde_json::json!({"accountId": "a"}),
+            )
+            .await
+        });
 
-        // A different subsystem calling the same Cloud address immediately after must pause
-        // for the shared Retry-After window, then succeed without being lost.
-        let second = post_cloud_json::<serde_json::Value>(
-            pause_base,
-            "/control-plane",
-            serde_json::json!({"action": "capabilities"}),
-        )
-        .await
-        .expect("second caller must wait out shared 429 pause and succeed");
+        let first = first_task
+            .await
+            .unwrap()
+            .expect("first caller must wait out 429 Retry-After: 2 and retry to success");
+        let second = second_task
+            .await
+            .unwrap()
+            .expect("second caller must also wait out shared 429 pause and succeed");
+        assert_eq!(first["ok"], true);
         assert_eq!(second["ok"], true);
         pause_stop.store(true, Ordering::SeqCst);
-        let second_delay = pause_server.join().unwrap().expect("second hit recorded");
-        assert!(
-            second_delay >= Duration::from_millis(1800),
-            "second caller hit Cloud after only {second_delay:?} instead of respecting shared 2s Retry-After pause"
-        );
+        let delays = pause_server.join().unwrap();
+        assert_eq!(delays.len(), 2, "expected retry + second caller after 429");
+        for (idx, delay) in delays.iter().enumerate() {
+            assert!(
+                *delay >= Duration::from_millis(1800),
+                "post-429 hit #{idx} arrived after only {delay:?} instead of respecting 2s Retry-After"
+            );
+        }
 
-        // 2. Per-minute budget (100/min with 10 reserved for reconnect/sign-in):
-        // 90 background requests run; excess background requests wait while Immediate
-        // reconnect calls (/kernels/presence, /relay/token) still proceed at once.
+        // 2. Per-minute budget (100/min with 10 reserved strictly for the person's own actions):
+        //    90 background requests fill the general budget; excess periodic /kernels/presence
+        //    and default /relay/token requests MUST wait (never spending the 10 reserved slots),
+        //    while explicit person actions (/kernels/unlink, /kernels/rebind-machine,
+        //    /auth/device/start, explicit Immediate /relay/token) proceed at once.
         let limit_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let limit_addr = limit_listener.local_addr().unwrap();
         let bg_hits = Arc::new(AtomicUsize::new(0));
@@ -1500,8 +1711,9 @@ mod tests {
                             let mut body = vec![0u8; content_length];
                             let _ = reader.read_exact(&mut body);
                         }
-                        if req_line.starts_with("POST /kernels/presence ")
-                            || req_line.starts_with("POST /relay/token ")
+                        if req_line.starts_with("POST /kernels/unlink ")
+                            || req_line.starts_with("POST /kernels/rebind-machine ")
+                            || req_line.starts_with("POST /auth/device/start ")
                         {
                             s_imm.fetch_add(1, Ordering::SeqCst);
                         } else {
@@ -1526,7 +1738,7 @@ mod tests {
             initial.push(tokio::spawn(async move {
                 post_cloud_json::<serde_json::Value>(
                     base,
-                    "/v1/kernels/activity",
+                    "/control-plane",
                     serde_json::json!({"seq": i}),
                 )
                 .await
@@ -1537,35 +1749,36 @@ mod tests {
         }
         assert_eq!(bg_hits.load(Ordering::SeqCst), 90);
 
-        // Spawn 5 excess background requests: they must wait instead of blasting past 90/min.
+        // Periodic /kernels/presence and default /relay/token renewals must NOT touch
+        // the 10 reserved person-action slots once the 90/min general budget is full.
         let mut excess = Vec::new();
-        for i in 90..95 {
+        for path in [
+            "/kernels/presence",
+            "/relay/token",
+            "/auth/device/poll",
+            "/control-plane",
+        ] {
             let base = limit_base.clone();
             excess.push(tokio::spawn(async move {
-                post_cloud_json::<serde_json::Value>(
-                    base,
-                    "/v1/kernels/activity",
-                    serde_json::json!({"seq": i}),
-                )
-                .await
+                post_cloud_json::<serde_json::Value>(base, path, serde_json::json!({})).await
             }));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(
             bg_hits.load(Ordering::SeqCst),
             90,
-            "excess background requests must wait once the 90/min general budget is used"
+            "periodic presence/poll/renewal must wait once the 90/min general budget is full"
         );
 
-        // Meanwhile, 10 Immediate reconnect requests (presence + relay token) must succeed at once
-        // via the 10 reserved slots without waiting behind the queued background requests.
+        // Meanwhile, 10 explicit person actions proceed immediately via the 10 reserved slots.
         let imm_started = Instant::now();
+        let person_paths = [
+            "/kernels/unlink",
+            "/kernels/rebind-machine",
+            "/auth/device/start",
+        ];
         for i in 0..10 {
-            let path = if i % 2 == 0 {
-                "/kernels/presence"
-            } else {
-                "/relay/token"
-            };
+            let path = person_paths[i % person_paths.len()];
             let res = post_cloud_json_with_timeout::<serde_json::Value>(
                 limit_base.clone(),
                 path,
@@ -1573,17 +1786,20 @@ mod tests {
                 Duration::from_secs(5),
             )
             .await;
-            assert!(res.is_ok(), "reserved reconnect call {i} failed: {res:?}");
+            assert!(
+                res.is_ok(),
+                "reserved person action {i} ({path}) failed: {res:?}"
+            );
         }
         assert_eq!(imm_hits.load(Ordering::SeqCst), 10);
         assert!(
             imm_started.elapsed() < Duration::from_secs(3),
-            "reserved reconnect calls must not wait behind background requests"
+            "reserved person actions must not wait behind queued background requests"
         );
         assert_eq!(
             bg_hits.load(Ordering::SeqCst),
             90,
-            "queued background requests must remain held while window is full"
+            "queued background/periodic requests must remain held while window is full"
         );
 
         for handle in excess {

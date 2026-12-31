@@ -26,10 +26,14 @@ pub mod gate;
 mod http;
 pub use device_poll::post_cloud_device_poll;
 pub use gate::{
-    acquire_cloud_http_slot, acquire_cloud_http_slot_blocking, cloud_address_key,
-    cloud_http_gate_middleware, cloud_http_observer_middleware, observe_cloud_http_result,
-    priority_for_cloud_path, shared_cloud_http_gate, CloudHttpGate, CloudHttpGateSnapshot,
-    CloudHttpPriority, CloudHttpSlotGuard, CLOUD_HTTP_REQUESTS_PER_MINUTE,
+    acquire_cloud_http_slot, acquire_cloud_http_slot_blocking_timeout,
+    acquire_cloud_http_slot_with_options, cloud_address_key, cloud_http_observer_middleware,
+    coalesce_key_for_cloud_path, extract_429_retry_after, observe_cloud_http_result,
+    priority_for_cloud_path, run_cloud_ureq_blocking_with_429_retry, run_cloud_ureq_with_429_retry,
+    shared_cloud_http_gate, CloudHttpAcquireError, CloudHttpGate, CloudHttpGateSnapshot,
+    CloudHttpPriority, CloudHttpRequestOptions, CloudHttpSlotGuard, CLOUD_HTTP_MAX_429_RETRIES,
+    CLOUD_HTTP_MAX_429_RETRY_WAIT, CLOUD_HTTP_MAX_QUEUED_BACKGROUND,
+    CLOUD_HTTP_MAX_QUEUED_IMMEDIATE, CLOUD_HTTP_REQUESTS_PER_MINUTE,
     CLOUD_HTTP_RESERVED_RECONNECT_REQUESTS_PER_MINUTE, CLOUD_HTTP_WINDOW,
 };
 pub use http::{
@@ -118,7 +122,7 @@ pub const MANAGED_SLICE_RELAY_BOOTSTRAP_TOKEN_TTL_MS: u64 = 30 * 60_000;
 pub const MANAGED_SLICE_RELAY_DISCOVERY_TOKEN_TTL_MS: u64 = 60_000;
 pub const MANAGED_SLICE_RELAY_RECOVERY_TOKEN_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CloudRuntimeTokenRequestOptions {
     pub ttl_ms: Option<u64>,
     pub allowed_actions: Option<Vec<String>>,
@@ -128,6 +132,26 @@ pub struct CloudRuntimeTokenRequestOptions {
     pub machine_id: Option<String>,
     pub session_id: Option<String>,
     pub public_key_thumbprint: Option<String>,
+    /// Defaults to `Background` so periodic/automatic relay token renewals and
+    /// discovery tokens never spend the 10 reserved person-action slots.
+    /// Explicit user-triggered connect/pairing callers opt into `Immediate`.
+    pub priority: CloudHttpPriority,
+}
+
+impl Default for CloudRuntimeTokenRequestOptions {
+    fn default() -> Self {
+        Self {
+            ttl_ms: None,
+            allowed_actions: None,
+            allowed_targets: None,
+            allow_unpaired_client_subject: false,
+            client_id: None,
+            machine_id: None,
+            session_id: None,
+            public_key_thumbprint: None,
+            priority: CloudHttpPriority::Background,
+        }
+    }
 }
 
 pub async fn issue_cloud_runtime_token(
@@ -185,15 +209,7 @@ pub async fn issue_cloud_runtime_token(
             serde_json::Value::Bool(true),
         );
     }
-    let is_discovery_only = options
-        .allowed_actions
-        .as_deref()
-        .is_some_and(|actions| actions.len() == 1 && actions[0] == "client.metadata.read");
-    let priority = if is_discovery_only {
-        CloudHttpPriority::Background
-    } else {
-        CloudHttpPriority::Immediate
-    };
+    let priority = options.priority;
     if let Some(allowed_actions) = options.allowed_actions {
         body.insert(
             "allowedActions".to_string(),

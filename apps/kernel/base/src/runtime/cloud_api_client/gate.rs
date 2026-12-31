@@ -1,10 +1,15 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel-wide shared Cloud HTTP gate: enforces one per-minute request budget per
-//! Cloud address, keeps a reserved slice free for immediate reconnect and sign-in
-//! requests, and coordinates one shared pause whenever Cloud answers HTTP 429.
+//! Cloud address, keeps a reserved slice free strictly for the person's own
+//! interactive actions, coordinates one shared pause whenever Cloud answers HTTP
+//! 429 (and waits + retries transparently), bounds/coalesces queued requests, and
+//! persists active window + pause state across restarts and sibling kernels.
 
-use std::collections::{HashMap, VecDeque};
+mod store;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -12,42 +17,68 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use tokio::sync::Notify;
 
+use self::store::{
+    default_gate_state_path, unix_now_ms, with_locked_gate_state, PersistedBucket,
+    PersistedInFlightLease,
+};
+use crate::error::DaemonError;
+
 /// Shared kernel-wide Cloud HTTP request budget per minute per Cloud address.
 pub const CLOUD_HTTP_REQUESTS_PER_MINUTE: usize = 100;
-/// Portion of `CLOUD_HTTP_REQUESTS_PER_MINUTE` kept free for immediate reconnect
-/// and sign-in calls (presence, relay tokens, sign-in, enrollment, pairing).
+/// Portion of `CLOUD_HTTP_REQUESTS_PER_MINUTE` kept free strictly for the
+/// person's own interactive actions (sign-in/out, pairing, unlinking, machine
+/// rebind, enrollment, interactive phone sign-in actions, interactive Store).
 pub const CLOUD_HTTP_RESERVED_RECONNECT_REQUESTS_PER_MINUTE: usize = 10;
 
 pub const CLOUD_HTTP_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum queued interactive (`Immediate`) waiters per Cloud address.
+pub const CLOUD_HTTP_MAX_QUEUED_IMMEDIATE: usize = 64;
+/// Maximum queued background waiters per Cloud address.
+pub const CLOUD_HTTP_MAX_QUEUED_BACKGROUND: usize = 256;
+/// Maximum automatic retries after Cloud responds HTTP 429 with `Retry-After`.
+pub const CLOUD_HTTP_MAX_429_RETRIES: usize = 2;
+/// Longest single `Retry-After` pause that a caller will automatically wait out and retry.
+pub const CLOUD_HTTP_MAX_429_RETRY_WAIT: Duration = Duration::from_secs(30);
+
 const DEFAULT_429_PAUSE: Duration = Duration::from_secs(5);
 const MAX_RETRY_AFTER_PAUSE: Duration = Duration::from_secs(300);
+const CROSS_PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Priority class for an outbound Cloud HTTP request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudHttpPriority {
-    /// Connecting again and signing in (presence, relay tokens, auth/login,
-    /// enrollment, bootstrap, pairing, interactive phone sign-in approvals).
-    /// May use the full per-minute limit including the reserved slots and wakes
-    /// ahead of queued background requests.
+    /// Strictly the person's own interactive actions (starting sign-in, signing
+    /// out, explicit relay connect, pairing, unlinking / undo-unlink, machine
+    /// rebind, enrollment, interactive phone sign-in actions, interactive Store).
+    /// May use the full per-minute limit including the reserved 10 slots and
+    /// wakes ahead of queued background requests.
     Immediate,
-    /// Background and periodic traffic (directory reads, activity heartbeats,
-    /// quiescence, context/owner checks, sign-in notice polling, control-plane
-    /// polls, discovery-only tokens, Store catalog/package fetches).
+    /// Automatic and periodic background traffic (`/kernels/presence` heartbeats,
+    /// `/auth/device/poll` polling, `/auth/kernel/migrate`, automatic `/relay/token`
+    /// renewals & discovery tokens, directory reads, activity heartbeats,
+    /// quiescence polls, context/owner checks, sign-in notice polling,
+    /// control-plane polls, automatic Store updates).
     /// Capped at `CLOUD_HTTP_REQUESTS_PER_MINUTE - CLOUD_HTTP_RESERVED_RECONNECT_REQUESTS_PER_MINUTE`.
     Background,
 }
 
-/// Classifies a Cloud API path into `Immediate` (connecting again / signing in)
-/// or `Background`. Callers with extra context (such as discovery-only relay
-/// tokens) may override to `Background`.
+/// Classifies a Cloud API path into `Immediate` (strictly the person's own
+/// interactive actions) or `Background` (automatic/periodic traffic). Callers
+/// with extra context (such as an explicit user-triggered `/relay/token` connect
+/// vs an automatic renewal) may override the priority explicitly.
 pub fn priority_for_cloud_path(path: &str) -> CloudHttpPriority {
     let route = path.split('?').next().unwrap_or(path);
-    if route == "/kernels/presence"
-        || route == "/relay/token"
+    if route == "/auth/device/start"
+        || route == "/auth/logout"
+        || route == "/pairing-tokens"
         || route == "/clients/pair"
         || route == "/kernels/gateway-client"
+        || route == "/kernels/unlink"
+        || route == "/kernels/account/list"
+        || route == "/kernels/account/unlink"
+        || route == "/kernels/account/undo-unlink"
+        || route == "/kernels/rebind-machine"
         || route == "/v1/kernels/runtime-identity"
-        || route.starts_with("/auth/")
         || route.starts_with("/v1/kernels/bootstrap/")
         || route.starts_with("/v1/kernel-enrollment")
         || (route.starts_with("/v1/phone-sign-ins") && route != "/v1/phone-sign-ins/notices")
@@ -56,6 +87,32 @@ pub fn priority_for_cloud_path(path: &str) -> CloudHttpPriority {
     } else {
         CloudHttpPriority::Background
     }
+}
+
+/// Returns a periodic coalescing key for routes whose stale queued copies
+/// should be superseded whenever a newer call for the same Cloud address
+/// arrives while the older one is still waiting in line.
+pub fn coalesce_key_for_cloud_path(path: &str) -> Option<&'static str> {
+    let route = path.split('?').next().unwrap_or(path);
+    match route {
+        "/kernels/presence" => Some("/kernels/presence"),
+        "/v1/phone-sign-ins/notices" => Some("/v1/phone-sign-ins/notices"),
+        "/v1/kernels/activity" => Some("/v1/kernels/activity"),
+        "/v1/kernels/quiescence/poll" => Some("/v1/kernels/quiescence/poll"),
+        "/auth/device/poll" => Some("/auth/device/poll"),
+        _ => None,
+    }
+}
+
+/// Extracts the normalized route path (without query string) from a full URL
+/// or path, used as the request kind when evicting the oldest queued background
+/// call of the same kind on a full queue.
+fn cloud_route_key(url_or_api_url: &str) -> String {
+    let trimmed = url_or_api_url.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        return parsed.path().to_string();
+    }
+    trimmed.split('?').next().unwrap_or(trimmed).to_string()
 }
 
 /// Normalizes a Cloud base URL or full request URL to its `scheme://host[:port]`
@@ -94,6 +151,68 @@ pub fn parse_retry_after_header(value: Option<&str>) -> Duration {
     DEFAULT_429_PAUSE
 }
 
+/// Reasons a caller could not acquire a Cloud HTTP gate slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudHttpAcquireError {
+    /// The bounded queue for this Cloud address and priority class is full.
+    QueueFull,
+    /// A newer periodic request with the same coalescing key took this queued slot.
+    Superseded,
+    /// The caller's explicit acquisition deadline elapsed before a slot opened.
+    TimedOut,
+}
+
+impl CloudHttpAcquireError {
+    pub fn into_daemon_error(self, operation: &'static str) -> DaemonError {
+        let message = match self {
+            Self::QueueFull => {
+                "Cloud HTTP request queue is full; wait a moment and try again".to_string()
+            }
+            Self::Superseded => {
+                "superseded by a newer periodic Cloud request for the same address".to_string()
+            }
+            Self::TimedOut => {
+                "timed out waiting for a Cloud HTTP request slot; try again shortly".to_string()
+            }
+        };
+        DaemonError::LocalTransport { operation, message }
+    }
+}
+
+/// Options governing gate admission and automatic HTTP 429 retry for one Cloud call.
+#[derive(Debug, Clone, Copy)]
+pub struct CloudHttpRequestOptions<'a> {
+    pub priority: CloudHttpPriority,
+    pub coalesce_key: Option<&'a str>,
+    pub max_429_retries: usize,
+    pub max_429_retry_wait: Duration,
+}
+
+impl<'a> CloudHttpRequestOptions<'a> {
+    pub fn for_path(path: &str) -> Self {
+        Self {
+            priority: priority_for_cloud_path(path),
+            coalesce_key: coalesce_key_for_cloud_path(path),
+            max_429_retries: CLOUD_HTTP_MAX_429_RETRIES,
+            max_429_retry_wait: CLOUD_HTTP_MAX_429_RETRY_WAIT,
+        }
+    }
+
+    pub fn with_priority(priority: CloudHttpPriority) -> Self {
+        Self {
+            priority,
+            coalesce_key: None,
+            max_429_retries: CLOUD_HTTP_MAX_429_RETRIES,
+            max_429_retry_wait: CLOUD_HTTP_MAX_429_RETRY_WAIT,
+        }
+    }
+
+    pub fn with_coalesce_key(mut self, key: Option<&'a str>) -> Self {
+        self.coalesce_key = key;
+        self
+    }
+}
+
 /// Lightweight counters exposed for diagnostics and tests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CloudHttpGateSnapshot {
@@ -103,6 +222,9 @@ pub struct CloudHttpGateSnapshot {
     pub waited_requests: u64,
     pub total_wait_ms: u64,
     pub pauses_429: u64,
+    pub queue_full_rejections: u64,
+    pub coalesced_supersedes: u64,
+    pub unused_releases: u64,
 }
 
 #[derive(Default)]
@@ -113,6 +235,9 @@ struct GateMetrics {
     waited_requests: AtomicU64,
     total_wait_ms: AtomicU64,
     pauses_429: AtomicU64,
+    queue_full_rejections: AtomicU64,
+    coalesced_supersedes: AtomicU64,
+    unused_releases: AtomicU64,
 }
 
 impl GateMetrics {
@@ -124,51 +249,104 @@ impl GateMetrics {
             waited_requests: self.waited_requests.load(Ordering::Relaxed),
             total_wait_ms: self.total_wait_ms.load(Ordering::Relaxed),
             pauses_429: self.pauses_429.load(Ordering::Relaxed),
+            queue_full_rejections: self.queue_full_rejections.load(Ordering::Relaxed),
+            coalesced_supersedes: self.coalesced_supersedes.load(Ordering::Relaxed),
+            unused_releases: self.unused_releases.load(Ordering::Relaxed),
         }
     }
 }
 
+struct QueuedWaiter {
+    id: u64,
+    coalesce_key: Option<String>,
+    route_kind: String,
+}
+
 struct BucketState {
     next_waiter_id: u64,
-    /// Requests currently executing against this Cloud address.
-    in_flight: usize,
-    /// Completion timestamps of finished requests within the current sliding window.
-    /// Starting each slot's window on completion guarantees the remote server's
-    /// sliding window never sees > `max_per_window` requests due to transit jitter.
-    completed: VecDeque<Instant>,
-    paused_until: Option<Instant>,
-    immediate_waiters: VecDeque<u64>,
-    background_waiters: VecDeque<u64>,
+    /// Authoritative in-memory bucket when persistence is disabled.
+    memory_bucket: PersistedBucket,
+    immediate_waiters: VecDeque<QueuedWaiter>,
+    background_waiters: VecDeque<QueuedWaiter>,
+    superseded_waiters: HashSet<u64>,
 }
 
 impl BucketState {
     fn new() -> Self {
         Self {
             next_waiter_id: 1,
-            in_flight: 0,
-            completed: VecDeque::new(),
-            paused_until: None,
+            memory_bucket: PersistedBucket::default(),
             immediate_waiters: VecDeque::new(),
             background_waiters: VecDeque::new(),
+            superseded_waiters: HashSet::new(),
         }
     }
 
-    fn alloc_waiter(&mut self, priority: CloudHttpPriority) -> u64 {
+    fn alloc_waiter(
+        &mut self,
+        priority: CloudHttpPriority,
+        coalesce_key: Option<&str>,
+        route_kind: String,
+        max_queued_immediate: usize,
+        max_queued_background: usize,
+    ) -> Result<(u64, bool), CloudHttpAcquireError> {
         let id = self.next_waiter_id;
         self.next_waiter_id = self.next_waiter_id.wrapping_add(1).max(1);
-        match priority {
-            CloudHttpPriority::Immediate => self.immediate_waiters.push_back(id),
-            CloudHttpPriority::Background => self.background_waiters.push_back(id),
+        let (queue, max_queued) = match priority {
+            CloudHttpPriority::Immediate => (&mut self.immediate_waiters, max_queued_immediate),
+            CloudHttpPriority::Background => (&mut self.background_waiters, max_queued_background),
+        };
+        if let Some(key) = coalesce_key {
+            if let Some(existing) = queue
+                .iter_mut()
+                .find(|waiter| waiter.coalesce_key.as_deref() == Some(key))
+            {
+                let old_id = existing.id;
+                existing.id = id;
+                self.superseded_waiters.insert(old_id);
+                return Ok((id, true));
+            }
         }
-        id
+        if queue.len() >= max_queued {
+            // When the regular background line is full, the oldest queued regular
+            // call of the same kind gives way; a person's Immediate call never does.
+            if priority == CloudHttpPriority::Background {
+                if let Some(pos) = queue
+                    .iter()
+                    .position(|waiter| waiter.route_kind == route_kind)
+                {
+                    if let Some(evicted) = queue.remove(pos) {
+                        self.superseded_waiters.insert(evicted.id);
+                    }
+                    queue.push_back(QueuedWaiter {
+                        id,
+                        coalesce_key: coalesce_key.map(str::to_owned),
+                        route_kind,
+                    });
+                    return Ok((id, true));
+                }
+            }
+            return Err(CloudHttpAcquireError::QueueFull);
+        }
+        queue.push_back(QueuedWaiter {
+            id,
+            coalesce_key: coalesce_key.map(str::to_owned),
+            route_kind,
+        });
+        Ok((id, false))
+    }
+
+    fn take_superseded(&mut self, waiter_id: u64) -> bool {
+        self.superseded_waiters.remove(&waiter_id)
     }
 
     fn remove_waiter(&mut self, waiter_id: u64, priority: CloudHttpPriority) -> bool {
+        self.superseded_waiters.remove(&waiter_id);
         let queue = match priority {
             CloudHttpPriority::Immediate => &mut self.immediate_waiters,
             CloudHttpPriority::Background => &mut self.background_waiters,
         };
-        if let Some(pos) = queue.iter().position(|id| *id == waiter_id) {
+        if let Some(pos) = queue.iter().position(|waiter| waiter.id == waiter_id) {
             queue.remove(pos);
             true
         } else {
@@ -176,98 +354,149 @@ impl BucketState {
         }
     }
 
-    fn prune(&mut self, now: Instant, window: Duration) {
-        while let Some(&oldest) = self.completed.front() {
-            if now.saturating_duration_since(oldest) >= window {
-                self.completed.pop_front();
-            } else {
-                break;
+    fn is_head(&self, waiter_id: u64, priority: CloudHttpPriority) -> bool {
+        match priority {
+            CloudHttpPriority::Immediate => self
+                .immediate_waiters
+                .front()
+                .is_some_and(|w| w.id == waiter_id),
+            CloudHttpPriority::Background => {
+                self.immediate_waiters.is_empty()
+                    && self
+                        .background_waiters
+                        .front()
+                        .is_some_and(|w| w.id == waiter_id)
             }
-        }
-        if self.paused_until.is_some_and(|until| now >= until) {
-            self.paused_until = None;
         }
     }
 
-    /// Attempts to admit `waiter_id` at `now`. Returns `Ok(())` once admitted
-    /// (removing `waiter_id` from its queue and reserving an `in_flight` slot),
-    /// or `Err(wait_duration)` indicating when the waiter should re-check.
-    fn try_admit(
-        &mut self,
-        now: Instant,
-        waiter_id: u64,
-        priority: CloudHttpPriority,
-        max_per_window: usize,
-        background_limit: usize,
-        window: Duration,
-    ) -> Result<(), Duration> {
-        self.prune(now, window);
-        if let Some(until) = self.paused_until {
-            if now < until {
-                return Err(until.saturating_duration_since(now));
-            }
-        }
-        let used = self.in_flight.saturating_add(self.completed.len());
+    fn pop_head(&mut self, priority: CloudHttpPriority) {
         match priority {
             CloudHttpPriority::Immediate => {
-                let is_head = self.immediate_waiters.front() == Some(&waiter_id);
-                if is_head && used < max_per_window {
-                    self.immediate_waiters.pop_front();
-                    self.in_flight += 1;
-                    return Ok(());
-                }
-                let next_free = self
-                    .completed
-                    .front()
-                    .map(|oldest| (*oldest + window).saturating_duration_since(now))
-                    .unwrap_or(Duration::from_millis(50));
-                Err(next_free.max(Duration::from_millis(1)))
+                self.immediate_waiters.pop_front();
             }
             CloudHttpPriority::Background => {
-                let is_head = self.immediate_waiters.is_empty()
-                    && self.background_waiters.front() == Some(&waiter_id);
-                if is_head && used < background_limit {
-                    self.background_waiters.pop_front();
-                    self.in_flight += 1;
-                    return Ok(());
-                }
-                let next_free = if used >= background_limit && background_limit > 0 {
-                    // Wait until enough older completed timestamps expire to drop `used` below `background_limit`.
-                    let expire_index = used - background_limit;
-                    self.completed
-                        .get(expire_index)
-                        .map(|ts| (*ts + window).saturating_duration_since(now))
-                        .unwrap_or(Duration::from_millis(50))
-                } else {
-                    // Behind an Immediate waiter or another head Background waiter:
-                    // wait on notification, with a bounded fallback wake.
-                    self.completed
-                        .front()
-                        .map(|oldest| (*oldest + window).saturating_duration_since(now))
-                        .unwrap_or(Duration::from_millis(50))
-                };
-                Err(next_free.max(Duration::from_millis(1)))
+                self.background_waiters.pop_front();
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BucketLimits {
+    max_per_window: usize,
+    background_limit: usize,
+    window_ms: u64,
+    max_pause_ms: u64,
+}
+
+fn evaluate_bucket_admission(
+    bucket: &mut PersistedBucket,
+    now_ms: u64,
+    priority: CloudHttpPriority,
+    limits: BucketLimits,
+    lease_id: String,
+) -> Result<(), Duration> {
+    bucket.prune(now_ms, limits.window_ms, limits.max_pause_ms);
+    if let Some(until_ms) = bucket.paused_until_ms {
+        if now_ms < until_ms {
+            return Err(Duration::from_millis(
+                until_ms.saturating_sub(now_ms).max(1),
+            ));
+        }
+    }
+    let limit = match priority {
+        CloudHttpPriority::Immediate => limits.max_per_window,
+        CloudHttpPriority::Background => limits.background_limit,
+    };
+    let used = bucket.used_slots();
+    if used < limit {
+        bucket.in_flight.push(PersistedInFlightLease {
+            lease_id,
+            started_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(limits.window_ms),
+        });
+        return Ok(());
+    }
+    let wait_ms = bucket
+        .next_expiry_ms_for_limit(limit, limits.window_ms)
+        .map(|expiry| expiry.saturating_sub(now_ms))
+        .unwrap_or(50)
+        .max(1);
+    Err(Duration::from_millis(wait_ms))
+}
+
+#[derive(Clone)]
+enum StatePathMode {
+    Default,
+    Fixed(PathBuf),
+    MemoryOnly,
+}
+
+impl StatePathMode {
+    fn resolve(&self) -> Option<PathBuf> {
+        match self {
+            Self::Default => default_gate_state_path(),
+            Self::Fixed(path) => Some(path.clone()),
+            Self::MemoryOnly => None,
         }
     }
 }
 
 /// Holds an admitted Cloud HTTP slot while the request is in flight and starts
-/// its 60-second sliding-window expiry once the request completes.
+/// its 60-second sliding-window expiry once the request completes. Call
+/// `cancel_unused()` if the request is aborted before sending so no 60-second
+/// slot is burned for an unsent request.
 pub struct CloudHttpSlotGuard {
+    address_key: String,
+    lease_id: String,
+    state_path: Option<PathBuf>,
+    window_ms: u64,
     bucket: Arc<AddressBucket>,
+    metrics: Arc<GateMetrics>,
+    used: bool,
+}
+
+impl CloudHttpSlotGuard {
+    /// Releases this slot without counting it as a completed Cloud request.
+    /// Use when a pre-acquired slot is abandoned before any HTTP bytes are sent
+    /// (for example when a retry budget expires before dispatching).
+    pub fn cancel_unused(mut self) {
+        self.used = false;
+        self.metrics.unused_releases.fetch_add(1, Ordering::Relaxed);
+        drop(self);
+    }
 }
 
 impl Drop for CloudHttpSlotGuard {
     fn drop(&mut self) {
-        let mut state = self
-            .bucket
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        state.in_flight = state.in_flight.saturating_sub(1);
-        state.completed.push_back(Instant::now());
-        drop(state);
+        let now_ms = unix_now_ms();
+        let max_pause_ms = MAX_RETRY_AFTER_PAUSE.as_millis() as u64;
+        if let Some(ref path) = self.state_path {
+            let _ = with_locked_gate_state(path, now_ms, self.window_ms, max_pause_ms, |file| {
+                let entry = file.buckets.entry(self.address_key.clone()).or_default();
+                entry
+                    .in_flight
+                    .retain(|lease| lease.lease_id != self.lease_id);
+                if self.used {
+                    entry.completed_ms.push(now_ms);
+                }
+                ((), true)
+            });
+        } else {
+            let mut state = self
+                .bucket
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state
+                .memory_bucket
+                .in_flight
+                .retain(|lease| lease.lease_id != self.lease_id);
+            if self.used {
+                state.memory_bucket.completed_ms.push(now_ms);
+            }
+        }
         self.bucket.wake_all();
     }
 }
@@ -320,47 +549,117 @@ impl Drop for WaiterGuard {
     }
 }
 
+static LEASE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn next_lease_id() -> String {
+    let seq = LEASE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{seq}", std::process::id())
+}
+
 /// Per-Cloud-address request rate limiter and shared `429 Retry-After` pause gate.
 pub struct CloudHttpGate {
     max_per_window: usize,
     background_limit: usize,
     window: Duration,
+    max_queued_immediate: usize,
+    max_queued_background: usize,
+    state_path_mode: StatePathMode,
     buckets: Mutex<HashMap<String, Arc<AddressBucket>>>,
-    metrics: GateMetrics,
+    metrics: Arc<GateMetrics>,
 }
 
 impl CloudHttpGate {
     pub fn new() -> Self {
-        Self::with_limits(
+        Self::build(
             CLOUD_HTTP_REQUESTS_PER_MINUTE,
             CLOUD_HTTP_RESERVED_RECONNECT_REQUESTS_PER_MINUTE,
             CLOUD_HTTP_WINDOW,
+            CLOUD_HTTP_MAX_QUEUED_IMMEDIATE,
+            CLOUD_HTTP_MAX_QUEUED_BACKGROUND,
+            StatePathMode::Default,
         )
     }
 
     pub fn with_limits(max_per_window: usize, reserved_immediate: usize, window: Duration) -> Self {
+        Self::build(
+            max_per_window,
+            reserved_immediate,
+            window,
+            CLOUD_HTTP_MAX_QUEUED_IMMEDIATE,
+            CLOUD_HTTP_MAX_QUEUED_BACKGROUND,
+            StatePathMode::MemoryOnly,
+        )
+    }
+
+    pub fn with_limits_and_queue_bounds(
+        max_per_window: usize,
+        reserved_immediate: usize,
+        window: Duration,
+        max_queued_immediate: usize,
+        max_queued_background: usize,
+    ) -> Self {
+        Self::build(
+            max_per_window,
+            reserved_immediate,
+            window,
+            max_queued_immediate,
+            max_queued_background,
+            StatePathMode::MemoryOnly,
+        )
+    }
+
+    pub fn with_limits_and_state_path(
+        max_per_window: usize,
+        reserved_immediate: usize,
+        window: Duration,
+        state_path: PathBuf,
+    ) -> Self {
+        Self::build(
+            max_per_window,
+            reserved_immediate,
+            window,
+            CLOUD_HTTP_MAX_QUEUED_IMMEDIATE,
+            CLOUD_HTTP_MAX_QUEUED_BACKGROUND,
+            StatePathMode::Fixed(state_path),
+        )
+    }
+
+    fn build(
+        max_per_window: usize,
+        reserved_immediate: usize,
+        window: Duration,
+        max_queued_immediate: usize,
+        max_queued_background: usize,
+        state_path_mode: StatePathMode,
+    ) -> Self {
         let max_per_window = max_per_window.max(1);
         let reserved = reserved_immediate.min(max_per_window.saturating_sub(1));
         Self {
             max_per_window,
             background_limit: max_per_window.saturating_sub(reserved),
             window,
+            max_queued_immediate: max_queued_immediate.max(1),
+            max_queued_background: max_queued_background.max(1),
+            state_path_mode,
             buckets: Mutex::new(HashMap::new()),
-            metrics: GateMetrics::default(),
+            metrics: Arc::new(GateMetrics::default()),
         }
     }
 
-    fn bucket(&self, url_or_api_url: &str) -> Arc<AddressBucket> {
-        let key = cloud_address_key(url_or_api_url);
+    fn bucket(&self, address_key: &str) -> Arc<AddressBucket> {
         let mut guard = self
             .buckets
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         Arc::clone(
             guard
-                .entry(key)
+                .entry(address_key.to_string())
                 .or_insert_with(|| Arc::new(AddressBucket::new())),
         )
+    }
+
+    fn window_ms(&self) -> u64 {
+        self.window.as_millis().max(1).min(u128::from(u64::MAX)) as u64
     }
 
     fn record_admission(&self, priority: CloudHttpPriority, waited: Duration) {
@@ -385,38 +684,141 @@ impl CloudHttpGate {
         }
     }
 
+    fn try_admit_locked(
+        &self,
+        address_key: &str,
+        state_path: Option<&PathBuf>,
+        state: &mut BucketState,
+        waiter_id: u64,
+        priority: CloudHttpPriority,
+    ) -> Result<Result<String, Duration>, CloudHttpAcquireError> {
+        if state.take_superseded(waiter_id) {
+            return Err(CloudHttpAcquireError::Superseded);
+        }
+        if !state.is_head(waiter_id, priority) {
+            return Ok(Err(Duration::from_millis(50)));
+        }
+        let now_ms = unix_now_ms();
+        let window_ms = self.window_ms();
+        let max_pause_ms = MAX_RETRY_AFTER_PAUSE.as_millis() as u64;
+        let limits = BucketLimits {
+            max_per_window: self.max_per_window,
+            background_limit: self.background_limit,
+            window_ms,
+            max_pause_ms,
+        };
+        let lease_id = next_lease_id();
+        let outcome = if let Some(path) = state_path {
+            match with_locked_gate_state(path, now_ms, window_ms, max_pause_ms, |file| {
+                let entry = file.buckets.entry(address_key.to_string()).or_default();
+                match evaluate_bucket_admission(entry, now_ms, priority, limits, lease_id.clone()) {
+                    Ok(()) => (Ok(()), true),
+                    Err(wait) => (Err(wait), false),
+                }
+            }) {
+                Ok(res) => res,
+                Err(_) => evaluate_bucket_admission(
+                    &mut state.memory_bucket,
+                    now_ms,
+                    priority,
+                    limits,
+                    lease_id.clone(),
+                ),
+            }
+        } else {
+            evaluate_bucket_admission(
+                &mut state.memory_bucket,
+                now_ms,
+                priority,
+                limits,
+                lease_id.clone(),
+            )
+        };
+        match outcome {
+            Ok(()) => {
+                state.pop_head(priority);
+                Ok(Ok(lease_id))
+            }
+            Err(wait_dur) => Ok(Err(wait_dur)),
+        }
+    }
+
     /// Waits asynchronously until a slot is available for `url_or_api_url` without
-    /// holding any blocking thread. Drop the returned guard once the HTTP request finishes.
+    /// holding any OS blocking thread.
     pub async fn acquire(
         &self,
         url_or_api_url: &str,
         priority: CloudHttpPriority,
-    ) -> CloudHttpSlotGuard {
+    ) -> Result<CloudHttpSlotGuard, CloudHttpAcquireError> {
+        self.acquire_with_options(url_or_api_url, priority, None, None)
+            .await
+    }
+
+    /// Waits asynchronously with optional periodic coalescing and optional deadline.
+    pub async fn acquire_with_options(
+        &self,
+        url_or_api_url: &str,
+        priority: CloudHttpPriority,
+        coalesce_key: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> Result<CloudHttpSlotGuard, CloudHttpAcquireError> {
         let started = Instant::now();
-        let bucket = self.bucket(url_or_api_url);
+        let address_key = cloud_address_key(url_or_api_url);
+        let route_kind = cloud_route_key(url_or_api_url);
+        let state_path = self.state_path_mode.resolve();
+        let bucket = self.bucket(&address_key);
         let waiter_id = {
             let mut state = bucket
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let id = state.alloc_waiter(priority);
-            if state
-                .try_admit(
-                    started,
-                    id,
-                    priority,
-                    self.max_per_window,
-                    self.background_limit,
-                    self.window,
-                )
-                .is_ok()
-            {
-                drop(state);
-                bucket.wake_all();
-                self.record_admission(priority, Duration::ZERO);
-                return CloudHttpSlotGuard { bucket };
+            let (id, superseded_old) = match state.alloc_waiter(
+                priority,
+                coalesce_key,
+                route_kind,
+                self.max_queued_immediate,
+                self.max_queued_background,
+            ) {
+                Ok(allocated) => allocated,
+                Err(error) => {
+                    if error == CloudHttpAcquireError::QueueFull {
+                        self.metrics
+                            .queue_full_rejections
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Err(error);
+                }
+            };
+            if superseded_old {
+                self.metrics
+                    .coalesced_supersedes
+                    .fetch_add(1, Ordering::Relaxed);
             }
-            id
+            match self.try_admit_locked(&address_key, state_path.as_ref(), &mut state, id, priority)
+            {
+                Ok(Ok(lease_id)) => {
+                    drop(state);
+                    bucket.wake_all();
+                    self.record_admission(priority, Duration::ZERO);
+                    return Ok(CloudHttpSlotGuard {
+                        address_key,
+                        lease_id,
+                        state_path,
+                        window_ms: self.window_ms(),
+                        bucket,
+                        metrics: Arc::clone(&self.metrics),
+                        used: true,
+                    });
+                }
+                Ok(Err(_)) => {
+                    if superseded_old {
+                        drop(state);
+                        bucket.wake_all();
+                    }
+                    id
+                }
+                Err(error) => return Err(error),
+            }
         };
         let mut guard = WaiterGuard {
             bucket: Arc::clone(&bucket),
@@ -427,54 +829,102 @@ impl CloudHttpGate {
         loop {
             let notified = bucket.async_notify.notified();
             tokio::pin!(notified);
-            // Register interest before checking state so no wake can be missed.
             notified.as_mut().enable();
             let wait_dur = {
                 let mut state = bucket
                     .state
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                match state.try_admit(
-                    Instant::now(),
+                match self.try_admit_locked(
+                    &address_key,
+                    state_path.as_ref(),
+                    &mut state,
                     waiter_id,
                     priority,
-                    self.max_per_window,
-                    self.background_limit,
-                    self.window,
                 ) {
-                    Ok(()) => {
+                    Ok(Ok(lease_id)) => {
                         guard.armed = false;
                         drop(state);
                         bucket.wake_all();
                         self.record_admission(priority, started.elapsed());
-                        return CloudHttpSlotGuard {
+                        return Ok(CloudHttpSlotGuard {
+                            address_key,
+                            lease_id,
+                            state_path,
+                            window_ms: self.window_ms(),
                             bucket: Arc::clone(&bucket),
-                        };
+                            metrics: Arc::clone(&self.metrics),
+                            used: true,
+                        });
                     }
-                    Err(wait_dur) => wait_dur,
+                    Ok(Err(wait_dur)) => wait_dur,
+                    Err(error) => {
+                        guard.armed = false;
+                        return Err(error);
+                    }
                 }
+            };
+            let sleep_dur = if state_path.is_some() {
+                wait_dur.min(CROSS_PROCESS_POLL_INTERVAL)
+            } else {
+                wait_dur
+            };
+            let bounded_sleep = if let Some(limit) = deadline {
+                let remaining = limit.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(CloudHttpAcquireError::TimedOut);
+                }
+                sleep_dur.min(remaining)
+            } else {
+                sleep_dur
             };
             tokio::select! {
                 _ = notified => {}
-                _ = tokio::time::sleep(wait_dur) => {}
+                _ = tokio::time::sleep(bounded_sleep) => {}
             }
         }
     }
 
-    /// Waits on the current thread until a slot is available for `url_or_api_url`.
-    /// Drop the returned guard once the HTTP request finishes.
-    pub fn acquire_blocking(
+    /// Bounded blocking acquisition for startup-only synchronous paths (such as
+    /// `BootstrapCloudClient`). Never blocks past `timeout`.
+    pub fn acquire_blocking_with_timeout(
         &self,
         url_or_api_url: &str,
         priority: CloudHttpPriority,
-    ) -> CloudHttpSlotGuard {
+        timeout: Duration,
+    ) -> Result<CloudHttpSlotGuard, CloudHttpAcquireError> {
         let started = Instant::now();
-        let bucket = self.bucket(url_or_api_url);
+        let deadline = started + timeout;
+        let address_key = cloud_address_key(url_or_api_url);
+        let route_kind = cloud_route_key(url_or_api_url);
+        let state_path = self.state_path_mode.resolve();
+        let bucket = self.bucket(&address_key);
         let mut state = bucket
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let waiter_id = state.alloc_waiter(priority);
+        let (waiter_id, superseded_old) = match state.alloc_waiter(
+            priority,
+            None,
+            route_kind,
+            self.max_queued_immediate,
+            self.max_queued_background,
+        ) {
+            Ok(allocated) => allocated,
+            Err(error) => {
+                if error == CloudHttpAcquireError::QueueFull {
+                    self.metrics
+                        .queue_full_rejections
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(error);
+            }
+        };
+        if superseded_old {
+            self.metrics
+                .coalesced_supersedes
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let mut guard = WaiterGuard {
             bucket: Arc::clone(&bucket),
             waiter_id,
@@ -482,39 +932,64 @@ impl CloudHttpGate {
             armed: true,
         };
         loop {
-            match state.try_admit(
-                Instant::now(),
+            match self.try_admit_locked(
+                &address_key,
+                state_path.as_ref(),
+                &mut state,
                 waiter_id,
                 priority,
-                self.max_per_window,
-                self.background_limit,
-                self.window,
             ) {
-                Ok(()) => {
+                Ok(Ok(lease_id)) => {
                     guard.armed = false;
                     drop(state);
                     bucket.wake_all();
                     self.record_admission(priority, started.elapsed());
-                    return CloudHttpSlotGuard {
+                    return Ok(CloudHttpSlotGuard {
+                        address_key,
+                        lease_id,
+                        state_path,
+                        window_ms: self.window_ms(),
                         bucket: Arc::clone(&bucket),
-                    };
+                        metrics: Arc::clone(&self.metrics),
+                        used: true,
+                    });
                 }
-                Err(wait_dur) => {
+                Ok(Err(wait_dur)) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        drop(state);
+                        return Err(CloudHttpAcquireError::TimedOut);
+                    }
+                    let step = if state_path.is_some() {
+                        wait_dur.min(CROSS_PROCESS_POLL_INTERVAL).min(remaining)
+                    } else {
+                        wait_dur.min(remaining)
+                    };
                     let (next_state, _) = bucket
                         .blocking_cv
-                        .wait_timeout(state, wait_dur)
+                        .wait_timeout(state, step)
                         .unwrap_or_else(|error| error.into_inner());
                     state = next_state;
+                }
+                Err(error) => {
+                    guard.armed = false;
+                    return Err(error);
                 }
             }
         }
     }
 
     /// Records a shared pause for `url_or_api_url` after Cloud answers HTTP 429.
-    /// Extends an existing pause deadline and never shortens it.
-    pub fn record_429_pause(&self, url_or_api_url: &str, retry_after_header: Option<&str>) {
+    /// Extends an existing pause deadline and never shortens it. Returns the
+    /// bounded pause duration parsed from `Retry-After`.
+    pub fn record_429_pause(
+        &self,
+        url_or_api_url: &str,
+        retry_after_header: Option<&str>,
+    ) -> Duration {
         let pause = parse_retry_after_header(retry_after_header);
         self.record_pause_duration(url_or_api_url, pause);
+        pause
     }
 
     pub fn record_pause_duration(&self, url_or_api_url: &str, pause: Duration) {
@@ -522,50 +997,132 @@ impl CloudHttpGate {
         if pause.is_zero() {
             return;
         }
-        let key = cloud_address_key(url_or_api_url);
-        let bucket = self.bucket(url_or_api_url);
-        let deadline = Instant::now() + pause;
-        let mut state = bucket
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let updated = match state.paused_until {
-            Some(existing) if existing >= deadline => false,
-            _ => {
-                state.paused_until = Some(deadline);
-                true
+        let address_key = cloud_address_key(url_or_api_url);
+        let state_path = self.state_path_mode.resolve();
+        let bucket = self.bucket(&address_key);
+        let now_ms = unix_now_ms();
+        let window_ms = self.window_ms();
+        let max_pause_ms = MAX_RETRY_AFTER_PAUSE.as_millis() as u64;
+        let deadline_ms = now_ms.saturating_add(pause.as_millis() as u64);
+        let updated = if let Some(ref path) = state_path {
+            with_locked_gate_state(path, now_ms, window_ms, max_pause_ms, |file| {
+                let entry = file.buckets.entry(address_key.clone()).or_default();
+                let changed = match entry.paused_until_ms {
+                    Some(existing) if existing >= deadline_ms => false,
+                    _ => {
+                        entry.paused_until_ms = Some(deadline_ms);
+                        true
+                    }
+                };
+                (changed, changed)
+            })
+            .unwrap_or_else(|_| {
+                let mut state = bucket
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                match state.memory_bucket.paused_until_ms {
+                    Some(existing) if existing >= deadline_ms => false,
+                    _ => {
+                        state.memory_bucket.paused_until_ms = Some(deadline_ms);
+                        true
+                    }
+                }
+            })
+        } else {
+            let mut state = bucket
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match state.memory_bucket.paused_until_ms {
+                Some(existing) if existing >= deadline_ms => false,
+                _ => {
+                    state.memory_bucket.paused_until_ms = Some(deadline_ms);
+                    true
+                }
             }
         };
-        drop(state);
-        self.metrics.pauses_429.fetch_add(1, Ordering::Relaxed);
         if updated {
+            self.metrics.pauses_429.fetch_add(1, Ordering::Relaxed);
             bucket.wake_all();
             crate::logging::warn_with_fields(
                 "daemon.cloud_http_gate",
                 "Cloud answered 429; pausing requests for this Cloud address",
                 serde_json::json!({
-                    "cloud_address": key,
+                    "cloud_address": address_key,
                     "pause_ms": pause.as_millis() as u64,
                 }),
             );
         }
     }
 
-    /// Inspects a `ureq` response or status error and triggers the shared pause on HTTP 429.
+    /// Clears active HTTP 429 pauses across all Cloud addresses when the host
+    /// moves to a new network path (a new source IP address). Leaves the
+    /// per-minute sliding-window counts intact.
+    pub fn clear_429_pauses(&self) {
+        let now_ms = unix_now_ms();
+        let window_ms = self.window_ms();
+        let max_pause_ms = MAX_RETRY_AFTER_PAUSE.as_millis() as u64;
+        if let Some(ref path) = self.state_path_mode.resolve() {
+            let _ = with_locked_gate_state(path, now_ms, window_ms, max_pause_ms, |file| {
+                let mut changed = false;
+                for bucket in file.buckets.values_mut() {
+                    if bucket.paused_until_ms.take().is_some() {
+                        changed = true;
+                    }
+                }
+                ((), changed)
+            });
+        }
+        let buckets: Vec<Arc<AddressBucket>> = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for bucket in buckets {
+            let mut state = bucket
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.memory_bucket.paused_until_ms = None;
+            drop(state);
+            bucket.wake_all();
+        }
+    }
+
+    /// Inspects a boxed `ureq` response or status error; if HTTP 429, records
+    /// the shared pause and returns `Some(pause)`.
+    pub fn observe_boxed_ureq_result(
+        &self,
+        url_or_api_url: &str,
+        result: &Result<ureq::Response, Box<ureq::Error>>,
+    ) -> Option<Duration> {
+        let retry_after = match result {
+            Ok(response) if response.status() == 429 => {
+                Some(response.header("Retry-After").map(str::to_owned))
+            }
+            Err(error) => match error.as_ref() {
+                ureq::Error::Status(429, response) => {
+                    Some(response.header("Retry-After").map(str::to_owned))
+                }
+                _ => None,
+            },
+            _ => None,
+        }?;
+        Some(self.record_429_pause(url_or_api_url, retry_after.as_deref()))
+    }
+
+    /// Inspects a `ureq` response or status error; if HTTP 429, records the
+    /// shared pause and returns `Some(pause)`.
     pub fn observe_ureq_result(
         &self,
         url_or_api_url: &str,
         result: &Result<ureq::Response, ureq::Error>,
-    ) {
-        match result {
-            Ok(response) if response.status() == 429 => {
-                self.record_429_pause(url_or_api_url, response.header("Retry-After"));
-            }
-            Err(ureq::Error::Status(429, response)) => {
-                self.record_429_pause(url_or_api_url, response.header("Retry-After"));
-            }
-            _ => {}
-        }
+    ) -> Option<Duration> {
+        let retry_after = extract_429_retry_after(result)?;
+        Some(self.record_429_pause(url_or_api_url, retry_after.as_deref()))
     }
 
     pub fn snapshot(&self) -> CloudHttpGateSnapshot {
@@ -579,6 +1136,21 @@ impl Default for CloudHttpGate {
     }
 }
 
+/// Extracts the `Retry-After` header value if `result` represents HTTP 429.
+pub fn extract_429_retry_after(
+    result: &Result<ureq::Response, ureq::Error>,
+) -> Option<Option<String>> {
+    match result {
+        Ok(response) if response.status() == 429 => {
+            Some(response.header("Retry-After").map(str::to_owned))
+        }
+        Err(ureq::Error::Status(429, response)) => {
+            Some(response.header("Retry-After").map(str::to_owned))
+        }
+        _ => None,
+    }
+}
+
 static SHARED_CLOUD_HTTP_GATE: OnceLock<CloudHttpGate> = OnceLock::new();
 
 pub fn shared_cloud_http_gate() -> &'static CloudHttpGate {
@@ -588,29 +1160,128 @@ pub fn shared_cloud_http_gate() -> &'static CloudHttpGate {
 pub async fn acquire_cloud_http_slot(
     url_or_api_url: &str,
     priority: CloudHttpPriority,
-) -> CloudHttpSlotGuard {
+) -> Result<CloudHttpSlotGuard, CloudHttpAcquireError> {
     shared_cloud_http_gate()
         .acquire(url_or_api_url, priority)
         .await
 }
 
-pub fn acquire_cloud_http_slot_blocking(
+pub async fn acquire_cloud_http_slot_with_options(
     url_or_api_url: &str,
     priority: CloudHttpPriority,
-) -> CloudHttpSlotGuard {
-    shared_cloud_http_gate().acquire_blocking(url_or_api_url, priority)
+    coalesce_key: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<CloudHttpSlotGuard, CloudHttpAcquireError> {
+    shared_cloud_http_gate()
+        .acquire_with_options(url_or_api_url, priority, coalesce_key, deadline)
+        .await
+}
+
+pub fn acquire_cloud_http_slot_blocking_timeout(
+    url_or_api_url: &str,
+    priority: CloudHttpPriority,
+    timeout: Duration,
+) -> Result<CloudHttpSlotGuard, CloudHttpAcquireError> {
+    shared_cloud_http_gate().acquire_blocking_with_timeout(url_or_api_url, priority, timeout)
 }
 
 pub fn observe_cloud_http_result(
     url_or_api_url: &str,
     result: &Result<ureq::Response, ureq::Error>,
-) {
-    shared_cloud_http_gate().observe_ureq_result(url_or_api_url, result);
+) -> Option<Duration> {
+    shared_cloud_http_gate().observe_ureq_result(url_or_api_url, result)
 }
 
-/// `ureq` middleware for callers that already acquired a gate slot asynchronously
-/// before entering `spawn_blocking`: observes HTTP 429 `Retry-After` responses on
-/// the shared gate without double-counting the request slot.
+pub fn observe_boxed_cloud_http_result(
+    url_or_api_url: &str,
+    result: &Result<ureq::Response, Box<ureq::Error>>,
+) -> Option<Duration> {
+    shared_cloud_http_gate().observe_boxed_ureq_result(url_or_api_url, result)
+}
+
+/// Runs a `ureq` Cloud HTTP call asynchronously through the shared gate,
+/// holding no OS blocking thread while waiting for a slot or a shared 429 pause.
+/// When Cloud answers HTTP 429 with `Retry-After` within `options.max_429_retry_wait`,
+/// records the shared pause, waits it out asynchronously, and retries automatically.
+pub async fn run_cloud_ureq_with_429_retry<F>(
+    url: &str,
+    options: CloudHttpRequestOptions<'_>,
+    operation: &'static str,
+    send_once: F,
+) -> Result<Result<ureq::Response, Box<ureq::Error>>, DaemonError>
+where
+    F: Fn() -> Result<ureq::Response, Box<ureq::Error>> + Send + Sync + 'static,
+{
+    let send_once = Arc::new(send_once);
+    for attempt in 0..=options.max_429_retries {
+        let slot =
+            acquire_cloud_http_slot_with_options(url, options.priority, options.coalesce_key, None)
+                .await
+                .map_err(|error| error.into_daemon_error(operation))?;
+        let send = Arc::clone(&send_once);
+        let result = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            send()
+        })
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation,
+            message: error.to_string(),
+        })?;
+        if let Some(pause) = observe_boxed_cloud_http_result(url, &result) {
+            if attempt < options.max_429_retries && pause <= options.max_429_retry_wait {
+                continue;
+            }
+        }
+        return Ok(result);
+    }
+    unreachable!("loop always returns on the final attempt")
+}
+
+/// Bounded synchronous variant for startup-only bootstrap calls: acquires slots
+/// within `timeout` and retries HTTP 429 while remaining time covers `Retry-After`.
+pub fn run_cloud_ureq_blocking_with_429_retry<F>(
+    url: &str,
+    priority: CloudHttpPriority,
+    timeout: Duration,
+    operation: &'static str,
+    send_once: F,
+) -> Result<Result<ureq::Response, Box<ureq::Error>>, DaemonError>
+where
+    F: Fn(Duration) -> Result<ureq::Response, Box<ureq::Error>>,
+{
+    let started = Instant::now();
+    for attempt in 0..=CLOUD_HTTP_MAX_429_RETRIES {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(CloudHttpAcquireError::TimedOut.into_daemon_error(operation));
+        }
+        let slot = acquire_cloud_http_slot_blocking_timeout(url, priority, remaining)
+            .map_err(|error| error.into_daemon_error(operation))?;
+        let io_budget = timeout.saturating_sub(started.elapsed());
+        if io_budget.is_zero() {
+            slot.cancel_unused();
+            return Err(CloudHttpAcquireError::TimedOut.into_daemon_error(operation));
+        }
+        let result = send_once(io_budget);
+        drop(slot);
+        if let Some(pause) = observe_boxed_cloud_http_result(url, &result) {
+            let after_pause = timeout.saturating_sub(started.elapsed());
+            if attempt < CLOUD_HTTP_MAX_429_RETRIES
+                && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
+                && after_pause > pause + Duration::from_millis(500)
+            {
+                continue;
+            }
+        }
+        return Ok(result);
+    }
+    unreachable!("loop always returns on the final attempt")
+}
+
+/// `ureq` middleware for callers that already acquired a gate slot before
+/// sending: observes HTTP 429 `Retry-After` responses on the shared gate without
+/// double-counting the request slot.
 #[allow(
     clippy::result_large_err,
     reason = "ureq's middleware signature fixes the error type"
@@ -619,307 +1290,10 @@ pub fn cloud_http_observer_middleware() -> impl ureq::Middleware {
     |request: ureq::Request, next: ureq::MiddlewareNext| {
         let url = request.url().to_string();
         let result = next.handle(request);
-        observe_cloud_http_result(&url, &result);
-        result
-    }
-}
-
-/// `ureq` middleware for synchronous callers: acquires a slot on the shared
-/// kernel-wide Cloud HTTP gate before sending and records any HTTP 429 pause.
-#[allow(
-    clippy::result_large_err,
-    reason = "ureq's middleware signature fixes the error type"
-)]
-pub fn cloud_http_gate_middleware(priority: CloudHttpPriority) -> impl ureq::Middleware {
-    move |request: ureq::Request, next: ureq::MiddlewareNext| {
-        let url = request.url().to_string();
-        let _slot = acquire_cloud_http_slot_blocking(&url, priority);
-        let result = next.handle(request);
-        observe_cloud_http_result(&url, &result);
+        let _ = observe_cloud_http_result(&url, &result);
         result
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-
-    #[test]
-    fn named_constants_match_row2606_budget() {
-        assert_eq!(CLOUD_HTTP_REQUESTS_PER_MINUTE, 100);
-        assert_eq!(CLOUD_HTTP_RESERVED_RECONNECT_REQUESTS_PER_MINUTE, 10);
-        assert_eq!(CLOUD_HTTP_WINDOW, Duration::from_secs(60));
-    }
-
-    #[test]
-    fn cloud_address_key_groups_all_paths_on_same_origin_and_isolates_others() {
-        assert_eq!(
-            cloud_address_key("https://Cloud.Chariox.AI:443/v1/kernels/activity?x=1"),
-            "https://cloud.chariox.ai"
-        );
-        assert_eq!(
-            cloud_address_key("https://cloud.chariox.ai/kernels/presence"),
-            "https://cloud.chariox.ai"
-        );
-        assert_ne!(
-            cloud_address_key("http://127.0.0.1:41001/a"),
-            cloud_address_key("http://127.0.0.1:41002/a")
-        );
-    }
-
-    #[test]
-    fn priority_classifier_reserves_reconnect_and_sign_in_and_keeps_background_separate() {
-        for immediate in [
-            "/kernels/presence",
-            "/relay/token",
-            "/auth/device/start",
-            "/auth/device/poll",
-            "/auth/logout",
-            "/v1/kernels/bootstrap/exchange",
-            "/v1/kernels/bootstrap/confirm",
-            "/v1/kernels/runtime-identity",
-            "/v1/kernel-enrollment/waiting",
-            "/v1/kernel-enrollment-tickets",
-            "/clients/pair",
-            "/kernels/gateway-client",
-            "/v1/phone-sign-ins",
-            "/v1/phone-sign-ins/code?userCode=ABCD",
-        ] {
-            assert_eq!(
-                priority_for_cloud_path(immediate),
-                CloudHttpPriority::Immediate,
-                "{immediate} must be Immediate"
-            );
-        }
-        for background in [
-            "/relay/targets?accountId=a&realmId=r",
-            "/v1/kernels/activity",
-            "/v1/kernels/quiescence/heartbeat",
-            "/v1/kernels/context/peers",
-            "/control-plane",
-            "/v1/phone-sign-ins/notices",
-            "/store/catalog",
-        ] {
-            assert_eq!(
-                priority_for_cloud_path(background),
-                CloudHttpPriority::Background,
-                "{background} must be Background"
-            );
-        }
-    }
-
-    #[test]
-    fn retry_after_parses_delta_seconds_and_http_date_and_caps() {
-        assert_eq!(parse_retry_after_header(Some("7")), Duration::from_secs(7));
-        assert_eq!(
-            parse_retry_after_header(Some("999999")),
-            MAX_RETRY_AFTER_PAUSE
-        );
-        assert_eq!(parse_retry_after_header(None), DEFAULT_429_PAUSE);
-        let future = (Utc::now() + chrono::Duration::seconds(12)).to_rfc2822();
-        let parsed = parse_retry_after_header(Some(&future));
-        assert!(
-            parsed >= Duration::from_secs(9) && parsed <= Duration::from_secs(13),
-            "expected ~12s from RFC2822 date {future}, got {parsed:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn row2606_many_rooms_share_limit_wait_without_loss_and_never_block_reconnect() {
-        // Scaled window (20/window, 2 reserved => 18 background/window, 250ms window)
-        // exercises multiple window rollovers deterministically in <1.5s.
-        let gate = Arc::new(CloudHttpGate::with_limits(
-            20,
-            2,
-            Duration::from_millis(250),
-        ));
-        let cloud = "https://cloud-many-rooms.test";
-        let bg_completed = Arc::new(AtomicUsize::new(0));
-        let mut room_tasks = Vec::new();
-
-        // 25 independent Rooms each issuing 2 background Cloud requests = 50 total (> 18/window).
-        for room_idx in 0..25 {
-            let gate = Arc::clone(&gate);
-            let completed = Arc::clone(&bg_completed);
-            room_tasks.push(tokio::spawn(async move {
-                let paths = ["/v1/kernels/activity", "/relay/targets"];
-                for path in paths {
-                    let url = format!("{cloud}{path}?room={room_idx}");
-                    gate.acquire(&url, CloudHttpPriority::Background).await;
-                    completed.fetch_add(1, Ordering::SeqCst);
-                }
-            }));
-        }
-
-        // Wait until the first window's background budget (18) is saturated and Rooms are queued.
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let during_first_window = bg_completed.load(Ordering::SeqCst);
-        assert_eq!(
-            during_first_window, 18,
-            "25 Rooms must share the single 18-request background budget per window"
-        );
-
-        // Two Immediate reconnect requests must proceed at once via the 2 reserved slots
-        // without waiting behind the 32 queued Room requests.
-        let imm_started = Instant::now();
-        gate.acquire(
-            &format!("{cloud}/kernels/presence"),
-            CloudHttpPriority::Immediate,
-        )
-        .await;
-        gate.acquire(
-            &format!("{cloud}/relay/token"),
-            CloudHttpPriority::Immediate,
-        )
-        .await;
-        assert!(
-            imm_started.elapsed() < Duration::from_millis(120),
-            "Immediate reconnect calls waited {:?} behind queued Rooms",
-            imm_started.elapsed()
-        );
-
-        // Every single one of the 50 Room requests must eventually run (zero lost).
-        for task in room_tasks {
-            tokio::time::timeout(Duration::from_secs(5), task)
-                .await
-                .expect("queued Room request did not starve")
-                .unwrap();
-        }
-        assert_eq!(bg_completed.load(Ordering::SeqCst), 50);
-        let snap = gate.snapshot();
-        assert_eq!(snap.total_admitted, 52);
-        assert_eq!(snap.immediate_admitted, 2);
-        assert_eq!(snap.background_admitted, 50);
-        assert!(snap.waited_requests >= 32);
-    }
-
-    #[tokio::test]
-    async fn row2606_runaway_background_caller_never_starves_signin_or_reconnect_and_respects_429()
-    {
-        let gate = Arc::new(CloudHttpGate::with_limits(
-            10,
-            2,
-            Duration::from_millis(300),
-        ));
-        let cloud_a = "https://cloud-a.test";
-        let cloud_b = "https://cloud-b.test";
-        let bg_admitted = Arc::new(AtomicUsize::new(0));
-
-        // Run-away background caller hammering 40 concurrent requests at Cloud A.
-        let mut runaway = Vec::new();
-        for _ in 0..40 {
-            let gate = Arc::clone(&gate);
-            let bg = Arc::clone(&bg_admitted);
-            runaway.push(tokio::spawn(async move {
-                gate.acquire(
-                    &format!("{cloud_a}/v1/kernels/activity"),
-                    CloudHttpPriority::Background,
-                )
-                .await;
-                bg.fetch_add(1, Ordering::SeqCst);
-            }));
-        }
-
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert_eq!(
-            bg_admitted.load(Ordering::SeqCst),
-            8,
-            "run-away background caller must stop at 10 - 2 = 8 slots per window"
-        );
-
-        // Sign-in and reconnect calls jump straight ahead of the 32 queued run-away callers.
-        let imm_start = Instant::now();
-        gate.acquire(
-            &format!("{cloud_a}/auth/device/poll"),
-            CloudHttpPriority::Immediate,
-        )
-        .await;
-        gate.acquire(
-            &format!("{cloud_a}/kernels/presence"),
-            CloudHttpPriority::Immediate,
-        )
-        .await;
-        assert!(
-            imm_start.elapsed() < Duration::from_millis(100),
-            "Immediate calls must never wait behind run-away background traffic"
-        );
-
-        // A 429 pause on Cloud A pauses everyone on Cloud A, never shortens on a smaller 429,
-        // and never blocks Cloud B.
-        gate.record_pause_duration(cloud_a, Duration::from_millis(400));
-        gate.record_pause_duration(cloud_a, Duration::from_millis(50));
-        let b_start = Instant::now();
-        gate.acquire(
-            &format!("{cloud_b}/control-plane"),
-            CloudHttpPriority::Background,
-        )
-        .await;
-        assert!(
-            b_start.elapsed() < Duration::from_millis(50),
-            "pause on Cloud A must never slow Cloud B"
-        );
-
-        let a_after_429 = Instant::now();
-        gate.acquire(
-            &format!("{cloud_a}/kernels/presence"),
-            CloudHttpPriority::Immediate,
-        )
-        .await;
-        assert!(
-            a_after_429.elapsed() >= Duration::from_millis(350),
-            "Immediate call on Cloud A resumed too early ({:?}) during 400ms 429 pause",
-            a_after_429.elapsed()
-        );
-
-        // Dropping half the queued run-away tasks must not wedge the remaining ones.
-        for handle in runaway.drain(..20) {
-            handle.abort();
-        }
-        for handle in runaway {
-            tokio::time::timeout(Duration::from_secs(5), handle)
-                .await
-                .expect("remaining queued requests must not wedge after cancellations")
-                .unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn row2606_in_flight_slot_starts_window_on_completion_so_server_peak_never_exceeds_limit()
-    {
-        let gate = Arc::new(CloudHttpGate::with_limits(4, 1, Duration::from_millis(200)));
-        let cloud = "https://cloud-inflight.test";
-        // Hold 3 background slots in flight for 120ms before completing them.
-        let s1 = gate.acquire(cloud, CloudHttpPriority::Background).await;
-        let s2 = gate.acquire(cloud, CloudHttpPriority::Background).await;
-        let s3 = gate.acquire(cloud, CloudHttpPriority::Background).await;
-
-        let fourth_gate = Arc::clone(&gate);
-        let fourth = tokio::spawn(async move {
-            let _s4 = fourth_gate
-                .acquire(cloud, CloudHttpPriority::Background)
-                .await;
-            Instant::now()
-        });
-
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert!(
-            !fourth.is_finished(),
-            "4th background request must wait while 3 slots are still in flight"
-        );
-        let completed_at = Instant::now();
-        drop(s1);
-        drop(s2);
-        drop(s3);
-
-        let admitted_at = tokio::time::timeout(Duration::from_secs(2), fourth)
-            .await
-            .expect("4th request must proceed after window elapses")
-            .unwrap();
-        assert!(
-            admitted_at.saturating_duration_since(completed_at) >= Duration::from_millis(180),
-            "sliding window must count from request completion, not early admission (elapsed {:?})",
-            admitted_at.saturating_duration_since(completed_at)
-        );
-    }
-}
+mod tests;

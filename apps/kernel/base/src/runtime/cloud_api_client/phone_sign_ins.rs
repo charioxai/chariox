@@ -1,6 +1,9 @@
 //! The devices the person signed in with a phone, as every machine of the person asks the
 //! connected service about them: what to tell in the Inbox, and ending one.
-use super::gate::{acquire_cloud_http_slot, cloud_http_observer_middleware, CloudHttpPriority};
+use super::gate::{
+    run_cloud_ureq_with_429_retry, CloudHttpAcquireError, CloudHttpPriority,
+    CloudHttpRequestOptions,
+};
 use super::http::{
     cloud_api_error_code, cloud_api_error_message, cloud_transport_error, cloud_url_component,
     decode_cloud_response, post_with_kernel_enrollment, CLOUD_API_REQUEST_TIMEOUT,
@@ -41,22 +44,40 @@ struct Notices {
 pub async fn read_phone_sign_in_notices(
     profile: PersistedCloudRelayProfile,
 ) -> Result<Vec<PhoneSignInNotice>, DaemonError> {
-    let slot = acquire_cloud_http_slot(&profile.api_url, CloudHttpPriority::Background).await;
-    blocking(move || {
-        let _slot = slot;
-        let credential = profile.kernel_credential.as_deref().unwrap_or_default();
-        let response = crate::outbound_dial::agent_builder()
-            .timeout(CLOUD_API_REQUEST_TIMEOUT)
-            .redirects(0)
-            .middleware(cloud_http_observer_middleware())
-            .build()
-            .get(&format!("{}/v1/phone-sign-ins/notices", profile.api_url))
-            .set("x-chariox-kernel-credential", credential)
-            .call()
-            .map_err(cloud_transport_error)?;
-        Ok(decode_cloud_response::<Notices>(response)?.notices)
-    })
+    let url = format!("{}/v1/phone-sign-ins/notices", profile.api_url);
+    let credential = profile.kernel_credential.clone().unwrap_or_default();
+    let url_for_req = url.clone();
+    let result = match run_cloud_ureq_with_429_retry(
+        &url,
+        CloudHttpRequestOptions::for_path("/v1/phone-sign-ins/notices"),
+        "phone sign-in notices",
+        move || {
+            crate::outbound_dial::agent_builder()
+                .timeout(CLOUD_API_REQUEST_TIMEOUT)
+                .redirects(0)
+                .build()
+                .get(&url_for_req)
+                .set("x-chariox-kernel-credential", &credential)
+                .call()
+                .map_err(Box::new)
+        },
+    )
     .await
+    {
+        Ok(result) => result,
+        Err(DaemonError::LocalTransport { message, .. })
+            if message
+                == CloudHttpAcquireError::Superseded
+                    .into_daemon_error("phone sign-in notices")
+                    .to_string()
+                || message.contains("superseded by a newer periodic Cloud request") =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
+    let response = result.map_err(|e| cloud_transport_error(*e))?;
+    Ok(decode_cloud_response::<Notices>(response)?.notices)
 }
 
 /// The person dismissed this notice here, so it leaves their other machines too.
@@ -65,15 +86,13 @@ pub async fn clear_phone_sign_in_notice(
     kind: &'static str,
     id: String,
 ) -> Result<(), DaemonError> {
-    blocking(move || {
-        post_with_kernel_enrollment(
-            &profile,
-            "/v1/phone-sign-ins/notices/clear",
-            &serde_json::json!({ "kind": kind, "id": id }),
-        )
-        .map(drop)
-    })
+    post_with_kernel_enrollment(
+        &profile,
+        "/v1/phone-sign-ins/notices/clear",
+        &serde_json::json!({ "kind": kind, "id": id }),
+    )
     .await
+    .map(drop)
 }
 
 /// Signs the device out. One that is signed out already stays so.
@@ -81,15 +100,13 @@ pub async fn end_phone_sign_in(
     profile: PersistedCloudRelayProfile,
     sign_in_id: String,
 ) -> Result<(), DaemonError> {
-    blocking(move || {
-        post_with_kernel_enrollment(
-            &profile,
-            "/v1/phone-sign-ins/end",
-            &serde_json::json!({ "signInId": sign_in_id }),
-        )
-        .map(drop)
-    })
+    post_with_kernel_enrollment(
+        &profile,
+        "/v1/phone-sign-ins/end",
+        &serde_json::json!({ "signInId": sign_in_id }),
+    )
     .await
+    .map(drop)
 }
 
 /// Whether this phone may sign in other devices, and the devices that are signed in.
@@ -204,40 +221,46 @@ async fn ask_at_the_phone<T: serde::de::DeserializeOwned + Send + 'static>(
     body: Option<serde_json::Value>,
 ) -> Result<T, DaemonError> {
     let changes = body.is_some();
-    let slot = acquire_cloud_http_slot(&profile.api_url, CloudHttpPriority::Immediate).await;
-    let answer = blocking(move || {
-        let _slot = slot;
-        let agent = crate::outbound_dial::agent_builder()
-            .timeout(CLOUD_API_REQUEST_TIMEOUT)
-            .redirects(0)
-            .middleware(cloud_http_observer_middleware())
-            .build();
-        let url = format!("{}{path}", profile.api_url);
-        let credential = profile.kernel_credential.as_deref().unwrap_or_default();
-        let answer = match &body {
-            None => agent
-                .get(&url)
-                .set("x-chariox-kernel-credential", credential)
-                .call(),
-            Some(body) => agent
-                .post(&url)
-                .set("x-chariox-kernel-credential", credential)
-                .set("content-type", "application/json")
-                .send_string(&body.to_string()),
-        };
-        let response = answer.map_err(|error| told_at_the_phone(error, changes))?;
-        let text = response.into_string().map_err(|_| broken_off(changes))?;
-        // A change without an answer body says so with 204.
-        let text = if text.is_empty() { "null" } else { &text };
-        serde_json::from_str(text).map_err(|_| match changes {
-            true => broken_off(true),
-            false => DaemonError::MachineRequest {
-                code: "sign_ins_not_understood".into(),
-                message: "This phone does not understand our server's answer. Nothing was approved. Update Chariox on this phone.".into(),
-            },
-        })
-    });
-    answer.await
+    let url = format!("{}{path}", profile.api_url);
+    let credential = profile.kernel_credential.clone().unwrap_or_default();
+    let serialized_body = body.map(|value| value.to_string());
+    let url_for_req = url.clone();
+    let answer = run_cloud_ureq_with_429_retry(
+        &url,
+        CloudHttpRequestOptions::with_priority(CloudHttpPriority::Immediate),
+        "phone sign-in",
+        move || {
+            let agent = crate::outbound_dial::agent_builder()
+                .timeout(CLOUD_API_REQUEST_TIMEOUT)
+                .redirects(0)
+                .build();
+            match &serialized_body {
+                None => agent
+                    .get(&url_for_req)
+                    .set("x-chariox-kernel-credential", &credential)
+                    .call(),
+                Some(serialized) => agent
+                    .post(&url_for_req)
+                    .set("x-chariox-kernel-credential", &credential)
+                    .set("content-type", "application/json")
+                    .send_string(serialized),
+            }
+            .map_err(Box::new)
+        },
+    )
+    .await
+    .map_err(|_| broken_off(changes))?;
+    let response = answer.map_err(|error| told_at_the_phone(*error, changes))?;
+    let text = response.into_string().map_err(|_| broken_off(changes))?;
+    // A change without an answer body says so with 204.
+    let text = if text.is_empty() { "null" } else { &text };
+    serde_json::from_str(text).map_err(|_| match changes {
+        true => broken_off(true),
+        false => DaemonError::MachineRequest {
+            code: "sign_ins_not_understood".into(),
+            message: "This phone does not understand our server's answer. Nothing was approved. Update Chariox on this phone.".into(),
+        },
+    })
 }
 
 fn told_at_the_phone(error: ureq::Error, changes: bool) -> DaemonError {
@@ -275,15 +298,4 @@ fn broken_off(changes: bool) -> DaemonError {
         code: code.into(),
         message: message.into(),
     }
-}
-
-async fn blocking<T: Send + 'static>(
-    request: impl FnOnce() -> Result<T, DaemonError> + Send + 'static,
-) -> Result<T, DaemonError> {
-    tokio::task::spawn_blocking(request)
-        .await
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "phone sign-ins",
-            message: error.to_string(),
-        })?
 }
