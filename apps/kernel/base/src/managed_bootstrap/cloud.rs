@@ -106,6 +106,11 @@ impl Default for HttpBootstrapCloudClient {
         Self {
             agent: crate::outbound_dial::agent_builder()
                 .timeout(Duration::from_secs(20))
+                .middleware(
+                    crate::runtime::cloud_api_client::cloud_http_gate_middleware(
+                        crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+                    ),
+                )
                 .build(),
         }
     }

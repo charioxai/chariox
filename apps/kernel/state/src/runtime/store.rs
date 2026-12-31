@@ -124,6 +124,11 @@ fn http_agent() -> ureq::Agent {
     crate::outbound_dial::agent_builder()
         .timeout(STORE_HTTP_TIMEOUT)
         .redirects(0)
+        .middleware(
+            crate::runtime::cloud_api_client::cloud_http_gate_middleware(
+                crate::runtime::cloud_api_client::CloudHttpPriority::Background,
+            ),
+        )
         .build()
 }
 
@@ -327,7 +332,11 @@ fn download_package(
     on_received: &dyn Fn(u64),
 ) -> Result<Vec<u8>, DaemonError> {
     download_package_with(
-        crate::outbound_dial::agent_builder(),
+        crate::outbound_dial::agent_builder().middleware(
+            crate::runtime::cloud_api_client::cloud_http_gate_middleware(
+                crate::runtime::cloud_api_client::CloudHttpPriority::Background,
+            ),
+        ),
         default_store_tls_config(),
         endpoint,
         package_bytes,

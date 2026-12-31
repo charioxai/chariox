@@ -79,6 +79,9 @@ fn issue_blocking(
     let response = crate::outbound_dial::agent_builder()
         .redirects(0)
         .timeout(std::time::Duration::from_secs(30))
+        .middleware(crate::runtime::cloud_api_client::cloud_http_gate_middleware(
+            crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+        ))
         .build()
         .post(&format!("{}/v1/kernel-enrollment-tickets", profile.api_url.trim_end_matches('/')))
         .set("x-chariox-kernel-credential", credential)
@@ -118,6 +121,11 @@ fn revoke_blocking(
     let response = crate::outbound_dial::agent_builder()
         .redirects(0)
         .timeout(std::time::Duration::from_secs(30))
+        .middleware(
+            crate::runtime::cloud_api_client::cloud_http_gate_middleware(
+                crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+            ),
+        )
         .build()
         .delete(&format!(
             "{}/v1/kernel-enrollment-tickets/{}",

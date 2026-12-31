@@ -1,5 +1,6 @@
 //! The devices the person signed in with a phone, as every machine of the person asks the
 //! connected service about them: what to tell in the Inbox, and ending one.
+use super::gate::{acquire_cloud_http_slot, cloud_http_observer_middleware, CloudHttpPriority};
 use super::http::{
     cloud_api_error_code, cloud_api_error_message, cloud_transport_error, cloud_url_component,
     decode_cloud_response, post_with_kernel_enrollment, CLOUD_API_REQUEST_TIMEOUT,
@@ -40,11 +41,14 @@ struct Notices {
 pub async fn read_phone_sign_in_notices(
     profile: PersistedCloudRelayProfile,
 ) -> Result<Vec<PhoneSignInNotice>, DaemonError> {
+    let slot = acquire_cloud_http_slot(&profile.api_url, CloudHttpPriority::Background).await;
     blocking(move || {
+        let _slot = slot;
         let credential = profile.kernel_credential.as_deref().unwrap_or_default();
         let response = crate::outbound_dial::agent_builder()
             .timeout(CLOUD_API_REQUEST_TIMEOUT)
             .redirects(0)
+            .middleware(cloud_http_observer_middleware())
             .build()
             .get(&format!("{}/v1/phone-sign-ins/notices", profile.api_url))
             .set("x-chariox-kernel-credential", credential)
@@ -200,10 +204,13 @@ async fn ask_at_the_phone<T: serde::de::DeserializeOwned + Send + 'static>(
     body: Option<serde_json::Value>,
 ) -> Result<T, DaemonError> {
     let changes = body.is_some();
+    let slot = acquire_cloud_http_slot(&profile.api_url, CloudHttpPriority::Immediate).await;
     let answer = blocking(move || {
+        let _slot = slot;
         let agent = crate::outbound_dial::agent_builder()
             .timeout(CLOUD_API_REQUEST_TIMEOUT)
             .redirects(0)
+            .middleware(cloud_http_observer_middleware())
             .build();
         let url = format!("{}{path}", profile.api_url);
         let credential = profile.kernel_credential.as_deref().unwrap_or_default();

@@ -69,6 +69,11 @@ pub fn cloud_call(
     let request = crate::outbound_dial::agent_builder()
         .redirects(0)
         .timeout(Duration::from_secs(30))
+        .middleware(
+            crate::runtime::cloud_api_client::cloud_http_gate_middleware(
+                crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+            ),
+        )
         .build()
         .request(
             method,

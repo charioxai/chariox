@@ -22,15 +22,23 @@ pub mod account_client_token;
 pub use account_client_token::issue_cloud_account_client_runtime_token;
 
 mod device_poll;
+pub mod gate;
 mod http;
 pub use device_poll::post_cloud_device_poll;
+pub use gate::{
+    acquire_cloud_http_slot, acquire_cloud_http_slot_blocking, cloud_address_key,
+    cloud_http_gate_middleware, cloud_http_observer_middleware, observe_cloud_http_result,
+    priority_for_cloud_path, shared_cloud_http_gate, CloudHttpGate, CloudHttpGateSnapshot,
+    CloudHttpPriority, CloudHttpSlotGuard, CLOUD_HTTP_REQUESTS_PER_MINUTE,
+    CLOUD_HTTP_RESERVED_RECONNECT_REQUESTS_PER_MINUTE, CLOUD_HTTP_WINDOW,
+};
 pub use http::{
     acquire_failure, cloud_error_code, cloud_error_is_refusal, cloud_error_is_retryable,
     cloud_error_reason, cloud_url_component, get_cloud_kernel_directory, is_stale_cloud_link_error,
     normalize_cloud_api_url, post_cloud_acknowledged, post_cloud_acknowledged_outcome,
-    post_cloud_json, post_cloud_json_authenticated, post_cloud_json_with_timeout,
-    reset_cloud_json_agent, AcquireFailure, CloudAcknowledgementOutcome,
-    CLOUD_PRESENCE_REQUEST_TIMEOUT, CLOUD_RELAY_TOKEN_REQUEST_TIMEOUT,
+    post_cloud_json, post_cloud_json_authenticated, post_cloud_json_with_priority_and_timeout,
+    post_cloud_json_with_timeout, reset_cloud_json_agent, AcquireFailure,
+    CloudAcknowledgementOutcome, CLOUD_PRESENCE_REQUEST_TIMEOUT, CLOUD_RELAY_TOKEN_REQUEST_TIMEOUT,
 };
 mod pairing;
 mod phone_sign_ins;
@@ -177,6 +185,15 @@ pub async fn issue_cloud_runtime_token(
             serde_json::Value::Bool(true),
         );
     }
+    let is_discovery_only = options
+        .allowed_actions
+        .as_deref()
+        .is_some_and(|actions| actions.len() == 1 && actions[0] == "client.metadata.read");
+    let priority = if is_discovery_only {
+        CloudHttpPriority::Background
+    } else {
+        CloudHttpPriority::Immediate
+    };
     if let Some(allowed_actions) = options.allowed_actions {
         body.insert(
             "allowedActions".to_string(),
@@ -216,10 +233,11 @@ pub async fn issue_cloud_runtime_token(
             serde_json::Value::String(public_key_thumbprint),
         );
     }
-    post_cloud_json_with_timeout(
+    post_cloud_json_with_priority_and_timeout(
         profile.api_url.clone(),
         "/relay/token",
         serde_json::Value::Object(body),
+        priority,
         CLOUD_RELAY_TOKEN_REQUEST_TIMEOUT,
     )
     .await

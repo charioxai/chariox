@@ -132,10 +132,17 @@ async fn enrollment_exchange<T: DeserializeOwned + Send + 'static>(
     expected_status: u16,
     body: Value,
 ) -> Result<T, DaemonError> {
+    let slot = crate::runtime::cloud_api_client::acquire_cloud_http_slot(
+        &api_url,
+        crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+    )
+    .await;
     tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         let response = crate::outbound_dial::agent_builder()
             .redirects(0)
             .timeout(std::time::Duration::from_secs(30))
+            .middleware(crate::runtime::cloud_api_client::cloud_http_observer_middleware())
             .build()
             .post(&format!("{api_url}{path}"))
             .set("content-type", "application/json")

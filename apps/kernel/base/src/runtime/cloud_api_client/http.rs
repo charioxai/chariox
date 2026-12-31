@@ -1,5 +1,9 @@
 //! Cloud API HTTP transport, URL encoding, and error classification.
 
+use super::gate::{
+    acquire_cloud_http_slot, acquire_cloud_http_slot_blocking, cloud_http_observer_middleware,
+    priority_for_cloud_path, CloudHttpPriority, CloudHttpSlotGuard,
+};
 use crate::error::DaemonError;
 
 pub const CLOUD_API_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -42,8 +46,18 @@ pub async fn post_cloud_json<T>(
 where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
+    let priority = priority_for_cloud_path(path);
+    let slot = acquire_cloud_http_slot(&api_url, priority).await;
     tokio::task::spawn_blocking(move || {
-        post_cloud_json_blocking_inner(api_url, path, body, CLOUD_API_REQUEST_TIMEOUT, false)
+        post_cloud_json_blocking_inner(
+            api_url,
+            path,
+            body,
+            CLOUD_API_REQUEST_TIMEOUT,
+            false,
+            priority,
+            Some(slot),
+        )
     })
     .await
     .map_err(|error| DaemonError::LocalTransport {
@@ -61,8 +75,37 @@ pub async fn post_cloud_json_with_timeout<T>(
 where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
+    post_cloud_json_with_priority_and_timeout(
+        api_url,
+        path,
+        body,
+        priority_for_cloud_path(path),
+        timeout,
+    )
+    .await
+}
+
+pub async fn post_cloud_json_with_priority_and_timeout<T>(
+    api_url: String,
+    path: &'static str,
+    body: serde_json::Value,
+    priority: CloudHttpPriority,
+    timeout: std::time::Duration,
+) -> Result<T, DaemonError>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
+    let slot = acquire_cloud_http_slot(&api_url, priority).await;
     tokio::task::spawn_blocking(move || {
-        post_cloud_json_blocking_with_timeout(api_url, path, body, timeout)
+        post_cloud_json_blocking_inner(
+            api_url,
+            path,
+            body,
+            timeout,
+            timeout >= CLOUD_JSON_RETRY_THRESHOLD,
+            priority,
+            Some(slot),
+        )
     })
     .await
     .map_err(|error| DaemonError::LocalTransport {
@@ -82,12 +125,16 @@ pub async fn post_cloud_acknowledged_outcome(
     path: &'static str,
     body: serde_json::Value,
 ) -> Result<CloudAcknowledgementOutcome, DaemonError> {
+    let priority = priority_for_cloud_path(path);
+    let slot = acquire_cloud_http_slot(&api_url, priority).await;
     tokio::task::spawn_blocking(move || {
-        post_cloud_acknowledged_outcome_blocking_with_timeout(
+        post_cloud_acknowledged_outcome_blocking_inner(
             api_url,
             path,
             body,
             CLOUD_API_REQUEST_TIMEOUT,
+            priority,
+            Some(slot),
         )
     })
     .await
@@ -115,7 +162,9 @@ pub async fn get_cloud_kernel_directory(
     profile: &crate::config::PersistedCloudRelayProfile,
 ) -> Result<serde_json::Value, DaemonError> {
     let profile = profile.clone();
+    let _slot = acquire_cloud_http_slot(&profile.api_url, CloudHttpPriority::Background).await;
     tokio::task::spawn_blocking(move || {
+        let _slot = _slot;
         let url = format!(
             "{}/relay/targets?accountId={}&realmId={}",
             profile.api_url,
@@ -132,6 +181,7 @@ pub async fn get_cloud_kernel_directory(
                 })?;
         let response = crate::outbound_dial::agent_builder()
             .timeout(CLOUD_API_REQUEST_TIMEOUT)
+            .middleware(cloud_http_observer_middleware())
             .build()
             .get(&url)
             .set("x-chariox-kernel-credential", credential)
@@ -155,7 +205,10 @@ pub async fn post_cloud_json_authenticated<T>(
 where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
+    let priority = priority_for_cloud_path(&path);
+    let _slot = acquire_cloud_http_slot(&api_url, priority).await;
     tokio::task::spawn_blocking(move || {
+        let _slot = _slot;
         post_cloud_json_authenticated_blocking(api_url, &path, &bearer_token, body)
     })
     .await
@@ -167,15 +220,37 @@ where
 
 /// Streams a Cloud response body into `destination` (via a `.partial` file),
 /// refusing bodies larger than `max_bytes`.
+#[cfg(test)]
 fn post_cloud_acknowledged_outcome_blocking_with_timeout(
     api_url: String,
     path: &str,
     body: serde_json::Value,
     timeout: std::time::Duration,
 ) -> Result<CloudAcknowledgementOutcome, DaemonError> {
+    post_cloud_acknowledged_outcome_blocking_inner(
+        api_url,
+        path,
+        body,
+        timeout,
+        priority_for_cloud_path(path),
+        None,
+    )
+}
+
+fn post_cloud_acknowledged_outcome_blocking_inner(
+    api_url: String,
+    path: &str,
+    body: serde_json::Value,
+    timeout: std::time::Duration,
+    priority: CloudHttpPriority,
+    slot_preacquired: Option<CloudHttpSlotGuard>,
+) -> Result<CloudAcknowledgementOutcome, DaemonError> {
+    let _slot =
+        slot_preacquired.unwrap_or_else(|| acquire_cloud_http_slot_blocking(&api_url, priority));
     let agent = crate::outbound_dial::agent_builder()
         .timeout(timeout)
         .redirects(0)
+        .middleware(cloud_http_observer_middleware())
         .build();
     let response = match agent
         .post(&format!("{api_url}{path}"))
@@ -230,6 +305,7 @@ fn cloud_json_agent() -> ureq::Agent {
             crate::outbound_dial::agent_builder()
                 .timeout_connect(CLOUD_HTTP_CONNECT_TIMEOUT)
                 .redirects(0)
+                .middleware(cloud_http_observer_middleware())
                 .build()
         })
         .clone()
@@ -265,6 +341,7 @@ fn is_retryable_cloud_transport_error(error: &ureq::Error) -> bool {
         || message.contains("broken pipe")
 }
 
+#[cfg(test)]
 fn post_cloud_json_blocking_with_timeout<T>(
     api_url: String,
     path: &str,
@@ -280,6 +357,8 @@ where
         body,
         timeout,
         timeout >= CLOUD_JSON_RETRY_THRESHOLD,
+        priority_for_cloud_path(path),
+        None,
     )
 }
 
@@ -289,11 +368,15 @@ fn post_cloud_json_blocking_inner<T>(
     body: serde_json::Value,
     timeout: std::time::Duration,
     retry_allowed: bool,
+    priority: CloudHttpPriority,
+    slot_preacquired: Option<CloudHttpSlotGuard>,
 ) -> Result<T, DaemonError>
 where
     T: serde::de::DeserializeOwned,
 {
     let url = format!("{api_url}{path}");
+    let first_slot =
+        slot_preacquired.unwrap_or_else(|| acquire_cloud_http_slot_blocking(&url, priority));
     let serialized = body.to_string();
     let started = std::time::Instant::now();
     let first_timeout = if retry_allowed { timeout / 2 } else { timeout };
@@ -302,6 +385,7 @@ where
         .timeout(first_timeout)
         .set("content-type", "application/json")
         .send_string(&serialized);
+    drop(first_slot);
     let response = match first {
         Ok(response) => response,
         Err(error) if retry_allowed && is_retryable_cloud_transport_error(&error) => {
@@ -310,6 +394,7 @@ where
                 return Err(cloud_transport_error(error));
             }
             std::thread::sleep(CLOUD_JSON_RETRY_DELAY);
+            let _retry_slot = acquire_cloud_http_slot_blocking(&url, priority);
             let retry_budget = timeout.saturating_sub(started.elapsed());
             if retry_budget < CLOUD_JSON_RETRY_MIN_REMAINING {
                 return Err(cloud_transport_error(error));
@@ -319,6 +404,7 @@ where
             let fresh_agent = crate::outbound_dial::agent_builder()
                 .timeout_connect(retry_budget.min(CLOUD_HTTP_CONNECT_TIMEOUT))
                 .redirects(0)
+                .middleware(cloud_http_observer_middleware())
                 .build();
             fresh_agent
                 .post(&url)
@@ -363,6 +449,7 @@ where
     let url = format!("{api_url}{path}");
     let agent = crate::outbound_dial::agent_builder()
         .timeout(CLOUD_API_REQUEST_TIMEOUT)
+        .middleware(cloud_http_observer_middleware())
         .build();
     let response = agent
         .post(&url)
@@ -386,8 +473,10 @@ pub fn post_with_kernel_enrollment(
             operation: "manage linked kernels",
             message: "Enroll this kernel to manage the owner's linked kernels".into(),
         })?;
+    let url = format!("{}{path}", profile.api_url);
+    let _slot = acquire_cloud_http_slot_blocking(&url, priority_for_cloud_path(path));
     let response = cloud_json_agent()
-        .post(&format!("{}{path}", profile.api_url))
+        .post(&url)
         .timeout(CLOUD_API_REQUEST_TIMEOUT)
         .set("x-chariox-kernel-credential", credential)
         .set("content-type", "application/json")
@@ -1295,5 +1384,212 @@ mod tests {
             elapsed < std::time::Duration::from_secs(1),
             "fresh dial should finish promptly, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn row2606_shared_429_pause_and_reserved_reconnect_budget_across_callers() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        // 1. Shared 429 Retry-After pause across independent Cloud callers to the same address.
+        let pause_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pause_addr = pause_listener.local_addr().unwrap();
+        let pause_hits = Arc::new(AtomicUsize::new(0));
+        let pause_stop = Arc::new(AtomicBool::new(false));
+        let server_hits = Arc::clone(&pause_hits);
+        let server_stop = Arc::clone(&pause_stop);
+        let pause_server = std::thread::spawn(move || {
+            pause_listener.set_nonblocking(true).unwrap();
+            let mut first_hit: Option<Instant> = None;
+            let mut second_hit_after: Option<Duration> = None;
+            while !server_stop.load(Ordering::SeqCst) {
+                match pause_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        read_fixture_request(&mut stream);
+                        let n = server_hits.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            first_hit = Some(Instant::now());
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            );
+                        } else {
+                            second_hit_after = first_hit.map(|t| t.elapsed());
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            second_hit_after
+        });
+
+        let pause_base = format!("http://{pause_addr}");
+        let first = post_cloud_json::<serde_json::Value>(
+            pause_base.clone(),
+            "/v1/kernels/activity",
+            serde_json::json!({"sequence": 1}),
+        )
+        .await;
+        assert!(first.is_err(), "first request should receive 429");
+
+        // A different subsystem calling the same Cloud address immediately after must pause
+        // for the shared Retry-After window, then succeed without being lost.
+        let second = post_cloud_json::<serde_json::Value>(
+            pause_base,
+            "/control-plane",
+            serde_json::json!({"action": "capabilities"}),
+        )
+        .await
+        .expect("second caller must wait out shared 429 pause and succeed");
+        assert_eq!(second["ok"], true);
+        pause_stop.store(true, Ordering::SeqCst);
+        let second_delay = pause_server.join().unwrap().expect("second hit recorded");
+        assert!(
+            second_delay >= Duration::from_millis(1800),
+            "second caller hit Cloud after only {second_delay:?} instead of respecting shared 2s Retry-After pause"
+        );
+
+        // 2. Per-minute budget (100/min with 10 reserved for reconnect/sign-in):
+        // 90 background requests run; excess background requests wait while Immediate
+        // reconnect calls (/kernels/presence, /relay/token) still proceed at once.
+        let limit_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let limit_addr = limit_listener.local_addr().unwrap();
+        let bg_hits = Arc::new(AtomicUsize::new(0));
+        let imm_hits = Arc::new(AtomicUsize::new(0));
+        let limit_stop = Arc::new(AtomicBool::new(false));
+        let s_bg = Arc::clone(&bg_hits);
+        let s_imm = Arc::clone(&imm_hits);
+        let s_stop = Arc::clone(&limit_stop);
+        let limit_server = std::thread::spawn(move || {
+            limit_listener.set_nonblocking(true).unwrap();
+            while !s_stop.load(Ordering::SeqCst) {
+                match limit_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        use std::io::{BufRead, BufReader, Read};
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut reader = BufReader::new(&mut stream);
+                        let mut req_line = String::new();
+                        let _ = reader.read_line(&mut req_line);
+                        let mut content_length = 0usize;
+                        let mut header = String::new();
+                        loop {
+                            header.clear();
+                            if reader.read_line(&mut header).unwrap_or(0) == 0
+                                || header == "\r\n"
+                                || header == "\n"
+                            {
+                                break;
+                            }
+                            if let Some((name, val)) = header.split_once(':') {
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    content_length = val.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if content_length > 0 {
+                            let mut body = vec![0u8; content_length];
+                            let _ = reader.read_exact(&mut body);
+                        }
+                        if req_line.starts_with("POST /kernels/presence ")
+                            || req_line.starts_with("POST /relay/token ")
+                        {
+                            s_imm.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            s_bg.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let limit_base = format!("http://{limit_addr}");
+        let mut initial = Vec::new();
+        for i in 0..90 {
+            let base = limit_base.clone();
+            initial.push(tokio::spawn(async move {
+                post_cloud_json::<serde_json::Value>(
+                    base,
+                    "/v1/kernels/activity",
+                    serde_json::json!({"seq": i}),
+                )
+                .await
+            }));
+        }
+        for handle in initial {
+            handle.await.unwrap().expect("initial 90 background ok");
+        }
+        assert_eq!(bg_hits.load(Ordering::SeqCst), 90);
+
+        // Spawn 5 excess background requests: they must wait instead of blasting past 90/min.
+        let mut excess = Vec::new();
+        for i in 90..95 {
+            let base = limit_base.clone();
+            excess.push(tokio::spawn(async move {
+                post_cloud_json::<serde_json::Value>(
+                    base,
+                    "/v1/kernels/activity",
+                    serde_json::json!({"seq": i}),
+                )
+                .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            bg_hits.load(Ordering::SeqCst),
+            90,
+            "excess background requests must wait once the 90/min general budget is used"
+        );
+
+        // Meanwhile, 10 Immediate reconnect requests (presence + relay token) must succeed at once
+        // via the 10 reserved slots without waiting behind the queued background requests.
+        let imm_started = Instant::now();
+        for i in 0..10 {
+            let path = if i % 2 == 0 {
+                "/kernels/presence"
+            } else {
+                "/relay/token"
+            };
+            let res = post_cloud_json_with_timeout::<serde_json::Value>(
+                limit_base.clone(),
+                path,
+                serde_json::json!({"i": i}),
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(res.is_ok(), "reserved reconnect call {i} failed: {res:?}");
+        }
+        assert_eq!(imm_hits.load(Ordering::SeqCst), 10);
+        assert!(
+            imm_started.elapsed() < Duration::from_secs(3),
+            "reserved reconnect calls must not wait behind background requests"
+        );
+        assert_eq!(
+            bg_hits.load(Ordering::SeqCst),
+            90,
+            "queued background requests must remain held while window is full"
+        );
+
+        for handle in excess {
+            handle.abort();
+        }
+        limit_stop.store(true, Ordering::SeqCst);
+        limit_server.join().unwrap();
     }
 }

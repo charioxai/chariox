@@ -69,7 +69,13 @@ async fn kernel_cloud_request<T: serde::de::DeserializeOwned + Send + 'static>(
     body: Option<Value>,
 ) -> Result<T, DaemonError> {
     let profile = profile.clone();
+    let slot = crate::runtime::cloud_api_client::acquire_cloud_http_slot(
+        &profile.api_url,
+        crate::runtime::cloud_api_client::CloudHttpPriority::Background,
+    )
+    .await;
     tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         // A machine enrolled with its machine credential alone has no kernel credential; for
         // account copy it asks the directory with that credential instead.
         let (header, credential) = match (
@@ -91,6 +97,7 @@ async fn kernel_cloud_request<T: serde::de::DeserializeOwned + Send + 'static>(
         let agent = crate::outbound_dial::agent_builder()
             .timeout(std::time::Duration::from_secs(15))
             .redirects(0)
+            .middleware(crate::runtime::cloud_api_client::cloud_http_observer_middleware())
             .build();
         let url = format!("{}{}", profile.api_url.trim_end_matches('/'), path);
         let response = if let Some(body) = body {
