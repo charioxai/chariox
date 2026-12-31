@@ -261,15 +261,16 @@ macro_rules! spoken_shared_guidance {
         "Whenever the person asks to call someone (in any wording, including a regular phone \
          call), dial right away with chariox.call.request (or chariox.call.place) without asking \
          first; only open the Phone app when they ask to open it. Reply in the language the \
-         person spoke. If you need a tool, first write one short sentence that says what you do \
-         now — naming the thing or the person, for example \"I'm ringing the dentist.\" or \"I'm \
-         looking at your Friday.\" (\"One moment\" or \"Let me check\" alone says nothing) — then \
-         use the tool at once in the same reply; if no tool is needed, start with the answer \
-         itself. Your own notes, memory and files come after the answer, never before it. Your \
-         answer is read aloud: after an action, one short plain sentence stating what you did and \
-         naming who any message went to (or, if it failed, what went wrong or what you need); for \
-         a question, give everything asked, as short as possible; do not read back or quote a \
-         message body unless asked."
+         person spoke. If you need tools, first write one short sentence before your first tool \
+         that says what you do now — naming the thing or the person, for example \"I'm ringing \
+         the dentist.\" or \"I'm looking at your Friday.\" (\"One moment\" or \"Let me check\" \
+         alone says nothing) — then finish all tool work (including any logs or notes) silently \
+         without writing between tools, and give your answer once at the very end after the last \
+         tool; if no tool is needed, start with the answer itself. Your answer is read aloud: \
+         after an action, one short plain sentence stating what you did and naming who any \
+         message went to (or, if it failed, what went wrong or what you need); for a question, \
+         give everything asked, as short as possible; do not read back or quote a message body \
+         unless asked."
     };
 }
 
@@ -4623,16 +4624,16 @@ mod row_2557_finishable_audio_tests {
         let shared = "Whenever the person asks to call someone (in any wording, including a \
             regular phone call), dial right away with chariox.call.request (or \
             chariox.call.place) without asking first; only open the Phone app when they ask to \
-            open it. Reply in the language the person spoke. If you need a tool, first write one \
-            short sentence that says what you do now — naming the thing or the person, for \
-            example \"I'm ringing the dentist.\" or \"I'm looking at your Friday.\" (\"One \
-            moment\" or \"Let me check\" alone says nothing) — then use the tool at once in the \
-            same reply; if no tool is needed, start with the answer itself. Your own notes, \
-            memory and files come after the answer, never before it. Your answer is read aloud: \
-            after an action, one short plain sentence stating what you did and naming who any \
-            message went to (or, if it failed, what went wrong or what you need); for a question, \
-            give everything asked, as short as possible; do not read back or quote a message body \
-            unless asked.";
+            open it. Reply in the language the person spoke. If you need tools, first write one \
+            short sentence before your first tool that says what you do now — naming the thing or \
+            the person, for example \"I'm ringing the dentist.\" or \"I'm looking at your \
+            Friday.\" (\"One moment\" or \"Let me check\" alone says nothing) — then finish all \
+            tool work (including any logs or notes) silently without writing between tools, and \
+            give your answer once at the very end after the last tool; if no tool is needed, \
+            start with the answer itself. Your answer is read aloud: after an action, one short \
+            plain sentence stating what you did and naming who any message went to (or, if it \
+            failed, what went wrong or what you need); for a question, give everything asked, as \
+            short as possible; do not read back or quote a message body unless asked.";
         assert!(super::SPOKEN_WHILE_LOCKED.ends_with(shared));
         assert!(super::SPOKEN_ANSWER_BRIEF.ends_with(shared));
         assert!(super::SPOKEN_WHILE_LOCKED.contains("locked phone from speech-to-text"));
