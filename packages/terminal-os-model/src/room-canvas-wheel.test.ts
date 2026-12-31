@@ -371,13 +371,13 @@ test("Row 3289: immediate back-and-forth reversals during run-out switch without
   assert.deepEqual(runSamples(tinyBounce, 1, 5).switches, [1])
 })
 
-test("Row 3289: a second swipe after a short quiet gap (150ms) switches immediately without a 350ms cooldown trap", () => {
+test("Row 3289: a second swipe after a quiet gap (260ms) switches immediately without a 350ms cooldown trap", () => {
   const samples: WheelSample[] = [
     { at: 0, dx: 80, dy: 0, paneWidth: 560 },
     { at: 16, dx: 80, dy: 0, paneWidth: 560 }, // switches +1 at t=16
-    // Quiet 150ms gap -> new swipe must count immediately (no 350ms cooldown lock).
-    { at: 166, dx: 80, dy: 0, paneWidth: 560 },
-    { at: 182, dx: 80, dy: 0, paneWidth: 560 }, // switches +1 at t=182
+    // Quiet 260ms gap (> wheelGestureIdleMs=250ms, below old 350ms cooldown) -> new swipe counts immediately.
+    { at: 276, dx: 80, dy: 0, paneWidth: 560 },
+    { at: 292, dx: 80, dy: 0, paneWidth: 560 }, // switches +1 at t=292
   ]
   assert.deepEqual(runSamples(samples, 0, 5).switches, [1, 1])
 })
@@ -413,4 +413,85 @@ test("Row 3289: one continuous steady drag without falling speed never double-sw
     paneWidth: 560,
   }))
   assert.deepEqual(runSamples(steadyDrag, 0, 5).switches, [1])
+})
+
+test("Row 3289: a 120–220ms render stall or late-delivered bundle mid-run-out never makes a second step", () => {
+  // Pause of 150ms right after switch while the new pane draws, followed by decaying tail of the same swipe.
+  const stalledRunout: WheelSample[] = [
+    { at: 0, dx: 45, dy: 1, paneWidth: 560 },
+    { at: 16, dx: 60, dy: 1, paneWidth: 560 },
+    { at: 32, dx: 65, dy: 1, paneWidth: 560 }, // switches +1
+    // 150ms stall, then remaining decaying run-out totaling 160px (> 140px threshold).
+    { at: 182, dx: 46, dy: 0, paneWidth: 560 },
+    { at: 198, dx: 38, dy: 0, paneWidth: 560 },
+    { at: 214, dx: 30, dy: 0, paneWidth: 560 },
+    { at: 230, dx: 24, dy: 0, paneWidth: 560 },
+    { at: 246, dx: 18, dy: 0, paneWidth: 560 },
+    { at: 262, dx: 12, dy: 0, paneWidth: 560 },
+  ]
+  assert.deepEqual(runSamples(stalledRunout, 0, 5).switches, [1])
+
+  // 200ms stall with late-bundled 8ms delivery of decaying tail events.
+  const lateBundle: WheelSample[] = [
+    { at: 0, dx: 50, dy: 0, paneWidth: 560 },
+    { at: 16, dx: 65, dy: 0, paneWidth: 560 },
+    { at: 32, dx: 55, dy: 0, paneWidth: 560 }, // switches +1
+    { at: 232, dx: 38, dy: 0, paneWidth: 560 },
+    { at: 240, dx: 32, dy: 0, paneWidth: 560 },
+    { at: 248, dx: 26, dy: 0, paneWidth: 560 },
+    { at: 256, dx: 22, dy: 0, paneWidth: 560 },
+    { at: 272, dx: 18, dy: 0, paneWidth: 560 },
+    { at: 288, dx: 14, dy: 0, paneWidth: 560 },
+  ]
+  assert.deepEqual(runSamples(lateBundle, 0, 5).switches, [1])
+})
+
+test("Row 3289: 8ms pairs, a single tiny quantized tick, hesitant drag (22 -> 8 -> 22), and >= 4px bounce never make a second step", () => {
+  // 1) One tiny quantized tick mid-tail followed by normal decaying run-out (including 8ms pairs).
+  const oneTinyTickAnd8msPairs: WheelSample[] = [
+    { at: 0, dx: 45, dy: 0, paneWidth: 560 },
+    { at: 16, dx: 60, dy: 0, paneWidth: 560 },
+    { at: 32, dx: 55, dy: 0, paneWidth: 560 }, // switches +1
+    { at: 48, dx: 42, dy: 0, paneWidth: 560 },
+    { at: 64, dx: 32, dy: 0, paneWidth: 560 },
+    { at: 80, dx: 2, dy: 0, paneWidth: 560 },  // one tiny quantized tick
+    { at: 120, dx: 26, dy: 0, paneWidth: 560 },
+    { at: 128, dx: 24, dy: 0, paneWidth: 560 }, // 8ms pair
+    { at: 136, dx: 22, dy: 0, paneWidth: 560 }, // 8ms pair
+    { at: 152, dx: 20, dy: 0, paneWidth: 560 },
+    { at: 168, dx: 18, dy: 0, paneWidth: 560 },
+    { at: 184, dx: 16, dy: 0, paneWidth: 560 },
+    { at: 200, dx: 14, dy: 0, paneWidth: 560 },
+    { at: 216, dx: 12, dy: 0, paneWidth: 560 },
+  ]
+  assert.deepEqual(runSamples(oneTinyTickAnd8msPairs, 0, 5).switches, [1])
+
+  // 2) Single continuous finger drag that slows (22 -> 8) and continues (22) without lifting.
+  const hesitantDragDeltas = [
+    22, 22, 22, 22, 22, 22, 22, // crosses 140 -> switches +1
+    16, 10, 8, 8, 8, 8,         // slows mid-drag
+    14, 22, 22, 22, 22, 22, 22, 22, 22, // continues same drag (> 170px)
+  ]
+  const hesitantDrag: WheelSample[] = hesitantDragDeltas.map((dx, i) => ({
+    at: i * 16,
+    dx,
+    dy: 0,
+    paneWidth: 560,
+  }))
+  assert.deepEqual(runSamples(hesitantDrag, 0, 5).switches, [1])
+
+  // 3) Small opposite bounce (4..12px) during lift followed by continuing forward run-out must NOT switch a second time.
+  for (const bounce of [-4, -8, -12]) {
+    const bounceThenForward: WheelSample[] = [
+      { at: 0, dx: 50, dy: 0, paneWidth: 560 },
+      { at: 16, dx: 60, dy: 0, paneWidth: 560 },
+      { at: 32, dx: 50, dy: 0, paneWidth: 560 }, // switches +1
+      { at: 48, dx: bounce, dy: 0, paneWidth: 560 }, // small opposite bounce
+      { at: 64, dx: 45, dy: 0, paneWidth: 560 },
+      { at: 80, dx: 40, dy: 0, paneWidth: 560 },
+      { at: 96, dx: 35, dy: 0, paneWidth: 560 },
+      { at: 112, dx: 30, dy: 0, paneWidth: 560 },
+    ]
+    assert.deepEqual(runSamples(bounceThenForward, 0, 5).switches, [1], `bounce ${bounce}px must not reopen forward run-out`)
+  }
 })

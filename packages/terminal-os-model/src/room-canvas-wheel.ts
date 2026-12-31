@@ -3,11 +3,13 @@
 // A wheel or trackpad gesture over the Room strip switches panes only on clear horizontal intent:
 // accumulated horizontal distance past a pane-width threshold, clearly more horizontal than vertical,
 // one switch per gesture while ignoring the swipe's decaying run-out (reopening on a quiet gap,
-// direction reversal, or speed rising again after falling), and never while scrolling inside
-// horizontally scrollable content or an interactive terminal.
+// clear opposite-direction travel, or smoothed speed rising again after deep decay), and never
+// while scrolling inside horizontally scrollable content or an interactive terminal.
 
-/** Milliseconds of silence after which a wheel/trackpad gesture has ended. */
-export const wheelGestureIdleMs = 120
+/** Milliseconds of silence after which a trackpad gesture has ended (absorbs post-switch render stalls). */
+export const wheelGestureIdleMs = 250
+/** Milliseconds of silence after which an explicit Shift + wheel discrete click gesture has ended. */
+const shiftGestureIdleMs = 120
 /** Minimum |dx| / |dy| ratio required to treat a gesture as clearly horizontal. */
 export const wheelHorizontalDominance = 2
 /** Fraction of the pane width a horizontal trackpad swipe must travel to switch panes. */
@@ -20,26 +22,27 @@ export const wheelDefaultPaneWidthPx = 560
 export const wheelShiftThresholdPx = 80
 /** Vertical travel beyond which a non-horizontal gesture locks as vertical reading. */
 const verticalLockPx = 12
-/** Clamped sample interval bounds (ms) used to compute horizontal wheel speed. */
-const minSpeedDtMs = 8
-const maxSpeedDtMs = 64
+/** Minimum delay after a switch before smoothed re-acceleration can reopen `"switched"`. */
+const reaccelMinDelayMs = 120
+/** Minimum accumulated opposite-direction distance (px) required before a direction reversal reopens `"switched"`. */
+const reversalCommitPx = 24
+/** Smoothed window bounds: at least 3 same-direction events spanning at least 32 ms of event timestamps. */
+const smoothWindowMinSamples = 3
+const smoothWindowMinSpanMs = 32
+const smoothWindowMaxSamples = 8
+/** Single-event interval above which a still-large delta looks like a render stall rather than decayed run-out. */
+const stallDtMs = 80
+const stallMinDxPx = 12
+/** Smoothed speed (px/ms) must fall below both this ratio of peak and this ceiling to confirm deep run-out decay. */
+const fallenSpeedRatio = 0.35
+const fallenSpeedPxPerMs = 0.42
+/** Smoothed speed (px/ms) and average delta must rise clearly above the smoothed trough to confirm a new finger stroke. */
+const riseSpeedMultiplier = 2.6
+const riseMinSpeedPxPerMs = 0.85
+const riseAvgDxMultiplier = 1.8
+const riseMinAvgDxPx = 12
+const riseMinSampleDxPx = 10
 const defaultFrameDtMs = 16
-/** Minimum delay after a switch before a speed rise can reopen `"switched"` (avoids peak continuation & Shift+wheel double ticks). */
-const reaccelMinDelayMs = 80
-/** Minimum opposite-direction travel (px) to treat a direction reversal as intentional rather than a 1–3 px lift bounce. */
-const reversalMinDxPx = 4
-/** Speed fall thresholds that confirm the previous swipe's run-out has started decaying. */
-const fallenSpeedRatio = 0.55
-const fallenSpeedPxPerMs = 0.45
-/** Speed & magnitude rise thresholds that distinguish a new finger stroke from run-out jitter. */
-const riseSpeedMultiplier = 2.2
-const riseMinSpeedPxPerMs = 0.6
-const riseDxMultiplier = 1.8
-const riseMinDxPx = 10
-/** Single-frame jump large and fast enough to reopen immediately without waiting for a second frame. */
-const immediateRiseDxPx = 45
-const immediateRiseSpeedPxPerMs = 2.0
-const immediateRiseDxMultiplier = 2.5
 
 export type WheelGesturePhase = "pending" | "horizontal" | "vertical" | "switched" | "blocked"
 
@@ -52,6 +55,12 @@ export interface WheelSample {
   readonly blockedByContent?: boolean
 }
 
+export interface WheelTailSample {
+  readonly dt: number
+  readonly absDx: number
+  readonly absDy: number
+}
+
 export interface WheelGesture {
   readonly phase: WheelGesturePhase
   readonly startedAt: number
@@ -60,13 +69,17 @@ export interface WheelGesture {
   readonly switchDirection?: -1 | 1
   readonly totalDx: number
   readonly totalAbsDy: number
+  /** Peak smoothed or single-frame speed (px/ms) seen in this gesture before decay. */
   readonly peakSpeed?: number
-  readonly peakAbsDx?: number
-  readonly minSpeed?: number
-  readonly minAbsDx?: number
-  readonly riseStreak?: number
-  readonly pendingRiseDx?: number
-  readonly pendingRiseAbsDy?: number
+  /** Lowest smoothed multi-event speed (px/ms) seen after the switch (never latched by one tiny tick). */
+  readonly troughSpeed?: number
+  /** Average per-event |dx| in the window that recorded `troughSpeed`. */
+  readonly troughAvgDx?: number
+  /** Recent same-direction samples used to compute smoothed multi-event speed. */
+  readonly tail?: readonly WheelTailSample[]
+  /** Accumulated opposite-direction travel while still in `"switched"` (filters lift bounces). */
+  readonly oppositeDx?: number
+  readonly oppositeAbsDy?: number
 }
 
 export interface WheelStep {
@@ -106,26 +119,80 @@ export function hasNestedHorizontalScroller<N extends ScrollNode>(
   return false
 }
 
+interface SmoothedWindow {
+  readonly speed: number
+  readonly avgDx: number
+  readonly minDx: number
+  readonly firstDx: number
+  readonly lastDx: number
+  readonly sumDx: number
+  readonly sumDy: number
+  readonly hasStallGap: boolean
+}
+
+function smoothedTailWindow(tail: readonly WheelTailSample[]): SmoothedWindow | null {
+  const n = tail.length
+  if (n < smoothWindowMinSamples) return null
+  let sumDx = 0
+  let sumDy = 0
+  let sumDt = 0
+  let minDx = Infinity
+  let count = 0
+  let firstDx = 0
+  let hasStallGap = false
+  const lastDx = tail[n - 1]!.absDx
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const item = tail[i]!
+    sumDx += item.absDx
+    sumDy += item.absDy
+    sumDt += item.dt
+    if (item.absDx < minDx) minDx = item.absDx
+    if (item.dt >= stallDtMs && item.absDx >= stallMinDxPx) hasStallGap = true
+    firstDx = item.absDx
+    count += 1
+    if (count >= smoothWindowMinSamples && sumDt >= smoothWindowMinSpanMs) {
+      return {
+        speed: sumDx / sumDt,
+        avgDx: sumDx / count,
+        minDx,
+        firstDx,
+        lastDx,
+        sumDx,
+        sumDy,
+        hasStallGap,
+      }
+    }
+  }
+  return null
+}
+
+function appendTail(tail: readonly WheelTailSample[] | undefined, entry: WheelTailSample): readonly WheelTailSample[] {
+  const base = tail ?? []
+  const next = base.length >= smoothWindowMaxSamples ? base.slice(base.length - smoothWindowMaxSamples + 1) : base.slice()
+  next.push(entry)
+  return next
+}
+
 export function advanceWheelGesture(previous: WheelGesture | null, sample: WheelSample): WheelStep {
   const dx = Number.isFinite(sample.dx) ? sample.dx : 0
   const dy = Number.isFinite(sample.dy) ? sample.dy : 0
   const shiftKey = sample.shiftKey === true
   const blockedByContent = sample.blockedByContent === true
   const dt = previous ? Math.max(0, sample.at - previous.lastAt) : defaultFrameDtMs
-  const idleEnded = !previous || dt >= wheelGestureIdleMs
-  const speedDt = previous ? Math.max(minSpeedDtMs, Math.min(maxSpeedDtMs, dt)) : defaultFrameDtMs
+  const idleLimit = shiftKey ? shiftGestureIdleMs : wheelGestureIdleMs
+  const idleEnded = !previous || dt >= idleLimit
   const absDxSample = Math.abs(dx)
   const absDySample = Math.abs(dy)
-  const speed = absDxSample / speedDt
+  const sampleSpeed = absDxSample / Math.max(defaultFrameDtMs, dt)
 
   let current: WheelGesture = idleEnded
     ? { phase: "pending", startedAt: sample.at, lastAt: sample.at, switchedAt: null, totalDx: 0, totalAbsDy: 0 }
     : previous!
 
   // After a switch, keep swallowing the previous swipe's decaying run-out until one of three signals
-  // shows a new user intent: a quiet gap (`idleEnded`), a clear direction reversal, or speed rising
-  // again after having fallen. Reopening always starts a fresh `"pending"` gesture so the full
-  // sensitivity threshold is still required.
+  // shows a new user intent: a quiet gap (`idleEnded`), clear accumulated opposite-direction travel
+  // (`>= reversalCommitPx`), or smoothed multi-event speed rising strongly after deep run-out decay.
+  // Reopening always starts a fresh `"pending"` gesture so the full sensitivity threshold still applies.
   if (current.phase === "switched") {
     if (blockedByContent) {
       return {
@@ -143,68 +210,106 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
     }
     const switchDir: -1 | 1 = current.switchDirection ?? (current.totalDx >= 0 ? 1 : -1)
     const horizontalEvent = shiftKey || absDxSample > absDySample
-    const reversed = dx !== 0 && Math.sign(dx) !== switchDir && horizontalEvent && absDxSample >= reversalMinDxPx
-    if (reversed) {
-      current = { phase: "pending", startedAt: sample.at, lastAt: sample.at, switchedAt: null, totalDx: 0, totalAbsDy: 0 }
-    } else if (dx !== 0 && Math.sign(dx) === switchDir && horizontalEvent) {
-      const peakSpeed = current.peakSpeed ?? speed
-      const peakAbsDx = current.peakAbsDx ?? absDxSample
-      const minSpeed = current.minSpeed ?? speed
-      const minAbsDx = current.minAbsDx ?? absDxSample
-      const sinceSwitch = current.switchedAt !== null ? Math.max(0, sample.at - current.switchedAt) : reaccelMinDelayMs
-      const hasFallen = minSpeed <= peakSpeed * fallenSpeedRatio || minSpeed <= fallenSpeedPxPerMs
-      const isRising = sinceSwitch >= reaccelMinDelayMs
-        && hasFallen
-        && speed >= Math.max(minSpeed * riseSpeedMultiplier, riseMinSpeedPxPerMs)
-        && absDxSample >= Math.max(minAbsDx * riseDxMultiplier, riseMinDxPx)
-      if (isRising) {
-        const nextStreak = (current.riseStreak ?? 0) + 1
-        const immediate = absDxSample >= immediateRiseDxPx
-          && speed >= immediateRiseSpeedPxPerMs
-          && absDxSample >= minAbsDx * immediateRiseDxMultiplier
-        if (nextStreak >= 2 || immediate) {
-          current = {
-            phase: "pending",
-            startedAt: current.riseStreak ? current.lastAt : sample.at,
-            lastAt: sample.at,
-            switchedAt: null,
-            totalDx: current.pendingRiseDx ?? 0,
-            totalAbsDy: current.pendingRiseAbsDy ?? 0,
-            peakSpeed: speed,
-            peakAbsDx: absDxSample,
-          }
-        } else {
-          return {
-            navigate: 0,
-            preventDefault: true,
-            gesture: {
-              ...current,
-              lastAt: sample.at,
-              riseStreak: nextStreak,
-              pendingRiseDx: dx,
-              pendingRiseAbsDy: absDySample,
-            },
-          }
+    const sameDirection = dx !== 0 && Math.sign(dx) === switchDir
+    const oppositeDirection = dx !== 0 && Math.sign(dx) !== switchDir
+
+    if (oppositeDirection && horizontalEvent) {
+      const oppositeDx = (current.oppositeDx ?? 0) + dx
+      const oppositeAbsDy = (current.oppositeAbsDy ?? 0) + absDySample
+      const absOpposite = Math.abs(oppositeDx)
+      const clearOpposite = shiftKey
+        ? absOpposite >= reversalCommitPx
+        : absOpposite >= reversalCommitPx && absOpposite >= wheelHorizontalDominance * oppositeAbsDy
+      if (clearOpposite) {
+        // Seed fresh `"pending"` with prior opposite travel so the current sample adds on top without losing distance.
+        current = {
+          phase: "pending",
+          startedAt: sample.at,
+          lastAt: sample.at,
+          switchedAt: null,
+          totalDx: current.oppositeDx ?? 0,
+          totalAbsDy: current.oppositeAbsDy ?? 0,
+          peakSpeed: sampleSpeed,
         }
       } else {
-        const stillClimbingPeak = sinceSwitch < reaccelMinDelayMs
-        const nextPeakSpeed = Math.max(peakSpeed, speed)
-        const nextPeakAbsDx = Math.max(peakAbsDx, absDxSample)
-        const nextMinSpeed = stillClimbingPeak && speed > peakSpeed ? speed : Math.min(minSpeed, speed)
-        const nextMinAbsDx = stillClimbingPeak && absDxSample > peakAbsDx ? absDxSample : Math.min(minAbsDx, absDxSample)
         return {
           navigate: 0,
           preventDefault: true,
           gesture: {
             ...current,
             lastAt: sample.at,
-            peakSpeed: nextPeakSpeed,
-            peakAbsDx: nextPeakAbsDx,
-            minSpeed: nextMinSpeed,
-            minAbsDx: nextMinAbsDx,
-            riseStreak: 0,
-            pendingRiseDx: 0,
-            pendingRiseAbsDy: 0,
+            oppositeDx,
+            oppositeAbsDy,
+          },
+        }
+      }
+    } else if (sameDirection && horizontalEvent) {
+      const nextTail = appendTail(current.tail, { dt, absDx: absDxSample, absDy: absDySample })
+      const win = smoothedTailWindow(nextTail)
+      const peakSpeed = Math.max(current.peakSpeed ?? sampleSpeed, win ? win.speed : sampleSpeed)
+      const sinceSwitch = current.switchedAt !== null ? Math.max(0, sample.at - current.switchedAt) : reaccelMinDelayMs
+      let troughSpeed = current.troughSpeed
+      let troughAvgDx = current.troughAvgDx
+
+      if (win && sinceSwitch >= reaccelMinDelayMs && troughSpeed !== undefined && troughAvgDx !== undefined) {
+        const hasFallen = troughSpeed <= Math.min(peakSpeed * fallenSpeedRatio, fallenSpeedPxPerMs)
+        const clearlyHorizontalWindow = shiftKey || win.sumDx >= wheelHorizontalDominance * win.sumDy
+        const isRising = hasFallen
+          && clearlyHorizontalWindow
+          && win.minDx >= riseMinSampleDxPx
+          && win.lastDx >= win.firstDx * 0.85
+          && win.speed >= Math.max(troughSpeed * riseSpeedMultiplier, riseMinSpeedPxPerMs)
+          && win.avgDx >= Math.max(troughAvgDx * riseAvgDxMultiplier, riseMinAvgDxPx)
+        if (isRising) {
+          // Seed fresh `"pending"` with the prior frames in this rising window (excluding the current sample, which falls through).
+          current = {
+            phase: "pending",
+            startedAt: sample.at,
+            lastAt: sample.at,
+            switchedAt: null,
+            totalDx: switchDir * (win.sumDx - absDxSample),
+            totalAbsDy: win.sumDy - absDySample,
+            peakSpeed: win.speed,
+          }
+        } else {
+          if (!win.hasStallGap && win.speed < troughSpeed) {
+            troughSpeed = win.speed
+            troughAvgDx = win.avgDx
+          }
+          return {
+            navigate: 0,
+            preventDefault: true,
+            gesture: {
+              ...current,
+              lastAt: sample.at,
+              peakSpeed,
+              troughSpeed,
+              troughAvgDx,
+              tail: nextTail,
+              oppositeDx: 0,
+              oppositeAbsDy: 0,
+            },
+          }
+        }
+      } else {
+        if (win && !win.hasStallGap) {
+          if (troughSpeed === undefined || win.speed < troughSpeed) {
+            troughSpeed = win.speed
+            troughAvgDx = win.avgDx
+          }
+        }
+        return {
+          navigate: 0,
+          preventDefault: true,
+          gesture: {
+            ...current,
+            lastAt: sample.at,
+            peakSpeed,
+            troughSpeed,
+            troughAvgDx,
+            tail: nextTail,
+            oppositeDx: 0,
+            oppositeAbsDy: 0,
           },
         }
       }
@@ -212,7 +317,7 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
       return {
         navigate: 0,
         preventDefault: horizontalEvent,
-        gesture: { ...current, lastAt: sample.at, riseStreak: 0, pendingRiseDx: 0, pendingRiseAbsDy: 0 },
+        gesture: { ...current, lastAt: sample.at },
       }
     }
   }
@@ -238,8 +343,9 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
   const totalDx = current.totalDx + dx
   const totalAbsDy = current.totalAbsDy + absDySample
   const absDx = Math.abs(totalDx)
-  const nextPeakSpeed = Math.max(current.peakSpeed ?? 0, speed)
-  const nextPeakAbsDx = Math.max(current.peakAbsDx ?? 0, absDxSample)
+  const nextTail = appendTail(current.tail, { dt, absDx: absDxSample, absDy: absDySample })
+  const win = smoothedTailWindow(nextTail)
+  const nextPeakSpeed = Math.max(current.peakSpeed ?? 0, win ? win.speed : sampleSpeed)
 
   // If meaningful vertical movement has accumulated and horizontal travel is not clearly dominant,
   // lock this gesture as vertical reading so neither diagonal scroll nor tail drift can switch panes.
@@ -257,6 +363,7 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
 
   if (clearlyHorizontal && absDx >= threshold) {
     const direction: -1 | 1 = totalDx > 0 ? 1 : -1
+    const switchTail: readonly WheelTailSample[] = [{ dt: Math.max(defaultFrameDtMs, dt), absDx: absDxSample, absDy: absDySample }]
     return {
       navigate: direction,
       preventDefault: true,
@@ -269,12 +376,9 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
         totalDx,
         totalAbsDy,
         peakSpeed: nextPeakSpeed,
-        peakAbsDx: nextPeakAbsDx,
-        minSpeed: speed,
-        minAbsDx: absDxSample,
-        riseStreak: 0,
-        pendingRiseDx: 0,
-        pendingRiseAbsDy: 0,
+        tail: switchTail,
+        oppositeDx: 0,
+        oppositeAbsDy: 0,
       },
     }
   }
@@ -294,7 +398,7 @@ export function advanceWheelGesture(previous: WheelGesture | null, sample: Wheel
       totalDx,
       totalAbsDy,
       peakSpeed: nextPeakSpeed,
-      peakAbsDx: nextPeakAbsDx,
+      tail: nextTail,
     },
   }
 }

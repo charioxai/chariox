@@ -5,7 +5,6 @@ import { reportUiError } from "./ui-error.js"
 import { PaneMentionContext } from "./pane-references.js"
 import { RoomFileTooLarge } from "@chariox/terminal-domain"
 import { ImageUnavailable, imageReadRetryMs } from "./pane-images.js"
-import { forwardStripWheel } from "./use-strip-wheel.js"
 import { visualHostUrl, visualPolicy } from "./visual-host.js"
 
 type VisualTheme = { readonly appearance: string; readonly variables: Readonly<Record<string, string>> }
@@ -17,7 +16,7 @@ const permissions = "camera 'none'; microphone 'none'; geolocation 'none'; displ
 /** How often a page that could not be read is read again while the pane shows its card. */
 export const visualPollMs = 15_000
 const maxHeight = 2000, minHeight = 80, firstHeight = 360
-const sizeScript = `(function(){var h;function z(){var r=document.documentElement,v=Math.ceil(r.scrollHeight>r.clientHeight?r.scrollHeight:r.getBoundingClientRect().height);if(v&&v!==h){h=v;parent.postMessage({chariox:"visual-height",height:v},"*")}}function x(e){if(e.defaultPrevented||e.ctrlKey)return;var s=e.shiftKey&&e.deltaX===0,dx=s?e.deltaY:e.deltaX,dy=s?0:e.deltaY;if(!dx||(!e.shiftKey&&Math.abs(dx)<=Math.abs(dy)))return;var r=document.scrollingElement||document.documentElement,c=e.target&&e.target.nodeType===1?e.target:e.target&&e.target.parentElement;for(;c;c=c.parentElement){var o=c===r?"auto":getComputedStyle(c).overflowX;if((o==="auto"||o==="scroll"||o==="overlay")&&c.scrollWidth-c.clientWidth>1)return}if(r&&r.scrollWidth-r.clientWidth>1)return;e.preventDefault();parent.postMessage({chariox:"visual-wheel",dx:e.deltaX,dy:e.deltaY,mode:e.deltaMode,shift:e.shiftKey,epochAt:performance.timeOrigin+e.timeStamp},"*")}if(window.ResizeObserver)new ResizeObserver(z).observe(document.documentElement);document.addEventListener("DOMContentLoaded",z);addEventListener("load",z);addEventListener("wheel",x,{passive:false})})()`
+const sizeScript = `(function(){var h;function z(){var r=document.documentElement,v=Math.ceil(r.scrollHeight>r.clientHeight?r.scrollHeight:r.getBoundingClientRect().height);if(v&&v!==h){h=v;parent.postMessage({chariox:"visual-height",height:v},"*")}}if(window.ResizeObserver)new ResizeObserver(z).observe(document.documentElement);document.addEventListener("DOMContentLoaded",z);addEventListener("load",z)})()`
 
 /** The frame's document: the policy, the pane's theme and the size report come before anything the agent wrote. */
 export function visualDocument(html: string, theme: VisualTheme): string {
@@ -116,22 +115,9 @@ export const HtmlVisualFrame = memo(function HtmlVisualFrame({ path, caption, wi
     if (!page.html) return
     const listen = (event: MessageEvent) => {
       const target = frame.current?.contentWindow
-      const data = event.data as { chariox?: unknown; height?: unknown; dx?: unknown; dy?: unknown; mode?: unknown; shift?: unknown; epochAt?: unknown; at?: unknown } | null
+      const data = event.data as { chariox?: unknown; height?: unknown } | null
       if (!target || event.source !== target) return
       if (data?.chariox === "visual-ready" && posted.current !== undefined) { target.postMessage({ chariox: "visual-page", html: posted.current }, "*"); return }
-      if (data?.chariox === "visual-wheel") {
-        const dx = typeof data.dx === "number" && Number.isFinite(data.dx) ? data.dx : 0
-        const dy = typeof data.dy === "number" && Number.isFinite(data.dy) ? data.dy : 0
-        const deltaMode = data.mode === 1 || data.mode === 2 ? data.mode : 0
-        const shiftKey = data.shift === true
-        const at = typeof data.epochAt === "number" && Number.isFinite(data.epochAt)
-          ? data.epochAt - performance.timeOrigin
-          : typeof data.at === "number" && Number.isFinite(data.at)
-            ? data.at
-            : performance.now()
-        forwardStripWheel(box.current, { dx, dy, deltaMode, shiftKey, ctrlKey: false, at })
-        return
-      }
       if (data?.chariox !== "visual-height" || typeof data.height !== "number" || !Number.isFinite(data.height)) return
       setHeight(Math.min(maxHeight, Math.max(minHeight, Math.ceil(data.height))))
     }

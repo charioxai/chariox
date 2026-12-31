@@ -9,11 +9,12 @@ import type { KernelId, RoomBrowserRegion } from "@chariox/terminal-domain"
 import { phoneMediaQuery } from "@chariox/terminal-os-model"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { bindBrowserCanvasWheel } from "../kernel-browser/canvas-wheel-input.js"
-import { InteractionBrowserRegion } from "./interaction-browser-region.js"
+import { canForwardBrowserCardWheel, hasDocumentHorizontalOverflow, InteractionBrowserRegion } from "./interaction-browser-region.js"
 import { PaneMentionContext } from "./pane-references.js"
 import { PaneStrip } from "./pane-strip.js"
 import { HtmlVisualFrame, visualDocument } from "./pane-visual-frame.js"
 import { useRoomStrip } from "./use-room-strip.js"
+import { forwardStripWheel } from "./use-strip-wheel.js"
 
 Object.assign(globalThis, {
   IS_REACT_ACT_ENVIRONMENT: true,
@@ -48,7 +49,7 @@ function makeWheel(
   return event
 }
 
-function swipeFrames(startAt: number, direction: -1 | 1, active: readonly number[] = [35, 55, 65, 55], tail = [36, 20, 10, 5, 2]): Array<{ readonly at: number; readonly dx: number; readonly dy: number }> {
+function swipeFrames(startAt: number, direction: -1 | 1, active: readonly number[] = [35, 55, 65, 55], tail = [34, 20, 10, 5, 3]): Array<{ readonly at: number; readonly dx: number; readonly dy: number }> {
   const out: Array<{ readonly at: number; readonly dx: number; readonly dy: number }> = []
   let at = startAt
   for (const mag of active) {
@@ -62,7 +63,7 @@ function swipeFrames(startAt: number, direction: -1 | 1, active: readonly number
   return out
 }
 
-async function mountStrip(t: TestContext, renderBody: (agentId: string) => ReactNode) {
+async function mountStrip(t: TestContext, renderBody: (agentId: string) => ReactNode, roomAgents: readonly string[] = agents) {
   defineProp(t, window, "matchMedia", { value: (query: string) => ({ matches: false && query === phoneMediaQuery, addEventListener() {}, removeEventListener() {} }) })
   defineProp(t, window, "ResizeObserver", {
     value: class {
@@ -88,16 +89,16 @@ async function mountStrip(t: TestContext, renderBody: (agentId: string) => React
   })
 
   const selectedLog: string[] = []
-  let currentSelected = agents[0]!
+  let currentSelected = roomAgents[0]!
   function Room() {
-    const [selected, setSelected] = useState(agents[0]!)
+    const [selected, setSelected] = useState(roomAgents[0]!)
     currentSelected = selected
     const strip = useRoomStrip({
       storage: null,
       principal: null,
       kernelId: "k",
       roomId: "r-wheel",
-      agents,
+      agents: roomAgents,
       ready: true,
       selected,
       select: id => {
@@ -109,7 +110,7 @@ async function mountStrip(t: TestContext, renderBody: (agentId: string) => React
       <div className="terminal-os">
         <PaneStrip
           strip={strip}
-          agents={agents}
+          agents={roomAgents}
           ready
           label="Agents"
           overviewAgents={new Map()}
@@ -135,9 +136,9 @@ async function mountStrip(t: TestContext, renderBody: (agentId: string) => React
 test("Row 3289: consecutive horizontal swipes and back-and-forth over text switch panes without waiting, while vertical scroll stays native", async t => {
   const room = await mountStrip(t, id => <div className="pane-text" data-text={id}>Conversation of {id}</div>)
 
-  // Three quick consecutive swipes right spaced 190ms apart (during run-out) -> agent-1 -> agent-2 -> agent-3 -> agent-4.
+  // Three quick consecutive swipes right spaced 220ms apart (during decaying run-out) -> agent-1 -> agent-2 -> agent-3 -> agent-4.
   const target1 = room.host.querySelector<HTMLElement>('[data-text="agent-1"]')!
-  for (const startAt of [0, 190, 380]) {
+  for (const startAt of [0, 220, 440]) {
     for (const frame of swipeFrames(startAt, 1)) {
       await act(async () => {
         target1.dispatchEvent(makeWheel(window, { deltaX: frame.dx, deltaY: frame.dy, at: frame.at }))
@@ -148,7 +149,7 @@ test("Row 3289: consecutive horizontal swipes and back-and-forth over text switc
   assert.deepEqual(room.selectedLog, ["agent-2", "agent-3", "agent-4"])
 
   // Immediate reverse swipe left -> agent-3.
-  for (const frame of swipeFrames(500, -1)) {
+  for (const frame of swipeFrames(580, -1)) {
     await act(async () => {
       target1.dispatchEvent(makeWheel(window, { deltaX: frame.dx, deltaY: frame.dy, at: frame.at }))
     })
@@ -158,7 +159,7 @@ test("Row 3289: consecutive horizontal swipes and back-and-forth over text switc
   // Ordinary vertical mouse wheel (deltaY = 120) must NOT preventDefault and must NOT switch panes.
   let prevented = false
   await act(async () => {
-    const ev = makeWheel(window, { deltaX: 0, deltaY: 120, at: 580 })
+    const ev = makeWheel(window, { deltaX: 0, deltaY: 120, at: 660 })
     target1.dispatchEvent(ev)
     prevented = ev.defaultPrevented
   })
@@ -166,7 +167,53 @@ test("Row 3289: consecutive horizontal swipes and back-and-forth over text switc
   assert.equal(room.selected(), "agent-3")
 })
 
-test("Row 3289: horizontal swipes over an embedded Browser card (crop + mirror2 iframe + video canvas) switch panes without losing vertical containment", async t => {
+test("Row 3289: Browser card forwarding guard enforces isTrusted, multi-pane Room, 2x horizontal dominance, and zero horizontal overflow", async t => {
+  const base = {
+    isTrusted: true,
+    dx: 60,
+    dy: 2,
+    shiftKey: false,
+    ctrlKey: false,
+    cropOverflowX: false,
+    docOverflowX: false,
+    stripPaneCount: 3,
+  } as const
+
+  assert.equal(canForwardBrowserCardWheel(base), true, "trusted clearly horizontal swipe in multi-pane Room with no horizontal overflow forwards")
+  assert.equal(canForwardBrowserCardWheel({ ...base, dx: 120, dy: 0, shiftKey: true }), true, "trusted Shift+wheel with no horizontal overflow forwards")
+  assert.equal(canForwardBrowserCardWheel({ ...base, isTrusted: false }), false, "untrusted synthetic wheel event must never steer the Room")
+  assert.equal(canForwardBrowserCardWheel({ ...base, stripPaneCount: 1 }), false, "1-pane Room must never swallow or forward")
+  assert.equal(canForwardBrowserCardWheel({ ...base, dx: 40, dy: 30 }), false, "diagonal scroll (|dy| < |dx| < 2|dy|) must stay with the Browser page")
+  assert.equal(canForwardBrowserCardWheel({ ...base, dx: 0, dy: 120 }), false, "vertical scroll must stay with the Browser page")
+  assert.equal(canForwardBrowserCardWheel({ ...base, cropOverflowX: true }), false, "horizontally overflowing card crop keeps horizontal swipes (including at edge)")
+  assert.equal(canForwardBrowserCardWheel({ ...base, docOverflowX: true }), false, "mirrored page or inner horizontal scroller keeps horizontal swipes (including at edge)")
+  assert.equal(canForwardBrowserCardWheel({ ...base, ctrlKey: true }), false, "pinch/ctrl+wheel stays untouched")
+
+  // hasDocumentHorizontalOverflow detects inner scrollable descendants across Shadow DOM boundaries.
+  const subDoc = document.implementation.createHTMLDocument("mirrored")
+  const origView = Object.getOwnPropertyDescriptor(subDoc, "defaultView")
+  Object.defineProperty(subDoc, "defaultView", { configurable: true, value: window })
+  t.after(() => {
+    if (origView) Object.defineProperty(subDoc, "defaultView", origView)
+    else Reflect.deleteProperty(subDoc, "defaultView")
+  })
+  const wideHost = subDoc.createElement("div")
+  wideHost.style.overflowX = "auto"
+  Object.defineProperty(wideHost, "scrollWidth", { configurable: true, get: () => 900 })
+  Object.defineProperty(wideHost, "clientWidth", { configurable: true, get: () => 300 })
+  const shadow = wideHost.attachShadow({ mode: "open" })
+  const leafInShadow = subDoc.createElement("span")
+  shadow.appendChild(leafInShadow)
+  subDoc.body.appendChild(wideHost)
+  assert.equal(hasDocumentHorizontalOverflow(subDoc, leafInShadow, document), true, "horizontal overflow on Shadow DOM host blocks Room takeover")
+  const narrowBox = subDoc.createElement("div")
+  Object.defineProperty(narrowBox, "scrollWidth", { configurable: true, get: () => 300 })
+  Object.defineProperty(narrowBox, "clientWidth", { configurable: true, get: () => 300 })
+  subDoc.body.appendChild(narrowBox)
+  assert.equal(hasDocumentHorizontalOverflow(subDoc, narrowBox, document), false, "non-overflowing mirrored subtree allows forwarding")
+
+  // Mounted InteractionBrowserRegion inside PaneStrip: untrusted synthetic wheel events never steer the Room,
+  // while forwardStripWheel (invoked on real trusted wheel events in Chrome) switches panes cleanly.
   const region: RoomBrowserRegion = {
     tab_id: "tab-1",
     generation: 1,
@@ -185,125 +232,43 @@ test("Row 3289: horizontal swipes over an embedded Browser card (crop + mirror2 
       ? <InteractionBrowserRegion region={region} browser={{ host: hostStub, kernelId: "k1" as KernelId, openFullTab: () => {} }} onOpenFullTab={() => {}} />
       : <div data-text={id}>{id}</div>,
   )
-
+  const regionEl = room.host.querySelector<HTMLElement>(".interaction-browser-region")!
   const crop = room.host.querySelector<HTMLElement>(".interaction-region-crop")!
-  assert.ok(crop, "InteractionBrowserRegion crop mounted")
-  // Crop fits horizontally (no horizontal scroll room), tall vertically.
   Object.defineProperty(crop, "scrollWidth", { configurable: true, get: () => 480 })
   Object.defineProperty(crop, "clientWidth", { configurable: true, get: () => 480 })
-  Object.defineProperty(crop, "scrollHeight", { configurable: true, get: () => 240 })
-  Object.defineProperty(crop, "clientHeight", { configurable: true, get: () => 240 })
 
-  // 1) Horizontal swipe directly over the Browser card crop switches panes (not swallowed by `contain`).
+  // Untrusted synthetic wheel event must NOT switch panes.
   for (const frame of swipeFrames(100, 1)) {
     await act(async () => {
       crop.dispatchEvent(makeWheel(window, { deltaX: frame.dx, deltaY: frame.dy, at: frame.at }))
     })
   }
-  assert.equal(room.selected(), "agent-2", "horizontal swipe over Browser card crop must switch pane")
+  assert.equal(room.selected(), "agent-1", "untrusted wheel events on Browser card must not steer the Room")
 
-  // 2) Vertical wheel at Browser card vertical limit stays contained (preventDefault=true, 0 switches).
-  let verticalPrevented = false
-  await act(async () => {
-    const ev = makeWheel(window, { deltaX: 0, deltaY: 120, at: 320 })
-    crop.dispatchEvent(ev)
-    verticalPrevented = ev.defaultPrevented
-  })
-  assert.equal(verticalPrevented, true, "vertical wheel at Browser card limit stays contained")
-  assert.equal(room.selected(), "agent-2")
-
-  // 3) Mirror2 iframe inside Browser card: horizontal swipe inside iframe bubbles out to PaneStrip.
-  const iframe = document.createElement("iframe")
-  await act(async () => {
-    crop.appendChild(iframe)
-    await new Promise(resolve => setTimeout(resolve, 10))
-  })
-  const iframeWin = iframe.contentWindow!
-  const iframeDoc = iframe.contentDocument!
-  iframeDoc.body.innerHTML = "<p id='p'>Hello</p>"
-  const p = iframeDoc.getElementById("p")!
-  Object.defineProperty(iframeDoc.documentElement, "scrollWidth", { configurable: true, get: () => 480 })
-  Object.defineProperty(iframeDoc.documentElement, "clientWidth", { configurable: true, get: () => 480 })
-  // Real iframe WheelEvent.timeStamp is relative to iframeWin.performance.timeOrigin.
-  const iframeOriginDelta = iframeWin.performance.timeOrigin - window.performance.timeOrigin
-  for (const frame of swipeFrames(600, 1)) {
+  // Forwarded horizontal swipe from regionRoot (after the previous blocked gesture ends) switches pane cleanly.
+  for (const frame of swipeFrames(700, 1)) {
     await act(async () => {
-      p.dispatchEvent(makeWheel(iframeWin, { deltaX: frame.dx, deltaY: frame.dy, at: frame.at - iframeOriginDelta }))
+      forwardStripWheel(regionEl, { dx: frame.dx, dy: frame.dy, deltaMode: 0, shiftKey: false, ctrlKey: false, at: frame.at })
     })
   }
-  assert.equal(room.selected(), "agent-3", "horizontal swipe over mirror2 iframe inside Browser card must switch pane")
+  assert.equal(room.selected(), "agent-2", "forwarded trusted horizontal swipe from Browser card switches pane")
 
-  // 4) Video canvas (`bindBrowserCanvasWheel`) inside Browser card inside `.room-strip`:
-  // trusted horizontal swipe does NOT preventDefault or send browser horizontal scroll (so it bubbles to PaneStrip);
-  // trusted vertical wheel STILL sends vertical scroll to Browser; standalone canvas outside `.room-strip` still sends horizontal scroll.
+  // Video canvas (`bindBrowserCanvasWheel`) stays as on main: keeps sending horizontal scroll to remote Browser
+  // because the client cannot know whether a video-streamed page can scroll sideways.
   const canvas = document.createElement("canvas")
   canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 480, height: 240, right: 480, bottom: 240, x: 0, y: 0, toJSON() {} })
   crop.appendChild(canvas)
-  const sent: Array<{ readonly kind: string; readonly delta_x?: number; readonly delta_y?: number }> = []
-  const canvasWheelHandlers: Array<(event: WheelEvent) => void> = []
+  const sent: Array<{ readonly delta_x?: number; readonly delta_y?: number }> = []
+  const handlers: Array<(event: WheelEvent) => void> = []
   const origAdd = canvas.addEventListener.bind(canvas)
   canvas.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
-    if (type === "wheel" && typeof listener === "function") canvasWheelHandlers.push(listener as (event: WheelEvent) => void)
+    if (type === "wheel" && typeof listener === "function") handlers.push(listener as (event: WheelEvent) => void)
     return origAdd(type, listener, options)
   }) as typeof canvas.addEventListener
-  const release = bindBrowserCanvasWheel(canvas, input => sent.push(input as { kind: string; delta_x?: number; delta_y?: number }), () => ({ width: 480, height: 240 }))
+  const release = bindBrowserCanvasWheel(canvas, input => sent.push(input as { delta_x?: number; delta_y?: number }), () => ({ width: 480, height: 240 }))
   t.after(release)
-  assert.equal(canvasWheelHandlers.length, 1, "bindBrowserCanvasWheel attached wheel listener")
-  const canvasWheelHandler = canvasWheelHandlers[0]!
-
-  let horizCanvasPrevented = false
-  canvasWheelHandler({
-    isTrusted: true,
-    ctrlKey: false,
-    shiftKey: false,
-    deltaX: 65,
-    deltaY: 1,
-    deltaMode: 0,
-    clientX: 100,
-    clientY: 100,
-    preventDefault() { horizCanvasPrevented = true },
-  } as unknown as WheelEvent)
-  assert.equal(horizCanvasPrevented, false, "embedded Browser card canvas must not preventDefault horizontal Room swipe")
-  assert.equal(sent.length, 0, "horizontal Room swipe over embedded Browser card canvas must not be sent as browser horizontal scroll")
-
-  let vertCanvasPrevented = false
-  canvasWheelHandler({
-    isTrusted: true,
-    ctrlKey: false,
-    shiftKey: false,
-    deltaX: 0,
-    deltaY: 120,
-    deltaMode: 0,
-    clientX: 100,
-    clientY: 100,
-    preventDefault() { vertCanvasPrevented = true },
-  } as unknown as WheelEvent)
-  assert.equal(vertCanvasPrevented, true, "vertical wheel over embedded Browser card canvas must still be handled by Browser")
-  assert.equal(sent.filter(s => (s.delta_y ?? 0) > 0).length, 1, "vertical wheel over embedded Browser card canvas must still scroll the Browser page")
-
-  for (const frame of swipeFrames(1000, 1)) {
-    await act(async () => {
-      canvas.dispatchEvent(makeWheel(window, { deltaX: frame.dx, deltaY: frame.dy, at: frame.at }))
-    })
-  }
-  assert.equal(room.selected(), "agent-4", "horizontal swipe bubbling from video canvas in Browser card must switch pane")
-
-  // Standalone Browser canvas outside `.room-strip` keeps horizontal browser scrolling unchanged.
-  const standaloneCanvas = document.createElement("canvas")
-  standaloneCanvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 480, height: 240, right: 480, bottom: 240, x: 0, y: 0, toJSON() {} })
-  document.body.appendChild(standaloneCanvas)
-  t.after(() => standaloneCanvas.remove())
-  const standaloneSent: Array<{ readonly delta_x?: number }> = []
-  const standaloneHandlers: Array<(event: WheelEvent) => void> = []
-  const origStandaloneAdd = standaloneCanvas.addEventListener.bind(standaloneCanvas)
-  standaloneCanvas.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
-    if (type === "wheel" && typeof listener === "function") standaloneHandlers.push(listener as (event: WheelEvent) => void)
-    return origStandaloneAdd(type, listener, options)
-  }) as typeof standaloneCanvas.addEventListener
-  const releaseStandalone = bindBrowserCanvasWheel(standaloneCanvas, input => standaloneSent.push(input as { delta_x?: number }), () => ({ width: 480, height: 240 }))
-  t.after(releaseStandalone)
-  assert.equal(standaloneHandlers.length, 1)
-  standaloneHandlers[0]!({
+  assert.equal(handlers.length, 1)
+  handlers[0]!({
     isTrusted: true,
     ctrlKey: false,
     shiftKey: false,
@@ -314,11 +279,11 @@ test("Row 3289: horizontal swipes over an embedded Browser card (crop + mirror2 
     clientY: 100,
     preventDefault() {},
   } as unknown as WheelEvent)
-  assert.equal(standaloneSent.filter(s => (s.delta_x ?? 0) > 0).length, 1, "standalone Browser canvas outside Room strip still sends horizontal scroll")
+  assert.equal(sent.filter(s => (s.delta_x ?? 0) > 0).length, 1, "video Browser canvas keeps horizontal scroll unchanged as on main")
 })
 
-test("Row 3289: horizontal swipes over an App picture / HTML visual iframe switch panes cleanly", async t => {
-  const readVisual = async () => ({ html: "<html><body><div style='width:400px;height:200px'>Chart</div></body></html>" })
+test("Row 3289: untrusted HTML visual / App picture cannot steer the Room via postMessage", async t => {
+  const readVisual = async () => ({ html: "<html><body><div>Chart</div></body></html>" })
   const room = await mountStrip(t, id =>
     id === "agent-1"
       ? (
@@ -332,48 +297,19 @@ test("Row 3289: horizontal swipes over an App picture / HTML visual iframe switc
   const iframe = room.host.querySelector<HTMLIFrameElement>("iframe[title='App picture']")!
   assert.ok(iframe, "HtmlVisualFrame iframe mounted")
 
-  // visualDocument must include wheel forwarding so opaque-origin visuals can pass horizontal swipes to PaneStrip.
+  // visualDocument stays clean (no visual-wheel bridge that untrusted scripts could spoof).
   const docHtml = visualDocument("<html><body><div>Chart</div></body></html>", { appearance: "light", variables: {} })
-  assert.match(docHtml, /visual-wheel/, "visualDocument script must forward unhandled horizontal wheel events")
+  assert.doesNotMatch(docHtml, /visual-wheel/)
 
-  // Simulate three quick consecutive horizontal swipes posted from the sandboxed visual iframe.
-  for (const startAt of [0, 190, 380]) {
-    for (const frame of swipeFrames(startAt, 1)) {
-      await act(async () => {
-        window.dispatchEvent(new window.MessageEvent("message", {
-          source: iframe.contentWindow,
-          data: {
-            chariox: "visual-wheel",
-            dx: frame.dx,
-            dy: frame.dy,
-            mode: 0,
-            shift: false,
-            epochAt: performance.timeOrigin + frame.at,
-          },
-        }))
-      })
-    }
-  }
-  assert.equal(room.selected(), "agent-4", "3 quick swipes over HtmlVisualFrame must switch 3 panes")
-  assert.deepEqual(room.selectedLog, ["agent-2", "agent-3", "agent-4"])
-
-  // Reverse swipe back over HtmlVisualFrame -> agent-3.
-  for (const frame of swipeFrames(500, -1)) {
-    await act(async () => {
-      window.dispatchEvent(new window.MessageEvent("message", {
-        source: iframe.contentWindow,
-        data: {
-          chariox: "visual-wheel",
-          dx: frame.dx,
-          dy: frame.dy,
-          mode: 0,
-          shift: false,
-          epochAt: performance.timeOrigin + frame.at,
-        },
-      }))
-    })
-  }
-  assert.equal(room.selected(), "agent-3", "reverse swipe over HtmlVisualFrame must switch back")
+  // Forged postMessage from inside the sandboxed visual iframe must do nothing.
+  await act(async () => {
+    window.dispatchEvent(new window.MessageEvent("message", {
+      source: iframe.contentWindow,
+      data: { chariox: "visual-wheel", dx: 200, dy: 0, mode: 2, shift: true, epochAt: performance.timeOrigin + 100 },
+    }))
+  })
+  assert.equal(room.selected(), "agent-1", "forged postMessage from visual iframe must never move the Room")
+  assert.deepEqual(room.selectedLog, [])
 })
 
 test("Row 3289: wide code block still blocks horizontal pane switching (Row 1258 preserved)", async t => {
