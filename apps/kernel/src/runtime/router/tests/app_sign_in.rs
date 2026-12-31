@@ -1677,73 +1677,168 @@ async fn row_3134_resave_keeps_binding_label_guard_hostless_refusal_and_calendar
         "save after refused calendar must return the kept bindingId"
     );
 
-    // Point 3: a Vault entry WITHOUT an allowed_hosts list must NOT go to any server.
+    // Point 3: existing already-bound accounts on a hostless Vault entry keep reading mail and
+    // refreshing tokens as on main; picking a hostless entry (person or agent, Vault unlocked)
+    // adds the mail server hosts to the entry in one go, after which it only goes to those hosts.
     let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
-    let hostless_id = "hostless-mail-entry";
     let secret_svc = state.home_runtime_secret_service().unwrap();
-    secret_svc
-        .upsert_vault_backed_credential_with_secret(
-            &registry,
-            UserCredentialConfig {
-                id: hostless_id.into(),
-                description: Some("Hostless Secret".into()),
-                source: UserCredentialSourceConfig::Vault {
-                    key: hostless_id.into(),
+    let make_hostless = |id: &str, desc: &str, secret: &str| {
+        secret_svc
+            .upsert_vault_backed_credential_with_secret(
+                &registry,
+                UserCredentialConfig {
+                    id: id.into(),
+                    description: Some(desc.into()),
+                    source: UserCredentialSourceConfig::Vault { key: id.into() },
+                    allowed_hosts: vec![],
+                    allowed_uses: vec![UserCredentialUse::Connector],
+                    injection: UserCredentialInjectionConfig::Header {
+                        name: "authorization".into(),
+                        value: "Bearer ${secret}".into(),
+                    },
+                    metadata: None,
                 },
-                allowed_hosts: vec![],
-                allowed_uses: vec![UserCredentialUse::Connector],
-                injection: UserCredentialInjectionConfig::Header {
-                    name: "authorization".into(),
-                    value: "Bearer ${secret}".into(),
-                },
-                metadata: None,
-            },
-            "hostless-secret-value",
-            true,
-        )
-        .unwrap();
-
-    let hostless_manual = state
-        .mail_manual_account(
-            OWNER.into(),
-            mail_id.clone(),
-            json!({
-                "account": "hostless-acct",
-                "credential": hostless_id,
-                "endpoints": endpoints,
-            }),
-        )
-        .await
-        .expect_err("hostless Vault entry must be refused by mail_manual_account");
-    assert_eq!(hostless_manual.code, "ACCOUNT_UNAVAILABLE");
-    assert!(
-        hostless_manual.message.contains("Vault"),
-        "refusal must tell the person what to do next: {}",
-        hostless_manual.message
+                secret,
+                true,
+            )
+            .unwrap();
+    };
+    let existing_hostless_id = "hostless-existing-mail";
+    make_hostless(
+        existing_hostless_id,
+        "Existing Hostless Mail",
+        "existing-hostless-pw",
     );
+    let refreshed_svc = state.home_runtime_secret_service().unwrap();
+    let (_, read_secret) = refreshed_svc
+        .app_tcp_account_secret(existing_hostless_id, "imap.example.test", 993)
+        .expect("already-bound hostless Vault entry must still read mail as on main");
+    assert_eq!(read_secret.as_str(), "existing-hostless-pw");
+    refreshed_svc
+        .update_app_tcp_account_secret(
+            existing_hostless_id,
+            "imap.example.test",
+            993,
+            "existing-hostless-pw-2",
+        )
+        .expect("already-bound hostless Vault entry must still update token as on main");
 
+    // Person picks a hostless entry in Mail: appears in Vault list, binds in one go with Vault
+    // open, gets the mail server hosts added, and thereafter is refused for any other host.
+    let person_hostless_id = "hostless-person-mail";
+    make_hostless(
+        person_hostless_id,
+        "Person Hostless Mail",
+        "person-hostless-pw",
+    );
     let listed_entries = state
         .mail_list_vault_entries(OWNER.into(), mail_id.clone())
         .await
         .unwrap();
     assert!(
-        !listed_entries.to_string().contains(hostless_id),
-        "hostless Vault entry must not be offered in Mail's Vault entry list: {listed_entries}"
+        listed_entries.to_string().contains(person_hostless_id),
+        "hostless Vault entry must appear in Mail's Vault picker: {listed_entries}"
     );
-
-    let hostless_save = state
+    let person_pick = state
         .mail_save_app_password(
             OWNER.into(),
             mail_id.clone(),
             json!({
-                "account": "hostless-acct",
-                "vaultCredentialId": hostless_id,
+                "account": "hostless-person",
+                "vaultCredentialId": person_hostless_id,
+                "expectedBindingId": "",
                 "endpoints": endpoints,
             }),
         )
         .await
-        .expect_err("hostless Vault entry must be refused by mail_save_app_password");
-    assert_eq!(hostless_save.code, "ACCOUNT_UNAVAILABLE");
+        .expect("person picking a hostless Vault entry must succeed in one go");
+    assert_eq!(person_pick["vaultCredentialId"], person_hostless_id);
+    let person_entry = registry
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.id == person_hostless_id)
+        .unwrap();
+    assert_eq!(
+        person_entry.allowed_hosts,
+        vec![
+            "imap.example.test".to_string(),
+            "smtp.example.test".to_string()
+        ],
+        "picking a hostless entry must bind it to the mail hosts"
+    );
+    let post_person_svc = state.home_runtime_secret_service().unwrap();
+    assert!(
+        post_person_svc
+            .app_tcp_account_secret(person_hostless_id, "imap.example.test", 993)
+            .is_ok(),
+        "bound entry must work for its mail host"
+    );
+    assert!(
+        post_person_svc
+            .app_tcp_account_secret(person_hostless_id, "other.example.net", 993)
+            .is_err(),
+        "entry bound through Mail must refuse any other host"
+    );
+
+    // Agent picks a hostless entry via mail_manual_account: binds in one go with Vault open,
+    // adds the mail server hosts to the entry, and thereafter refuses any other host.
+    let agent_hostless_id = "hostless-agent-mail";
+    make_hostless(
+        agent_hostless_id,
+        "Agent Hostless Mail",
+        "agent-hostless-pw",
+    );
+    let agent_pick = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "hostless-agent",
+                "credential": agent_hostless_id,
+                "expectedBindingId": "",
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("agent picking a hostless Vault entry must succeed in one go");
+    assert!(agent_pick["bindingId"].as_str().unwrap().starts_with("vb-"));
+    assert_eq!(
+        machine
+            .store
+            .app_account(OWNER, &mail_id, "hostless-agent")
+            .unwrap()
+            .unwrap()
+            .vault_credential_id,
+        agent_hostless_id
+    );
+    let agent_entry = registry
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.id == agent_hostless_id)
+        .unwrap();
+    assert_eq!(
+        agent_entry.allowed_hosts,
+        vec![
+            "imap.example.test".to_string(),
+            "smtp.example.test".to_string()
+        ],
+        "agent picking a hostless entry must bind it to the mail hosts"
+    );
+    let post_agent_svc = state.home_runtime_secret_service().unwrap();
+    assert!(
+        post_agent_svc
+            .app_tcp_account_secret(agent_hostless_id, "smtp.example.test", 465)
+            .is_ok(),
+        "agent-bound entry must work for its mail host"
+    );
+    assert!(
+        post_agent_svc
+            .app_tcp_account_secret(agent_hostless_id, "other.example.net", 993)
+            .is_err(),
+        "agent-bound entry must refuse any other host"
+    );
 
     // Point 2: kernel refuses a new mailbox attempting to overwrite an existing label's binding
     // BEFORE writing any Vault entry or modifying the binding row.
