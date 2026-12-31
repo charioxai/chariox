@@ -105,34 +105,8 @@ impl CommandRouter {
         // Membership/agent visibility may change while the two reads run.
         // Never return history outside the final caller-scoped state, and name
         // any member agents not included in this attach reply via `remaining_agent_ids`.
-        if let (
-            LocalDaemonResponse::SessionState { session, .. },
-            LocalDaemonResponse::SessionHistoryOutline {
-                agents,
-                remaining_agent_ids,
-                ..
-            },
-        ) = (&state, &mut history)
-        {
-            let member_ids: std::collections::BTreeSet<&str> =
-                session.agents().iter().map(|agent| agent.id()).collect();
-            agents.retain(|outline| member_ids.contains(outline.agent_id.as_str()));
-            let brought: std::collections::BTreeSet<String> = agents
-                .iter()
-                .map(|outline| outline.agent_id.clone())
-                .collect();
-            remaining_agent_ids
-                .retain(|id| member_ids.contains(id.as_str()) && !brought.contains(id));
-            let mut seen: std::collections::BTreeSet<String> =
-                remaining_agent_ids.iter().cloned().collect();
-            for id in outside_group_ids {
-                if member_ids.contains(id.as_str())
-                    && !brought.contains(&id)
-                    && seen.insert(id.clone())
-                {
-                    remaining_agent_ids.push(id);
-                }
-            }
+        if let LocalDaemonResponse::SessionState { session, .. } = &state {
+            reconcile_attach_history_membership(session, outside_group_ids, &mut history);
         }
         // Fit the combined `SessionViewAttached` payload (attachment + state + history)
         // under the relay reply ceiling without raising the ceiling or dropping the
@@ -213,7 +187,43 @@ impl CommandRouter {
     }
 }
 
-fn initial_view_agent_ids(
+pub(crate) fn reconcile_attach_history_membership(
+    session: &crate::session::RuntimeSession,
+    outside_group_ids: Vec<String>,
+    history: &mut LocalDaemonResponse,
+) {
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents,
+        remaining_agent_ids,
+        ..
+    } = history
+    else {
+        return;
+    };
+    let member_ids: std::collections::BTreeSet<&str> =
+        session.agents().iter().map(|agent| agent.id()).collect();
+    agents.retain(|outline| member_ids.contains(outline.agent_id.as_str()));
+    let brought: std::collections::BTreeSet<String> = agents
+        .iter()
+        .map(|outline| outline.agent_id.clone())
+        .collect();
+    remaining_agent_ids.retain(|id| member_ids.contains(id.as_str()) && !brought.contains(id));
+    let mut seen: std::collections::BTreeSet<String> =
+        remaining_agent_ids.iter().cloned().collect();
+    for id in outside_group_ids {
+        if member_ids.contains(id.as_str()) && !brought.contains(&id) && seen.insert(id.clone()) {
+            remaining_agent_ids.push(id);
+        }
+    }
+    for agent in session.agents() {
+        let id = agent.id();
+        if !brought.contains(id) && seen.insert(id.to_string()) {
+            remaining_agent_ids.push(id.to_string());
+        }
+    }
+}
+
+pub(crate) fn initial_view_agent_ids(
     session: &crate::session::RuntimeSession,
     preferred: Option<&str>,
 ) -> (Vec<String>, Vec<String>) {

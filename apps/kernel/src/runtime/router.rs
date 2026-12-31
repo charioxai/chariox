@@ -43,7 +43,7 @@ mod managed_context_bridge;
 mod pane_feed;
 mod person_contacts;
 pub(crate) mod person_doc;
-mod session_view;
+pub(crate) mod session_view;
 pub(crate) use managed_context_bridge::{
     RelayManagedContextArmRequest, RelayManagedContextChunkRequest,
 };

@@ -791,3 +791,211 @@ fn row3127_attach_session_view_never_drops_preferred_and_lists_spilled_idle_agen
     }
     assert_eq!(recovered.len(), 4);
 }
+
+#[test]
+fn row3127_attach_reconcile_includes_agent_started_between_selected_and_final_state() {
+    use crate::history::{HistoryEvent, HistoryEventTurnContext, SessionHistoryEntry};
+    use crate::runtime::router::session_view::{
+        initial_view_agent_ids, reconcile_attach_history_membership,
+    };
+    use crate::terminal::TerminalOutputKind;
+
+    let harness = LocalRouterTestHarness::new();
+    let request = harness.fixture_session_request("row3127-late-started-agent");
+    let LocalDaemonResponse::SessionCreated { session, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateSession(request))
+        .expect("create session")
+    else {
+        panic!("expected SessionCreated");
+    };
+    // Start 7 agents so `outside_group_ids` is non-empty when `selected` is captured.
+    for index in 1..7 {
+        harness
+            .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+                instructions: None,
+                initial_task: None,
+                peer_spawn: None,
+                max_context_tokens: None,
+                no_subscribe: false,
+                session_id: session.id().into(),
+                account_profile: None,
+                alias: Some(format!("initial-{index}")),
+                provider: Some("slow-structured".into()),
+                model: Some("default".into()),
+                effort: None,
+                service_tier: None,
+                execution_mode: None,
+                permission_level: None,
+                worktree_id: None,
+                kernel_ref: None,
+                slice_ref: None,
+                worktree_placement: None,
+                metaagent: false,
+            }))
+            .expect("spawn initial agent");
+    }
+
+    // 1. Capture `selected` and compute `(agent_ids, outside_group_ids)` before the new agent starts.
+    let LocalDaemonResponse::SessionState {
+        session: selected, ..
+    } = harness
+        .dispatch(LocalDaemonRequest::GetSessionState(
+            GetSessionStateRequest {
+                session_id: session.id().into(),
+            },
+        ))
+        .expect("read selected state")
+    else {
+        panic!("expected SessionState");
+    };
+    let (agent_ids, outside_group_ids) =
+        initial_view_agent_ids(&selected, Some(selected.agents()[0].id()));
+    assert_eq!(agent_ids.len(), 6);
+    assert_eq!(outside_group_ids.len(), 1);
+
+    // 2. An agent starts between `selected` and the final `GetSessionState`, with its first history.
+    let LocalDaemonResponse::AgentSpawned {
+        agent: late_agent, ..
+    } = harness
+        .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
+            initial_task: None,
+            peer_spawn: None,
+            max_context_tokens: None,
+            no_subscribe: false,
+            session_id: session.id().into(),
+            account_profile: None,
+            alias: Some("late-started".into()),
+            provider: Some("slow-structured".into()),
+            model: Some("default".into()),
+            effort: None,
+            service_tier: None,
+            execution_mode: None,
+            permission_level: None,
+            worktree_id: None,
+            kernel_ref: None,
+            slice_ref: None,
+            worktree_placement: None,
+            metaagent: false,
+        }))
+        .expect("spawn late agent")
+    else {
+        panic!("expected AgentSpawned");
+    };
+    let late_id = late_agent.id().to_string();
+    let store = harness.with_app(|app| app.operational_history_store());
+    let turn_id = format!("{late_id}-turn-0");
+    let context = HistoryEventTurnContext {
+        session_id: Some(session.id().to_string()),
+        agent_id: Some(late_id.clone()),
+        turn_id: Some(turn_id.clone()),
+        prompt_id: Some(turn_id),
+        provider_run_id: Some("late-run".to_string()),
+        ..Default::default()
+    };
+    store
+        .append_many(&[
+            HistoryEvent::transcript(
+                10,
+                &SessionHistoryEntry::user_prompt(
+                    session.id(),
+                    "attachment-1",
+                    &late_id,
+                    "first prompt for late-started agent",
+                ),
+                context.clone(),
+            ),
+            HistoryEvent::transcript(
+                11,
+                &SessionHistoryEntry::provider_output(
+                    session.id(),
+                    "late-run",
+                    Some(&late_id),
+                    TerminalOutputKind::ProviderOutput,
+                    Some("ans-0".to_string()),
+                    "late agent first reply",
+                ),
+                context,
+            ),
+        ])
+        .expect("append late agent history");
+
+    // 3. Final `GetSessionState` includes the late-started agent.
+    let LocalDaemonResponse::SessionState {
+        session: final_session,
+        ..
+    } = harness
+        .dispatch(LocalDaemonRequest::GetSessionState(
+            GetSessionStateRequest {
+                session_id: session.id().into(),
+            },
+        ))
+        .expect("read final state")
+    else {
+        panic!("expected final SessionState");
+    };
+    assert_eq!(final_session.agents().len(), 8);
+
+    // 4. `GetSessionHistoryOutline` ran only for `agent_ids` from `selected`.
+    let mut history = harness
+        .dispatch(LocalDaemonRequest::GetSessionHistoryOutline(
+            crate::local::GetSessionHistoryOutlineRequest {
+                session_id: session.id().into(),
+                agent_ids: Some(agent_ids),
+                latest_prompt_count: Some(2),
+                cursor: None,
+                after_sequence: Some(Default::default()),
+                include_prefetched_content: false,
+            },
+        ))
+        .expect("read outline");
+
+    // 5. Reconcile against the final session state.
+    reconcile_attach_history_membership(&final_session, outside_group_ids.clone(), &mut history);
+
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents,
+        remaining_agent_ids,
+        ..
+    } = history
+    else {
+        panic!("expected SessionHistoryOutline");
+    };
+    assert!(
+        !agents.iter().any(|agent| agent.agent_id == late_id),
+        "late-started agent was not in brought"
+    );
+    assert_eq!(
+        remaining_agent_ids,
+        vec![outside_group_ids[0].clone(), late_id.clone()],
+        "every final session member not brought (including late-started agent) must be in remaining_agent_ids"
+    );
+
+    // 6. Follow-up outline for `remaining_agent_ids` fetches the late-started agent's first history.
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents: fetched, ..
+    } = harness
+        .dispatch(LocalDaemonRequest::GetSessionHistoryOutline(
+            crate::local::GetSessionHistoryOutlineRequest {
+                session_id: session.id().into(),
+                agent_ids: Some(remaining_agent_ids),
+                latest_prompt_count: Some(2),
+                cursor: None,
+                after_sequence: None,
+                include_prefetched_content: false,
+            },
+        ))
+        .expect("fetch remaining")
+    else {
+        panic!("expected follow-up outline");
+    };
+    let late_outline = fetched
+        .iter()
+        .find(|agent| agent.agent_id == late_id)
+        .expect("late-started agent fetched");
+    assert_eq!(late_outline.turns.len(), 1);
+    assert_eq!(
+        late_outline.turns[0].user_prompt.entry.text,
+        "first prompt for late-started agent"
+    );
+}
