@@ -54,8 +54,14 @@ export function usePaneSelection(area: RefObject<HTMLElement | null>, agentId: s
   }, [request, area, agentId])
   return {
     active: request !== 0,
-    selectAll() {
-      completePane(area.current)
+    selectAll(hasLongAnswers: boolean) {
+      const pane = area.current
+      if (!pane) return
+      completePane(pane)
+      if (!hasLongAnswers) {
+        pane.ownerDocument.getSelection()?.selectAllChildren(pane)
+        return
+      }
       select(previous => previous + 1)
     },
   }
