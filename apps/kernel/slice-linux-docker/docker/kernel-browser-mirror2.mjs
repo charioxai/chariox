@@ -2128,9 +2128,11 @@ export class Mirror2 {
       // its positive native-font requirements still fence the paint handover.
       // Legacy viewers retain first-packet fonts; other resource bytes follow resourcesRide.
       const fontsAt = timestamp();
-      if (!reset && !this.inputBurst(stream)) await this.refreshFonts(stream, world);
+      const scrollingNow = !reset && this.scrolling(stream);
+      if (!reset && !this.inputBurst(stream) && !scrollingNow) await this.refreshFonts(stream, world);
       prunedOnly = !reset && this.prunedSheetsOnly(stream, source);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.resourcesReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.resourcesReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      const fastResourcesOnly = scrollingNow && !this.empty(stream, source);
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.resourcesReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly, { fastOnly: fastResourcesOnly }) : this.resourcesReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded, false, { fastOnly: fastResourcesOnly }) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
@@ -2790,6 +2792,10 @@ export class Mirror2 {
     if (typeof this.regions?.hasPresentedDisplay === 'function') return this.regions.hasPresentedDisplay(stream, id);
     return Boolean(this.regions?.hasActiveDisplay?.(stream, id));
   }
+  scrolling(stream) {
+    const now = Date.now();
+    return stream.scrollToInFlight > 0 || now - (stream.scrollInputAt ?? 0) < SETTLE_MS || now - (stream.movedAt ?? 0) < SETTLE_MS;
+  }
   scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SETTLE_MS; }
   scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
   tilesDue(stream) { return this.scrollTilesDue(stream) || (this.hasUnbackedTiles(stream) || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream); }
@@ -2833,7 +2839,7 @@ export class Mirror2 {
   // A URL a stylesheet merely mentions waits until the page loads it.
   // MP-08/MP-10: the drain just taken reports the main document's count; a separate evaluate would wait for a
   // busy page's next task before the long poll re-arms.
-  async materialize(main, stream, kind, drained, shownOnly = false) {
+  async materialize(main, stream, kind, drained, shownOnly = false, { fastOnly = false } = {}) {
     const worlds = new Map([[0, main], ...[...stream.frameSlots].map(([slot, entry]) => [slot, entry.child])]);
     let counts = this.host.browser?.responseBodies?.settled ?? 0;
     for (const [slot, world] of worlds) counts += !slot && Number.isSafeInteger(drained) ? drained : await this.evaluate(world, `${world.ref}.loadedCount()`).catch(() => 0);
@@ -2848,7 +2854,15 @@ export class Mirror2 {
     const settled = this.host.browser?.responseBodies?.settled ?? 0;
     const now = Date.now();
     const isProvisionalDue = entry => entry.provisional === true && entry.provisionalSettled !== settled;
-    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && (entry.triedAt !== counts || (entry.pendingUntil > 0 && now >= entry.pendingUntil)) || isProvisionalDue(entry);
+    const waitingReady = entry => {
+      if (!fastOnly) return entry.triedAt !== counts || (entry.pendingUntil > 0 && now >= entry.pendingUntil);
+      const url = entry.url;
+      if (typeof url !== 'string' || !url) return false;
+      if (url.startsWith('data:')) return true;
+      const world = worlds.get(entry.slot ?? 0);
+      return Boolean(world && this.hasResponseBody(world, url));
+    };
+    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && waitingReady(entry) || isProvisionalDue(entry);
     if (!kind || kind === 'font') {
       for (const [slot, world] of worlds) {
         const fontKeys = new Set();
@@ -2888,6 +2902,12 @@ export class Mirror2 {
       };
       return [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && matchPass(entry) && isDue(entry));
     };
+    const pages = new Map();
+    const pageFor = slot => {
+      let page = pages.get(slot);
+      if (!page) { page = this.pageSources(worlds.get(slot), slot); pages.set(slot, page); }
+      return page;
+    };
     // Ahead of pruned CSS only what the screen shows goes: fonts in use and visible images, never jumbo or unused fonts.
     for (const pass of shownOnly ? passes.slice(0, 2) : passes) {
       let steps = [...worlds.keys()].map(slot => ({ slot, viewportOnly: false }));
@@ -2902,7 +2922,7 @@ export class Mirror2 {
         const remaining = room();
         if (remaining <= 0) return out;
         const due = dueFor(slot, pass);
-        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font' }));
+        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font', page: pageFor(slot) }));
       }
     }
     return out;
@@ -2929,6 +2949,12 @@ export class Mirror2 {
     world.sheetReads = new Map();
     for (const url of this.host.browser?.responseBodies?.stylesheets?.(world) ?? []) world.sheetReads.set(url, this.resourceBody(world, url, 16 * 1024 * 1024).catch(() => null));
   }
+  hasResponseBody(world, url) {
+    const rb = this.host.browser?.responseBodies;
+    if (typeof rb?.has !== 'function') return false;
+    const unhashedUrl = url.includes('#') ? url.slice(0, url.indexOf('#')) : url;
+    return rb.has(world, url) || (unhashedUrl !== url && rb.has(world, unhashedUrl));
+  }
   async resourceBody(world, url, maxBytes = RESOURCE_BYTES) {
     return this.host.browser?.responseBodies?.read(world, url, maxBytes) ?? null;
   }
@@ -2942,7 +2968,7 @@ export class Mirror2 {
     if (typeof rb?.hasInFlight === 'function') return rb.hasInFlight(world, url);
     return rb?.isPending?.(world, url) === true;
   }
-  async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false } = {}) {
+  async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false, page: sharedPage = null } = {}) {
     // Top-document element images: near the view first; the rest wait.
     // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
     const fontRank = entry => entry.kind !== 'font' ? 0 : entry.jumbo ? -1 : 1;
@@ -2969,7 +2995,7 @@ export class Mirror2 {
       moving = Date.now() - stream.movedAt < SETTLE_MS;
     }
     if (!due.length) { if (stamp) stream[stampKey] = stamp; return []; }
-    const page = this.pageSources(world, slot);
+    const page = sharedPage ?? this.pageSources(world, slot);
     let characters = null;
     const textCodePoints = () => characters ??= this.evaluate(world, `${world.ref}.textCodePoints()`);
     const out = [], deferredJumbo = []; let bytes = 0, stale = false;
