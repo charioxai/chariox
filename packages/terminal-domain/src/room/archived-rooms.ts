@@ -45,6 +45,24 @@ export async function listArchivedRooms(navigator: Pick<Navigator, "requestKerne
   }
 }
 
+/** Reads living (non-Ended) Room IDs on `kernelId` via `ListSessions`, or `null` if the kernel cannot be reached. */
+export async function listLiveRoomIds(navigator: Pick<Navigator, "requestKernel">, kernelId: Parameters<Navigator["requestKernel"]>[0]): Promise<ReadonlySet<string> | null> {
+  try {
+    const reply = await navigator.requestKernel(kernelId, { ListSessions: null })
+    if (!isRecord(reply) || !isRecord(reply.SessionsListed) || !Array.isArray(reply.SessionsListed.sessions)) return null
+    const ids = new Set<string>()
+    for (const session of reply.SessionsListed.sessions) {
+      if (!isRecord(session)) continue
+      const id = text(session.id)
+      const status = text(session.status)
+      if (id && (!status || status.toLowerCase() !== "ended")) ids.add(id)
+    }
+    return ids
+  } catch {
+    return null
+  }
+}
+
 /** Brings an archived Room back with its agents; the kernel then lists it in the Room list and drops it from `archived_rooms`. */
 export async function restoreArchivedRoom(navigator: Pick<Navigator, "requestKernel">, kernelId: Parameters<Navigator["requestKernel"]>[0], roomId: string): Promise<KernelChangeResult> {
   try {

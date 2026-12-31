@@ -51,8 +51,8 @@ test("A Room archived while the section is open joins the list when the kernel p
   await shell.click("[data-archived-room='room-bash'] button")
   await settle()
   assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Old spike", "Bug bash", "Release notes"], "a refused Room comes back")
-  assert.match(shell.doc.body.textContent ?? "", /Couldn’t restore Bug bash; it stays archived\./)
-  assert.doesNotMatch(shell.doc.body.textContent ?? "", /The Room's Project is archived/, "raw refusal text is not echoed")
+  assert.match(shell.doc.body.textContent ?? "", /Couldn’t restore Bug bash; it stays archived\. Project Main is archived; restore Main to bring its Rooms back\./)
+  assert.doesNotMatch(shell.doc.body.textContent ?? "", /`p1`|room-bash/, "raw IDs are never echoed")
 })
 
 test("See archive is the expanded panel's last line: it opens Settings at Archived Rooms and closes an unpinned panel; compact has none", async t => {
@@ -153,13 +153,14 @@ test("warm-cache slice 1 (Archived Rooms): warm reopen paints frame 1, holds reo
   await settle()
   assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Old spike", "Bug bash", "Release notes"], "queued update applies smoothly after pointer lifts")
 
-  // 3. Condition 2: Restore on an already-restored/missing room re-reads archived state and drops it quietly without an error notice!
+  // 3. Condition 2: Restore on an already-restored room confirms it is among living Rooms and drops it quietly without an error notice!
   shell.kernel.archivedRooms = shell.kernel.archivedRooms.filter(room => room.id !== "room-old")
+  shell.kernel.listedSessions = [{ id: "room-old", status: "Parked" }]
   shell.kernel.restoreRefusal = "session `room-old` cannot perform `session.restore` while parked"
   await shell.click("[data-archived-room='room-old'] button")
   await settle()
-  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Bug bash", "Release notes"], "already-gone room removed cleanly")
-  assert.doesNotMatch(shell.doc.body.textContent ?? "", /Couldn’t restore Old spike/, "no error notice in the person's face for an already-gone room")
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Bug bash", "Release notes"], "already-restored room removed cleanly")
+  assert.doesNotMatch(shell.doc.body.textContent ?? "", /Couldn’t restore Old spike/, "no error notice when the Room is already among living Rooms")
   shell.kernel.restoreRefusal = null
 
   // 4. Condition 4: offline keeps known list readable with explicit stale indicator!
@@ -173,42 +174,67 @@ test("warm-cache slice 1 (Archived Rooms): warm reopen paints frame 1, holds reo
   assert.deepEqual(rows(shell), [], "sign-out/purge clears cached archived Rooms synchronously")
 })
 
-test("Archived Rooms Restore decides by re-reading archived state, not error text (already restored, deleted elsewhere, and real refusal)", async t => {
+test("Archived Rooms Restore explains the reason in plain words and never drops a Room silently (already restored, Project archived meanwhile, deleted elsewhere, machine away)", async t => {
   const shell = await openArchive(t)
   await act(async () => {
     shell.kernel.archivedRooms = [
       ...shell.kernel.archivedRooms,
       { id: "room-still", alias: "Locked room", project_id: "p1", archived_at_ms: Date.now() },
+      { id: "room-other", alias: "Other room", project_id: null, archived_at_ms: Date.now() },
     ]
     await shell.kernel.pushResources()
   })
   await settle()
-  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Old spike", "Bug bash", "Locked room"])
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Old spike", "Bug bash", "Locked room", "Other room"])
 
-  // 1. Already restored in another window: kernel rejects RestoreSession with real SessionOperationNotAllowed
-  //    and room-old is no longer in ListArchivedSessions (without a feed push reaching this tab first).
+  // 1. Already restored in another window: absent from archived list AND present among living Rooms -> drops quietly.
   shell.kernel.archivedRooms = shell.kernel.archivedRooms.filter(room => room.id !== "room-old")
+  shell.kernel.listedSessions = [{ id: "room-old", status: "Parked" }]
   shell.kernel.restoreRefusal = "session `room-old` cannot perform `session.restore` while parked"
   await shell.click("[data-archived-room='room-old'] button")
   await settle()
-  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Bug bash", "Locked room"], "already-restored room leaves the list cleanly")
-  assert.doesNotMatch(shell.doc.body.textContent ?? "", /Couldn’t restore Old spike|cannot perform `session\.restore`/, "no error banner when the Room is already restored elsewhere")
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Bug bash", "Locked room", "Other room"], "already-restored room leaves the list cleanly")
+  assert.doesNotMatch(shell.doc.body.textContent ?? "", /Couldn’t restore Old spike|cannot perform `session\.restore`/, "no error banner when the Room is genuinely among living Rooms")
 
-  // 2. Deleted elsewhere: kernel rejects RestoreSession and room-bash is no longer in ListArchivedSessions.
+  // 2. Deleted elsewhere: absent from archived list AND absent from living Rooms -> drops row and says it no longer exists.
   shell.kernel.archivedRooms = shell.kernel.archivedRooms.filter(room => room.id !== "room-bash")
   shell.kernel.restoreRefusal = "session `room-bash` was not found"
   await shell.click("[data-archived-room='room-bash'] button")
   await settle()
-  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Locked room"], "deleted-elsewhere room leaves the list cleanly")
-  assert.doesNotMatch(shell.doc.body.textContent ?? "", /Couldn’t restore Bug bash|was not found/, "no error banner when the Room was deleted elsewhere")
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Locked room", "Other room"], "deleted-elsewhere room leaves the list")
+  assert.match(shell.doc.body.textContent ?? "", /Couldn’t restore Bug bash; it no longer exists\./, "deleted-elsewhere room explains it no longer exists instead of vanishing silently")
+  assert.doesNotMatch(shell.doc.body.textContent ?? "", /`room-bash`/, "raw room ID is never shown")
 
-  // 3. Real refusal: room-still is STILL in ListArchivedSessions -> row stays and plain-words banner omits raw kernel text.
+  // 3. Project archived meanwhile: kernel omits the Room from ListArchivedSessions AND refuses RestoreSession -> never vanishes silently; names Project Main and next step!
+  shell.kernel.archivedRooms = shell.kernel.archivedRooms.filter(room => room.id !== "room-still")
   shell.kernel.restoreRefusal = "Room `room-still` belongs to archived Project `p1`; restore the Project to bring its Rooms back"
   await shell.click("[data-archived-room='room-still'] button")
   await settle()
-  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Locked room"], "really-refused room stays in the archived list")
-  assert.match(shell.doc.body.textContent ?? "", /Couldn’t restore Locked room; it stays archived\./, "plain-words notice shown for a real refusal")
-  assert.doesNotMatch(shell.doc.body.textContent ?? "", /belongs to archived Project|room-still|`p1`/, "raw kernel refusal text is never shown to the person")
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Other room"], "archived-project room leaves Archived Rooms list")
+  assert.match(shell.doc.body.textContent ?? "", /Couldn’t restore Locked room; it stays archived\. Project Main is archived; restore Main to bring its Rooms back\./, "Project archived meanwhile explains reason and names Project Main")
+  assert.doesNotMatch(shell.doc.body.textContent ?? "", /`room-still`|`p1`/, "raw IDs are never shown")
+
+  // 4. Plain kernel reason shown when Room stays archived (via plainFailureText, stripping transport wrappers and codes).
+  shell.kernel.restoreRefusal = "local transport `session.restore` failed: You do not have permission to restore this Room. (code=ownership_denied retryable=false)"
+  await shell.click("[data-archived-room='room-other'] button")
+  await settle()
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Other room"], "refused room stays in the archived list")
+  assert.match(shell.doc.body.textContent ?? "", /Couldn’t restore Other room; it stays archived\. You do not have permission to restore this Room\./, "plain kernel refusal reason is shown")
+  assert.doesNotMatch(shell.doc.body.textContent ?? "", /ownership_denied|local transport/, "transport wrapper and code words are stripped")
+
+  // 5. Machine away / unreachable: row stays in the list and says the machine could not be reached.
+  const origRequest = shell.navigator.requestKernel.bind(shell.navigator)
+  const nav = shell.navigator as unknown as { requestKernel: (kernelId: unknown, req: Record<string, unknown>) => Promise<unknown> }
+  nav.requestKernel = async (kernelId, req) => {
+    if ("RestoreSession" in req || "ListArchivedSessions" in req) {
+      throw new Error("Reconnecting to the machine…")
+    }
+    return origRequest(kernelId as never, req as never)
+  }
+  await shell.click("[data-archived-room='room-other'] button")
+  await settle()
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Other room"], "room stays in the archived list when machine cannot be reached")
+  assert.match(shell.doc.body.textContent ?? "", /Couldn’t restore Other room; it stays archived\. studio could not be reached\. Try again once it reconnects\./, "machine-away refusal says the machine could not be reached")
   shell.kernel.restoreRefusal = null
 })
 

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Archived Rooms: every kernel's archived Rooms from its `archived_rooms` feed, and Restore through the kernel.
 import { useCallback, useEffect, useRef, useState } from "react"
-import { deviceLockResource, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { deviceLockResource, isKernelAwayMessage, plainFailureText, roomsOf, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 // From its own module, not the package index: it loads with Settings, not with the first paint.
-import { archivedRoomsResource, listArchivedRooms, restoreArchivedRoom, type ArchivedRoom } from "@chariox/terminal-domain/dist/room/archived-rooms.js"
+import { archivedRoomsResource, listArchivedRooms, listLiveRoomIds, restoreArchivedRoom, type ArchivedRoom } from "@chariox/terminal-domain/dist/room/archived-rooms.js"
 
 import { useOptionalDataStore } from "./data-context.js"
 import { watchWindowPointerRelease } from "./pointer-reorder-hold.js"
@@ -18,6 +18,25 @@ export interface ArchivedRoomRow {
 }
 
 const rowKey = (row: ArchivedRoomRow) => JSON.stringify([row.kernelId, row.room.id])
+const archivedProjectRefusal = /\barchived project\b|\bproject is archived\b|\brestore the project\b/i
+const machineAwayRefusal = /\btimed out\b|\bcannot be reached\b|\bcould not be reached\b|\bunreachable\b|\boffline\b|\bdisconnected\b|\bnot connected\b/i
+
+function archivedProjectNotice(row: ArchivedRoomRow): string {
+  const roomName = row.room.alias ?? row.room.id
+  const target = row.projectName ? `Project ${row.projectName}` : "Its Project"
+  const restoreTarget = row.projectName ?? "the Project"
+  return `Couldn’t restore ${roomName}; it stays archived. ${target} is archived; restore ${restoreTarget} to bring its Rooms back.`
+}
+
+function restoreFailureNotice(row: ArchivedRoomRow, reason: string, unreachable: boolean): string {
+  const roomName = row.room.alias ?? row.room.id
+  if (archivedProjectRefusal.test(reason)) return archivedProjectNotice(row)
+  if (unreachable || isKernelAwayMessage(reason) || machineAwayRefusal.test(reason)) {
+    return `Couldn’t restore ${roomName}; it stays archived. ${row.kernelName} could not be reached. Try again once it reconnects.`
+  }
+  const detail = plainFailureText(reason, "")
+  return detail ? `Couldn’t restore ${roomName}; it stays archived. ${detail}` : `Couldn’t restore ${roomName}; it stays archived. Try again.`
+}
 
 function sameArchivedRooms(a: readonly ArchivedRoom[] | undefined, b: readonly ArchivedRoom[]): boolean {
   if (a === b) return true
@@ -192,12 +211,27 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
     const latest = newerArrived
       ? (pendingUpdatesRef.current.get(row.kernelId) ?? (currentView?.state === "data" ? currentView.data : byKernelRef.current.get(row.kernelId)) ?? null)
       : fresh
-    if (latest !== null && !latest.some(room => room.id === row.room.id)) {
+    const missingFromArchive = latest !== null && !latest.some(room => room.id === row.room.id)
+    if (missingFromArchive) {
+      if (archivedProjectRefusal.test(result.reason)) {
+        setRestoring(current => { const next = new Set(current); next.delete(rowKey(row)); return next })
+        navigator.roomNotice.update(() => archivedProjectNotice(row))
+        return
+      }
+      const inStore = Boolean(navigator.rooms && roomsOf(navigator.rooms.get(), row.kernelId).rooms.some(room => room.id === row.room.id))
+      const liveIds = inStore ? null : await listLiveRoomIds(navigator, row.kernelId)
+      if (startEpoch !== retireEpochRef.current) return
       setRestoring(current => { const next = new Set(current); next.delete(rowKey(row)); return next })
+      if (inStore || liveIds?.has(row.room.id)) return
+      if (liveIds === null) {
+        navigator.roomNotice.update(() => restoreFailureNotice(row, result.reason, true))
+        return
+      }
+      navigator.roomNotice.update(() => `Couldn’t restore ${row.room.alias ?? row.room.id}; it no longer exists.`)
       return
     }
     setRestoring(current => { const next = new Set(current); next.delete(rowKey(row)); return next })
-    navigator.roomNotice.update(() => `Couldn’t restore ${(row.room.alias ?? row.room.id)}; it stays archived.`)
+    navigator.roomNotice.update(() => restoreFailureNotice(row, result.reason, fresh === null))
   })
   return { rows, loading, stale, holdReorder, restore }
 }
