@@ -181,8 +181,9 @@ test("a cold Room does not paint its pane at width 0 before ResizeObserver repor
   assert.equal(phoneOther.style.visibility, "hidden")
 })
 
-test("wave 3 phone Room footer: hides the project folder field at <= 480px so it never clips to a stroke beside the machine dot", () => {
+test("wave 3 phone Room footer: hides agent summary and fullscreen at <= 480px and carries no dead context-field rules (row 3290)", () => {
   const narrowLine = paneStripStyles.split("\n").find(line => line.startsWith("@container room-footer (max-width: 480px)"))
   assert.ok(narrowLine, "paneStripStyles defines a <= 480px room-footer container query")
-  assert.match(narrowLine, /\.room-footer-field\[data-room-project\][^{]*\{\s*display:\s*none/, "phone room footer hides [data-room-project] so only the machine stands there cleanly")
+  assert.match(narrowLine, /\.room-agent-summary,\s*\.terminal-os \.room-window-footer:not\(\[data-sub-agents-footer\]\) \.room-footer-fullscreen\s*\{\s*display:\s*none;\s*\}/, "phone room footer hides summary and fullscreen at <= 480px")
+  assert.doesNotMatch(paneStripStyles, /\[data-room-project\]|\[data-room-name\]/, "removed Room footer context fields have no dead CSS rules")
 })

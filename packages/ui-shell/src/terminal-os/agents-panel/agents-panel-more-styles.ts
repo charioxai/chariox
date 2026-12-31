@@ -19,8 +19,6 @@ export const agentsPanelMoreStyles = `
 /* Expanded rows are two lines like their text: the compact third line (machine and Room) takes no height there, and the Room column
    puts the Project and the machine side by side under the Room. */
 .terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-content { grid-template-rows: var(--size-20) minmax(0, auto) 0; overflow: hidden; }
-.terminal-os .agents-panel[data-width="expanded"] .agents-row[data-waiting-line] .room-agent-content { grid-template-rows: none; }
-.terminal-os .agents-panel[data-width="expanded"] .agents-row[data-waiting-line] .room-agent-route { display: none; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-secondary[data-empty="true"],
 .terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-secondary[data-inline-route="true"][data-no-provider="true"] { display: none; }
 .terminal-os .agents-where-room { grid-column: 1 / -1; }

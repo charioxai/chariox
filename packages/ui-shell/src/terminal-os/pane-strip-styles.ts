@@ -46,11 +46,12 @@ export const paneStripStyles = `
 .terminal-os .ov-label { position: absolute; display: flex; align-items: center; gap: var(--density-pad-block); height: calc(var(--px) * 20); overflow: hidden; color: var(--muted); font-weight: 500; white-space: nowrap; pointer-events: none; transition: left ${slideTime} cubic-bezier(.2, 0, 0, 1); }
 .terminal-os .ov-label .provider-icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); flex: none; }
 .terminal-os .ov-label.cur { color: var(--ink); font-weight: 600; }
-.terminal-os .room-footer-panes { display: flex; flex: 0 0 auto; align-items: center; gap: calc(var(--density-pad-block) / 2); min-width: 0; }
+.terminal-os .room-footer-panes { display: flex; flex: 0 0 auto; align-items: center; gap: calc(var(--density-pad-block) / 2); min-width: 0; margin-right: auto; }
+.terminal-os .room-footer-panes ~ .room-footer-settings { margin-left: 0; }
 .terminal-os .room-footer-step { width: var(--density-row-compact); height: var(--density-row-compact); }
 .terminal-os .room-footer-step[data-action="room-panes-previous"] .icon { transform: scaleX(-1); }
 .terminal-os .room-minimap { position: relative; flex: 0 0 var(--prompt-h); width: var(--prompt-h); height: calc(var(--density-gap) * 2); margin-inline: var(--density-gap); border-radius: calc(var(--density-radius) / 2); background: color-mix(in srgb, var(--ink) 5%, transparent); cursor: var(--cursor-pointer); touch-action: none; user-select: none; }
-@container room-footer (max-width: 560px) { .terminal-os .room-footer-field[data-room-name] { display: none; } .terminal-os .room-minimap { margin-inline: var(--density-pad-block); } }
+@container room-footer (max-width: 560px) { .terminal-os .room-minimap { margin-inline: var(--density-pad-block); } }
 .terminal-os .mm-col { position: absolute; top: calc(var(--px) * 3); bottom: calc(var(--px) * 3); display: flex; flex-direction: column; gap: calc(var(--density-pad-block) / 2); transition: left ${slideTime} ease, width ${slideTime} ease; }
 .terminal-os .mm-pane { flex: 1 1 0; min-height: calc(var(--px) * 2); border-radius: calc(var(--px) * 2); background: color-mix(in srgb, var(--muted) 56%, transparent); }
 .terminal-os .mm-pane.focus { background: var(--accent); }
@@ -62,7 +63,7 @@ export const paneStripStyles = `
 .terminal-os .mm-edge:hover::after, .terminal-os .mm-edge:focus-visible::after { left: calc(var(--px) * 10); width: calc(var(--px) * 3); border-radius: calc(var(--px) * 1.5); background: var(--accent); }
 .terminal-os .mm-edge[aria-disabled="true"] { cursor: inherit; pointer-events: none; }
 @media (pointer: coarse) { .terminal-os .mm-edge { top: calc(50% - var(--px) * 19); height: calc(var(--px) * 38); } .terminal-os .mm-edge::after { top: calc(var(--px) * 12); bottom: calc(var(--px) * 12); } }
-@container room-footer (max-width: 480px) { .terminal-os .room-window-footer:not([data-sub-agents-footer]) { gap: var(--density-pad-block); } .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-footer-context { gap: var(--density-pad-block); } .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-minimap { margin-inline: calc(var(--density-pad-block) / 2); } .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-footer-field[data-room-project], .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-agent-summary, .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-footer-fullscreen { display: none; } }
+@container room-footer (max-width: 480px) { .terminal-os .room-window-footer:not([data-sub-agents-footer]) { gap: var(--density-pad-block); } .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-minimap { margin-inline: calc(var(--density-pad-block) / 2); } .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-agent-summary, .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-footer-fullscreen { display: none; } }
 .terminal-os .room-hidden .nav-row-count { margin-left: auto; }
 .terminal-os .room-agent-item { position: relative; display: grid; }
 /* A touched row looks chosen before the finger lifts: drawing the pane and the Prompt bar for its agent takes a phone long enough to see. */
