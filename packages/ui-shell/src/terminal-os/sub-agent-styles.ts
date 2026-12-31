@@ -77,6 +77,16 @@ export const subAgentStyles = `
 /* Reduced 7-item footer on the Sub-agents sub-view. */
 .terminal-os .room-window-footer[data-sub-agents-footer] { justify-content: flex-start; }
 .terminal-os .room-window-footer[data-sub-agents-footer] .room-agent-summary { margin-left: auto; }
+@media (max-width: 700px) {
+  .terminal-os .sub-agents-popup { box-sizing: border-box; max-width: calc(100vw - var(--density-gap) * 2); overflow-x: hidden; }
+  .terminal-os .sub-agents-popup > header > .window-action { min-width: var(--touch-target); min-height: var(--touch-target); }
+  .terminal-os [data-sub-agents-card] .sub-agent-config-line { white-space: normal; }
+  .terminal-os [data-sub-agents-card] .sub-agent-footer :is(.prompt-settings, .prompt-settings-full) { flex-wrap: wrap; width: 100%; max-width: 100%; row-gap: var(--size-2); }
+  .terminal-os [data-sub-agents-card] .sub-agent-footer .prompt-setting,
+  .terminal-os [data-sub-agents-card] .sub-agent-footer .prompt-setting:disabled { max-width: 100%; min-width: 0; }
+  .terminal-os [data-sub-agents-card] .sub-agent-footer .prompt-setting span { overflow: hidden; text-overflow: ellipsis; }
+  .terminal-os [data-sub-agents-card] .sub-agent-footer::after { display: none; }
+}
 `
 
 const installedDocs = new WeakSet<Document>()
