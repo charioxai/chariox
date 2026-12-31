@@ -22,14 +22,33 @@ pub fn started_note(agent: &str) -> String {
 }
 
 impl KernelRuntimeOwnedState {
+    /// Reads the room's queued messages together with the sets of agents that have a pending
+    /// non-quiet wake or an in-flight `submitting` inbox delivery in one single DB query.
+    pub fn room_inbox_snapshot_of(
+        &self,
+        room: &str,
+    ) -> Result<(Vec<QueuedAgentMessage>, BTreeSet<String>, BTreeSet<String>), DaemonError> {
+        let raw = self.durable_state_store.agent_room_inbox_snapshot(room)?;
+        let messages = self.format_queued_agent_messages(&raw.queued_messages);
+        Ok((
+            messages,
+            raw.agents_with_pending_wakes,
+            raw.agents_with_submitting_inbox,
+        ))
+    }
+
     /// The room's queued messages as the person's queue shows them.
     pub fn queued_agent_messages_of(
         &self,
         room: &str,
     ) -> Result<Vec<QueuedAgentMessage>, DaemonError> {
-        let mut shown = std::collections::HashMap::<&str, usize>::new();
         let queued = self.durable_state_store.agent_queued_messages(room, None)?;
-        Ok(queued
+        Ok(self.format_queued_agent_messages(&queued))
+    }
+
+    fn format_queued_agent_messages(&self, queued: &[InboxEvent]) -> Vec<QueuedAgentMessage> {
+        let mut shown = std::collections::HashMap::<&str, usize>::new();
+        queued
             .iter()
             .filter(|event| {
                 let count = shown.entry(event.agent_id.as_str()).or_default();
@@ -46,7 +65,7 @@ impl KernelRuntimeOwnedState {
                     truncated: text.chars().nth(PREVIEW_LIMIT).is_some(),
                 }
             })
-            .collect())
+            .collect()
     }
 
     fn queued_message_sender(&self, event: &InboxEvent) -> String {

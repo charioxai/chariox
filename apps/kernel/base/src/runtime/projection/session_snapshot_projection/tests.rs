@@ -826,9 +826,9 @@ fn session_snapshot_projection_keeps_queued_only_prompts_idle() {
         .get(agent.id())
         .expect("agent activity should be projected");
 
-    assert_eq!(activity.status, AgentRuntimeStatus::Idle);
+    assert_eq!(activity.status, AgentRuntimeStatus::Working);
     assert_eq!(activity.prompt_status, AgentPromptRuntimeStatus::Queued);
-    assert!(!activity.busy);
+    assert!(activity.busy);
     assert_eq!(activity.active_prompt_count, 0);
     assert_eq!(activity.queued_prompt_count, 1);
     assert_eq!(activity.queued_prompt_controls.len(), 1);

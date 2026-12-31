@@ -568,6 +568,7 @@ pub fn annotate_waits(
             .filter_map(|wait| Some((&wait.child, wait.listed.as_deref()?)))
             .collect::<Vec<_>>();
         let children = listed.iter().map(|(child, _)| *child).collect::<Vec<_>>();
+        let has_command_wait = command_wait(agent_id, processes).is_some();
         let waiting = command_wait(agent_id, processes)
             .or_else(|| yielded_wait(agent_id, yielded, labels))
             .or_else(|| {
@@ -596,8 +597,11 @@ pub fn annotate_waits(
         {
             activity.liveness.stalled = false;
         }
-        if has_listed_child_wait(&child_waits) {
+        if has_listed_child_wait(&child_waits)
+            || (has_command_wait && activity.status == AgentRuntimeStatus::Idle)
+        {
             activity.waiting = true;
+            activity.unread_idle_output = false;
         }
         let mut events = yielded_events(agent_id, yielded, labels);
         events.extend(detached_events(agent_id, yielded));
@@ -798,6 +802,10 @@ pub fn annotate_worker_waits(
         let Some(activity) = activity.get_mut(&wait.caller) else {
             continue;
         };
+        if activity.status == AgentRuntimeStatus::Idle {
+            activity.waiting = true;
+            activity.unread_idle_output = false;
+        }
         let label = format!("sub-agent {}", wait.name);
         activity.liveness.waiting_events.push(AgentWaitEvent {
             id: wait.worker.clone(),

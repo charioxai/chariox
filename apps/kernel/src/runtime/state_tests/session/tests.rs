@@ -972,11 +972,11 @@ fn observe_row2448_all_views(
     Option<crate::local::AssistantActivity>,
     ObservedRow2448Status,
 ) {
-    use chariox_kernel_state::runtime::assistant_view::assistant_view_of;
     use crate::runtime::projection::{AgentRuntimeStatus, AgentWaitKind};
     use crate::runtime::room_list_activity::{
         room_list_agent_activity_summary, room_list_session_activity_summary,
     };
+    use chariox_kernel_state::runtime::assistant_view::assistant_view_of;
 
     let page_row = room_list_agent_activity_summary(session, agent, owner);
     let page = if page_row.error {
@@ -1467,94 +1467,151 @@ async fn row2448_gap_b_try_attempt_working_task_and_queued_prompt_must_not_drop_
 /// or a live `AwaitedWorker` in `agent_run_waiters`) must match page row, totals, and assistant.
 #[tokio::test]
 async fn row2448_gap_c_pane_process_wait_and_awaited_worker_must_match_page_and_totals() {
-    use crate::runtime::process_resources::{
-        ProcessSample, SessionProcess, SessionProcessOwner, SessionProcessState, WaitReason,
-        Waiting,
-    };
+    use crate::runtime::process_resources::{PreparedDomain, SessionProcessOwner};
+    use crate::session::SessionAssistant;
 
-    // Sub-case C1: held/paused SessionProcess owned by an idle agent.
-    let state = crate::test_support::allocation::runtime_with_rooms(1);
-    let room = state.owned.session_store.list_all_sessions().pop().unwrap();
-    let owner = room.owner_user_id().to_owned();
-    let agent = state
-        .owned
-        .agent_store
-        .get_session_agents(room.id())
-        .pop()
-        .unwrap();
-    let held_process = SessionProcess {
-        owner: SessionProcessOwner::Agent(agent.id().to_owned()),
-        process: ProcessSample {
-            process_id: "proc-held-1".into(),
-            pid: 99999,
-            command: "cargo test".into(),
-            resident_set_bytes: 0,
-            cpu_millis: 0,
-            disk_io_bytes: None,
-            disk_written_bytes: None,
-            deleted_open_bytes: 0,
-            age_ms: 0,
-            outlived: false,
-            sampled_at_ms: 1_000,
-        },
-        state: SessionProcessState::Held(Waiting {
-            reason: WaitReason::Memory,
-            position: 1,
-            need_bytes: 1_024,
-            free_bytes: 512,
-            command_line: "cargo test".into(),
-            cwd: None,
-            since_ms: 1_000,
-        }),
-        remote_available: false,
-        remote_refusal: None,
-        estimate: None,
-        placement: None,
-    };
-    let snap = state.owned.session_snapshot(room.id()).unwrap();
-    let (page, totals, _, pane) =
-        observe_row2448_all_views(&state, &snap, &agent, &owner, &[held_process]);
-    assert_eq!(
-        pane,
-        ObservedRow2448Status::Waiting,
-        "pane sees held agent process as Waiting"
-    );
-    assert_eq!(
-        page, pane,
-        "Gap C1: page ({page:?}) disagrees with pane ({pane:?}) for held SessionProcess"
-    );
-    assert_eq!(
-        totals, pane,
-        "Gap C1: totals ({totals:?}) disagrees with pane ({pane:?}) for held SessionProcess"
-    );
+    for as_assistant in [false, true] {
+        // Sub-case C1: paused/held process registered under an idle agent through the real
+        // process_resources domain must mark page, totals, assistant, and pane as Waiting, and
+        // return all of them to Idle once cleared.
+        let state = crate::test_support::allocation::runtime_with_rooms(1);
+        let mut room = state.owned.session_store.list_all_sessions().pop().unwrap();
+        let owner = room.owner_user_id().to_owned();
+        if as_assistant {
+            room.set_assistant(Some(SessionAssistant::new("Assistant".into())));
+            state
+                .owned
+                .session_store
+                .write()
+                .restore_session(room.clone());
+        }
+        let agent = state
+            .owned
+            .agent_store
+            .get_session_agents(room.id())
+            .pop()
+            .unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep child");
+        let domain = PreparedDomain::for_tests()
+            .start(child.id())
+            .expect("start test process domain");
+        let key = format!("row2448-gap-c-{}-{}", room.id(), as_assistant);
+        domain.bind_key(&key);
+        domain.list_as(room.id(), SessionProcessOwner::Agent(agent.id().to_owned()));
+        domain.record_frozen_for_test(child.id());
 
-    // Sub-case C2: live AwaitedWorker in agent_run_waiters with no active prompt.
-    let _rx = state
-        .owned
-        .agent_run_waiters
-        .register(agent.id(), "worker-1", "helper");
-    let snap_w = state.owned.session_snapshot(room.id()).unwrap();
-    let (page_w, totals_w, _, pane_w) =
-        observe_row2448_all_views(&state, &snap_w, &agent, &owner, &[]);
-    assert_eq!(
-        pane_w,
-        ObservedRow2448Status::Waiting,
-        "pane sees live AwaitedWorker as Waiting"
-    );
-    assert_eq!(
-        page_w, pane_w,
-        "Gap C2: page ({page_w:?}) disagrees with pane ({pane_w:?}) for AwaitedWorker"
-    );
-    assert_eq!(
-        totals_w, pane_w,
-        "Gap C2: totals ({totals_w:?}) disagrees with pane ({pane_w:?}) for AwaitedWorker"
-    );
+        let snap = state.owned.session_snapshot(room.id()).unwrap();
+        let (page, totals, assistant, pane) =
+            observe_row2448_all_views(&state, &snap, &agent, &owner, &[]);
+        assert_eq!(
+            pane,
+            ObservedRow2448Status::Waiting,
+            "Gap C1 (as_assistant={as_assistant}): pane sees held/paused agent process as Waiting"
+        );
+        assert_eq!(
+            page, pane,
+            "Gap C1 (as_assistant={as_assistant}): page ({page:?}) disagrees with pane ({pane:?})"
+        );
+        assert_eq!(
+            totals, pane,
+            "Gap C1 (as_assistant={as_assistant}): totals ({totals:?}) disagrees with pane ({pane:?})"
+        );
+        if as_assistant {
+            assert_eq!(assistant, Some(crate::local::AssistantActivity::Waiting));
+        }
+
+        domain.clear_frozen_for_test(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(domain);
+
+        let snap_after_proc = state.owned.session_snapshot(room.id()).unwrap();
+        let (page_after, totals_after, assistant_after, pane_after) =
+            observe_row2448_all_views(&state, &snap_after_proc, &agent, &owner, &[]);
+        assert_eq!(page_after, ObservedRow2448Status::Idle);
+        assert_eq!(totals_after, ObservedRow2448Status::Idle);
+        assert_eq!(pane_after, ObservedRow2448Status::Idle);
+        if as_assistant {
+            assert_eq!(assistant_after, Some(crate::local::AssistantActivity::Idle));
+        }
+
+        // Sub-case C2: live AwaitedWorker in agent_run_waiters with no active prompt.
+        let mut rx = state
+            .owned
+            .agent_run_waiters
+            .register(agent.id(), "worker-1", "helper");
+        let snap_w = state.owned.session_snapshot(room.id()).unwrap();
+        let (page_w, totals_w, assistant_w, pane_w) =
+            observe_row2448_all_views(&state, &snap_w, &agent, &owner, &[]);
+        assert_eq!(
+            pane_w,
+            ObservedRow2448Status::Waiting,
+            "Gap C2 (as_assistant={as_assistant}): pane sees live AwaitedWorker as Waiting"
+        );
+        assert_eq!(
+            page_w, pane_w,
+            "Gap C2 (as_assistant={as_assistant}): page ({page_w:?}) disagrees with pane ({pane_w:?})"
+        );
+        assert_eq!(
+            totals_w, pane_w,
+            "Gap C2 (as_assistant={as_assistant}): totals ({totals_w:?}) disagrees with pane ({pane_w:?})"
+        );
+        if as_assistant {
+            assert_eq!(assistant_w, Some(crate::local::AssistantActivity::Waiting));
+        }
+
+        let _ = state.owned.agent_run_waiters.abandon("worker-1", &mut rx);
+        let snap_w_after = state.owned.session_snapshot(room.id()).unwrap();
+        let (page_wa, totals_wa, assistant_wa, pane_wa) =
+            observe_row2448_all_views(&state, &snap_w_after, &agent, &owner, &[]);
+        assert_eq!(page_wa, ObservedRow2448Status::Idle);
+        assert_eq!(totals_wa, ObservedRow2448Status::Idle);
+        assert_eq!(pane_wa, ObservedRow2448Status::Idle);
+        if as_assistant {
+            assert_eq!(assistant_wa, Some(crate::local::AssistantActivity::Idle));
+        }
+
+        // Negative invariant: a quiet queued message (urgent = false) must NOT mark an idle agent
+        // Waiting or Working by itself.
+        let mut quiet = crate::durable_state::agent_lifecycle::occurrence(
+            room.id(),
+            agent.id(),
+            "peer-agent",
+            "quiet-msg-1",
+            "message",
+            serde_json::json!({
+                "message": "for your next turn",
+                "sender_agent_id": "peer-agent",
+            }),
+        );
+        quiet.urgent = false;
+        state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Occur(quiet))
+            .unwrap();
+        let snap_quiet = state.owned.session_snapshot(room.id()).unwrap();
+        let (page_q, totals_q, assistant_q, pane_q) =
+            observe_row2448_all_views(&state, &snap_quiet, &agent, &owner, &[]);
+        assert_eq!(
+            page_q,
+            ObservedRow2448Status::Idle,
+            "a quiet queued message must not mark an idle agent Waiting or Working"
+        );
+        assert_eq!(totals_q, ObservedRow2448Status::Idle);
+        assert_eq!(pane_q, ObservedRow2448Status::Idle);
+        if as_assistant {
+            assert_eq!(assistant_q, Some(crate::local::AssistantActivity::Idle));
+        }
+    }
 }
 
-/// Row 2448 + Row 2995 verification: a parent (with unread output from its finished turn, matching
-/// the 35-minute 20A7 observation) that has 4 running direct sub-agents must stay `Waiting` across
-/// page row, totals, pane, and assistant view while any sub-agent runs, and leave `Waiting` once
-/// all 4 finish.
+/// Row 2448 + Row 2995 verification: a parent (with unread output from its finished turn) that
+/// has 4 running direct sub-agents must stay `Waiting` across page row, totals, pane, and
+/// assistant view while any sub-agent runs, and leave `Waiting` once all 4 finish.
 #[tokio::test]
 async fn row2448_row2995_four_running_direct_sub_agents_keep_parent_waiting_everywhere() {
     use crate::agent::{AgentInstance, AgentRef, GridPosition};
@@ -1580,8 +1637,8 @@ async fn row2448_row2995_four_running_direct_sub_agents_keep_parent_waiting_ever
             .pop()
             .unwrap();
 
-        // Record unread output on the parent's finished turn (exact 20A7 condition where page
-        // showed `done` while pane showed `waiting: sub_agent x4`).
+        // Record unread output on the parent's finished turn (ensuring running children keep the
+        // page in Waiting rather than falling back to Done).
         {
             let mut sessions = state.owned.session_store.write();
             let mut s = sessions.get_session(room.id()).unwrap();

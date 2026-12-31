@@ -294,16 +294,11 @@ impl AppAgentsBroker {
                     "" => "Assistant".to_owned(),
                     trimmed => trimmed.to_owned(),
                 };
-                let status = if session.active_prompt_for_agent(agent.id()).is_some() {
-                    "working"
-                } else if agent.state() == AgentState::Error {
-                    "error"
-                } else if session.agent_is_waiting(agent.id())
-                    || !session.active_interactions().is_empty()
-                {
-                    "waiting"
-                } else {
-                    "idle"
+                let status = match session.agent_live_status(agent.id()) {
+                    crate::session::AgentLiveStatus::Working => "working",
+                    _ if agent.state() == AgentState::Error => "error",
+                    crate::session::AgentLiveStatus::Waiting => "waiting",
+                    crate::session::AgentLiveStatus::Inactive => "idle",
                 };
                 let sort_tier: u8 = if assistant.is_default() { 0 } else { 1 };
                 items.push((
@@ -333,14 +328,11 @@ impl AppAgentsBroker {
                     .alias()
                     .map(str::to_owned)
                     .unwrap_or_else(|| agent.agent_ref().to_owned());
-                let status = if session.active_prompt_for_agent(agent.id()).is_some() {
-                    "working"
-                } else if agent.state() == AgentState::Error {
-                    "error"
-                } else if session.agent_is_waiting(agent.id()) {
-                    "waiting"
-                } else {
-                    "idle"
+                let status = match session.agent_live_status(agent.id()) {
+                    crate::session::AgentLiveStatus::Working => "working",
+                    _ if agent.state() == AgentState::Error => "error",
+                    crate::session::AgentLiveStatus::Waiting => "waiting",
+                    crate::session::AgentLiveStatus::Inactive => "idle",
                 };
                 items.push((
                     2u8,

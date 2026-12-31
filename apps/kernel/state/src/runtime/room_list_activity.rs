@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::agent::{AgentInstance, AgentState};
 use crate::extension::RemoteExtensionManifestSyncState;
 use crate::local::{RoomListItemActivitySummary, RoomListSessionActivitySummary};
-use crate::session::{RuntimeSession, WorkflowRunStatus};
+use crate::session::{AgentLiveStatus, RuntimeSession, WorkflowRunStatus};
 
 pub fn room_list_agent_activity_summary(
     session: &RuntimeSession,
@@ -15,17 +15,19 @@ pub fn room_list_agent_activity_summary(
         .queued_prompts_for_agent(agent.id())
         .map(|queued| queued.len())
         .unwrap_or(0);
-    let working = active_prompt_count > 0;
+    let live = session.agent_live_status(agent.id());
+    let working = live == AgentLiveStatus::Working;
     let error = !working && agent.state() == AgentState::Error;
+    let waiting = !error && live == AgentLiveStatus::Waiting;
     RoomListItemActivitySummary {
         working,
         active_prompt_count,
         queued_prompt_count,
         error,
-        unread_idle_output: active_prompt_count == 0
+        unread_idle_output: !error
+            && live == AgentLiveStatus::Inactive
             && session.agent_has_unread_output(caller_user_id, agent.id()),
-        // Working is a turn that runs, whatever it does; waiting is the time between turns.
-        waiting: !working && session.agent_is_waiting(agent.id()),
+        waiting,
     }
 }
 
@@ -86,39 +88,48 @@ pub fn room_list_session_activity_summary(
         .filter(|(agent_id, _)| !uncounted_agent_ids.contains(agent_id.as_str()))
         .map(|(_, state)| state.queued_prompts().len())
         .sum();
-    let mut working_agent_count = session
+    let mut working_agent_count = 0usize;
+    let mut error_agent_count = 0usize;
+    let mut unread_idle_agent_count = 0usize;
+    let mut waiting_agent_count = 0usize;
+    let mut agent_count = 0usize;
+    let mut remote_agent_count = 0usize;
+    let mut missing_worker_provider_run_count = 0usize;
+    for agent in session
         .agents()
         .iter()
         .filter(|agent| counted_in_room(agent))
-        .filter(|agent| room_list_agent_has_active_work(agent, &active_prompt_agent_ids))
-        .count();
-    if working_agent_count == 0 && active_prompt_count > 0 {
-        working_agent_count = 1;
-    }
-    let remote_agent_count = session
-        .agents()
-        .iter()
-        .filter(|agent| counted_in_room(agent))
-        .filter(|agent| agent.remote_execution().is_some())
-        .count();
-    let missing_worker_provider_run_count = session
-        .agents()
-        .iter()
-        .filter(|agent| counted_in_room(agent))
-        .filter(|agent| {
-            let Some(remote) = agent.remote_execution() else {
-                return false;
-            };
+    {
+        agent_count += 1;
+        let item = room_list_agent_activity_summary(session, agent, caller_user_id);
+        if item.working {
+            working_agent_count += 1;
+        }
+        if item.error {
+            error_agent_count += 1;
+        }
+        if item.unread_idle_output {
+            unread_idle_agent_count += 1;
+        }
+        if item.waiting {
+            waiting_agent_count += 1;
+        }
+        if let Some(remote) = agent.remote_execution() {
+            remote_agent_count += 1;
             let active_worker_run_missing = remote
                 .active_worker_provider_run_id
                 .as_deref()
                 .map(str::trim)
                 .unwrap_or_default()
                 .is_empty();
-            active_worker_run_missing
-                && room_list_agent_has_active_work(agent, &active_prompt_agent_ids)
-        })
-        .count();
+            if active_worker_run_missing && item.working {
+                missing_worker_provider_run_count += 1;
+            }
+        }
+    }
+    if working_agent_count == 0 && active_prompt_count > 0 {
+        working_agent_count = 1;
+    }
     let home_proxy_extension_agents = session
         .agents()
         .iter()
@@ -131,22 +142,11 @@ pub fn room_list_session_activity_summary(
             .iter()
             .filter(|interaction| interaction.is_card())
             .count(),
-        agent_count: session
-            .agents()
-            .iter()
-            .filter(|agent| counted_in_room(agent))
-            .count(),
+        agent_count,
         working_agent_count,
         active_prompt_count,
         queued_prompt_count,
-        error_agent_count: session
-            .agents()
-            .iter()
-            .filter(|agent| counted_in_room(agent))
-            .filter(|agent| {
-                !active_prompt_agent_ids.contains(agent.id()) && agent.state() == AgentState::Error
-            })
-            .count(),
+        error_agent_count,
         remote_agent_count,
         missing_worker_provider_run_count,
         home_proxy_agent_count: home_proxy_extension_agents.clone().count(),
@@ -157,32 +157,9 @@ pub fn room_list_session_activity_summary(
         remote_extension_pending_revoke_count: home_proxy_extension_agents
             .filter(|activity| activity.pending_revoke)
             .count(),
-        unread_idle_agent_count: session
-            .agents()
-            .iter()
-            .filter(|agent| counted_in_room(agent))
-            .filter(|agent| {
-                !active_prompt_agent_ids.contains(agent.id())
-                    && session.agent_has_unread_output(caller_user_id, agent.id())
-            })
-            .count(),
-        waiting_agent_count: session
-            .agents()
-            .iter()
-            .filter(|agent| counted_in_room(agent))
-            .filter(|agent| {
-                !active_prompt_agent_ids.contains(agent.id())
-                    && session.agent_is_waiting(agent.id())
-            })
-            .count(),
+        unread_idle_agent_count,
+        waiting_agent_count,
     }
-}
-
-fn room_list_agent_has_active_work(
-    agent: &AgentInstance,
-    active_prompt_agent_ids: &HashSet<&str>,
-) -> bool {
-    active_prompt_agent_ids.contains(agent.id())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -533,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_activity_treats_queued_prompt_state_as_queued_not_working() {
+    fn agent_activity_treats_queued_prompt_state_as_working() {
         let session = session_with_queued_prompt_state(
             "agent-1",
             agent("agent-1", AgentState::Working, true),
@@ -550,7 +527,7 @@ mod tests {
             crate::session::DEFAULT_LOCAL_USER_ID,
         );
 
-        assert!(!summary.working);
+        assert!(summary.working);
         assert_eq!(summary.active_prompt_count, 0);
         assert_eq!(summary.queued_prompt_count, 1);
     }
@@ -606,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn session_activity_treats_queued_prompt_state_as_queued_not_working() {
+    fn session_activity_treats_queued_prompt_state_as_working() {
         let session = session_with_queued_prompt_state(
             "agent-1",
             agent("agent-1", AgentState::Working, true),
@@ -615,7 +592,7 @@ mod tests {
         let summary =
             room_list_session_activity_summary(&session, crate::session::DEFAULT_LOCAL_USER_ID);
 
-        assert_eq!(summary.working_agent_count, 0);
+        assert_eq!(summary.working_agent_count, 1);
         assert_eq!(summary.active_prompt_count, 0);
         assert_eq!(summary.queued_prompt_count, 1);
     }

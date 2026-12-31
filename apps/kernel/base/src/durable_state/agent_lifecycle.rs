@@ -3,6 +3,16 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: home-owned task/inbox transactions.
 //! No provider I/O occurs here. Intent commits precede every dispatch.
 pub const ROOM_ENDED_OR_AGENT_REMOVED_REASON: &str = "Room ended or agent removed";
+/// Single-query snapshot of a Room's open inbox rows needed for status and queue projection.
+#[derive(Debug, Default)]
+pub struct RoomInboxSnapshot {
+    pub queued_messages: Vec<InboxEvent>,
+    /// Agents with a pending non-quiet wake/urgent inbox row that will start a turn.
+    pub agents_with_pending_wakes: std::collections::BTreeSet<String>,
+    /// Agents with an in-flight `submitting` inbox delivery whose turn start is underway.
+    pub agents_with_submitting_inbox: std::collections::BTreeSet<String>,
+}
+
 /// The inbox kind a sender gets when an urgent message that had to wait finally arrives.
 pub const MESSAGE_DELIVERED: &str = "message_delivered";
 /// Internal payload flag on a delayed urgent message requesting a `MESSAGE_DELIVERED` notice.
@@ -1447,6 +1457,64 @@ impl DurableKernelStateStore {
             decode_inbox(seq, room, &agent, &source, &id, &payload)
         })
         .collect()
+    }
+
+    /// Reads the room's queued messages together with the agents that have a pending non-quiet
+    /// wake or an in-flight `submitting` delivery in one single `agent_inbox` query.
+    pub fn agent_room_inbox_snapshot(&self, room: &str) -> Result<RoomInboxSnapshot, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.room_inbox_snapshot")?;
+        let mut q = db
+            .prepare_cached(&format!(
+                "SELECT sequence,agent_id,source_id,occurrence_id,payload,
+                    CASE
+                        WHEN json_extract(payload,'$.state')='submitting' THEN 1
+                        WHEN json_extract(payload,'$.state')='pending' AND {WAKE_KIND} AND NOT ({QUEUED_MESSAGE}) THEN 2
+                        WHEN {QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) THEN 3
+                        ELSE 0
+                    END AS bucket
+                 FROM agent_inbox
+                 WHERE room_id=?1
+                   AND {OPEN_INBOX_PREDICATE}
+                   AND json_valid(payload)
+                   AND (
+                       json_extract(payload,'$.state')='submitting'
+                       OR (json_extract(payload,'$.state')='pending' AND {WAKE_KIND} AND NOT ({QUEUED_MESSAGE}))
+                       OR ({QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence))
+                   )
+                 ORDER BY sequence"
+            ))
+            .map_err(sql)?;
+        let rows = q
+            .query_map(params![room], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(sql)?;
+        let mut snapshot = RoomInboxSnapshot::default();
+        for row in rows {
+            let (seq, agent_id, source, id, payload, bucket) = row.map_err(sql)?;
+            match bucket {
+                1 => {
+                    snapshot.agents_with_submitting_inbox.insert(agent_id);
+                }
+                2 => {
+                    snapshot.agents_with_pending_wakes.insert(agent_id);
+                }
+                3 if snapshot.queued_messages.len() < INBOX_PAGE => {
+                    snapshot
+                        .queued_messages
+                        .push(decode_inbox(seq, room, &agent_id, &source, &id, &payload)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(snapshot)
     }
     /// Urgent steering is separate from FIFO idle wake admission. Only an in-flight
     /// (`submitting`) or unconfirmed (`uncertain`) attempt blocks subsequent urgent delivery;

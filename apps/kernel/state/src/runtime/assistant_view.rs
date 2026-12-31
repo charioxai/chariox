@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1134: what every client shows of an assistant, read from the hidden Room of its thread.
 use crate::local::{AssistantActivity, AssistantThread, AssistantView};
-use crate::session::RuntimeSession;
+use crate::session::{AgentLiveStatus, RuntimeSession};
 
 /// The view of the assistant whose thread `room` hosts; none for any other Room.
 pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<AssistantView> {
@@ -11,13 +11,12 @@ pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<A
         .agents()
         .iter()
         .find(|agent| room.is_assistant_agent(agent))?;
-    let working = room
-        .prompt_states()
-        .get(agent.id())
-        .is_some_and(|state| state.active_prompt().is_some());
-    // Row 2995: one rule for Room agents and Assistants — working wins while a turn runs,
-    // and only the assistant agent's own waits/wakes/cards mark it Waiting.
-    let waiting = !working && room.agent_is_waiting(agent.id());
+    // One rule for Room agents and Assistants.
+    let activity = match room.agent_live_status(agent.id()) {
+        AgentLiveStatus::Working => AssistantActivity::Working,
+        AgentLiveStatus::Waiting => AssistantActivity::Waiting,
+        AgentLiveStatus::Inactive => AssistantActivity::Idle,
+    };
     Some(AssistantView {
         assistant_id: assistant.assistant_id.clone(),
         name: assistant.name.clone(),
@@ -32,13 +31,7 @@ pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<A
             agent_id: agent.id().to_owned(),
         },
         machine_alias: machine_alias.to_owned(),
-        activity: if working {
-            AssistantActivity::Working
-        } else if waiting {
-            AssistantActivity::Waiting
-        } else {
-            AssistantActivity::Idle
-        },
+        activity,
         created_at_ms: room.created_at_ms(),
     })
 }

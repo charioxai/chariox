@@ -100,6 +100,7 @@ pub use runtime_project::{
     SessionProjectSelection,
 };
 pub(crate) use runtime_session::next_read_order;
+pub use runtime_session::AgentLiveStatus;
 pub use runtime_session::{
     DurableWorkflowHotState, MachineApprovalReceipt, MachineApprovalReceiptState,
 };

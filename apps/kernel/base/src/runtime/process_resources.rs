@@ -127,7 +127,10 @@ pub use projection::released_keys_for_session;
 pub use projection::same_to_clients;
 pub use projection::SessionProcessState;
 pub use projection::Waiting;
-pub use projection::{for_session, keys_for_session, try_for_session};
+pub use projection::{
+    for_session, keys_for_session, try_for_session, try_waiting_agent_ids_for_session,
+    waiting_agent_ids_from_processes,
+};
 pub use projection::{SessionProcess, SessionProcessOwner};
 pub use session_sweep::SessionSweep;
 pub use submissions::Submissions;
@@ -2420,13 +2423,17 @@ impl ProcessDomain {
         self.released = self.stop.send(WatchCommand::Release).is_ok();
     }
     /// Records a hold as the watch does once it has signalled the workload.
-    #[cfg(test)]
-    fn record_frozen_for_test(&self, pid: u32) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_frozen_for_test(&self, pid: u32) {
         self.state
             .lock()
             .unwrap()
             .frozen
             .insert(pid, (1, "job".into()));
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_frozen_for_test(&self, pid: u32) {
+        self.state.lock().unwrap().frozen.remove(&pid);
     }
     /// Queues a hold of the workload as memory exhaustion would.
     #[cfg(test)]

@@ -390,14 +390,16 @@ pub fn agent_activity_for_session_projection(
                     )
                 })
             });
+        let live = session.agent_live_status(agent.id());
         let prompt_busy = agent_prompt_runtime_status_is_active_prompt(&prompt_status);
-        let status = if prompt_busy || provider_busy {
-            AgentRuntimeStatus::Working
-        } else if agent.state() == AgentState::Error {
-            AgentRuntimeStatus::Error
-        } else {
-            AgentRuntimeStatus::Idle
-        };
+        let status =
+            if prompt_busy || provider_busy || live == crate::session::AgentLiveStatus::Working {
+                AgentRuntimeStatus::Working
+            } else if agent.state() == AgentState::Error {
+                AgentRuntimeStatus::Error
+            } else {
+                AgentRuntimeStatus::Idle
+            };
         let active_prompt_count = usize::from(
             agent_prompt_runtime_status_is_active_prompt(&prompt_status) || active_turn.is_some(),
         );
@@ -421,10 +423,12 @@ pub fn agent_activity_for_session_projection(
                 active_prompt_count,
                 queued_prompt_count,
                 unread_idle_output: status == AgentRuntimeStatus::Idle
+                    && live == crate::session::AgentLiveStatus::Inactive
                     && unread_for_user_id.is_some_and(|user_id| {
                         session.agent_has_unread_output(user_id, agent.id())
                     }),
-                waiting: session.agent_is_waiting(agent.id()),
+                waiting: status == AgentRuntimeStatus::Idle
+                    && live == crate::session::AgentLiveStatus::Waiting,
                 queued_prompt_controls: queued_prompt_controls_projection(
                     prompt_state,
                     active_turn.as_ref().and_then(|turn| turn.prompt_origin),

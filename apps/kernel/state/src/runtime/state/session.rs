@@ -144,7 +144,10 @@ impl KernelRuntimeOwnedState {
             crate::runtime::projection::parents_with_running_child_waits(&yielded)
         };
         session.set_agents_waiting_on_children(waiting_on_children);
-        session.set_queued_agent_messages(self.queued_agent_messages_of(session_id)?);
+        let (queued_messages, pending_wakes, submitting_inbox) =
+            self.room_inbox_snapshot_of(session_id)?;
+        session.set_queued_agent_messages(queued_messages);
+        session.set_inbox_delivery_agents(pending_wakes, submitting_inbox);
         let messages_read = self.durable_state_store.last_read_order();
         // Person-card wakes (`owner_wait` / `interaction`) whose card is active in this Room are
         // already rendered by `active_interactions`; omit them from client-facing `agent_wakes` so
@@ -173,6 +176,27 @@ impl KernelRuntimeOwnedState {
         // MP-08/MP-10/MP-11: every ordinary refresh carries current window state.
         session.set_sudo_windows(self.sudo_windows_for_session(session.id()));
         session.set_room_setup(self.room_setup.state(session.id()));
+        let awaited_workers = self
+            .agent_run_waiters
+            .awaited()
+            .into_iter()
+            .filter(|wait| {
+                session
+                    .agents()
+                    .iter()
+                    .any(|agent| agent.id() == wait.caller)
+            })
+            .map(|wait| wait.caller)
+            .collect();
+        session.set_agents_waiting_on_workers(awaited_workers);
+        if let Some(waiting_processes) =
+            crate::runtime::process_resources::try_waiting_agent_ids_for_session(
+                session.id(),
+                &self.provider_store,
+            )
+        {
+            session.set_agents_waiting_on_processes(waiting_processes);
+        }
         self.prompt_state_owner.project_into_session(session);
         let prompt_session = session.clone();
         let active_prompt_agent_id = self.prompt_state_owner.active_prompt_agent_id(session);
