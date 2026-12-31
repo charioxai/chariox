@@ -9,7 +9,7 @@ import {assertNotCancelled} from './browser-controller-actions.mjs';
 import {regionCodecs} from './kernel-browser-display-admission.mjs';
 import {DisplayStream,PortableEncoder} from './kernel-browser-display.mjs';
 import {BrowserEncoder} from './kernel-browser-webcodecs.mjs';
-import {DirectVideoCapture,DirectVideoEncoder} from './kernel-browser-direct-video.mjs';
+import {DirectVideoCapture,DirectVideoEncoder,watchDirectVideoReady} from './kernel-browser-direct-video.mjs';
 import {displayMaskRegions,displayFullMaskRegions} from './kernel-browser-pixels.mjs';
 const refuse=()=>{throw new UserDomainRefusal('stale_reference');};
 // Whether this page's screencast must stay away from its viewers. Agents never get it: their pictures and page text are masked where
@@ -47,7 +47,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
  if(tab.tab_id!==command.tab_id||!host.mirror.v2?.regions||typeof host.screencastFor!=='function')refuse();
  const {kind,...reference}=target,codec=regionCodecs.find(value=>command.codecs.includes(value));
  const lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal});
- let source,stream,encoder=null,usedDirect=false;
+ let source,stream,encoder=null,usedDirect=false,watchReady=false,readyWatcher=null;
  const pickBrowserEncoder=async()=>{
   if(!host.browser?.resolvePageTarget||!tab.target_id)return null;
   const candidate=new BrowserEncoder(host.browser,tab.target_id,null,{preferSoftware:process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1'});
@@ -194,6 +194,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
     encoder=new DirectVideoEncoder(candidate,{bitrate:command.bitrate});
     usedDirect=true;
    }else{
+    watchReady=candidate.lastStartReason==='video_not_ready';
     await candidate.close().catch(()=>{});
    }
   }
@@ -253,7 +254,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
     return true;
    }
    if(usedDirect){
-    if(now.composited)return false;
+    if((now.composited||null)!==(directTarget.compositedCause||null))return false;
     const nowClipped=Math.abs(nr.x-now.box[0])>=1||Math.abs(nr.y-now.box[1])>=1||Math.abs(nr.width-now.box[2])>=1||Math.abs(nr.height-now.box[3])>=1;
     if(nowClipped!==directClipped)return false;
     if(directClipped){
@@ -306,15 +307,19 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   stream.close=()=>closing??=(async()=>{
    const failedBeforeClose=encoderFailed(encoder);
    host.cpuGovernor?.unregister(stream.subscription_id);
-   try{const errors=(await Promise.allSettled([close(),source.close()])).filter(r=>r.status==='rejected').map(r=>r.reason);if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: region teardown failed');}
+   try{const errors=(await Promise.allSettled([readyWatcher?.close?.(),close(),source.close()])).filter(r=>r.status==='rejected').map(r=>r.reason);if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: region teardown failed');}
    finally{if(failedBeforeClose)host.portableEncoderUnavailable=true;await lease.close();if(!usedDirect&&!host.portableEncoderUnavailable&&host.generation===generation&&!host.stopping&&!host.stopped)warmSpareEncoder(host);}
   })();
   lease.attachDisplay(stream);host.armDisplayExpiry(stream);
+  if(watchReady&&directTarget&&!usedDirect){
+   readyWatcher=watchDirectVideoReady({...directTarget,onReady:()=>{if(!closing&&lease.isAlive())void lease.close('direct_video_ready').catch(()=>{});}});
+   void readyWatcher.start().catch(()=>{});
+  }
   return result;
  }catch(error){
   let current;
   try{current=await lease.isCurrent();}
-  finally{if(stream)await stream.close();else{try{await Promise.all([source?.close(),encoder?.close?.()]);}finally{await lease.close();}}}
+  finally{if(stream)await stream.close();else{try{await Promise.all([readyWatcher?.close?.(),source?.close(),encoder?.close?.()]);}finally{await lease.close();}}}
   if(!current)refuse();
   throw error;
  }

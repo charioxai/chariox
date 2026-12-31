@@ -598,6 +598,7 @@ export class DirectVideoCapture {
       const reply = await this.connection.send('Runtime.evaluate', { expression: expr, ...this.contextParam(), returnByValue: true }, this.sessionId);
       this.installPending = false;
       const value = reply?.result?.value;
+      this.lastStartReason = typeof value?.reason === 'string' ? value.reason : null;
       if (!reply?.exceptionDetails && value?.ok === true) this.installed = true;
       if (this.closed || !this.valid() || !this.installed) {
         await this.cleanup();
@@ -696,4 +697,118 @@ export class DirectVideoEncoder {
     this.closed = true;
     await this.source.close();
   }
+}
+
+// Row 3241 (C3): watch an unready <video> (readyState < 2) inside the isolated world and notify
+// once it reaches readyState >= 2 AND passes a synchronous VideoFrame(el) readability probe.
+// Cross-origin tainted videos fail the probe, detach immediately, and stay undisturbed on screencast.
+function installDirectVideoReadyWatcher(world, args) {
+  const { ctlKey, bindingName, regionId } = args;
+  try {
+    if (typeof VideoFrame === 'undefined' || !world || typeof world.mediaNode !== 'function') return { ok: false };
+    const el = world.mediaNode(regionId);
+    if (!el || !el.isConnected || el.localName !== 'video') return { ok: false };
+    const emit = globalThis[bindingName];
+    if (typeof emit !== 'function') return { ok: false };
+    const events = ['loadeddata', 'canplay', 'playing', 'resize'];
+    let done = false;
+    const stop = () => {
+      if (done) return;
+      done = true;
+      for (const ev of events) {
+        try { el.removeEventListener(ev, check); } catch {}
+      }
+      delete globalThis[ctlKey];
+    };
+    const hasNativeOverlay = () => {
+      if (el.controls || (typeof el.hasAttribute === 'function' && el.hasAttribute('controls'))) return true;
+      const tracks = el.textTracks;
+      if (tracks && typeof tracks.length === 'number') {
+        for (let i = 0; i < tracks.length; i++) if (tracks[i]?.mode === 'showing') return true;
+      }
+      return false;
+    };
+    const hasBoxInset = () => {
+      const st = getComputedStyle(el);
+      if (!st) return false;
+      for (const prop of ['paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth']) {
+        if ((parseFloat(st[prop]) || 0) > 0) return true;
+      }
+      return false;
+    };
+    const check = () => {
+      if (done) return;
+      if (!el.isConnected || el.mediaKeys || hasNativeOverlay() || hasBoxInset()) { stop(); return; }
+      if (el.readyState < 2 || el.videoWidth < 2 || el.videoHeight < 2) return;
+      try {
+        const probe = new VideoFrame(el, { timestamp: 1 });
+        probe.close();
+      } catch {
+        // Cross-origin tainted or unreadable: keep browser protection untouched and stop watching.
+        stop();
+        return;
+      }
+      stop();
+      try { emit('READY'); } catch {}
+    };
+    globalThis[ctlKey] = { stop };
+    for (const ev of events) el.addEventListener(ev, check);
+    check();
+    return { ok: true };
+  } catch {
+    delete globalThis[ctlKey];
+    return { ok: false };
+  }
+}
+
+export function watchDirectVideoReady({ connection, sessionId, executionContextId, uniqueContextId = null, worldRef, regionId, onReady }) {
+  const token = randomUUID().replace(/-/g, '');
+  const ctlKey = `__chariox_dvr_ctl_${token}`;
+  const bindingName = `__chariox_dvr_emit_${token}`;
+  const contextParam = () => (uniqueContextId ? { uniqueContextId } : { contextId: executionContextId });
+  let closed = false, fired = false, off = null, closing = null;
+  const close = () => closing ??= (async () => {
+    closed = true;
+    off?.(); off = null;
+    await connection.send('Runtime.evaluate', { expression: `globalThis[${JSON.stringify(ctlKey)}]?.stop()`, ...contextParam(), returnByValue: true }, sessionId).catch(() => {});
+    await connection.send('Runtime.removeBinding', { name: bindingName }, sessionId).catch(() => {});
+    await connection.send('Runtime.evaluate', { expression: `delete globalThis[${JSON.stringify(bindingName)}]`, ...contextParam(), returnByValue: true }, sessionId).catch(() => {});
+  })();
+  return {
+    async start() {
+      if (closed) return false;
+      off = connection.subscribe(msg => {
+        if (closed || msg.sessionId !== sessionId) return;
+        if ((msg.method === 'Page.frameNavigated' && !msg.params?.frame?.parentId) ||
+          msg.method === 'Runtime.executionContextsCleared' ||
+          (msg.method === 'Runtime.executionContextDestroyed' && (
+            (uniqueContextId && msg.params?.executionContextUniqueId === uniqueContextId) ||
+            msg.params?.executionContextId === executionContextId
+          ))) {
+          void close();
+          return;
+        }
+        if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === bindingName && msg.params?.payload === 'READY') {
+          if (msg.params?.executionContextId !== undefined && msg.params.executionContextId !== executionContextId) return;
+          if (!fired && !closed) {
+            fired = true;
+            void close();
+            onReady?.();
+          }
+        }
+      });
+      try {
+        await connection.send('Runtime.addBinding', { name: bindingName, executionContextId }, sessionId);
+        if (closed) { await close(); return false; }
+        const expr = `(${installDirectVideoReadyWatcher.toString()})(${worldRef},${JSON.stringify({ ctlKey, bindingName, regionId })})`;
+        const reply = await connection.send('Runtime.evaluate', { expression: expr, ...contextParam(), returnByValue: true }, sessionId);
+        if (closed || reply?.exceptionDetails || reply?.result?.value?.ok !== true) { await close(); return false; }
+        return true;
+      } catch {
+        await close();
+        return false;
+      }
+    },
+    close,
+  };
 }

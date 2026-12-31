@@ -3992,14 +3992,22 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // The cause (a fixed token, never page text) or false: diagnostics and the service's settle window.
     const distorted = node => {
-      const [, , width, height] = box(node), [layoutWidth, layoutHeight] = layoutSize(node);
-      if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return 'size';
+      // Check the entire element + ancestor effect chain before admitting soft causes ('mask', 'size'),
+      // so a rotated/filtered/translucent/ancestor-masked video never hides behind 'size' or local 'mask'.
+      let soft = false;
       for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
         const style = (at.ownerDocument?.defaultView ?? window).getComputedStyle(at);
-        const cause = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : effectiveMask(style) ? 'mask' : '';
-        if (cause) return cause + (at === node ? '' : '_ancestor');
+        const unsafe = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : '';
+        if (unsafe) return unsafe + (at === node ? '' : '_ancestor');
+        if (effectiveMask(style)) {
+          if (at !== node) return 'mask_ancestor';
+          soft = 'mask';
+        }
       }
+      if (soft) return soft;
+      const [, , width, height] = box(node), [layoutWidth, layoutHeight] = layoutSize(node);
+      if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return 'size';
       // A script-disabled mirror cannot reliably paint video inside canvas fallback content.
       // Its region is already composited by Chrome and must use a root video patch.
       return node.namespaceURI === HTML && node.localName === 'canvas' ? 'canvas' : false;

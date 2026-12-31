@@ -2145,3 +2145,61 @@ test('Row 3241 C2: real Mirror2 scroll_to invokes reconcileScroll after scrollTo
     await leaseB.close();
   }
 });
+
+test('Row 3241 C3: real observer distorted() checks full effect chain before returning size or local mask, and rejects rotated non-square video & ancestor masks', () => {
+  const styles = new Map();
+  const baseStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', transform: 'none', filter: 'none',
+    backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none', perspective: 'none',
+    mixBlendMode: 'normal', clipPath: 'none', maskImage: 'none', webkitMaskImage: 'none', pointerEvents: 'auto',
+    backgroundColor: 'transparent', content: 'none', paddingLeft: '0px', paddingTop: '0px',
+    paddingRight: '0px', paddingBottom: '0px', fontFamily: 'sans-serif', fontWeight: '400',
+    fontStyle: 'normal', fontStretch: '100%', borderTopLeftRadius: '0px', borderTopRightRadius: '0px',
+    borderBottomLeftRadius: '0px', borderBottomRightRadius: '0px',
+  };
+  const o = makeObserverVm({ width: 800, height: 600, videoRect: { x: 40, y: 40, width: 225, height: 400 } });
+  // Non-square layout size 400x225 whose bounding rect is 225x400 (as after transform: rotate(90deg)).
+  o.video.offsetWidth = 400;
+  o.video.offsetHeight = 225;
+  o.win.DOMMatrixReadOnly = class DOMMatrixReadOnly {
+    constructor(t) {
+      const m = /^matrix\(([^)]+)\)$/.exec(String(t));
+      const nums = m ? m[1].split(',').map(Number) : [1, 0, 0, 1, 0, 0];
+      this.is2D = true;
+      [this.a, this.b, this.c, this.d, this.e, this.f] = nums;
+    }
+  };
+  o.win.getComputedStyle = el => {
+    const merged = { ...baseStyle, ...(styles.get(el) || {}) };
+    merged.getPropertyValue = p => merged[p] ?? merged[p.replace(/^-/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase())] ?? '';
+    return merged;
+  };
+
+  const readDistorted = () => o.obs.measureRegion(o.videoId).box.distorted;
+
+  // 1) Rotated non-square video: bounding rect differs from layout size AND transform is rotate(90deg) -> MUST return 'transform', not 'size'.
+  styles.set(o.video, { transform: 'matrix(0, 1, -1, 0, 0, 0)' });
+  assert.equal(readDistorted(), 'transform');
+
+  // 2) Pure size scaling (no transform/filter/opacity/blend/mask anywhere) -> returns 'size'.
+  styles.clear();
+  assert.equal(readDistorted(), 'size');
+
+  // 3) Video-local mask inside an ancestor with filter/opacity -> unsafe ancestor cause beats local 'mask'.
+  o.video._rect = { x: 40, y: 40, left: 40, top: 40, right: 440, bottom: 265, width: 400, height: 225 };
+  styles.set(o.video, { maskImage: 'linear-gradient(black, transparent)' });
+  styles.set(o.scroller, { opacity: '0.5' });
+  assert.equal(readDistorted(), 'opacity_ancestor');
+  styles.set(o.scroller, { filter: 'blur(2px)' });
+  assert.equal(readDistorted(), 'filter_ancestor');
+
+  // 4) Ancestor mask (even alongside local mask) -> returns 'mask_ancestor' (kept on composited path, NOT direct).
+  styles.set(o.scroller, { maskImage: 'linear-gradient(black, transparent)' });
+  assert.equal(readDistorted(), 'mask_ancestor');
+
+  // 5) Video-local mask with clean ancestors -> returns 'mask' (safe for direct overlay + syncOverlayMask).
+  styles.delete(o.scroller);
+  assert.equal(readDistorted(), 'mask');
+
+  o.obs.dispose();
+});

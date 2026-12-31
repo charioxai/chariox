@@ -550,18 +550,20 @@ export class Mirror2Regions {
           }finally{clearTimeout(timer);}
         },
         publishCurrent,publishBeside,isSteady:()=>attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved,matchesAnyNode:ids=>{for(const nid of ids)if(nodeAffectsAncestors(stream,nid,ancestorIds))return true;return false;},reconcileBoxes,isScrollPinned:()=>scrollPinned,reconcileScrollBox,markMoved:()=>{leaseMoved++;},hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),hasPresentedDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display&&!display.parked&&(display.hasShownFrame===true||(display.hasShownFrame===undefined&&Number(display.sequence)>0))),endDirectLease:()=>{leaseMoved++;scrollPinned=false;display?.endLease?.();},close:retire,
-        // Row 1218 / 1127: private isolated-world handle for direct VideoFrame capture of untransformed
-        // top-level <video> regions, including viewport/ancestor-clipped intersections >= 16px on each axis.
-        // Returns null when composited, cross-frame, or clipped to an unusable sliver (< 16px).
+        // Row 1218 / 1127 / 3241 (C3): private isolated-world handle for direct VideoFrame capture of
+        // top-level <video> regions (including clipped intersections >= 16px, video-local CSS mask, and
+        // pure CSS size scaling after verifying the full effect chain). Ancestor masks stay on the
+        // composited path so ancestor mask coordinate systems are preserved faithfully.
         directElement:()=>{
-          if(!alive()||measured.composited||request.region_id.includes(':'))return null;
+          const directSafe=!measured.composited||measured.composited==='mask'||measured.composited==='size';
+          if(!alive()||!directSafe||request.region_id.includes(':'))return null;
           if(measured.box[2]<=0||measured.box[3]<=0||measured.rect.width<2||measured.rect.height<2)return null;
           const clipped=Math.abs(measured.rect.x-measured.box[0])>=1||Math.abs(measured.rect.y-measured.box[1])>=1||
             Math.abs(measured.rect.width-measured.box[2])>=1||Math.abs(measured.rect.height-measured.box[3])>=1;
           if(clipped&&(measured.rect.width<16||measured.rect.height<16))return null;
           const world=stream.world;
           if(!world?.connection||!world?.sessionId||typeof world.ref!=='string'||!Number.isSafeInteger(world.contextId)||world.contextId<=0)return null;
-          return {connection:world.connection,sessionId:world.sessionId,executionContextId:world.contextId,uniqueContextId:world.uniqueContextId??null,worldRef:world.ref,regionId:request.region_id,clipped,elementWidth:measured.box[2],elementHeight:measured.box[3]};
+          return {connection:world.connection,sessionId:world.sessionId,executionContextId:world.contextId,uniqueContextId:world.uniqueContextId??null,worldRef:world.ref,regionId:request.region_id,clipped,elementWidth:measured.box[2],elementHeight:measured.box[3],compositedCause:measured.composited||null};
         },
         // Private attestation evidence from our isolated observer, never from
         // the subscribe request or the viewer's tile/mask coordinates.

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { DirectVideoCapture, DirectVideoEncoder } from './kernel-browser-direct-video.mjs';
+import { DirectVideoCapture, DirectVideoEncoder, watchDirectVideoReady } from './kernel-browser-direct-video.mjs';
 import { BrowserEncoder } from './kernel-browser-webcodecs.mjs';
 
 function makeVideoElement(overrides = {}) {
@@ -1252,4 +1252,49 @@ test('Row 1449: direct video encodes immediate seeked/loadeddata, walks Shadow D
   assert.equal(cap3.fenced, true, 'dynamically added showing track must retire DirectVideoCapture');
   assert.equal(trackListeners.get('addtrack')?.size ?? 0, 0, 'addtrack listener must be detached on retire');
   await cap3.close();
+});
+
+test('Row 3241 C3: watchDirectVideoReady promotes as soon as same-origin video reaches readyState>=2 and leaves tainted cross-origin videos undisturbed', async () => {
+  // 1. Unready same-origin video: DirectVideoCapture records video_not_ready; watchDirectVideoReady fires once readyState>=2.
+  const h1 = makeHarness({ videoOverrides: { readyState: 0, videoWidth: 0, videoHeight: 0 } });
+  const cap1 = new DirectVideoCapture({
+    connection: h1.connection, sessionId: 'session', executionContextId: 12, worldRef: '__world',
+    tab: { tab_id: 'tab', document_id: 'doc' }, regionId: 'n7', width: 640, height: 360, bitrate: 4_000_000, allowed: () => true,
+  });
+  assert.equal(await cap1.start(), false);
+  assert.equal(cap1.lastStartReason, 'video_not_ready');
+  await cap1.close();
+
+  let readyCount = 0;
+  const watcher1 = watchDirectVideoReady({
+    connection: h1.connection, sessionId: 'session', executionContextId: 12, worldRef: '__world',
+    regionId: 'n7', onReady: () => { readyCount++; },
+  });
+  await watcher1.start();
+  assert.equal(readyCount, 0, 'must not promote while readyState < 2');
+  h1.el.readyState = 2;
+  h1.el.videoWidth = 1280;
+  h1.el.videoHeight = 720;
+  h1.el.emitEvent('loadeddata');
+  assert.equal(readyCount, 1, 'must promote as soon as video becomes ready and readable');
+  assert.equal(h1.el.listenerCount('loadeddata'), 0, 'listeners must detach after promotion');
+  await watcher1.close();
+
+  // 2. Unready cross-origin tainted video: VideoFrame throws SecurityError when loaded -> MUST stay refused, NEVER promote.
+  const h2 = makeHarness({ videoOverrides: { readyState: 0, videoWidth: 0, videoHeight: 0 }, throwVideoFrame: true });
+  let taintedReadyCount = 0;
+  const watcher2 = watchDirectVideoReady({
+    connection: h2.connection, sessionId: 'session', executionContextId: 12, worldRef: '__world',
+    regionId: 'n7', onReady: () => { taintedReadyCount++; },
+  });
+  await watcher2.start();
+  h2.el.readyState = 4;
+  h2.el.videoWidth = 1280;
+  h2.el.videoHeight = 720;
+  h2.el.emitEvent('loadeddata');
+  h2.el.emitEvent('canplay');
+  h2.el.emitEvent('playing');
+  assert.equal(taintedReadyCount, 0, 'tainted cross-origin video must stay refused and never trigger promotion');
+  assert.equal(h2.el.listenerCount('loadeddata'), 0, 'listeners must detach once taint is observed');
+  await watcher2.close();
 });

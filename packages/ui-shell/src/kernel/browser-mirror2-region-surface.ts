@@ -391,6 +391,25 @@ const patchBox = (element: Element, owner: Document, root: HTMLElement, view: Wi
   const key = `${Math.round(docX * 100)},${Math.round(docY * 100)},${width},${height},${zoom},${cut.css}`
   return { x, y, width, height, docX, docY, zoom, clipPath: cut.css, shown: cut.visible && !offViewport, key }
 }
+const MASK_PROPS = ['mask-image', '-webkit-mask-image', 'mask-size', '-webkit-mask-size', 'mask-position', '-webkit-mask-position', 'mask-repeat', '-webkit-mask-repeat', 'mask-origin', 'mask-clip', 'mask-composite', 'mask-mode'] as const
+const syncOverlayMask = (video: HTMLVideoElement, element: Element, apply: boolean): void => {
+  if (!apply) {
+    for (const prop of MASK_PROPS) video.style.removeProperty(prop)
+    return
+  }
+  const style = element.ownerDocument?.defaultView?.getComputedStyle?.(element)
+  if (!style) return
+  const mask = style.getPropertyValue('mask-image') || style.getPropertyValue('-webkit-mask-image')
+  if (!mask || /^(?:none(?:\s*,\s*none)*)$/i.test(mask.trim())) {
+    for (const prop of MASK_PROPS) video.style.removeProperty(prop)
+    return
+  }
+  for (const prop of MASK_PROPS) {
+    const val = style.getPropertyValue(prop)
+    if (val) video.style.setProperty(prop, val, 'important')
+    else video.style.removeProperty(prop)
+  }
+}
 const writePatchBox = (patch: HTMLElement, { width, height, docX, docY, zoom, clipPath }: PatchBox): void => {
   patch.style.setProperty('width', `${width / zoom}px`, 'important'); patch.style.setProperty('height', `${height / zoom}px`, 'important')
   patch.style.setProperty('left', `${docX / zoom}px`, 'important'); patch.style.setProperty('top', `${docY / zoom}px`, 'important')
@@ -914,8 +933,9 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     }
     const connected = video.isConnected
     const box = patchBox(element, owner, r.doc.documentElement, view, r.x + (clip?.x ?? 0), r.y + (clip?.y ?? 0), clip?.width ?? width, clip?.height ?? height)
-    if (!placed || !connected || box.key !== lastPlaceKey) {
+      if (!placed || !connected || box.key !== lastPlaceKey) {
       writePatchBox(video, box)
+      if (originalVideo) syncOverlayMask(video, element, !clip?.layered)
       video.style.removeProperty('visibility')
       if (!connected) { patchBackdrop(r.doc); r.doc.documentElement.append(video) }
       raisePatch(video)

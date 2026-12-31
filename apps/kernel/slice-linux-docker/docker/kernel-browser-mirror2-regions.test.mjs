@@ -806,3 +806,31 @@ test('Row 2961: hasPresentedDisplay is false until the attached region display h
   assert.equal(childLease.isAlive(), false, 'evicted slot lease is retired');
   assert.equal(lease.isAlive(), true, 'top-level lease in slot 0 stays alive');
 });
+
+test('Row 3241 C3: directElement admits video-local mask and pure size while refusing mask_ancestor, filter, transform, opacity, blend, and canvas', async () => {
+  for (const [distorted, expectDirect] of [
+    [false, true],
+    ['mask', true],
+    ['size', true],
+    ['mask_ancestor', false],
+    ['filter', false],
+    ['filter_ancestor', false],
+    ['transform', false],
+    ['opacity', false],
+    ['opacity_ancestor', false],
+    ['blend', false],
+    ['canvas', false],
+  ]) {
+    const f = fixture();
+    f.stream.world = { connection: {}, sessionId: 's', ref: '__w', contextId: 5 };
+    f.setBoxes([{ id: 'n3', box: [10, 20, 400, 224], distorted }]);
+    const lease = await f.regions.resolve(f.target, 'owner');
+    try {
+      const direct = lease.directElement();
+      assert.equal(Boolean(direct), expectDirect, `distorted=${JSON.stringify(distorted)} expected direct=${expectDirect}`);
+      if (expectDirect && distorted) assert.equal(direct.compositedCause, distorted);
+    } finally {
+      await lease.close();
+    }
+  }
+});
