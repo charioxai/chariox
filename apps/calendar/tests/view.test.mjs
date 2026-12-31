@@ -1930,12 +1930,14 @@ test('row 1447: Month view fits 5 and 6 weeks without cutoff, switches to dots a
     startTimeValue: document.getElementById('startTime')?.value,
     endTimeValue: document.getElementById('endTime')?.value,
     startDateValue: document.getElementById('startDate')?.value,
+    startDateIso: document.getElementById('startDate')?.dataset.iso,
     hiddenStartValue: document.getElementById('start')?.value,
   }));
   assert.notEqual(editorInfo.startType, 'datetime-local', 'editor must not use browser-locale datetime-local AM/PM input');
   assert.notEqual(editorInfo.endType, 'datetime-local', 'editor must not use browser-locale datetime-local AM/PM input');
   assert.equal(editorInfo.startTimeVisible, true);
-  assert.equal(editorInfo.startDateValue, '2026-12-29');
+  assert.equal(editorInfo.startDateValue, '12/29/2026');
+  assert.equal(editorInfo.startDateIso, '2026-12-29');
   assert.equal(editorInfo.startTimeValue, '10:30');
   assert.equal(editorInfo.endTimeValue, '11:30');
   assert.equal(editorInfo.hiddenStartValue, '2026-12-29T10:30');
@@ -2008,20 +2010,102 @@ test('row 1447: /calendar/new navigation pre-fills the chosen day on both cold o
   });
   await page.goto('https://calendar.test/');
   await page.locator('#editor[open]').waitFor();
-  assert.equal(await page.inputValue('#startDate'), '2026-12-15');
-  assert.equal(await page.inputValue('#endDate'), '2026-12-15');
+  assert.equal(await page.inputValue('#startDate'), '12/15/2026');
+  assert.equal(await page.inputValue('#endDate'), '12/15/2026');
+  assert.equal(await page.locator('#startDate').getAttribute('data-iso'), '2026-12-15');
   assert.ok((await page.locator('#calendar option').count()) >= 1, 'writable calendar must be loaded on cold open');
 
   // Warm open while #editor is STILL open: switches day cleanly to 2026-12-22 without InvalidStateError.
   await page.evaluate(() => {
     window.__dispatchNav({ route: '/calendar/new', params: { startMs: '2026-12-22T00:00:00', create: '1' } });
   });
-  await page.waitForFunction(() => document.getElementById('startDate')?.value === '2026-12-22');
-  assert.equal(await page.inputValue('#endDate'), '2026-12-22');
+  await page.waitForFunction(() => document.getElementById('startDate')?.dataset.iso === '2026-12-22');
+  assert.equal(await page.inputValue('#startDate'), '12/22/2026');
+  assert.equal(await page.inputValue('#endDate'), '12/22/2026');
   await page.fill('#title', 'Booked from popover');
   await page.click('#save');
   await page.locator('#editor[open]').waitFor({ state: 'detached' });
   await page.getByText('Booked from popover', { exact: false }).first().waitFor();
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('row 1447: English interface with Spain region renders English month/weekday names with Monday-first weeks and DD/MM/YYYY editor dates', async (t) => {
+  const fixedNow = '2026-12-31T19:04:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  const uiDir = new URL('../ui/', import.meta.url);
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  t.after(() => browser.close());
+
+  const context = await browser.newContext({ timezoneId: 'Europe/Madrid', locale: 'es-ES', viewport: { width: 1060, height: 660 } });
+  const page = await context.newPage();
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(3000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  await page.exposeFunction('invoke', async (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/**', (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const file = pathname === '/' ? 'index.html' : pathname.slice(1);
+    const contentType = file.endsWith('.css')
+      ? 'text/css; charset=utf-8'
+      : file.endsWith('.mjs')
+        ? 'text/javascript; charset=utf-8'
+        : 'text/html; charset=utf-8';
+    return route.fulfill({ contentType, body: readFileSync(new URL(file, uiDir), 'utf8') });
+  });
+  await page.addInitScript(() => {
+    let listener = null;
+    window.__dispatchNav = (nav) => listener?.(nav);
+    window.chariox = {
+      call: (...args) => window.invoke(...args),
+      onNavigate: (fn) => { listener = fn; },
+    };
+  });
+  await page.goto('https://calendar.test/');
+  await page.locator('#grid.month').waitFor();
+
+  assert.equal(await page.locator('#period').textContent(), 'December 2026');
+  const weekdays = await page.locator('#grid .weekday').allTextContents();
+  assert.deepEqual(weekdays, ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']);
+
+  await page.locator('.date:not(.outside)', { hasText: /^15$/ }).click();
+  await page.waitForFunction(() => document.querySelector('#agenda .agenda-day')?.textContent?.includes('15'));
+  const agendaHeading = await page.locator('#agenda .agenda-day').first().textContent();
+  assert.equal(agendaHeading, 'Tuesday, 15 Dec');
+  const fullBodyText = await page.locator('main').innerText();
+  assert.doesNotMatch(fullBodyText, /diciembre|martes|jueves|lunes|dic\b/i);
+
+  // Open new-event editor for Dec 15: shows DD/MM/YYYY (15/12/2026) beside 09:00, never MM/DD/YYYY (12/15/2026).
+  await page.evaluate(() => {
+    window.__dispatchNav({ route: '/calendar/new', params: { startMs: '2026-12-15T00:00:00', create: '1' } });
+  });
+  await page.locator('#editor[open]').waitFor();
+  assert.equal(await page.inputValue('#startDate'), '15/12/2026');
+  assert.equal(await page.inputValue('#endDate'), '15/12/2026');
+  assert.equal(await page.inputValue('#startTime'), '09:00');
+  assert.equal(await page.inputValue('#start'), '2026-12-15T09:00');
+
+  // Typing a regional Spain date shifts the end date and saves on that day.
+  await page.fill('#title', 'Madrid review');
+  await page.fill('#startDate', '18/12/2026');
+  await page.locator('#startDate').dispatchEvent('change');
+  assert.equal(await page.inputValue('#endDate'), '18/12/2026');
+  assert.equal(await page.inputValue('#start'), '2026-12-18T09:00');
+  await page.click('#save');
+  await page.locator('#editor[open]').waitFor({ state: 'detached' });
+  await page.getByText('Madrid review', { exact: false }).first().waitFor();
+  assert.equal(await page.locator('#agenda .agenda-day').first().textContent(), 'Friday, 18 Dec');
   assert.deepEqual(errors, []);
   await context.close();
 });

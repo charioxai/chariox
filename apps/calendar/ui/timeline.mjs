@@ -1,4 +1,5 @@
 import { dragEvents } from './drag.mjs';
+import { interfaceLocaleForRegion } from './time.mjs';
 const minute = 60000;
 const nextDay = (day) => new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
 
@@ -122,7 +123,7 @@ function clockOf(keys, plan) {
   };
 }
 
-const zoneLabel = new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' });
+const zoneLabel = new Intl.DateTimeFormat(interfaceLocaleForRegion(), { timeZoneName: 'short' });
 function zone(date) {
   return zoneLabel.formatToParts(date).find((part) => part.type === 'timeZoneName').value;
 }

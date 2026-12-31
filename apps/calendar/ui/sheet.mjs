@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { instant, moment, wall, systemZone } from './time.mjs';
+import { formatInputDate, inputDatePlaceholder, instant, moment, parseInputDate, systemZone, wall } from './time.mjs';
 const el = (id) => document.getElementById(id);
 const dialog = el('editor');
 const detail = el('detail');
 const zones = new Set([systemZone, 'UTC', ...Intl.supportedValuesOf('timeZone')]);
 for (const zone of zones) el('zone').add(new Option(zone.replaceAll('_', ' '), zone));
 for (const option of el('reminder').options) el('second').add(option.cloneNode(true));
+const datePlaceholder = inputDatePlaceholder();
+for (const id of ['startDate', 'endDate', 'until']) {
+  const field = el(id);
+  if (field) field.placeholder = datePlaceholder;
+}
 const clockTimes = el('clock-times');
 if (clockTimes) {
   for (let h = 0; h < 24; h++) {
@@ -33,18 +38,44 @@ function normalizeTime(value) {
   return short ? '0' + short[1] + ':' + short[2] : trimmed;
 }
 
+function writeDateField(id, isoDate) {
+  const input = el(id);
+  const iso = parseInputDate(isoDate);
+  input.dataset.iso = iso;
+  input.value = iso ? formatInputDate(iso) : '';
+  input.setCustomValidity('');
+}
+
+function readDateField(id, normalize = false) {
+  const input = el(id);
+  const raw = input.value.trim();
+  if (!raw) {
+    input.dataset.iso = '';
+    input.setCustomValidity('');
+    return '';
+  }
+  const iso = parseInputDate(raw);
+  input.dataset.iso = iso;
+  input.setCustomValidity(iso ? '' : 'Use ' + datePlaceholder);
+  if (normalize && iso) {
+    const formatted = formatInputDate(iso);
+    if (input.value !== formatted) input.value = formatted;
+  }
+  return iso;
+}
+
 function writeWhen(name, raw) {
   const all = el('allDay').checked;
   const datePart = raw.slice(0, 10);
   const timePart = raw.length >= 16 ? raw.slice(11, 16) : name === 'start' ? '09:00' : '10:00';
-  el(name + 'Date').value = datePart;
+  writeDateField(name + 'Date', datePart);
   if (!all) el(name + 'Time').value = timePart;
   el(name).value = all ? datePart : datePart ? datePart + 'T' + timePart : '';
 }
 
 function syncWhen(name, normalize = false) {
   const all = el('allDay').checked;
-  const datePart = el(name + 'Date').value;
+  const datePart = readDateField(name + 'Date', normalize);
   if (all) {
     el(name).value = datePart;
     return;
@@ -59,7 +90,7 @@ function dateInputs() {
   const all = el('allDay').checked;
   for (const name of ['start', 'end']) {
     const timeInput = el(name + 'Time');
-    const currentDate = el(name + 'Date').value || el(name).value.slice(0, 10);
+    const currentDate = readDateField(name + 'Date') || el(name).value.slice(0, 10);
     const currentTime = timeInput.value || el(name).value.slice(11, 16) || (name === 'start' ? '09:00' : '10:00');
     timeInput.hidden = all;
     timeInput.required = !all;
@@ -134,20 +165,28 @@ export function eventSheet(invoke, refresh) {
       original.end = endMs;
     }
   }
-  el('startDate').addEventListener('change', shiftEnd);
+  el('startDate').addEventListener('change', () => {
+    syncWhen('start', true);
+    shiftEnd();
+  });
   el('startDate').addEventListener('input', shiftEnd);
   el('startTime').addEventListener('input', shiftEnd);
   el('startTime').addEventListener('change', () => {
     syncWhen('start', true);
     shiftEnd();
   });
-  el('endDate').addEventListener('change', trackDuration);
+  el('endDate').addEventListener('change', () => {
+    syncWhen('end', true);
+    trackDuration();
+  });
   el('endDate').addEventListener('input', trackDuration);
   el('endTime').addEventListener('input', trackDuration);
   el('endTime').addEventListener('change', () => {
     syncWhen('end', true);
     trackDuration();
   });
+  el('until').addEventListener('input', () => readDateField('until'));
+  el('until').addEventListener('change', () => readDateField('until', true));
   const guestSuggestions = el('guest-suggestions');
   let guestSuggestTimer = null;
   let guestSuggestedFor = 0;
@@ -222,7 +261,7 @@ export function eventSheet(invoke, refresh) {
     durationMs = Math.max(allDay ? 86400000 : 60000, original.end - original.start);
     for (const field of ['title', 'location', 'notes', 'url', 'repeat'])
       el(field).value = event?.[field] ?? '';
-    el('until').value = event?.until || '';
+    writeDateField('until', event?.until || '');
     el('travel').value = event?.travelMinutes ?? 0;
     el('free').value = event?.free ? 'free' : 'busy';
     el('guests').value = event?.guests.join(', ') ?? '';
@@ -309,6 +348,7 @@ export function eventSheet(invoke, refresh) {
   el('save').onclick = () => {
     syncWhen('start', true);
     syncWhen('end', true);
+    const untilIso = el('repeat').value ? readDateField('until', true) : '';
     if (!el('form').reportValidity()) return;
     const allDay = el('allDay').checked;
     const timeZone = el('zone').value;
@@ -336,7 +376,7 @@ export function eventSheet(invoke, refresh) {
           ? {
               url: el('url').value,
               repeat: el('repeat').value,
-              until: el('repeat').value ? el('until').value : '',
+              until: untilIso,
               travelMinutes: Number(el('travel').value),
               secondReminderMinutes: Number(el('second').value),
             }

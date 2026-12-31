@@ -5,6 +5,7 @@ import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { createPortal } from "react-dom"
 import type { Navigator } from "@chariox/terminal-domain"
+import { interfaceLocaleForRegion, is24HourLocale } from "./calendar-clock.js"
 import { useCalendarEvents } from "./data/use-calendar-events.js"
 import type { MachineAppEntry } from "./machine-apps.js"
 import { Icon } from "./icon.js"
@@ -73,13 +74,13 @@ export function firstDayOfWeekForLocale(locale?: string): number {
   return 1
 }
 
-/** Localized short weekday column headers ordered from the region's first day of the week. */
+/** Short weekday column headers in the interface language, ordered from the region's first day of the week. */
 export function weekdayHeadersForLocale(locale?: string): {
   readonly firstDay: number
   readonly labels: readonly { readonly day: number; readonly short: string }[]
 } {
   const firstDay = firstDayOfWeekForLocale(locale)
-  const fmt = new Intl.DateTimeFormat(locale, { weekday: "short" })
+  const fmt = new Intl.DateTimeFormat(interfaceLocaleForRegion(locale), { weekday: "short" })
   // 2026-01-04 is a Sunday (getDay() === 0).
   const labels = Array.from({ length: 7 }, (_, offset) => {
     const day = (firstDay + offset) % 7
@@ -189,10 +190,11 @@ export const CalendarPopover = memo(function CalendarPopover({ now, locale, load
   const date = picked ?? today
   const year = date.getFullYear(), month = date.getMonth()
   const { shortDate, formatTime, monthYearFormat, fullDateFormat, firstDay, weekdays } = useMemo(() => {
-    const shortFmt = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric" })
-    const timeFmt = new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" })
-    const monthYearFormat = new Intl.DateTimeFormat(locale, { month: "long", year: "numeric" })
-    const fullDateFormat = new Intl.DateTimeFormat(locale, { dateStyle: "full" })
+    const displayLocale = interfaceLocaleForRegion(locale)
+    const shortFmt = new Intl.DateTimeFormat(displayLocale, { month: "short", day: "numeric" })
+    const timeFmt = new Intl.DateTimeFormat(displayLocale, { hour: is24HourLocale(locale) ? "2-digit" : "numeric", minute: "2-digit" })
+    const monthYearFormat = new Intl.DateTimeFormat(displayLocale, { month: "long", year: "numeric" })
+    const fullDateFormat = new Intl.DateTimeFormat(displayLocale, { dateStyle: "full" })
     const { firstDay, labels } = weekdayHeadersForLocale(locale)
     return {
       shortDate: (value: Date) => shortFmt.format(value),

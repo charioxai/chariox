@@ -381,3 +381,34 @@ test("row 1447: popover agenda times follow the same 12h/24h locale as the bar a
   assert.match(usRow.querySelector(".calendar-agenda-time")?.textContent ?? "", /4:00\s*PM/i)
   assert.equal(usRow.querySelector(".calendar-agenda-title")?.textContent, "Design review")
 })
+
+test("row 1447: English interface with Spain region keeps English month and weekday names while taking Monday-first week, DMY dates, and 24h times from region", async () => {
+  const decNow = new Date(2026, 11, 31, 20, 4)
+  const decDay = (d: number, hour = 0) => new Date(2026, 11, d, hour).getTime()
+  render(<div className="terminal-os"><div className="shell">
+    <button>Clock</button>
+    <CalendarPopover
+      now={decNow}
+      locale="es-ES"
+      loadEvents={async () => [{ id: "e1", title: "Design review", startMs: decDay(15, 16), endMs: decDay(15, 17) }]}
+      onDismiss={() => {}}
+      openCalendar={() => {}}
+    />
+  </div></div>)
+  await screen.findByText("No events")
+  const panel = screen.getByRole("dialog")
+
+  assert.equal(panel.querySelector(".calendar-heading-button")?.textContent, "December 2026")
+  const headers = [...panel.querySelectorAll(".calendar-weekday")].map(el => el.textContent)
+  assert.deepEqual(headers, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])
+  assert.deepEqual(
+    weekdayHeadersForLocale("es-ES").labels.map(l => l.short),
+    ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+  )
+
+  fireEvent.click(within(panel).getByText("15"))
+  await screen.findByText("Design review")
+  assert.ok(panel.textContent!.includes("15 Dec"), `selected day heading should use English DMY order, got: ${panel.textContent}`)
+  assert.equal(panel.querySelector(".calendar-agenda-time")?.textContent, "16:00")
+  assert.doesNotMatch(panel.textContent!, /\b(diciembre|dic|lun|mar|mié|jue|vie|sáb|dom)\b/i)
+})

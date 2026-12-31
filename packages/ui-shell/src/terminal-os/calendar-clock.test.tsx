@@ -92,14 +92,22 @@ test("row 1447: desktop and phone clocks both follow the person's system locale 
   assert.equal(gbCompact.date, "31/12")
 
   const es = formatSystemBarClock(sample, "es-ES")
-  assert.match(es.date, /31/)
+  assert.equal(es.date, "Thu, 31 Dec")
   assert.equal(es.time, "17:05")
+  assert.doesNotMatch(es.date, /jue|dic/i)
+  const esMorning = formatSystemBarClock(new Date(2026, 11, 31, 8, 5), "es-ES")
+  assert.equal(esMorning.time, "08:05")
   const esCompact = formatCompactClock(sample, "es-ES")
   assert.equal(esCompact.time, "17:05")
   assert.equal(esCompact.date, "31/12")
 
+  const br = formatSystemBarClock(sample, "pt-BR")
+  assert.equal(br.date, "Thu, 31 Dec")
+  assert.equal(br.time, "17:05")
+  assert.equal(formatCompactClock(sample, "pt-BR").date, "31/12")
+
   const { container } = render(<Clock compact locale="es-ES" />)
-  assert.match(container.textContent!, /^\d{1,2}:\d{2} \d{2}\/\d{2}$/)
+  assert.match(container.textContent!, /^\d{2}:\d{2} \d{2}\/\d{2}$/)
 })
 
 test("row 1447: New entry in the clock popover opens Calendar with the chosen day pre-filled for creation", async () => {

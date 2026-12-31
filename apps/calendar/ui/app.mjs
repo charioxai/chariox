@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { timeline } from './timeline.mjs';
 import { settled } from './drag.mjs';
-import { clock } from './time.mjs';
+import { clock, firstDayOfWeek, formatDate } from './time.mjs';
 import { eventSheet } from './sheet.mjs';
 const el = (id) => document.getElementById(id);
 const invoke = (name, input = {}) => window.chariox.call('calendar_' + name, input);
@@ -17,7 +17,8 @@ function displayDay({ startMs, allDay }) {
     : day(instant);
 }
 const same = (d, v) => +day(v) === +day(d);
-const format = (d, options) => d.toLocaleDateString(undefined, options);
+const format = (d, options) => formatDate(d, options);
+const weekStart = firstDayOfWeek();
 const dateLabel = (d) => format(d, { weekday: 'long', month: 'short', day: 'numeric' });
 const grid = el('grid'),
   panel = el('panel');
@@ -125,7 +126,7 @@ function yearGrid() {
     button.onclick = () => openDate(date, 'month');
     for (let d = date; d.getMonth() === i; d = plus(d, 1)) {
       const label = element('span', d.getDate());
-      if (d.getDate() === 1) label.style.gridColumn = String(((d.getDay() + 6) % 7) + 1);
+      if (d.getDate() === 1) label.style.gridColumn = String(((d.getDay() - weekStart + 7) % 7) + 1);
       if (same(d, new Date())) label.className = 'current';
       button.append(label);
     }
@@ -218,7 +219,7 @@ async function render() {
   const current = ++sequence;
   const first = mode === 'month' ? new Date(selected.getFullYear(), selected.getMonth(), 1) : selected;
   const timed = mode === 'day' || mode === 'week';
-  const lead = (first.getDay() + 6) % 7;
+  const lead = (first.getDay() - weekStart + 7) % 7;
   const begin = mode === 'month' || timed ? plus(first, -lead) : first;
   const monthWeeks =
     mode === 'month'

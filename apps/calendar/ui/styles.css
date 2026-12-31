@@ -490,11 +490,12 @@ form label > * {
   gap: 6px;
   flex: 0 1 73%;
 }
-.when-inputs input[type='date'] {
+.when-inputs input.date-input {
   flex: 1 1 auto;
   min-width: 0;
+  font-variant-numeric: tabular-nums;
 }
-.when-inputs input[type='text'] {
+.when-inputs input[list='clock-times'] {
   width: 5.5em;
   flex: 0 0 auto;
   text-align: center;
