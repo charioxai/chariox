@@ -156,6 +156,8 @@ import { useNotificationAppOpener } from "./notification-app-opener.js"
 import { renderProgramTab } from "./programs/program-window.js"
 import { windowKeyOf } from "./window-registry.js"
 import { PaneAppLinkContext } from "./pane-references.js"
+import type { AppNavigationRequest } from "./app-deep-links.js"
+import { useAppLinkDescriptors } from "./data/use-app-link-readiness.js"
 import { useAppViews } from "./programs/app-views.js"
 import { installedAppDockId, useMachineApps, type MachineAppEntry } from "./machine-apps.js"
 import { SelectedMachineContext, useSelectedMachine, useSelectedMachineState } from "./selected-machine.js"
@@ -616,6 +618,14 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   }, [storage, device])
   const layout = usePersonLayout(device, look.changeLayout)
   const machineApps = useMachineApps(navigator, kernelChoicesOutline)
+  const appLinkDescriptors = useAppLinkDescriptors(navigator, machineApps, kernelChoicesOutline, storage)
+  const [appLinkUi, setAppLinkUi] = useState<typeof import("./app-deep-links-ui.js") | null>(null)
+  useEffect(() => {
+    if (machineApps.length === 0 || appLinkUi) return
+    let dead = false
+    void import("./app-deep-links-ui.js").then(m => { if (!dead) setAppLinkUi(m) })
+    return () => { dead = true }
+  }, [machineApps.length, appLinkUi])
   const calendarFor = (id: KernelId | null) => machineApps.find(app => app.kernelId === id && app.appId === "com.chariox.calendar" && app.channel === "release")
   const dock = useDock(layout, machineApps)
   const appIcons = useMemo(() => windowAppIcons(machineApps), [machineApps])
@@ -1127,12 +1137,14 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       openWorkflowRun: (kernelId, roomId, title, workflowId, runId) => {
         popouts.changeWindows({ kind: "room", tab: { id: "", title, kind: "room", kernel: kernelId, roomId, roomViews: ["agents", "workflows"], activeRoomView: "workflows", workflowId, workflowRunId: runId } })
       },
-      openAppView: (kernelId, installationId, name, windowMode) => {
+      openAppView: (kernelId, installationId, name, windowMode, navigation, roomId) => {
         if (compact && agentsPanel.open) agentsPanel.setOpen(false)
         setOverlay(null)
-        popouts.changeWindows({ kind: "app-view", kernel: kernelId, installationId, name, ...(windowMode ? { windowMode } : {}) })
+        selectMachineIfDifferent(kernelId)
+        popouts.changeWindows({ kind: "app-view", kernel: kernelId, installationId, name, ...(windowMode ? { windowMode } : {}), ...(navigation ? { navigation } : {}), ...(roomId ? { roomId } : {}) })
       },
       desktopApps: machineApps,
+      linkApps: appLinkDescriptors,
       carryRef,
       // The Room menu's own calls: a delete leaves at once with Undo, archive and rename answer once the kernel has.
       changeRoom: async (kernel, entry, roomChange) => {
@@ -1830,6 +1842,18 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     }
   }, [host])
   usePhoneOverlay(() => host, hasPhoneOverlay)
+  const openAppFromLink = useCallback(
+    (kernelId: KernelId, installationId: string, name: string, windowMode?: import("@chariox/terminal-domain").AppWindowMode, navigation?: AppNavigationRequest, roomId?: string) => {
+      if (compact && agentsPanel.open) agentsPanel.setOpen(false)
+      if (floating) parkPhoneAssistant()
+      openShellAppView(kernelId, installationId, name, windowMode, navigation, roomId)
+    },
+    [compact, agentsPanel, floating, parkPhoneAssistant, openShellAppView],
+  )
+  const appLinkContext = useMemo(
+    () => (appLinkDescriptors.length > 0 && appLinkUi ? appLinkUi.createDesktopAppLinkRenderer(appLinkDescriptors, openAppFromLink, selectedMachine.kernel?.id) : undefined),
+    [appLinkDescriptors, appLinkUi, openAppFromLink, selectedMachine.kernel?.id],
+  )
 
   return (
     <KioskWifiContext.Provider value={phone?.localWifi && phone.machine === localKernelId ? localKernelId : null}>
@@ -1852,7 +1876,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     <PersonNoticesContext.Provider value={personNotices}>
     <RemoteJobsContext.Provider value={remoteJobs ?? null}>
     <OpenSoftwareUpdateContext.Provider value={openSoftwareUpdate}><OpenAccountsContext.Provider value={openAccounts}><OpenCallAgentRemedyContext.Provider value={openCallAgentRemedy}><OpenAssistantContext.Provider value={openAssistantForInbox}><OpenPhoneContext.Provider value={openPhone}><OpenContactsContext.Provider value={openContacts}><OpenMessagesContext.Provider value={openMessages}><StoreAvailable.Provider value={stores.length > 0}><SmsKernels.Provider value={capable}><NonSmsKernels.Provider value={nonSms}><OpenMachinesRowContext.Provider value={openMachinesRow}>
-    <DownloadAnnouncementContext.Provider value={downloadAnnouncements}><WindowAppIcons.Provider value={appIcons}>
+    <DownloadAnnouncementContext.Provider value={downloadAnnouncements}><WindowAppIcons.Provider value={appIcons}><PaneAppLinkContext.Provider value={appLinkContext}>
     <CarryProvider key={session.status === "ready" ? session.principal : identity.lastPrincipal() ?? "loading"} state={session.status === "ready" ? session.state : null} change={change ?? undefined} navigator={navigator} controlsRef={carryRef}>
     <DeviceBatteryMode navigator={navigator} kernel={localKernelId} host={host} />
     {compact && topInset && !popouts.child ? <Suspense fallback={null}><PhoneStatusBar navigator={navigator} kernel={phoneKernel}
@@ -2010,7 +2034,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     ) : null}
     {screenLocked ? incomingCallSurface : null}
     </CarryProvider>
-    </WindowAppIcons.Provider></DownloadAnnouncementContext.Provider>
+    </PaneAppLinkContext.Provider></WindowAppIcons.Provider></DownloadAnnouncementContext.Provider>
     </OpenMachinesRowContext.Provider></NonSmsKernels.Provider></SmsKernels.Provider></StoreAvailable.Provider></OpenMessagesContext.Provider></OpenContactsContext.Provider></OpenPhoneContext.Provider></OpenAssistantContext.Provider></OpenCallAgentRemedyContext.Provider></OpenAccountsContext.Provider></OpenSoftwareUpdateContext.Provider>
     </RemoteJobsContext.Provider>
     </PersonNoticesContext.Provider>
@@ -2228,7 +2252,6 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
   const openAppView = useAppViews(changeWindows, selectAppMachine)
   // The Desktop shows the selected machine's Apps; links in a transcript still open the App of their own machine.
   const desktopApps = useMemo(() => machineApps.filter(app => app.kernelId === machine?.id), [machineApps, machine?.id])
-  const [appLinkUi, setAppLinkUi] = useState<typeof import("./app-deep-links-ui.js") | null>(null)
   const [openWithQueue, setOpenWithQueue] = useState<readonly import("./data/use-app-file-handoff.js").OpenWithDelivery[]>([])
   const openWithCtrl = useRef<import("./desktop-open-with.js").DesktopOpenWithController | null>(null)
   const latestOpenWith = useRef({ desktopApps, openAppView })
@@ -2245,13 +2268,6 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     return () => { dead = true; openWithCtrl.current?.close(); openWithCtrl.current = null }
   }, [storage])
   useEffect(() => { openWithCtrl.current?.sync(desktopApps, openAppView) }, [desktopApps, openAppView])
-  useEffect(() => {
-    if (machineApps.length === 0 || appLinkUi) return
-    let dead = false
-    void import("./app-deep-links-ui.js").then(m => { if (!dead) setAppLinkUi(m) })
-    return () => { dead = true }
-  }, [machineApps.length, appLinkUi])
-  const appLinkContext = useMemo(() => (machineApps.length > 0 && appLinkUi ? appLinkUi.createDesktopAppLinkRenderer(machineApps, openAppView) : undefined), [machineApps, appLinkUi, openAppView])
   const carry = useCarryAgent()
   useEffect(() => syncRoomBrowsers(roomBrowser, state), [roomBrowser, state])
   useEffect(() => () => syncRoomBrowsers(roomBrowser), [roomBrowser])
@@ -2411,12 +2427,12 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     registerOpenApp(openAppForNotification)
     return () => { registerOpenApp(null) }
   }, [registerOpenApp, openAppForNotification])
-  return <OpenAppContext.Provider value={openAppForNotification}><PaneAppLinkContext.Provider value={appLinkContext}>
+  return <OpenAppContext.Provider value={openAppForNotification}>
     {prepared.desks.map(desk => {
       const deskActive = desk.id === state.activeDeskId
       return <Desktop favorites={favorites} favoriteActions={favoriteActions} builtins={builtins} apps={desktopApps} openApp={openDesktopApp} key={desk.id} desk={desk} active={deskActive} compact={compact} actions={actions} tabLabel={desktopTabLabel} tabStatus={desktopTabStatus} tabAudio={tabAudio} renderTab={(tab, windowId, focused, tabActive = true, covered = false) => renderTab(tab, windowId, focused, deskActive && tabActive && !isTabPutAway(tab, desk.activeMachineId) && (!compact || desk.focusedWindowId === windowId), covered)} />
     })}
-  </PaneAppLinkContext.Provider></OpenAppContext.Provider>
+  </OpenAppContext.Provider>
 })
 
 /** Creates a workflow in `room`. The Room's workflow session stays open until `place` has put its window on the Desk, so the Desk cleanup cannot close it while the kernel answers. */

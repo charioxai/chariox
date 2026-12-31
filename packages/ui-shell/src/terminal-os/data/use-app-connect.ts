@@ -6,6 +6,7 @@ import { kernelConnectivity, type KernelId, type Navigator, type VaultEntry } fr
 import { vaultEntriesResource } from "@chariox/terminal-domain/vault"
 import { connectEntryOffers, connectFailureText, connectGrantRequest, createdEntryId, newConnectEntryRequest, readAppConnectNeeds, type AppConnectNeed } from "@chariox/terminal-domain/passkeys/app-connect"
 import { appAccountGranted, listAppAccountsRequest } from "@chariox/terminal-domain/passkeys/app-install-follow"
+import { notifyAppAccountsChanged } from "./use-app-link-readiness.js"
 import { useResource } from "./use-resource.js"
 
 /** The first credential of the installation that has no account yet; resets on target change and retries when the machine connects. */
@@ -59,7 +60,10 @@ export function useAppConnectForm(navigator: Navigator, kernelId: KernelId, inst
         chosen = made
       }
       const granted = await navigator.requestKernel(kernelId, connectGrantRequest(installationId, need, chosen))
-      if (appAccountGranted(granted, installationId, { account: need.credential, credential: need.credential, host: need.host, allow: need.allow, vaultEntry: chosen })) return null
+      if (appAccountGranted(granted, installationId, { account: need.credential, credential: need.credential, host: need.host, allow: need.allow, vaultEntry: chosen })) {
+        notifyAppAccountsChanged(kernelId, installationId)
+        return null
+      }
       if (made) await navigator.requestKernel(kernelId, { OwnerVault: { action: "delete", id: made } }).catch(() => undefined)
       return connectFailureText(need.host, granted)
     } catch (error) {

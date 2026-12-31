@@ -18,6 +18,8 @@ import {
 import { assignWindowToSlot, makeArrangementDraft, resizeCustomArrangement, selectArrangement } from "@chariox/terminal-os-model/dist/desk-arrangement.js"
 
 import type { AgentPaneCommand, AgentPaneCommandResult } from "../agent-pane-commands.js"
+import { matchAppDeepLink, resolveAppDeepLinkOpen, type AppLinkDescriptor, type AppNavigationRequest } from "../app-deep-links.js"
+import { enrichAppLinkDescriptors } from "../data/use-app-link-readiness.js"
 import type { BrowserRestartHost } from "@chariox/terminal-domain/dist/data/settings-ui-actions.js"
 import type { AgentSettingField, AgentSettingResult } from "./agent-setting-action.js"
 import type { CarryControls } from "../carry-state.js"
@@ -101,10 +103,12 @@ export interface ShellUiContext {
   readonly openMachinesRow?: (processId: string) => void
   /** Opens a workflow run in its Room's Workflows view. */
   readonly openWorkflowRun?: (kernelId: KernelId, roomId: string, title: string, workflowId: string, runId: string) => void
-  /** Opens an installed App's view in its own window. */
-  readonly openAppView?: (kernelId: KernelId, installationId: string, name: string, windowMode?: AppWindowMode) => void
+  /** Opens an installed App's view in its own window, optionally navigating to a deep-link route. */
+  readonly openAppView?: (kernelId: KernelId, installationId: string, name: string, windowMode?: AppWindowMode, navigation?: AppNavigationRequest, roomId?: string) => void
   /** Installed Chariox Apps across connected machines, from `desktopAppsResource`. */
   readonly desktopApps?: readonly DesktopAppEntry[]
+  /** Link-enriched installed Apps (with online, shared, and account-readiness state) for `app.open_link`. */
+  readonly linkApps?: readonly (AppLinkDescriptor & { readonly kernelId: KernelId })[]
   /** Controls the carried agent (toggle, collapse, maximize, return, stop). */
   readonly carry?: Pick<CarryControls, "carried" | "toggle" | "collapse" | "maximize" | "returnToPane" | "forget"> | null
   /** Page origin for collaborator invite links. */
@@ -561,6 +565,35 @@ export function runShellUiAction(context: ShellUiContext, action: string, input:
       if (matches.length > 1) fail("ambiguous_app", `Several Apps on ${kernel.name} match "${wanted}": installations ${listed(matches.map(app => app.installationId))}. Use one installation id.`)
       context.openInstalledApp(matches[0]!)
       return { opened: matches[0]!.name, machine: kernel.name }
+    }
+    case "app.open_link": {
+      const url = required(input, "url")
+      const machine = text(input, "machine")
+      const roomQuery = text(input, "room")
+      const preferredKernel = machine !== undefined ? kernelNamed(context, machine) : context.currentKernel
+      const resolvedRoom = roomQuery !== undefined ? roomNamed(context, machine, roomQuery) : null
+      const scope = {
+        kernelId: resolvedRoom?.kernel.id ?? preferredKernel?.id ?? null,
+        roomId: resolvedRoom?.entry.room.id ?? null,
+        selectedKernelId: context.currentKernel?.id ?? null,
+      }
+      const kernelsById = new Map(context.outline.map(kernel => [kernel.id, kernel]))
+      const candidates = context.linkApps ?? enrichAppLinkDescriptors(context.desktopApps ?? [], context.outline, true)
+      const match = matchAppDeepLink(url, candidates, scope)
+      if (!match) fail("app_link_not_matched", `No connected installed App on your online machines handles "${url}".`)
+      const resolved = resolveAppDeepLinkOpen(candidates, match, scope)
+      if (!resolved) fail("app_link_not_matched", `No connected installed App on your online machines handles "${url}".`)
+      if (!context.openAppView) fail("app_open_unavailable", "App windows are unavailable in this shell.")
+      context.openAppView(resolved.target.kernelId, resolved.target.installationId, resolved.target.name, match.windowMode, resolved.navigation, scope.roomId ?? undefined)
+      const targetKernel = kernelsById.get(resolved.target.kernelId)
+      return {
+        opened: resolved.target.name,
+        appId: resolved.target.appId,
+        installationId: resolved.target.installationId,
+        machine: targetKernel?.name ?? resolved.target.kernelId,
+        route: match.route,
+        params: match.params,
+      }
     }
     case "room.open": {
       const { kernel, entry } = roomNamed(context, text(input, "machine"), required(input, "room"))
@@ -1297,6 +1330,7 @@ export function shellUiControl(action: string, input: Input, focusedWindowId: st
     }
     case "dock.keep": case "dock.remove": case "dock.reorder": return app ? `dock:${app}` : null
     case "extensions.open_app": return app ? `app:${app.trim()}` : "dock:apps"
+    case "app.open_link": return "dock:apps"
     case "dock.hide": case "dock.show": return "bar:toggle-dock"
     case "prompt.hide": return input.hidden === true ? "prompt:hide" : "prompt:show"
     case "desk.switch": case "desk.add": case "desk.previous": case "desk.next": case "desk.overview": case "desk.remove": return "bar:desk-overview"

@@ -50,6 +50,34 @@
     }
   },
   {
+    "name": "app.open_link",
+    "description": "Open an https:// or chariox-app:// link in the matching connected App on one of your own online machines (read-only view navigation, as clicking the link in a conversation does). url is the link to open; machine and room optionally prefer that machine or Room's dev App.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "room.open",
     "description": "Open a Room, or bring its window forward, at one of its agents if named. room and agent are an id or a name; machine is a kernel id or name, the current machine if absent. With at_sequence and text (words of that line) it shows that line of the agent's conversation, as a search hit in the agents panel does.",
     "inputSchema": {
