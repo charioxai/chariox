@@ -290,6 +290,7 @@ pub struct Speaker {
     bytes_a_second: u32,
     /// When everything it was given so far is heard, if it plays without a break.
     heard_by: Instant,
+    has_spoken: bool,
 }
 
 /// A player that is this much late has stopped playing: its sound device is gone, or it hangs.
@@ -312,10 +313,19 @@ impl Speaker {
             process,
             bytes_a_second: rate * 2,
             heard_by: Instant::now(),
+            has_spoken: false,
         })
     }
 
+    /// Whether any PCM audio has been written to this player yet.
+    pub fn has_spoken(&self) -> bool {
+        self.has_spoken
+    }
+
     pub async fn say(&mut self, sound: &[u8]) -> std::io::Result<()> {
+        if !sound.is_empty() {
+            self.has_spoken = true;
+        }
         let lasts = sound.len() as f64 / f64::from(self.bytes_a_second.max(1));
         self.heard_by = self.heard_by.max(Instant::now()) + Duration::from_secs_f64(lasts);
         let give = async {
