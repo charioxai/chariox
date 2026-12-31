@@ -70,7 +70,8 @@
     height: 5px;
     background: var(--cal-color, var(--cal-0));
   }
-  .date span ~ span {
+  .date span ~ span,
+  .date .more {
     display: none;
   }
   aside {

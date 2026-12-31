@@ -10,6 +10,11 @@ import { SANDBOX } from '../../../packages/app-view-host/document.mjs';
 import { SOURCE_PREFIX, SOURCE_SUFFIX } from '../../../packages/app-view-host/bundle.mjs';
 
 const stage = process.env.CALENDAR_STAGE;
+async function fillWhen(page, name, value) {
+  const [datePart, timePart] = value.split('T');
+  await page.fill('#' + name + 'Date', datePart);
+  if (timePart) await page.fill('#' + name + 'Time', timePart);
+}
 test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) => {
   const browser = await chromium.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
@@ -295,8 +300,8 @@ test('all-day dates stay on the selected day east and west of UTC', { skip: !sta
     await page.click('#add');
     await page.fill('#title', 'Day off');
     await page.check('#allDay');
-    await page.fill('#start', '2030-01-01');
-    await page.fill('#end', '2030-01-02');
+    await fillWhen(page, 'start', '2030-01-01');
+    await fillWhen(page, 'end', '2030-01-02');
     await page.click('#save');
     await page.locator('#undo').waitFor({ timeout: 2000 });
     assert.match(await page.locator('#period').innerText(), /Jan 1$/);
@@ -365,7 +370,7 @@ test(
       }
       if (fall) {
         await page.fill('#title', 'Late hour');
-        await page.fill('#start', date + 'T01:15');
+        await fillWhen(page, 'start', date + 'T01:15');
         await page.click('#save');
         await page.click('#grid .event');
         await page.click('#edit');
@@ -563,8 +568,10 @@ test('navigating past one year loads remote events on demand and survives Sync',
   await page.locator('.mini', { hasText: 'July' }).click();
   await page.locator('#grid.month').waitFor();
   await page.getByText('Summer 2031 Summit', { exact: false }).first().waitFor();
-  // Click July 15 and create another event on the secondary calendar, then Sync
-  await page.locator('.date:not(.outside)', { hasText: 'Summer 2031 Summit' }).click();
+  // Click July 15 to select in Month view, then again to drill into Day view, and create another event on the secondary calendar
+  const july15 = page.locator('.date:not(.outside)', { hasText: 'Summer 2031 Summit' });
+  await july15.click();
+  await page.locator('.date[aria-pressed="true"]', { hasText: 'Summer 2031 Summit' }).click();
   await page.locator('#grid.day').waitFor();
   await page.click('#add');
   await page.selectOption('#calendar', secCal.id);
@@ -906,7 +913,7 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   // Edit Client Sync (45 min): changing Start from 09:00 to 14:00 auto-shifts End to 14:45
   await page.click('#edit');
   await page.locator('#editor').waitFor({ state: 'visible' });
-  await page.fill('#start', '2030-01-02T14:00');
+  await fillWhen(page, 'start', '2030-01-02T14:00');
   assert.equal(await page.inputValue('#end'), '2030-01-02T14:45');
   await page.click('#save');
   await page.locator('#editor').waitFor({ state: 'hidden' });
@@ -920,28 +927,29 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   // New timed draft: moving Start earlier (09:00-10:00 -> 08:00) preserves 1-hour duration (-> 09:00)
   await page.click('#add');
   await page.fill('#title', 'Early Standup');
-  await page.fill('#start', '2030-01-10T09:00');
-  await page.fill('#end', '2030-01-10T10:00');
-  await page.fill('#start', '2030-01-10T08:00');
+  await fillWhen(page, 'start', '2030-01-10T09:00');
+  await fillWhen(page, 'end', '2030-01-10T10:00');
+  await fillWhen(page, 'start', '2030-01-10T08:00');
   assert.equal(await page.inputValue('#end'), '2030-01-10T09:00');
 
   // All-day draft duration preservation: moving earlier AND later preserves 2-day span
   await page.check('#allDay');
-  await page.fill('#start', '2030-01-10');
-  await page.fill('#end', '2030-01-12');
-  await page.fill('#start', '2030-01-08');
+  await fillWhen(page, 'start', '2030-01-10');
+  await fillWhen(page, 'end', '2030-01-12');
+  await fillWhen(page, 'start', '2030-01-08');
   assert.equal(await page.inputValue('#end'), '2030-01-10');
-  await page.fill('#start', '2030-01-13');
+  await fillWhen(page, 'start', '2030-01-13');
   assert.equal(await page.inputValue('#end'), '2030-01-15');
   await page.click('#cancel');
 
-  // Second occurrence of Weekly Checkin (Jan 9) hides Edit and shows series guidance
+  // Second occurrence of local Weekly Checkin (Jan 9) allows Edit (this event only vs future events)
   await page.locator('.date:not(.outside)', { hasText: /^9/ }).click();
+  await page.locator('.date[aria-pressed="true"]', { hasText: /^9/ }).click();
   await page.locator('#grid.day').waitFor();
   await page.locator('#grid .event', { hasText: 'Weekly Checkin' }).click();
   await page.locator('#detail').waitFor({ state: 'visible' });
-  assert.equal(await page.locator('#edit').isHidden(), true);
-  assert.match(await page.locator('#summary').innerText(), /Edit the first event to change this series/);
+  assert.equal(await page.locator('#edit').isVisible(), true);
+  assert.doesNotMatch(await page.locator('#summary').innerText(), /Edit the first event to change this series/);
   assert.equal(await page.locator('#summary a').count(), 0);
   await page.click('#close');
 
@@ -949,6 +957,7 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   await page.click('#back');
   await page.locator('#grid.month').waitFor();
   await page.getByRole('button', { name: 'Thursday, Jan 3', exact: true }).click();
+  await page.locator('.date[aria-pressed="true"][aria-label="Thursday, Jan 3"]').click();
   await page.locator('#grid.day').waitFor();
   await page.locator('#grid .event', { hasText: 'Remote Recurring' }).click();
   await page.locator('#detail').waitFor({ state: 'visible' });
@@ -1408,4 +1417,545 @@ test('row 2517: phone shows all 5 view tabs with zero overflow, CalDAV editor ex
     }
     await context.close();
   }
+});
+
+test('row 1447: Month view selects a tapped day in place for the split agenda, drills into Day on second tap, and shows +N more over 2 events', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = '2030-01-02T10:00:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  const at = (iso) => Date.parse(iso);
+  app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Today Coffee',
+    startMs: at('2030-01-02T09:00:00Z'),
+    endMs: at('2030-01-02T10:00:00Z'),
+    timeZone: 'UTC',
+  });
+  for (const [index, title] of ['First', 'Second', 'Third', 'Fourth'].entries()) {
+    const startHour = String(8 + index).padStart(2, '0');
+    const endHour = String(9 + index).padStart(2, '0');
+    app.tools.calendar_create({
+      calendarId: 'local',
+      title,
+      startMs: at(`2030-01-15T${startHour}:00:00Z`),
+      endMs: at(`2030-01-15T${endHour}:00:00Z`),
+      timeZone: 'UTC',
+    });
+  }
+
+  for (const [width, height] of [
+    [1280, 800],
+    [390, 844],
+  ]) {
+    const context = await browser.newContext({
+      timezoneId: 'UTC',
+      locale: 'en-US',
+      viewport: { width, height },
+    });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(3000);
+    await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+    await page.route('https://calendar.test/', (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+        body: '<!doctype html><div id="' + source.rootId + '"></div>',
+      }),
+    );
+    await page.goto('https://calendar.test/');
+    await page.addStyleTag({ content: source.style });
+    await page.evaluate(() => {
+      window.chariox = { call: window.invoke };
+    });
+    await page.addScriptTag({ content: source.script });
+    await page.locator('#grid.month').waitFor();
+
+    const jan15 = page.locator('#grid.month .date:not(.outside)', { hasText: /^15/ });
+    const more = jan15.locator('.more');
+    assert.equal(await more.textContent(), '+2 more');
+    if (width > 720) assert.ok(await more.isVisible(), 'desktop Month cell shows +2 more overflow count');
+    else assert.ok(await more.isHidden(), 'phone Month cell keeps compact dot without +N text');
+
+    // First tap selects Jan 15 in place inside Month view and updates the split agenda.
+    await jan15.click();
+    await page.locator('#grid.month .date[aria-pressed="true"]', { hasText: /^15/ }).waitFor();
+    await page.locator('#agenda .event', { hasText: 'Fourth' }).waitFor();
+
+    // Second tap on the already-selected day drills into Day view.
+    await page.locator('#grid.month .date[aria-pressed="true"]', { hasText: /^15/ }).click();
+    await page.locator('#grid.day').waitFor();
+    await page.getByRole('heading', { name: 'Tuesday, Jan 15', exact: true, level: 1 }).waitFor();
+    await context.close();
+  }
+});
+
+test('row 1447: tapping an empty time in Day and Week creates at :00 or :30, and tapping the empty All-day strip creates an all-day event', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = '2030-01-02T09:00:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  const context = await browser.newContext({
+    timezoneId: 'UTC',
+    locale: 'en-US',
+    viewport: { width: 390, height: 844 },
+  });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(3000);
+  await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.locator('#grid.month').waitFor();
+
+  for (const mode of ['day', 'week']) {
+    await page.click(`[data-mode="${mode}"]`);
+    await page.locator(`#grid.${mode}`).waitFor();
+
+    // Tapping the upper half of 10:00 opens at 10:00-11:00; lower half opens at 10:30-11:30.
+    const slot10 = page.locator(`#grid.${mode} .slot[aria-label*="Jan 2"][aria-label*="10:00"]`);
+    await slot10.scrollIntoViewIfNeeded();
+    const box = await slot10.boundingBox();
+    await slot10.click({ position: { x: Math.max(4, box.width / 2), y: Math.round(box.height * 0.25) } });
+    await page.locator('#editor[open]').waitFor();
+    assert.equal(await page.inputValue('#start'), '2030-01-02T10:00', `${mode} upper half starts at :00`);
+    assert.equal(await page.inputValue('#end'), '2030-01-02T11:00');
+    await page.click('#cancel');
+    await page.locator('#editor').waitFor({ state: 'hidden' });
+
+    await slot10.click({ position: { x: Math.max(4, box.width / 2), y: Math.round(box.height * 0.75) } });
+    await page.locator('#editor[open]').waitFor();
+    assert.equal(await page.inputValue('#start'), '2030-01-02T10:30', `${mode} lower half starts at :30`);
+    assert.equal(await page.inputValue('#end'), '2030-01-02T11:30');
+    await page.click('#cancel');
+    await page.locator('#editor').waitFor({ state: 'hidden' });
+
+    // Even with zero all-day events, the All-day strip stays tappable and opens an All-day editor for that day.
+    const allDaySlot = page.locator(`#grid.${mode} .all-day-slot[aria-label*="Jan 2"]`);
+    await allDaySlot.waitFor({ state: 'visible' });
+    await allDaySlot.click();
+    await page.locator('#editor[open]').waitFor();
+    assert.equal(await page.isChecked('#allDay'), true, `${mode} All-day strip opens editor with All-day checked`);
+    assert.equal(await page.inputValue('#start'), '2030-01-02');
+    assert.equal(await page.inputValue('#end'), '2030-01-03');
+    await page.click('#cancel');
+    await page.locator('#editor').waitFor({ state: 'hidden' });
+  }
+});
+
+test('row 1447: Search shows status while typing, empty result, date-grouped results jumping back to the day, and List spans 90 days; repeating editor offers this-only vs future scope', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = '2030-01-02T09:00:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Spring Review',
+    startMs: Date.parse('2030-03-01T14:00:00Z'),
+    endMs: Date.parse('2030-03-01T15:00:00Z'),
+    timeZone: 'UTC',
+  });
+  app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Weekly Standup',
+    startMs: Date.parse('2030-01-02T10:00:00Z'),
+    endMs: Date.parse('2030-01-02T10:30:00Z'),
+    repeat: 'WEEKLY',
+    until: '2030-01-23',
+    timeZone: 'UTC',
+  });
+
+  const context = await browser.newContext({
+    timezoneId: 'UTC',
+    locale: 'en-US',
+    viewport: { width: 390, height: 844 },
+  });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(3000);
+  let holdSearch = null;
+  await page.exposeFunction('invoke', async (name, input) => {
+    if (name === 'calendar_search' && input.query === 'spring') {
+      await new Promise((resolve) => { holdSearch = resolve; });
+    }
+    return app.tools[name](input);
+  });
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.locator('#grid.month').waitFor();
+
+  // 1. List view shows events up to 90 days ahead (including March 1, 58 days out).
+  await page.click('[data-mode="list"]');
+  await page.locator('#grid.list').waitFor();
+  await page.locator('#grid.list .event', { hasText: 'Spring Review' }).waitFor();
+
+  // 2. Search shows "Searching…" while in flight, groups results by date heading, jumps back to the day, and reports empty result.
+  await page.click('#search');
+  await page.locator('#searchDialog[open]').waitFor();
+  await page.fill('#searchInput', 'spring');
+  await page.locator('#searchStatus', { hasText: 'Searching…' }).waitFor();
+  holdSearch();
+  await page.locator('#searchResults h2 .agenda-day', { hasText: /Mar 1/ }).waitFor();
+  await page.locator('#searchResults .event', { hasText: 'Spring Review' }).click();
+  await page.locator('#detail[open]').waitFor();
+  await page.click('#close');
+  await page.locator('#grid.day').waitFor();
+  await page.getByRole('heading', { name: 'Friday, Mar 1', exact: true, level: 1 }).waitFor();
+
+  await page.click('#search');
+  await page.fill('#searchInput', 'zzz-nonexistent');
+  await page.locator('#searchStatus', { hasText: 'No matching events' }).waitFor();
+  await page.click('#searchClose');
+
+  // 3. Repeating event: opening 2nd occurrence (Jan 9) offers Edit and lets the user choose "This event only".
+  await page.click('#today');
+  await page.click('[data-mode="month"]');
+  await page.locator('#grid.month').waitFor();
+  await page.locator('.date:not(.outside)', { hasText: /^9/ }).click();
+  await page.locator('.date[aria-pressed="true"]', { hasText: /^9/ }).click();
+  await page.locator('#grid.day').waitFor();
+  await page.locator('#grid.day .event', { hasText: 'Weekly Standup' }).click();
+  await page.locator('#detail[open]').waitFor();
+  await page.locator('#edit').waitFor({ state: 'visible' });
+  await page.click('#edit');
+  await page.locator('#editor[open]').waitFor();
+  await page.fill('#title', 'One-off Standup');
+  await page.click('#save');
+  await page.locator('#repeatScope').waitFor({ state: 'visible' });
+  await page.click('#scopeThis');
+  await page.locator('#editor').waitFor({ state: 'hidden' });
+  await page.locator('#grid.day .event', { hasText: 'One-off Standup' }).waitFor();
+  // Jan 16 still has original "Weekly Standup".
+  const eventsJan = app.tools.calendar_events({
+    startMs: Date.parse('2030-01-01T00:00:00Z'),
+    endMs: Date.parse('2030-01-25T00:00:00Z'),
+  }).events;
+  assert.deepEqual(
+    eventsJan.map((e) => e.title),
+    ['Weekly Standup', 'One-off Standup', 'Weekly Standup', 'Weekly Standup'],
+  );
+});
+
+test('row 1447: Month view clearly marks today with an iOS-style circular badge both with and without shell theme tokens', async (t) => {
+  const fixedNow = '2026-12-28T10:00:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  const uiDir = new URL('../ui/', import.meta.url);
+  const stagedSource = stage
+    ? (() => {
+        const html = readFileSync(stage + '/ui/index.html', 'utf8');
+        return JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+      })()
+    : null;
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  t.after(() => browser.close());
+
+  for (const withTokens of [false, true]) {
+    const context = await browser.newContext({ timezoneId: 'UTC', locale: 'en-US', viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(3000);
+    await page.exposeFunction('invoke', async (name, input) => app.tools[name](input));
+    const themeCss = withTokens
+      ? ':root{--chariox-paper:white;--chariox-ink:black;--chariox-muted:dimgray;--chariox-line:lightgray;--chariox-action-fill:black;--chariox-action-label:white;--chariox-panel:whitesmoke;--chariox-surface-selected:lightgray;--chariox-status-unread:steelblue;--chariox-danger:firebrick;--chariox-button-curve:10px;--chariox-pane-curve:16px;--chariox-ui-font:system-ui}'
+      : '';
+    if (stagedSource) {
+      await page.route('https://calendar.test/', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+          body: '<!doctype html><div id="' + stagedSource.rootId + '"></div>',
+        }),
+      );
+      await page.goto('https://calendar.test/');
+      await page.addStyleTag({ content: themeCss + stagedSource.style });
+      await page.evaluate(() => {
+        window.chariox = { call: window.invoke };
+      });
+      await page.addScriptTag({ content: stagedSource.script });
+    } else {
+      await page.route('https://calendar.test/**', (route) => {
+        const pathname = new URL(route.request().url()).pathname;
+        const file = pathname === '/' ? 'index.html' : pathname.slice(1);
+        const contentType = file.endsWith('.css')
+          ? 'text/css; charset=utf-8'
+          : file.endsWith('.mjs')
+            ? 'text/javascript; charset=utf-8'
+            : 'text/html; charset=utf-8';
+        return route.fulfill({ contentType, body: readFileSync(new URL(file, uiDir), 'utf8') });
+      });
+      await page.addInitScript(() => {
+        window.chariox = { call: (...args) => window.invoke(...args) };
+      });
+      await page.goto('https://calendar.test/');
+      if (themeCss) await page.addStyleTag({ content: themeCss });
+    }
+    await page.locator('#grid.month').waitFor();
+
+    // 1. Initial load selects today (Dec 28): today's badge must be a visible filled circle distinct from ordinary days.
+    const initial = await page.evaluate(() => {
+      const todayBadge = document.querySelector('.date[aria-current="date"] b');
+      const otherBadge = document.querySelector('.date:not([aria-current]):not(.outside) b');
+      const ts = getComputedStyle(todayBadge);
+      const os = getComputedStyle(otherBadge);
+      return {
+        todayBg: ts.backgroundColor,
+        todayColor: ts.color,
+        todayRadius: parseFloat(ts.borderTopLeftRadius),
+        todayWeight: parseInt(ts.fontWeight, 10),
+        otherBg: os.backgroundColor,
+        otherColor: os.color,
+      };
+    });
+    assert.notEqual(
+      initial.todayBg,
+      'rgba(0, 0, 0, 0)',
+      `today badge must have a visible filled background (withTokens=${withTokens})`,
+    );
+    assert.notEqual(initial.todayBg, initial.otherBg, `today must stand out from ordinary days (withTokens=${withTokens})`);
+    assert.ok(initial.todayRadius >= 16, `today badge must be circular (>=16px radius), got ${initial.todayRadius} (withTokens=${withTokens})`);
+    assert.ok(initial.todayWeight >= 600, `today badge must be bold, got ${initial.todayWeight} (withTokens=${withTokens})`);
+
+    // 2. Selecting another day (Dec 15) keeps today visibly marked with accent colour/ring and distinct from both selected and ordinary days.
+    await page.locator('.date:not(.outside)', { hasText: /^15$/ }).click();
+    const afterSelect = await page.evaluate(() => {
+      const todayBadge = document.querySelector('.date[aria-current="date"] b');
+      const selectedBadge = document.querySelector('.date[aria-pressed="true"] b');
+      const otherBadge = document.querySelector('.date:not([aria-current]):not([aria-pressed="true"]):not(.outside) b');
+      const ts = getComputedStyle(todayBadge);
+      const ss = getComputedStyle(selectedBadge);
+      const os = getComputedStyle(otherBadge);
+      return {
+        todayColor: ts.color,
+        todayShadow: ts.boxShadow,
+        todayRadius: parseFloat(ts.borderTopLeftRadius),
+        todayWeight: parseInt(ts.fontWeight, 10),
+        selectedBg: ss.backgroundColor,
+        otherColor: os.color,
+      };
+    });
+    assert.notEqual(afterSelect.todayColor, afterSelect.otherColor, `unselected today must keep distinct accent colour (withTokens=${withTokens})`);
+    assert.notEqual(afterSelect.todayShadow, 'none', `unselected today must keep a visible circular ring (withTokens=${withTokens})`);
+    assert.ok(afterSelect.todayRadius >= 16, `unselected today ring must be circular (withTokens=${withTokens})`);
+    assert.notEqual(afterSelect.selectedBg, 'rgba(0, 0, 0, 0)', `selected other day must have a visible badge fill (withTokens=${withTokens})`);
+    if (withTokens) {
+      assert.notEqual(
+        initial.todayBg,
+        afterSelect.selectedBg,
+        'selected today fill (--chariox-status-unread) must be distinct from another selected day (--chariox-action-fill)',
+      );
+    }
+    await context.close();
+  }
+});
+
+test('row 1447: Month view fits 5 and 6 weeks without cutoff, switches to dots at small heights, and editor uses 24-hour time', async (t) => {
+  const fixedNow = '2026-12-29T09:20:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'All-Day Release',
+    startMs: Date.parse('2026-12-29T00:00:00Z'),
+    endMs: Date.parse('2026-12-30T00:00:00Z'),
+    allDay: true,
+    timeZone: 'UTC',
+  });
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Half-Hour Coffee',
+    startMs: Date.parse('2026-12-29T10:30:00Z'),
+    endMs: Date.parse('2026-12-29T11:30:00Z'),
+    timeZone: 'UTC',
+  });
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Six-Week August Event',
+    startMs: Date.parse('2026-08-31T10:00:00Z'),
+    endMs: Date.parse('2026-08-31T11:00:00Z'),
+    timeZone: 'UTC',
+  });
+
+  const uiDir = new URL('../ui/', import.meta.url);
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  t.after(() => browser.close());
+
+  const openCal = async (width, height) => {
+    const context = await browser.newContext({ timezoneId: 'UTC', locale: 'en-US', viewport: { width, height } });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(3000);
+    await page.exposeFunction('invoke', async (name, input) => app.tools[name](input));
+    await page.route('https://calendar.test/**', (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      const file = pathname === '/' ? 'index.html' : pathname.slice(1);
+      const contentType = file.endsWith('.css')
+        ? 'text/css; charset=utf-8'
+        : file.endsWith('.mjs')
+          ? 'text/javascript; charset=utf-8'
+          : 'text/html; charset=utf-8';
+      return route.fulfill({ contentType, body: readFileSync(new URL(file, uiDir), 'utf8') });
+    });
+    await page.addInitScript(() => {
+      window.chariox = { call: (...args) => window.invoke(...args) };
+    });
+    await page.goto('https://calendar.test/');
+    await page.locator('#grid.month').waitFor();
+    return { context, page };
+  };
+
+  // 1. Desktop Calendar window inside 1440x900 (~1060x660): 5-week Dec 2026 fits completely without scroll or clipping today.
+  const { context, page } = await openCal(1060, 660);
+  const decMetrics = await page.evaluate(() => {
+    const dates = document.querySelector('.dates');
+    const cells = [...document.querySelectorAll('#grid.month .date')];
+    const last = cells.at(-1).getBoundingClientRect();
+    const today = document.querySelector('.date[aria-current="date"]').getBoundingClientRect();
+    const datesRect = dates.getBoundingClientRect();
+    return {
+      cellCount: cells.length,
+      scrollOverflowY: dates.scrollHeight - dates.clientHeight,
+      lastBottom: last.bottom,
+      todayBottom: today.bottom,
+      datesBottom: datesRect.bottom,
+    };
+  });
+  assert.equal(decMetrics.cellCount, 35, '5-week month (Dec 2026) renders 5 rows (35 cells), not 6');
+  assert.ok(decMetrics.scrollOverflowY <= 1, `5-week month must not scroll (overflow=${decMetrics.scrollOverflowY})`);
+  assert.ok(decMetrics.todayBottom <= decMetrics.datesBottom + 1, 'today cell in last week must not be cut at bottom');
+  assert.ok(decMetrics.lastBottom <= decMetrics.datesBottom + 1, 'last week row must fit completely inside .dates');
+
+  // 2. 6-week month (August 2026: Sat Aug 1 .. Mon Aug 31 spans 6 Mon-Sun weeks) also fits at 1060x660 without scroll or cutoff.
+  for (let i = 0; i < 4; i++) await page.click('#previous');
+  await page.getByRole('heading', { name: 'August 2026' }).waitFor();
+  const augMetrics = await page.evaluate(() => {
+    const dates = document.querySelector('.dates');
+    const cells = [...document.querySelectorAll('#grid.month .date')];
+    const last = cells.at(-1).getBoundingClientRect();
+    const datesRect = dates.getBoundingClientRect();
+    return {
+      cellCount: cells.length,
+      scrollOverflowY: dates.scrollHeight - dates.clientHeight,
+      lastBottom: last.bottom,
+      datesBottom: datesRect.bottom,
+    };
+  });
+  assert.equal(augMetrics.cellCount, 42, '6-week month (Aug 2026) renders 6 rows (42 cells)');
+  assert.ok(augMetrics.scrollOverflowY <= 1, `6-week month must not scroll at 1060x660 (overflow=${augMetrics.scrollOverflowY})`);
+  assert.ok(augMetrics.lastBottom <= augMetrics.datesBottom + 1, '6th week row must fit completely inside .dates');
+
+  // 3. Editor form displays 24-hour time inputs (never datetime-local AM/PM in en-US locale).
+  await page.click('#today');
+  await page.locator('.event', { hasText: 'Half-Hour Coffee' }).first().click();
+  await page.click('#edit');
+  await page.locator('#editor[open]').waitFor();
+  const editorInfo = await page.evaluate(() => ({
+    startType: document.getElementById('start')?.type,
+    endType: document.getElementById('end')?.type,
+    startTimeVisible: !document.getElementById('startTime')?.hidden,
+    startTimeValue: document.getElementById('startTime')?.value,
+    endTimeValue: document.getElementById('endTime')?.value,
+    startDateValue: document.getElementById('startDate')?.value,
+    hiddenStartValue: document.getElementById('start')?.value,
+  }));
+  assert.notEqual(editorInfo.startType, 'datetime-local', 'editor must not use browser-locale datetime-local AM/PM input');
+  assert.notEqual(editorInfo.endType, 'datetime-local', 'editor must not use browser-locale datetime-local AM/PM input');
+  assert.equal(editorInfo.startTimeVisible, true);
+  assert.equal(editorInfo.startDateValue, '2026-12-29');
+  assert.equal(editorInfo.startTimeValue, '10:30');
+  assert.equal(editorInfo.endTimeValue, '11:30');
+  assert.equal(editorInfo.hiddenStartValue, '2026-12-29T10:30');
+  await context.close();
+
+  // 4. Small desktop window height (1060x460): switches month event chips to compact dots and still fits without scroll.
+  const small = await openCal(1060, 460);
+  const dotMetrics = await small.page.evaluate(() => {
+    const dates = document.querySelector('.dates');
+    const chip = document.querySelector('.date span');
+    const cs = chip ? getComputedStyle(chip) : null;
+    return {
+      scrollOverflowY: dates.scrollHeight - dates.clientHeight,
+      chipFontSize: cs ? parseFloat(cs.fontSize) : null,
+      chipWidth: cs ? parseFloat(cs.width) : null,
+      chipHeight: cs ? parseFloat(cs.height) : null,
+    };
+  });
+  assert.ok(dotMetrics.scrollOverflowY <= 1, `short window month must not scroll (overflow=${dotMetrics.scrollOverflowY})`);
+  assert.equal(dotMetrics.chipFontSize, 0, 'short window switches month chips to dots (font-size: 0)');
+  assert.ok(dotMetrics.chipWidth <= 8 && dotMetrics.chipHeight <= 8, 'short window renders compact event dots');
+  await small.context.close();
 });

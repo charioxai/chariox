@@ -158,7 +158,7 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
       }
       if (!navigation) return
       const menu = panel.current
-      if (!menu?.contains(doc.activeElement) || (doc.activeElement as Element)?.matches("input, textarea, select, [contenteditable=true]")) return
+      if (!menu?.contains(doc.activeElement) || (doc.activeElement as Element)?.matches("input, textarea, select, [contenteditable=true]") || Boolean((doc.activeElement as Element)?.closest('[role="grid"]'))) return
       const buttons = [...menu.querySelectorAll<HTMLElement>('button:not(:disabled), a[role="menuitem"]')]
       const index = buttons.indexOf(doc.activeElement as HTMLElement)
       let next: number | null = null
