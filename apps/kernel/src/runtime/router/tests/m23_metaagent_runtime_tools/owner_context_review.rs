@@ -18,11 +18,11 @@ fn source_project_copy_opens_no_owner_review() {
 }
 
 async fn kernel_only_human_review() {
-    human_review(false, false, false).await;
+    human_review(CopySelection::Kernel, false).await;
 }
 
 async fn source_project_human_review() {
-    human_review(true, false, false).await;
+    human_review(CopySelection::Project, false).await;
 }
 
 // MP-08/MP-11: create the Project/session before linking a distinct Cloud owner.
@@ -30,7 +30,7 @@ async fn source_project_human_review() {
 fn mp08_mp11_legacy_local_kernel_review_uses_enrolled_terminal_owner() {
     crate::test_support::isolated_env_test!();
     run_large_stack_async_test("legacy-kernel-human-review", || {
-        human_review(false, true, false)
+        human_review(CopySelection::Kernel, true)
     });
 }
 
@@ -38,7 +38,7 @@ fn mp08_mp11_legacy_local_kernel_review_uses_enrolled_terminal_owner() {
 fn mp08_mp11_legacy_local_project_review_uses_enrolled_terminal_owner() {
     crate::test_support::isolated_env_test!();
     run_large_stack_async_test("legacy-project-human-review", || {
-        human_review(true, true, false)
+        human_review(CopySelection::Project, true)
     });
 }
 
@@ -46,11 +46,17 @@ fn mp08_mp11_legacy_local_project_review_uses_enrolled_terminal_owner() {
 fn github_connection_copy_names_only_that_connection_and_its_destination() {
     crate::test_support::isolated_env_test!();
     run_large_stack_async_test("github-connection-review", || {
-        human_review(false, false, true)
+        human_review(CopySelection::Connection, false)
     });
 }
 
-async fn human_review(source_project: bool, legacy_local: bool, connection: bool) {
+enum CopySelection {
+    Kernel,
+    Project,
+    Connection,
+}
+
+async fn human_review(selection: CopySelection, legacy_local: bool) {
     use crate::managed_bootstrap::ManagedKernelContextPlan;
     use crate::managed_context::package::{
         ManagedContextEventConnectionSelection, ManagedContextKernelSelection,
@@ -105,7 +111,7 @@ async fn human_review(source_project: bool, legacy_local: bool, connection: bool
     let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
     let runtime = router.runtime_state();
 
-    if source_project {
+    if matches!(selection, CopySelection::Project) {
         let development =
             crate::managed_context::package::ManagedContextDevelopmentSelection::SourceProjects {
                 projects: vec![
@@ -133,27 +139,49 @@ async fn human_review(source_project: bool, legacy_local: bool, connection: bool
         return;
     }
 
+    if matches!(selection, CopySelection::Connection) {
+        runtime.owned.notification_inventory_projection.update(
+            Default::default(),
+            vec![chariox_relay::protocol::RelayKernelPresence {
+                kernel_id: "destination-kernel".into(),
+                machine_id: "destination-machine".into(),
+                machine_alias: Some("Studio".into()),
+                relay_alias: None,
+                kernel_alias: None,
+                available_providers: vec![],
+                provider_accounts: vec![],
+                capabilities: vec![],
+                accepting_remote_leases: false,
+                leased_agent_count: 0,
+                local_session_count: 0,
+                public_key: "example".into(),
+                local_protocol: None,
+                kernel_started_at_ms: None,
+            }],
+        );
+        let authority =
+            crate::event_connection::event_connection_user_id(&projection.snapshot(), owner);
+        runtime
+            .event_connection_registry()
+            .upsert(
+                &authority,
+                "example",
+                chariox_event_protocol::AegsConnectionSummary {
+                    generator_id: "dev.chariox.github".into(),
+                    connection_id: "sample".into(),
+                    status: crate::local::EventConnectionStatus::Ready,
+                    metadata: serde_json::json!({}),
+                    expires_at_ms: None,
+                    updated_at_ms: 1,
+                },
+            )
+            .unwrap();
+    }
+
     for choice in ["cancel", "continue"] {
         let context = format!("human-only-{choice}");
         let mut plan = ManagedKernelContextPlan::empty_for_tests(&context).package_binding();
-        if connection {
-            let authority =
-                crate::event_connection::event_connection_user_id(&projection.snapshot(), owner);
-            runtime
-                .event_connection_registry()
-                .upsert(
-                    &authority,
-                    "example",
-                    chariox_event_protocol::AegsConnectionSummary {
-                        generator_id: "dev.chariox.github".into(),
-                        connection_id: "sample".into(),
-                        status: crate::local::EventConnectionStatus::Ready,
-                        metadata: serde_json::json!({}),
-                        expires_at_ms: None,
-                        updated_at_ms: 1,
-                    },
-                )
-                .unwrap();
+        if matches!(selection, CopySelection::Connection) {
             plan.event_connections = ManagedContextEventConnectionSelection::Selected {
                 connection_ids: vec!["sample".into()],
             };
@@ -163,7 +191,7 @@ async fn human_review(source_project: bool, legacy_local: bool, connection: bool
         let reviewer = runtime.clone();
         let task = tokio::spawn(async move {
             reviewer
-                .review_credential_free_owner_context(&plan, "Orchard 26")
+                .review_credential_free_owner_context(&plan, "destination-machine")
                 .await
         });
         let interaction = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -181,11 +209,11 @@ async fn human_review(source_project: bool, legacy_local: bool, connection: bool
         })
         .await
         .unwrap();
-        if connection {
+        if matches!(selection, CopySelection::Connection) {
             assert_eq!(interaction.title(), Some("Copy connection"));
             assert_eq!(
                 interaction.message(),
-                "Only this GitHub connection will be copied to Orchard 26."
+                "Only this GitHub connection will be copied to Studio."
             );
         } else {
             assert!(interaction.message().contains("kernel extensions"));
