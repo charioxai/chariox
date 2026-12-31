@@ -87,6 +87,8 @@ pub struct ClaudeRuntimeState {
     pub last_turn_completed_at_ms: Option<u64>,
     /// Unix ms of the last background prompt-cache warm-up request, for cooldown coalescing.
     pub last_context_warmup_at_ms: Option<u64>,
+    /// Active run-owned background warm-up process handle, torn down when the run stops/restarts/drops.
+    pub active_context_warmup: Option<super::context_warmup::ActiveClaudeContextWarmup>,
     pub emitted_text_by_block: BTreeMap<String, String>,
     pub tool_transcript: super::tool_transcript::ClaudeToolTranscript,
     pub completed_text_blocks: BTreeSet<String>,
@@ -191,6 +193,9 @@ impl ClaudeRuntimeState {
 
 impl Drop for ClaudeRuntimeState {
     fn drop(&mut self) {
+        if let Some(warmup) = self.active_context_warmup.take() {
+            warmup.stop();
+        }
         self.child.retire();
     }
 }

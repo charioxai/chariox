@@ -222,6 +222,7 @@ pub fn initialize_claude_runtime_with_credentials(
                 .claude_session_id()
                 .map(|_| run.last_activity_at_ms()),
             last_context_warmup_at_ms: None,
+            active_context_warmup: None,
             emitted_text_by_block: BTreeMap::new(),
             tool_transcript: Default::default(),
             completed_text_blocks: Default::default(),
@@ -942,6 +943,9 @@ pub fn take_closing_compaction_chunks(
 
 /// Ends the current process; the jobs its tools detached stay the agent's.
 fn stop_claude_process(run: &RuntimeProviderRun, state: &mut ClaudeRuntimeState) {
+    if let Some(warmup) = state.active_context_warmup.take() {
+        warmup.stop();
+    }
     if state.process_parked {
         return;
     }
@@ -1270,6 +1274,7 @@ mod tests {
                 result_number: 1,
                 last_turn_completed_at_ms: None,
                 last_context_warmup_at_ms: None,
+                active_context_warmup: None,
                 emitted_text_by_block: Default::default(),
                 tool_transcript: Default::default(),
                 completed_text_blocks: Default::default(),
