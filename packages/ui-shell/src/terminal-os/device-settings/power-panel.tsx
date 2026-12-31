@@ -10,7 +10,7 @@ import { loaderDelayMs } from "../programs/files/delayed-loading-mark.js"
 import { SettingsRow } from "../settings-row.js"
 import "../press-styles.js"
 
-const DelayedPowerWait = memo(function DelayedPowerWait({ busy, onRetry }: { readonly busy: boolean; readonly onRetry: () => void }) {
+const DelayedPowerWait = memo(function DelayedPowerWait() {
   const [late, setLate] = useState(false)
   useEffect(() => {
     const timer = setTimeout(() => setLate(true), loaderDelayMs)
@@ -19,8 +19,8 @@ const DelayedPowerWait = memo(function DelayedPowerWait({ busy, onRetry }: { rea
   if (!late) return null
   return (
     <SettingsRow
+      data-readout
       label="Loading battery state…"
-      action={<button type="button" className="button-secondary" data-action="power-refresh" disabled={busy} onClick={onRetry}>Try again</button>}
     />
   )
 })
@@ -90,7 +90,18 @@ export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { re
     <div className="settings-window" data-device-panel="power">
       <h2 className="settings-window-title" data-owner-view-row>Battery</h2>
       {!state ? (
-        <DelayedPowerWait busy={power.busy} onRetry={() => { void power.refresh() }} />
+        power.absent ? (
+          <div className="status-row settings-kernel settings-row-wraps" role="status" data-readout data-power-absent="true">
+            <span>{power.absentReason || "This machine has no battery."}</span>
+          </div>
+        ) : power.unavailable ? (
+          <div className="status-row settings-kernel settings-row-wraps" role="status" data-readout data-power-read-error>
+            <span>Battery state isn’t available right now.</span>
+            <button type="button" className="button-secondary" data-action="power-refresh" disabled={power.busy} onClick={() => { void power.refresh() }}>Try again</button>
+          </div>
+        ) : (
+          <DelayedPowerWait />
+        )
       ) : (
         <div className="settings-kernels" aria-label="Battery status">
           {warning ? <SettingsRow data-readout label={warning} data-power-warning={state.warning} /> : null}

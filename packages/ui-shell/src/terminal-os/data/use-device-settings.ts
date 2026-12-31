@@ -374,14 +374,55 @@ export function useDisplayArea(navigator: Navigator, kernelId: KernelId, enabled
 export function usePowerArea(navigator: Navigator, kernelId: KernelId, enabled: boolean) {
   const device = useMemo(() => startKernelDevice((id, req) => navigator.requestKernel(id, req)), [navigator])
   const { view, data, set } = useWatchedDeviceArea(navigator, devicePowerResource, "power", kernelId, enabled)
+  const store = useOptionalDataStore()
+  const [unavailable, setUnavailable] = useState<{
+    readonly kernel: KernelId
+    readonly kind: "absent" | "unavailable"
+    readonly reason: string | null
+  } | null>(null)
+  useEffect(() => {
+    setUnavailable(null)
+    if (!enabled || data || store?.view(devicePowerResource, kernelId, undefined).state === "data" || typeof navigator.requestKernel !== "function") return
+    let current = true
+    void device.power.status(kernelId).then(value => {
+      if (current && store?.view(devicePowerResource, kernelId, undefined).state !== "data") set(value)
+    }, error => {
+      if (!current) return
+      const refusal = deviceRefusal(error, "")
+      if (refusal.code === "power_no_battery") {
+        setUnavailable({ kernel: kernelId, kind: "absent", reason: refusal.text || null })
+        return
+      }
+      reportBackgroundReadError("device-settings.power.status", error)
+      setUnavailable({ kernel: kernelId, kind: "unavailable", reason: null })
+    })
+    return () => { current = false }
+  }, [enabled, kernelId, device, data, set, store, navigator])
   // The person reads a refusal in a notice, not only in the error log.
   const setBatterySavingAction = useAction("device-settings.power.battery-saving", async (on: boolean) => { set(await device.power.setBatterySaving(kernelId, on)) }, {
     failureMessage: on => on ? "Couldn’t turn on battery saving" : "Couldn’t turn off battery saving",
   })
-  const refreshAction = useDeviceMutation("device-settings.power.status", "Couldn’t read the battery", set, () => device.power.status(kernelId))
+  const refreshAction = useDeviceMutation("device-settings.power.status", "Couldn’t read the battery", set, async () => {
+    setUnavailable(prev => prev?.kernel === kernelId ? null : prev)
+    try {
+      return await device.power.status(kernelId)
+    } catch (error) {
+      if (store?.view(devicePowerResource, kernelId, undefined).state !== "data") {
+        const refusal = deviceRefusal(error, "")
+        setUnavailable(refusal.code === "power_no_battery"
+          ? { kernel: kernelId, kind: "absent", reason: refusal.text || null }
+          : { kernel: kernelId, kind: "unavailable", reason: null })
+      }
+      throw error
+    }
+  })
+  const activeUnavailable = unavailable?.kernel === kernelId && !data ? unavailable : null
   return {
     view,
     data,
+    absent: activeUnavailable?.kind === "absent",
+    absentReason: activeUnavailable?.kind === "absent" ? activeUnavailable.reason : null,
+    unavailable: activeUnavailable !== null,
     busy: setBatterySavingAction.busy || refreshAction.busy,
     setBatterySaving: setBatterySavingAction.run,
     refresh: refreshAction.run,
