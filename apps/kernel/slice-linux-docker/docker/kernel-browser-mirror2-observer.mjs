@@ -1102,8 +1102,22 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // Loaded resource URLs: a PerformanceObserver still sees entries once the page's
     // Resource Timing buffer is full (250 by default, or whatever the page set).
+    const NON_MEDIA_INITIATORS = new Set(['fetch', 'xmlhttprequest', 'beacon', 'script', 'navigation']);
+    const isTrackedResourceUrl = url => {
+      if (typeof url !== 'string' || !url) return false;
+      if (urlKeys.has(url)) return true;
+      const at = url.indexOf('#'), bare = at < 0 ? url : url.slice(0, at);
+      return urlKeys.has(bare) || urlKeys.has(`sprite:${bare}`);
+    };
     const timed = new Set();
-    const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
+    let mediaTimedCount = 0;
+    const timing = new PerformanceObserver(list => {
+      for (const entry of list.getEntries()) {
+        timed.delete(entry.name); timed.add(entry.name);
+        if (timed.size > 20000) timed.delete(timed.values().next().value);
+        if (!NON_MEDIA_INITIATORS.has(entry.initiatorType) || isTrackedResourceUrl(entry.name)) mediaTimedCount++;
+      }
+    });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
     const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
@@ -4521,8 +4535,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const files = new Set([...names].map(unhashed)), keys = [];
       for (const [slot, entry] of urlKeys) if (files.has(unhashed(slot.startsWith('sprite:') ? slot.slice(7) : slot))) keys.push(entry.key);
       return keys; };
-    // Changes when the page loads something (an image may complete without a new entry).
-    const loadedCount = () => { let complete = 0; for (const img of resourceImages()) if (img.complete) complete++; return timed.size + resourceEntries().length + complete; };
+    // Changes when a media/font/CSS resource, tracked script-loaded URL, or image loads (unrelated XHR/fetch/beacon pings do not trigger resource re-probes).
+    const loadedCount = () => {
+      let complete = 0, mediaEntries = 0;
+      for (const img of resourceImages()) if (img.complete) complete++;
+      for (const entry of resourceEntries()) {
+        if (!NON_MEDIA_INITIATORS.has(entry.initiatorType) || isTrackedResourceUrl(entry.name)) mediaEntries++;
+      }
+      return mediaTimedCount + mediaEntries + complete;
+    };
     // SVG <image>/<use> inside non-rendered definition containers (<defs>, <pattern>,
     // <symbol>, <mask>, <marker>, <clipPath>) always have a 0x0 own rect; measure
     // their enclosing <svg> instead (or allow shared 0x0 def banks to stream once loaded).

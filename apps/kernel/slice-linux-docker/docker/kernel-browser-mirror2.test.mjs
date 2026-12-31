@@ -8,7 +8,7 @@ import { sanitizeMirrorCss } from './kernel-browser-mirror2-observer.mjs';
 import { BrowserResponseBodies } from './browser-controller-response-bodies.mjs';
 import { inflateRawSync, constants as zlib } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { Mirror2, ParsedSheets, sheetDigest, cssRules, prunedCss, BUSY_RENDERER_MS, KERNEL_CONTROLLER_DEADLINE_MS, mirrorResourceType, transcodableImageType, encodeMirrorRecords, dedupeMirrorSheets, regionArea, regionOverBudget, cssImports, svgTargetPinned } from './kernel-browser-mirror2.mjs';
+import { Mirror2, ParsedSheets, sheetDigest, cssRules, prunedCss, BUSY_RENDERER_MS, KERNEL_CONTROLLER_DEADLINE_MS, mirrorResourceType, transcodableImageType, encodeMirrorRecords, dedupeMirrorSheets, opsMayNeedFontGlyphs, packetMayAffectImageLayout, regionArea, regionOverBudget, cssImports, svgTargetPinned } from './kernel-browser-mirror2.mjs';
 const pageSize=()=>({width:1280,height:800});
 
 const keys = () => { const seen = []; return { seen, resource: (url, base, kind) => { const href = new URL(url, base).href; if (!/^(https?|data):/.test(href)) return null; seen.push([href, kind]); return `r${seen.length}`; } }; };
@@ -10280,4 +10280,63 @@ test('Row 3230: repeated sub-2KB component adoptedStyleSheets deduplicate across
   dedupeMirrorSheets(delta, sent);
   assert.equal(delta.sheets, undefined);
   assert.deepEqual(delta.ops[0].nodes[0].adopted, [{ ref: digest }]);
+});
+
+test('Row 3231: SVG geometry/presentation and ASCII CSS-variable styles do not mark fontsDirty or bust nearImages stamp', () => {
+  assert.equal(opsMayNeedFontGlyphs([{ op: 'attr', id: 'n5', name: 'transform', value: 'rotate(12.5 100 100)' }]), false);
+  assert.equal(opsMayNeedFontGlyphs([{ op: 'attr', id: 'n6', name: 'stroke-dashoffset', value: '42' }]), false);
+  assert.equal(opsMayNeedFontGlyphs([{ op: 'attr', id: 'n7', name: 'style', value: '--pg-glow-x: 1676px; --pg-glow-opacity: 1;' }]), false);
+  assert.equal(opsMayNeedFontGlyphs([{ op: 'attr', id: 'n8', name: 'style', value: 'content: "\\e900"' }]), true);
+  assert.equal(opsMayNeedFontGlyphs([{ op: 'attr', id: 'n9', name: 'style', value: '--label: "你好"' }]), true);
+
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'transform', value: 'rotate(12.5 100 100)' }] }), false);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'opacity', value: '0.5' }] }), false);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'visible' }] }), true);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'style', value: 'display:block' }] }), true);
+  assert.equal(packetMayAffectImageLayout({ reset: true, ops: [] }), true);
+});
+
+test('Row 3231: materialize shares pageSources across passes and ignores unrelated responseBodies.settled churn', async () => {
+  let loadedCalls = 0, treeCalls = 0;
+  const responseBodies = {
+    settled: 1,
+    read: async () => null,
+    pendingUntil: () => 0,
+    hasInFlight: () => false,
+    hasLoaded: () => false,
+  };
+  const connection = {
+    send: async method => {
+      if (method === 'Page.getResourceTree') { treeCalls++; return { frameTree: { frame: { id: 'F' }, resources: [] } }; }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const world = { connection, sessionId: 'S', ref: 'obs', frame: { id: 'F', loaderId: 'D1' } };
+  const host = { browser: { responseBodies, documentIdsByTarget: new Map([['T', 'D1']]) }, tabs: new Map([['t', { target_id: 'T' }]]) };
+  const mirror = new Mirror2({ host });
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1'], viewport: [] };
+    if (expr.includes('.loaded()')) { loadedCalls++; return []; }
+    if (expr.includes('.nearImages(')) return { near: [], all: [] };
+    return 1;
+  };
+  const stream = {
+    tab_id: 't', document_id: 'D1', issued: 2, imageLayoutSeq: 2, movedAt: 0, loadedCount: 0,
+    resources: new Map([
+      ['r1', { key: 'r1', url: 'https://example.test/active.woff2', kind: 'font', state: 'new', tries: 0, sent: false }],
+      ['r2', { key: 'r2', url: 'https://example.test/cjk-unused.woff2', kind: 'font', state: 'new', tries: 0, sent: false }],
+    ]),
+    frameSlots: new Map(),
+  };
+
+  // First materialize spans active-font + deferred-font passes but shares ONE loaded() and ONE Page.getResourceTree call.
+  await mirror.materialize(world, stream, null, 1);
+  assert.equal(loadedCalls, 1, 'loaded() must be shared across passes in one materialize() call');
+  assert.equal(treeCalls, 1, 'Page.getResourceTree must be shared across passes in one materialize() call');
+
+  // Unrelated XHR/beacon responses bump responseBodies.settled without changing tracked resource loadedCount.
+  responseBodies.settled = 15;
+  await mirror.materialize(world, stream, null, 1);
+  assert.equal(loadedCalls, 1, 'unrelated responseBodies.settled must not re-probe unloaded waiting @font-face entries');
+  assert.equal(treeCalls, 1, 'unrelated responseBodies.settled must not re-run Page.getResourceTree');
 });

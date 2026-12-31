@@ -209,6 +209,14 @@ export class BrowserResponseBodies {
     }
     return false;
   }
+  hasLoaded(world, address) {
+    const list = this.candidates(world);
+    if (!list.length) return false;
+    for (const candidate of list) {
+      if (this.loaded.has(key(world.sessionId, candidate.frameId, candidate.loaderId, address))) return true;
+    }
+    return false;
+  }
   pendingUntil(world, address, now = Date.now(), maxWaitMs = INFLIGHT_FALLBACK_WAIT_MS) {
     const list = this.candidates(world);
     if (!list.length) return 0;
