@@ -159,16 +159,67 @@ test("Row 3289: consecutive horizontal swipes and back-and-forth over text switc
   assert.equal(room.selected(), "agent-3")
 })
 
-test("Row 3289: rapid Shift + wheel discrete clicks switch one pane per click", async t => {
+test("Row 3289: rapid Shift + wheel discrete clicks (55-119ms) switch one pane per click while 30ms bounce is ignored", async t => {
   const room = await mountStrip(t, id => <div className="pane-text" data-text={id}>Conversation of {id}</div>)
   const target = room.host.querySelector<HTMLElement>('[data-text="agent-1"]')!
-  for (const at of [0, 150, 300]) {
+  for (const at of [0, 30, 100, 180, 260]) {
     await act(async () => {
       target.dispatchEvent(makeWheel(window, { deltaX: 0, deltaY: 120, shiftKey: true, at }))
     })
   }
-  assert.equal(room.selected(), "agent-4")
-  assert.deepEqual(room.selectedLog, ["agent-2", "agent-3", "agent-4"])
+  assert.equal(room.selected(), "agent-5")
+  assert.deepEqual(room.selectedLog, ["agent-2", "agent-3", "agent-4", "agent-5"])
+})
+
+test("Row 3289: real 150ms and 350ms main-thread stalls mid-run-out never double-switch, while a real 350ms pause on an alive page switches cleanly", async t => {
+  const busyFreeze = (ms: number) => {
+    const start = window.performance.now()
+    while (window.performance.now() - start < ms) { /* intentionally block the main thread */ }
+  }
+
+  for (const stallMs of [150, 350]) {
+    const room = await mountStrip(t, id => <div className="pane-text" data-text={id}>Conversation of {id}</div>)
+    const target = room.host.querySelector<HTMLElement>('[data-text="agent-1"]')!
+    const t0 = window.performance.now()
+    for (const [offset, dx] of [[0, 45], [16, 60], [32, 65]] as const) {
+      await act(async () => {
+        target.dispatchEvent(makeWheel(window, { deltaX: dx, deltaY: 1, at: t0 + offset }))
+      })
+    }
+    assert.equal(room.selected(), "agent-2", `first swipe before ${stallMs}ms stall switches once`)
+
+    // Real page stall: block the JS thread so zero animation frames run during the stall.
+    busyFreeze(stallMs)
+
+    const afterStall = window.performance.now()
+    for (const [i, dx] of [46, 38, 30, 24, 18, 12].entries()) {
+      await act(async () => {
+        target.dispatchEvent(makeWheel(window, { deltaX: dx, deltaY: 0, at: afterStall + i * 16 }))
+      })
+    }
+    assert.equal(room.selected(), "agent-2", `decaying run-out after real ${stallMs}ms page stall must not switch a second pane`)
+    assert.deepEqual(room.selectedLog, ["agent-2"])
+  }
+
+  // Contrast: page stays alive (animation frames run during a 350ms pause) -> crisp second flick switches cleanly.
+  const aliveRoom = await mountStrip(t, id => <div className="pane-text" data-text={id}>Conversation of {id}</div>)
+  const aliveTarget = aliveRoom.host.querySelector<HTMLElement>('[data-text="agent-1"]')!
+  const tStart = window.performance.now()
+  for (const [i, dx] of [70, 60, 50, 35].entries()) {
+    await act(async () => {
+      aliveTarget.dispatchEvent(makeWheel(window, { deltaX: dx, deltaY: 1, at: tStart + i * 16 }))
+    })
+  }
+  assert.equal(aliveRoom.selected(), "agent-2")
+  await new Promise(resolve => setTimeout(resolve, 350))
+  const tSecond = window.performance.now()
+  for (const [i, dx] of [70, 60, 50, 35].entries()) {
+    await act(async () => {
+      aliveTarget.dispatchEvent(makeWheel(window, { deltaX: dx, deltaY: 1, at: tSecond + i * 16 }))
+    })
+  }
+  assert.equal(aliveRoom.selected(), "agent-3", "second flick after a real 350ms pause on an alive page switches to agent-3")
+  assert.deepEqual(aliveRoom.selectedLog, ["agent-2", "agent-3"])
 })
 
 test("Row 3289: wide code block still blocks horizontal pane switching (Row 1258 preserved)", async t => {

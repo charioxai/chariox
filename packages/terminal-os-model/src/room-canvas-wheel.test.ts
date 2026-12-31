@@ -445,14 +445,61 @@ test("Row 3289: ordinary mouse wheel (vertical stays native; Shift+wheel rapid c
   assert.deepEqual(verticalRes.switches, [1])
   assert.deepEqual(verticalRes.prevented.slice(2), [false, false, false])
 
-  // Ordinary mouse wheel with Shift held: 3 clicks 180ms apart -> 3 panes, plus immediate reverse click -> back.
+  // Ordinary mouse wheel with Shift held: 30ms bounce is ignored, while rapid 55-180ms clicks each step once.
+  const shiftBounce: WheelSample[] = [
+    { at: 0, dx: 120, dy: 0, paneWidth: 560, shiftKey: true },
+    { at: 30, dx: 120, dy: 0, paneWidth: 560, shiftKey: true },
+  ]
+  assert.deepEqual(runSamples(shiftBounce, 0, 5).switches, [1])
+
+  for (const gap of [55, 70, 90, 110, 119, 150, 400]) {
+    const pair: WheelSample[] = [
+      { at: 0, dx: 100, dy: 0, paneWidth: 560, shiftKey: true },
+      { at: gap, dx: 100, dy: 0, paneWidth: 560, shiftKey: true },
+    ]
+    assert.deepEqual(runSamples(pair, 0, 5).switches, [1, 1], `Shift+wheel +${gap}ms must switch twice`)
+  }
+
   const shiftClicks: WheelSample[] = [
     { at: 0, dx: 120, dy: 0, paneWidth: 560, shiftKey: true },
+    { at: 90, dx: 120, dy: 0, paneWidth: 560, shiftKey: true },
     { at: 180, dx: 120, dy: 0, paneWidth: 560, shiftKey: true },
-    { at: 360, dx: 120, dy: 0, paneWidth: 560, shiftKey: true },
-    { at: 420, dx: -120, dy: 0, paneWidth: 560, shiftKey: true },
+    { at: 240, dx: -120, dy: 0, paneWidth: 560, shiftKey: true },
   ]
   assert.deepEqual(runSamples(shiftClicks, 0, 5).switches, [1, 1, 1, -1])
+})
+
+test("Row 3289: crisp flicks peaking on frame 0 or 1, cross-strength, and 2-frame flicks after 40-600ms pauses switch cleanly", () => {
+  const crispShapes: Array<{ readonly name: string; readonly frameMs: number; readonly active: readonly number[] }> = [
+    { name: "f0 [70,60,50,35] 60Hz", frameMs: 16, active: [70, 60, 50, 35] },
+    { name: "f1 [45,65,55,40] 60Hz", frameMs: 16, active: [45, 65, 55, 40] },
+    { name: "f1 [55,65,50,35] 60Hz", frameMs: 16, active: [55, 65, 50, 35] },
+    { name: "120Hz [28,44,48,42,34,24]", frameMs: 8, active: [28, 44, 48, 42, 34, 24] },
+  ]
+  for (const shape of crispShapes) {
+    for (const pause of [40, 60, 100, 200, 350, 400, 600]) {
+      const s1: WheelSample[] = shape.active.map((dx, i) => ({ at: i * shape.frameMs, dx, dy: 1, paneWidth: 560 }))
+      const lastAt = s1[s1.length - 1]!.at
+      const s2: WheelSample[] = shape.active.map((dx, i) => ({ at: lastAt + pause + i * shape.frameMs, dx, dy: 1, paneWidth: 560 }))
+      assert.deepEqual(runSamples([...s1, ...s2], 0, 5).switches, [1, 1], `${shape.name} same +${pause}ms`)
+    }
+  }
+
+  // Strong -> light, light -> light (no tail), and 2-frame [75, 75] flicks after 60-350ms pauses.
+  const light60 = [18, 22, 24, 24, 24, 24, 22, 18]
+  const strong60 = [38, 62, 74, 62]
+  for (const pause of [60, 100, 200, 350]) {
+    for (const [label, a1, a2] of [
+      ["strong->light", strong60, light60],
+      ["light->light", light60, light60],
+      ["2-frame [75,75]", [75, 75], [75, 75]],
+    ] as const) {
+      const s1: WheelSample[] = a1.map((dx, i) => ({ at: i * 16, dx, dy: 1, paneWidth: 560 }))
+      const lastAt = s1[s1.length - 1]!.at
+      const s2: WheelSample[] = a2.map((dx, i) => ({ at: lastAt + pause + i * 16, dx, dy: 1, paneWidth: 560 }))
+      assert.deepEqual(runSamples([...s1, ...s2], 0, 5).switches, [1, 1], `${label} +${pause}ms`)
+    }
+  }
 })
 
 test("Row 3289: one continuous steady drag without falling speed never double-switches", () => {
@@ -471,7 +518,8 @@ test("Row 3289: a 150–350ms stall or late-delivered bundle mid-run-out never m
       { at: 0, dx: 45, dy: 1, paneWidth: 560 },
       { at: 16, dx: 60, dy: 1, paneWidth: 560 },
       { at: 32, dx: 65, dy: 1, paneWidth: 560 }, // switches +1
-      { at: 32 + stallMs, dx: 46, dy: 0, paneWidth: 560 },
+      // Gaps >= wheelGestureIdleMs (220ms) carry the outer frame-clock `stalled` flag; 150ms passes even without it.
+      { at: 32 + stallMs, dx: 46, dy: 0, paneWidth: 560, stalled: stallMs >= wheelGestureIdleMs },
       { at: 48 + stallMs, dx: 38, dy: 0, paneWidth: 560 },
       { at: 64 + stallMs, dx: 30, dy: 0, paneWidth: 560 },
       { at: 80 + stallMs, dx: 24, dy: 0, paneWidth: 560 },
