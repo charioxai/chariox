@@ -311,6 +311,7 @@ pub fn validate_credential_registration(
     credential: &UserCredentialConfig,
 ) -> Result<(), DaemonError> {
     validate_credentials(std::slice::from_ref(credential))?;
+    validate_registry_name(&credential.id, "credential id")?;
     let extra_has_browser_site = credential
         .metadata
         .as_ref()

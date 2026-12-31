@@ -46,14 +46,69 @@ impl KernelRuntimeState {
     }
 }
 
+fn slugify_credential_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches(|c| c == '-' || c == '_').to_string()
+}
+
+/// Row 2989: agents naturally pick ids like `"maren-lind.example"` containing dots or punctuation.
+/// Normalize any non-registry characters into a fitting Vault registry id before opening the card so
+/// Save never fails on `CharioxCredentialRegistry::path_for`.
+fn normalize_runtime_credential_id(
+    raw: &str,
+    target: &crate::config::VaultUseTarget,
+) -> Result<String, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DaemonError::InvalidConfig {
+            field: "credential id",
+            message: "value must not be empty",
+        });
+    }
+    if crate::mcp::validate_registry_name(trimmed, "credential id").is_ok() {
+        return Ok(trimmed.to_string());
+    }
+    let normalized = slugify_credential_id(trimmed);
+    if !normalized.is_empty() {
+        return Ok(normalized);
+    }
+    let target_hint = match target {
+        crate::config::VaultUseTarget::Site { origin }
+        | crate::config::VaultUseTarget::HttpHeader { origin, .. }
+        | crate::config::VaultUseTarget::CommandEnvironment { origin, .. }
+        | crate::config::VaultUseTarget::CommandStdin { origin }
+        | crate::config::VaultUseTarget::Totp { origin }
+        | crate::config::VaultUseTarget::WebAuthn { origin, .. } => origin.as_str(),
+        crate::config::VaultUseTarget::File { path } => path.as_str(),
+        crate::config::VaultUseTarget::Wifi { ssid } => ssid.as_str(),
+        crate::config::VaultUseTarget::AnySite
+        | crate::config::VaultUseTarget::MachineLogin { .. } => "",
+    };
+    let from_target = slugify_credential_id(target_hint);
+    if !from_target.is_empty() {
+        Ok(from_target)
+    } else {
+        Ok("credential".to_string())
+    }
+}
+
 pub fn credential_from_runtime_input(
     input: crate::transport::runtime_tools::RuntimeCredentialConfigInput,
 ) -> Result<crate::config::UserCredentialConfig, DaemonError> {
+    let id = normalize_runtime_credential_id(&input.id, &input.use_binding.target)?;
     let source = input
         .source
-        .unwrap_or_else(|| crate::config::UserCredentialSourceConfig::Vault {
-            key: input.id.clone(),
-        });
+        .unwrap_or_else(|| crate::config::UserCredentialSourceConfig::Vault { key: id.clone() });
     if !matches!(
         source,
         crate::config::UserCredentialSourceConfig::Vault { .. }
@@ -73,7 +128,7 @@ pub fn credential_from_runtime_input(
         });
     }
     let credential = crate::config::UserCredentialConfig {
-        id: input.id,
+        id,
         description: input.description,
         source,
         allowed_hosts: input.allowed_hosts,

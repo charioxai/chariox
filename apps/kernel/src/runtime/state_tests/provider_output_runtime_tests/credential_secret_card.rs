@@ -1283,3 +1283,101 @@ fn row_2989_older_client_omitted_username_never_stores_prefill_and_preserves_exi
         );
     });
 }
+
+#[test]
+fn row_2989_sign_in_card_normalizes_agent_credential_id_with_dot_and_saves() {
+    on_kernel_stack(|| async {
+        const USER: &str = "maren@maren-lind.example";
+        const PASS: &str = "pass-2989-dot";
+        let f = fixture("signin-dot-id", true).await;
+        let _home = Home::new(&f, "signin-dot-id");
+        f.begin(&f.prompt_id);
+
+        // Agent passes an id containing a dot ("maren-lind.example"): kernel normalizes it into a
+        // valid registry id so Save succeeds instead of failing with a registry-name error.
+        let asked = ask_secret_with(
+            &f,
+            signin_request("maren-lind.example", "https://maren-lind.example", false),
+        )
+        .await
+        .unwrap();
+        let interaction_id = asked["interaction_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            asked["credential_id"].as_str(),
+            Some("maren-lind-example"),
+            "returned credential_id must be the normalized registry id"
+        );
+
+        answer_secret_with_username_result(&f, &interaction_id, "secret", Some(PASS), Some(USER))
+            .await
+            .expect("saving sign-in card with dotted agent id must succeed");
+        assert!(secret_cards(&f).is_empty());
+
+        let answers: Vec<_> = f
+            .store()
+            .agent_inbox(&f.room, &f.agent, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.source_id == interaction_id)
+            .map(|event| event.payload["public_answer"].clone())
+            .collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["stored"], true);
+        assert_eq!(answers[0]["has_username"], true);
+        assert_eq!(answers[0]["credential_id"], "maren-lind-example");
+
+        let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+        let saved = registry
+            .get("maren-lind-example")
+            .unwrap()
+            .expect("normalized credential saved in registry");
+        assert!(crate::config::vault_kind::VaultKind::is_site_login(&saved));
+
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .browser_username_input_for_target_url(
+                    "maren-lind-example",
+                    "https://maren-lind.example/login"
+                )
+                .unwrap(),
+            USER
+        );
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url(
+                    "maren-lind-example",
+                    "https://maren-lind.example/login"
+                )
+                .unwrap(),
+            PASS
+        );
+
+        // Punctuation/spaces normalize cleanly, punctuation-only falls back to the target origin,
+        // and completely empty id is still refused before opening a card.
+        let asked_punct = ask_secret_with(
+            &f,
+            signin_request("user@site.test / login", "https://site.test", false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            asked_punct["credential_id"].as_str(),
+            Some("user-site-test-login")
+        );
+        let asked_fallback =
+            ask_secret_with(&f, signin_request("...", "https://fallback.example", false))
+                .await
+                .unwrap();
+        assert_eq!(
+            asked_fallback["credential_id"].as_str(),
+            Some("https-fallback-example")
+        );
+        assert!(
+            ask_secret_with(&f, signin_request("   ", "https://empty.example", false))
+                .await
+                .is_err(),
+            "empty credential id must still be refused"
+        );
+    });
+}
