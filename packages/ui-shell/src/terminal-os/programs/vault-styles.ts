@@ -80,6 +80,7 @@ export const vaultStyles = `
 .terminal-os .vault-change-use { margin-left: var(--density-pad-block); height: calc(var(--density-row-compact) - var(--density-pad-block)); min-height: 0; padding: 0 var(--density-pad-inline); border-radius: var(--density-radius); }
 .terminal-os .vault-phone-meta { display: none; }
 .terminal-os .vault-unreadable { color: var(--muted); white-space: normal; }
+.terminal-os [data-vault-table] > tbody > tr[data-vault-unreadable] > th { font-weight: 600; }
 .terminal-os .vault-new-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: calc(var(--density-gap) * 1.75) calc(var(--density-gap) * 1.5); margin: var(--density-gap) 0; padding: calc(var(--density-gap) * 1.75) calc(var(--density-gap) * 2); border: var(--rule); border-radius: var(--density-radius); background: var(--paper); text-align: left; }
 .terminal-os .vault-new-form label, .terminal-os .vault-new-form .vault-new-field { display: grid; align-content: start; gap: var(--density-pad-block); color: var(--muted); font-weight: 500; text-align: left; }
 .terminal-os .vault-new-value { grid-column: span 2; }
@@ -103,7 +104,6 @@ export const vaultStyles = `
   .terminal-os [data-vault-table] > tbody > tr.vault-detail-row > td, .terminal-os [data-vault-table] > tbody > .vault-new-row > td { display: block; }
   .terminal-os .vault-phone-meta { display: block; color: var(--muted); font-weight: 400; margin-top: calc(var(--density-pad-block) / 2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .terminal-os [data-vault-table] > tbody > tr[data-vault-unreadable] > .vault-unreadable { display: none; }
-  .terminal-os [data-vault-table] > tbody > tr[data-vault-unreadable] > th { font-weight: 600; }
   .terminal-os [data-vault-unreadable] .vault-phone-meta { overflow: visible; white-space: normal; }
   .terminal-os [data-vault-table] [data-vault-menu] { position: relative; }
   .terminal-os [data-vault-table] [data-vault-menu]::after { content: ""; position: absolute; inset: calc(var(--density-pad-block) * -1); }
