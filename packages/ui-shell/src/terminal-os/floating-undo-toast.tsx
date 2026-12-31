@@ -11,7 +11,18 @@ function floatingUndoBottom(doc: Document): string | undefined {
   for (const el of doc.querySelectorAll<HTMLElement>(".prompt-bar, .room-window-footer")) {
     if (el.dataset.desktopHidden === "true" || el.dataset.desktopHiddenPending === "true") continue
     const box = el.getBoundingClientRect()
-    if (box.height > 0 && box.width > 0 && box.top < highestTop && box.top > view.innerHeight * 0.4) {
+    if (box.height <= 0 || box.width <= 0) continue
+    if (el.dataset.phoneTyping === "true") {
+      const promptHeight = Math.ceil(box.height)
+      if (el.dataset.inappKeyboard === "true") {
+        return `calc(var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-radius) + ${promptHeight}px + var(--density-gap))`
+      }
+      const inset = el.style.getPropertyValue("--phone-keyboard-inset").trim()
+      if (inset) {
+        return `calc(max(env(safe-area-inset-bottom), ${inset}) + var(--density-radius) + ${promptHeight}px + var(--density-gap))`
+      }
+    }
+    if (box.top < highestTop && box.top > view.innerHeight * 0.4) {
       highestTop = box.top
     }
   }
@@ -58,13 +69,30 @@ export const FloatingUndoToast = memo(function FloatingUndoToast({
     if (!view) return
     const ResizeObs = view.ResizeObserver
     const observer = ResizeObs ? new ResizeObs(update) : null
+    const MutationObs = view.MutationObserver
+    const mutations = MutationObs ? new MutationObs(update) : null
+    const onTransitionEnd = (event: TransitionEvent) => {
+      if (event.propertyName === "transform") update()
+    }
+    const bars = [...doc.querySelectorAll<HTMLElement>(".prompt-bar")]
     if (observer) {
       for (const el of doc.querySelectorAll<HTMLElement>(".prompt-bar, .room-window-footer")) observer.observe(el)
     }
+    for (const bar of bars) {
+      mutations?.observe(bar, {
+        attributes: true,
+        attributeFilter: ["data-phone-typing", "data-inapp-keyboard", "data-desktop-hidden", "data-phone-folded", "style"],
+      })
+      bar.addEventListener("transitionend", onTransitionEnd)
+    }
     view.addEventListener("resize", update)
+    view.visualViewport?.addEventListener("resize", update)
     return () => {
       observer?.disconnect()
+      mutations?.disconnect()
+      for (const bar of bars) bar.removeEventListener("transitionend", onTransitionEnd)
       view.removeEventListener("resize", update)
+      view.visualViewport?.removeEventListener("resize", update)
     }
   }, [host, toastKey])
 
