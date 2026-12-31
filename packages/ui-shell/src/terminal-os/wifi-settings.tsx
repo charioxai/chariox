@@ -302,6 +302,17 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
             Try again
           </ActionButton>
         </div>
+      ) : !state && wifi.absent ? (
+        <div className="status-row settings-kernel settings-kernel-management-row" role="status" data-wifi-absent="true">
+          <span>{wifi.absentReason || "This machine has no Wi-Fi adapter."}</span>
+        </div>
+      ) : !state && wifi.readError ? (
+        <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-wifi-read-error>
+          <span className="settings-kernel-name">Couldn’t load Wi-Fi settings.</span>
+          <ActionButton kind="secondary" data-action="wifi-refresh" disabled={wifi.busy} onClick={() => { void wifi.refresh() }}>
+            Try again
+          </ActionButton>
+        </div>
       ) : !state ? (
         <DelayedLoadingMark />
       ) : (

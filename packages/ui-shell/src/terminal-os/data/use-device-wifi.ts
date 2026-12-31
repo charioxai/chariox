@@ -14,7 +14,7 @@ import {
 import { vaultEntriesResource } from "@chariox/terminal-domain/vault"
 import { deviceRefusal, startKernelDevice } from "@chariox/terminal-domain/device"
 
-import { reportUiError } from "../ui-error.js"
+import { reportBackgroundReadError, reportUiError } from "../ui-error.js"
 import { useDataStore } from "./data-context.js"
 import { useAction } from "./use-action.js"
 import { useResource } from "./use-resource.js"
@@ -31,6 +31,9 @@ export type WifiPasswordJoinOutcome =
 
 export interface DeviceWifiController {
   readonly state: WifiState | null
+  readonly absent: boolean
+  readonly absentReason: string | null
+  readonly readError: boolean
   readonly busy: boolean
   readonly scanning: boolean
   readonly joiningSsid: string | null
@@ -117,11 +120,40 @@ export function useDeviceWifi(
   )
   const [scanning, setScanning] = useState(false)
   const [joiningSsid, setJoiningSsid] = useState<string | null>(null)
+  const [unavailable, setUnavailable] = useState<{
+    readonly kernel: KernelId
+    readonly kind: "absent" | "unavailable"
+    readonly reason: string | null
+  } | null>(null)
+  const state = view.state === "data" ? view.data : null
 
   useEffect(() => {
     if (!active) return
     return navigator.watchKernelResource(kernelId, deviceWifiResource, undefined, { area: "network" }, () => {})
   }, [navigator, kernelId, active])
+
+  // The feed delivers values only. A machine with NetworkManager but no Wi-Fi radio refuses with
+  // `wifi_absent`, so resolve a cold panel once without replacing a newer feed value (as useMobileArea does).
+  useEffect(() => {
+    setUnavailable(null)
+    if (!active || state || store.view(deviceWifiResource, kernelId, undefined).state === "data" || typeof navigator.requestKernel !== "function") return
+    let current = true
+    void service.wifi.status(kernelId).then(value => {
+      if (current && store.view(deviceWifiResource, kernelId, undefined).state !== "data") {
+        store.put(deviceWifiResource, kernelId, undefined, value)
+      }
+    }, error => {
+      if (!current) return
+      const refusal = deviceRefusal(error, "")
+      if (refusal.code === "wifi_absent") {
+        setUnavailable({ kernel: kernelId, kind: "absent", reason: refusal.text || null })
+        return
+      }
+      reportBackgroundReadError("device.wifi.status", error)
+      setUnavailable({ kernel: kernelId, kind: "unavailable", reason: null })
+    })
+    return () => { current = false }
+  }, [active, kernelId, state, store, service, navigator])
 
   const lastOutcome = useRef<WifiActionOutcome>({ ok: true })
 
@@ -149,8 +181,13 @@ export function useDeviceWifi(
     return lastOutcome.current
   }
 
+  const activeUnavailable = unavailable?.kernel === kernelId && !state ? unavailable : null
+
   return {
-    state: view.state === "data" ? view.data : null,
+    state,
+    absent: activeUnavailable?.kind === "absent",
+    absentReason: activeUnavailable?.kind === "absent" ? activeUnavailable.reason : null,
+    readError: activeUnavailable?.kind === "unavailable",
     busy: runWifi.busy,
     scanning,
     joiningSsid,
@@ -208,9 +245,20 @@ export function useDeviceWifi(
       () => service.wifi.forget(kernelId, ssid),
       `Could not forget ${ssid}. Try again.`,
     ),
-    refresh: () => execute(
-      () => service.wifi.status(kernelId),
-      "Could not read Wi-Fi status. Try again.",
-    ),
+    refresh: async () => {
+      setUnavailable(prev => prev?.kernel === kernelId ? null : prev)
+      const outcome = await execute(
+        () => service.wifi.status(kernelId),
+        "Could not read Wi-Fi status. Try again.",
+      )
+      if (!outcome.ok && store.view(deviceWifiResource, kernelId, undefined).state !== "data") {
+        if (outcome.code === "wifi_absent") {
+          setUnavailable({ kernel: kernelId, kind: "absent", reason: outcome.message || null })
+        } else {
+          setUnavailable({ kernel: kernelId, kind: "unavailable", reason: null })
+        }
+      }
+      return outcome
+    },
   }
 }
