@@ -10,6 +10,9 @@ import { AgentsPanel } from "./agents-panel.js"
 import { STATUS_FLIP_EASING, STATUS_FLIP_MS, useScrollIndicator } from "./agents-panel-motion.js"
 import { agentsPanelStyles } from "./agents-panel-styles.js"
 import { agentsPanelMoreStyles } from "./agents-panel-more-styles.js"
+import { dockStyles } from "../dock-styles.js"
+import { materialStyles } from "../material-styles.js"
+import { phoneShellStyles } from "../phone-shell-styles.js"
 
 class StubResizeObserver {
   observe() {}
@@ -605,4 +608,22 @@ test("row 2476: useScrollIndicator coalesces within one animation frame without 
 
   assert.match(agentsPanelStyles, /\.agents-scroll-thumb\[data-scrolling="true"\]\s*\{[^}]*will-change:\s*transform,\s*opacity/)
   assert.match(agentsPanelMoreStyles, /\.agents-scroll-thumb\[data-scrolling="true"\]\s*\{[^}]*will-change:\s*transform,\s*opacity/)
+})
+
+test("Row 3287: crossing rows match the Agents panel own surface colour across flat, dark, translucent glass, frosted, and phone appearances", () => {
+  assert.doesNotMatch(
+    agentsPanelMoreStyles,
+    /\[data-crossing="true"\][^}]*background:\s*var\(--panel\)/,
+    "crossing rows must not hardcode bright var(--panel) over darker or translucent Agents panels",
+  )
+  assert.match(
+    agentsPanelMoreStyles,
+    /\[data-crossing="true"\][^}]*background:\s*var\(--agents-panel-bg,\s*var\(--paper\)\)/,
+    "crossing rows inherit --agents-panel-bg from their Agents panel surface",
+  )
+  assert.match(dockStyles, /\.agents-panel\s*\{[^}]*--agents-panel-bg:\s*var\(--paper\)/, "flat desktop panel exposes var(--paper)")
+  assert.match(materialStyles, /\.agents-panel\s*\{[^}]*--agents-panel-bg:\s*transparent;\s*--agents-panel-blur:\s*var\(--frost\)/, "see-through glass panel avoids double-alpha white bands")
+  assert.match(materialStyles, /--agents-panel-bg:\s*linear-gradient\(.+--wall-frosted\)/, "frosted pinned panel matches blurred wallpaper surface")
+  assert.match(phoneShellStyles, /\[data-phone-start-panel\][^}]*--agents-panel-bg:\s*var\(--panel\)/, "flat phone panel exposes var(--panel)")
+  assert.match(phoneShellStyles, /\[data-phone-start-panel\][^}]*--agents-panel-bg:\s*transparent;\s*--agents-panel-blur:\s*var\(--frost\)/, "translucent phone glass panel avoids double-alpha")
 })
