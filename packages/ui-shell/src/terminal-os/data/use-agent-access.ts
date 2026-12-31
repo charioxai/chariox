@@ -13,8 +13,8 @@ import {
   type OutlineKernel,
 } from "@chariox/terminal-domain"
 import { reportBackgroundReadError } from "../ui-error.js"
-import { pollWhileVisible } from "../visible-poll.js"
-import { useKeyedAction } from "./use-action.js"
+import { documentVisibility, pollWhileVisible } from "../visible-poll.js"
+import { useOptimisticMultiResourceAction } from "./use-action.js"
 import { useDataStore } from "./data-context.js"
 import { useHolders } from "./use-resource.js"
 
@@ -64,49 +64,19 @@ export function useAgentAccess(
   const eligible = useMemo(() => kernels.filter(kernelListsAccessGrants), [kernels])
   const eligibleIds = eligible.map(kernel => kernel.id).join("\u0000")
 
-  useEffect(() => {
-    let live = true
-    let retryTimer: ReturnType<typeof setTimeout> | null = null
-    let feedRetries = 0
-    const clearRetry = () => {
-      if (retryTimer !== null) {
-        clearTimeout(retryTimer)
-        retryTimer = null
-      }
-    }
-    const refreshAll = async () => {
-      clearRetry()
-      const targets = latestKernels.current.filter(kernelListsAccessGrants)
-      let waitingForFeed = false
-      await Promise.all(targets.map(async kernel => {
-        const epoch = bumpEpoch(kernel.id)
-        try {
-          const listed = await service.list(kernel.id)
-          if (live && readEpoch.current.get(kernel.id) === epoch) {
-            store.put(kernelAccessGrantsResource, kernel.id, undefined, listed)
-          }
-        } catch (error) {
-          if (isKernelAccessPendingError(error)) waitingForFeed = true
-          reportBackgroundReadError("agent-access.read", error)
-        }
-      }))
-      if (live && waitingForFeed && feedRetries < MAX_PASSKEY_FEED_RETRIES) {
-        feedRetries += 1
-        retryTimer = setTimeout(() => { retryTimer = null; if (live) void refreshAll() }, PASSKEY_FEED_RETRY_MS)
-      }
-    }
-    if (pollMs > 0) {
-      const stop = pollWhileVisible(() => refreshAll(), { intervalMs: pollMs })
-      return () => { live = false; clearRetry(); stop() }
-    }
-    void refreshAll()
-    return () => { live = false; clearRetry() }
-  }, [service, store, eligibleIds, pollMs])
-
-  const revokeAction = useKeyedAction(
-    "agent-access.revoke",
-    (kernelId: KernelId, grantId: string | null, _label: string) => `${kernelId}:${grantId ?? "*"}`,
-    async (kernelId: KernelId, grantId: string | null, label: string) => {
+  const revokeAction = useOptimisticMultiResourceAction<
+    readonly ExternalAgentAccessGrantRecord[],
+    undefined,
+    [KernelId, string | null, string]
+  >("agent-access.revoke", {
+    resource: kernelAccessGrantsResource,
+    target: kernelId => ({ kernel: kernelId, params: undefined }),
+    itemKey: (_kernelId, grantId) => grantId ?? "*",
+    predict: (previous, _kernelId, grantId) => {
+      if (!previous) return undefined
+      return grantId === null ? [] : previous.filter(grant => grant.grantId !== grantId)
+    },
+    send: async (kernelId, grantId, label) => {
       const key = `${kernelId}:${grantId ?? "*"}`
       if (mounted.current) {
         setRevokeFailure(null)
@@ -122,18 +92,16 @@ export function useAgentAccess(
         const epoch = bumpEpoch(kernelId)
         try {
           const updated = await service.list(kernelId)
-          if (readEpoch.current.get(kernelId) === epoch) {
-            store.put(kernelAccessGrantsResource, kernelId, undefined, updated)
-          }
+          if (readEpoch.current.get(kernelId) === epoch) return updated
         } catch (error) {
           reportBackgroundReadError("agent-access.read", error)
-          // The revocation succeeded on the kernel; reflect that confirmed change even if the follow-up read hit a transient error.
-          const current = store.view(kernelAccessGrantsResource, kernelId, undefined)
-          if (readEpoch.current.get(kernelId) === epoch && current.state === "data") {
-            const next = grantId === null ? [] : current.data.filter(grant => grant.grantId !== grantId)
-            store.put(kernelAccessGrantsResource, kernelId, undefined, next)
-          }
         }
+        // The revocation succeeded on the kernel; reflect that confirmed change even if the follow-up read hit a transient error.
+        const confirmed = store.confirmed(kernelAccessGrantsResource, kernelId, undefined)
+        if (confirmed) {
+          return grantId === null ? [] : confirmed.filter(grant => grant.grantId !== grantId)
+        }
+        return undefined
       } finally {
         if (mounted.current) {
           setBusyKeys(prev => {
@@ -145,7 +113,88 @@ export function useAgentAccess(
         }
       }
     },
-  )
+    failureMessage: (_kernelId, _grantId, label) => `Couldn’t revoke ${label}`,
+  })
+  const revokeFenceRef = useRef(revokeAction.fence)
+  revokeFenceRef.current = revokeAction.fence
+
+  useEffect(() => {
+    if (!eligibleIds) return
+    let live = true
+    const targetIds = latestKernels.current.filter(kernelListsAccessGrants).map(kernel => kernel.id)
+    if (targetIds.length === 0) return
+    const visibility = typeof document !== "undefined" ? documentVisibility(document) : null
+    // Poll each eligible kernel independently so one failing machine backs off alone without slowing healthy machines.
+    const cleanups = targetIds.map(kernelId => {
+      let retryTimer: ReturnType<typeof setTimeout> | null = null
+      let feedRetries = 0
+      let deferredFeedRetry = false
+      const clearRetry = () => {
+        if (retryTimer !== null) {
+          clearTimeout(retryTimer)
+          retryTimer = null
+        }
+      }
+      const scheduleFeedRetry = () => {
+        if (!live || retryTimer !== null) return
+        if (visibility && !visibility.visible()) {
+          deferredFeedRetry = true
+          return
+        }
+        deferredFeedRetry = false
+        retryTimer = setTimeout(() => {
+          retryTimer = null
+          if (!live) return
+          if (visibility && !visibility.visible()) {
+            deferredFeedRetry = true
+            return
+          }
+          void readKernel().catch(() => {})
+        }, PASSKEY_FEED_RETRY_MS)
+      }
+      const readKernel = async () => {
+        clearRetry()
+        deferredFeedRetry = false
+        const epoch = bumpEpoch(kernelId)
+        const current = revokeFenceRef.current(kernelId, undefined)
+        try {
+          const listed = await service.list(kernelId)
+          if (live && current() && readEpoch.current.get(kernelId) === epoch) {
+            store.put(kernelAccessGrantsResource, kernelId, undefined, listed)
+          }
+          feedRetries = 0
+        } catch (error) {
+          reportBackgroundReadError("agent-access.read", error)
+          if (isKernelAccessPendingError(error) && live && feedRetries < MAX_PASSKEY_FEED_RETRIES) {
+            feedRetries += 1
+            scheduleFeedRetry()
+            return
+          }
+          throw error
+        }
+      }
+      const stopVisibility = visibility?.onChange(() => {
+        if (!visibility.visible()) {
+          if (retryTimer !== null) {
+            clearRetry()
+            deferredFeedRetry = true
+          }
+        } else if (deferredFeedRetry) {
+          scheduleFeedRetry()
+        }
+      })
+      if (pollMs > 0) {
+        const stop = pollWhileVisible(() => readKernel(), { intervalMs: pollMs })
+        return () => { clearRetry(); stopVisibility?.(); stop() }
+      }
+      void readKernel().catch(() => {})
+      return () => { clearRetry(); stopVisibility?.() }
+    })
+    return () => {
+      live = false
+      for (const cleanup of cleanups) cleanup()
+    }
+  }, [service, store, eligibleIds, pollMs])
 
   const revoke = (kernelId: KernelId, grantId: string | null, label: string): Promise<boolean> =>
     revokeAction.run(kernelId, grantId, label)

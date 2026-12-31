@@ -12,6 +12,7 @@ import {
   startKernelDeviceLock,
   type CallSnapshot,
   type ClientStorage,
+  type DataStore,
   type DeviceLockRefusal,
   type DeviceLockState,
   type KernelId,
@@ -21,8 +22,8 @@ import {
 import { createKernelPhoneClient } from "@chariox/terminal-domain/phone"
 import { loadDeviceLockKernel, saveDeviceLockKernel } from "@chariox/terminal-os-model"
 import { reportUiError } from "../ui-error.js"
-import { useDataStore } from "./data-context.js"
-import { useAction, useKeyedAction } from "./use-action.js"
+import { useDataStore, useOptionalDataStore } from "./data-context.js"
+import { useAction, useKeyedAction, useOptimisticMultiResourceAction } from "./use-action.js"
 import { useHolders, useOptionalResource, useResource } from "./use-resource.js"
 import { lockFeedParams } from "./use-lock-enforcement.js"
 
@@ -164,11 +165,67 @@ export function useDeviceLock(
     // The feed brings "Listening" within milliseconds. This answer was taken before that: kept, it would hide that the phone records.
     latestTalk.current = await runMutation(api => api.talk(on), false)
   })
-  const talkWhileLockedAction = useAction("device.lock.talk_while_locked", async (on: boolean) => {
-    latestResult.current = await runMutation(api => api.setTalkWhileLocked(on))
-  })
-  const heyPhoneWhileLockedAction = useAction("device.lock.hey_phone_while_locked", async (on: boolean) => {
-    latestResult.current = await runMutation(api => api.setHeyPhoneWhileLocked(on))
+  const lockSettingAction = useOptimisticMultiResourceAction<
+    DeviceLockState,
+    undefined,
+    [
+      | {
+          readonly field: "talk_while_locked"
+          readonly value: boolean
+          readonly label: string
+          readonly run: (api: NonNullable<typeof client>) => Promise<DeviceLockState>
+          readonly onResult: (result: DeviceLockMutationResult) => void
+        }
+      | {
+          readonly field: "hey_phone_while_locked"
+          readonly value: boolean
+          readonly label: string
+          readonly run: (api: NonNullable<typeof client>) => Promise<DeviceLockState>
+          readonly onResult: (result: DeviceLockMutationResult) => void
+        }
+      | {
+          readonly field: "auto_lock_secs"
+          readonly value: number | null
+          readonly label: string
+          readonly run: (api: NonNullable<typeof client>) => Promise<DeviceLockState>
+          readonly onResult: (result: DeviceLockMutationResult) => void
+        },
+    ]
+  >("device.lock.setting", {
+    resource: deviceLockResource,
+    target: () => (kernelId ? { kernel: kernelId, params: undefined } : null),
+    itemKey: call => call.field,
+    predict: (previous, call) => {
+      if (!previous) return undefined
+      if (call.field === "auto_lock_secs") {
+        const { auto_lock_secs: _dropped, ...rest } = previous
+        return call.value === null ? rest : { ...rest, auto_lock_secs: call.value }
+      }
+      return { ...previous, [call.field]: call.value }
+    },
+    send: async call => {
+      if (!client || !kernelId) {
+        const refusal: DeviceLockRefusal = { code: "kernel_unavailable", message: "Connect to this device before changing lock settings." }
+        call.onResult({ ok: false, refusal })
+        throw new Error(refusal.message)
+      }
+      try {
+        const next = await call.run(client)
+        setError(null)
+        call.onResult({ ok: true, state: next })
+        return next
+      } catch (err) {
+        call.onResult({ ok: false, refusal: deviceLockRefusal(err) })
+        throw err
+      }
+    },
+    failureMessage: call => `Couldn’t update ${call.label}`,
+    failureDetails: (previous, call) => {
+      if (!previous) return undefined
+      if (call.field === "talk_while_locked") return { revertedTo: previous.talk_while_locked ? "On" : "Off" }
+      if (call.field === "hey_phone_while_locked") return { revertedTo: previous.hey_phone_while_locked ? "On" : "Off" }
+      return { revertedTo: previous.auto_lock_secs && previous.auto_lock_secs > 0 ? `${previous.auto_lock_secs} seconds` : "Off" }
+    },
   })
   const setPinAction = useAction("device.lock.set_pin", async (params: { readonly currentPin?: string; readonly newPin: string }) => {
     latestResult.current = await runMutation(api => api.setPin(params))
@@ -176,13 +233,24 @@ export function useDeviceLock(
   const clearPinAction = useAction("device.lock.clear_pin", async (currentPin: string) => {
     latestResult.current = await runMutation(api => api.clearPin(currentPin))
   })
-  const autoLockAction = useAction("device.lock.auto_lock", async (seconds: number | null) => {
-    latestResult.current = await runMutation(api => api.setAutoLock(seconds))
-  })
 
   const state = view.state === "data" ? view.data : null
   const loading = Boolean(active && kernelId && state === null && error === null)
-  const busy = refreshAction.busy || lockAction.busy || unlockAction.busy || setPinAction.busy || clearPinAction.busy || autoLockAction.busy || talkWhileLockedAction.busy || heyPhoneWhileLockedAction.busy
+  const busy = refreshAction.busy || lockAction.busy || unlockAction.busy || setPinAction.busy || clearPinAction.busy
+
+  const runLockSetting = async (
+    call:
+      | { readonly field: "talk_while_locked"; readonly value: boolean; readonly label: string; readonly run: (api: NonNullable<typeof client>) => Promise<DeviceLockState> }
+      | { readonly field: "hey_phone_while_locked"; readonly value: boolean; readonly label: string; readonly run: (api: NonNullable<typeof client>) => Promise<DeviceLockState> }
+      | { readonly field: "auto_lock_secs"; readonly value: number | null; readonly label: string; readonly run: (api: NonNullable<typeof client>) => Promise<DeviceLockState> },
+  ): Promise<DeviceLockMutationResult> => {
+    if (!client || !kernelId) {
+      return { ok: false, refusal: { code: "kernel_unavailable", message: "Connect to this device before changing lock settings." } }
+    }
+    let result: DeviceLockMutationResult = { ok: false }
+    await lockSettingAction.run({ ...call, onResult: settled => { result = settled } })
+    return result
+  }
 
   return {
     state,
@@ -205,16 +273,18 @@ export function useDeviceLock(
       await talkAction.run(on)
       return latestTalk.current
     },
-    setTalkWhileLocked: async on => {
-      latestResult.current = { ok: false }
-      await talkWhileLockedAction.run(on)
-      return latestResult.current
-    },
-    setHeyPhoneWhileLocked: async on => {
-      latestResult.current = { ok: false }
-      await heyPhoneWhileLockedAction.run(on)
-      return latestResult.current
-    },
+    setTalkWhileLocked: on => runLockSetting({
+      field: "talk_while_locked",
+      value: on,
+      label: "Talk while locked",
+      run: api => api.setTalkWhileLocked(on),
+    }),
+    setHeyPhoneWhileLocked: on => runLockSetting({
+      field: "hey_phone_while_locked",
+      value: on,
+      label: "“Hey phone” while locked",
+      run: api => api.setHeyPhoneWhileLocked(on),
+    }),
     setPin: async params => {
       latestResult.current = { ok: false }
       await setPinAction.run(params)
@@ -225,11 +295,12 @@ export function useDeviceLock(
       await clearPinAction.run(currentPin)
       return latestResult.current
     },
-    setAutoLock: async seconds => {
-      latestResult.current = { ok: false }
-      await autoLockAction.run(seconds)
-      return latestResult.current
-    },
+    setAutoLock: seconds => runLockSetting({
+      field: "auto_lock_secs",
+      value: seconds,
+      label: "Auto-lock",
+      run: api => api.setAutoLock(seconds),
+    }),
   }
 }
 
@@ -393,26 +464,124 @@ export function useLockEmergencyCall(
   }
 }
 
+interface OwnerVoiceStoreBucket {
+  epoch: number
+  byNav: WeakMap<object, Map<KernelId, boolean>>
+  readonly listeners: Set<() => void>
+}
+
+// Strictly in-memory and scoped to the active DataStore principal/retirement epoch
+// (GC'd with store/navigator, cleared on sign-out or principal switch, never persisted).
+const ownerVoiceStoreBuckets = new WeakMap<DataStore, OwnerVoiceStoreBucket>()
+const standaloneOwnerVoiceCache = new WeakMap<object, Map<KernelId, boolean>>()
+
+function ownerVoiceBucketFor(store: DataStore): OwnerVoiceStoreBucket {
+  let bucket = ownerVoiceStoreBuckets.get(store)
+  if (!bucket) {
+    const next: OwnerVoiceStoreBucket = { epoch: 0, byNav: new WeakMap(), listeners: new Set() }
+    store.onRetired(() => {
+      next.epoch += 1
+      next.byNav = new WeakMap()
+      for (const listener of next.listeners) listener()
+    })
+    ownerVoiceStoreBuckets.set(store, next)
+    bucket = next
+  }
+  return bucket
+}
+
+function mapForOwnerVoice(bucket: OwnerVoiceStoreBucket | null, navigator: object): Map<KernelId, boolean> | undefined {
+  return (bucket ? bucket.byNav : standaloneOwnerVoiceCache).get(navigator)
+}
+
+function readCachedOwnerVoice(bucket: OwnerVoiceStoreBucket | null, navigator: object, kernelId: KernelId | null): boolean {
+  if (!kernelId) return false
+  return mapForOwnerVoice(bucket, navigator)?.get(kernelId) ?? false
+}
+
+function writeCachedOwnerVoice(bucket: OwnerVoiceStoreBucket | null, navigator: object, kernelId: KernelId, recorded: boolean): void {
+  const host = bucket ? bucket.byNav : standaloneOwnerVoiceCache
+  let byKernel = host.get(navigator)
+  if (!byKernel) {
+    byKernel = new Map()
+    host.set(navigator, byKernel)
+  }
+  byKernel.set(kernelId, recorded)
+}
+
 /** Reads whether the kernel has a recorded owner voice print for "Hey phone" while locked. */
 export function useOwnerVoiceRecorded(navigator: Navigator, kernelId: KernelId | null): boolean {
-  const [hasVoicePrint, setHasVoicePrint] = useState(false)
+  const contextStore = useOptionalDataStore()
+  const store = contextStore ?? ((navigator as { readonly data?: DataStore }).data ?? null)
+  const bucket = store ? ownerVoiceBucketFor(store) : null
+  const currentEpoch = bucket?.epoch ?? 0
+  const [, setRevision] = useState(0)
+
   useEffect(() => {
-    if (!kernelId) {
-      setHasVoicePrint(false)
-      return
-    }
+    if (!bucket) return
+    const onRetired = () => setRevision(r => r + 1)
+    bucket.listeners.add(onRetired)
+    return () => { bucket.listeners.delete(onRetired) }
+  }, [bucket])
+
+  const [entry, setEntry] = useState<{
+    readonly store: DataStore | null
+    readonly epoch: number
+    readonly navigator: object
+    readonly kernelId: KernelId | null
+    readonly recorded: boolean
+  }>(() => ({
+    store,
+    epoch: currentEpoch,
+    navigator,
+    kernelId,
+    recorded: readCachedOwnerVoice(bucket, navigator, kernelId),
+  }))
+
+  useEffect(() => {
+    if (!kernelId) return
+    const startEpoch = bucket?.epoch ?? 0
     let cancelled = false
     void navigator.requestKernel(kernelId, { Voice: { command: { op: "status" } } })
       .then(reply => {
-        if (cancelled) return
+        if (bucket && bucket.epoch !== startEpoch) return
         const voice = (reply as { Voice?: { result?: { status?: { owner_voice?: { recorded_at_ms?: number | null } } } } })
           ?.Voice?.result?.status?.owner_voice
-        setHasVoicePrint(typeof voice?.recorded_at_ms === "number")
+        const recorded = typeof voice?.recorded_at_ms === "number"
+        writeCachedOwnerVoice(bucket, navigator, kernelId, recorded)
+        if (!cancelled) {
+          setEntry(previous => (
+            previous.store === store
+            && previous.epoch === startEpoch
+            && previous.navigator === navigator
+            && previous.kernelId === kernelId
+            && previous.recorded === recorded
+              ? previous
+              : { store, epoch: startEpoch, navigator, kernelId, recorded }
+          ))
+        }
       })
       .catch(() => {
-        if (!cancelled) setHasVoicePrint(false)
+        if (bucket && bucket.epoch !== startEpoch) return
+        if (!cancelled && !mapForOwnerVoice(bucket, navigator)?.has(kernelId)) {
+          setEntry(previous => (
+            previous.store === store
+            && previous.epoch === startEpoch
+            && previous.navigator === navigator
+            && previous.kernelId === kernelId
+            && !previous.recorded
+              ? previous
+              : { store, epoch: startEpoch, navigator, kernelId, recorded: false }
+          ))
+        }
       })
     return () => { cancelled = true }
-  }, [navigator, kernelId])
-  return hasVoicePrint
+  }, [store, bucket, currentEpoch, navigator, kernelId])
+
+  return entry.store === store
+    && entry.epoch === currentEpoch
+    && entry.navigator === navigator
+    && entry.kernelId === kernelId
+    ? entry.recorded
+    : readCachedOwnerVoice(bucket, navigator, kernelId)
 }
