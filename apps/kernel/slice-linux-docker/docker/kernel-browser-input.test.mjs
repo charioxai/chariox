@@ -1222,3 +1222,27 @@ test('row 2488: direct agent pointer move dispatches mouseMoved without pressing
     /stale_document_reference/,
   );
 });
+
+test('row 3159: mirror scroll does not resume focus emulation before mouseWheel dispatch', async () => {
+  const f = fixture();
+  const seen = [];
+  f.browser.inputCapture.run = async (_connection, _sessionId, operation, opts) => {
+    seen.push(opts);
+    return operation();
+  };
+  await inputHostTab(f.browser, tab, { kind: 'mirror', action: { kind: 'scroll' } }, {
+    viewport: { css_width: 432, css_height: 768 },
+    resolveMirror: async () => ({
+      input: { kind: 'scroll', x: 100, y: 120, delta_x: 0, delta_y: 120 },
+      fenced: true,
+      visible: true,
+      guard: async () => {},
+    }),
+  });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].resumeFocus, false, 'mirror scroll passes resumeFocus: false to inputCapture.run');
+  assert.deepEqual(
+    f.sent.filter(c => c.method === 'Input.dispatchMouseEvent').map(c => c.params),
+    [{ type: 'mouseWheel', x: 100, y: 120, deltaX: 0, deltaY: 120 }],
+  );
+});

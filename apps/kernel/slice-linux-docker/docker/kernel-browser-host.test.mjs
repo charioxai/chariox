@@ -11453,3 +11453,72 @@ test("passive state_wait read after freezing does not wake frozen tab or evaluat
   assert.equal(explicit.ok, true);
   assert.deepEqual(states(), ["frozen", "active"], "explicit op:state still wakes the frozen tab");
 }, { shownIdleMs: 50 }));
+
+test("row 3159: human mirror scroll queues as 'wheel' without synchronous reconcile while awaiting CDP wheel ack when no live display is active", () => using(async ({ host, sent }) => {
+  const opened = await host.request({ op: "open", url: "https://example.com/mirror-scroll-sync" });
+  const tab = host.tabs.get(opened.tab_id);
+  let releaseAck;
+  const wheelAck = new Promise(resolve => { releaseAck = resolve; });
+  const origSend = host.browser.connection.send.bind(host.browser.connection);
+  host.browser.connection.send = (method, params, sessionId) => {
+    if (method === "Input.dispatchMouseEvent" && params?.type === "mouseWheel") {
+      sent.push({ method, params, sessionId });
+      return wheelAck;
+    }
+    return origSend(method, params, sessionId);
+  };
+  let reconcileCalls = 0;
+  const origReconcile = host.reconcile.bind(host);
+  host.reconcile = async (...args) => { reconcileCalls++; return origReconcile(...args); };
+  const laneKinds = [];
+  const lane = host.sampleLane(tab);
+  const origLaneRun = lane.run.bind(lane);
+  lane.run = (kind, op) => { laneKinds.push(kind); return origLaneRun(kind, op); };
+  host.mirror.resolveInput = async () => ({
+    input: { kind: "scroll", x: 100, y: 100, delta_x: 0, delta_y: 120 },
+    fenced: true,
+    visible: true,
+    resumeFocus: false,
+    guard: async () => {},
+  });
+  let settled = false;
+  const req = host.request({
+    op: "input",
+    tab_id: tab.tab_id,
+    generation: host.generation,
+    document_id: tab.document_id,
+    input: { kind: "mirror", subscription_id: "m1", sequence: 1, action: { kind: "scroll", node_id: "n5", x: 10, y: 10, delta_x: 0, delta_y: 120 } },
+  }, { scope: "owner" }).then(() => { settled = true; });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(settled, false, "without a live display, human mirror scroll awaits CDP wheel ack before releasing SampleLane so post-wheel screenshots do not capture stale pre-wheel frames");
+  releaseAck({});
+  await req;
+  assert.equal(settled, true);
+  assert.equal(reconcileCalls, 0, "human mirror scroll does not run a synchronous all-tab reconcile when tabGroups.cachedActive() is unavailable");
+  assert.deepEqual(laneKinds, ["wheel"], "human mirror scroll queues on SampleLane as 'wheel' so only wheel turns yield to a starving sample");
+  assert.ok((host.scrolling.get(tab.tab_id)?.until ?? 0) > performance.now(), "human mirror scroll marks scrolling window");
+  // Ordinary key/click input still enters SampleLane as 'input' (always precedes any waiting sample).
+  await host.request({
+    op: "input",
+    tab_id: tab.tab_id,
+    generation: host.generation,
+    document_id: tab.document_id,
+    input: { kind: "key", key: "a" },
+  }, { scope: "owner" });
+  assert.equal(laneKinds[laneKinds.length - 1], "input", "ordinary key input enters SampleLane as 'input'");
+  // Direct op:'input' drag on a tab with a live chariox-wheel="0" canvas marks stream.wheelDirty = true.
+  const stream = { tab_id: tab.tab_id, wire: 2, sentWheelAttrs: new Map([["n5", "0"]]), wheelDirty: false };
+  host.mirror.streams.set("m-drag", stream);
+  try {
+    await host.request({
+      op: "input",
+      tab_id: tab.tab_id,
+      generation: host.generation,
+      document_id: tab.document_id,
+      input: { kind: "drag", x: 20, y: 20, to_x: 80, to_y: 80 },
+    }, { scope: "owner" });
+    assert.equal(stream.wheelDirty, true, "direct drag input marks stream.wheelDirty when a chariox-wheel=\"0\" canvas is live");
+  } finally {
+    host.mirror.streams.delete("m-drag");
+  }
+}));
