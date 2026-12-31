@@ -1452,8 +1452,8 @@ test("Row 3061 (D26): stored look is scoped to its owner principal (never leaks 
   assert.deepEqual(lookA.current().background, personALook.background)
 })
 
-test("Row 3061 (D27): desktop top bar keeps steady provider slot width on first and return visits (no 56 px jump)", async t => {
-  // 1. First visit (no cached provider usage): pending reserves 1 slot (not 3) until the kernel answers.
+test("Row 3061 (D27): desktop top bar makes no provider count guess and places usage signs beside the flexible gap so 1, 3, 4 or added providers never shift Machine chip or Desks", async t => {
+  // 1. First visit (no cached provider usage): pending renders 0 placeholder slots (no guess) and sits before Machine chip.
   setupAppContainer(t)
   installLandscapeHarness(t, { compact: false })
   const freshStorage = memoryStorage()
@@ -1480,20 +1480,35 @@ test("Row 3061 (D27): desktop top bar keeps steady provider slot width on first 
   })
   t.after(async () => { freshGate.resolve(freshWho); await act(async () => disposeFresh()); await freshNav.navigator.close() })
 
-  await until(() => document.querySelector(".system-bar .system-providers.pending") !== null, "first visit pending slots")
+  await until(() => document.querySelector(".system-bar .system-providers.pending") !== null, "first visit pending group")
   assert.equal(
     document.querySelectorAll(".system-bar .system-providers.pending .provider-slot").length,
-    1,
-    "first visit reserves 1 slot (not 3) so Machine chip and Desks do not jump 56 px right",
+    0,
+    "first visit makes no placeholder count guess",
+  )
+  const freshProviders = document.querySelector<HTMLElement>(".system-bar .system-providers")!
+  const freshChip = document.querySelector<HTMLElement>(".system-bar [data-machine-chip]")!
+  assert.ok(
+    Boolean(freshProviders.compareDocumentPosition(freshChip) & document.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
+    "provider usage sits before Machine chip (beside flexible window area) so any count grows without shifting Machine chip or Desks",
   )
 
   await act(async () => disposeFresh())
   await freshNav.navigator.close()
 
-  // 2. Second visit (cached 1 provider in storage, session still loading): desktop SystemBar renders the cached
-  //    provider immediately using shellPrincipal instead of reverting to pending placeholders.
+  // 2. Return visit (cached 3 providers in storage, session still loading): renders all 3 cached providers immediately
+  //    using shellPrincipal and stays before Machine chip so adding a 4th provider cannot shift Machine chip or Desks.
   const returnWho = "person-d27-return"
   const returnStorage = memoryStorage()
+  const makeAccount = (provider: string, label: string) => ({
+    provider,
+    profile_id: "default",
+    label,
+    account_id: `acct-${provider}-1`,
+    auth_state: "authenticated",
+    services: [],
+    usage: { availability: "available", meters: [] },
+  })
   returnStorage.values.set(
     `chariox.os.v1.provider-usage:${encodeURIComponent(returnWho)}`,
     JSON.stringify({
@@ -1501,15 +1516,11 @@ test("Row 3061 (D27): desktop top bar keeps steady provider slot width on first 
       kernels: [{
         id: "k-d27-return",
         name: "Machine",
-        accounts: [{
-          provider: "codex",
-          profile_id: "default",
-          label: "Codex",
-          account_id: "acct-codex-1",
-          auth_state: "authenticated",
-          services: [],
-          usage: { availability: "available", meters: [] },
-        }],
+        accounts: [
+          makeAccount("claude", "Claude"),
+          makeAccount("codex", "Codex"),
+          makeAccount("opencode", "OpenCode"),
+        ],
       }],
     }),
   )
@@ -1530,23 +1541,25 @@ test("Row 3061 (D27): desktop top bar keeps steady provider slot width on first 
   assert.equal(
     document.querySelector(".system-bar .system-providers.pending"),
     null,
-    "return visit must not fall back to pending placeholders while session.principal is loading",
+    "return visit must not fall back to pending while session.principal is loading",
   )
   assert.equal(
     document.querySelectorAll(".system-bar .system-providers .provider-slot").length,
-    1,
-    "return visit renders cached provider slot immediately",
+    3,
+    "return visit renders all 3 cached provider slots immediately",
   )
+  const returnProviders = document.querySelector<HTMLElement>(".system-bar .system-providers")!
+  const returnChip = document.querySelector<HTMLElement>(".system-bar [data-machine-chip]")!
   assert.ok(
-    document.querySelector('.system-bar [data-provider-usage="codex"]'),
-    "return visit shows cached codex provider button while loading",
+    Boolean(returnProviders.compareDocumentPosition(returnChip) & document.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
+    "return visit provider usage sits before Machine chip",
   )
 
   await act(async () => { returnGate.resolve(returnWho) })
   await until(() => document.querySelector("[data-prompt-input]") !== null, "session ready")
   assert.equal(
     document.querySelectorAll(".system-bar .system-providers .provider-slot").length,
-    1,
-    "provider slot count stays 1 after session becomes ready (0 px shift)",
+    3,
+    "provider slot count stays 3 after session becomes ready",
   )
 })

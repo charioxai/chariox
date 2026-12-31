@@ -359,30 +359,53 @@ test("row 3006: system bar clock stays one line at 1440/1066/768 (with Instrumen
   assert.ok(tight.clockHeight <= tight.em * 1.7, `clock stays one line tall when squeezed at 520: ${JSON.stringify(tight)}`)
   assert.ok(tight.clockTop > tight.barTop + 2 && tight.clockBottom < tight.barBottom - 2, `clock stays comfortably centered inside bar at 520: ${JSON.stringify(tight)}`)
 
-  // 3. When .system-providers is non-empty, both dividers around it are shown (separating Desks | Providers | Pin).
+  // 3. When .system-providers is non-empty, both dividers are shown (Providers | MachineChip Desks | Pin),
+  //    and adding providers before MachineChip does not shift MachineChip, Desks, or Pin.
   await tab.setViewportSize({ width: 1440, height: 800 })
   const withProviders = await tab.evaluate(() => {
-    const providers = document.querySelector<HTMLElement>(".system-bar .system-providers")!
-    const slot = document.createElement("span")
-    slot.className = "provider-slot"
-    slot.innerHTML = '<button type="button" class="bar-button provider-button" aria-label="Claude usage">C</button>'
-    providers.appendChild(slot)
     const bar = document.querySelector<HTMLElement>(".system-bar")!
+    const chip = bar.querySelector<HTMLElement>("[data-machine-chip]")!
     const desks = bar.querySelector<HTMLElement>(".desks-button")!
     const pin = bar.querySelector<HTMLElement>(".topbar-pin")!
-    const visibleBetween = [...bar.querySelectorAll<HTMLElement>(".system-divider")].filter(el => {
+    const beforeChip = chip.getBoundingClientRect().left
+    const beforeDesks = desks.getBoundingClientRect().left
+    const beforePin = pin.getBoundingClientRect().left
+    const providers = bar.querySelector<HTMLElement>(".system-providers")!
+    for (const label of ["Claude", "Codex", "OpenCode"]) {
+      const slot = document.createElement("span")
+      slot.className = "provider-slot"
+      slot.innerHTML = `<button type="button" class="bar-button provider-button" aria-label="${label} usage">${label[0]}</button>`
+      providers.appendChild(slot)
+    }
+    const visibleDividers = [...bar.querySelectorAll<HTMLElement>(".system-divider")].filter(el => {
       const style = getComputedStyle(el)
       const r = el.getBoundingClientRect()
-      return style.display !== "none" && r.width > 0 && r.height > 0 && r.left >= desks.getBoundingClientRect().right - 1 && r.right <= pin.getBoundingClientRect().left + 1
+      return style.display !== "none" && r.width > 0 && r.height > 0
+    })
+    const betweenProvidersAndChip = visibleDividers.filter(el => {
+      const r = el.getBoundingClientRect()
+      return r.left >= providers.getBoundingClientRect().right - 1 && r.right <= chip.getBoundingClientRect().left + 1
+    })
+    const betweenDesksAndPin = visibleDividers.filter(el => {
+      const r = el.getBoundingClientRect()
+      return r.left >= desks.getBoundingClientRect().right - 1 && r.right <= pin.getBoundingClientRect().left + 1
     })
     return {
       providersDisplay: getComputedStyle(providers).display,
-      dividersBetweenDesksAndPin: visibleBetween.length,
+      betweenProvidersAndChip: betweenProvidersAndChip.length,
+      betweenDesksAndPin: betweenDesksAndPin.length,
+      chipShift: Math.round((chip.getBoundingClientRect().left - beforeChip) * 10) / 10,
+      desksShift: Math.round((desks.getBoundingClientRect().left - beforeDesks) * 10) / 10,
+      pinShift: Math.round((pin.getBoundingClientRect().left - beforePin) * 10) / 10,
     }
   })
   await tab.close()
   assert.notEqual(withProviders.providersDisplay, "none")
-  assert.equal(withProviders.dividersBetweenDesksAndPin, 2, `non-empty provider group keeps both dividers: ${JSON.stringify(withProviders)}`)
+  assert.equal(withProviders.betweenProvidersAndChip, 1, `non-empty provider group shows divider before Machine chip: ${JSON.stringify(withProviders)}`)
+  assert.equal(withProviders.betweenDesksAndPin, 1, `keeps single divider between Desks and Pin: ${JSON.stringify(withProviders)}`)
+  assert.equal(withProviders.chipShift, 0, `arriving provider icons must not shift Machine chip: ${JSON.stringify(withProviders)}`)
+  assert.equal(withProviders.desksShift, 0, `arriving provider icons must not shift Desks button: ${JSON.stringify(withProviders)}`)
+  assert.equal(withProviders.pinShift, 0, `arriving provider icons must not shift Pin button: ${JSON.stringify(withProviders)}`)
 })
 
 test("row 3006 follow-up: phone top bar keeps buttons steady on screen across 320/360/390/430 when title grows long, cutting title and keeping distinguishing machine end", async t => {

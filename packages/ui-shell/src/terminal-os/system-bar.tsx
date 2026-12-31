@@ -137,13 +137,13 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
         ) : null}
       </div>
       <div className="system-bar-notice-slot" data-reload-notice-slot="system-bar">{talkNotice}</div>
+      <ProviderUsage navigator={navigator} storage={storage} principal={principal} onOpenChange={setProviderMenuOpen} />
+      <span className="system-divider provider-divider" aria-hidden="true" />
       {status}
       <MachineChip navigator={navigator} kernels={outline} desk={desk} {...(updateBadge ? { updateBadge } : {})} />
       <ActionControl action="desk.overview"><button type="button" className={`bar-button desks-button${deskOverviewOpen ? " active" : ""}${hiddenDeskAudio ? " has-audio" : ""}`} data-action="desk-overview" data-hidden-desk-audio={hiddenDeskAudio ? "true" : undefined} data-tooltip-shortcut="deskOverview" data-tooltip-placement="bottom" data-tooltip={hiddenDeskAudio ? "Desks · Audio playing on another desk" : "Desks"} aria-label={hiddenDeskAudio ? "Desks, audio playing on another desk" : "Desks"} aria-pressed={deskOverviewOpen} onClick={onDesks}><Icon name="desks" />{hiddenDeskAudio ? <span className="desks-audio-dot" aria-hidden="true" /> : null}</button></ActionControl>
-      <span className="system-divider provider-divider" aria-hidden="true" />
+      <span className="system-divider" aria-hidden="true" />
       <div className="system-accounts">
-        <ProviderUsage navigator={navigator} storage={storage} principal={principal} onOpenChange={setProviderMenuOpen} />
-        <span className="system-divider" aria-hidden="true" />
         <ActionControl action="bar.fixed"><button type="button" className={`bar-button topbar-pin${topBarAutoHide ? "" : " active pinned"}`} data-action="toggle-topbar" data-tooltip-shortcut="toggleTopBar" data-tooltip-placement="bottom" data-tooltip={topBarAction} aria-label={topBarAction} aria-pressed={!topBarAutoHide} onClick={onToggleTopBar}><Icon name="pin" /></button></ActionControl>
         <ActionControl action="headers.show"><button type="button" className={`bar-button${headersHidden ? " active" : ""}`} data-action="toggle-headers" data-tooltip-shortcut="toggleHeaders" data-tooltip-placement="bottom" data-tooltip={headersAction} aria-label={headersAction} aria-pressed={headersHidden} onClick={onToggleHeaders}><Icon name={headersHidden ? "eye" : "eye-closed"} /></button></ActionControl>
         <ActionControl action="shortcuts.open"><button type="button" className="bar-button" data-action="shortcut-help" data-tooltip-shortcut="shortcutHelp" data-tooltip-placement="bottom" data-tooltip="Shortcuts" aria-label="Shortcuts" onClick={onShortcuts}><Icon name="keyboard" /></button></ActionControl>

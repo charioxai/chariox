@@ -11,11 +11,9 @@ import { ProviderIcon } from "./provider-icon.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useProviderUsage } from "./use-usage-reference.js"
 
-// Reserve one provider button slot until the kernel or an earlier visit reports the real set; reserving three
-// leaves an empty gap that shifts the Machine chip and Desks button 56 px right on single-provider installs.
-const placeholders = ["first"]
-
-const PendingSlots = () => <div className="system-providers pending" aria-hidden="true">{placeholders.map(slot => <span className="provider-slot" key={slot}><span className="bar-button provider-button" /></span>)}</div>
+// Keep the provider slot empty while loading instead of guessing a count; the group sits beside the flexible
+// window area in the System bar, so arriving icons never shift the Machine chip, Desks, or right-hand controls.
+const PendingSlots = () => <div className="system-providers pending" aria-hidden="true" />
 
 /** The principal names whose last values are shown; until it is known the slots only keep their room. */
 export const ProviderUsage = memo(function ProviderUsage({ principal, ...rest }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string | null; readonly onOpenChange?: (open: boolean) => void }) {
