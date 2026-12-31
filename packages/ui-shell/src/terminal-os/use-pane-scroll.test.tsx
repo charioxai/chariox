@@ -644,10 +644,13 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
   })
   const VIEW = 600, CODE = 3000, REST = 20_000
   // The answer's beginning is one code block taller than the pane; its rest is still to come at the mark, and the next prompt follows.
-  for (const { name, at, moves } of [
+  for (const { name, at, moves, delta = 0, touch = false } of [
     { name: "inside a tall code block", at: 1500, moves: 0 },
     { name: "at the end of the block, with the mark and the next prompt in view", at: CODE - 200, moves: 0 },
     { name: "below the mark", at: CODE + 60, moves: REST },
+    { name: "slow wheel while expanding", at: CODE + 60, moves: REST, delta: -4 },
+    { name: "fast wheel while expanding", at: CODE + 500, moves: REST, delta: -440 },
+    { name: "finger while expanding", at: CODE + 60, moves: REST, delta: -35, touch: true },
   ]) await t.test(name, async t => {
     const container = document.createElement("div")
     document.body.append(container)
@@ -676,7 +679,7 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
           {whole ? null : <span data-answer-rest ref={place(() => CODE, () => 20)}>Loading</span>}
         </article>
         <article className="ap-turn" ref={place(() => CODE + 20 + rest, () => 5000)}>
-          <div data-turn-prompt="" ref={place(() => CODE + 100 + rest, () => 40)}>Next prompt</div>
+          <div data-turn-prompt="" ref={place(() => CODE + (delta === -440 ? 550 : 100) + rest, () => 40)}>Next prompt</div>
         </article>
       </div>
     }
@@ -686,9 +689,16 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
     const View = pane.ownerDocument.defaultView!
     await act(async () => { pane.dispatchEvent(new View.WheelEvent("wheel", { bubbles: true, deltaY: -1 })) })
     assert.equal(scrollTop, at)
+    if (delta) {
+      await act(async () => {
+        pane.dispatchEvent(touch ? new View.Event("touchmove") : new View.WheelEvent("wheel", { bubbles: true, deltaY: delta }))
+      })
+      // The compositor has applied the gesture before its scroll event reaches the pane.
+      scrollTop += delta
+    }
     rest = REST
     await act(async () => { root.render(<Harness whole />); frames.flush() })
-    assert.equal(scrollTop, at + moves)
+    assert.equal(scrollTop - (at + moves + delta), 0, "loading must not undo the gesture")
     if (moves) {
       // A prepended turn above the reader gets its actual height after the first scroll adjustment.
       // Chrome delivers the adjustment's scroll events before ResizeObserver sees this second layout.
@@ -699,7 +709,7 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
         root.render(<Harness whole />)
         frames.flush()
       })
-      assert.equal(scrollTop, at + moves + 6000, "the second layout must keep the original prompt in place")
+      assert.equal(scrollTop, at + moves + delta + 6000, "the second layout must keep the original prompt in place")
     }
   })
 })
