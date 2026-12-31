@@ -7,6 +7,7 @@ import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { act } from "react"
 import { FakeKernel, id, mount } from "./shell-test-support.js"
+import { watchOutput } from "./output-visibility.js"
 import { completePane } from "./use-pane-scroll.js"
 
 const INLINE = 16 * 1024
@@ -68,7 +69,7 @@ async function openConversation(t: TestContext, longPromptOf?: number, missing: 
   const watched = new Set<{ readonly observer: object; readonly target: Element; readonly tell: (near: boolean) => void }>()
   Object.assign(page.doc.defaultView!, { IntersectionObserver: class {
     readonly mine = new Set<{ readonly observer: object; readonly target: Element; readonly tell: (near: boolean) => void }>()
-    constructor(readonly callback: (entries: { isIntersecting: boolean; intersectionRatio: number; target: Element }[]) => void) {}
+    constructor(readonly callback: (entries: { isIntersecting: boolean; intersectionRatio: number; target: Element }[]) => void, readonly options: IntersectionObserverInit) {}
     observe(target: Element) {
       const watch = { observer: this, target, tell: (near: boolean) => this.callback([{ isIntersecting: near, intersectionRatio: near ? 1 : 0, target }]) }
       this.mine.add(watch); watched.add(watch)
@@ -85,7 +86,8 @@ async function openConversation(t: TestContext, longPromptOf?: number, missing: 
   await act(async () => { completePane(page.doc.querySelector("[data-room-pane='agent-1'] .agent-terminal")) })
   await settle()
   const said = (number: number) => turn(number)?.textContent ?? ""
-  const whole = () => [1, 2, 3, 4, 5].filter(number => said(number).includes(`Answer ${number} ends`))
+  // The text of a loaded answer remains selectable even when its formatted rendering is released.
+  const whole = () => [1, 2, 3, 4, 5].filter(number => !turn(number)?.querySelector("[data-answer-text]") && said(number).includes(`Answer ${number} ends`))
   const come = (number: number) => { for (const watch of [...watched]) if (turn(number)?.contains(watch.target)) watch.tell(true) }
   const near = async (number: number) => {
     await act(async () => { come(number) })
@@ -101,7 +103,8 @@ async function openConversation(t: TestContext, longPromptOf?: number, missing: 
     await settle()
   }
   const watchers = () => new Set([...watched].filter(watch => watch.target.matches("[data-answer-rest], .ap-turn")).map(watch => watch.observer))
-  return { page, asked, come, near, press, said, whole, leave, watchers }
+  const pane = page.doc.querySelector<HTMLElement>("[data-room-pane='agent-1'] .agent-terminal")!
+  return { page, pane, asked, come, near, press, said, whole, leave, watchers, watched, settle }
 }
 
 test("row 2815: an older long answer is neither read nor drawn whole before the reader comes near its rest", async t => {
@@ -253,4 +256,128 @@ test("row 2815: inline answers keep native Select All without watchers or extra 
   assert.equal(view.watchers().size, 0)
   assert.equal(pane.querySelector("[data-answer-rest]"), null)
   assert.deepEqual(view.asked, [])
+})
+
+test("row 2815: loaded text stays in the document for native ranges after formatting is released", async t => {
+  const view = await openConversation(t)
+  assert.ok(view.said(4).includes("Answer 4 ends"), "prefetched answer")
+  await view.near(2)
+  await view.leave(2)
+  assert.ok(view.said(2).includes("Answer 2 ends"), "previously visited answer")
+  assert.doesNotMatch(view.said(2) + view.said(4), /Loading the rest/)
+  const range = view.page.doc.createRange()
+  range.setStartBefore(view.pane.querySelector("[data-turn-id=turn-2]")!)
+  range.setEndAfter(view.pane.querySelector("[data-turn-id=turn-4]")!)
+  const selection = view.page.doc.getSelection()!
+  selection.removeAllRanges()
+  selection.addRange(range)
+  assert.ok(selection.toString().includes("Answer 2 ends"), "drag starts in the second answer")
+  await view.near(4)
+  assert.ok(selection.toString().includes("Answer 2 ends"))
+  assert.ok(selection.toString().includes("Answer 4 ends"))
+  assert.ok(!selection.toString().includes("Question 1"))
+})
+
+test("row 2815: beforeprint draws cached answers synchronously and requests missing answers", async t => {
+  const view = await openConversation(t)
+  const win = view.page.doc.defaultView!
+  await act(async () => {
+    win.dispatchEvent(new win.Event("beforeprint"))
+    assert.ok(view.whole().includes(4))
+  })
+  await view.settle()
+  assert.deepEqual(view.whole(), [1, 2, 3, 4, 5])
+  await act(async () => { win.dispatchEvent(new win.Event("afterprint")) })
+  assert.deepEqual(view.whole(), [5])
+})
+
+test("row 2815: browser Select All covers every answer", async t => {
+  const view = await openConversation(t)
+  const doc = view.page.doc
+  await act(async () => {
+    doc.getSelection()!.selectAllChildren(view.pane)
+    doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"))
+  })
+  await view.settle()
+  for (let turn = 1; turn <= 5; turn++) assert.ok(doc.getSelection()!.toString().includes(`Answer ${turn} ends`))
+})
+
+test("row 2815: opening the context menu keeps the complete selection until Copy", async t => {
+  const view = await openConversation(t)
+  await view.press("a")
+  const win = view.page.doc.defaultView!
+  await act(async () => {
+    view.pane.dispatchEvent(new win.MouseEvent("pointerdown", { button: 2, bubbles: true }))
+  })
+  assert.deepEqual(view.whole(), [1, 2, 3, 4, 5])
+  assert.ok(win.getSelection()!.toString().includes("Answer 2 ends"))
+})
+
+test("row 2815: offline Select All and Copy keep the available text", async t => {
+  let release!: () => void
+  const view = await openConversation(t, undefined, undefined, undefined, new Promise<void>(resolve => { release = resolve }))
+  t.after(() => release())
+  await act(async () => { view.page.kernel.setStatus({ state: "reconnecting", reason: "connection lost" }) })
+  await view.settle()
+  await view.press("a")
+  const doc = view.page.doc
+  assert.ok(view.pane.querySelector("[data-answer-pending]"), "the disconnected reader still has missing text")
+  assert.ok(doc.getSelection()!.toString().includes("Answer 4 ends"))
+  assert.ok(doc.getSelection()!.toString().includes("Answer 2 begins"))
+  const copy = new doc.defaultView!.KeyboardEvent("keydown", { key: "c", ctrlKey: true, cancelable: true, bubbles: true })
+  await act(async () => { view.pane.dispatchEvent(copy) })
+  assert.equal(copy.defaultPrevented, false)
+})
+
+test("row 2815: a read interrupted in flight resumes when the Room reconnects", async t => {
+  let release!: () => void
+  const view = await openConversation(t, undefined, undefined, undefined, new Promise<void>(resolve => { release = resolve }))
+  await view.near(2)
+  const asks = () => view.asked.filter(id => id === blobOf(21)).length
+  assert.equal(asks(), 1)
+  await act(async () => { view.page.kernel.setStatus({ state: "reconnecting", reason: "connection lost" }) })
+  await act(async () => { release() })
+  await view.settle()
+  assert.equal(asks(), 1)
+  assert.ok(!view.said(2).includes("Answer 2 ends"))
+  await act(async () => { view.page.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await view.settle()
+  assert.equal(asks(), 2)
+  assert.ok(view.said(2).includes("Answer 2 ends"))
+})
+
+test("row 2815: a read-only stripe and answer in one pane keep distinct observer margins", async t => {
+  const view = await openConversation(t)
+  const test = view.page.doc.createElement("span")
+  view.pane.append(test)
+  const stop = watchOutput(test, "240px 0px", () => {})
+  const margins = () => new Set([...view.watched].filter(watch => watch.target === test || watch.target.matches("[data-answer-rest], [data-answer-text]"))
+    .map(watch => (watch.observer as { options: IntersectionObserverInit }).options.rootMargin))
+  assert.deepEqual(margins(), new Set(["240px 0px", "100% 0px"]))
+  assert.ok(stop)
+  stop()
+  test.remove()
+  assert.deepEqual(margins(), new Set(["100% 0px"]))
+})
+
+test("row 2815: reconnect starts a fresh read even after the last automatic try", async t => {
+  const missing = new Set([blobOf(21)])
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const pass = async (ms: number) => {
+    t.mock.timers.tick(ms)
+    for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve))
+  }
+  try {
+    const view = await openConversation(t, undefined, missing, pass)
+    await view.near(2)
+    for (let i = 0; i < 10; i++) await act(() => pass(5000))
+    assert.match(view.said(2), /The rest of this answer could not be loaded/)
+    await act(async () => { view.page.kernel.setStatus({ state: "reconnecting", reason: "connection lost" }) })
+    await view.settle()
+    missing.clear()
+    await act(async () => { view.page.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+    await view.settle()
+    assert.ok(view.said(2).includes("Answer 2 ends"))
+    assert.doesNotMatch(view.said(2), /The rest of this answer could not be loaded/)
+  } finally { t.mock.timers.reset() }
 })

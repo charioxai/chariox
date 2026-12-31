@@ -29,6 +29,7 @@ import { offerInterruptedPrompt, recallPrompt } from "./prompt-recall.js"
 import { activityRunLabel, partitionActivity, thoughtMember, type ActivityMember } from "./activity-run.js"
 import { PaneImage } from "./pane-images.js"
 import { HtmlVisual, isVisualShow, shownVisual } from "./pane-visual.js"
+import { useVisibleOutput, watchOutput } from "./output-visibility.js"
 import { completePane, PANE_COMPLETE, PANE_NAVIGATE } from "./use-pane-scroll.js"
 import { useUsageLimitAlternatives, useUsageLimitDecision } from "./data/use-usage-limit.js"
 
@@ -758,48 +759,6 @@ const BlobPending = memo(function BlobPending({ blob, transcript, agentId, sessi
   }, [session, agentId, blob.blob_id, failed, attempt])
   return <p role="status" data-deferred-loading="true">Loading output…</p>
 })
-
-type Visibility = (near: boolean) => void
-const paneWatchers = new WeakMap<Element, { observer: IntersectionObserver; targets: Map<Element, Visibility> }>()
-
-function watchOutput(element: Element, margin: string, update: Visibility) {
-  const pane = element.closest(".agent-terminal")
-  const view = element.ownerDocument.defaultView
-  if (!pane || !view?.IntersectionObserver) { update(true); return }
-  let watcher = paneWatchers.get(pane)
-  if (!watcher) {
-    const targets = new Map<Element, Visibility>()
-    const observer = new view.IntersectionObserver(entries => {
-      for (const entry of entries) targets.get(entry.target)?.(entry.isIntersecting)
-    }, { root: pane, rootMargin: margin })
-    watcher = { observer, targets }
-    paneWatchers.set(pane, watcher)
-  }
-  const { observer, targets } = watcher
-  targets.set(element, update)
-  observer.observe(element)
-  return () => {
-    observer.unobserve(element)
-    targets.delete(element)
-    if (!targets.size) {
-      observer.disconnect()
-      paneWatchers.delete(pane)
-    }
-  }
-}
-
-/** Read-only stripes, and older long answers, fetch the contents of stored rows as they approach the person’s viewport. */
-function useVisibleOutput(waits: boolean, margin = "240px 0px") {
-  const row = useRef<HTMLElement>(null)
-  const [visible, setVisible] = useState(false)
-  useEffect(() => {
-    if (!waits || visible) return
-    const element = row.current
-    if (!element) { setVisible(true); return }
-    return watchOutput(element, margin, near => { if (near) setVisible(true) })
-  }, [waits, visible, margin])
-  return { row, visible: !waits || visible }
-}
 
 /** An agent's answer; the rest of a person's long prompt is always read, since editing it or taking it back needs all of it. */
 const isAnswer = (message: LongMessage) => message.blobs[0]?.kind === "provider_output"
