@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useEffect, useRef, useState } from "react"
-import { isKernelAwayMessage, slicesResource, type KernelId, type Navigator, type SliceLogEntry, type SliceProviderAuthSummary, type SliceRecord } from "@chariox/terminal-domain"
+import { isKernelAwayMessage, plainFailureText, slicesResource, type KernelId, type Navigator, type SliceLogEntry, type SliceProviderAuthSummary, type SliceRecord } from "@chariox/terminal-domain"
 import { deleteSliceRequest, getSliceLogsRequest, getSliceRequest, listSlicesRequest, repairMachineSlicesRequest, startSliceRequest, stopSliceRequest } from "@chariox/terminal-domain/slices"
 import { reportBackgroundReadError, reportUiError } from "../ui-error.js"
 import { useDataStore } from "./data-context.js"
@@ -146,13 +146,20 @@ async function deleteKernelSlice(navigator: Navigator, kernelId: KernelId, slice
   return readSingleSlice(await navigator.requestKernel(kernelId, deleteSliceRequest(sliceRef)), "SliceDeleted")
 }
 
-async function repairKernelSlices(navigator: Navigator, kernelId: KernelId): Promise<void> {
+const SLICE_REPAIR_FALLBACK = "Slices could not be set up on this machine yet."
+
+/** What a person reads when machine-wide Slices repair is refused or fails. */
+export function sliceRepairFailureText(error: unknown): string {
+  return plainFailureText(error, SLICE_REPAIR_FALLBACK)
+}
+
+export async function repairKernelSlices(navigator: Navigator, kernelId: KernelId): Promise<void> {
   const reply = asRecord(await navigator.requestKernel(kernelId, repairMachineSlicesRequest()))
   const err = asRecord(reply?.Error)
   if (typeof err?.message === "string" && err.message.trim()) throw new Error(err.message.trim())
   const repaired = asRecord(reply?.MachineSlicesRepaired)
   if (!repaired || repaired.status !== "repaired") {
-    throw new Error("Slices could not be set up on this machine yet.")
+    throw new Error(SLICE_REPAIR_FALLBACK)
   }
 }
 
@@ -513,8 +520,7 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
         else await refreshAction.run()
       } catch (error) {
         if (!mountedRef.current || activeKernelRef.current !== targetKernel) return
-        const message = error instanceof Error ? error.message.trim() : String(error)
-        setRepairError(message || "Slices could not be set up on this machine yet.")
+        setRepairError(sliceRepairFailureText(error))
         setRepairing(false)
       }
     },
