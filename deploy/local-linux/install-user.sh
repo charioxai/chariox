@@ -1228,7 +1228,7 @@ case "$command" in
       say "stop and disable $SERVICE"
       systemctl --user disable --now --quiet "$SERVICE"
     fi
-    for path in "$UNIT" "$START" "$KERNEL" "$CLI" "$WORKER" "$NODE_WORKER" "$NODE_ENV_FILE" "$CURRENT" "$RUNNING_STATE_FILE" "${CODEC_FILES[@]/#/$CODEC_DIR/}"; do
+    for path in "$UNIT" "$START" "$KERNEL" "$CLAUDE_HOOK" "$CLI" "$WORKER" "$NODE_WORKER" "$NODE_ENV_FILE" "$CURRENT" "$RUNNING_STATE_FILE" "${CODEC_FILES[@]/#/$CODEC_DIR/}"; do
       if [[ -e "$path" || -L "$path" ]]; then say "remove $path"; rm -f -- "$path"; fi
     done
     if [[ -d "$RELEASES_DIR" && ! -L "$RELEASES_DIR" ]]; then
