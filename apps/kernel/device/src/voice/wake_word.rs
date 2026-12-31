@@ -1365,9 +1365,46 @@ async fn write_to_worker_draining_stdout(
     WorkerWriteOutcome::Written
 }
 
-fn trailing_press_pre_roll(sent_tail: &[u8]) -> Vec<u8> {
-    let take = sent_tail.len().min(PRESS_HANDOFF_PRE_ROLL_BYTES) & !1;
-    sent_tail[sent_tail.len() - take..].to_vec()
+fn trailing_press_pre_roll(sent_tail: &[u8], stream_bytes_read: u64) -> Vec<u8> {
+    let take = sent_tail.len().min(PRESS_HANDOFF_PRE_ROLL_BYTES);
+    let mut start_in_tail = sent_tail.len() - take;
+    let tail_start = stream_bytes_read.saturating_sub(sent_tail.len() as u64);
+    if (tail_start.saturating_add(start_in_tail as u64)) % 2 == 1 && start_in_tail < sent_tail.len()
+    {
+        start_in_tail += 1;
+    }
+    sent_tail[start_in_tail..].to_vec()
+}
+
+/// Tees every byte read from the live recorder during owner-voice verification into a bounded
+/// `Zeroizing` ring outside the verification future so a double-press handoff mid-verification
+/// preserves the trailing `PRESS_HANDOFF_PRE_ROLL_BYTES` window even after cancellation.
+struct TrailingTapReader<'a, R: ?Sized> {
+    inner: &'a mut R,
+    tail: &'a mut Zeroizing<Vec<u8>>,
+    stream_bytes_read: &'a mut u64,
+    cap: usize,
+}
+
+impl<R: AsyncRead + Unpin + ?Sized> AsyncRead for TrailingTapReader<'_, R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let res = Pin::new(&mut *this.inner).poll_read(cx, buf);
+        if matches!(res, std::task::Poll::Ready(Ok(()))) {
+            let filled = &buf.filled()[before..];
+            if !filled.is_empty() {
+                append_bounded(this.tail, filled, this.cap);
+                *this.stream_bytes_read =
+                    this.stream_bytes_read.saturating_add(filled.len() as u64);
+            }
+        }
+        res
+    }
 }
 
 /// Runs the pinned wake-word loop until either `"Hey phone"` + owner voice both pass (returning
@@ -1590,7 +1627,7 @@ pub async fn wait_for_wake_with_handoff(
                     drop(worker);
                     return WakeOutcome::HandedOff {
                         recorder,
-                        pre_roll: trailing_press_pre_roll(&sent_tail),
+                        pre_roll: trailing_press_pre_roll(&sent_tail, stream_bytes_sent),
                     };
                 }
                 Step::CheckSource => {
@@ -1601,7 +1638,7 @@ pub async fn wait_for_wake_with_handoff(
                             drop(worker);
                             return WakeOutcome::HandedOff {
                                 recorder,
-                                pre_roll: trailing_press_pre_roll(&sent_tail),
+                                pre_roll: trailing_press_pre_roll(&sent_tail, stream_bytes_sent),
                             };
                         }
                         present = monitor.source_present(&target) => present,
@@ -1649,7 +1686,7 @@ pub async fn wait_for_wake_with_handoff(
                         drop(worker);
                         return WakeOutcome::HandedOff {
                             recorder,
-                            pre_roll: trailing_press_pre_roll(&sent_tail),
+                            pre_roll: trailing_press_pre_roll(&sent_tail, stream_bytes_sent),
                         };
                     };
                     match write_outcome {
@@ -1703,13 +1740,25 @@ pub async fn wait_for_wake_with_handoff(
                         );
                     }
                 }
+                // Retain the trailing handoff window outside the verification future so a
+                // double-press during owner-voice comparison (or NotSure follow-up) hands off
+                // both the live recorder and the most recent 200 ms already drained from it.
+                let mut verify_tail =
+                    Zeroizing::new(trailing_press_pre_roll(&sent_tail, stream_bytes_sent));
+                let mut verify_bytes_read = stream_bytes_sent;
                 let mut mic_lost_during_verify = false;
                 let mut handed_off_during_verify = false;
                 let gate = {
+                    let mut tap_recorder = TrailingTapReader {
+                        inner: &mut *recorder,
+                        tail: &mut verify_tail,
+                        stream_bytes_read: &mut verify_bytes_read,
+                        cap: PRESS_HANDOFF_PRE_ROLL_BYTES + 2,
+                    };
                     let verify = verify_wake_owner_voice(
                         trigger.pcm,
                         post_wake,
-                        &mut *recorder,
+                        &mut tap_recorder,
                         &owner_voice,
                         room_hpf.floor_dbfs(),
                         timings.extra_voice_bytes,
@@ -1734,12 +1783,13 @@ pub async fn wait_for_wake_with_handoff(
                         }
                     }
                 };
+                stream_bytes_sent = verify_bytes_read;
                 if handed_off_during_verify {
                     worker.close_stdin();
                     drop(worker);
                     return WakeOutcome::HandedOff {
                         recorder,
-                        pre_roll: Vec::new(),
+                        pre_roll: trailing_press_pre_roll(&verify_tail, verify_bytes_read),
                     };
                 }
                 if mic_lost_during_verify {

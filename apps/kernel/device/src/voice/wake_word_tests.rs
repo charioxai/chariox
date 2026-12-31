@@ -1771,3 +1771,162 @@ async fn r3150_wait_for_wake_with_handoff_keeps_live_recorder_and_trailing_pre_r
         "handed-off live recorder + pre_roll must deliver every byte of the first word with zero gap"
     );
 }
+
+#[tokio::test]
+async fn r3150_wait_for_wake_with_handoff_during_voice_verification_preserves_trailing_pcm() {
+    use crate::calls::CallFuture;
+
+    struct PendingVoice {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl CallerVoiceCheck for PendingVoice {
+        fn compare(&self, _speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            let started = Arc::clone(&self.started);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(VoiceMatch::Fits)
+            })
+        }
+    }
+
+    struct ObservedReader<R> {
+        inner: R,
+        bytes_read: Arc<tokio::sync::watch::Sender<usize>>,
+        total: usize,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for ObservedReader<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if matches!(res, std::task::Poll::Ready(Ok(()))) {
+                let got = buf.filled().len() - before;
+                if got > 0 {
+                    self.total += got;
+                    let _ = self.bytes_read.send_replace(self.total);
+                }
+            }
+            res
+        }
+    }
+
+    let monitor = Arc::new(ScriptedSourceMonitor::new("virtual-mic", &["virtual-mic"]));
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let verify_started = Arc::new(tokio::sync::Notify::new());
+    let verify_release = Arc::new(tokio::sync::Notify::new());
+    let voice: Arc<dyn CallerVoiceCheck> = Arc::new(PendingVoice {
+        started: Arc::clone(&verify_started),
+        release: Arc::clone(&verify_release),
+    });
+
+    let (mut rec_tx, rec_rx) = tokio::io::duplex(65_536);
+    let (read_tx, mut read_rx) = tokio::sync::watch::channel(0usize);
+    monitor.push_recorder(ObservedReader {
+        inner: rec_rx,
+        bytes_read: Arc::new(read_tx),
+        total: 0,
+    });
+    let (w_in_tx, mut w_in_rx) = tokio::io::duplex(65_536);
+    let (mut w_out_tx, w_out_rx) = tokio::io::duplex(65_536);
+    let w_closed = Arc::new(AtomicBool::new(false));
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w_in_tx),
+        stdout: w_out_rx,
+        stdin_closed: Arc::clone(&w_closed),
+    });
+
+    let (handoff_tx, handoff_rx) = tokio::sync::oneshot::channel::<()>();
+    let monitor_task = Arc::clone(&monitor);
+    let factory_task = Arc::clone(&factory);
+
+    let wake_task = tokio::spawn(async move {
+        let mut pinned = None;
+        wait_for_wake_with_handoff(
+            &mut pinned,
+            monitor_task.as_ref(),
+            factory_task.as_ref(),
+            voice,
+            fast_timings(),
+            || true,
+            |_| {},
+            async move {
+                let _ = handoff_rx.await;
+            },
+        )
+        .await
+    });
+
+    let drain_stdin = tokio::spawn(async move {
+        let mut sink = [0u8; 2048];
+        while matches!(w_in_rx.read(&mut sink).await, Ok(n) if n > 0) {}
+    });
+
+    // Ready + wake trigger enters `verify_wake_owner_voice` and holds `compare` pending.
+    w_out_tx.write_all(&READY_FRAME).await.unwrap();
+    let trigger_pcm = vec![0x10u8; 1_280];
+    w_out_tx
+        .write_all(&make_heard_frame(&trigger_pcm))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), verify_started.notified())
+        .await
+        .expect("voice comparison must start");
+
+    // While voice comparison is pending, `verify_wake_owner_voice` actively drains the recorder.
+    // Feed 200 ms of older speech (0x44) then 200 ms of recent speech (0x55) before double-press.
+    let older_during_verify = vec![0x44u8; PRESS_HANDOFF_PRE_ROLL_BYTES];
+    let recent_during_verify = vec![0x55u8; PRESS_HANDOFF_PRE_ROLL_BYTES];
+    rec_tx.write_all(&older_during_verify).await.unwrap();
+    rec_tx.write_all(&recent_during_verify).await.unwrap();
+    let target_drained = older_during_verify.len() + recent_during_verify.len();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let _ = read_rx.wait_for(|&n| n >= target_drained).await;
+    })
+    .await
+    .expect("verification loop must drain both chunks from the live recorder");
+
+    // Double-press fires mid-verification: must cancel verification immediately and still hand off
+    // the trailing 200 ms (0x55) plus the live recorder.
+    handoff_tx.send(()).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(3), wake_task)
+        .await
+        .expect("wait_for_wake_with_handoff must hand off immediately during pending verification")
+        .unwrap();
+    let WakeOutcome::HandedOff { recorder, pre_roll } = outcome else {
+        panic!("expected WakeOutcome::HandedOff during pending verification");
+    };
+    assert!(
+        w_closed.load(Ordering::SeqCst),
+        "KWS worker stdin must close on mid-verification handoff"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), drain_stdin)
+        .await
+        .expect("KWS worker stdin EOF must end drain promptly");
+    assert_eq!(
+        pre_roll, recent_during_verify,
+        "mid-verification handoff must preserve trailing 200 ms drained during pending comparison"
+    );
+
+    // Subsequent live speech (0x66) continues seamlessly on the same recorder in exact order.
+    let live_follow_up = vec![0x66u8; (BYTES_PER_SECOND * 22) / 100];
+    rec_tx.write_all(&live_follow_up).await.unwrap();
+    drop(rec_tx);
+
+    let mut combined = PreRollAudio::new(pre_roll, recorder);
+    let mut delivered = Vec::new();
+    combined.read_to_end(&mut delivered).await.unwrap();
+    let mut expected = recent_during_verify;
+    expected.extend_from_slice(&live_follow_up);
+    assert_eq!(
+        delivered, expected,
+        "mid-verification pre_roll plus live audio must arrive intact and in order"
+    );
+}
