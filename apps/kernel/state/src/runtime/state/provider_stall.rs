@@ -168,21 +168,12 @@ impl KernelRuntimeState {
                     &room,
                     agent.id(),
                     current,
-                    last_output_at_ms,
-                    last_output_line,
+                    (last_output_at_ms, last_output_line),
                     now,
+                    previous.get(agent.id()),
+                    &silenced,
                 )
-                .filter(|notice| notice.still.is_some() || current.liveness.stalled)
-                .filter(|notice| {
-                    !notice.still.as_ref().is_some_and(|still| {
-                        silenced.contains(&SilencedStillCommand {
-                            room: notice.room.clone(),
-                            agent: notice.agent.clone(),
-                            prompt: notice.prompt.clone(),
-                            process_id: still.process_id.clone(),
-                        })
-                    })
-                });
+                .filter(|notice| notice.still.is_some() || current.liveness.stalled);
                 if let Some(notice) = notice {
                     stalled.insert(agent.id().to_owned(), notice);
                 }
@@ -332,24 +323,32 @@ impl KernelRuntimeState {
         let age = format_duration_minutes(age_minutes);
         let quiet = format_duration_minutes(quiet_minutes);
         let reason = if still.quiet_without_output {
-            format!("has produced no output for {quiet}")
+            format!("It has printed nothing for {quiet}.")
         } else {
-            format!("has not run for {quiet}")
+            format!("It has done nothing for {quiet}.")
         };
         let last_output = match still.last_output_line.as_deref() {
             Some(line) => format!(" Last output: {line}."),
             None => " No output yet.".to_owned(),
         };
+        let command = match still.command.as_str() {
+            "" => String::new(),
+            command => format!(": {command}"),
+        };
+        let end = if still.can_end {
+            "It may be waiting for something that never comes."
+        } else {
+            "It may be waiting for something that never comes. Which of the running programs belongs to it is not certain, so it cannot be ended here."
+        };
         let message = format!(
-            "{name} is waiting for a command running for {age} that {reason}: {}.{} It may be waiting for something that never comes.",
-            still.command, last_output
+            "{name} is waiting for a command started {age} ago{command}. {reason}{last_output} {end}"
         );
         self.ask_stall_decision(
             notice,
             agent,
             "Command stands still",
             &message,
-            actions::RecoveryAction::command_choices(),
+            actions::RecoveryAction::command_choices(still.can_end),
             crate::session::RuntimeInteractionLevel::Warning,
         )
         .await
@@ -449,16 +448,25 @@ pub fn stall_notice(
     activity: &crate::runtime::projection::AgentRuntimeActivity,
     now: u64,
 ) -> Option<StallNotice> {
-    stall_notice_with_tool_output(room, agent, activity, None, None, now)
+    stall_notice_with_tool_output(
+        room,
+        agent,
+        activity,
+        (None, None),
+        now,
+        None,
+        &BTreeSet::new(),
+    )
 }
 
 pub fn stall_notice_with_tool_output(
     room: &RuntimeSession,
     agent: &str,
     activity: &crate::runtime::projection::AgentRuntimeActivity,
-    tool_last_output_at_ms: Option<u64>,
-    tool_last_output_line: Option<String>,
+    output: (Option<u64>, Option<String>),
     now: u64,
+    previous: Option<&PublishedStall>,
+    silenced: &BTreeSet<SilencedStillCommand>,
 ) -> Option<StallNotice> {
     let turn = activity.active_turn.as_ref()?;
     let wait = activity.liveness.waiting_on.as_ref()?;
@@ -482,9 +490,26 @@ pub fn stall_notice_with_tool_output(
             let still = crate::runtime::process_resources::still_command_for_key_with_output(
                 turn.provider_run_id.as_deref()?,
                 wait.since_ms.saturating_sub(TOOL_START_SLACK_MS),
-                tool_last_output_at_ms,
-                tool_last_output_line,
+                output.0,
+                output.1,
                 now,
+                &crate::runtime::process_resources::CommandDecisions {
+                    pending: previous
+                        .map(|p| &p.notice)
+                        .filter(|n| {
+                            n.room == room.id()
+                                && n.prompt == prompt.id()
+                                && n.run == turn.provider_run_id
+                        })
+                        .and_then(|n| n.still.as_ref()),
+                    silenced: silenced
+                        .iter()
+                        .filter(|s| {
+                            s.room == room.id() && s.agent == agent && s.prompt == prompt.id()
+                        })
+                        .map(|s| s.process_id.as_str())
+                        .collect(),
+                },
             )?;
             (still.since_ms, Some(still))
         }

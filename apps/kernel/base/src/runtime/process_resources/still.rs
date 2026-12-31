@@ -97,6 +97,8 @@ pub struct Watch {
 /// the command tree has done no real processor or storage work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
+    process_id: String,
+    unreadable: bool,
     ran: BTreeMap<u32, Ran>,
     /// Stable start timestamp (unix ms) captured when the command first entered the watch.
     started_at_ms: u64,
@@ -142,11 +144,22 @@ impl Watch {
             if sleeps {
                 continue;
             }
-            let Some(top_ran) = ran(command) else {
+            let sample = samples.iter().find(|p| p.pid == command);
+            let prev = before
+                .remove(&command)
+                .filter(|seen| sample.is_none_or(|p| p.process_id == seen.process_id));
+            let Some((sample, top_ran)) = sample.and_then(|p| ran(command).map(|r| (p, r))) else {
+                // A failed read is neither progress nor proof of a stall.
+                // Keep the clocks but never raise a new question on it.
+                if let Some(mut seen) = prev {
+                    seen.unreadable = true;
+                    self.commands.insert(command, seen);
+                }
                 continue;
             };
             let mut ran_map = BTreeMap::from([(command, top_ran)]);
             let mut child_vanished = false;
+            let mut unreadable = false;
             for &pid in &pids {
                 if pid == command {
                     continue;
@@ -156,7 +169,12 @@ impl Watch {
                         ran_map.insert(pid, stats);
                     }
                     None => {
-                        child_vanished = true;
+                        if let Some(last) = prev.as_ref().and_then(|seen| seen.ran.get(&pid)) {
+                            ran_map.insert(pid, *last);
+                            unreadable = true;
+                        } else {
+                            child_vanished = true;
+                        }
                     }
                 }
             }
@@ -172,18 +190,16 @@ impl Watch {
                     (w, io)
                 }
             });
-            let prev = before.remove(&command);
-            let started_at_ms = prev
-                .as_ref()
-                .map(|seen| seen.started_at_ms)
-                .unwrap_or_else(|| {
-                    samples
-                        .iter()
-                        .find(|sample| sample.pid == command && sample.sampled_at_ms > 0)
-                        .map_or(now_ms, |sample| {
-                            sample.sampled_at_ms.saturating_sub(sample.age_ms)
-                        })
-                });
+            let started_at_ms = prev.as_ref().map_or_else(
+                || {
+                    if sample.sampled_at_ms == 0 {
+                        now_ms
+                    } else {
+                        sample.sampled_at_ms.saturating_sub(sample.age_ms)
+                    }
+                },
+                |seen| seen.started_at_ms,
+            );
             let since_ms = prev
                 .as_ref()
                 .filter(|seen| !child_vanished && seen.ran == ran)
@@ -223,6 +239,8 @@ impl Watch {
             self.commands.insert(
                 command,
                 Seen {
+                    process_id: sample.process_id.clone(),
+                    unreadable,
                     ran,
                     started_at_ms,
                     since_ms,
@@ -318,7 +336,13 @@ pub struct StillCommand {
     pub quiet_without_output: bool,
     /// Redacted, single-line tail from the command's tool stream or redirected output file.
     pub last_output_line: Option<String>,
+    /// Whether `process_id` names the command's own process. Otherwise only the call is certain:
+    /// the person hears that it stands still, and nothing can be ended by this question.
+    pub can_end: bool,
 }
+
+/// Names the question about a turn whose calls stayed with the previous kernel program.
+const UNTOLD_CALL: &str = "call-before-the-kernel-changed";
 
 /// Keep the last real tick on the test clock while the stall sweeps advance.
 /// Only a command that has actually woken without resetting its quiet period qualifies.
@@ -341,7 +365,22 @@ pub fn still_command_for_key(
     started_after_ms: u64,
     now_ms: u64,
 ) -> Option<StillCommand> {
-    still_command_for_key_with_output(key, started_after_ms, None, None, now_ms)
+    still_command_for_key_with_output(
+        key,
+        started_after_ms,
+        None,
+        None,
+        now_ms,
+        &Default::default(),
+    )
+}
+
+/// A turn can run several commands. Keep its outstanding question first
+/// and skip answered commands before choosing the next one.
+#[derive(Default)]
+pub struct CommandDecisions<'a> {
+    pub pending: Option<&'a StillCommand>,
+    pub silenced: Vec<&'a str>,
 }
 
 /// Same as [`still_command_for_key`], incorporating the latest tool-stream output timestamp and
@@ -353,106 +392,238 @@ pub fn still_command_for_key_with_output(
     last_output_at_ms: Option<u64>,
     last_output_line: Option<String>,
     now_ms: u64,
+    decisions: &CommandDecisions<'_>,
 ) -> Option<StillCommand> {
     let state = observation_for_key(key)?;
     let observation = state.lock().unwrap_or_else(|e| e.into_inner());
     still_command(
+        key,
         &observation,
         started_after_ms,
         last_output_at_ms,
         last_output_line.as_deref(),
         now_ms,
+        decisions,
     )
 }
 
 fn still_command(
+    key: &str,
     observation: &Observation,
     started_after_ms: u64,
     tool_last_output_at_ms: Option<u64>,
     tool_last_output_line: Option<&str>,
     now_ms: u64,
+    decisions: &CommandDecisions<'_>,
 ) -> Option<StillCommand> {
     let sample_of = |pid: u32| observation.samples.iter().find(|sample| sample.pid == pid);
-    observation
-        .still
+    // How a command with this top process stands still, if it does.
+    let standing = |top: &u32, seen: &Seen| {
+        let matched = observation
+            .matched
+            .roots
+            .get(top)
+            .filter(|cmd| cmd.owns(key, &seen.process_id));
+        let sample = sample_of(*top);
+        if sample.is_some_and(|p| p.outlived || p.process_id != seen.process_id) {
+            return None;
+        }
+        if seen.unreadable || sample.is_none() {
+            return decisions
+                .pending
+                .filter(|p| p.process_id == seen.process_id)
+                .cloned();
+        }
+        let sample = sample?;
+        if sample.sampled_at_ms.saturating_sub(sample.age_ms) < started_after_ms {
+            return None;
+        }
+        let tool_out = tool_last_output_at_ms.unwrap_or(0);
+        let dead_still_since = seen.since_ms.max(tool_out);
+        let quiet_since = seen.quiet_since_ms.max(tool_out);
+        let dead_still = now_ms.saturating_sub(dead_still_since) >= STILL_AFTER_MS;
+        let quiet_still = now_ms.saturating_sub(quiet_since) >= QUIET_AFTER_MS;
+        if !dead_still && !quiet_still {
+            return None;
+        }
+        let parts = observation
+            .commands
+            .iter()
+            .filter(|command| seen.ran.contains_key(&command.pid))
+            .collect::<Vec<_>>();
+        // One the kernel itself holds or paused is told as that.
+        if parts.iter().any(|command| {
+            (command.root && matched.is_none())
+                || observation.frozen.contains_key(&command.pid)
+                || observation
+                    .admission
+                    .get(&command.pid)
+                    .is_some_and(|entry| entry.wait.is_some())
+        }) {
+            return None;
+        }
+        // What stands still is the program, not the shell around it; of several jobs the
+        // whole line, as the agent wrote it.
+        let shown = match (matched, parts.as_slice()) {
+            (Some(command), _) => command.effective,
+            (None, [command]) => command.effective,
+            _ => *top,
+        };
+        // Inspect regular-file stdout/stderr only after a command has crossed a threshold:
+        // if it wrote to its log file recently, it is still producing output; otherwise, use
+        // its last non-empty line when the provider did not stream tool output.
+        let file_output = regular_output_file_status(
+            observation.root,
+            shown,
+            seen.ran.keys().copied(),
+            seen.started_at_ms,
+            now_ms,
+            tool_last_output_line.is_none(),
+        );
+        let file_mtime = file_output.as_ref().map(|info| info.mtime_ms).unwrap_or(0);
+        let effective_dead_since = dead_still_since.max(file_mtime);
+        let effective_quiet_since = quiet_since.max(file_mtime);
+        let dead_still = now_ms.saturating_sub(effective_dead_since) >= STILL_AFTER_MS;
+        let quiet_still = now_ms.saturating_sub(effective_quiet_since) >= QUIET_AFTER_MS;
+        if !dead_still && !quiet_still {
+            return None;
+        }
+        let (since_ms, quiet_without_output) = if dead_still {
+            (effective_dead_since, false)
+        } else {
+            (effective_quiet_since, true)
+        };
+        let runs = super::admission::arguments_of(shown)
+            .map(|argv| super::command_line(&argv))
+            .filter(|line| !line.is_empty())
+            .or_else(|| sample_of(shown).map(|sample| sample.command.clone()))
+            .unwrap_or_else(|| sample.command.clone());
+        let last_output_line = tool_last_output_line
+            .map(str::to_owned)
+            .or_else(|| file_output.and_then(|info| info.last_line));
+        Some(StillCommand {
+            process_id: sample.process_id.clone(),
+            command: crate::secret_redaction::redact_secrets(&runs).into_owned(),
+            started_at_ms: seen.started_at_ms,
+            since_ms,
+            quiet_without_output,
+            last_output_line,
+            can_end: true,
+        })
+    };
+    let pending = |id: &str| decisions.pending.filter(|p| p.process_id == id);
+    let silenced = |id: &str| decisions.silenced.contains(&id);
+    let untold = observation.untold.contains(key);
+    let certain = observation.still.iter().filter_map(|(top, seen)| {
+        let matched = observation
+            .matched
+            .roots
+            .get(top)
+            .filter(|cmd| cmd.owns(key, &seen.process_id));
+        if observation.provider && matched.is_none() || silenced(&seen.process_id) {
+            return None;
+        }
+        // Asked before its process was known: still the same question, and the same answer.
+        let asked = matched.map(|cmd| cmd.call().question_id());
+        if asked.as_deref().is_some_and(silenced) {
+            return None;
+        }
+        let command = standing(top, seen)?;
+        Some(
+            asked
+                .and_then(|id| pending(&id))
+                .cloned()
+                .unwrap_or(command),
+        )
+    });
+    // Its process may be any of `candidates`. It stands still for certain once all of them do; a
+    // question already asked stays while one of them does.
+    let unsure = |id: String, candidates: Vec<u32>, command: String, started_at_ms: Option<u64>| {
+        if silenced(&id) {
+            return None;
+        }
+        let standing = candidates
+            .iter()
+            .map(|top| standing(top, observation.still.get(top)?))
+            .collect::<Vec<_>>();
+        if let Some(asked) = pending(&id) {
+            let unreadable = candidates.iter().any(|top| {
+                sample_of(*top).is_some()
+                    && observation.still.get(top).is_some_and(|s| s.unreadable)
+            });
+            return (unreadable || standing.iter().any(Option::is_some)).then(|| asked.clone());
+        }
+        let all = standing.into_iter().collect::<Option<Vec<_>>>()?;
+        let latest = all.into_iter().max_by_key(|command| command.since_ms)?;
+        Some(StillCommand {
+            process_id: id,
+            command,
+            started_at_ms: started_at_ms.unwrap_or(latest.started_at_ms),
+            can_end: false,
+            ..latest
+        })
+    };
+    let by_call = observation
+        .matched
+        .unsure
         .iter()
-        .filter_map(|(top, seen)| {
-            let sample = sample_of(*top).filter(|sample| !sample.outlived)?;
-            if sample.sampled_at_ms.saturating_sub(sample.age_ms) < started_after_ms {
-                return None;
-            }
-            let tool_out = tool_last_output_at_ms.unwrap_or(0);
-            let dead_still_since = seen.since_ms.max(tool_out);
-            let quiet_since = seen.quiet_since_ms.max(tool_out);
-            let dead_still = now_ms.saturating_sub(dead_still_since) >= STILL_AFTER_MS;
-            let quiet_still = now_ms.saturating_sub(quiet_since) >= QUIET_AFTER_MS;
-            if !dead_still && !quiet_still {
-                return None;
-            }
-            let parts = observation
-                .commands
-                .iter()
-                .filter(|command| seen.ran.contains_key(&command.pid))
-                .collect::<Vec<_>>();
-            // One the kernel itself holds or paused is told as that.
-            if parts.iter().any(|command| {
-                command.root
-                    || observation.frozen.contains_key(&command.pid)
-                    || observation
-                        .admission
-                        .get(&command.pid)
-                        .is_some_and(|entry| entry.wait.is_some())
-            }) {
-                return None;
-            }
-            // What stands still is the program, not the shell around it; of several jobs the
-            // whole line, as the agent wrote it.
-            let shown = match parts[..] {
-                [command] => command.effective,
-                _ => *top,
-            };
-            // Inspect regular-file stdout/stderr only after a command has crossed a threshold:
-            // if it wrote to its log file recently, it is still producing output; otherwise, use
-            // its last non-empty line when the provider did not stream tool output.
-            let file_output = regular_output_file_status(
-                observation.root,
-                shown,
-                seen.ran.keys().copied(),
-                seen.started_at_ms,
-                now_ms,
-                tool_last_output_line.is_none(),
-            );
-            let file_mtime = file_output.as_ref().map(|info| info.mtime_ms).unwrap_or(0);
-            let effective_dead_since = dead_still_since.max(file_mtime);
-            let effective_quiet_since = quiet_since.max(file_mtime);
-            let dead_still = now_ms.saturating_sub(effective_dead_since) >= STILL_AFTER_MS;
-            let quiet_still = now_ms.saturating_sub(effective_quiet_since) >= QUIET_AFTER_MS;
-            if !dead_still && !quiet_still {
-                return None;
-            }
-            let (since_ms, quiet_without_output) = if dead_still {
-                (effective_dead_since, false)
-            } else {
-                (effective_quiet_since, true)
-            };
-            let runs = super::admission::arguments_of(shown)
-                .map(|argv| super::command_line(&argv))
-                .filter(|line| !line.is_empty())
-                .or_else(|| sample_of(shown).map(|sample| sample.command.clone()))
-                .unwrap_or_else(|| sample.command.clone());
-            let last_output_line = tool_last_output_line
-                .map(str::to_owned)
-                .or_else(|| file_output.and_then(|info| info.last_line));
-            Some(StillCommand {
-                process_id: sample.process_id.clone(),
-                command: crate::secret_redaction::redact_secrets(&runs).into_owned(),
-                started_at_ms: seen.started_at_ms,
-                since_ms,
-                quiet_without_output,
-                last_output_line,
+        .filter(|unsure| unsure.of(key))
+        // Several calls can share what they may be. One answer about that is an answer for all.
+        .filter(|open| {
+            !observation.matched.unsure.iter().any(|other| {
+                other.of(key)
+                    && other.candidates == open.candidates
+                    && silenced(&other.call.question_id())
             })
         })
-        .min_by_key(|command| command.since_ms)
+        .filter_map(|open| {
+            unsure(
+                open.call.question_id(),
+                open.candidates.iter().copied().collect(),
+                open.call.shown(),
+                Some(open.call.started_at_ms()),
+            )
+        });
+    // Of a step that does not tell its commands, each process is a command of its own, and so is
+    // the question about it.
+    let by_step = observation.matched.untold.iter().filter_map(|(run, top)| {
+        let seen = (run == key).then(|| observation.still.get(top))??;
+        if silenced(&seen.process_id) {
+            return None;
+        }
+        Some(StillCommand {
+            command: String::new(),
+            can_end: false,
+            ..standing(top, seen)?
+        })
+    });
+    let by_turn = untold
+        .then(|| {
+            let begun = observation
+                .commands
+                .iter()
+                .filter(|command| !command.root && observation.still.contains_key(&command.pid))
+                .filter(|command| {
+                    sample_of(command.pid).is_some_and(|sample| {
+                        !sample.outlived
+                            && sample.sampled_at_ms.saturating_sub(sample.age_ms)
+                                >= started_after_ms
+                    })
+                })
+                .map(|command| command.pid)
+                .collect::<Vec<_>>();
+            unsure(UNTOLD_CALL.to_owned(), begun, String::new(), None)
+        })
+        .flatten();
+    let found = certain.chain(by_call).chain(by_step).chain(by_turn);
+    found.min_by_key(|cmd| {
+        (
+            !decisions
+                .pending
+                .is_some_and(|p| p.process_id == cmd.process_id),
+            cmd.since_ms,
+        )
+    })
 }
 
 struct RegularOutputFile {
@@ -578,6 +749,76 @@ mod tests {
             outlived: false,
             sampled_at_ms: 0,
             age_ms: 0,
+        }
+    }
+
+    #[test]
+    fn row3125_an_unreadable_command_for_one_round_keeps_its_quiet_clock() {
+        let mut watch = Watch::default();
+        let mut samples = [sample(10, "cat")];
+        let mut look = |at, stats| {
+            samples[0].sampled_at_ms = at;
+            samples[0].age_ms = at - 1;
+            watch.look(BTreeMap::from([(10, vec![10])]), &samples, at, |_| stats)
+        };
+        let start = look_every_ms();
+        let first = look(start, Some(Ran::default()));
+        let gap = look(start * 2, None);
+        let again = look(start * 3, Some(Ran::default()));
+        assert_eq!(again[&10].since_ms, first[&10].since_ms);
+        assert_eq!(again[&10].quiet_since_ms, first[&10].quiet_since_ms);
+        let mut observed = Observation {
+            still: gap,
+            samples: samples.to_vec(),
+            ..Default::default()
+        };
+        let pending = StillCommand {
+            process_id: samples[0].process_id.clone(),
+            command: "cat".to_owned(),
+            started_at_ms: 1,
+            since_ms: start,
+            quiet_without_output: false,
+            last_output_line: None,
+            can_end: true,
+        };
+        let read = |state: &Observation, decisions: &CommandDecisions<'_>| {
+            still_command(
+                "run",
+                state,
+                0,
+                None,
+                None,
+                start + QUIET_AFTER_MS,
+                decisions,
+            )
+        };
+        assert!(read(&observed, &Default::default()).is_none());
+        let mut decisions = CommandDecisions {
+            pending: Some(&pending),
+            silenced: vec![],
+        };
+        assert_eq!(read(&observed, &decisions).as_ref(), Some(&pending));
+        observed.samples.clear();
+        assert_eq!(read(&observed, &decisions).as_ref(), Some(&pending));
+        decisions.silenced.push(&pending.process_id);
+        assert!(read(&observed, &decisions).is_none());
+        observed.samples = samples.to_vec();
+        observed.still = again;
+        assert!(read(&observed, &decisions).is_none());
+        observed.samples[0].process_id.push_str("-reused");
+        assert!(read(&observed, &Default::default()).is_none());
+    }
+
+    #[test]
+    fn row3125_one_unreadable_pipeline_member_does_not_restart_the_wait() {
+        let samples = [sample(10, "sh"), sample(11, "cat")];
+        let mut watch = Watch::default();
+        for step in 1..=3 {
+            let at = step * look_every_ms();
+            let seen = watch.look(BTreeMap::from([(10, vec![10, 11])]), &samples, at, |pid| {
+                (step != 2 || pid != 11).then(Ran::default)
+            });
+            assert_eq!(seen[&10].since_ms, look_every_ms());
         }
     }
 
@@ -874,15 +1115,32 @@ mod tests {
                     let busy = observation.still.get_mut(&busy_top).unwrap();
                     busy.since_ms = at_quiet - 5_000;
                     busy.quiet_since_ms = at_quiet - 5_000;
-                    let only_busy =
-                        still_command(&observation, 0, None, None, hung_quiet + QUIET_AFTER_MS - 1);
-                    let reported = still_command(&observation, 0, None, None, at_quiet);
+                    let only_busy = still_command(
+                        key,
+                        &observation,
+                        0,
+                        None,
+                        None,
+                        hung_quiet + QUIET_AFTER_MS - 1,
+                        &Default::default(),
+                    );
+                    let reported = still_command(
+                        key,
+                        &observation,
+                        0,
+                        None,
+                        None,
+                        at_quiet,
+                        &Default::default(),
+                    );
                     let suppressed_by_recent_output = still_command(
+                        key,
                         &observation,
                         0,
                         Some(at_quiet - 60_000),
                         Some("still streaming"),
                         at_quiet,
+                        &Default::default(),
                     );
                     found = Some((only_busy, reported, suppressed_by_recent_output));
                     break;

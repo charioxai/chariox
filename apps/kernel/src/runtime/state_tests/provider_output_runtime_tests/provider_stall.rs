@@ -2073,7 +2073,7 @@ async fn row2820_hung_command_notifies_parent_once_leaves_command_running_and_ho
     owned.note_prompt_tool_output(
         &team.child_run,
         Some("toolu-browser-check"),
-        br#"{"id":"toolu-browser-check","tool":"Bash","status":"running","input":{"command":"browser-check.sh"},"output":"22:46:25Z waiting for page\n"}"#,
+        br#"{"id":"toolu-browser-check","tool":"Bash","status":"running","input":{"command":"while :; do sleep 0.05; done"},"output":"22:46:25Z waiting for page\n"}"#,
     );
 
     let later = crate::session::unix_epoch_ms() + QUIET_AFTER_MS + 60_000;

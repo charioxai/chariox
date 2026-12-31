@@ -817,6 +817,29 @@ impl ProcessTree {
         commands
     }
 
+    pub(super) fn provider_commands(
+        &self,
+        calls: &super::tool_commands::Calls,
+        samples: &[ProcessSample],
+        found: &mut super::tool_commands::MatchedCommands,
+    ) -> BTreeMap<u32, Vec<u32>> {
+        found.refresh(
+            calls,
+            samples,
+            super::tool_commands::Family {
+                root: self.root,
+                provider: self.workload,
+                harness: &self.harness,
+                parents: &self.parents,
+                ids: &self.ids,
+            },
+        );
+        for (&pid, command) in &mut found.roots {
+            command.effective = self.effective(pid, samples);
+        }
+        found.groups(&self.parents)
+    }
+
     /// The processes of each command the harness itself started, by its top process: a shell
     /// with all its jobs is one here, also where each job is a command of its own.
     pub fn whole_commands(&self, samples: &[ProcessSample]) -> BTreeMap<u32, Vec<u32>> {
@@ -979,7 +1002,7 @@ impl ProcessTree {
     }
 }
 
-fn shell(command: &str) -> bool {
+pub(super) fn shell(command: &str) -> bool {
     matches!(
         command
             .rsplit('/')
