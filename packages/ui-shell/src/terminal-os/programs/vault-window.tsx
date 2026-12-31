@@ -105,7 +105,7 @@ const VaultKernelView = memo(function VaultKernelView({ vaults, kernel, kernels,
       : <div className="vault-design" data-vault-window aria-label={title}>
       <section className="vault-credentials-page workflow-settings" data-vault-credentials aria-label="Secrets">
         <div className="vault-filters"><input type="search" className="ui-input" aria-label="Search secrets" placeholder="Search secrets" value={search} onChange={event => setSearch(event.target.value)} /><button type="button" className="button-inverted" data-vault-new disabled={creating} onClick={() => setCreating(true)}>New secret</button></div>
-        <VaultSecretTable close={() => { if (creating) setCreating(false); else select(null) }} newRow={creating ? <VaultNewSecret busy={Boolean(inventory.busy)} cancel={() => setCreating(false)} save={async secret => {
+        <VaultSecretTable close={() => { if (creating) setCreating(false); else select(null) }} newRow={creating ? <VaultNewSecret busy={Boolean(inventory.busy)} machineName={kernel.name} cancel={() => setCreating(false)} save={async secret => {
           const outcome = await entries.create(secret)
           if (outcome.ok) {
             setCreating(false); setSearch("")

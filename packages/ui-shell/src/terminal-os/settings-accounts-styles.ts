@@ -50,7 +50,12 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-account-popup p { margin: 0 0 var(--ap-kind); }
 .terminal-os .settings-account-login-links { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); margin-bottom: var(--ap-kind); }
 .terminal-os .settings-account-code { font-weight: 600; letter-spacing: 0.08em; white-space: nowrap; }
-@media (max-width: 700px) { .terminal-os [data-cloud-account] :is(.settings-account-login-links > *, .settings-accounts-refresh), .terminal-os .settings-account-join-line :is(.button-secondary, .button-inverted):is(button, a) { min-height: var(--touch-target); } }
+@media (max-width: 700px) {
+  .terminal-os [data-cloud-account] :is(.settings-account-login-links > *, .settings-accounts-refresh),
+  .terminal-os .settings-account-join-line :is(.button-secondary, .button-inverted):is(button, a),
+  .terminal-os [data-account-login] :is(.button-inverted.button-inverted, .button-secondary.button-secondary) { min-height: var(--touch-target); height: auto; }
+  .terminal-os [data-account-login] .settings-account-input { gap: var(--density-gap); }
+}
 .terminal-os .settings-account-join-list { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; border-top: var(--rule); }
 .terminal-os .settings-account-join-line { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-pad-block); padding-block: var(--density-gap); border-bottom: var(--rule); }
 .terminal-os .settings-account-join-line p { margin: 0; overflow-wrap: anywhere; }
@@ -63,8 +68,8 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-account-waiting-text { display: grid; gap: calc(var(--density-pad-block) / 2); }
 .terminal-os .settings-account-waiting p { margin: 0; }
 .terminal-os .settings-account-output { max-height: calc(var(--room-panel-w) + var(--ap-kind) * 2); margin: 0 0 var(--ap-kind); padding: var(--density-pad-inline); overflow: auto; border: var(--rule); border-radius: calc(var(--density-pad-block) * 1.5); background: var(--panel); color: var(--ink); white-space: pre-wrap; }
-.terminal-os .settings-account-input { display: flex; align-items: center; gap: calc(var(--density-pad-block) * 1.5); margin-bottom: var(--ap-kind); }
-.terminal-os .settings-account-input :is(.ui-input, .ui-select) { flex: 1 1 auto; }
+.terminal-os .settings-account-input { display: flex; flex-wrap: wrap; align-items: center; gap: calc(var(--density-pad-block) * 1.5); margin-bottom: var(--ap-kind); }
+.terminal-os .settings-account-input :is(.ui-input, .ui-select, .secret-key-field) { flex: 1 1 auto; min-width: 0; }
 .terminal-os .account-alert-form { display: grid; gap: var(--density-pad-block); padding: var(--density-pad-block); }
 .terminal-os .account-alert-row { display: flex; align-items: center; gap: var(--density-pad-block); }
 .terminal-os .account-alert-input { width: 5.5em; min-width: 0; padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); }

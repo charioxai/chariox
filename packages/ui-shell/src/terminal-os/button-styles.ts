@@ -49,11 +49,12 @@ export const buttonStyles = `
 .terminal-os .secret-key-icon-btn:hover:not(:disabled) { background: var(--surface-hover); }
 .terminal-os .secret-key-icon-btn:disabled { opacity: .45; cursor: var(--cursor-default); }
 .terminal-os .secret-key-paste { min-width: calc(var(--px) * 76); }
+.terminal-os .secret-key-remote-hint { flex: 1 0 100%; font-size: var(--font-small); color: var(--muted); line-height: 1.4; }
 /* Offer Paste once: when the phone in-app keyboard is open, its strip owns Paste. */
 .terminal-os .shell[data-inapp-keyboard="true"] .secret-key-paste.button-secondary.button-secondary,
 dialog.ds-modal[data-phone-kbd-open="true"] .secret-key-paste.button-secondary.button-secondary { display: none; }
 @media (max-width: 700px) {
-  .terminal-os .secret-key-field { flex-wrap: wrap; gap: var(--density-pad-block); }
+  .terminal-os .secret-key-field { flex-wrap: wrap; gap: var(--density-gap) var(--density-pad-block); }
   .terminal-os .secret-key-field > .ui-input.ui-input.ui-input.secret-key-input { flex: 1 0 100%; min-height: var(--touch-target); height: var(--touch-target); }
   .terminal-os .secret-key-icon-btn { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os .secret-key-paste.button-secondary.button-secondary { min-height: var(--touch-target); height: var(--touch-target); min-width: calc(var(--px) * 84); padding-inline: var(--density-pad-inline); }

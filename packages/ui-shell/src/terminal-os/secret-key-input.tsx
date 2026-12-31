@@ -3,9 +3,25 @@
 // Shared ergonomic entry row for long API keys and secrets on phone and desktop:
 // one-tap Paste from clipboard, Show/Hide toggle (masked by default), and one-tap Clear
 // without resizing its container.
-import { memo, useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type Ref, type RefObject } from "react"
+import { memo, useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type KeyboardEvent, type Ref, type RefObject } from "react"
 import { Icon } from "./icon.js"
 import { setFieldValueSync } from "./phone-keyboard/field-bridge.js"
+import { useCompact } from "./use-compact.js"
+
+const MAX_REMOTE_API_KEY_HINT_CHARS = 60
+
+/** Plain-word one-line hint (at most 60 chars) shown beside long API key fields on the phone. */
+export function remoteApiKeyHint(
+  machineName: string | null | undefined,
+  section: "Voice" | "Vault" | "Accounts",
+): string {
+  const cleaned = machineName?.trim()
+  if (cleaned) {
+    const named = `Or paste on your computer: pick ${cleaned}, then ${section}.`
+    if (named.length <= MAX_REMOTE_API_KEY_HINT_CHARS) return named
+  }
+  return `Or paste on your computer: pick this phone, then ${section}.`
+}
 
 export interface SecretKeyInputProps {
   readonly inputRef?: RefObject<HTMLInputElement | null>
@@ -20,6 +36,8 @@ export interface SecretKeyInputProps {
   readonly placeholder?: string
   /** Trim surrounding whitespace and accidental line breaks when pasting API keys copied from chats/mail. */
   readonly stripLineBreaks?: boolean
+  /** Optional one-line hint shown only on compact (phone) screens beside long API key fields. */
+  readonly remoteHint?: string
   readonly dataAttributes?: Readonly<Record<string, string | boolean | undefined>>
   readonly onChange?: (event: ChangeEvent<HTMLInputElement>) => void
   readonly onKeyDown?: (event: KeyboardEvent<HTMLInputElement>) => void
@@ -43,10 +61,14 @@ export const SecretKeyInput = memo(function SecretKeyInput({
   disabled = false,
   placeholder,
   stripLineBreaks = false,
+  remoteHint,
   dataAttributes,
   onChange,
   onKeyDown,
 }: SecretKeyInputProps) {
+  const compact = useCompact()
+  const hintId = useId()
+  const showRemoteHint = Boolean(compact && remoteHint)
   const localRef = useRef<HTMLInputElement | null>(null)
   const [visible, setVisible] = useState(false)
   const [hasValue, setHasValue] = useState(false)
@@ -131,6 +153,7 @@ export const SecretKeyInput = memo(function SecretKeyInput({
         className="ui-input secret-key-input"
         type={visible ? "text" : "password"}
         aria-label={ariaLabel}
+        aria-describedby={showRemoteHint ? hintId : undefined}
         autoComplete={autoComplete}
         autoCapitalize="none"
         autoCorrect="off"
@@ -183,6 +206,7 @@ export const SecretKeyInput = memo(function SecretKeyInput({
         <Icon name={pasteState === "pasted" ? "check" : "paste"} />
         <span>{pasteLabel}</span>
       </button>
+      {showRemoteHint ? <span id={hintId} className="secret-key-remote-hint" data-secret-key-remote-hint>{remoteHint}</span> : null}
     </span>
   )
 })

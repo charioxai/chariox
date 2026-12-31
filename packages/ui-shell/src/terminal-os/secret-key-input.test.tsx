@@ -7,7 +7,7 @@ import { act, createRef } from "react"
 import { createRoot } from "react-dom/client"
 import { buttonStyles } from "./button-styles.js"
 import { isDictatableField } from "./phone-field-dictation.js"
-import { SecretKeyInput } from "./secret-key-input.js"
+import { remoteApiKeyHint, SecretKeyInput } from "./secret-key-input.js"
 import PhoneKeyboardHost from "./phone-keyboard/keyboard-view.js"
 import { registerBrowserKeyboardTarget } from "../kernel-browser/phone-keyboard-sink.js"
 
@@ -185,4 +185,65 @@ test("PhoneKeyboardHost strip Paste fires once on touch pointerdown+click and ke
   input.remove()
   browserSink.remove()
   host.remove()
+})
+
+test("Row 1814: SecretKeyInput shows one-line computer-entry hint only on compact phone screens when remoteHint is set", async () => {
+  const prevMatchMedia = window.matchMedia
+  let isPhone = true
+  window.matchMedia = ((query: string) => ({
+    matches: isPhone && query.includes("700px"),
+    media: query,
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    const hintText = remoteApiKeyHint("OnePlus", "Voice")
+    assert.equal(hintText, "Or paste on your computer: pick OnePlus, then Voice.")
+    assert.ok(hintText.length <= 60, `hint must be at most 60 chars, got ${hintText.length}`)
+    const blankHint = remoteApiKeyHint("   ", "Vault")
+    assert.equal(blankHint, "Or paste on your computer: pick this phone, then Vault.")
+    assert.ok(blankHint.length <= 60, `blank fallback hint must be at most 60 chars, got ${blankHint.length}`)
+    const longNameHint = remoteApiKeyHint("Very Long Machine Name On The Network 1234", "Voice")
+    assert.equal(longNameHint, "Or paste on your computer: pick this phone, then Voice.")
+    assert.ok(longNameHint.length <= 60, `long machine name hint must stay at most 60 chars, got ${longNameHint.length}`)
+    assert.doesNotMatch(hintText, /\bkernel\b/i)
+
+    await act(async () => {
+      root.render(<SecretKeyInput ariaLabel="API key" stripLineBreaks remoteHint={hintText} />)
+    })
+    const input = host.querySelector<HTMLInputElement>("[data-secret-key-input]")
+    const hint = host.querySelector<HTMLElement>("[data-secret-key-remote-hint]")
+    assert.ok(hint, "renders computer-entry hint on phone")
+    assert.equal(hint.textContent?.trim(), hintText)
+    assert.ok(hint.id, "hint has an id for aria-describedby")
+    assert.equal(input?.getAttribute("aria-describedby"), hint.id, "input links aria-describedby to the hint")
+    assert.match(buttonStyles, /\.secret-key-remote-hint\s*\{[^}]*flex:\s*1 0 100%/)
+
+    // Omitting remoteHint hides the line even on phone (e.g. non-API-key fields).
+    await act(async () => {
+      root.render(<SecretKeyInput ariaLabel="Password" />)
+    })
+    assert.equal(host.querySelector("[data-secret-key-remote-hint]"), null, "omits hint when remoteHint is not provided")
+    assert.equal(host.querySelector<HTMLInputElement>("[data-secret-key-input]")?.getAttribute("aria-describedby"), null)
+
+    // Desktop viewport hides the hint even when remoteHint is provided.
+    isPhone = false
+    await act(async () => {
+      root.render(<SecretKeyInput key="desktop" ariaLabel="API key" stripLineBreaks remoteHint={hintText} />)
+    })
+    assert.equal(host.querySelector("[data-secret-key-remote-hint]"), null, "hides computer-entry hint on desktop")
+    assert.equal(host.querySelector<HTMLInputElement>("[data-secret-key-input]")?.getAttribute("aria-describedby"), null)
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.matchMedia = prevMatchMedia
+  }
 })

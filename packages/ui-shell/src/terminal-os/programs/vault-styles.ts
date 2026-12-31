@@ -135,7 +135,7 @@ export const vaultStyles = `
   .terminal-os .vault-phone-detail .vault-secret-line > .vault-value-field { flex: 1 1 calc(100% - var(--touch-target) - var(--density-gap)); min-height: var(--touch-target); }
   .terminal-os .vault-phone-detail .vault-secret-line[data-vault-editing="true"] > .vault-value-field { flex-basis: 100%; }
   .terminal-os .vault-phone-detail .vault-secret-line > .vault-value-field > input { min-width: 0; flex: 1 1 100%; height: var(--touch-target); }
-  .terminal-os .vault-phone-detail :is(input, select, button), .terminal-os .vault-entry, .terminal-os .vault-secret-line > button:not(.vault-reveal), .terminal-os .vault-new-actions > button { min-height: var(--touch-target); height: auto; }
+  .terminal-os .vault-phone-detail :is(input, select, button), .terminal-os .vault-entry, .terminal-os .vault-secret-line > :is(.button-inverted.button-inverted, .button-secondary.button-secondary, .button-danger.button-danger), .terminal-os .vault-secret-line > button:not(.vault-reveal), .terminal-os .vault-new-actions > :is(.button-inverted.button-inverted, .button-secondary.button-secondary), .terminal-os .vault-new-actions > button { min-height: var(--touch-target); height: auto; }
   .terminal-os .vault-secret-line > .vault-reveal { flex: 0 0 var(--touch-target); width: var(--touch-target); height: var(--touch-target); }
 }
 `

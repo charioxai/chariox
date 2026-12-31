@@ -25,6 +25,7 @@ import { Icon } from "./icon.js"
 import { useHalfMinuteNow } from "./minute-tick.js"
 import { Overlay } from "./overlay.js"
 import { ProviderIcon } from "./provider-icon.js"
+import { remoteApiKeyHint, SecretKeyInput } from "./secret-key-input.js"
 import type { AccountMenuChoice } from "./settings-account-menu.js"
 import { ensureSettingsAccountsStyles } from "./settings-accounts-styles.js"
 import { sendUsageAlert, usageAlertLabel } from "./data/use-usage-alert.js"
@@ -253,7 +254,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
         })
       }} /> : null}
       {dialog?.kind === "remove" ? <RemoveDialog model={model} account={dialog.account} onClose={() => setDialog(null)} notify={notify} /> : null}
-      {dialog?.kind === "login" ? <LoginDialog model={model} account={dialog.account} method={dialog.method} preferredMethod={dialog.preferredMethod ?? null} askMethod={dialog.askMethod} initialLogin={dialog.initialLogin} vaultEntries={vaultEntries} begin={dialog.begin} onClose={() => setDialog(null)} notify={notify} /> : null}
+      {dialog?.kind === "login" ? <LoginDialog model={model} machineName={kernel.name} account={dialog.account} method={dialog.method} preferredMethod={dialog.preferredMethod ?? null} askMethod={dialog.askMethod} initialLogin={dialog.initialLogin} vaultEntries={vaultEntries} begin={dialog.begin} onClose={() => setDialog(null)} notify={notify} /> : null}
     </>
   )
 })
@@ -387,7 +388,7 @@ const RemoveDialog = memo(function RemoveDialog({ model, account, onClose, notif
   )
 })
 
-const LoginDialog = memo(function LoginDialog({ model, account, method: initial, preferredMethod, askMethod, initialLogin, vaultEntries, begin, onClose, notify }: { readonly model: ProviderAccountsModel; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly preferredMethod: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart | undefined; readonly vaultEntries: readonly VaultEntry[]; readonly begin: (method: string | null) => Promise<ProviderLoginStart>; readonly onClose: () => void; readonly notify: (message: string) => void }) {
+const LoginDialog = memo(function LoginDialog({ model, machineName, account, method: initial, preferredMethod, askMethod, initialLogin, vaultEntries, begin, onClose, notify }: { readonly model: ProviderAccountsModel; readonly machineName: string; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly preferredMethod: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart | undefined; readonly vaultEntries: readonly VaultEntry[]; readonly begin: (method: string | null) => Promise<ProviderLoginStart>; readonly onClose: () => void; readonly notify: (message: string) => void }) {
   const methods = providerLoginMethodOptions(account.provider, preferredMethod)
   const [method, setMethod] = useState(initial ?? methods[0]!.value)
   const [started, setStarted] = useState(!askMethod)
@@ -430,30 +431,17 @@ const LoginDialog = memo(function LoginDialog({ model, account, method: initial,
         {!started ? (
           <div className="room-setup-list"><label className="room-setup-row"><span className="room-setup-label">Sign in with</span>
             <select className="ui-select" aria-label="Sign in with" value={method} onChange={event => setMethod(event.target.value)}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select></label></div>
-        ) : session ? <LoginBody key={attempt} session={session} entries={providerLoginVaultEntries(vaultEntries, providerLoginVaultOrigin(account.provider, method) ?? "")} onSignedIn={signedIn} />
+        ) : session ? <LoginBody key={attempt} session={session} provider={account.provider} machineName={machineName} entries={providerLoginVaultEntries(vaultEntries, providerLoginVaultOrigin(account.provider, method) ?? "")} onSignedIn={signedIn} onClose={close} onRetry={retry} />
           : startError ? <p role="alert">{startError}</p>
             : <LoginWaiting text="Starting sign-in…" />}
-        <footer className="dialog-actions">
-          {session ? <SessionActions session={session} provider={account.provider} onClose={close} onRetry={retry} />
-            : startError ? <><button type="button" className="button-secondary" onClick={close}>Close</button><button type="button" className="button-inverted" data-autofocus data-action="retry-provider-sign-in" onClick={retry}>Retry</button></>
-              : <button type="button" className="button-secondary" data-autofocus onClick={close}>Cancel</button>}
+        {!session ? <footer className="dialog-actions">
+          {startError ? <><button type="button" className="button-secondary" onClick={close}>Close</button><button type="button" className="button-inverted" data-autofocus data-action="retry-provider-sign-in" onClick={retry}>Retry</button></>
+            : <button type="button" className="button-secondary" data-autofocus onClick={close}>Cancel</button>}
           {!started ? <button type="button" className="button-inverted" data-autofocus onClick={() => setStarted(true)}>Sign in</button> : null}
-        </footer>
+        </footer> : null}
       </div>
     </Overlay>
   )
-})
-
-const SessionActions = memo(function SessionActions({ session, provider, onClose, onRetry }: { readonly session: ProviderLoginSession; readonly provider: string; readonly onClose: () => void; readonly onRetry: () => void }) {
-  const state = useStore(session.state)
-  const failed = state.phase === "failed"
-  const retryLabel = isDuplicateAccountFailure(state)
-    ? (provider === "antigravity" ? "Use a different Google account" : "Use a different account")
-    : "Retry"
-  return <>
-    <button type="button" className="button-secondary" data-autofocus={!failed || undefined} onClick={onClose}>{state.phase === "running" ? "Cancel" : "Close"}</button>
-    {failed ? <button type="button" className="button-inverted" data-autofocus data-action="retry-provider-sign-in" onClick={onRetry}>{retryLabel}</button> : null}
-  </>
 })
 
 const LoginWaiting = memo(function LoginWaiting({ text, hint }: { readonly text: string; readonly hint?: string }) {
@@ -468,20 +456,30 @@ const LoginWaiting = memo(function LoginWaiting({ text, hint }: { readonly text:
   )
 })
 
-const LoginBody = memo(function LoginBody({ session, entries, onSignedIn }: { readonly session: ProviderLoginSession; readonly entries: readonly VaultEntry[]; readonly onSignedIn: () => void }) {
+const LoginBody = memo(function LoginBody({ session, provider, machineName, entries, onSignedIn, onClose, onRetry }: { readonly session: ProviderLoginSession; readonly provider: string; readonly machineName: string; readonly entries: readonly VaultEntry[]; readonly onSignedIn: () => void; readonly onClose: () => void; readonly onRetry: () => void }) {
   const state = useStore(session.state)
   const [sending, setSending] = useState(false)
   const [input, setInput] = useState("")
+  const inputField = useRef<HTMLInputElement | null>(null)
   const [feedback, setFeedback] = useState<string | null>(null)
   const [entryId, setEntryId] = useState("")
   const selectedEntry = entries.find(entry => entry.id === entryId)
   useEffect(() => { if (!selectedEntry && entryId) setEntryId("") }, [selectedEntry, entryId])
   useEffect(() => { if (state.phase === "succeeded") onSignedIn() })
   useEffect(() => { if (state.phase === "failed") reportUiError("accounts.login", state.error ?? "Sign-in did not finish") }, [state.phase, state.error])
+  const checking = sending || state.checking
+  const submitInput = () => {
+    if (checking) return
+    const value = inputField.current?.value ?? input
+    setSending(true); setFeedback(null)
+    session.sendInput(value).then(() => {
+      setInput("")
+      if (inputField.current) inputField.current.value = ""
+    }).catch(() => undefined).finally(() => setSending(false))
+  }
   const send = (event: FormEvent) => {
     event.preventDefault()
-    setSending(true); setFeedback(null)
-    session.sendInput(input).then(() => setInput("")).catch(() => undefined).finally(() => setSending(false))
+    submitInput()
   }
   const useEntry = (event: FormEvent) => {
     event.preventDefault()
@@ -489,11 +487,21 @@ const LoginBody = memo(function LoginBody({ session, entries, onSignedIn }: { re
     setSending(true); setFeedback(null)
     session.useVaultEntry(selectedEntry.id).catch(() => undefined).finally(() => setSending(false))
   }
-  const checking = sending || state.checking
   const device = isDeviceLogin(session.login, state.userCode)
-  if (state.phase === "failed") return <p role="alert">{loginFailureText(state, device)}</p>
-  if (state.phase === "cancelled") return <p role="status">{state.message ?? "Sign-in was cancelled."}</p>
-  if (state.phase !== "running") return null
+  const failed = state.phase === "failed"
+  const retryLabel = isDuplicateAccountFailure(state)
+    ? (provider === "antigravity" ? "Use a different Google account" : "Use a different account")
+    : "Retry"
+  const actions = (
+    <footer className="dialog-actions">
+      <button type="button" className="button-secondary" data-autofocus={!failed || undefined} onClick={onClose}>{state.phase === "running" ? "Cancel" : "Close"}</button>
+      {state.phase === "running" && state.input ? <button type="button" className="button-inverted settings-account-send" disabled={checking} aria-busy={checking || undefined} onClick={submitInput}>{checking ? <><span className="agent-dot working" aria-hidden="true" /><span>Checking…</span></> : "Send"}</button> : null}
+      {failed ? <button type="button" className="button-inverted" data-autofocus data-action="retry-provider-sign-in" onClick={onRetry}>{retryLabel}</button> : null}
+    </footer>
+  )
+  if (state.phase === "failed") return <><p role="alert">{loginFailureText(state, device)}</p>{actions}</>
+  if (state.phase === "cancelled") return <><p role="status">{state.message ?? "Sign-in was cancelled."}</p>{actions}</>
+  if (state.phase !== "running") return actions
   return (
     <>
       {state.url ? <div className="settings-account-login-links">
@@ -505,7 +513,11 @@ const LoginBody = memo(function LoginBody({ session, entries, onSignedIn }: { re
       {feedback ? <p className="settings-account-hint" role="status">{feedback}</p> : null}
       {state.userCode ? <p>Enter this code there: <code>{state.userCode}</code></p> : null}
       {session.login.provider === "opencode" && providerLoginMenuText(state.output) ? <pre className="settings-account-output" aria-label="Sign-in choices">{providerLoginMenuText(state.output)}</pre> : null}
-      {state.input ? <form className="settings-account-input" onSubmit={send}><input className="ui-input" type="password" autoComplete="off" aria-label={state.input.label ?? "Sign-in input"} placeholder={state.input.placeholder ?? undefined} disabled={checking} value={input} onChange={event => setInput(event.target.value)} /><button type="submit" className="button-inverted settings-account-send" disabled={checking} aria-busy={checking || undefined}>{checking ? <><span className="agent-dot working" aria-hidden="true" /><span>Checking…</span></> : "Send"}</button></form> : null}
+      {state.input ? (() => {
+        // Vault passphrases (Claude setup-token unlock/create) may legitimately contain leading or trailing spaces; only normalize API keys/codes.
+        const preservePassphrase = Boolean(state.input.preserveWhitespace) || /\bpassphrase\b/i.test(state.input.label ?? "")
+        return <form className="settings-account-input" onSubmit={send}><SecretKeyInput key={`${state.input.label ?? ""}:${preservePassphrase ? "pass" : "key"}`} inputRef={inputField} autoComplete="off" ariaLabel={state.input.label ?? "Sign-in input"} placeholder={state.input.placeholder ?? undefined} disabled={checking} stripLineBreaks={!preservePassphrase} remoteHint={preservePassphrase ? undefined : remoteApiKeyHint(machineName, "Accounts")} onChange={event => setInput(event.target.value)} /></form>
+      })() : null}
       {state.input && entries.length > 0 ? <form className="settings-account-input" onSubmit={useEntry}>
         <select className="ui-select" aria-label="Use a Vault entry" value={selectedEntry?.id ?? ""} disabled={checking} onChange={event => setEntryId(event.target.value)}>
           <option value="">Use a Vault entry</option>{entries.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select>
@@ -516,6 +528,7 @@ const LoginBody = memo(function LoginBody({ session, entries, onSignedIn }: { re
         : !state.input
           ? <LoginWaiting text={state.message ?? (device ? "Waiting for sign-in to finish on the other device" : "Waiting for sign-in to finish")} hint="This closes by itself when you’re signed in." />
           : !state.error && (state.message || !feedback) ? <p role="status">{state.message ?? "Waiting for sign-in."}</p> : null}
+      {actions}
     </>
   )
 })
