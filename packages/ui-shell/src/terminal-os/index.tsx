@@ -9,6 +9,7 @@ import { DownloadAnnouncementContext, useDownloadQueue } from "./download-announ
 import { RemoteJobsContext, type RemoteJobsHost } from "./data/remote-jobs-context.js"
 import type { MachinesFocus } from "./machines/machines-window.js"
 import { type OpenAppItem, OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenCallAgentRemedyContext, OpenContactsContext, OpenMachinesRowContext, OpenMessagesContext, OpenPhoneContext, OpenSoftwareUpdateContext } from "./open-surface-contexts.js"
+import type { AppNavigationRequest } from "./app-deep-links.js"
 import { PlaceholderView } from "./programs/program-window.js"
 import { MachineContributionsContext, type MachineContributions } from "./machine-contributions.js"
 import { bindPressFeedback } from "./press-feedback.js"
@@ -1690,18 +1691,18 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const openDock = openDockRef.current
   const dockHandlersRef = useRef({
     openApp: (app: { readonly id: DockAppId }) => { if (compact && app.id === "desktop") returnToDesk(); else actions.openApp(app.id) },
-    openInstalledApp: (app: MachineAppEntry) => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode),
+    openInstalledApp: (app: MachineAppEntry, navigation?: AppNavigationRequest) => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode, navigation),
     openSettings: () => openSettings(),
     toggleAgentsPanel: agentsPanel.toggle,
   })
   dockHandlersRef.current = {
     openApp: app => { if (compact && app.id === "desktop") returnToDesk(); else actions.openApp(app.id) },
-    openInstalledApp: app => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode),
+    openInstalledApp: (app, navigation) => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode, navigation),
     openSettings: () => openSettings(),
     toggleAgentsPanel: agentsPanel.toggle,
   }
   const onDockOpenApp = useCallback((app: { readonly id: DockAppId }) => dockHandlersRef.current.openApp(app), [])
-  const onDockOpenInstalled = useCallback((app: MachineAppEntry) => dockHandlersRef.current.openInstalledApp(app), [])
+  const onDockOpenInstalled = useCallback((app: MachineAppEntry, navigation?: AppNavigationRequest) => dockHandlersRef.current.openInstalledApp(app, navigation), [])
   const onDockOpenSettings = useCallback(() => dockHandlersRef.current.openSettings(), [])
   const onDockToggleAgentsPanel = useCallback(() => dockHandlersRef.current.toggleAgentsPanel(), [])
   const phoneCalendar = useMemo(() => machineApps.find(app => app.kernelId === phoneKernel && app.appId === "com.chariox.calendar" && app.channel === "release"), [machineApps, phoneKernel])
@@ -1898,7 +1899,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
         talkNotice={!popouts.child && !screenLocked && deviceTalkNotice ? <DeviceTalkNotice message={deviceTalkNotice} /> : null}
         clock={<Clock calendar={desktopCalendar && {
           navigator, app: desktopCalendar,
-          openCalendar: () => openShellAppView(desktopCalendar.kernelId, desktopCalendar.installationId, desktopCalendar.name, desktopCalendar.windowMode),
+          openCalendar: navigation => openShellAppView(desktopCalendar.kernelId, desktopCalendar.installationId, desktopCalendar.name, desktopCalendar.windowMode, navigation),
         }} />}
         status={<><BatterySavingSign navigator={navigator} kernel={localKernelId} /><AgentPresencePill presence={uiPresence} /><CameraInUsePill navigator={navigator} kernelId={selectedUpdateKernel} />{audibleSources.length > 0 ? <Suspense fallback={null}><LazyBrowserAudioPill sources={audibleSources} onReveal={revealAudibleSource} onMuteAll={muteAllBrowserAudio} /></Suspense> : null}</>} isPoppedOut={popouts.isPoppedOut} navigator={navigator} storage={storage} principal={session.status === "ready" ? session.principal : null} kernels={kernelChoicesOutline} updateBadge={componentUpdates.countForKernel} desk={shown ? activeDesk(shown) : null} deskOverviewOpen={overlay === "desks"} windowAudio={windowAudioFor} hiddenDeskAudio={hiddenDeskAudio}
         topBarAutoHide={topBarAutoHide} onToggleTopBar={toggleTopBar} headersHidden={headersHidden} onToggleHeaders={toggleHeaders} fullscreen={fullscreen.active} onToggleFullscreen={fullscreen.toggle}

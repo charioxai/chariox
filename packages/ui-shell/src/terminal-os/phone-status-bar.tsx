@@ -6,6 +6,7 @@ import { IconMoon, IconPlane } from "@tabler/icons-react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import type { SimState } from "@chariox/kernel-client/device"
 import { Clock } from "./calendar-clock.js"
+import type { AppNavigationRequest } from "./app-deep-links.js"
 import type { MachineAppEntry } from "./machine-apps.js"
 import { InteractionCards } from "./interaction-cards.js"
 import { answerInboxCard } from "./data/inbox-answer-send.js"
@@ -59,7 +60,7 @@ const Wifi = memo(function Wifi({ strength }: { strength: number }) {
 })
 
 export default memo(function PhoneStatusBar({ navigator, kernel, height, locked = false, onDesk, onSettings, onSimNotice, cards, calendar, openApp }: {
-  calendar?: MachineAppEntry; openApp: (app: MachineAppEntry) => void
+  calendar?: MachineAppEntry; openApp: (app: MachineAppEntry, navigation?: AppNavigationRequest) => void
   navigator: Navigator; kernel: KernelId | null; height: number; locked?: boolean
   onDesk: () => void; onSettings: (section: QuickSettingsSection, kernel: KernelId) => void
   onSimNotice?: (message: string) => void
@@ -314,7 +315,7 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
           )
         ) : (
           <>
-            <Clock calendar={calendar && { navigator, app: calendar, openCalendar: () => openApp(calendar) }} />
+            <Clock calendar={calendar && { navigator, app: calendar, openCalendar: navigation => openApp(calendar, navigation) }} />
             {mobile?.sim.state === "missing" ? (
               <span className="phone-sim-badge" data-sim-indicator="missing">No SIM</span>
             ) : mobile?.sim.state === "pin_required" ? (
