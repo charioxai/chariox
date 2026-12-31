@@ -3,11 +3,24 @@
 import { useEffect, useRef, useState } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import { reportUiError } from "../ui-error.js"
+import { usePanelVisibility } from "../panel-visibility.js"
 import { pollDone, pollWhileVisible } from "../visible-poll.js"
 
-// Neither speech service has a settings feed. Keep the selected machine current
-// while Voice is open, including changes made from another client.
-export function useSpeechStatus<T extends { readonly model?: { readonly state: string } }>(
+const DOWNLOADING_POLL_MS = 500
+const IDLE_POLL_MS = 1_000
+
+type SpeechStatusShape = {
+  readonly model?: { readonly state: string }
+  readonly better?: { readonly model?: { readonly state: string } } | null
+}
+
+const isDownloading = (status: SpeechStatusShape): boolean =>
+  status.model?.state === "downloading" || status.better?.model?.state === "downloading"
+
+// Neither speech service has a settings feed. Keep the selected machine current at main's
+// cadence (500 ms while a speech model downloads, 1 s otherwise) while the panel is visible,
+// and stop polling whenever the panel or page is not seen.
+export function useSpeechStatus<T extends SpeechStatusShape>(
   source: { status(kernelId: KernelId): Promise<T> },
   kernelId: KernelId,
   operation: "dictation.status" | "voice.status",
@@ -16,27 +29,29 @@ export function useSpeechStatus<T extends { readonly model?: { readonly state: s
   const [unreadable, setUnreadable] = useState(false)
   const [revision, setRevision] = useState(0)
   const generation = useRef(0)
+  const visibility = usePanelVisibility()
 
   useEffect(() => {
     const current = ++generation.current
-    let intervalMs = 1000
+    let intervalMs = IDLE_POLL_MS
     const stop = pollWhileVisible(async () => {
       if (current !== generation.current) return pollDone
       try {
         const next = await source.status(kernelId)
         if (current !== generation.current) return pollDone
-        intervalMs = next.model?.state === "downloading" ? 500 : 1000
+        intervalMs = isDownloading(next) ? DOWNLOADING_POLL_MS : IDLE_POLL_MS
         setStatus(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next)
         setUnreadable(false)
       } catch (error) {
         if (current !== generation.current) return pollDone
+        intervalMs = IDLE_POLL_MS
         reportUiError(operation, error)
         setUnreadable(true)
         throw error
       }
-    }, { get intervalMs() { return intervalMs } })
+    }, { get intervalMs() { return intervalMs }, visibility })
     return () => { ++generation.current; stop() }
-  }, [source, kernelId, operation, revision])
+  }, [source, kernelId, operation, revision, visibility])
 
   // Invalidate outstanding reads synchronously, before React paints a choice.
   const pause = () => { ++generation.current }
