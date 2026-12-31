@@ -6554,7 +6554,7 @@ test('Row 3123: scroll/wheel on opener after popup takes front never pulls Chrom
 
   // Page click in opener creates a new popup target (e.g. PDF/video) that Chrome activates before the viewer switches.
   const popupTarget = 'target-popup-pdf';
-  pages.set(popupTarget, { targetId: popupTarget, url: 'https://example.com/sample.pdf', title: 'sample.pdf', openerId: openerTab.target_id, documentId: 'doc-popup' });
+  pages.set(popupTarget, { targetId: popupTarget, url: 'https://example.com/sample.pdf', title: 'sample.pdf', opener_target_id: openerTab.target_id, documentId: 'doc-popup' });
   activeNative = popupTarget;
   await host.reconcile();
   assert.equal(host.activeTarget, popupTarget, 'reconcile adopts newly opened popup target as activeTarget');
@@ -6597,6 +6597,32 @@ test('Row 3123: scroll/wheel on opener after popup takes front never pulls Chrom
   const pulledOther = sent.slice(beforeOther).filter(c => c.method === 'Target.activateTarget').map(c => c.params?.targetId);
   assert.ok(pulledOther.includes(otherTab.target_id), 'scrolling an unrelated background tab still brings it to front in Chrome');
   assert.equal(host.activeTarget, otherTab.target_id);
+
+  // 3. agy4 review: (a) explicit op="open" must NOT mark the previous tab superseded for wheel; (b) popup supersession expires cleanly so a 2nd viewer scrolling the opener later still reclaims front.
+  const explicit = await host.request({ op: 'open', url: 'https://example.com/explicit' });
+  const explicitTab = host.tabs.get(explicit.tab_id);
+  activeNative = explicitTab.target_id;
+  await host.reconcile();
+  assert.equal(host.supersededByPopup.has(other.tab_id), false, 'explicit op=open must not mark previous tab superseded');
+
+  const popup2 = 'target-popup-2';
+  pages.set(popup2, { targetId: popup2, url: 'https://example.com/video', title: 'video', opener_target_id: explicitTab.target_id, documentId: 'doc-popup-2' });
+  activeNative = popup2;
+  await host.reconcile();
+  const supEntry = host.supersededByPopup.get(explicit.tab_id);
+  assert.ok(supEntry && typeof supEntry.until === 'number', 'popup supersession carries a bounded until timestamp');
+  supEntry.until = Date.now() - 1;
+  const beforeExpired = sent.length;
+  await host.request({
+    op: 'input',
+    tab_id: explicit.tab_id,
+    generation: explicit.generation,
+    document_id: explicitTab.document_id,
+    input: { kind: 'scroll', x: 100, y: 100, delta_x: 0, delta_y: 80 },
+  });
+  await host.reconcile();
+  const pulledExpired = sent.slice(beforeExpired).filter(c => c.method === 'Target.activateTarget').map(c => c.params?.targetId);
+  assert.ok(pulledExpired.includes(explicitTab.target_id), 'wheel on opener after supersession expiry reclaims Chrome front');
 }));
 
 test("row 1374: show_tab updates activeTarget and active_tab_id even when tabGroups extension is absent", () => using(async ({ host }) => {

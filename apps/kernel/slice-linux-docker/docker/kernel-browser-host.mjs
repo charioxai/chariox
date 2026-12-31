@@ -128,7 +128,8 @@ const passiveMirrorInput = command => command.op === 'input' && (
   || (command.input?.kind === 'mirror' && ['move', 'leave', 'blur', 'selection'].includes(command.input.action?.kind))
 );
 // Scroll/wheel inputs still claim foreground for a background tab (2nd viewer, agent tab, reconnect),
-// except on an opener tab whose newly opened popup currently owns Chrome's foreground.
+// except briefly on an opener tab whose newly opened popup currently owns Chrome's foreground.
+const POPUP_SCROLL_SUPERSESSION_MS = 2_500;
 const isScrollInput = command => command.op === 'input' && (
   command.input?.kind === 'scroll'
   || (command.input?.kind === 'mirror' && ['scroll', 'scroll_to'].includes(command.input.action?.kind))
@@ -394,6 +395,7 @@ export class KernelBrowserHost {
     this.pendingCrashExit = null;
     this.adoptedByInput = new WeakSet();
     this.supersededByPopup = new Map();
+    this.lastDeliberateInput = null;
     this.keepaliveTarget = null;
     this.replacingKeepalive = null;
     this.keepaliveReplacements = 0;
@@ -2008,17 +2010,23 @@ export class KernelBrowserHost {
     if (observation < this.observed) return this.tabState();
     const fallbackActive = previous && [...this.tabs.values()].some(tab => tab.target_id === previous) ? previous : null;
     this.activeTarget = restored?.target_id ?? nativeActive ?? fallbackActive;
+    const nowMs = Date.now();
     const activeTab = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget) ?? null;
     if (activeTab && !byTarget.has(activeTab.target_id) && activeTab.opened_by?.kind !== 'agent') {
-      const openerTabId = intent?.tab_id
-        ?? (typeof activeTab.opener_target_id === 'string' ? tabIdByTarget.get(activeTab.opener_target_id) : null)
-        ?? (previous ? tabIdByTarget.get(previous) : null);
-      if (openerTabId && openerTabId !== activeTab.tab_id) {
-        this.supersededByPopup.set(openerTabId, activeTab.target_id);
+      const prevTabId = previous ? tabIdByTarget.get(previous) : null;
+      const recentClickOnPrev = Boolean(prevTabId && this.lastDeliberateInput?.tabId === prevTabId && nowMs - this.lastDeliberateInput.at < POPUP_SCROLL_SUPERSESSION_MS);
+      const isPagePopup = Boolean(openedByInput || typeof activeTab.opener_target_id === 'string' || recentClickOnPrev);
+      if (isPagePopup) {
+        const openerTabId = intent?.tab_id
+          ?? (typeof activeTab.opener_target_id === 'string' ? tabIdByTarget.get(activeTab.opener_target_id) : null)
+          ?? prevTabId;
+        if (openerTabId && openerTabId !== activeTab.tab_id) {
+          this.supersededByPopup.set(openerTabId, { targetId: activeTab.target_id, until: nowMs + POPUP_SCROLL_SUPERSESSION_MS });
+        }
       }
     }
-    for (const [openerId, popupTarget] of [...this.supersededByPopup]) {
-      if (!this.tabs.has(openerId) || popupTarget !== this.activeTarget) this.supersededByPopup.delete(openerId);
+    for (const [openerId, entry] of [...this.supersededByPopup]) {
+      if (!this.tabs.has(openerId) || entry.targetId !== this.activeTarget || nowMs >= entry.until) this.supersededByPopup.delete(openerId);
     }
     if (this.activeTarget !== previous) {
       await this.retireNativeForeground(this.activeTarget);
@@ -2075,9 +2083,9 @@ export class KernelBrowserHost {
     const tab = this.tabs.get(tabId);
     const loadError = created?.load_error ?? null;
     // Only after an admitted foreground open succeeds, supersede stale pendingActive so open() can take the fast path.
-    if (!background && tab && !this.restoring && this.pendingActive) {
-      this.pendingActive = null;
-      this.supersededByPopup.delete(tab.tab_id);
+    if (!background && tab && !this.restoring) {
+      this.supersededByPopup.clear();
+      if (this.pendingActive) this.pendingActive = null;
     }
     const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);
     const committedDoc = frame?.frame?.loaderId ?? (tab && this.browser?.committedPageDocument?.(tab.target_id)?.document_id);
@@ -4222,10 +4230,12 @@ export class KernelBrowserHost {
         // admitted human selection supersedes older native restore intent.
         if (agentRequest || command._agent_input || command.focused_agent || passiveMirrorInput(command)) return;
         if (isScrollInput(command)) {
-          if (this.supersededByPopup.get(tab.tab_id) === this.activeTarget) return;
+          const sup = this.supersededByPopup.get(tab.tab_id);
+          if (sup && sup.targetId === this.activeTarget && Date.now() < sup.until) return;
           if (this.pendingActive?.tab_id === tab.tab_id) return;
         } else {
           this.supersededByPopup.delete(tab.tab_id);
+          this.lastDeliberateInput = { tabId: tab.tab_id, at: Date.now() };
         }
         // A newer observation that adopted a popup retired this intent for good.
         if (selection && (this.pendingActive === selection || this.adoptedByInput.has(selection))) return;
