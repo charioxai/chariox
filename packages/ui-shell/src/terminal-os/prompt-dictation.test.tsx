@@ -260,6 +260,7 @@ test("row 2449: slow kernel status and mute check keep early sound from the tap 
   // Speak while kernel line is still pending, then even tap Stop before status returns (< 1 s).
   const pushEarly = onPcmCb as unknown as (pcm: Uint8Array) => void
   pushEarly(earlyChunk)
+  pushEarly(tailChunk)
   await shell.click(mic)
   await act(async () => {
     releaseStatus()
@@ -324,7 +325,7 @@ for (const compact of [true, false]) {
 
     // Wait for the 2 s late status to complete while still recording.
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 2_120)) })
-    if (!compact) emit(chunk3)
+    emit(chunk3)
 
     await shell.click(mic)
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
@@ -474,7 +475,7 @@ for (const compact of [true, false]) {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
     assert.equal(pressed(shell), "true", "listening shown while status is still pending")
     ;(onPcmCb as unknown as (pcm: Uint8Array) => void)(early)
-    if (!compact) (onPcmCb as unknown as (pcm: Uint8Array) => void)(frozenTail)
+    ;(onPcmCb as unknown as (pcm: Uint8Array) => void)(frozenTail)
 
     await shell.click(mic)
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
@@ -524,8 +525,9 @@ test("row 2437: dictating into the closed phone prompt bar keeps it expanded to 
       events?.onAudioPiece?.()
       return { stop: async () => speech, abort() {} }
     },
-    async beginLive(_onPcm, _onLevel, events) {
+    async beginLive(onPcm, _onLevel, events) {
       events?.onAudioPiece?.()
+      onPcm(speech)
       return { stop: async () => {}, abort() {} }
     },
   }
@@ -789,29 +791,29 @@ test("Stop while dictation.status() is in flight turns mic off immediately; ends
   assert.equal(pressed(shell), "false")
 })
 
-test("phone batch quick Stop during or after status() handles undecodable short-blob tail without 'stopped' and preserves hardware errors", async t => {
+test("phone live quick Stop during or after status() handles short stops cleanly and preserves hardware errors", async t => {
   const logged = captureUiErrors(t)
-  let batchOnPcm: ((pcm: Uint8Array) => void) | null = null
-  let stopError: Error = new DOMException("Unable to decode audio data", "EncodingError")
+  let liveOnPcm: ((pcm: Uint8Array) => void) | null = null
+  let stopError: Error | null = null
   let batchBegins = 0
   let liveBegins = 0
   const recorder: DictationRecorder = {
-    async begin(onPcm, _onLevel, events) {
+    async begin(_onPcm, _onLevel, events) {
       batchBegins += 1
-      batchOnPcm = onPcm ?? null
+      events?.onAudioPiece?.()
+      return { stop: async () => new Uint8Array(0), abort() {} }
+    },
+    async beginLive(onPcm, _onLevel, events) {
+      liveBegins += 1
+      liveOnPcm = onPcm
       events?.onAudioPiece?.()
       return {
         stop: async () => {
-          batchOnPcm = null
-          throw stopError
+          liveOnPcm = null
+          if (stopError) throw stopError
         },
-        abort() { batchOnPcm = null },
+        abort() { liveOnPcm = null },
       }
-    },
-    async beginLive(_onPcm, _onLevel, events) {
-      liveBegins += 1
-      events?.onAudioPiece?.()
-      return { stop: async () => {}, abort() {} }
     },
   }
   const shell = await mount(t, { compact: true, dictation: recorder })
@@ -819,7 +821,7 @@ test("phone batch quick Stop during or after status() handles undecodable short-
   await shell.openRoom()
   const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
 
-  // 1) Quick Stop during status() with < 0.3 s recorded and EncodingError tail -> ends quietly, no error, no session.
+  // 1) Quick Stop during status() with < 0.3 s recorded -> ends quietly, no error, no session.
   let release1 = () => {}
   shell.kernel.dictation.statusGate = new Promise<void>(resolve => { release1 = resolve })
   const reqBefore1 = shell.kernel.requests.length
@@ -831,37 +833,37 @@ test("phone batch quick Stop during or after status() handles undecodable short-
     shell.kernel.dictation.statusGate = null
     await new Promise(resolve => setTimeout(resolve, 50))
   })
-  assert.equal(batchBegins, 1, "phone uses batch capture from the start")
-  assert.equal(liveBegins, 0, "phone never starts live capture")
+  assert.equal(liveBegins, 1, "phone uses O(1) live capture from the start")
+  assert.equal(batchBegins, 0, "phone never starts MediaRecorder batch capture")
   assert.equal(pressed(shell), "false")
-  assert.equal(toast(shell), "", "undecodable short-stop tail during status() must end quietly without 'stopped' toast")
+  assert.equal(toast(shell), "", "short quick Stop during status() must end quietly without 'stopped' toast")
   const ops1 = shell.kernel.requests
     .slice(reqBefore1)
     .flatMap(r => "Dictation" in r ? [(r.Dictation as { command: { op: string } }).command.op] : [])
   assert.deepEqual(ops1, ["status"], "no append_audio or transcribe session opens after quiet quick Stop")
 
-  // 2) Quick Stop during status() after >= 0.3 s progressive early PCM arrived, with EncodingError tail -> transcribes kept speech!
+  // 2) Quick Stop during status() after >= 0.3 s live early PCM arrived -> transcribes kept speech!
   shell.kernel.dictation.text = "kept phone prefix"
   let release2 = () => {}
   shell.kernel.dictation.statusGate = new Promise<void>(resolve => { release2 = resolve })
   await shell.click(mic)
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
-  await act(async () => { batchOnPcm?.(new Uint8Array(16_000).fill(5)) })
+  await act(async () => { liveOnPcm?.(new Uint8Array(16_000).fill(5)) })
   await shell.click(mic)
   await act(async () => {
     release2()
     shell.kernel.dictation.statusGate = null
     await new Promise(resolve => setTimeout(resolve, 60))
   })
-  assert.equal(field.value, "kept phone prefix", "kept >=0.3s progressive phone audio must still transcribe when tail decode fails")
+  assert.equal(field.value, "kept phone prefix", "kept >=0.3s live phone audio must still transcribe on quick Stop")
   assert.equal(toast(shell), "")
 
-  // 3) Very short press AFTER status() with EncodingError tail -> surfaces noSpeech, never "stopped".
+  // 3) Very short press AFTER status() with < 0.3 s audio -> surfaces noSpeech, never "stopped".
   await shell.click(mic)
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
   await shell.click(mic)
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
-  assert.match(toast(shell), /no speech was heard/i, "very short batch press after status() must report noSpeech, not 'stopped'")
+  assert.match(toast(shell), /no speech was heard/i, "very short press after status() must report noSpeech, not 'stopped'")
 
   // 4) Genuine recorder hardware failure (DictationRecorderError) during status() stop still surfaces microphoneUnavailable.
   stopError = new DictationRecorderError("microphoneUnavailable")
@@ -875,14 +877,14 @@ test("phone batch quick Stop during or after status() handles undecodable short-
     shell.kernel.dictation.statusGate = null
     await new Promise(resolve => setTimeout(resolve, 50))
   })
-  assert.match(toast(shell), /microphone/i, "genuine DictationRecorderError from batch stop must not be swallowed")
+  assert.match(toast(shell), /microphone/i, "genuine DictationRecorderError from stop must not be swallowed")
   assert.ok(logged.text().length >= 0)
 })
 
 test("tracker #1465: prompt dictation writes text into the field and never turns an OFF speaker button on", async t => {
   const recorder: DictationRecorder = {
     async begin(_onPcm, _onLevel, events) { events?.onAudioPiece?.(); return { stop: async () => speech, abort() {} } },
-    async beginLive(_onPcm, _onLevel, events) { events?.onAudioPiece?.(); return { stop: async () => {}, abort() {} } },
+    async beginLive(onPcm, _onLevel, events) { events?.onAudioPiece?.(); onPcm(speech); return { stop: async () => {}, abort() {} } },
   }
   const shell = await mount(t, { compact: true, dictation: recorder })
   shell.kernel.voice.configured = true
@@ -1102,6 +1104,19 @@ test("row 2441: listening waits for real audio pieces, retries once, recovers mi
       attempts += 1
       activeEvents = events
       activePcm = onPcm
+      if (mode === "endedAtOnce") {
+        queueMicrotask(() => events?.onStreamEnded?.())
+      } else if (mode === "comesBackOnSecond" && attempts === 2) {
+        queueMicrotask(() => {
+          events?.onAudioPiece?.()
+          onPcm(new Uint8Array(16_000).fill(3))
+        })
+      } else if (mode === "stopsAfterAudio" || mode === "good") {
+        queueMicrotask(() => {
+          events?.onAudioPiece?.()
+          onPcm(new Uint8Array(16_000).fill(4))
+        })
+      }
       return { stop: async () => {}, abort() { aborts += 1 } }
     },
   }
@@ -1189,9 +1204,20 @@ test("row 2441: permission prompt pauses 1 s timeout, room silence stays listeni
         abort() { if (silenceTimer) { clearInterval(silenceTimer); silenceTimer = null } },
       }
     },
-    async beginLive(_onPcm, _onLevel, events) {
+    async beginLive(onPcm, _onLevel, events) {
+      if (holdPermission) {
+        holdPermission = false
+        events?.onPermissionPrompt?.(true)
+        await new Promise<void>(resolve => { resolvePermission = resolve })
+        events?.onPermissionPrompt?.(false)
+      }
       events?.onAudioPiece?.()
-      return { stop: async () => {}, abort() {} }
+      onPcm(new Uint8Array(16_000).fill(0))
+      silenceTimer = setInterval(() => { events?.onAudioPiece?.() }, 100)
+      return {
+        stop: async () => { if (silenceTimer) { clearInterval(silenceTimer); silenceTimer = null } },
+        abort() { if (silenceTimer) { clearInterval(silenceTimer); silenceTimer = null } },
+      }
     },
   }
   const shell = await mount(t, { compact: true, dictation: recorder })
@@ -1458,4 +1484,192 @@ test("row 3142: person on machine A dictating into an agent on machine B transcr
   const webField = shellWeb.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
   assert.equal(webField.value, "transcribed on remote B")
   assert.ok(dictationCalls.some(call => call.kernel === "B" && call.op === "transcribe"))
+})
+
+test("part3a: compact phone viewport streams live PCM past 2.5 s instead of stopping at batch MediaRecorder cap", async t => {
+  let liveStarted = false
+  let batchStarted = false
+  let push: ((pcm: Uint8Array) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin() {
+      batchStarted = true
+      throw new Error("compact phone viewport must use live O(1) PCM streaming when beginLive is available")
+    },
+    async beginLive(onPcm, _onLevel, events) {
+      liveStarted = true
+      push = onPcm
+      events?.onAudioPiece?.()
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+
+  const kernel = new FakeKernel("k1" as KernelId)
+  kernel.dictation.text = "long phone dictation past two point five seconds"
+  let uploadedBytes = 0
+  const origSend = kernel.send.bind(kernel)
+  kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+    if ("Dictation" in request) {
+      const cmd = (request.Dictation as { command?: { op?: string; pcm_base64?: string } }).command
+      if (cmd?.op === "append_audio" && typeof cmd.pcm_base64 === "string") {
+        uploadedBytes += Buffer.from(cmd.pcm_base64, "base64").byteLength
+      }
+    }
+    return origSend(request as never) as Promise<T>
+  }) as typeof kernel.send
+
+  const shell = await mount(t, { compact: true, kernels: [kernel], dictation: recorder })
+  await act(async () => { kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  await shell.click(mic)
+  assert.equal(liveStarted, true, "compact phone viewport must start beginLive")
+  assert.equal(batchStarted, false, "compact phone viewport must not fall back to batch MediaRecorder")
+
+  // Stream 4.0 seconds (128,000 bytes > old 2.5 s / 80,000 byte cap) while speaking!
+  const oneSec = new Uint8Array(32_000).fill(7)
+  for (let i = 0; i < 4; i += 1) {
+    await act(async () => { push!(oneSec) })
+  }
+  assert.ok(uploadedBytes >= 128_000, `expected >= 128000 live PCM bytes uploaded before Stop, got ${uploadedBytes}`)
+
+  await shell.click(mic)
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(field.value, "long phone dictation past two point five seconds")
+})
+
+test("part3a: revised partial text replaces its own dictated span instead of appending", async t => {
+  let push: ((pcm: Uint8Array) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin() { throw new Error("expected live dictation") },
+    async beginLive(onPcm, _onLevel, events) {
+      push = onPcm
+      events?.onAudioPiece?.()
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  shell.kernel.dictation.partialTexts = ["400", "425"]
+  shell.kernel.dictation.text = "425"
+
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => {
+    field.focus()
+    field.value = "Total:"
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+    field.setSelectionRange(field.value.length, field.value.length)
+  })
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Total: 400")
+
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Total: 425", "revised partial must replace its own dictated span, never append")
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 35)) })
+  assert.equal(field.value, "Total: 425")
+})
+
+test("part3a: revised partial text never moves a cursor or selection the person placed elsewhere", async t => {
+  let push: ((pcm: Uint8Array) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin() { throw new Error("expected live dictation") },
+    async beginLive(onPcm, _onLevel, events) {
+      push = onPcm
+      events?.onAudioPiece?.()
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  shell.kernel.dictation.partialTexts = ["400", "425", "425 units"]
+  shell.kernel.dictation.text = "425 units"
+
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => {
+    field.focus()
+    field.value = "Draft note:"
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+    field.setSelectionRange(field.value.length, field.value.length)
+  })
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Draft note: 400")
+
+  // Person moves cursor before the dictated span; revised partial "400" -> "425" must keep cursor at 5.
+  field.setSelectionRange(5, 5)
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Draft note: 425")
+  assert.equal(field.selectionStart, 5, "partial update must not jump user-placed cursor")
+  assert.equal(field.selectionEnd, 5, "partial update must not jump user-placed cursor end")
+
+  // Person selects "Draft" [0..5]; next partial and Stop must preserve [0..5].
+  field.setSelectionRange(0, 5)
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Draft note: 425 units")
+  assert.equal(field.selectionStart, 0, "partial update must preserve user selection start")
+  assert.equal(field.selectionEnd, 5, "partial update must preserve user selection end")
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 35)) })
+  assert.equal(field.value, "Draft note: 425 units")
+  assert.equal(field.selectionStart, 0, "Stop commit must preserve user selection start")
+  assert.equal(field.selectionEnd, 5, "Stop commit must preserve user selection end")
+})
+
+test("part3a: typing or correcting while partial text is shown cancels dictation and is never overwritten", async t => {
+  let push: ((pcm: Uint8Array) => void) | null = null
+  let aborted = 0
+  const recorder: DictationRecorder = {
+    async begin() { throw new Error("expected live dictation") },
+    async beginLive(onPcm, _onLevel, events) {
+      push = onPcm
+      events?.onAudioPiece?.()
+      return { stop: async () => {}, abort() { aborted += 1 } }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  shell.kernel.dictation.partialTexts = ["400", "425"]
+  shell.kernel.dictation.text = "425"
+
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => {
+    field.focus()
+    field.value = "Total:"
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+    field.setSelectionRange(field.value.length, field.value.length)
+  })
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Total: 400")
+
+  // Person corrects "400" -> "450" while dictation is active.
+  await act(async () => {
+    field.value = "Total: 450"
+    field.setSelectionRange(10, 10)
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+  })
+  assert.equal(aborted, 1, "typing/correcting must cancel active dictation")
+  assert.equal(pressed(shell), "false")
+
+  // Late audio / partial must never overwrite what the person typed.
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(field.value, "Total: 450", "late partial must not overwrite user correction")
 })

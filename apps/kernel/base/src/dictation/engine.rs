@@ -167,6 +167,23 @@ pub struct Transcription {
     pub language: String,
 }
 
+/// One whitespace-delimited word with its emission start time in seconds relative to the
+/// start of the decoded audio buffer (populated by timestamp-capable local engines).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedWord {
+    pub text: String,
+    pub start_secs: f32,
+}
+
+/// Local dictation recognition result paired with optional word start timestamps so pause-bounded
+/// pieces can confirm words heard with context on both sides without mid-word slicing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedTranscription {
+    pub text: String,
+    pub language: String,
+    pub words: Vec<TimedWord>,
+}
+
 pub trait SpeechEngine: Send + Sync {
     fn warm(&self, _model: &Path) -> Result<(), String> {
         Ok(())
@@ -201,6 +218,24 @@ pub trait SpeechEngine: Send + Sync {
         _hints: &[String],
     ) -> Result<Transcription, String> {
         self.transcribe(model, samples, languages)
+    }
+
+    /// Decodes a bounded local dictation context window (`[provisional_context + new_piece]`)
+    /// as a single span without re-splitting internal pauses, returning word start timestamps
+    /// when the underlying engine produces them.
+    fn transcribe_context_window(
+        &self,
+        model: &Path,
+        samples: &[f32],
+        languages: &RecognitionLanguages,
+        hints: &[String],
+    ) -> Result<TimedTranscription, String> {
+        let heard = self.transcribe_with_hints(model, samples, languages, hints)?;
+        Ok(TimedTranscription {
+            text: heard.text,
+            language: heard.language,
+            words: Vec::new(),
+        })
     }
     /// Frees the loaded model; the caller decides when the engine has been idle long enough.
     fn release(&self);

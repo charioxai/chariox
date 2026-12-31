@@ -335,3 +335,72 @@ class OfflineRecognizer:
     let heard = engine.transcribe(Path::new("model"), &[0.0, 0.1], &english);
     assert_eq!(heard.map(|heard| heard.text), Ok("2 samples".into()));
 }
+
+#[test]
+fn part3a_parakeet_context_window_skips_split_pause_segments_and_returns_word_timestamps() {
+    let runtime = TestTempDir::new("parakeet-context-window");
+    std::fs::write(
+        runtime.path().join("numpy.py"),
+        "def frombuffer(audio, dtype): return audio\n",
+    )
+    .unwrap();
+    let library = r#"
+import os, types
+def note(line):
+    with open(os.path.dirname(__file__) + "/calls", "a") as f:
+        f.write(line + "\n")
+class Stream:
+    def accept_waveform(self, rate, audio):
+        n = len(audio) // 4
+        note(f"decode:{n}")
+        self.result = types.SimpleNamespace(
+            text="Set it to 1.5.",
+            tokens=[" Set", " it", " to", " 1", ".", "5", "."],
+            timestamps=[0.24, 0.48, 0.72, 1.12, 1.60, 2.56, 2.88],
+        )
+class OfflineRecognizer:
+    @staticmethod
+    def from_transducer(**given): return OfflineRecognizer()
+    def create_stream(self): return Stream()
+    def decode_stream(self, stream): pass
+"#;
+    std::fs::write(runtime.path().join("sherpa_onnx.py"), library).unwrap();
+
+    let (engine, _) = on_a_phone(&runtime);
+    // 3.6 s audio with a 0.7 s pause at 1.9..2.6 s (mid=2.25 s >= 1.8 s, tail=1.0 s):
+    // `decode_spans_for_languages` under `Auto` splits this into 2 isolated segments, whereas
+    // `transcribe_context_window` must keep it as ONE span and emit parsed word start timestamps.
+    let mut samples = vec![0.0_f32; 16_000 * 36 / 10];
+    for s in &mut samples[16_000 * 2 / 10..16_000 * 19 / 10] {
+        *s = 0.25;
+    }
+    for s in &mut samples[16_000 * 26 / 10..16_000 * 35 / 10] {
+        *s = 0.25;
+    }
+    let auto = RecognitionLanguages::Auto;
+    assert_eq!(
+        decode_spans_for_languages(&samples, &auto).len(),
+        2,
+        "whole multilingual decode splits this 3.6 s recording across the 0.7 s pause"
+    );
+
+    let heard = engine
+        .transcribe_context_window(Path::new("model"), &samples, &auto, &[])
+        .unwrap();
+    assert_eq!(heard.text, "Set it to 1.5.");
+    assert_eq!(
+        heard
+            .words
+            .iter()
+            .map(|w| (w.text.as_str(), (w.start_secs * 100.0).round() as i32))
+            .collect::<Vec<_>>(),
+        vec![("Set", 24), ("it", 48), ("to", 72), ("1.5.", 112)],
+        "subword tokens must group into whitespace words carrying each word's start timestamp"
+    );
+    let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "transcribe_context_window must run ONE single decode without re-splitting internal pauses"
+    );
+}

@@ -237,3 +237,19 @@ fn row_2439_empty_and_prompt_echo_recordings_never_return_name_list() {
         ""
     );
 }
+
+#[test]
+fn collect_local_names_supports_300_sanitized_names_while_remote_stays_capped_at_24() {
+    let sources = DictationNameSources {
+        apps: vec!["Calendar".into(), "Mail".into()],
+        agents: vec!["Research".into(), "agent@example.com".into()],
+        rooms: vec!["<script>bad</script>".into(), "Design Room".into()],
+        contacts: (0..350).map(|i| format!("Invented Contact {i}")).collect(),
+    };
+    let remote = collect_names(sources.clone());
+    let local = super::hints::collect_local_names(sources);
+    assert!(remote.len() <= 24);
+    assert_eq!(local.len(), 300);
+    assert_eq!(local[0], "Chariox");
+    assert!(!local.iter().any(|n| n.contains('@') || n.contains('<')));
+}
