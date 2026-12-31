@@ -109,6 +109,14 @@ pub enum AccountCommand {
         installation: String,
         binding: AccountBinding,
     },
+    BindChecked {
+        owner: String,
+        installation: String,
+        binding: AccountBinding,
+        /// When `Some("")`, the account label must not already have a binding.
+        /// When `Some(id)`, an existing binding must have `vault_binding_id == id`.
+        expected_binding_id: Option<String>,
+    },
     Revoke {
         owner: String,
         installation: String,
@@ -337,72 +345,21 @@ fn apply(connection: &mut Connection, command: AccountCommand) -> Result<(), &'s
             installation,
             binding,
         } => {
-            let count: i64 = transaction
-                .query_row(
-                    "SELECT COUNT(*) FROM app_account_bindings
-                     WHERE owner_id=?1 AND installation_id=?2 AND account!=?3",
-                    params![owner, installation, binding.account],
-                    |row| row.get(0),
-                )
-                .map_err(storage)?;
-            if count >= MAX_ACCOUNTS {
-                return Err("LIMIT_EXCEEDED");
-            }
-            let tcp_json = serde_json::to_string(&binding.tcp_endpoints).map_err(storage)?;
-            let prev: Option<(String, String, String)> = transaction
-                .query_row(
-                    "SELECT vault_binding_id, vault_credential_id, tcp_endpoints_json
-                     FROM app_account_bindings
-                     WHERE owner_id=?1 AND installation_id=?2 AND account=?3",
-                    params![owner, installation, binding.account],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(storage)?;
-            let mut next_binding_id = binding.vault_binding_id.clone();
-            if let Some((prev_binding_id, prev_cred_id, prev_tcp)) = prev {
-                let changed = prev_cred_id != binding.vault_credential_id || prev_tcp != tcp_json;
-                if changed {
-                    super::app_agent_rules::forget_account(
-                        &transaction,
-                        &owner,
-                        &installation,
-                        &binding.account,
-                    )
-                    .map_err(storage)?;
-                    if next_binding_id.is_empty() || next_binding_id == prev_binding_id {
-                        next_binding_id =
-                            format!("vb-{}-{:016x}", binding.bound_at_ms, rand::random::<u64>());
-                    }
-                } else {
-                    next_binding_id = prev_binding_id;
-                }
-            }
-            if next_binding_id.is_empty() {
-                next_binding_id =
-                    format!("vb-{}-{:016x}", binding.bound_at_ms, rand::random::<u64>());
-            }
-            transaction
-                .execute(
-                    "INSERT OR REPLACE INTO app_account_bindings
-                       (owner_id, installation_id, account, credential,
-                        vault_credential_id, allow, bound_at_ms,
-                        vault_binding_id, auth_kind, tcp_endpoints_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    params![
-                        owner,
-                        installation,
-                        binding.account,
-                        binding.credential,
-                        binding.vault_credential_id,
-                        allow_word(binding.allow),
-                        binding.bound_at_ms as i64,
-                        next_binding_id,
-                        binding.auth_kind.as_str(),
-                        tcp_json,
-                    ],
-                )
-                .map_err(storage)?;
+            apply_bind(&transaction, &owner, &installation, &binding, None)?;
+        }
+        AccountCommand::BindChecked {
+            owner,
+            installation,
+            binding,
+            expected_binding_id,
+        } => {
+            apply_bind(
+                &transaction,
+                &owner,
+                &installation,
+                &binding,
+                expected_binding_id.as_deref(),
+            )?;
         }
         AccountCommand::Revoke {
             owner,
@@ -424,6 +381,95 @@ fn apply(connection: &mut Connection, command: AccountCommand) -> Result<(), &'s
         }
     }
     transaction.commit().map_err(storage)
+}
+
+fn apply_bind(
+    transaction: &rusqlite::Transaction<'_>,
+    owner: &str,
+    installation: &str,
+    binding: &AccountBinding,
+    expected_binding_id: Option<&str>,
+) -> Result<(), &'static str> {
+    let storage = |_: rusqlite::Error| "STORAGE_UNAVAILABLE";
+    let count: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM app_account_bindings
+             WHERE owner_id=?1 AND installation_id=?2 AND account!=?3",
+            params![owner, installation, binding.account],
+            |row| row.get(0),
+        )
+        .map_err(storage)?;
+    if count >= MAX_ACCOUNTS {
+        return Err("LIMIT_EXCEEDED");
+    }
+    let tcp_json =
+        serde_json::to_string(&binding.tcp_endpoints).map_err(|_| "STORAGE_UNAVAILABLE")?;
+    let prev: Option<(String, String, String)> = transaction
+        .query_row(
+            "SELECT vault_binding_id, vault_credential_id, tcp_endpoints_json
+             FROM app_account_bindings
+             WHERE owner_id=?1 AND installation_id=?2 AND account=?3",
+            params![owner, installation, binding.account],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    if let Some(expected) = expected_binding_id {
+        if expected.is_empty() {
+            if prev.is_some() {
+                return Err("LABEL_IN_USE");
+            }
+        } else if prev
+            .as_ref()
+            .is_some_and(|(prev_binding_id, _, _)| prev_binding_id != expected)
+        {
+            return Err("LABEL_IN_USE");
+        }
+    }
+    let mut next_binding_id = binding.vault_binding_id.clone();
+    if let Some((prev_binding_id, prev_cred_id, prev_tcp)) = prev {
+        let changed = prev_cred_id != binding.vault_credential_id || prev_tcp != tcp_json;
+        if changed {
+            super::app_agent_rules::forget_account(
+                transaction,
+                owner,
+                installation,
+                &binding.account,
+            )
+            .map_err(storage)?;
+            if next_binding_id.is_empty() || next_binding_id == prev_binding_id {
+                next_binding_id =
+                    format!("vb-{}-{:016x}", binding.bound_at_ms, rand::random::<u64>());
+            }
+        } else {
+            next_binding_id = prev_binding_id;
+        }
+    }
+    if next_binding_id.is_empty() {
+        next_binding_id = format!("vb-{}-{:016x}", binding.bound_at_ms, rand::random::<u64>());
+    }
+    transaction
+        .execute(
+            "INSERT OR REPLACE INTO app_account_bindings
+               (owner_id, installation_id, account, credential,
+                vault_credential_id, allow, bound_at_ms,
+                vault_binding_id, auth_kind, tcp_endpoints_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                owner,
+                installation,
+                binding.account,
+                binding.credential,
+                binding.vault_credential_id,
+                allow_word(binding.allow),
+                binding.bound_at_ms as i64,
+                next_binding_id,
+                binding.auth_kind.as_str(),
+                tcp_json,
+            ],
+        )
+        .map_err(storage)?;
+    Ok(())
 }
 
 #[cfg(test)]

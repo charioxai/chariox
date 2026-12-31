@@ -64,6 +64,7 @@ test('row 3134: manual app_password registration binds its Vault entry before sa
   assert.equal(connectCalls.length, 2);
   assert.deepEqual(connectCalls[1], {
     account: 'standin-mail',
+    expectedBindingId: '',
     endpoints: [
       { host: '127.0.0.1', port: 993, starttls: false },
       { host: '127.0.0.1', port: 465, starttls: false },
@@ -88,6 +89,7 @@ test('row 3134: manual app_password registration binds its Vault entry before sa
   assert.deepEqual(connectCalls[2], {
     account: 'agent-mail',
     credential: ownerId,
+    expectedBindingId: '',
     endpoints: [
       { host: 'imap.example.test', port: 993, starttls: false },
       { host: 'smtp.example.test', port: 465, starttls: false },
@@ -302,4 +304,74 @@ test('row 3134: App password field matches neighbour inputs across 1440/390 and 
       }
     }
   }
+});
+
+test('row 3134 points 2 & 4: form blocks legacy acc-* vaultAccountLabel takeover, passes calendarHost, and explains partial calendar failure so Save again works', inChrome, async (t) => {
+  const { page, mail } = await packed.open(t);
+  await page.evaluate(() => {
+    const known = window.answers.view_state;
+    const legacyAcc = {
+      id: 'acc-legacy-42',
+      email: 'legacy@example.test',
+      vaultAccountLabel: 'shared-label',
+      vaultBindingId: 'vb-legacy-42',
+      displayName: 'Legacy',
+      color: '#2563eb',
+      status: 'connected',
+      authKind: 'app_password',
+    };
+    window.calFailOnce = true;
+    window.answers.view_state = () => ({ ...known(), accounts: [...known().accounts, legacyAcc] });
+    window.answers['chariox.account.vault_entries'] = () => ({ entries: [] });
+    window.answers['chariox.account.save_password'] = () => ({
+      bindingId: 'vb-icloud-1',
+      vaultCredentialId: 'owner-22222222222222222222222222222222',
+    });
+    window.answers.mail_account_register = () => ({
+      account: { id: 'icloud-user', email: 'me@icloud.com', status: 'syncing', vaultBindingId: 'vb-icloud-1' },
+    });
+    window.answers.mail_connect_caldav = () => {
+      if (window.calFailOnce) {
+        window.calFailOnce = false;
+        const err = new Error('Allow caldav.icloud.com in Vault.');
+        err.code = 'ACCOUNT_UNAVAILABLE';
+        throw err;
+      }
+      return { bindingId: 'vb-icloud-cal-2' };
+    };
+  });
+  await mail.getByRole('button', { name: 'Add account' }).first().click();
+  const form = mail.locator('#settings-panel-setup');
+  const field = (label) => form.locator('label.field', { hasText: label }).locator('input, select').first();
+  await form.locator('input[type=email]').fill('other@example.test');
+  await form.locator('summary.setup-manual-summary').click();
+  await field('Sign-in method').selectOption('app_password');
+  await field('Name in Vault').fill('shared-label');
+  await form.locator('input[type="password"]').first().fill('pw-should-not-save');
+  await field('Incoming server (IMAP)').fill('imap.example.test');
+  await field('Outgoing server (SMTP)').fill('smtp.example.test');
+  await form.getByRole('button', { name: 'Save account' }).click();
+  await form.getByText('"shared-label" is already the Vault label of legacy@example.test.').waitFor({ timeout: 2000 });
+  assert.equal(
+    await page.evaluate(() => window.calls.some(([m]) => m === 'chariox.account.save_password' || m === 'mail_account_register')),
+    false,
+    'legacy acc-* vaultAccountLabel collision must block before save_password and mail_account_register',
+  );
+
+  // Now save a new account with app password + caldav.icloud.com (other host): calendarHost + expectedBindingId are sent,
+  // and if CalDAV fails once after register, the person sees clearly what was saved vs not, and Save again succeeds.
+  await form.locator('input[type=email]').fill('me@icloud.com');
+  await field('Name in Vault').fill('icloud-user');
+  await field('Calendar server (optional)').fill('caldav.icloud.com');
+  await field('Incoming server (IMAP)').fill('imap.mail.me.com');
+  await field('Outgoing server (SMTP)').fill('smtp.mail.me.com');
+  await form.getByRole('button', { name: 'Save account' }).click();
+  await form.getByText(/Mail account me@icloud\.com was saved, but Calendar \(caldav\.icloud\.com\) was not connected/).waitFor({ timeout: 3000 });
+  const saveCall = await page.evaluate(() => window.calls.find(([m]) => m === 'chariox.account.save_password'));
+  assert.equal(saveCall[1].calendarHost, 'caldav.icloud.com');
+  assert.equal(saveCall[1].expectedBindingId, '');
+
+  // Pressing Save account again succeeds on the retry.
+  await form.getByRole('button', { name: 'Save account' }).click();
+  await page.waitForFunction(() => window.calls.filter(([m]) => m === 'mail_connect_caldav').length === 2, null, { timeout: 3000 });
 });

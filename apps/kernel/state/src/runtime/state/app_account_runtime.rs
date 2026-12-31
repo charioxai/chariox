@@ -91,8 +91,24 @@ fn map_vault_error(error: crate::error::DaemonError) -> crate::local::AppViewCha
     super::app_view_runtime::view_error("ACCOUNT_UNAVAILABLE", &error.to_string())
 }
 
+fn valid_calendar_host(raw: &str) -> Result<String, crate::local::AppViewChannelError> {
+    let host = raw.trim().to_ascii_lowercase();
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+    {
+        return Err(super::app_view_runtime::view_error(
+            "INVALID_INPUT",
+            "Enter a CalDAV server name without a path.",
+        ));
+    }
+    Ok(host)
+}
+
 fn usable_mail_vault_entry(entry: &crate::config::UserCredentialConfig) -> bool {
-    if crate::credential::made_by_sign_in(entry) {
+    if crate::credential::made_by_sign_in(entry) || entry.allowed_hosts.is_empty() {
         return false;
     }
     if let Some(binding) = entry
@@ -204,12 +220,18 @@ impl KernelRuntimeState {
             #[serde(default)]
             vault_credential_id: Option<String>,
             endpoints: Vec<AppAccountEndpoint>,
+            #[serde(default)]
+            calendar_host: Option<String>,
+            #[serde(default)]
+            expected_binding_id: Option<String>,
         }
         let Setup {
             account,
             password,
             vault_credential_id,
             endpoints,
+            calendar_host,
+            expected_binding_id,
         } = serde_json::from_value(input).map_err(|_| {
             view_error(
                 "INVALID_INPUT",
@@ -229,6 +251,11 @@ impl KernelRuntimeState {
                 "Enter incoming (IMAP) and outgoing (SMTP) servers.",
             ));
         }
+        let calendar_host = match calendar_host.as_deref().map(str::trim) {
+            Some("") | None => None,
+            Some(raw) => Some(valid_calendar_host(raw)?),
+        };
+        let expected_binding_id = expected_binding_id.map(|id| id.trim().to_owned());
         let password = password.filter(|pw| !pw.expose_secret().is_empty());
         let vault_credential_id = vault_credential_id
             .as_deref()
@@ -242,11 +269,14 @@ impl KernelRuntimeState {
             ));
         }
 
-        // 1. Validate built-in Mail and signed TCP allowed ports (off the Vault lock).
+        // 1. Validate built-in Mail, signed TCP allowed ports, and label ownership BEFORE
+        // creating or modifying any Vault entry.
         let store = self.owned.durable_state_store.clone();
         let check_owner = owner.clone();
         let check_installation = installation.clone();
+        let check_account = account.clone();
         let check_endpoints = endpoints.clone();
+        let check_expected = expected_binding_id.clone();
         let permit = self
             .app_control()
             .try_admit()
@@ -283,6 +313,29 @@ impl KernelRuntimeState {
                     "Use a valid server hostname and supported mail port.",
                 ));
             }
+            if let Some(expected) = check_expected.as_deref() {
+                let existing = store
+                    .app_account(&check_owner, &check_installation, &check_account)
+                    .map_err(|_| {
+                        view_error(
+                            "STORAGE_UNAVAILABLE",
+                            "Could not check existing Mail accounts. Try again.",
+                        )
+                    })?;
+                let conflict = if expected.is_empty() {
+                    existing.is_some()
+                } else {
+                    existing.is_some_and(|row| row.vault_binding_id != expected)
+                };
+                if conflict {
+                    return Err(view_error(
+                        "LABEL_IN_USE",
+                        &format!(
+                            "\"{check_account}\" is already used by another Mail account. Choose another Name in Vault."
+                        ),
+                    ));
+                }
+            }
             Ok(())
         })
         .await
@@ -295,10 +348,19 @@ impl KernelRuntimeState {
                 distinct_hosts.push(host);
             }
         }
-        let all_endpoints: Vec<(String, u16)> = endpoints
+        if let Some(cal_host) = calendar_host.as_deref() {
+            let normalized = cal_host.trim_end_matches('.').to_ascii_lowercase();
+            if !distinct_hosts.contains(&normalized) {
+                distinct_hosts.push(normalized);
+            }
+        }
+        let mut all_endpoints: Vec<(String, u16)> = endpoints
             .iter()
             .map(|ep| (ep.host.trim().to_ascii_lowercase(), ep.port))
             .collect();
+        if let Some(cal_host) = calendar_host.as_deref() {
+            all_endpoints.push((cal_host.to_owned(), 443));
+        }
 
         // 2. Create or adapt the owner Vault entry (never holding app_control or history locks).
         let resolved_credential_id = if let Some(pw) = password {
@@ -376,6 +438,12 @@ impl KernelRuntimeState {
                     }
                 }
             };
+            if previous.allowed_hosts.is_empty() {
+                return Err(view_error(
+                    "ACCOUNT_UNAVAILABLE",
+                    "This Vault entry has no allowed servers. Add the mail server hosts to it in Vault, or type an app password above.",
+                ));
+            }
             if !usable_mail_vault_entry(&previous) {
                 return Err(view_error(
                     "ACCOUNT_UNAVAILABLE",
@@ -483,15 +551,22 @@ impl KernelRuntimeState {
         let bind_owner = owner.clone();
         let bind_installation = installation.clone();
         let bind_account = account.clone();
-        tokio::task::spawn_blocking(move || {
+        let kept_binding_id = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             store
-                .app_account_command(AccountCommand::Bind {
+                .app_account_command(AccountCommand::BindChecked {
                     owner: bind_owner.clone(),
                     installation: bind_installation.clone(),
                     binding,
+                    expected_binding_id,
                 })
                 .map_err(|code| match code {
+                    "LABEL_IN_USE" => view_error(
+                        "LABEL_IN_USE",
+                        &format!(
+                            "\"{bind_account}\" is already used by another Mail account. Choose another Name in Vault."
+                        ),
+                    ),
                     "LIMIT_EXCEEDED" => view_error(
                         "LIMIT_EXCEEDED",
                         "Too many mail accounts are connected. Remove one before adding another.",
@@ -501,17 +576,28 @@ impl KernelRuntimeState {
                         "Could not save the Vault connection for Mail. Try again.",
                     ),
                 })?;
+            let actual_binding_id = store
+                .app_account(&bind_owner, &bind_installation, &bind_account)
+                .map_err(|_| {
+                    view_error(
+                        "STORAGE_UNAVAILABLE",
+                        "Could not read back the Vault connection for Mail. Try again.",
+                    )
+                })?
+                .map(|row| row.vault_binding_id)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(revision);
             crate::runtime::app_tcp::fence_account_streams(
                 &bind_owner,
                 &bind_installation,
                 &bind_account,
             );
-            Ok(())
+            Ok(actual_binding_id)
         })
         .await
         .map_err(|_| view_error("BUSY", "Try saving the account again."))??;
         Ok(serde_json::json!({
-            "bindingId": revision,
+            "bindingId": kept_binding_id,
             "vaultCredentialId": resolved_credential_id,
         }))
     }
@@ -533,17 +619,21 @@ impl KernelRuntimeState {
             #[serde(default)]
             credential: Option<String>,
             endpoints: Vec<AppAccountEndpoint>,
+            #[serde(default, rename = "expectedBindingId")]
+            expected_binding_id: Option<String>,
         }
         let Setup {
             account,
             credential,
             endpoints,
+            expected_binding_id,
         } = serde_json::from_value(input).map_err(|_| {
             view_error(
                 "INVALID_INPUT",
                 "Enter a Vault name and incoming/outgoing mail servers.",
             )
         })?;
+        let expected_binding_id = expected_binding_id.map(|id| id.trim().to_owned());
         let account = account.trim().to_owned();
         if !account_name(&account) {
             return Err(view_error(
@@ -661,12 +751,19 @@ impl KernelRuntimeState {
                 bound_at_ms: crate::session::unix_epoch_ms(),
             };
             store
-                .app_account_command(AccountCommand::Bind {
+                .app_account_command(AccountCommand::BindChecked {
                     owner: owner.clone(),
                     installation: installation.clone(),
                     binding,
+                    expected_binding_id,
                 })
                 .map_err(|code| match code {
+                    "LABEL_IN_USE" => view_error(
+                        "LABEL_IN_USE",
+                        &format!(
+                            "\"{account}\" is already used by another Mail account. Choose another Name in Vault."
+                        ),
+                    ),
                     "LIMIT_EXCEEDED" => view_error(
                         "LIMIT_EXCEEDED",
                         "Too many mail accounts are connected. Remove one before adding another.",
@@ -676,8 +773,19 @@ impl KernelRuntimeState {
                         "Could not save the Vault connection for Mail. Try again.",
                     ),
                 })?;
+            let actual_binding_id = store
+                .app_account(&owner, &installation, &account)
+                .map_err(|_| {
+                    view_error(
+                        "STORAGE_UNAVAILABLE",
+                        "Could not read back the Vault connection for Mail. Try again.",
+                    )
+                })?
+                .map(|row| row.vault_binding_id)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(revision);
             crate::runtime::app_tcp::fence_account_streams(&owner, &installation, &account);
-            Ok(serde_json::json!({"bindingId": revision}))
+            Ok(serde_json::json!({"bindingId": actual_binding_id}))
         })
         .await
         .map_err(|_| view_error("BUSY", "Try saving the account again."))?
@@ -705,18 +813,7 @@ impl KernelRuntimeState {
             expected,
         } = serde_json::from_value(input)
             .map_err(|_| view_error("INVALID_INPUT", "Choose an account and CalDAV server."))?;
-        let host = host.trim().to_ascii_lowercase();
-        if host.is_empty()
-            || host.len() > 253
-            || !host
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
-        {
-            return Err(view_error(
-                "INVALID_INPUT",
-                "Enter a CalDAV server name without a path.",
-            ));
-        }
+        let host = valid_calendar_host(&host)?;
         let store = self.owned.durable_state_store.clone();
         let vault = self
             .home_runtime_secret_service()
@@ -928,6 +1025,12 @@ impl KernelRuntimeState {
                 owner,
                 installation,
                 binding,
+            })
+            | Some(AccountCommand::BindChecked {
+                owner,
+                installation,
+                binding,
+                ..
             }) => Some((owner.clone(), installation.clone(), binding.account.clone())),
             None => None,
         };

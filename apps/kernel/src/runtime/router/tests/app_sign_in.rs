@@ -1527,3 +1527,330 @@ async fn row_3134_mail_save_app_password_returns_vault_locked_when_vault_is_lock
         "locked Vault must not bind any account"
     );
 }
+
+#[tokio::test]
+async fn row_3134_resave_keeps_binding_label_guard_hostless_refusal_and_calendar_host() {
+    crate::test_support::isolated_env_test!();
+    use crate::config::{
+        UserCredentialConfig, UserCredentialInjectionConfig, UserCredentialSourceConfig,
+        UserCredentialUse, VaultUseBinding, VaultUseTarget, VaultValueKind,
+    };
+    use crate::local::{
+        KernelConnectionClass, LocalDaemonRequest, LocalDaemonResponse, OwnerVaultRequest,
+        OwnerVaultResult, VaultPassphrase,
+    };
+
+    let mail_caps = json!({
+        "tcp": {
+            "allowedPorts": [143, 443, 465, 587, 993, 2525],
+            "allowDynamicHosts": true,
+            "requireTls": true,
+            "allowStartTls": true
+        }
+    });
+    let machine = Machine::with_app(mail_caps, true);
+    let state = machine.router.runtime_state();
+    let mail_id = install_builtin_mail_fixture(&machine.store);
+
+    // Create a site-bound Vault password for `work-mail` on 127.0.0.1.
+    let create_req = LocalDaemonRequest::OwnerVault(OwnerVaultRequest::Create {
+        name: "work-mail".into(),
+        kind: "Password".into(),
+        use_binding: VaultUseBinding {
+            target: VaultUseTarget::site("https://127.0.0.1").unwrap(),
+            extra_targets: vec![],
+            value_kind: VaultValueKind::Secret,
+        },
+        value: VaultPassphrase::new("work-mail-pass-secret"),
+    });
+    let mut create_cmd =
+        KernelCommand::from_local_request("r3134-resave-create", None, None, &create_req);
+    create_cmd.caller.connection_class = Some(KernelConnectionClass::Terminal);
+    let created_id = match machine
+        .router
+        .dispatch(create_cmd, create_req)
+        .await
+        .expect("Vault Password creation must succeed")
+    {
+        LocalDaemonResponse::OwnerVault {
+            result: OwnerVaultResult::Saved { id },
+        } => id,
+        other => panic!("unexpected owner vault response: {other:?}"),
+    };
+
+    let endpoints = json!([
+        { "host": "127.0.0.1", "port": 993, "starttls": false },
+        { "host": "127.0.0.1", "port": 465, "starttls": false }
+    ]);
+
+    // Point 1: saving twice unchanged via mail_save_app_password AND mail_manual_account
+    // (and again after a refused calendar) must return the exact kept vault_binding_id.
+    let first_save = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "work",
+                "vaultCredentialId": created_id,
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("first save must succeed");
+    let kept_binding = first_save["bindingId"]
+        .as_str()
+        .expect("bindingId must be present")
+        .to_owned();
+    assert_eq!(
+        machine
+            .store
+            .app_account(OWNER, &mail_id, "work")
+            .unwrap()
+            .unwrap()
+            .vault_binding_id,
+        kept_binding
+    );
+
+    let second_save = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "work",
+                "vaultCredentialId": created_id,
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("second unchanged save must succeed");
+    assert_eq!(
+        second_save["bindingId"].as_str(),
+        Some(kept_binding.as_str()),
+        "second unchanged mail_save_app_password must return the kept bindingId, not a newly drawn one"
+    );
+
+    let manual_resave = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "work",
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("unchanged mail_manual_account must succeed");
+    assert_eq!(
+        manual_resave["bindingId"].as_str(),
+        Some(kept_binding.as_str()),
+        "unchanged mail_manual_account must return the kept bindingId, not a newly drawn one"
+    );
+
+    // Refused calendar on an unallowed host, followed by another Save: bindingId stays kept.
+    let cal_err = state
+        .mail_calendar_host(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "work",
+                "host": "caldav.other-host.example",
+                "expected": kept_binding,
+            }),
+        )
+        .await
+        .expect_err("unallowed calendar host must be refused");
+    assert_eq!(cal_err.code, "ACCOUNT_UNAVAILABLE");
+    let after_refused_cal = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "work",
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("save after refused calendar must succeed");
+    assert_eq!(
+        after_refused_cal["bindingId"].as_str(),
+        Some(kept_binding.as_str()),
+        "save after refused calendar must return the kept bindingId"
+    );
+
+    // Point 3: a Vault entry WITHOUT an allowed_hosts list must NOT go to any server.
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let hostless_id = "hostless-mail-entry";
+    let secret_svc = state.home_runtime_secret_service().unwrap();
+    secret_svc
+        .upsert_vault_backed_credential_with_secret(
+            &registry,
+            UserCredentialConfig {
+                id: hostless_id.into(),
+                description: Some("Hostless Secret".into()),
+                source: UserCredentialSourceConfig::Vault {
+                    key: hostless_id.into(),
+                },
+                allowed_hosts: vec![],
+                allowed_uses: vec![UserCredentialUse::Connector],
+                injection: UserCredentialInjectionConfig::Header {
+                    name: "authorization".into(),
+                    value: "Bearer ${secret}".into(),
+                },
+                metadata: None,
+            },
+            "hostless-secret-value",
+            true,
+        )
+        .unwrap();
+
+    let hostless_manual = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "hostless-acct",
+                "credential": hostless_id,
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect_err("hostless Vault entry must be refused by mail_manual_account");
+    assert_eq!(hostless_manual.code, "ACCOUNT_UNAVAILABLE");
+    assert!(
+        hostless_manual.message.contains("Vault"),
+        "refusal must tell the person what to do next: {}",
+        hostless_manual.message
+    );
+
+    let listed_entries = state
+        .mail_list_vault_entries(OWNER.into(), mail_id.clone())
+        .await
+        .unwrap();
+    assert!(
+        !listed_entries.to_string().contains(hostless_id),
+        "hostless Vault entry must not be offered in Mail's Vault entry list: {listed_entries}"
+    );
+
+    let hostless_save = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "hostless-acct",
+                "vaultCredentialId": hostless_id,
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect_err("hostless Vault entry must be refused by mail_save_app_password");
+    assert_eq!(hostless_save.code, "ACCOUNT_UNAVAILABLE");
+
+    // Point 2: kernel refuses a new mailbox attempting to overwrite an existing label's binding
+    // BEFORE writing any Vault entry or modifying the binding row.
+    let entries_before_hijack = registry.list().unwrap().len();
+    let hijack_save = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "work",
+                "password": "hijack-pass-secret",
+                "expectedBindingId": "",
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect_err("new mailbox with empty expectedBindingId must be refused on existing label");
+    assert_eq!(hijack_save.code, "LABEL_IN_USE", "{hijack_save:?}");
+    assert_eq!(
+        registry.list().unwrap().len(),
+        entries_before_hijack,
+        "refused LABEL_IN_USE must not write a new Vault entry"
+    );
+    assert_eq!(
+        machine
+            .store
+            .app_account(OWNER, &mail_id, "work")
+            .unwrap()
+            .unwrap()
+            .vault_binding_id,
+        kept_binding
+    );
+
+    let hijack_manual = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "work",
+                "credential": created_id,
+                "expectedBindingId": "",
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect_err("mail_manual_account with empty expectedBindingId must refuse existing label");
+    assert_eq!(hijack_manual.code, "LABEL_IN_USE", "{hijack_manual:?}");
+
+    // Point 4: app password + calendar on another host (form's own caldav.icloud.com example)
+    // authorizes the calendar host during save so mail_calendar_host succeeds cleanly, while an
+    // invalid calendarHost is refused before saving anything.
+    let bad_cal_save = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "icloud-bad",
+                "password": "icloud-app-pass-secret",
+                "calendarHost": "https://caldav.icloud.com/path",
+                "endpoints": [
+                    { "host": "imap.mail.me.com", "port": 993, "starttls": false },
+                    { "host": "smtp.mail.me.com", "port": 587, "starttls": true }
+                ]
+            }),
+        )
+        .await
+        .expect_err("malformed calendarHost must be refused before saving");
+    assert_eq!(bad_cal_save.code, "INVALID_INPUT");
+    assert!(
+        machine
+            .store
+            .app_account(OWNER, &mail_id, "icloud-bad")
+            .unwrap()
+            .is_none(),
+        "malformed calendarHost must not save a partial binding"
+    );
+
+    let icloud_saved = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "icloud-acct",
+                "password": "icloud-app-pass-secret",
+                "calendarHost": "caldav.icloud.com",
+                "endpoints": [
+                    { "host": "imap.mail.me.com", "port": 993, "starttls": false },
+                    { "host": "smtp.mail.me.com", "port": 587, "starttls": true }
+                ]
+            }),
+        )
+        .await
+        .expect("app password + caldav.icloud.com must succeed");
+    let icloud_binding = icloud_saved["bindingId"].as_str().unwrap().to_owned();
+    let cal_ok = state
+        .mail_calendar_host(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "icloud-acct",
+                "host": "caldav.icloud.com",
+                "expected": icloud_binding,
+            }),
+        )
+        .await
+        .expect(
+            "mail_calendar_host for caldav.icloud.com must succeed after save with calendarHost",
+        );
+    assert!(cal_ok["bindingId"].as_str().unwrap().starts_with("vb-"));
+}

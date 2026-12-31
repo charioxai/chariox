@@ -657,32 +657,30 @@ impl RuntimeSecretService {
             .as_ref()
             .and_then(|metadata| metadata.use_binding.as_ref())
             .is_some();
-        if has_use_binding && credential.allowed_hosts.is_empty() {
+        if credential.allowed_hosts.is_empty() {
             return Err(secret_error(
                 "app_tcp_account",
                 format!(
-                    "credential `{}` is not allowed for any server host",
+                    "Vault entry `{}` has no allowed servers; add the mail server hosts to it in Vault, or save a new app password in Mail.",
                     credential.id
                 ),
             ));
         }
-        if !credential.allowed_hosts.is_empty() {
-            for (host, port) in endpoints {
-                let allow_same_domain = has_use_binding && is_mail_tcp_port(*port);
-                let allowed = credential
-                    .allowed_hosts
-                    .iter()
-                    .any(|pattern| tcp_host_matches_for_port(pattern, host, allow_same_domain));
-                if !allowed {
-                    return Err(secret_error(
-                        "app_tcp_account",
-                        format!(
-                            "credential `{}` is not allowed for host `{host}` (bound to {})",
-                            credential.id,
-                            credential.allowed_hosts.join(", "),
-                        ),
-                    ));
-                }
+        for (host, port) in endpoints {
+            let allow_same_domain = has_use_binding && is_mail_tcp_port(*port);
+            let allowed = credential
+                .allowed_hosts
+                .iter()
+                .any(|pattern| tcp_host_matches_for_port(pattern, host, allow_same_domain));
+            if !allowed {
+                return Err(secret_error(
+                    "app_tcp_account",
+                    format!(
+                        "credential `{}` is not allowed for host `{host}` (bound to {})",
+                        credential.id,
+                        credential.allowed_hosts.join(", "),
+                    ),
+                ));
             }
         }
         Ok(credential)

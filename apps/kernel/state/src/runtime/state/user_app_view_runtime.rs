@@ -271,9 +271,7 @@ impl KernelRuntimeState {
                         generation: binding.generation,
                         operation_id: operation_id.to_owned(),
                     };
-                    let input_digest = crate::runtime::client_app_view_handoff::sha256_hex(
-                        &serde_json::to_vec(&request.input).unwrap_or_default(),
-                    );
+                    let input_digest = handoff_input_digest(&request.method, &request.input);
                     let admission_request =
                         crate::runtime::client_app_view_handoff::MutationAdmissionRequest {
                             key: op_key.clone(),
@@ -1624,4 +1622,55 @@ pub mod handoff_error_classification_tests {
             }
         );
     }
+
+    #[test]
+    fn row_3134_handoff_input_digest_excludes_mail_app_password() {
+        let a = serde_json::json!({
+            "account": "work",
+            "password": "first-secret-password",
+            "endpoints": [{ "host": "imap.example.test", "port": 993, "starttls": false }]
+        });
+        let b = serde_json::json!({
+            "account": "work",
+            "password": "second-different-password",
+            "endpoints": [{ "host": "imap.example.test", "port": 993, "starttls": false }]
+        });
+        let raw_digest_a =
+            crate::runtime::client_app_view_handoff::sha256_hex(&serde_json::to_vec(&a).unwrap());
+        let scrubbed_a = super::handoff_input_digest("chariox.account.save_password", &a);
+        let scrubbed_b = super::handoff_input_digest("chariox.account.save_password", &b);
+        assert_eq!(
+            scrubbed_a, scrubbed_b,
+            "handoff digest for chariox.account.save_password must not depend on the plaintext password"
+        );
+        assert_ne!(
+            scrubbed_a, raw_digest_a,
+            "handoff digest must never store a raw SHA-256 of the plaintext password"
+        );
+        // Other methods keep exact input digesting.
+        assert_eq!(
+            super::handoff_input_digest("mail_account_register", &a),
+            raw_digest_a
+        );
+    }
+}
+
+fn handoff_input_digest(method: &str, input: &serde_json::Value) -> String {
+    if method == "chariox.account.save_password" {
+        if let Some(obj) = input.as_object() {
+            let mut scrubbed = obj.clone();
+            if scrubbed.contains_key("password") {
+                scrubbed.insert(
+                    "password".into(),
+                    serde_json::Value::String("[redacted]".into()),
+                );
+            }
+            return crate::runtime::client_app_view_handoff::sha256_hex(
+                &serde_json::to_vec(&scrubbed).unwrap_or_default(),
+            );
+        }
+    }
+    crate::runtime::client_app_view_handoff::sha256_hex(
+        &serde_json::to_vec(input).unwrap_or_default(),
+    )
 }

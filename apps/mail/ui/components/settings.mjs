@@ -343,10 +343,14 @@ export function createSettingsController({
       return collision && normalizedEmail ? normalizeAccountSlug(normalizedEmail) : candidate;
     };
 
-    /** Says so when the label belongs to another mailbox, before a sign-in could take that one's place. */
-    const labelIsFree = (email) => {
-      const label = normalizeAccountLabel(vaultLabel.inp.value, 'mail-acct');
-      const owner = (state?.accounts ?? []).find((a) => a.id === label && String(a.email).toLowerCase() !== email.toLowerCase());
+    /** Says so when the label belongs to another mailbox, before a sign-in or password save could take that one's place. */
+    const labelIsFree = (email, candidateLabel = null) => {
+      const label = normalizeAccountLabel(candidateLabel ?? vaultLabel.inp.value, 'mail-acct');
+      const owner = (state?.accounts ?? []).find(
+        (a) =>
+          (a.id === label || a.vaultAccountLabel === label) &&
+          String(a.email).toLowerCase() !== email.toLowerCase(),
+      );
       if (!owner) return true;
       errBox.textContent = `"${label}" is already the Vault label of ${owner.email}. Choose another label for ${email}.`;
       manualDetails.open = true;
@@ -438,6 +442,21 @@ export function createSettingsController({
         accountLabelOverride ||
         (rawLabel && rawLabel !== 'mail-acct' ? rawLabel : defaultVaultLabelFor(email));
       const vaultAccountLabel = normalizeAccountLabel(effectiveLabel, 'mail-default');
+      const labelConflict = (state?.accounts ?? []).find(
+        (a) =>
+          (a.id === vaultAccountLabel || a.vaultAccountLabel === vaultAccountLabel) &&
+          String(a.email || '').trim().toLowerCase() !== email.toLowerCase(),
+      );
+      if (labelConflict) {
+        throw Object.assign(
+          new Error(`"${vaultAccountLabel}" is already the Vault label of ${labelConflict.email}. Choose another label for ${email}.`),
+          { code: 'LABEL_IN_USE' },
+        );
+      }
+      const davHost = authSel.value === 'app_password' ? dav.inp.value.trim() : '';
+      if (davHost && !/^[a-z0-9.-]{1,253}$/i.test(davHost)) {
+        throw Object.assign(new Error('Enter a CalDAV server name without a path.'), { code: 'INVALID_INPUT' });
+      }
       // Renew an existing account in place (preserving legacy acc-* IDs, drafts, identities, and grants).
       const id = existing?.id || vaultAccountLabel;
       const imap = {
@@ -458,10 +477,16 @@ export function createSettingsController({
         const typedPassword = appPassword.inp.value;
         const chosenVaultId = vaultEntrySel.value;
         if (typedPassword || chosenVaultId) {
+          const sameOwnerLabel = existing && existing.vaultAccountLabel === vaultAccountLabel;
+          const expectedBindingId = sameOwnerLabel
+            ? existing.vaultBindingId || undefined
+            : '';
           try {
             const saved = await callBackend('chariox.account.save_password', {
               account: vaultAccountLabel,
               ...(typedPassword ? { password: typedPassword } : { vaultCredentialId: chosenVaultId }),
+              ...(davHost ? { calendarHost: davHost } : {}),
+              ...(expectedBindingId !== undefined ? { expectedBindingId } : {}),
               endpoints: [
                 { host: imap.host, port: imap.port, starttls: imap.starttls },
                 { host: smtp.host, port: smtp.port, starttls: smtp.starttls },
@@ -494,8 +519,20 @@ export function createSettingsController({
         imap,
         smtp,
       });
-      if (authSel.value === 'app_password' && dav.inp.value.trim()) {
-        await callBackend('mail_connect_caldav', { account: id, host: dav.inp.value.trim() });
+      if (davHost) {
+        try {
+          await callBackend('mail_connect_caldav', { account: id, host: davHost });
+        } catch (calErr) {
+          // Make sure Mail's UI shows the saved account and tells the person clearly what succeeded vs failed.
+          callbacks.onAccountsChanged?.({ added: true, accountId: id });
+          const reason = calErr?.message || 'Could not connect Calendar.';
+          throw Object.assign(
+            new Error(
+              `Mail account ${email} was saved, but Calendar (${davHost}) was not connected: ${reason} Fix the Calendar server or allow it in Vault, then press Save account again.`,
+            ),
+            { code: calErr?.code || 'CALENDAR_CONNECT_FAILED', accountSaved: true, accountId: id },
+          );
+        }
       }
       return id;
     };

@@ -289,10 +289,14 @@ export class MailActions {
   }
 
   mailAccountRegisterPreview(input) {
+    const vaultLabel = String(input?.vaultAccountLabel || '').trim();
+    const vaultEntry = String(input?.vaultCredentialId || '').trim();
     return {
       rows: [
         { label: 'Action', value: this.db.getAccount(input?.id) ? 'Change a mail account' : 'Add a mail account' },
         { label: 'Email', value: clip(String(input?.email || ''), 380) },
+        ...(vaultLabel ? [{ label: 'Name in Vault', value: clip(vaultLabel, 380) }] : []),
+        ...(vaultEntry ? [{ label: 'Vault entry', value: clip(vaultEntry, 380) }] : []),
         { label: 'Incoming server', value: clip(`${input?.imap?.host || ''}:${input?.imap?.port || ''}`, 380) },
         { label: 'Outgoing server', value: clip(`${input?.smtp?.host || ''}:${input?.smtp?.port || ''}`, 380) },
       ],
@@ -418,6 +422,7 @@ export class MailActions {
           provider: a.providerId,
           authKind: a.authKind,
           vaultAccountLabel: a.vaultAccountLabel,
+          vaultBindingId: a.vaultBindingId || '',
           status: a.status,
           lastErrorCode: a.lastErrorCode,
           ...mailServers(a),
@@ -433,17 +438,36 @@ export class MailActions {
   async mailAccountRegister(input) {
     assertSupportedPort(input.imap?.port, 'IMAP');
     assertSupportedPort(input.smtp?.port, 'SMTP');
+    const normalizedEmail = String(input.email).trim().toLowerCase();
     const prev = this.db.getAccount(input.id);
-    // The Vault label is the account's name in Mail: a second mailbox under it would take the place of the first.
-    if (prev && prev.email.toLowerCase() !== String(input.email).trim().toLowerCase()) {
-      throw Object.assign(new Error(`"${prev.vaultAccountLabel}" is already the Vault label of ${prev.email}. Choose another label for ${input.email}.`), { code: 'LABEL_IN_USE' });
+    // The Vault label is the account's name in Mail: a second mailbox under it would take the place of the first,
+    // including older accounts whose id has the form acc-... while vaultAccountLabel holds the Vault name.
+    const existingOwner = this.db.listAccounts().find(
+      (a) =>
+        (a.id === input.id ||
+          a.id === input.vaultAccountLabel ||
+          a.vaultAccountLabel === input.vaultAccountLabel) &&
+        String(a.email || '').trim().toLowerCase() !== normalizedEmail,
+    );
+    if (existingOwner) {
+      throw Object.assign(
+        new Error(
+          `"${existingOwner.vaultAccountLabel || input.vaultAccountLabel}" is already the Vault label of ${existingOwner.email}. Choose another label for ${input.email}.`,
+        ),
+        { code: 'LABEL_IN_USE' },
+      );
     }
     const authKind = input.authKind || 'app_password';
     let vaultBindingId = input.vaultBindingId || '';
     if (authKind === 'app_password' && !vaultBindingId && typeof this.tcp?.connectAccount === 'function') {
+      const sameOwnerLabel = prev && prev.vaultAccountLabel === input.vaultAccountLabel;
+      const expectedBindingId = sameOwnerLabel
+        ? prev.vaultBindingId || undefined
+        : '';
       const grant = await this.tcp.connectAccount({
         account: input.vaultAccountLabel,
         ...(input.vaultCredentialId ? { credential: String(input.vaultCredentialId).trim() } : {}),
+        ...(expectedBindingId !== undefined ? { expectedBindingId } : {}),
         endpoints: [
           { host: input.imap.host, port: Number(input.imap.port), starttls: Boolean(input.imap.starttls) },
           { host: input.smtp.host, port: Number(input.smtp.port), starttls: Boolean(input.smtp.starttls) },
