@@ -95,3 +95,15 @@ test('Row 1449: late lifecycle events after close() never re-arm holds or leak t
  await new Promise(r=>setTimeout(r,50));
  assert.equal(released(),0,'closed hold fires no timer release');
 });
+test('Page.frameDetached with reason swap keeps the hold active during process swap while remove releases it',async()=>{
+ const {h,released}=hold({maxMs:4000});
+ h.event(life('init','tab-a','L1'));
+ assert.equal(await h.holding(),true);
+ h.event({method:'Page.frameDetached',params:{frameId:'tab-a',reason:'swap'}});
+ assert.equal(await h.holding(),true,'swap detach must keep navigation hold active');
+ assert.equal(released(),0,'swap detach must not release early');
+ h.event({method:'Page.frameDetached',params:{frameId:'tab-a',reason:'remove'}});
+ assert.equal(await h.holding(),false,'remove detach releases the hold');
+ assert.equal(released(),1,'remove detach notifies release once');
+ h.close();
+});

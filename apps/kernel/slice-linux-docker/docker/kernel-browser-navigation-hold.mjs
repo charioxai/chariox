@@ -10,7 +10,7 @@ export class NavigationHold {
   const method=message?.method,params=message?.params??{};
   if(method==='Chariox.browserDisconnected'){this.releaseAll();return;}
   if(method==='Target.targetDestroyed'||method==='Target.targetCrashed'){if(typeof params.targetId==='string')this.end(params.targetId);return;}
-  if(method==='Page.frameDetached'){if(typeof params.frameId==='string')this.end(params.frameId);return;}
+  if(method==='Page.frameDetached'){if(params.reason!=='swap'&&typeof params.frameId==='string')this.end(params.frameId);return;}
   if(method!=='Page.lifecycleEvent')return;
   const {frameId,loaderId,name}=params;
   if(typeof frameId!=='string')return;
