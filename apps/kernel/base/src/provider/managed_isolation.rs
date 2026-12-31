@@ -1203,21 +1203,26 @@ pub fn apply_managed_provider_isolation(
             return super::visitor_place::fence(launch, request, shared);
         }
         let mut shared = request.skill_cache_roots.clone();
+        let covered = |path: &Path| super::state_confinement::covers(path);
         if let Some((cli, socket)) = agent_cli(request) {
             launch
                 .pty_env_remove
                 .retain(|name| name != "CHARIOX_CLI" && name != "CHARIOX_DAEMON_SOCKET");
-            // The name that lasts, not the file it names today: the process sees the host's folders.
-            let named = chariox_cli_command().unwrap_or_else(|| cli.clone());
+            let (named, bound) = reachable_command(cli, covered);
             launch
                 .pty_env
                 .insert("CHARIOX_CLI".into(), named.display().to_string());
             launch
                 .pty_env
                 .insert("CHARIOX_DAEMON_SOCKET".into(), socket.display().to_string());
-            shared.extend([cli, socket.to_path_buf()]);
+            shared.extend(bound);
+            shared.push(socket.to_path_buf());
         }
-        shared.extend(chariox_command(request).map(|(file, _)| file));
+        shared.extend(
+            chariox_command(request)
+                .filter(|(file, named)| covered(file) || covered(named))
+                .map(|(file, _)| file),
+        );
         return super::state_confinement::confine_launch(launch, &shared);
     }
 
@@ -1478,8 +1483,14 @@ pub fn apply_managed_provider_isolation(
         }
         // After the scrub: the control set also names the isolation marker.
         append_managed_namespace_environment(&mut args, request);
+        let private_roots = managed_private_namespace_roots(&std::env::temp_dir());
+        let covered =
+            |path: &Path| managed_folder_covers(path, &protected_directories, &private_roots);
         if let Some((cli, socket)) = agent_cli(request) {
-            append_read_only_bind(&mut args, &cli, &cli, &mut created_directories);
+            let (named, bound) = reachable_command(cli, covered);
+            if let Some(file) = bound {
+                append_read_only_bind(&mut args, &file, &file, &mut created_directories);
+            }
             append_read_only_bind(
                 &mut args,
                 socket,
@@ -1489,7 +1500,7 @@ pub fn apply_managed_provider_isolation(
             args.extend([
                 "--setenv".into(),
                 "CHARIOX_CLI".into(),
-                cli.display().to_string(),
+                named.display().to_string(),
             ]);
             args.extend([
                 "--setenv".into(),
@@ -1497,7 +1508,9 @@ pub fn apply_managed_provider_isolation(
                 SANDBOX_ACCESS_SOCKET.into(),
             ]);
         }
-        if let Some((file, named)) = chariox_command(request) {
+        if let Some((file, named)) =
+            chariox_command(request).filter(|(file, named)| covered(file) || covered(named))
+        {
             append_read_only_bind(&mut args, &file, &named, &mut created_directories);
         }
         append_managed_git_safe_directory_environment(&mut args, &workspace_roots);
@@ -1547,6 +1560,30 @@ fn chariox_command(request: &LaunchProviderRequest) -> Option<(PathBuf, PathBuf)
     Some((named.canonicalize().ok()?, named))
 }
 
+/// How a confined process names the `chariox` command `cli`, and the file to bind in
+/// for it. A process that sees the folder of the command follows its lasting name
+/// through every update. A file bound in is the one of today for as long as the
+/// process lives, so only a command in a `covered` folder is.
+fn reachable_command(cli: PathBuf, covered: impl Fn(&Path) -> bool) -> (PathBuf, Option<PathBuf>) {
+    let named = chariox_cli_command().unwrap_or_else(|| cli.clone());
+    if covered(&cli) || covered(&named) {
+        (cli.clone(), Some(cli))
+    } else {
+        (named, None)
+    }
+}
+
+/// Whether a managed process has something else at `path` than the kernel: the folders
+/// of other homes, temporary files and service sockets start empty, private ones are masked.
+#[cfg(any(target_os = "linux", any(test, feature = "test-support")))]
+fn managed_folder_covers(path: &Path, protected: &[PathBuf], private: &[PathBuf]) -> bool {
+    path.starts_with("/home")
+        || protected
+            .iter()
+            .chain(private)
+            .any(|folder| path.starts_with(folder))
+}
+
 /// The `chariox` command with every link resolved: the file a sandbox binds in.
 pub fn chariox_cli_executable() -> Option<PathBuf> {
     chariox_cli_command()?.canonicalize().ok()
@@ -1566,7 +1603,9 @@ pub fn chariox_cli_command() -> Option<PathBuf> {
 
 pub fn chariox_cli_beside(kernel: &Path) -> Option<PathBuf> {
     let bin = kernel.parent()?;
+    // In a folder no agent sees, the file itself is bound in, and only by its own name.
     lasting_bin(bin)
+        .filter(|_| !super::state_confinement::covers(bin))
         .into_iter()
         .chain([bin.to_path_buf()])
         .find_map(|bin| {
@@ -2704,6 +2743,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(home);
     }
     include!("managed_isolation/protected_account_tests.rs");
+
+    // Row 3268: a file bound in is named by its release for as long as the process
+    // lives, so a managed process is given one only where the folder is covered.
+    #[test]
+    fn a_managed_process_is_given_the_command_only_where_its_folder_is_covered() {
+        crate::test_support::isolated_env_test!();
+        let install = crate::test_temp_dir::TestTempDir::new("managed-cli-release");
+        let bin = install
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("releases/one/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let cli = bin.join("chariox");
+        std::fs::write(&cli, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let root = install.path().canonicalize().unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("releases/one", root.join("current")).unwrap();
+        let lasting = root.join("current/bin/chariox");
+        std::env::set_var("CHARIOX_CLI_BIN", &lasting);
+
+        let seen = |path: &Path| managed_folder_covers(path, &[], &[PathBuf::from("/run")]);
+        if !root.starts_with("/home") {
+            assert_eq!(reachable_command(cli.clone(), seen), (lasting, None));
+        }
+        let masked = |path: &Path| managed_folder_covers(path, &[root.clone()], &[]);
+        assert_eq!(
+            reachable_command(cli.clone(), masked),
+            (cli.clone(), Some(cli))
+        );
+        assert!(managed_folder_covers(
+            Path::new("/home/other/bin/chariox"),
+            &[],
+            &[]
+        ));
+        assert!(!managed_folder_covers(
+            Path::new("/opt/chariox/bin/chariox"),
+            &[],
+            &[]
+        ));
+    }
 
     use super::*;
 

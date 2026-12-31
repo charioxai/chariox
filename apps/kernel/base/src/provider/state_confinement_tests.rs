@@ -328,6 +328,122 @@ fn a_local_provider_can_read_packages_under_a_confined_state_directory() {
     kernel.assert_confined(&stdout);
 }
 
+/// A `chariox` that answers with the name of its release, as an install lays it out.
+fn install_release(root: &Path, release: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let cli = root.join("releases").join(release).join("bin/chariox");
+    write(&cli, &format!("#!/bin/sh\necho {release}\n"));
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let next = root.join("next");
+    std::os::unix::fs::symlink(format!("releases/{release}"), &next).unwrap();
+    std::fs::rename(next, root.join("current")).unwrap();
+}
+
+/// The kernel's own socket. A socket address is short, so it is named through the open
+/// folder: the temporary folder of a test machine can have a long path.
+fn listen_beside_the_state(kernel: &DummyKernelHome) -> std::os::unix::net::UnixListener {
+    use std::os::fd::AsRawFd;
+    let folder = std::fs::File::open(&kernel.home).unwrap();
+    let address = format!("/proc/self/fd/{}/daemon.sock", folder.as_raw_fd());
+    std::os::unix::net::UnixListener::bind(address).unwrap()
+}
+
+fn launch_with_command(
+    kernel: &DummyKernelHome,
+    script: &str,
+) -> crate::provider::ProviderLaunchResult {
+    let mut environment = kernel.agent_environment();
+    environment.insert("CHARIOX_AGENT_CLI_TOKEN".to_string(), "token".to_string());
+    crate::provider::managed_isolation::managed_isolated_job_launch(
+        "/bin/sh",
+        vec!["-c".to_string(), script.to_string()],
+        environment,
+        kernel.workspace.clone(),
+        Some(kernel.home.join("daemon.sock")),
+        "room",
+        Some("agent"),
+    )
+    .expect("the launch is confined")
+}
+
+/// Row 3268: the command line of a confined agent named the release it started with, so
+/// that release could not go for as long as the agent lived, although it runs `chariox`
+/// by the link that every update moves.
+#[test]
+fn a_confined_agent_follows_the_updates_and_ties_no_release() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
+    crate::test_support::isolated_env_test!();
+    let kernel = DummyKernelHome::new();
+    let _socket = listen_beside_the_state(&kernel);
+    let install = kernel.workspace.parent().unwrap().join("install");
+    install_release(&install, "one");
+    std::env::set_var("CHARIOX_CLI_BIN", install.join("current/bin/chariox"));
+
+    let launch = launch_with_command(
+        &kernel,
+        "\"$CHARIOX_CLI\"; : > started; while [ ! -e updated ]; do sleep 0.02; done; \"$CHARIOX_CLI\"",
+    );
+    assert!(
+        !launch
+            .pty_args
+            .iter()
+            .any(|arg| arg.contains("releases/one")),
+        "{:?}",
+        launch.pty_args
+    );
+    let agent = crate::provider::command_from_provider_launch(launch)
+        .unwrap()
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _ in 0..500 {
+        if kernel.workspace.join("started").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    install_release(&install, "two");
+    std::fs::remove_dir_all(install.join("releases/one")).unwrap();
+    write(&kernel.workspace.join("updated"), "");
+    let output = agent.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "one\ntwo\n");
+}
+
+/// Row 3268: in a folder the agent does not see, the command is still bound in.
+#[test]
+fn a_command_in_a_covered_folder_is_still_given_to_a_confined_agent() {
+    if !crate::test_support::has_unshared_user_namespace() {
+        return;
+    }
+    crate::test_support::isolated_env_test!();
+    let kernel = DummyKernelHome::new();
+    let _socket = listen_beside_the_state(&kernel);
+    let install = kernel.home.join("state/install");
+    install_release(&install, "one");
+    let bin = install.join("releases/one/bin").canonicalize().unwrap();
+    write(&bin.join("chariox-kernel"), "");
+    assert_eq!(
+        crate::provider::chariox_cli_beside(&bin.join("chariox-kernel")),
+        Some(bin.join("chariox")),
+        "the link in a covered folder names nothing for an agent"
+    );
+    std::env::set_var("CHARIOX_CLI_BIN", install.join("current/bin/chariox"));
+    let output = crate::provider::command_from_provider_launch(launch_with_command(
+        &kernel,
+        "\"$CHARIOX_CLI\"",
+    ))
+    .unwrap()
+    .output()
+    .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "one\n",
+        "{output:?}"
+    );
+}
+
 #[test]
 fn an_endpoint_the_kernel_does_not_start_is_left_alone() {
     let _kernel = DummyKernelHome::new();

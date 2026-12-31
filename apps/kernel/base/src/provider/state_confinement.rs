@@ -431,6 +431,11 @@ pub fn protected_folders() -> Vec<PathBuf> {
     outermost
 }
 
+/// Whether an agent finds a covered folder at `path` instead of what the kernel sees.
+pub fn covers(path: &Path) -> bool {
+    secrets().cover(path)
+}
+
 /// Exactly the declared secret folders that exist now, by their real paths.
 fn secrets() -> Secrets {
     Secrets {

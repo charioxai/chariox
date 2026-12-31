@@ -739,12 +739,12 @@ test("row 2953: upgrade keeps the running kernel's release intact while reload i
   assert.equal(existsSync(join(v1RelDir, "bin/chariox-kernel")), true, "v1 must remain on disk across consecutive refused upgrades")
   assert.equal((await readdir(releasesDir)).length, 3)
 
-  // 4. Once reload is allowed and v3 takes over, BOTH v1 and v2 are pruned and only v3 remains.
+  // 4. Once reload is allowed and v3 takes over, v2, which never ran, is pruned; v1, the one that ran before v3, stays.
   await rm(join(base, "refuse_reload"))
   const v3TakenOver = runFast("install", "--kernel", kernel)
   assert.equal(v3TakenOver.status, 0, v3TakenOver.stderr)
-  const remaining = await readdir(releasesDir)
-  assert.deepEqual(remaining, [v3Target.replace(/^releases\//, "")])
+  const remaining = (await readdir(releasesDir)).sort()
+  assert.deepEqual(remaining, [v1Target, v3Target].map(target => target.replace(/^releases\//, "")).sort())
   const v3RunningPath = (await readFile(join(base, "running_exe_path"), "utf8")).trim()
   assert.equal(v3RunningPath, join(home, ".local/lib/chariox", v3Target, "bin/chariox-kernel"))
 })
@@ -782,19 +782,26 @@ test("row 2953: non-dumpable kernel (EACCES on /proc/pid/exe) detects reload ref
   assert.notEqual(v2Id, v1Id)
   assert.deepEqual((await readdir(releasesDir)).sort(), [v1Id, v2Id].sort(), "v1 must stay on disk when non-dumpable reload is refused")
 
-  // 4. Retry v2 once reload is allowed: detects stale non-dumpable kernel, reloads, sees new pidfile inode, and prunes v1.
+  // 4. Retry v2 once reload is allowed: detects stale non-dumpable kernel, reloads, sees new pidfile inode, and keeps v1 as the release before it.
   await rm(join(base, "refuse_reload"))
   await writeFile(logFile, "")
   const retried = runFast("install", "--kernel", kernel)
   assert.equal(retried.status, 0, retried.stderr)
   assert.ok((await readLog()).includes("--user reload chariox-kernel.service"))
-  assert.deepEqual(await readdir(releasesDir), [v2Id])
+  assert.deepEqual((await readdir(releasesDir)).sort(), [v1Id, v2Id].sort())
 
   // 5. Re-run v2 once settled is a clean no-op.
   await writeFile(logFile, "")
   const settled = runFast("install", "--kernel", kernel)
   assert.equal(settled.status, 0, settled.stderr)
   assert.equal((await readLog()).some(l => l.includes("reload") || l.includes("restart")), false)
+
+  // 6. The next upgrade prunes v1.
+  await writeFile(kernel, "#!/bin/sh\necho nondumpable-v3\n")
+  const next = runFast("install", "--kernel", kernel)
+  assert.equal(next.status, 0, next.stderr)
+  const v3Id = (await readlink(currentLink)).replace(/^releases\//, "")
+  assert.deepEqual((await readdir(releasesDir)).sort(), [v2Id, v3Id].sort())
 })
 
 test("row 2953: upgrading from a legacy flat install transitions to versioned releases and failed publish cleans up the staged release", async t => {
@@ -868,9 +875,11 @@ test("row 2953 point 1: unknown or unmarked directories inside releases/ survive
   await writeFile(join(manualDir, "keep.txt"), "user-data\n")
   await writeFile(join(unmarkedHexDir, "keep.txt"), "unmarked-data\n")
 
-  // Upgrade to v2: v1 is pruned, BOTH foreign directories must survive.
-  await writeFile(kernel, "#!/bin/sh\necho upgraded-v2\n")
+  // Two upgrades: v1 is pruned with the second, BOTH foreign directories must survive.
+  await writeFile(kernel, "#!/bin/sh\necho upgraded-between\n")
   await chmod(kernel, 0o755)
+  assert.equal(run("install", "--kernel", kernel).status, 0)
+  await writeFile(kernel, "#!/bin/sh\necho upgraded-v2\n")
   const v2 = run("install", "--kernel", kernel)
   assert.equal(v2.status, 0, v2.stderr)
   const v2Id = (await readlink(currentLink)).replace(/^releases\//, "")
@@ -1051,6 +1060,10 @@ test("row 2953 point 5: PID reuse, same-second pidfile mtime, stale port pidfile
   const takenOverWithSecond = runFast("install", "--kernel", kernel)
   assert.equal(takenOverWithSecond.status, 0, takenOverWithSecond.stderr)
   assert.equal(existsSync(join(releasesDir, v1Id)), true, "second live Chariox on port 19998 must keep v1 from being pruned")
+  await writeFile(kernel, "#!/bin/sh\necho nondumpable-v3\n")
+  assert.equal(runFast("install", "--kernel", kernel).status, 0)
+  const v3Id = (await readlink(currentLink)).replace(/^releases\//, "")
+  assert.equal(existsSync(join(releasesDir, v1Id)), true, "the second live Chariox keeps v1 also when it is no longer the release before the current one")
 
   // Once the second Chariox stops and its pidfile is gone (or dead), v1 is pruned cleanly.
   try { process.kill(secondKernel.pid, "SIGKILL") } catch {}
@@ -1058,7 +1071,7 @@ test("row 2953 point 5: PID reuse, same-second pidfile mtime, stale port pidfile
   await rm(join(pidDir, "10000.pid"), { force: true })
   const afterSecondExit = runFast("install", "--kernel", kernel)
   assert.equal(afterSecondExit.status, 0, afterSecondExit.stderr)
-  assert.deepEqual(await readdir(releasesDir), [v2Id], "after second Chariox exits, old v1 release is pruned")
+  assert.deepEqual((await readdir(releasesDir)).sort(), [v2Id, v3Id].sort(), "after second Chariox exits, old v1 release is pruned")
 })
 
 test("row 2953 point 6: empty, root, relative, or nonexistent HOME is rejected before making any path or changing anything", async t => {
@@ -1141,32 +1154,41 @@ exec /usr/bin/env PATH="${process.env.PATH}" install "$@"
 })
 
 // An agent as the kernel starts it: a process that lives on across updates and finds the command by its environment.
-async function runningAgent(t, base, name, environment) {
+// `unreadable`: it keeps its environment to itself, as Codex, a browser and ssh-agent do.
+async function runningAgent(t, base, name, environment, { unreadable = false, args = [] } = {}) {
   const ask = join(base, `${name}.ask`)
   const answer = join(base, `${name}.answer`)
-  const child = spawn("/bin/bash", ["-c", `
-while :; do
-  if [ -e "$ASK" ]; then
-    { chariox; echo "path=$?"; "$CHARIOX_CLI"; echo "named=$?"; } > "$ANSWER.new" 2>&1
-    rm -f "$ASK"
-    mv "$ANSWER.new" "$ANSWER"
-  fi
-  sleep 0.05
-done`], { stdio: "ignore", env: { ...environment, ASK: ask, ANSWER: answer } })
+  const child = spawn("/usr/bin/python3", ["-c", `
+import ctypes, os, subprocess, time
+if ${unreadable ? "True" : "False"}: ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+ask, answer = os.environ["ASK"], os.environ["ANSWER"]
+open(answer + ".up", "w").close()
+while True:
+    if os.path.exists(ask):
+        out = subprocess.run(["/bin/sh", "-c", 'chariox; echo "path=$?"; "$CHARIOX_CLI"; echo "named=$?"'],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+        with open(answer + ".new", "wb") as f: f.write(out)
+        os.unlink(ask)
+        os.rename(answer + ".new", answer)
+    time.sleep(0.02)
+`, ...args], { stdio: "ignore", env: { ...environment, ASK: ask, ANSWER: answer } })
   const ended = new Promise(resolve => child.once("exit", resolve))
   const end = async () => { child.kill("SIGKILL"); await ended }
   t.after(end)
+  const appears = async path => { for (let i = 0; i < 200 && !existsSync(path); i++) await new Promise(resolve => setTimeout(resolve, 25)) }
+  await appears(`${answer}.up`)
   const chariox = async () => {
     await rm(answer, { force: true })
     await writeFile(ask, "")
-    for (let i = 0; i < 100 && !existsSync(answer); i++) await new Promise(resolve => setTimeout(resolve, 50))
+    await appears(answer)
     return readFile(answer, "utf8")
   }
-  return { chariox, end }
+  return { chariox, end, pid: child.pid }
 }
 
-test("row 3268: an agent in the middle of its work still runs chariox after the updates that follow", async t => {
-  const { base, home, bundle, runWith } = await harness(t)
+// Installs one version after another and says which releases are on disk.
+async function updates(t) {
+  const { base, home, bundle, run, runWith } = await harness(t)
   const kernel = join(bundle, "chariox-kernel")
   const lib = join(home, ".local/lib/chariox")
   const install = async version => {
@@ -1176,32 +1198,90 @@ test("row 3268: an agent in the middle of its work still runs chariox after the 
     assert.equal(result.status, 0, result.stderr)
     return readlink(join(lib, "current"))
   }
-  const ran = (version, answer) => assert.equal(answer, `chariox-${version}\npath=0\nchariox-${version}\nnamed=0\n`)
+  const environment = release => ({ PATH: `${join(lib, release, "bin")}:/usr/bin:/bin`, CHARIOX_CLI: join(lib, release, "bin/chariox") })
   const releases = async () => (await readdir(join(lib, "releases"))).map(name => `releases/${name}`).sort()
+  return { base, lib, run, install, environment, releases }
+}
 
-  // This version names the folder of its own release to the agents it starts.
+const ran = (version, answer) => assert.equal(answer, `chariox-${version}\npath=0\nchariox-${version}\nnamed=0\n`)
+
+test("row 3268: an agent in the middle of its work still runs chariox after the updates that follow", async t => {
+  const { base, install, environment, releases } = await updates(t)
+
+  // An earlier version names the folder of its own release to the agents it starts.
   const first = await install("one")
-  const bin = join(lib, first, "bin")
-  const old = await runningAgent(t, base, "old", { PATH: `${bin}:/usr/bin:/bin`, CHARIOX_CLI: join(bin, "chariox") })
+  const old = await runningAgent(t, base, "old", environment(first))
   ran("one", await old.chariox())
-
   const second = await install("two")
   assert.notEqual(second, first)
   ran("one", await old.chariox())
-  assert.deepEqual(await releases(), [first, second].sort())
 
-  // The next version names the link that every update moves.
-  const lasting = join(lib, "current/bin")
-  const next = await runningAgent(t, base, "next", { PATH: `${lasting}:/usr/bin:/bin`, CHARIOX_CLI: join(lasting, "chariox") })
+  // This version names the link that every update moves.
+  const next = await runningAgent(t, base, "next", environment("current"))
   ran("two", await next.chariox())
-
   const third = await install("three")
+  const fourth = await install("four")
   ran("one", await old.chariox())
-  ran("three", await next.chariox())
-  assert.deepEqual(await releases(), [first, third].sort(), "only the release that an agent still names stays")
+  ran("four", await next.chariox())
+  assert.deepEqual(await releases(), [first, third, fourth].sort(), "the one an agent names stays, beside the last two")
 
   await old.end()
+  const fifth = await install("five")
+  ran("five", await next.chariox())
+  assert.deepEqual(await releases(), [fourth, fifth].sort(), "with the last agent that names it, the old release goes")
+})
+
+test("row 3268: the release before the current one always stays, and only that one", async t => {
+  const { run, lib, install, releases } = await updates(t)
+  const first = await install("one")
+  const second = await install("two")
+  assert.deepEqual(await releases(), [first, second].sort())
+  await install("two")
+  assert.deepEqual(await releases(), [first, second].sort(), "installing the same version again keeps it")
+  const third = await install("three")
+  assert.deepEqual(await releases(), [second, third].sort())
+  assert.equal(await install("two"), second)
+  assert.deepEqual(await releases(), [second, third].sort(), "after the way back, the one that was left stays")
+  assert.equal(run("uninstall").status, 0)
+  assert.equal(existsSync(join(lib, "releases")), false)
+  assert.equal(existsSync(join(lib, "previous")), false)
+})
+
+test("row 3268: a process that keeps its environment to itself keeps the releases it may name", async t => {
+  const { base, lib, install, environment, releases } = await updates(t)
+  const first = await install("one")
+  const old = await runningAgent(t, base, "old", environment(first), { unreadable: true })
+  if (await readFile(`/proc/${old.pid}/environ`).then(() => true, () => false)) return t.skip("this user reads every process")
+  ran("one", await old.chariox())
+  await install("two")
+  const third = await install("three")
+  ran("one", await old.chariox())
   const fourth = await install("four")
-  ran("four", await next.chariox())
-  assert.deepEqual(await releases(), [fourth], "with the last agent that names it, the old release goes")
+  ran("one", await old.chariox())
+
+  // A release that last ran before the machine started cannot be named by any living process.
+  assert.ok((await releases()).includes(first))
+  await writeFile(join(lib, first, ".chariox-ended"), "00000000-0000-0000-0000-000000000000 1\n")
+  const fifth = await install("five")
+  assert.equal((await releases()).includes(first), false)
+  assert.ok((await releases()).includes(third), "one that ran since then stays")
+
+  await old.end()
+  const sixth = await install("six")
+  assert.deepEqual(await releases(), [fifth, sixth].sort(), "nothing piles up once the process has ended")
+  assert.notEqual(fourth, fifth)
+})
+
+test("row 3268: every release named in one argument stays, whatever follows its name", async t => {
+  const { base, lib, install, releases } = await updates(t)
+  const first = await install("one")
+  const second = await install("two")
+  const script = `cat ${join(lib, first)}/notes '${join(lib, second)}'; true`
+  const reader = await runningAgent(t, base, "reader", { PATH: "/usr/bin:/bin" }, { args: [script] })
+  const third = await install("three")
+  const fourth = await install("four")
+  assert.deepEqual(await releases(), [first, second, third, fourth].sort())
+  await reader.end()
+  const fifth = await install("five")
+  assert.deepEqual(await releases(), [fourth, fifth].sort())
 })
