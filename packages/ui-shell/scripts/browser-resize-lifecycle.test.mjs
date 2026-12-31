@@ -115,3 +115,50 @@ test("Row 1449: reactivated BrowserResize sends immediately without waiting for 
   assert.deepEqual(calls[2].req.KernelBrowser.command, { op: "resize", tab_id: "tab-1", generation: 1, width: 1400, height: 900 })
   resize.close()
 })
+
+test("Row 2347: deactivate during an in-flight shrink clears shared resizeCache so enlarging back to the prior size is not dropped", async () => {
+  const { BrowserResize } = await loadBrowserResizeModule()
+  const { clock, runFrames } = makeClock()
+  const calls = []
+  let active = true
+  const shared = { generation: 0 }
+  const client = {
+    send(req) {
+      return new Promise((resolve, reject) => {
+        calls.push({ req, resolve, reject })
+      })
+    },
+  }
+  const resize = new BrowserResize(
+    client,
+    { tab_id: "tab-1", generation: 1 },
+    clock,
+    () => {},
+    () => active,
+    shared,
+  )
+
+  // Step 1: Large window 1200x900 settles and populates shared.last = "1200x900".
+  resize.request({ width: 1200, height: 900 })
+  runFrames()
+  assert.equal(calls.length, 1)
+  calls[0].resolve({ KernelBrowser: { result: { width: 1200, height: 900 } } })
+  await flush()
+
+  // Step 2: Shrink to 640x360 starts in-flight (kernel applies 640x360), then deactivate() fires before reply arrives.
+  resize.request({ width: 640, height: 360 })
+  runFrames()
+  assert.equal(calls.length, 2)
+  active = false
+  resize.deactivate()
+  calls[1].resolve({ KernelBrowser: { result: { width: 640, height: 360 } } })
+  await flush()
+
+  // Step 3: Surface reactivates and enlarges back to 1200x900. Must send resize(1200, 900) rather than trusting stale shared.last.
+  active = true
+  resize.reconcile({ width: 1200, height: 900 })
+  runFrames()
+  assert.equal(calls.length, 3, "enlarging back to 1200x900 after deactivated shrink must send resize(1200, 900)")
+  assert.deepEqual(calls[2].req.KernelBrowser.command, { op: "resize", tab_id: "tab-1", generation: 1, width: 1200, height: 900 })
+  resize.close()
+})

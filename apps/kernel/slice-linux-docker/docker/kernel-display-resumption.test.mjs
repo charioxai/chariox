@@ -214,3 +214,14 @@ test('Row 1449: concurrent suspend() does not extend grace or double-invalidate,
   );
   assert.equal(f2.host.displays.has('new'), false);
 });
+
+test('row 2347: whole-page browser display_resume returns current css_width and css_height so resized frames match binding geometry', async () => {
+  const f = fixture(undefined);
+  f.stream.css_width = 1066;
+  f.stream.css_height = 662;
+  f.stream.device_scale_factor = 2;
+  await f.sessions.suspend('old', 'owner', 7, () => f.binding);
+  const resumed = await f.sessions.resume('old', 'owner', 7, () => f.binding);
+  assert.equal(resumed.css_width, 1066);
+  assert.equal(resumed.css_height, 662);
+});

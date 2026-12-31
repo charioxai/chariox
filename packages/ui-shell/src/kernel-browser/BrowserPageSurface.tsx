@@ -181,8 +181,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     const projectionProtocol=liveResize||fixedViewport?view.client.localDaemonProtocolVersion:Math.min(567,view.client.localDaemonProtocolVersion??0)
     const resizer=liveResize?new BrowserResize(view.client,{tab_id:view.tab.tab_id,generation:view.generation},root.ownerDocument.defaultView!,(ok,error,retrying)=>{
       if(!active)return
-      // Row 487: the page is at the new size now; a video view swaps to its new-size stream at once.
-      if(ok&&paintMode==="video")runtime.current?.resizeApplied?.()
+      // Row 487 / Row 2347: the page is at the new size now; always notify the runtime so an active or attaching video view swaps at once.
+      if(ok)runtime.current?.resizeApplied?.()
       const reason=ok?null:browserFailureReason(error)
       if(!ok)emitBrowserDiagnostic(root,{stage:"resize",reason:reason!,elapsed_ms:0,...(browserFailureDetail(error)?{detail:browserFailureDetail(error)!}:{})})
       // A failed request goes again by itself: the view says nothing until its retries are spent.
@@ -247,12 +247,15 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       const wanted=browserPageWantedSize(b)
       setMirrorFrameSize(resizer?.applied(wanted)??wanted)
     }
+    const paneKey=(b:{readonly width:number;readonly height:number})=>`${Math.round(b.width)}x${Math.round(b.height)}`
+    let lastPlacedMode: BrowserPaintMode | null = null, lastPlacedViewport = "", lastPlacedPane = ""
     const resize=(measured?: { readonly width: number; readonly height: number })=>{
       if(!active||suspendedRef.current)return
       const b=measured??area()
       requestSize(b)
       const g=geometry(b)
-      if(!g){seedMirrorFrameSize(b);return}
+      if(!g){lastPlacedViewport="";lastPlacedPane="";seedMirrorFrameSize(b);return}
+      lastPlacedPane=paneKey(b)
       onViewport?.(g.reported,view)
       setPlaced(previous=>{const next={left:g.left,top:g.top,scale:g.width/g.page.width};return previous&&Math.abs(previous.left-next.left)<.5&&Math.abs(previous.top-next.top)<.5&&Math.abs(previous.scale-next.scale)<.001?previous:next})
       if(supportsBrowserLiveResize(view.client.localDaemonProtocolVersion)){
@@ -274,7 +277,18 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
         thumbs.place({left:g.left,top:g.top,width:g.width,height:g.height})
       }
     }
-    reconcileSize.current=()=>{const b=area();if(active&&b.width>0&&b.height>0)resizer?.reconcile(browserPageWantedSize(b))}
+    reconcileSize.current=()=>{
+      const b=area()
+      if(!active||b.width<=0||b.height<=0)return
+      const wanted=browserPageWantedSize(b)
+      resizer?.reconcile(wanted)
+      // Row 2347: if another tab already resized the shared window to `wanted`, this tab's resizer skipped the RPC;
+      // still notify its runtime if its painted video viewport lags the applied size.
+      const expected=resizer?.applied(wanted)??wanted,live=runtime.current?.viewport
+      if(liveResize&&displayReady?.value!==false&&!resizer?.busy&&live&&(Math.abs(live.width-expected.width)>2||Math.abs(live.height-expected.height)>2))runtime.current?.resizeApplied?.()
+      resize(b)
+    }
+    const stopDisplayReady=displayReady?.subscribe(ready=>{if(ready&&active&&currentRef.current&&!suspendedRef.current&&settledRef.current)reconcileSize.current?.()})
     const releaseInput=bindBrowserCanvasInput(screen,value=>runtime.current?.input(value),view.client.localDaemonProtocolVersion,true)
     const releaseCanvasWheel=bindBrowserCanvasWheel(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null)
     const releaseGestures=bindPageGestures(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null,supportsBrowserChromePopups(view.client.localDaemonProtocolVersion),point=>{if(active)setContextMenu({clientX:point.clientX,clientY:point.clientY,editable:true,selectionText:"",canSelectAll:false})})
@@ -299,7 +313,6 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     })
     // The shown Tab keeps streaming while its mounted view is hidden (another Desk, a minimized window): coming back is instant (BUX-4).
     const watch=watchElement(root,{retain:()=>currentRef.current,suspended:()=>suspendedRef.current});refreshWatch.current=watch.refresh
-    let lastPlacedMode: BrowserPaintMode | null = null, lastPlacedViewport = ""
     const viewportKey = () => { const vp = runtime.current?.viewport; return vp ? `${vp.width}x${vp.height}` : "" }
     const initialMirrorSubscription = view.initialMirrorSubscription
     if (initialMirrorSubscription !== undefined) delete view.initialMirrorSubscription
@@ -312,7 +325,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       onMirror:mirror=>{if(!active)return;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active)activity.current?.(latest.current)};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{runtime.current?.pressed();zoom?.attach();unlockRemoteBrowserAudio();noteActivity()};frame.title="Browser page";lastPlacedViewport="";resize()},
       // A navigation is page activity: the cached view (os-view-cache-page) never copies a page mid-navigation.
       onNavigation:(phase,document)=>{if(active){setContextMenu(null);if(phase==="committed")zoom?.reset();root.dispatchEvent(new Event("chariox:browser-navigated",{bubbles:true}));onNavigation?.(phase,view,document)}},
-      onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";if(!suspendedRef.current&&((value==="mirror"&&!runtime.current?.isParked)||value==="video"))suspendedOriginRef.current=null;setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
+      onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),nowPane=paneKey(area()),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport||nowPane!==lastPlacedPane;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";if(!suspendedRef.current&&((value==="mirror"&&!runtime.current?.isParked)||value==="video"))suspendedOriginRef.current=null;setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
         const next=runtime.current?.hasSelection;if(next!==selected){selected=next;notifyNoteSelectionChanged()}
       }},onError:message=>{if(active){setFailure(message);onError(message,view)}},onTypingLost:message=>{if(active)setLostTyping(message)},
       onInputLost:message=>{if(active)onInputLost?.(message,view)},
@@ -331,7 +344,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     syncFollowRef.current=onFollowVisibility
     if(typeof document!=="undefined")document.addEventListener("visibilitychange",onFollowVisibility)
     startFollow()
-    return ()=>{active=false;suspendedOriginRef.current=null;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();zoom?.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;syncFollowRef.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
+    return ()=>{active=false;stopDisplayReady?.();suspendedOriginRef.current=null;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();zoom?.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;syncFollowRef.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
   },[view.client,view.tab.tab_id,view.generation,view.attachmentRevision,view.deviceScaleFactor,fixedViewport?.width,fixedViewport?.height,displayReady,retention,resizeCache,followEpoch,registerHistoryPreview,onMode,onError,onInputLost,onPainted,onViewport,onNavigation])
   useLayoutEffect(()=>{
     if(suspended&&!suspendedOriginRef.current){
