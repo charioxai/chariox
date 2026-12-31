@@ -46,8 +46,7 @@ export const paneStripStyles = `
 .terminal-os .ov-label { position: absolute; display: flex; align-items: center; gap: var(--density-pad-block); height: calc(var(--px) * 20); overflow: hidden; color: var(--muted); font-weight: 500; white-space: nowrap; pointer-events: none; transition: left ${slideTime} cubic-bezier(.2, 0, 0, 1); }
 .terminal-os .ov-label .provider-icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); flex: none; }
 .terminal-os .ov-label.cur { color: var(--ink); font-weight: 600; }
-.terminal-os .room-footer-panes { display: flex; flex: 0 0 auto; align-items: center; gap: calc(var(--density-pad-block) / 2); min-width: 0; margin-right: auto; }
-.terminal-os .room-footer-panes ~ .room-footer-settings { margin-left: 0; }
+.terminal-os .room-footer-panes { display: flex; flex: 0 0 auto; align-items: center; gap: calc(var(--density-pad-block) / 2); min-width: 0; }
 .terminal-os .room-footer-step { width: var(--density-row-compact); height: var(--density-row-compact); }
 .terminal-os .room-footer-step[data-action="room-panes-previous"] .icon { transform: scaleX(-1); }
 .terminal-os .room-minimap { position: relative; flex: 0 0 var(--prompt-h); width: var(--prompt-h); height: calc(var(--density-gap) * 2); margin-inline: var(--density-gap); border-radius: calc(var(--density-radius) / 2); background: color-mix(in srgb, var(--ink) 5%, transparent); cursor: var(--cursor-pointer); touch-action: none; user-select: none; }

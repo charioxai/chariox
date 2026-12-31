@@ -4,10 +4,13 @@
 // and the Room window footer omits the folder, Room name, and machine name without replacing them.
 import "./test-dom.js"
 import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
 import test from "node:test"
 import { act, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { createDataStore, createStore, noAgentsPanelFilters, type KernelId, type PersonAgentRow, type PersonAgents, type RoomAgent } from "@chariox/terminal-domain"
+import { stylesheet } from "../styles.js"
+import { terminalOsStyles } from "./styles.js"
 import { AgentsPanel } from "./agents-panel/agents-panel.js"
 import { agentsPanelMoreStyles } from "./agents-panel/agents-panel-more-styles.js"
 import { AgentRow } from "./agents-panel/agents-panel-parts.js"
@@ -15,6 +18,7 @@ import { agentsPanelStyles } from "./agents-panel/agents-panel-styles.js"
 import { CarryProvider } from "./carry-state.js"
 import { DataProvider } from "./data/data-context.js"
 import { paneStripStyles } from "./pane-strip-styles.js"
+import { prototypeStyles } from "./prototype-styles.js"
 import { PasskeyContext } from "./passkey-context.js"
 import { RoomAgentRows } from "./room-agent-rows.js"
 import { RoomWindow } from "./room-window.js"
@@ -281,4 +285,94 @@ test("row 3290: one click to expand the Agents panel from an open Room shows the
   assert.deepEqual(projectCells.map(cell => cell.textContent), ["ProjectAlpha", "ProjectAlpha"])
   assert.deepEqual(projectCells.map(cell => cell.getAttribute("data-tooltip")), ["ProjectAlpha", "ProjectAlpha"])
   assert.match(agentsPanelMoreStyles, /\.terminal-os \.agents-cell-where > \.agents-where-project\s*\{\s*color:\s*var\(--ink\);/, "folder in Where column overrides .agents-cell-where small with var(--ink)")
+})
+
+test("row 3290: without the three left context texts, the pane strip and count stay at the exact same distance from the right edge as main (1440 & 390, 1/4/8 panes)", async t => {
+  assert.doesNotMatch(
+    paneStripStyles,
+    /\.room-footer-panes\s*\{[^}]*margin-right:\s*auto/,
+    "pane strip must not push itself to the far left with margin-right: auto",
+  )
+  assert.match(
+    prototypeStyles,
+    /\.terminal-os \.room-window-footer:not\(\[data-sub-agents-footer\]\):not\(\[data-assistants-footer\]\)\s*\{\s*justify-content:\s*flex-end;\s*\}/,
+    "Room footer right-aligns remaining controls without shifting sub-agents or assistants footers",
+  )
+  assert.match(
+    prototypeStyles,
+    /\.terminal-os \.room-window-footer:not\(\[data-sub-agents-footer\]\):not\(\[data-assistants-footer\]\) \.room-footer-settings\s*\{\s*margin-left:\s*0;\s*\}/,
+    "Room settings button stays grouped with the right-hand controls",
+  )
+
+  const chromePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium"]
+    .find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)))
+  if (!chromePath) {
+    if (process.env.REQUIRE_BROWSER_TESTS === "1" || process.env.CI === "true") {
+      assert.fail("Chrome/Chromium binary is required when REQUIRE_BROWSER_TESTS=1 or CI=true")
+    }
+    return
+  }
+
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+  t.after(async () => { await browser.close() })
+
+  const allCss = `${stylesheet}\n${terminalOsStyles}`
+  const footerHtml = (withContext: boolean, paneCount: number) => {
+    const context = withContext
+      ? `<div class="room-footer-context"><span class="room-footer-field" data-room-project><span class="room-footer-value">ProjectAlpha</span></span><span class="room-footer-field" data-room-name><span class="room-footer-value">Release Room</span></span><span class="room-footer-field" data-room-kernel="k1"><span class="room-footer-value">StudioBox</span></span></div>`
+      : ""
+    const cols = Array.from({ length: paneCount }, (_, idx) => `<span class="mm-col" style="left:${(idx * 100 / paneCount).toFixed(1)}%;width:${(92 / paneCount).toFixed(1)}%"><span class="mm-pane${idx === 0 ? " focus" : ""}"></span></span>`).join("")
+    const strip = paneCount > 1
+      ? `<button type="button" class="pane-action room-footer-step" data-action="room-panes-previous" aria-label="Move one column left">&lt;</button><div class="room-minimap" role="slider" aria-label="Pane view">${cols}</div><button type="button" class="pane-action room-footer-step" data-action="room-panes-next" aria-label="Move one column right">&gt;</button>`
+      : ""
+    const overviewBtn = paneCount > 1
+      ? `<button type="button" class="pane-action room-footer-overview" data-action="room-panes-overview" aria-label="Overview">O</button>`
+      : ""
+    return `<footer class="app-kernel-footer room-window-footer" data-room-footer-view="agents" data-test-footer="${withContext ? "main" : "ours"}">${context}<div class="room-footer-panes" role="group" aria-label="Pane view">${strip}</div><div class="room-agent-summary" role="group"><span class="room-agent-summary-items"><span class="room-agent-summary-item"><span class="room-agent-summary-dot idle"></span><strong>${paneCount}</strong><span class="room-agent-summary-label">idle</span></span></span></div>${overviewBtn}<button type="button" class="pane-action room-footer-fullscreen" data-action="room-panes-fullscreen" aria-label="Full screen">F</button><button type="button" class="pane-action room-footer-settings" data-action="room-settings" aria-label="Room settings">S</button></footer>`
+  }
+
+  // Baseline main CSS override ONLY on the [data-test-footer="main"] element so both render at identical width side-by-side.
+  const mainBaselineCss = `
+    .terminal-os .room-window-footer[data-test-footer="main"] { justify-content: flex-start; }
+    .terminal-os .room-window-footer[data-test-footer="main"] .room-footer-panes { margin-right: 0; }
+    .terminal-os .room-window-footer[data-test-footer="main"] .room-footer-settings { margin-left: auto; }
+  `
+
+  for (const width of [1440, 390] as const) {
+    const page = await browser.newPage({ viewport: { width, height: 400 } })
+    for (const paneCount of [1, 4, 8] as const) {
+      await page.setContent(`<!doctype html><html data-theme="light"><head><meta charset="utf-8"><style>${allCss}\n${mainBaselineCss}</style></head><body style="margin:0"><div class="terminal-os" data-look="original" data-density="comfortable" style="width:${width}px">${footerHtml(true, paneCount)}${footerHtml(false, paneCount)}</div></body></html>`)
+      const measured = await page.evaluate(() => {
+        const selectors = [".room-footer-panes", ".room-agent-summary", '[data-action="room-panes-overview"]', ".room-footer-fullscreen", ".room-footer-settings"]
+        const measure = (footerSel: string) => {
+          const footer = document.querySelector<HTMLElement>(footerSel)!
+          const fr = footer.getBoundingClientRect()
+          const out: Record<string, { visible: boolean; distRight: number; distLeft: number; width: number }> = {}
+          for (const sel of selectors) {
+            const el = footer.querySelector<HTMLElement>(sel)
+            if (!el) continue
+            const r = el.getBoundingClientRect()
+            const style = getComputedStyle(el)
+            const visible = style.display !== "none" && r.width > 0 && r.height > 0
+            out[sel] = { visible, distRight: fr.right - r.right, distLeft: fr.right - r.left, width: r.width }
+          }
+          return out
+        }
+        return { main: measure('[data-test-footer="main"]'), ours: measure('[data-test-footer="ours"]') }
+      })
+      for (const [sel, mainPos] of Object.entries(measured.main)) {
+        const oursPos = measured.ours[sel]
+        assert.ok(oursPos, `width=${width} panes=${paneCount}: ${sel} exists in ours`)
+        assert.equal(oursPos.visible, mainPos.visible, `width=${width} panes=${paneCount}: ${sel} visibility matches main`)
+        if (mainPos.visible) {
+          assert.ok(
+            Math.abs(oursPos.distRight - mainPos.distRight) <= 0.5 && Math.abs(oursPos.distLeft - mainPos.distLeft) <= 0.5,
+            `width=${width} panes=${paneCount}: ${sel} right-edge distance differs from main (main: right=${mainPos.distRight.toFixed(1)} left=${mainPos.distLeft.toFixed(1)}, ours: right=${oursPos.distRight.toFixed(1)} left=${oursPos.distLeft.toFixed(1)})`,
+          )
+        }
+      }
+    }
+    await page.close()
+  }
 })
