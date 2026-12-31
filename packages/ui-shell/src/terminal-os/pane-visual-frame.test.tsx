@@ -95,6 +95,61 @@ test("row 2761: loaded HtmlVisualFrame re-reads once on return and updates only 
   assert.match(askPostedHtml(updatedIframe), /Version 2/, "rewritten HTML must be delivered on return")
 })
 
+test("row 2761: failed return refresh on loaded HtmlVisualFrame keeps shown page intact and retries after 15s until it succeeds", async t => {
+  const { doc, root, setVisibility } = setupDom(t)
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  let reads = 0
+  let html = "<h1>Version 1</h1>"
+  let failNext = false
+  const readVisual = async (path: string) => {
+    reads += 1
+    if (failNext) {
+      failNext = false
+      throw new Error("dead connection after sleep")
+    }
+    return { path, html }
+  }
+  const askPostedHtml = (iframe: HTMLIFrameElement): string => {
+    let delivered = ""
+    const target = { postMessage: (msg: { chariox?: string; html?: string }) => { if (msg?.chariox === "visual-page") delivered = msg.html ?? "" } }
+    Object.defineProperty(iframe, "contentWindow", { configurable: true, value: target })
+    window.dispatchEvent(new window.MessageEvent("message", { source: target as unknown as Window, data: { chariox: "visual-ready" } }))
+    return delivered
+  }
+
+  await act(async () => root.render(
+    <PaneMentionContext.Provider value={{ agents: [], go: () => {}, readVisual }}>
+      <HtmlVisualFrame path="retry-return.html" caption="Retry on return" />
+    </PaneMentionContext.Provider>,
+  ))
+  await act(async () => { await flushMicrotasks() })
+  assert.equal(reads, 1)
+  const initialIframe = doc.querySelector("iframe")
+  assert.ok(initialIframe)
+  assert.match(askPostedHtml(initialIframe), /Version 1/)
+
+  // Hide, rewrite, return with first read failing -> shown page stays untouched in between.
+  html = "<h1>Version 2</h1>"
+  failNext = true
+  await act(async () => {
+    setVisibility("hidden")
+    setVisibility("visible")
+    await flushMicrotasks()
+  })
+  assert.equal(reads, 2, "return triggers immediate refresh read")
+  assert.equal(doc.querySelector("iframe"), initialIframe, "failed return refresh keeps shown page untouched")
+
+  // After 15s visualPollMs retry succeeds -> new text appears and polling stops again.
+  await act(async () => { t.mock.timers.tick(visualPollMs); await flushMicrotasks() })
+  assert.equal(reads, 3, "failed return refresh retries after 15s")
+  const updatedIframe = doc.querySelector("iframe")
+  assert.ok(updatedIframe && updatedIframe !== initialIframe)
+  assert.match(askPostedHtml(updatedIframe), /Version 2/)
+
+  await act(async () => { t.mock.timers.tick(visualPollMs * 3); await flushMicrotasks() })
+  assert.equal(reads, 3, "first success ends return-refresh retries")
+})
+
 test("row 2761: unavailable HtmlVisualFrame pauses 15s polling while document is hidden and recovers once on visibility return", async t => {
   const { doc, root, setVisibility } = setupDom(t)
   t.mock.timers.enable({ apis: ["setTimeout"] })

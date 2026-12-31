@@ -87,8 +87,11 @@ export const HtmlVisualFrame = memo(function HtmlVisualFrame({ path, caption, wi
           setPage({ failed: "too large" })
           return
         }
-        // A refresh read on return for an already-loaded page leaves the shown page intact on transient failure.
-        if (loaded) return
+        // A refresh read on return for an already-loaded page leaves the shown page intact and retries every 15s until it succeeds.
+        if (loaded) {
+          if (!isPaused()) retry = setTimeout(() => attempt(nextTries), visualPollMs)
+          return
+        }
         nextTries = tries + 1
         // A page the agent is still writing is read again before it counts as unavailable; after that the card says so, and the
         // page is still read on a slow poll while the pane is visible and unblanked, and once when the person comes back.
