@@ -1150,7 +1150,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
+    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); tinyImgObserver?.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -1733,7 +1733,51 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // For an attribute read that needs no image: choosing a candidate can be costly.
     const NO_IMAGE_CHOICE = Object.freeze({ url: '', density: 1, intrinsic: null, dims: null, source: null });
-    const imageKey = (node, choice) => choice.url ? resource(choice.url, node.baseURI, 'image') : null;
+    // Row 3090 Limit (c): skip 0 or 1 px tracking <img> elements strictly by actual layout size (never URL/name),
+    // and watch skipped images with ResizeObserver so a lazy <img> that starts at 1 px and grows is never lost.
+    const tinyImgs = new WeakSet();
+    const tinyImgObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(entries => {
+      let grew = false;
+      for (const entry of entries) {
+        const el = entry.target;
+        if (!el || !tinyImgs.has(el)) continue;
+        const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : entry.contentRect;
+        const w = rect?.width ?? entry.contentRect?.width ?? 0;
+        const h = rect?.height ?? entry.contentRect?.height ?? 0;
+        if (w > 1 || h > 1) {
+          tinyImgs.delete(el);
+          tinyImgObserver.unobserve(el);
+          if (!dirty.attrs.has(el)) dirty.attrs.set(el, new Set());
+          dirty.attrs.get(el).add('src');
+          grew = true;
+        }
+      }
+      if (grew) wake();
+    }) : null;
+    const isTinyLayoutImg = node => {
+      if (node?.namespaceURI !== HTML || node.localName !== 'img') return false;
+      if (typeof node.getBoundingClientRect !== 'function') return false;
+      const wAttr = node.getAttribute('width')?.trim(), hAttr = node.getAttribute('height')?.trim();
+      const explicitZeroOrOneAttr = wAttr === '0' || hAttr === '0' || (wAttr === '1' && hAttr === '1');
+      const styleText = node.getAttribute('style') ?? '';
+      const explicitZeroOrOneInline = /\b(?:width|height)\s*:\s*(?:0+(?:\.0+)?(?:[a-z%]+)?|1(?:\.0+)?px)\b/i.test(styleText);
+      const loadedTinyNatural = node.complete === true && node.naturalWidth > 0 && node.naturalWidth <= 1 && node.naturalHeight > 0 && node.naturalHeight <= 1;
+      if (!(explicitZeroOrOneAttr || explicitZeroOrOneInline || loadedTinyNatural || tinyImgs.has(node))) return false;
+      const r = node.getBoundingClientRect();
+      if (!(r && r.width <= 1 && r.height <= 1)) {
+        if (tinyImgs.has(node)) { tinyImgs.delete(node); tinyImgObserver?.unobserve(node); }
+        return false;
+      }
+      const view = node.ownerDocument?.defaultView ?? window;
+      const cs = typeof view?.getComputedStyle === 'function' ? view.getComputedStyle(node) : null;
+      const explicitZeroOrOneCss = Boolean(cs && (cs.width === '0px' || cs.height === '0px' || (cs.width === '1px' && cs.height === '1px')));
+      const positiveTinyBox = r.width > 0 && r.height > 0;
+      const visibleTinyNatural = loadedTinyNatural && cs?.display !== 'none';
+      if (!(positiveTinyBox || explicitZeroOrOneAttr || explicitZeroOrOneCss || visibleTinyNatural)) return false;
+      if (!tinyImgs.has(node)) { tinyImgs.add(node); try { tinyImgObserver?.observe(node); } catch {} }
+      return true;
+    };
+    const imageKey = (node, choice) => choice.url && !isTinyLayoutImg(node) ? resource(choice.url, node.baseURI, 'image') : null;
     // `sizes="auto"` (WordPress writes it on every lazy image) is a layout rule too: Chrome sizes such an image without its picture
     // (contain: size), and pages style it by the attribute. The start those selectors read travels as inert `chariox-sizes`.
     const autoSizes = node => /^auto(?:,|$)/i.exec(node.getAttribute('sizes') ?? '')?.[0] ?? null;
@@ -2423,6 +2467,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         rankLater();
         return entryInBand(later.at(-1));
       };
+      const hasInViewport = () => {
+        if (stack.length > 0 && stack[0].node?.nodeType === 1 && viewportRank(stack[0].node, stack[0].id)[0] === 0) return true;
+        if (!later.length) return false;
+        rankLater();
+        return later.at(-1)?.rank?.[0] === 0;
+      };
       const reprioritize = () => {
         if (!deferral?.walked || !stack.length || !later.length || stack[0].node?.nodeType !== 1) return;
         flushThen();
@@ -2438,6 +2488,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         [Symbol.iterator]() { return iterator; },
         reprioritize,
         hasInBand,
+        hasInViewport,
         hasInStack,
         promoteNode,
         invalidateRank,
@@ -3317,7 +3368,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           else dirty.cssom.add(node);
           continue;
         }
-        const image = node.namespaceURI === HTML && node.localName === 'img' && (names.has('src') || names.has('srcset') || names.has('sizes') || names.has('width') || names.has('height'));
+        const image = node.namespaceURI === HTML && node.localName === 'img' && (names.has('src') || names.has('srcset') || names.has('sizes') || names.has('width') || names.has('height') || (!resOf.has(id) && (names.has('style') || names.has('class'))));
         const imgChoice = image ? imageChoice(node) : NO_IMAGE_CHOICE;
         if (image) imageOp(node, id, ops, imageKey(node, imgChoice));
         if (kind === 'tile' && node.localName === 'video' && names.has('poster')) imageOp(node, id, ops, posterKey(node));
@@ -3464,7 +3515,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (activeEl && !mirrored(activeEl) && continuation.promoteNode?.(activeEl)) return true;
         return continuation.hasInBand?.() ?? true;
       };
-      if (!holdBulk && continuationReady() && (yielded || !urgent && !ops.length)) {
+      const inViewport = Boolean(!holdBulk && continuation?.hasInViewport?.());
+      if (inViewport) continuation.reprioritize?.();
+      if (!holdBulk && continuationReady() && (inViewport || yielded || !urgent && !ops.length)) {
         yielded = false;
         for (const root of [document, ...roots.values()]) collectClocks(root);
         ops.push(...continuationOps(chunk(4096, flushRequested ? 1024 : 512)));
@@ -4657,6 +4710,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!request.node_id) {
         window.scrollTo(at(request.x, request.y));
         pos = (cachedScroll = [scrollX, scrollY]);
+        noteRootScroll();
+        viewportScrollGen++;
+        continuation?.invalidateRank?.();
+        continuation?.reprioritize?.();
+        if (continuation?.hasInBand?.()) wake();
         const se = document.scrollingElement || document.documentElement;
         const maxX = se ? Math.max(0, se.scrollWidth - window.innerWidth) : 0;
         const maxY = se ? Math.max(0, se.scrollHeight - window.innerHeight) : 0;
@@ -4668,8 +4726,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       else {
         const node = copyOf(request.copy ?? copyNumber)?.nodes.get(request.node_id);
         // A document id scrolls that document's window (same-origin frames too).
-        if (node?.nodeType === 9 && node.defaultView) { node.defaultView.scrollTo(at(request.x, request.y)); pos = [node.defaultView.scrollX, node.defaultView.scrollY]; if (node === document) cachedScroll = pos; }
-        else { const element = live(request.node_id, request.copy), id = mirrored(element); if (element.nodeType !== 1) throw new Error('mirror2 element required'); element.scrollTo(at(request.x, request.y)); pos = [element.scrollLeft, element.scrollTop]; if (!id || !pos[0] && !pos[1]) scrolledIds.delete(id); else scrolledIds.add(id); }
+        if (node?.nodeType === 9 && node.defaultView) { node.defaultView.scrollTo(at(request.x, request.y)); pos = [node.defaultView.scrollX, node.defaultView.scrollY]; if (node === document) { cachedScroll = pos; noteRootScroll(); viewportScrollGen++; } }
+        else { const element = live(request.node_id, request.copy), id = mirrored(element); if (element.nodeType !== 1) throw new Error('mirror2 element required'); element.scrollTo(at(request.x, request.y)); pos = [element.scrollLeft, element.scrollTop]; if (!id || !pos[0] && !pos[1]) scrolledIds.delete(id); else scrolledIds.add(id); viewportScrollGen++; }
+        continuation?.invalidateRank?.();
+        continuation?.reprioritize?.();
+        if (continuation?.hasInBand?.()) wake();
       }
       if (!Array.isArray(request.watch) || !request.watch.length) return clamped ? { pos, clamped } : pos;
       const regions = [];

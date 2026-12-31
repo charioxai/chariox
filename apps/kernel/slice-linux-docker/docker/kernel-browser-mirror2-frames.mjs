@@ -62,9 +62,9 @@ const rectVisibleArea = (rect, viewport) => {
   return w * h;
 };
 // Prioritize visible frames first, then frames ahead in the scroll direction (attached before entering view),
-// then nearby frames behind, then far off-screen frames, and hidden/0x0 frames last.
+// then nearby frames behind, then far off-screen frames, and hidden/0x0/1x1 tracker frames last.
 function framePriority(rect, viewport, scrollDirY = 0, scrollDirX = 0) {
-  if (!Array.isArray(rect) || rect.length !== 4 || !(rect[2] > 0 && rect[3] > 0)) {
+  if (!Array.isArray(rect) || rect.length !== 4 || !(rect[2] > 0 && rect[3] > 0) || (rect[2] <= 1 && rect[3] <= 1)) {
     return { tier: 3, visible: 0, distance: Infinity, rawDistance: Infinity };
   }
   if (!viewport || !(viewport.width > 0 && viewport.height > 0)) {
@@ -133,14 +133,13 @@ export class MirrorFrames {
       else if (tabTargetId && ownerTarget && ownerTarget !== tabTargetId) continue;
       else otherOopif.push(entry);
     }
-    const candidates = [...inProcess, ...sameTabOopif, ...otherOopif];
+    const candidates = [...inProcess, ...sameTabOopif, ...otherOopif].slice(0, 256);
     const owners = new Map();
-    for (const frame of candidates.slice(0, 256)) {
-      if (owners.size >= 64) break;
+    const resolveOne = async (frame) => {
       try {
         const { backendNodeId } = await world.connection.send('DOM.getFrameOwner', { frameId: frame.id }, world.sessionId);
         const { object } = await world.connection.send('DOM.resolveNode', { backendNodeId, executionContextId: world.contextId }, world.sessionId);
-        if (!object?.objectId) continue;
+        if (!object?.objectId) return null;
         let reply;
         try {
           reply = await world.connection.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(){return ${world.ref}.idOfNode.call(this)}`, returnByValue: true }, world.sessionId, { timeoutMs: world.patience?.() });
@@ -148,8 +147,17 @@ export class MirrorFrames {
           await world.connection.send('Runtime.releaseObject', { objectId: object.objectId }, world.sessionId).catch(() => {});
         }
         const id = reply.result?.value;
-        if (typeof id === 'string' && /^n[1-9][0-9]*$/.test(id)) owners.set(id, frame); else this.failed('owner_id', id);
+        if (typeof id === 'string' && /^n[1-9][0-9]*$/.test(id)) return [id, frame];
+        this.failed('owner_id', id);
       } catch (error) { if (!frame.oopif) this.failed('owner', error); }
+      return null;
+    };
+    for (let at = 0; at < candidates.length && owners.size < 64; at += 8) {
+      const resolved = await Promise.all(candidates.slice(at, at + 8).map(resolveOne));
+      for (const hit of resolved) {
+        if (!hit || owners.size >= 64) continue;
+        owners.set(hit[0], hit[1]);
+      }
     }
     return owners;
   }
@@ -341,12 +349,14 @@ export class MirrorFrames {
     }
     return out;
   }
-  // Rebalance top-level cross-origin frames across scroll: evict far-off-screen observers and mount
-  // visible or scroll-direction look-ahead frames BEFORE they enter the viewport.
-  async rebalance(stream, policy, tab, holdBulk = false) {
-    const out = { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
+  // Rebalance top-level cross-origin frames across scroll and follow-up credits: evict far-off-screen observers
+  // and mount visible or look-ahead frames first (hidden/0x0/1x1 trackers stay deferred unless they grow visible).
+  async rebalance(stream, policy, tab, holdBulk = false, options = null) {
+    const out = { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false, morePending: false, deferredOffscreen: false, mountedOwners: new Set() };
     if (!stream.deferredFrames?.size) return out;
-    for (const [owner, meta] of [...stream.deferredFrames]) {
+    const maxAttach = Number.isInteger(options?.maxAttach) && options.maxAttach > 0 ? options.maxAttach : Infinity;
+    const visibleOnly = options?.visibleOnly === true;
+    for (const [owner, meta] of [...stream.deferredFrames.entries()]) {
       if (stream.frames.has(owner) || (!meta?.pendingPublish && stream.regionRecords && !stream.regionRecords.has(owner))) {
         stream.deferredFrames.delete(owner);
       }
@@ -361,9 +371,12 @@ export class MirrorFrames {
     const viewport = this.mirror?.host?.pageSize?.(tab?.tab_id ?? stream.tab_id) ?? null;
     const scrollDirY = stream.scrollDirY ?? 0, scrollDirX = stream.scrollDirX ?? 0;
     const freeSlots = Math.max(0, MAX_FRAMES - stream.frames.size);
-    const wanting = deferredIds
-      .map(owner => ({ owner, meta: stream.deferredFrames.get(owner), score: framePriority(rects[owner], viewport, scrollDirY, scrollDirX) }))
-      .filter(item => item.score.tier <= 1 || (freeSlots > 0 && item.score.tier <= 2))
+    const scored = deferredIds.map(owner => ({ owner, meta: stream.deferredFrames.get(owner), score: framePriority(rects[owner], viewport, scrollDirY, scrollDirX) }));
+    if (visibleOnly && freeSlots > 0 && scored.some(item => item.score.tier === 2)) {
+      out.deferredOffscreen = true;
+    }
+    const wanting = scored
+      .filter(item => item.score.tier <= 1 || (!visibleOnly && freeSlots > 0 && item.score.tier <= 2))
       .sort((a, b) => comparePriority(a.score, b.score));
     if (!wanting.length) return out;
     const victims = topAttached
@@ -385,8 +398,14 @@ export class MirrorFrames {
     }
     if (!plan.length) return out;
     const owners = await this.owners(parent);
-    for (const { item, victim } of plan) {
+    let mountedCount = 0;
+    for (let i = 0; i < plan.length; i++) {
       if ((stream.frameSlot ?? 0) >= 999) break;
+      if (mountedCount >= maxAttach) {
+        out.morePending = true;
+        break;
+      }
+      const { item, victim } = plan[i];
       const frame = owners.get(item.owner);
       if (!frame) { stream.deferredFrames.delete(item.owner); continue; }
       if (stream.frames.size >= MAX_FRAMES) {
@@ -395,6 +414,8 @@ export class MirrorFrames {
       }
       try {
         const mounted = await this.mount(parent, 0, stream, item.owner, frame, policy, tab, item.meta?.depth ?? 1, holdBulk);
+        mountedCount++;
+        out.mountedOwners.add(item.owner);
         out.ops.push({ op: 'children', id: item.owner, children: [mounted.records[0].id], nodes: mounted.records }, ...mounted.ops);
         if (mounted.sheetOps?.length) out.sheetOps.push(...mounted.sheetOps);
         out.resources.push(...mounted.resources);
@@ -438,11 +459,22 @@ export class MirrorFrames {
   // The world an entry's owner element lives in.
   hostWorld(stream, entry) { return entry.hostSlot ? stream.frameSlots.get(entry.hostSlot)?.child : this.mirror.parentWorld?.(stream); }
   // Deltas of attached children; a navigated child is re-snapshotted under its owner.
-  async drain(stream, policy, tab, holdBulk = false) {
+  // Drains level-by-level in parallel so a navigated parent forgets nested children before deeper depths run.
+  async drain(stream, policy, tab, holdBulk = false, options = null) {
     const out = { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
-    // Each child attached when the credit began, once: a re-mounted child re-enters the map and is drained next credit.
-    for (const [owner, entry] of [...stream.frames]) {
-      if (stream.frames.get(owner) !== entry) continue; // forgotten with the child that hosted it
+    const skipOwners = options?.skipOwners ?? null;
+    const snapshotEntries = [...stream.frames.entries()].filter(([owner]) => !skipOwners?.has(owner));
+    if (!snapshotEntries.length) return out;
+    const byDepth = new Map();
+    for (const pair of snapshotEntries) {
+      const d = pair[1].depth ?? 1;
+      if (!byDepth.has(d)) byDepth.set(d, []);
+      byDepth.get(d).push(pair);
+    }
+    const orderedResults = new Map();
+    const drainOne = async (owner, entry) => {
+      if (stream.frames.get(owner) !== entry) return null; // forgotten with the child that hosted it
+      const part = { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
       try {
         const loaderId = await this.loaderId(entry.child);
         if (loaderId !== entry.loaderId) throw new Error('navigated');
@@ -454,7 +486,7 @@ export class MirrorFrames {
         // Row 486: a child frame's media playing joins the page's header (a player in a cross-origin frame plays for its Tab).
         entry.playing = raw.media_playing === true; delete raw.media_playing;
         if (Number.isInteger(raw.opaque_count)) {
-          if (raw.opaque_count > (entry.opaqueCount ?? 0)) out.opaqueGrew = true;
+          if (raw.opaque_count > (entry.opaqueCount ?? 0)) part.opaqueGrew = true;
           entry.opaqueCount = raw.opaque_count;
         }
         delete raw.opaque_count;
@@ -465,7 +497,7 @@ export class MirrorFrames {
           const added = { records: op.nodes, ops: [], sheetOps: [], resources: [] };
           await this.nest(stream, entry, added, op.nodes, policy, tab, holdBulk);
           ops.push({ ...op, nodes: added.records }, ...added.ops);
-          if (added.sheetOps.length) out.sheetOps.push(...added.sheetOps);
+          if (added.sheetOps.length) part.sheetOps.push(...added.sheetOps);
           resources.push(...added.resources);
         }
         if (raw.sheets?.length) {
@@ -482,24 +514,39 @@ export class MirrorFrames {
           entry.pendingSheets.splice(0, pending.length);
         }
         // Morphed child nodes (a new page node under a viewer id) are changed input targets too.
-        out.ops.push(...ops); out.sheetOps.push(...resolvedSheets); out.changed.push(...delta.changed); out.resources.push(...resources);
+        part.ops.push(...ops); part.sheetOps.push(...resolvedSheets); part.changed.push(...delta.changed); part.resources.push(...resources);
         entry.focus = { focused: delta.focused, focus_visible: delta.focus_visible === true, selection: delta.selection };
         // The child's window position is its header, not an op: forward its changes.
-        if (JSON.stringify(delta.scroll) !== entry.scroll) { entry.scroll = JSON.stringify(delta.scroll); out.ops.push({ op: 'scroll', id: entry.documentId, scroll: delta.scroll }); }
-        if ((delta.fragment ?? null) !== entry.fragment) { entry.fragment = delta.fragment ?? null; out.ops.push({ op: 'fragment', id: entry.documentId, fragment: entry.fragment }); }
+        if (JSON.stringify(delta.scroll) !== entry.scroll) { entry.scroll = JSON.stringify(delta.scroll); part.ops.push({ op: 'scroll', id: entry.documentId, scroll: delta.scroll }); }
+        if ((delta.fragment ?? null) !== entry.fragment) { entry.fragment = delta.fragment ?? null; part.ops.push({ op: 'fragment', id: entry.documentId, fragment: entry.fragment }); }
       } catch (error) {
         if (error?.mirrorReason === 'css_incomplete') throw error; // the page falls back to video
         // New child document (or lost world): fresh snapshot replaces the owner's child.
         this.forget(stream, entry);
         try {
-          const host = this.hostWorld(stream, entry); if (!host) continue;
-          const frame = (await this.owners(host)).get(entry.hostSlot ? localId(owner) : owner); if (!frame) continue;
+          const host = this.hostWorld(stream, entry); if (!host) return part;
+          const frame = (await this.owners(host)).get(entry.hostSlot ? localId(owner) : owner); if (!frame) return part;
           const mounted = await this.mount(host, entry.hostSlot, stream, owner, frame, policy, tab, entry.depth, holdBulk);
-          out.ops.push({ op: 'children', id: owner, children: [mounted.records[0].id], nodes: mounted.records }, ...mounted.ops);
-          if (mounted.sheetOps?.length) out.sheetOps.push(...mounted.sheetOps);
-          out.resources.push(...mounted.resources);
+          part.ops.push({ op: 'children', id: owner, children: [mounted.records[0].id], nodes: mounted.records }, ...mounted.ops);
+          if (mounted.sheetOps?.length) part.sheetOps.push(...mounted.sheetOps);
+          part.resources.push(...mounted.resources);
         } catch (error) { if (error?.mirrorReason === 'css_incomplete') throw error; }
       }
+      return part;
+    };
+    for (const depth of [...byDepth.keys()].sort((a, b) => a - b)) {
+      const level = byDepth.get(depth);
+      const parts = await Promise.all(level.map(([owner, entry]) => drainOne(owner, entry)));
+      for (let i = 0; i < level.length; i++) orderedResults.set(level[i][0], parts[i]);
+    }
+    for (const [owner] of snapshotEntries) {
+      const part = orderedResults.get(owner);
+      if (!part) continue;
+      out.ops.push(...part.ops);
+      out.sheetOps.push(...part.sheetOps);
+      out.resources.push(...part.resources);
+      out.changed.push(...part.changed);
+      if (part.opaqueGrew) out.opaqueGrew = true;
     }
     return out;
   }
@@ -568,14 +615,17 @@ export class MirrorFrames {
     return [up[0] + sx * own[0], up[1] + sy * own[1], sx * (own[2] ?? 1), sy * (own[3] ?? 1)];
   }
   // Viewport boxes of child opaque regions, in top-level coordinates, clipped to the visible top-level page so off-screen frames cost no bytes or CDP calls.
+  // Queries sibling frames concurrently per depth level while preserving exact z-order and host clip propagation.
   async opaqueBoxes(stream, parent, viewport = this.mirror?.host?.pageSize?.(stream.tab_id) ?? null) {
     const out = [];
     if (!stream.frames?.size) return out;
     const vp = viewport && viewport.width > 0 && viewport.height > 0 ? [0, 0, viewport.width, viewport.height] : null;
-    const topOwners = [...stream.frames.values()].filter(e => !e.hostSlot).map(e => e.owner);
+    const entries = [...stream.frames.entries()];
+    const topOwners = entries.filter(([, e]) => !e.hostSlot).map(([owner]) => owner);
     const topRects = vp && topOwners.length ? await this.measureRects(parent, topOwners) : null;
     const topClip = new Map();
-    for (const [owner, entry] of stream.frames) {
+    const byDepth = new Map();
+    for (const [owner, entry] of entries) {
       if (!entry.hostSlot) {
         if (topRects && Object.hasOwn(topRects, owner)) {
           const rect = topRects[owner];
@@ -584,27 +634,49 @@ export class MirrorFrames {
         } else if (vp) {
           topClip.set(entry.slot, vp);
         }
-      } else {
-        const hostClip = topClip.get(entry.hostSlot);
-        if (topRects && !hostClip) continue;
-        if (hostClip) topClip.set(entry.slot, hostClip);
       }
-      try {
-        const origin = await this.origin(stream, entry, parent);
-        const boxes = await this.mirror.evaluate(entry.child, `${entry.child.ref}.opaqueBoxes()`);
-        const place = box => [origin[0] + (origin[2] ?? 1) * box[0], origin[1] + (origin[3] ?? 1) * box[1], (origin[2] ?? 1) * box[2], (origin[3] ?? 1) * box[3]];
-        const clip = topClip.get(entry.slot) ?? vp;
-        for (const { id, box, ink, distorted, tag, foreign, posterOnly } of boxes) {
-          if (foreign && stream.frames.has(rebaseId(id, entry.slot))) continue;
-          const placedBox = place(box);
-          const placedInk = ink ? place(ink) : null;
-          if (clip) {
-            const [, , vw, vh] = intersectRect(placedInk ?? placedBox, clip);
-            if (!(vw > 0 && vh > 0)) continue;
-          }
-          out.push({ id: rebaseId(id, entry.slot), box: placedBox, ...(placedInk ? { ink: placedInk } : {}), ...(foreign ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(distorted ? { distorted, tag } : {}) });
+      const d = entry.depth ?? (entry.hostSlot ? 2 : 1);
+      if (!byDepth.has(d)) byDepth.set(d, []);
+      byDepth.get(d).push([owner, entry]);
+    }
+    const perSlot = new Map();
+    for (const depth of [...byDepth.keys()].sort((a, b) => a - b)) {
+      const level = byDepth.get(depth);
+      const runnable = [];
+      for (const [owner, entry] of level) {
+        if (entry.hostSlot) {
+          const hostClip = topClip.get(entry.hostSlot);
+          if (topRects && !hostClip) continue;
+          if (hostClip) topClip.set(entry.slot, hostClip);
         }
-      } catch {}
+        runnable.push([owner, entry]);
+      }
+      await Promise.all(runnable.map(async ([, entry]) => {
+        try {
+          const [origin, boxes] = await Promise.all([
+            this.origin(stream, entry, parent),
+            this.mirror.evaluate(entry.child, `${entry.child.ref}.opaqueBoxes()`),
+          ]);
+          const place = box => [origin[0] + (origin[2] ?? 1) * box[0], origin[1] + (origin[3] ?? 1) * box[1], (origin[2] ?? 1) * box[2], (origin[3] ?? 1) * box[3]];
+          const clip = topClip.get(entry.slot) ?? vp;
+          const items = [];
+          for (const { id, box, ink, distorted, tag, foreign, posterOnly } of boxes) {
+            if (foreign && stream.frames.has(rebaseId(id, entry.slot))) continue;
+            const placedBox = place(box);
+            const placedInk = ink ? place(ink) : null;
+            if (clip) {
+              const [, , vw, vh] = intersectRect(placedInk ?? placedBox, clip);
+              if (!(vw > 0 && vh > 0)) continue;
+            }
+            items.push({ id: rebaseId(id, entry.slot), box: placedBox, ...(placedInk ? { ink: placedInk } : {}), ...(foreign ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(distorted ? { distorted, tag } : {}) });
+          }
+          perSlot.set(entry.slot, items);
+        } catch {}
+      }));
+    }
+    for (const [, entry] of entries) {
+      const items = perSlot.get(entry.slot);
+      if (items?.length) out.push(...items);
     }
     return out;
   }
