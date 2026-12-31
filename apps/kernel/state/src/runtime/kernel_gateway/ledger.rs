@@ -10,8 +10,8 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::runtime_transport::command_cache::{
-    is_receipt_capacity_error, CommandConflictDetail, CommandFingerprint, CommandReservation,
-    CommandResultCache, ReceiptStatus,
+    is_receipt_capacity_error, is_receipt_expired_error, CommandConflictDetail, CommandFingerprint,
+    CommandReservation, CommandResultCache, ReceiptStatus,
 };
 
 /// A refusal or failure the request itself ended with.
@@ -39,21 +39,42 @@ pub enum Settled {
 const RECEIPT_WINDOW_MS: u64 = 15 * 60 * 1_000;
 const LEDGER_ENTRIES: usize = 4096;
 
-pub struct GatewayLedger(Option<Arc<CommandResultCache>>);
+#[cfg(any(test, feature = "test-support"))]
+type TestPauseSlot = Arc<
+    tokio::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<bool>,
+        )>,
+    >,
+>;
+
+#[derive(Debug)]
+pub struct GatewayLedger {
+    cache: Option<Arc<CommandResultCache>>,
+    #[cfg(any(test, feature = "test-support"))]
+    settlement_pause: TestPauseSlot,
+}
 
 fn interrupted() -> Value {
     json!({"gateway": "outcome_unknown"})
-}
-
-/// Keep the gateway's existing command namespace so an earlier reservation still fences a retry.
-pub fn key(gateway_public_key: &str, command_id: &str) -> String {
-    json!([gateway_public_key, command_id]).to_string()
 }
 
 /// Separate each forwarded grant on a gateway so two outside agents on the same
 /// machine never share a receipt or collide on the same command_id.
 pub fn key_for_grant(gateway_public_key: &str, grant_id: &str, command_id: &str) -> String {
     json!([gateway_public_key, grant_id, command_id]).to_string()
+}
+
+fn non_retryable_replay_failure(failure: &Failure) -> Failure {
+    Failure {
+        code: failure.code.clone(),
+        message: format!(
+            "{} (this command_id already recorded this failure; check the current state and retry with a fresh unique command_id)",
+            failure.message
+        ),
+        retryable: false,
+    }
 }
 
 impl GatewayLedger {
@@ -63,7 +84,7 @@ impl GatewayLedger {
         grant_id: &str,
     ) -> Result<crate::local::GatewayCommandStatus, Failure> {
         use crate::local::{GatewayCommandResult, GatewayCommandStatus};
-        let cache = self.0.as_ref().ok_or_else(|| Failure {
+        let cache = self.cache.as_ref().ok_or_else(|| Failure {
             code: "ledger_unavailable".into(),
             message:
                 "The kernel could not open the command receipts. Try reading the status again."
@@ -107,23 +128,96 @@ impl GatewayLedger {
 
     fn open_expiring(path: PathBuf, receipt_window_ms: u64, max_entries: usize) -> Self {
         match CommandResultCache::new_at_most_once_expiring(path, receipt_window_ms, max_entries) {
-            Ok(cache) => Self(Some(Arc::new(cache))),
+            Ok(cache) => Self {
+                cache: Some(Arc::new(cache)),
+                #[cfg(any(test, feature = "test-support"))]
+                settlement_pause: Arc::new(tokio::sync::Mutex::new(None)),
+            },
             Err(error) => {
                 crate::logging::warn_with_fields(
                     "daemon.kernel_gateway",
                     "failed to load the gateway ledger",
                     json!({"error": error.to_string()}),
                 );
-                Self(None)
+                Self {
+                    cache: None,
+                    #[cfg(any(test, feature = "test-support"))]
+                    settlement_pause: Arc::new(tokio::sync::Mutex::new(None)),
+                }
             }
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn pause_next_dispatch_for_test(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.cache
+            .as_ref()
+            .expect("test ledger must be open")
+            .pause_next_dispatch_for_test()
+            .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn pause_next_settlement_for_test(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<bool>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *self.settlement_pause.lock().await = Some((entered_tx, resume_rx));
+        (entered_rx, resume_tx)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    async fn await_settlement_for_test(&self) -> bool {
+        let pause = self.settlement_pause.lock().await.take();
+        if let Some((entered, resume)) = pause {
+            let _ = entered.send(());
+            return matches!(resume.await, Ok(true));
+        }
+        true
     }
 
     pub async fn run<F>(&self, key: &str, fingerprint: CommandFingerprint, execute: F) -> Settled
     where
         F: Future<Output = Result<Value, Failure>>,
     {
-        let Some(cache) = self.0.as_ref() else {
+        self.run_inner(key, fingerprint, true, execute).await
+    }
+
+    /// Durable at-most-once execution for own-machine external agents: reserves on disk
+    /// before dispatch and preserves full local response shapes unless the reply carries
+    /// location coordinates or exceeds the 256 KiB receipt limit.
+    pub async fn run_local<F>(
+        &self,
+        key: &str,
+        fingerprint: CommandFingerprint,
+        execute: F,
+    ) -> Settled
+    where
+        F: Future<Output = Result<Value, Failure>>,
+    {
+        self.run_inner(key, fingerprint, false, execute).await
+    }
+
+    async fn run_inner<F>(
+        &self,
+        key: &str,
+        fingerprint: CommandFingerprint,
+        compact_writes: bool,
+        execute: F,
+    ) -> Settled
+    where
+        F: Future<Output = Result<Value, Failure>>,
+    {
+        let Some(cache) = self.cache.as_ref() else {
             return Settled::Unavailable("the gateway ledger could not be loaded".into());
         };
         match cache
@@ -137,21 +231,34 @@ impl GatewayLedger {
                     fingerprint: fingerprint.clone(),
                     armed: true,
                 };
+                #[cfg(any(test, feature = "test-support"))]
+                cache.await_dispatch_for_test().await;
                 let mut result = execute.await;
+                #[cfg(any(test, feature = "test-support"))]
+                if !self.await_settlement_for_test().await {
+                    return Settled::OutcomeUnknown;
+                }
                 // Fault injection for the crash-after-effect drill (EA2-09 e): debug builds only.
                 #[cfg(debug_assertions)]
                 if std::env::var_os("CHARIOX_TEST_CRASH_BEFORE_RECEIPT").is_some() {
                     std::process::abort();
                 }
                 guard.armed = false;
-                if let Ok(response) = &mut result {
-                    super::write_receipt::compact(response);
+                if compact_writes {
+                    if let Ok(response) = &mut result {
+                        super::write_receipt::compact(response);
+                    }
                 }
                 // Coordinates stay in memory only: answer the live caller in full, but never
-                // write coordinate-bearing Location replies into the durable gateway ledger.
+                // write coordinate-bearing Location replies into the durable ledger.
+                // Retryable failures are recorded as non-retryable on replay so repeating the
+                // same command_id never loops forever and tells the caller to use a fresh ID.
                 let mut stored = match &result {
                     Ok(response) if has_location_points(response) => {
                         stored_of(&Ok(completed_without_details(response)))
+                    }
+                    Err(failure) if failure.retryable => {
+                        stored_of(&Err(non_retryable_replay_failure(failure)))
                     }
                     _ => stored_of(&result),
                 };
@@ -159,15 +266,26 @@ impl GatewayLedger {
                 // state. Keep the outcome in the receipt, so losing details never turns a
                 // successful write into an apparent failure.
                 if let Err(limit) = CommandResultCache::receipt_room(key, &fingerprint, &stored) {
-                    result = match result {
-                        Ok(response) => Ok(completed_without_details(&response)),
-                        Err(mut failure) => {
-                            failure.message =
-                                format!("The request failed and its error details exceed the {limit}-byte receipt limit.");
-                            Err(failure)
+                    let compacted = match &result {
+                        Ok(response) => Ok(completed_without_details(response)),
+                        Err(failure) => {
+                            let mut truncated = Failure {
+                                code: failure.code.clone(),
+                                message: format!(
+                                    "The request failed and its error details exceed the {limit}-byte receipt limit."
+                                ),
+                                retryable: false,
+                            };
+                            if failure.retryable {
+                                truncated = non_retryable_replay_failure(&truncated);
+                            }
+                            Err(truncated)
                         }
                     };
-                    stored = stored_of(&result);
+                    stored = stored_of(&compacted);
+                    if compact_writes {
+                        result = compacted;
+                    }
                 }
                 match cache
                     .complete_at_most_once(key.to_string(), fingerprint, stored, interrupted())
@@ -183,11 +301,12 @@ impl GatewayLedger {
                 Err(_) => Settled::OutcomeUnknown,
             },
             Ok(CommandReservation::Conflict(detail)) => Settled::Conflict(detail),
+            Err(error) if is_receipt_expired_error(&error) => Settled::OutcomeUnknown,
             Err(error) if is_receipt_capacity_error(&error) => Settled::Unavailable(
-                "the gateway ledger is full; its receipts expire 15 minutes after their request, so retry in a few minutes".into(),
+                "the command ledger is full; its receipts expire 15 minutes after their request, so retry in a few minutes".into(),
             ),
             Err(error) => {
-                Settled::Unavailable(format!("the gateway ledger refused the request: {error}"))
+                Settled::Unavailable(format!("the command ledger refused the request: {error}"))
             }
         }
     }
@@ -636,7 +755,7 @@ mod tests {
         use crate::local::{GatewayCommandResult, GatewayCommandStatus};
         let path = journal();
         let ledger = Arc::new(GatewayLedger::open(path.clone()));
-        let id = key("paired-key", "spawn");
+        let id = key_for_grant("paired-key", "grant-a", "spawn");
         assert_eq!(
             ledger.status(&id, "grant-a").await.unwrap(),
             GatewayCommandStatus::NotRun
@@ -742,7 +861,7 @@ mod tests {
     async fn a_reservation_keeps_its_duplicate_fence_when_its_receipt_has_no_grant() {
         let path = journal();
         let ledger = GatewayLedger::open(path.clone());
-        let id = key("paired-key", "older-command");
+        let id = json!(["paired-key", "older-command"]).to_string();
         let request = create();
         assert!(matches!(
             ledger
@@ -1513,8 +1632,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn row3296_gateway_ledger_keeps_receipt_for_24h_across_restart_and_separates_grants() {
-        let dir = crate::test_support::TestTempDir::new("row3296-ledger-24h");
+    async fn row3296_gateway_ledger_replays_aged_receipt_below_capacity_and_separates_grants() {
+        let dir = crate::test_support::TestTempDir::new("row3296-ledger-aged");
         let path = dir.path().join("gateway-ledger.jsonl");
         let runs = AtomicU32::new(0);
         let ledger = GatewayLedger::open(path.clone());
@@ -1553,7 +1672,7 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         drop(ledger);
 
-        // Age the saved ledger record to 24 hours ago and reopen after a restart.
+        // Below the 4096-entry capacity bound, an aged receipt survives restart and replays.
         let old_ms = crate::session::unix_epoch_ms().saturating_sub(24 * 60 * 60 * 1_000);
         let raw = std::fs::read_to_string(&path).unwrap();
         let aged: String = raw
@@ -1572,11 +1691,107 @@ mod tests {
             .run(
                 &key_a,
                 fingerprint(&create()).with_gateway_grant("grant-a"),
-                async { panic!("24h-old gateway receipt must replay without running again") },
+                async { panic!("aged receipt below capacity must replay without running again") },
             )
             .await;
         assert!(
             matches!(replay, Settled::Done(Ok(ref v)) if v == &json!({"SessionCreated": {"id": "room-a"}}))
         );
+    }
+
+    #[tokio::test]
+    async fn row3296_retryable_failure_replays_as_non_retryable_with_fresh_id_guidance() {
+        let dir = crate::test_support::TestTempDir::new("row3296-retryable-replay");
+        let path = dir.path().join("ledger.jsonl");
+        let runs = AtomicU32::new(0);
+        let ledger = GatewayLedger::open(path.clone());
+        let first = ledger
+            .run_local("k-retryable", fingerprint(&create()), async {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Err(Failure {
+                    code: "workspace_claim_conflict".into(),
+                    message: "workspace busy".into(),
+                    retryable: true,
+                })
+            })
+            .await;
+        let Settled::Done(Err(first_err)) = first else {
+            panic!("expected retryable failure on first run");
+        };
+        assert_eq!(first_err.code, "workspace_claim_conflict");
+        assert!(first_err.retryable);
+
+        let replay = ledger
+            .run_local("k-retryable", fingerprint(&create()), async {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({}))
+            })
+            .await;
+        let Settled::Done(Err(replayed_err)) = replay else {
+            panic!("expected cached failure on replay");
+        };
+        assert_eq!(replayed_err.code, "workspace_claim_conflict");
+        assert!(
+            !replayed_err.retryable,
+            "replayed failure must not tell caller to retry the same command_id forever"
+        );
+        assert!(
+            replayed_err.message.contains("fresh unique command_id"),
+            "replayed failure must guide caller to a fresh command_id: {}",
+            replayed_err.message
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        drop(ledger);
+        let reopened = GatewayLedger::open(path);
+        let cold_replay = reopened
+            .run_local("k-retryable", fingerprint(&create()), async {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({}))
+            })
+            .await;
+        let Settled::Done(Err(cold_err)) = cold_replay else {
+            panic!("expected persisted failure after restart");
+        };
+        assert!(!cold_err.retryable);
+        assert!(cold_err.message.contains("fresh unique command_id"));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn row3296_run_local_persists_oversized_write_as_gateway_write_completed() {
+        let dir = crate::test_support::TestTempDir::new("row3296-local-oversized");
+        let path = dir.path().join("ledger.jsonl");
+        let runs = AtomicU32::new(0);
+        let big = json!({"ShellCommandCompleted": {"result": {
+            "session_id": "room", "exit_code": 0, "stdout": "y".repeat(300_000)
+        }}});
+        let expected_receipt = json!({"GatewayWriteCompleted": {
+            "response_kind": "ShellCommandCompleted", "session_id": "room", "exit_code": 0,
+        }});
+        let ledger = GatewayLedger::open(path.clone());
+        let live = ledger
+            .run_local("big-local", fingerprint(&create()), async {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(big.clone())
+            })
+            .await;
+        assert!(
+            matches!(live, Settled::Done(Ok(value)) if value == big),
+            "live local caller receives the full response"
+        );
+        drop(ledger);
+        let reopened = GatewayLedger::open(path);
+        let replay = reopened
+            .run_local("big-local", fingerprint(&create()), async {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(big.clone())
+            })
+            .await;
+        assert!(
+            matches!(replay, Settled::Done(Ok(value)) if value == expected_receipt),
+            "replay after restart returns GatewayWriteCompleted without re-running"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 }

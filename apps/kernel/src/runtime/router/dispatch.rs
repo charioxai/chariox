@@ -40,13 +40,14 @@ impl CommandRouter {
     /// Live authority check for serving a cached or waited command result.
     /// Runs before cache lookup and after waiting on an in-flight reservation so
     /// an agent whose access was ended or narrowed never receives an old answer
-    /// it may no longer see.
+    /// it may no longer see. Ephemeral attachments (which do not outlive detach
+    /// or restart) are not required to exist in order to serve a recorded receipt.
     pub(crate) async fn authorize_cached_replay(
         &self,
         command: &KernelCommand,
         request: &LocalDaemonRequest,
     ) -> Result<(), DaemonError> {
-        self.authorize_external_request(command, request)?;
+        self.authorize_external_request_for_replay(command, request)?;
         self.authorize_device_lock(command, request)?;
         crate::runtime::phone_let_in::authorize_let_in_by_phone(&command.caller, request)?;
         if let Err(error) = authorize_session_membership(
@@ -57,7 +58,10 @@ impl CommandRouter {
         )
         .await
         {
-            if !matches!(error, DaemonError::SessionNotFound { .. }) {
+            if !matches!(
+                error,
+                DaemonError::SessionNotFound { .. } | DaemonError::AttachmentNotFound { .. }
+            ) {
                 return Err(error);
             }
         }

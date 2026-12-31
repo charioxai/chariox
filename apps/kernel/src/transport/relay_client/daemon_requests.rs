@@ -308,7 +308,6 @@ pub(super) async fn handle_prepared_daemon_request(
                         caller,
                         request.request,
                         request.command_id.clone(),
-                        command_result_cache,
                         &on_behalf_of,
                         &client_public_key,
                     )
@@ -1095,7 +1094,6 @@ async fn dispatch_on_behalf_of(
     mut caller: KernelCaller,
     request: LocalDaemonRequest,
     command_id: Option<String>,
-    _command_result_cache: &CommandResultCache,
     on_behalf_of: &crate::local::OnBehalfOf,
     gateway_public_key: &str,
 ) -> RelayDispatchOutcome {
@@ -2166,7 +2164,6 @@ mod reply_ceiling_tests {
             Arc::new(tokio::sync::Mutex::new(app)),
             crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
         ));
-        let cache = CommandResultCache::default();
         let sequence = AtomicU64::new(1);
         let create = LocalDaemonRequest::CreateSession(crate::session::CreateSessionRequest::new(
             worktree.to_string_lossy().as_ref(),
@@ -2201,7 +2198,6 @@ mod reply_ceiling_tests {
                 caller.clone(),
                 create.clone(),
                 Some("shared-cmd-id".into()),
-                &cache,
                 &obo("gw-1", "grant-a"),
                 "gw-1-pubkey",
             )
@@ -2216,7 +2212,6 @@ mod reply_ceiling_tests {
                 caller.clone(),
                 create.clone(),
                 Some("shared-cmd-id".into()),
-                &cache,
                 &obo("gw-1", "grant-a"),
                 "gw-1-pubkey",
             )
@@ -2236,7 +2231,6 @@ mod reply_ceiling_tests {
                 caller.clone(),
                 create.clone(),
                 Some("shared-cmd-id".into()),
-                &cache,
                 &obo("gw-1", "grant-b"),
                 "gw-1-pubkey",
             )
@@ -2248,7 +2242,7 @@ mod reply_ceiling_tests {
         );
 
         // Agent C on a DIFFERENT gateway with the same command_id must also get its own Room,
-        // never Agent A's cached answer from the unscoped relay command_result_cache.
+        // never Agent A's cached answer.
         let other_gw_agent = session_id(
             dispatch_on_behalf_of(
                 &router,
@@ -2256,7 +2250,6 @@ mod reply_ceiling_tests {
                 caller.clone(),
                 create.clone(),
                 Some("shared-cmd-id".into()),
-                &cache,
                 &obo("gw-2", "grant-c"),
                 "gw-2-pubkey",
             )
@@ -2267,6 +2260,69 @@ mod reply_ceiling_tests {
             "an agent on another gateway must never receive Agent A's Room"
         );
         assert_ne!(same_gw_other_grant, other_gw_agent);
+
+        // DetachFromSession twice through the gateway with the same command_id must replay
+        // the first SessionDetached receipt even though the attachment no longer exists.
+        let attach_req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+            "AttachToSession": {
+                "session_id": first_id.clone(),
+                "client_id": "gw-client",
+                "capability_level": "FullTerminal"
+            }
+        }))
+        .unwrap();
+        let attachment_id = match dispatch_on_behalf_of(
+            &router,
+            &sequence,
+            caller.clone(),
+            attach_req,
+            Some("gw-attach-detach-test".into()),
+            &obo("gw-1", "grant-a"),
+            "gw-1-pubkey",
+        )
+        .await
+        {
+            RelayDispatchOutcome::Response(value) => value["SessionAttached"]["attachment"]["id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("expected SessionAttached: {value}"))
+                .to_owned(),
+            other => panic!("expected SessionAttached, got {other:?}"),
+        };
+        let detach_req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+            "DetachFromSession": {
+                "attachment_id": attachment_id
+            }
+        }))
+        .unwrap();
+        let detach_1 = dispatch_on_behalf_of(
+            &router,
+            &sequence,
+            caller.clone(),
+            detach_req.clone(),
+            Some("gw-detach-twice".into()),
+            &obo("gw-1", "grant-a"),
+            "gw-1-pubkey",
+        )
+        .await;
+        let detach_2 = dispatch_on_behalf_of(
+            &router,
+            &sequence,
+            caller.clone(),
+            detach_req,
+            Some("gw-detach-twice".into()),
+            &obo("gw-1", "grant-a"),
+            "gw-1-pubkey",
+        )
+        .await;
+        match (detach_1, detach_2) {
+            (RelayDispatchOutcome::Response(v1), RelayDispatchOutcome::Response(v2)) => {
+                assert_eq!(
+                    v1, v2,
+                    "gateway DetachFromSession repeat must replay first answer"
+                );
+            }
+            (r1, r2) => panic!("expected matching SessionDetached responses, got ({r1:?}, {r2:?})"),
+        }
 
         // Reusing Agent A's command_id with different content is refused with a plain sentence.
         let different = LocalDaemonRequest::DeleteSession(crate::local::DeleteSessionRequest {
@@ -2279,7 +2335,6 @@ mod reply_ceiling_tests {
             caller.clone(),
             different,
             Some("shared-cmd-id".into()),
-            &cache,
             &obo("gw-1", "grant-a"),
             "gw-1-pubkey",
         )
@@ -2333,7 +2388,6 @@ mod reply_ceiling_tests {
             guest_caller.clone(),
             spawn.clone(),
             Some("gw-narrow-spawn".into()),
-            &cache,
             &obo("gw-1", "grant-guest"),
             "gw-1-pubkey",
         )
@@ -2360,7 +2414,6 @@ mod reply_ceiling_tests {
             guest_caller,
             spawn,
             Some("gw-narrow-spawn".into()),
-            &cache,
             &obo("gw-1", "grant-guest"),
             "gw-1-pubkey",
         )
@@ -2399,7 +2452,6 @@ mod reply_ceiling_tests {
             caller,
             create,
             Some("shared-cmd-id".into()),
-            &cache,
             &obo("gw-1", "grant-a"),
             "gw-1-pubkey",
         )

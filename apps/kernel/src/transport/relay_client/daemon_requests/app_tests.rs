@@ -224,7 +224,6 @@ pub(crate) async fn forwarded_answer_asked(
             .with_connection_class(crate::local::KernelConnectionClass::Terminal),
         request,
         Some(command_id.to_owned()),
-        &CommandResultCache::default(),
         &crate::local::OnBehalfOf {
             origin_kernel: "origin-kernel".into(),
             origin_name: None,
@@ -1881,7 +1880,6 @@ async fn a_decision_answered_through_the_gateway_is_the_external_agents() {
         KernelCaller::for_relay_request(Some(caller(&owner))),
         answer,
         Some("gateway-answer".into()),
-        &CommandResultCache::default(),
         &on_behalf_of,
         "paired-gateway-key",
     )
@@ -1938,7 +1936,6 @@ async fn the_persons_app_views_forwarded_for_an_agent_are_the_agents() {
                 terminal,
                 LocalDaemonRequest::ListUserAppViews(crate::local::ListUserAppViewsRequest {}),
                 Some(command_id),
-                &CommandResultCache::default(),
                 &on_behalf_of,
                 "paired-gateway-key",
             )
@@ -2002,7 +1999,6 @@ async fn the_persons_app_views_forwarded_for_an_assistant_are_the_assistants() {
                 terminal,
                 request,
                 Some(command_id),
-                &CommandResultCache::default(),
                 &on_behalf_of,
                 "paired-gateway-key",
             )
@@ -2071,7 +2067,6 @@ async fn a_remote_assistants_app_call_is_one_receipt_in_the_gateway_ledger() {
                 terminal,
                 request,
                 Some(command_id),
-                &CommandResultCache::default(),
                 on_behalf_of,
                 "paired-gateway-key",
             )
@@ -2205,7 +2200,6 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
                     .with_connection_class(crate::local::KernelConnectionClass::Terminal),
                 req,
                 Some(format!("gw-{grant_id}-{label}")),
-                &CommandResultCache::default(),
                 &on_behalf_of,
                 "paired-gateway-key",
             )
@@ -2267,7 +2261,6 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
                     .with_connection_class(crate::local::KernelConnectionClass::Terminal),
                 send_req.clone(),
                 Some(format!("gw-{grant_id}-approved-send")),
-                &CommandResultCache::default(),
                 &on_behalf_of,
                 "paired-gateway-key",
             )
@@ -2310,7 +2303,6 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
                 .with_connection_class(crate::local::KernelConnectionClass::Terminal),
             send_req.clone(),
             Some(format!("gw-own-agent-{switch:?}")),
-            &CommandResultCache::default(),
             &own_agent,
             "paired-gateway-key",
         )
@@ -2351,7 +2343,6 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
                 command: MessagesCommand::Status,
             }),
             Some(format!("gw-{grant_id}-status")),
-            &CommandResultCache::default(),
             &on_behalf_of,
             "paired-gateway-key",
         )
@@ -2380,7 +2371,6 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
                 },
             }),
             Some(format!("gw-{grant_id}-list")),
-            &CommandResultCache::default(),
             &on_behalf_of,
             "paired-gateway-key",
         )
@@ -2464,7 +2454,6 @@ async fn row_1628_forwarded_assistant_origin_is_recorded_on_target_kernel() {
             .with_connection_class(crate::local::KernelConnectionClass::Terminal),
         record_req.clone(),
         Some("gw-r1628-sitter".into()),
-        &CommandResultCache::default(),
         &sitter_origin,
         "paired-gateway-key",
     )
@@ -2492,7 +2481,6 @@ async fn row_1628_forwarded_assistant_origin_is_recorded_on_target_kernel() {
             .with_connection_class(crate::local::KernelConnectionClass::Terminal),
         record_req,
         Some("gw-r1628-assistant".into()),
-        &CommandResultCache::default(),
         &assistant_origin,
         "paired-gateway-key",
     )
@@ -2597,7 +2585,6 @@ async fn a_forwarded_dismissal_of_a_sign_in_notice_names_the_agent() {
                     .with_connection_class(crate::local::KernelConnectionClass::Terminal),
                 request,
                 Some(command_id),
-                &CommandResultCache::default(),
                 &on_behalf_of,
                 "paired-gateway-key",
             )

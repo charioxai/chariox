@@ -391,6 +391,11 @@ struct KernelSubscription {
 struct KernelTransportRuntime {
     event_log: EventLog<KernelEvent>,
     command_result_cache: CommandResultCache,
+    /// Durable at-most-once command ledger for own-machine external agents so a
+    /// kernel stop/crash mid-flight fences repeats with `kernel_outcome_unknown`
+    /// and settled receipts survive restarts and >256 KiB answers.
+    external_agent_ledger: crate::runtime::kernel_gateway::ledger::GatewayLedger,
+    _external_agent_ledger_dir: Option<tempfile::TempDir>,
     transport_health: TransportHealthStore,
     /// Row 1770: "send now" presses reach the agent's line in the order they came in.
     send_order: crate::transport::relay_client::BrowserInputOrder,
@@ -404,9 +409,21 @@ impl Default for KernelTransportRuntime {
 
 impl KernelTransportRuntime {
     fn new(transport_health: TransportHealthStore) -> Self {
+        let ledger_dir = tempfile::Builder::new()
+            .prefix("chariox-ext-ledger-")
+            .tempdir()
+            .ok();
+        let ledger_path = ledger_dir
+            .as_ref()
+            .map(|dir| dir.path().join("external-agent-command-ledger.jsonl"))
+            .unwrap_or_else(|| std::env::temp_dir().join("chariox-ext-ledger-fallback.jsonl"));
         Self {
             event_log: EventLog::new(RECENT_EVENT_LIMIT),
             command_result_cache: CommandResultCache::default(),
+            external_agent_ledger: crate::runtime::kernel_gateway::ledger::GatewayLedger::open(
+                ledger_path,
+            ),
+            _external_agent_ledger_dir: ledger_dir,
             transport_health,
             send_order: Default::default(),
         }
@@ -418,6 +435,8 @@ impl KernelTransportRuntime {
     ) -> Result<Self, DaemonError> {
         let event_counter_path = event_counter_path.into();
         let command_result_cache_path = event_counter_path.with_file_name("command-results.jsonl");
+        let external_agent_ledger_path =
+            event_counter_path.with_file_name("external-agent-command-ledger.jsonl");
         Ok(Self {
             event_log: EventLog::new_with_persistent_event_store(
                 RECENT_EVENT_LIMIT,
@@ -435,6 +454,10 @@ impl KernelTransportRuntime {
                 operation: "load kernel command result cache",
                 message: error.to_string(),
             })?,
+            external_agent_ledger: crate::runtime::kernel_gateway::ledger::GatewayLedger::open(
+                external_agent_ledger_path,
+            ),
+            _external_agent_ledger_dir: None,
             transport_health,
             send_order: Default::default(),
         })
@@ -1832,6 +1855,9 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                         .await
                 }
             };
+            let has_explicit_command_id = command_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
             let mut command = KernelCommand::from_local_request_with_caller(
                 command_id.unwrap_or_else(|| request_id.clone()),
                 if peer.is_some() {
@@ -2090,20 +2116,317 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                     return;
                 }
             };
-            let fingerprint = ((peer.is_some()
-                || !is_external_agent
-                || !command.caller.caller_id.trim().is_empty())
+            let use_external_agent_ledger = (peer.is_some() || is_external_agent)
+                && has_explicit_command_id
+                && (peer.is_some() || !command.caller.caller_id.trim().is_empty())
+                && request_is_cacheable(&request);
+            if use_external_agent_ledger {
+                let fingerprint = CommandFingerprint::for_app_control(&command, &request)
+                    .with_browser_protection_revision(browser_revision);
+                if let Err(error) = router.authorize_cached_replay(&command, &request).await {
+                    let transport_error = if peer.is_some() {
+                        unix_access::access_transport_error(&error)
+                    } else {
+                        map_kernel_error(&error)
+                    };
+                    let _ = try_send_outgoing_frame(
+                        outgoing_tx,
+                        close_tx,
+                        close_requested,
+                        &runtime.transport_health,
+                        KernelOutgoingFrame::Response {
+                            kernel: None,
+                            request_id,
+                            response: Box::new(None),
+                            error: Some(transport_error),
+                        },
+                        command.session_id.as_deref(),
+                        command.attachment_id.as_deref(),
+                    );
+                    return;
+                }
+                let permit = match inbound_request_admission
+                    .try_acquire(connection_inbound_request_permits, &command.priority)
+                {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        runtime.transport_health.record_inbound_overload_rejection();
+                        let _ = try_send_outgoing_frame(
+                            outgoing_tx,
+                            close_tx,
+                            close_requested,
+                            &runtime.transport_health,
+                            KernelOutgoingFrame::Response {
+                                kernel: None,
+                                request_id,
+                                response: Box::new(None),
+                                error: Some(KernelTransportError {
+                                    code: "kernel_request_overloaded".to_string(),
+                                    message: format!(
+                                        "kernel request admission queue overloaded: {error}"
+                                    ),
+                                    retryable: true,
+                                }),
+                            },
+                            command.session_id.as_deref(),
+                            command.attachment_id.as_deref(),
+                        );
+                        return;
+                    }
+                };
+                if !crate::runtime::command_latency::is_quiet_success_command_type(
+                    &command.command_type,
+                ) {
+                    crate::logging::info_with_fields(
+                        "daemon.runtime_transport",
+                        "kernel command accepted",
+                        serde_json::json!({
+                            "request_id": request_id,
+                            "command_id": command.command_id,
+                            "command_type": command.command_type,
+                            "correlation_id": command.correlation_id,
+                            "priority": format!("{:?}", command.priority),
+                            "session_id": command.session_id,
+                            "attachment_id": command.attachment_id,
+                            "agent_id": command.agent_id,
+                            "connection_class": connection_class,
+                        }),
+                    );
+                }
+                let runtime = Arc::clone(runtime);
+                let router = Arc::clone(router);
+                let outgoing_tx = outgoing_tx.clone();
+                let close_tx = close_tx.clone();
+                let close_requested = Arc::clone(close_requested);
+                let reach_unlock_wait = reach.as_ref().map(|reach| reach.id.clone());
+                let replay_command = command.clone();
+                let replay_request = Box::new(request.clone());
+                let replay_peer = peer.cloned();
+                let replay_job_token = connection.access_job_token.map(str::to_owned);
+                let replay_bound_grant = Arc::clone(connection.bound_grant);
+                let replay_agent_holder = agent_holder.cloned();
+                tokio::spawn(async move {
+                    use crate::runtime::kernel_gateway::ledger::{Failure, Settled};
+                    let _permit = permit;
+                    let session_id = command.session_id.clone();
+                    let attachment_id = command.attachment_id.clone();
+                    let ran_fresh = std::sync::atomic::AtomicBool::new(false);
+                    let display_event_failed = std::sync::atomic::AtomicBool::new(false);
+                    let settled = runtime
+                        .external_agent_ledger
+                        .run_local(&cache_command_id, fingerprint, async {
+                            ran_fresh.store(true, std::sync::atomic::Ordering::Release);
+                            let reach_ready = if let Some(reach_id) = reach_unlock_wait {
+                                router
+                                    .runtime_state()
+                                    .wait_and_authorize_reach(&reach_id, &request, false)
+                                    .await
+                            } else {
+                                Ok(())
+                            };
+                            let response = match reach_ready {
+                                Ok(()) => {
+                                    let turn = crate::transport::relay_client::send_now_key(&request)
+                                        .map(|key| runtime.send_order.reserve_payload(key));
+                                    let turn = match turn {
+                                        Some(turn) => turn.enter(false).await,
+                                        None => None,
+                                    };
+                                    crate::transport::relay_client::serve_holding(
+                                        turn,
+                                        Box::pin(router.dispatch(command, request)),
+                                    )
+                                    .await
+                                }
+                                Err(error) => Err(error),
+                            };
+                            match response {
+                                Ok(response) => {
+                                    let mut value =
+                                        serde_json::to_value(response).unwrap_or(Value::Null);
+                                    if let Some((_, _, event)) =
+                                        crate::transport::kernel_browser_display::take_display_event(
+                                            &mut value,
+                                        )
+                                    {
+                                        if !try_send_outgoing_frame(
+                                            &outgoing_tx,
+                                            &close_tx,
+                                            &close_requested,
+                                            &runtime.transport_health,
+                                            KernelOutgoingFrame::Event {
+                                                kernel: None,
+                                                event_id: 0,
+                                                event: Box::new(event),
+                                            },
+                                            None,
+                                            None,
+                                        ) {
+                                            display_event_failed.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Release,
+                                            );
+                                        }
+                                    }
+                                    Ok(value)
+                                }
+                                Err(error) => {
+                                    let err = if replay_peer.is_some() {
+                                        unix_access::access_transport_error(&error)
+                                    } else {
+                                        map_kernel_error(&error)
+                                    };
+                                    Err(Failure {
+                                        code: err.code,
+                                        message: err.message,
+                                        retryable: err.retryable,
+                                    })
+                                }
+                            }
+                        })
+                        .await;
+                    if display_event_failed.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let replay_error = if !ran_fresh.load(std::sync::atomic::Ordering::Acquire)
+                        && matches!(settled, Settled::Done(_))
+                    {
+                        let replay_state = router.runtime_state();
+                        if replay_peer.is_some()
+                            && !unix_access::delivery_live(
+                                &replay_state,
+                                replay_peer.as_ref(),
+                                replay_job_token.as_deref(),
+                                &replay_bound_grant,
+                            )
+                        {
+                            Some(crate::runtime::kernel_access::Refusal::Ended.transport_error())
+                        } else if let Some(holder) = replay_agent_holder.as_ref() {
+                            match holder.live(&router) {
+                                None => Some(
+                                    crate::runtime::kernel_access::Refusal::Ended.transport_error(),
+                                ),
+                                Some(live)
+                                    if live.outside_job_room(&router, &replay_request).await =>
+                                {
+                                    Some(KernelTransportError {
+                                        code: "kernel_access_denied".into(),
+                                        message:
+                                            "This agent CLI credential is scoped to its own Room."
+                                                .into(),
+                                        retryable: false,
+                                    })
+                                }
+                                Some(_) => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let (response, error) = if let Some(error) = replay_error {
+                        (Box::new(None), Some(error))
+                    } else if !ran_fresh.load(std::sync::atomic::Ordering::Acquire)
+                        && matches!(settled, Settled::Done(_))
+                    {
+                        let replay_state = router.runtime_state();
+                        if let Err(error) = router
+                            .authorize_cached_replay(&replay_command, &replay_request)
+                            .await
+                        {
+                            let transport_error = if replay_peer.is_some() {
+                                unix_access::access_transport_error(&error)
+                            } else {
+                                map_kernel_error(&error)
+                            };
+                            (Box::new(None), Some(transport_error))
+                        } else if let Err(error) = replay_state
+                            .validate_kernel_browser_receipt(
+                                &replay_command,
+                                &replay_request,
+                                browser_revision,
+                            )
+                            .await
+                        {
+                            (Box::new(None), Some(map_kernel_error(&error)))
+                        } else {
+                            match settled {
+                                Settled::Done(Ok(value)) => (Box::new(Some(value)), None),
+                                Settled::Done(Err(failure)) => (
+                                    Box::new(None),
+                                    Some(KernelTransportError {
+                                        code: failure.code,
+                                        message: failure.message,
+                                        retryable: failure.retryable,
+                                    }),
+                                ),
+                                _ => unreachable!(),
+                            }
+                        }
+                    } else {
+                        match settled {
+                            Settled::Done(Ok(value)) => (Box::new(Some(value)), None),
+                            Settled::Done(Err(failure)) => (
+                                Box::new(None),
+                                Some(KernelTransportError {
+                                    code: failure.code,
+                                    message: failure.message,
+                                    retryable: failure.retryable,
+                                }),
+                            ),
+                            Settled::OutcomeUnknown => (
+                                Box::new(None),
+                                Some(KernelTransportError {
+                                    code: "kernel_outcome_unknown".to_string(),
+                                    message: "This request may or may not have run on this kernel. Check its state before asking again; it is not run a second time.".to_string(),
+                                    retryable: false,
+                                }),
+                            ),
+                            Settled::Conflict(detail) => {
+                                runtime.transport_health.record_duplicate_command_conflict();
+                                (
+                                    Box::new(None),
+                                    Some(KernelTransportError {
+                                        code: "duplicate_command_conflict".to_string(),
+                                        message: detail.format_message(&replay_command.command_id),
+                                        retryable: false,
+                                    }),
+                                )
+                            }
+                            Settled::Unavailable(reason) => (
+                                Box::new(None),
+                                Some(KernelTransportError {
+                                    code: "ledger_unavailable".to_string(),
+                                    message: reason,
+                                    retryable: true,
+                                }),
+                            ),
+                        }
+                    };
+                    let _ = try_send_outgoing_frame(
+                        &outgoing_tx,
+                        &close_tx,
+                        &close_requested,
+                        &runtime.transport_health,
+                        KernelOutgoingFrame::Response {
+                            kernel: None,
+                            request_id,
+                            response,
+                            error,
+                        },
+                        session_id.as_deref(),
+                        attachment_id.as_deref(),
+                    );
+                });
+                return;
+            }
+            let fingerprint = (peer.is_none()
+                && !is_external_agent
                 && request_is_cacheable(&request))
             .then(|| {
-                let fingerprint = if peer.is_some() || is_external_agent {
-                    // Reuse the authenticated exact-request fingerprint used
-                    // by App receipts; the cache ID additionally scopes the
-                    // grant/caller identity so different agents never collide.
-                    CommandFingerprint::for_app_control(&command, &request)
-                } else {
-                    CommandFingerprint::from_command_and_request(&command, &request)
-                };
-                fingerprint.with_browser_protection_revision(browser_revision)
+                CommandFingerprint::from_command_and_request(&command, &request)
+                    .with_browser_protection_revision(browser_revision)
             });
             if let Some(fingerprint) = fingerprint.as_ref() {
                 if let Err(error) = router.authorize_cached_replay(&command, &request).await {
