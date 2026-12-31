@@ -3,7 +3,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, sy
 import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { spawn, spawnSync } from "node:child_process"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 
@@ -1270,6 +1270,29 @@ test("row 3268: a process that keeps its environment to itself keeps the release
   const sixth = await install("six")
   assert.deepEqual(await releases(), [fifth, sixth].sort(), "nothing piles up once the process has ended")
   assert.notEqual(fourth, fifth)
+})
+
+// On Ubuntu 24.04 the user's own systemd keeps its environment to itself on every machine, for as long as the user is
+// logged in: it must not hold every release for ever. The processes here are only names in a table.
+test("row 3268: the user's own systemd names no release, and what looks like it still may", async () => {
+  const source = await readFile(installer, "utf8")
+  const taken = ["is_main_process_of_a_service", "unreadable_since"]
+    .map(name => source.match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?^\\}$`, "m"))[0]).join("\n")
+  const since = (name, parent, group) => execFileSync("bash", ["-c", `set -euo pipefail
+process_name() { [[ $1 != 70 ]] || printf '%s\\n' '${name}'; }
+process_parent() { printf '%s\\n' '${parent}'; }
+process_group() { printf '%s\\n' '${group}'; }
+environment_readable() { return 1; }
+proc_start_time() { printf '500\\n'; }
+systemctl() { :; }
+${taken}
+unreadable_since 70`], { encoding: "utf8" }).trim()
+  const manager = "/user.slice/user-1000.slice/user@1000.service"
+  assert.equal(since("systemd", 1, `${manager}/init.scope`), "", "the system started it")
+  assert.equal(since("(sd-pam)", 60, `${manager}/init.scope`), "")
+  assert.equal(since("systemd", 60, `${manager}/init.scope`), "0", "a systemd that somebody else started")
+  assert.equal(since("systemd", 1, `${manager}/app.slice/agent.service`), "0")
+  assert.equal(since("codex", 1, `${manager}/init.scope`), "0")
 })
 
 test("row 3268: every release named in one argument stays, whatever follows its name", async t => {

@@ -714,6 +714,10 @@ process_parent() {
   printf '%s\n' "${rest%% *}"
 }
 
+process_group() {
+  awk -F: '$1 == "0" || $2 == "name=systemd" {print $3; exit}' "/proc/$1/cgroup" 2>/dev/null || true
+}
+
 environment_readable() {
   { : < "/proc/$1/environ"; } 2>/dev/null
 }
@@ -721,7 +725,7 @@ environment_readable() {
 # Returns 0 if process $1 is the program that systemd itself started for a service, so its environment is systemd's.
 is_main_process_of_a_service() {
   local pid=$1 group unit scope=()
-  group=$(awk -F: '$1 == "0" || $2 == "name=systemd" {print $3; exit}' "/proc/$pid/cgroup" 2>/dev/null || true)
+  group=$(process_group "$pid")
   unit=${group##*/}
   [[ "$unit" == *.service ]] || return 1
   [[ "$group" == */user@*.service/* ]] && scope=(--user)
@@ -737,8 +741,10 @@ unreadable_since() {
   parent=$(process_parent "$pid") || return 0
   # The login itself: started by the system's sshd and by systemd, and never by an agent.
   if [[ "$name" == sshd* && ! -O "/proc/$parent" ]]; then return 0; fi
-  group=$(awk -F: '$1 == "0" || $2 == "name=systemd" {print $3; exit}' "/proc/$pid/cgroup" 2>/dev/null || true)
-  if [[ "$name" == "(sd-pam)" && "$group" == */init.scope ]]; then return 0; fi
+  group=$(process_group "$pid")
+  # The user's own systemd and its helper: the system starts them. On Ubuntu 24.04 they always keep their environment
+  # to themselves, for as long as the user is logged in.
+  if [[ "$group" == */init.scope && ( "$name" == "(sd-pam)" || ( "$name" == systemd && "$parent" == 1 ) ) ]]; then return 0; fi
   while :; do
     parent=$(process_parent "$first") || { printf '0\n'; return 0; }
     name=$(process_name "$parent")
