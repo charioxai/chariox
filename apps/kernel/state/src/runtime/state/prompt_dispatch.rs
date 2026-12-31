@@ -10,6 +10,17 @@ use super::prompt_queue_owned_state::RemoteQueuedPromptSteerPreparation;
 use super::structured_prompt_dispatch::SteerReceipt;
 use super::*;
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Runs once on a submission's thread right after the first local admission returns `Ok(None)`.
+    pub static AFTER_FIRST_LOCAL_ADMISSION_NONE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        Default::default();
+    /// Runs once on a submission's thread inside `if has_active || has_run` right before the second
+    /// local admission call.
+    pub static BEFORE_SECOND_LOCAL_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        Default::default();
+}
+
 /// Whether the provider confirmed a trigger's steer. `Unconfirmed` firings are
 /// consumed, never replayed, because the provider may already hold them.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -961,6 +972,12 @@ impl KernelRuntimeState {
                         .await?;
                     return Ok(submission);
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                AFTER_FIRST_LOCAL_ADMISSION_NONE.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().take() {
+                        hook();
+                    }
+                });
                 authorize()?;
                 if let Some(mut submission) =
                     owned.submit_remote_prepared_prompt_with_queue_policy(&prepared, allow_queue)?
@@ -1001,6 +1018,12 @@ impl KernelRuntimeState {
                     .is_some();
                 if has_active || has_run {
                     authorize()?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    BEFORE_SECOND_LOCAL_ADMISSION.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().take() {
+                            hook();
+                        }
+                    });
                     if let Some(mut submission) = owned
                         .submit_local_prepared_prompt_with_queue_policy(&prepared, allow_queue)?
                     {

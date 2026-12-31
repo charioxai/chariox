@@ -6,6 +6,7 @@ mod ended_turn_steer;
 mod inbox_recovery;
 mod native_cancellation;
 mod native_origin_handoff_review;
+mod turn_end;
 mod unknown_start_screen;
 #[cfg(target_os = "linux")]
 mod workflow_retirement;
@@ -2633,11 +2634,16 @@ async fn a_prompt_sent_as_the_turn_and_its_process_end_starts_once_on_a_fresh_ru
         PromptEntry::AnotherAgent,
         PromptEntry::Sudo,
     ] {
-        prompt_sent_as_the_turn_and_its_process_end(entry).await;
+        prompt_sent_as_the_turn_and_its_process_end(entry, false).await;
     }
 }
 
-async fn prompt_sent_as_the_turn_and_its_process_end(entry: PromptEntry) {
+#[tokio::test]
+async fn row2885_idle_process_sweep_during_admission_does_not_strand_the_next_turn() {
+    prompt_sent_as_the_turn_and_its_process_end(PromptEntry::Person, true).await;
+}
+
+async fn prompt_sent_as_the_turn_and_its_process_end(entry: PromptEntry, sweep: bool) {
     let root = crate::test_support::TestTempDir::new("turn-and-process-end");
     let app = Arc::new(Mutex::new(
         DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap(),
@@ -2746,6 +2752,12 @@ async fn prompt_sent_as_the_turn_and_its_process_end(entry: PromptEntry) {
                     .complete_local_prompt_without_advance(&session_id, &agent_id, Some(&run_id))
                     .unwrap()
                     .expect("the first turn ends here");
+                if sweep {
+                    assert_eq!(
+                        owned.end_runs_whose_idle_process_exited(Some(&run_id)),
+                        [run_id]
+                    );
+                }
                 ended.store(true, std::sync::atomic::Ordering::SeqCst);
             }));
         });
