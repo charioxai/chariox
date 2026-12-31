@@ -1105,7 +1105,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
+    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; for (const done of [...scrollWaiters]) { scrollWaiters.delete(done); done(); } scrollYieldChannel?.port1?.close?.(); scrollYieldChannel?.port2?.close?.(); records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -1149,7 +1149,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             }
             wake();
           };
-          root.defaultView?.addEventListener('scroll', event => recordScrollTarget(event.target), { capture: true, passive: true, signal: listening.signal });
+          root.defaultView?.addEventListener('scroll', event => { recordScrollTarget(event.target); if (root === document) noteScrollEvent(); }, { capture: true, passive: true, signal: listening.signal });
           root.defaultView?.addEventListener('hashchange', onHashChange, { passive: true, signal: listening.signal });
           root.defaultView?.addEventListener('resize', wake, { passive: true, signal: listening.signal });
           root.defaultView?.addEventListener('resize', bumpRootViewport, { passive: true, signal: listening.signal });
@@ -4333,8 +4333,29 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // scroll-behavior the page asks for. The viewer already moved its copy the page's way; a smooth kernel scroll lagged
     // behind it and its start position came back to the viewer as where the page stood.
     const at = (x, y) => ({ left: x, top: y, behavior: 'instant' });
+    let scrollEventSeq = 0, lastScrollToSeq = 0, scrollYieldScheduled = false;
+    const scrollWaiters = new Set();
+    const flushScrollWaiters = () => {
+      scrollYieldScheduled = false;
+      for (const done of [...scrollWaiters]) { scrollWaiters.delete(done); done(); }
+    };
+    // Yield via a 0 ms macrotask (MessageChannel) rather than queueMicrotask so all page scroll
+    // listeners invoked after our capture listener finish before we inspect the canvas chain.
+    const scrollYieldChannel = typeof MessageChannel === 'function' ? new MessageChannel() : null;
+    if (scrollYieldChannel) scrollYieldChannel.port1.onmessage = flushScrollWaiters;
+    const scheduleScrollFlush = () => {
+      if (scrollYieldScheduled) return;
+      scrollYieldScheduled = true;
+      if (scrollYieldChannel) scrollYieldChannel.port2.postMessage(null);
+      else setTimeout(flushScrollWaiters, 0);
+    };
+    const noteScrollEvent = () => {
+      scrollEventSeq++;
+      if (scrollWaiters.size) scheduleScrollFlush();
+    };
     const scrollTo = request => {
       lastInputAt = performance.now();
+      lastScrollToSeq = scrollEventSeq;
       let pos, clamped;
       if (!request.node_id) {
         window.scrollTo(at(request.x, request.y));
@@ -4382,6 +4403,54 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return out;
     };
+    // Row 3159: wait for the scroll event triggered by scrollTo to finish running all page scroll
+    // handlers (via a 0 ms MessageChannel task from our existing capture scroll listener, bounded by
+    // a 60 ms fallback), then collect the unique light-DOM elements along the event path of
+    // `chariox-wheel="0"` canvases (canvas -> ancestors -> html) for an O(depth) targeted listener
+    // check outside the page's world. Returns null if a canvas gained a shadow-slot ancestor or the
+    // unique node set exceeds 64.
+    const canvasWheelChain = (canvasIds = []) => {
+      const chain = [];
+      const seen = new Set();
+      for (const id of canvasIds) {
+        const node = nodes.get(id);
+        if (!node || !node.isConnected) continue;
+        for (let cur = node; cur && cur !== document; cur = cur.parentNode) {
+          if (cur.assignedSlot) return null;
+          if (!seen.has(cur)) {
+            if (chain.length >= 64) return null;
+            seen.add(cur);
+            chain.push(cur);
+          }
+        }
+      }
+      return chain;
+    };
+    const canvasWheelChainKey = (canvasIds = []) => {
+      const chain = canvasWheelChain(canvasIds);
+      if (chain === null) return null;
+      if (!chain.length) return '';
+      const out = [];
+      for (const node of chain) {
+        const id = mirrored(node);
+        if (!id) return '?';
+        out.push(id);
+      }
+      return out.join(',');
+    };
+    const afterScrollCanvasChainKey = (canvasIds = []) => new Promise(resolve => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(fallback);
+        scrollWaiters.delete(finish);
+        resolve(canvasWheelChainKey(canvasIds));
+      };
+      const fallback = setTimeout(finish, 40);
+      scrollWaiters.add(finish);
+      if (scrollEventSeq > lastScrollToSeq) scheduleScrollFlush();
+    });
     // Content-box origin of a cross-origin frame element in this viewport.
     // With the point the viewer clicked in that frame's own viewport, a frame clipped away at it is reported offscreen
     // (a wheel step moves to the nearest visible point instead); the point in this viewport follows the origin and scale.
@@ -4729,6 +4798,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const node = nodes.get(id);
       return node?.isConnected && kindOf.get(id) === 'tile' && node.namespaceURI === HTML && node.localName === 'video' ? layersOver(node) : [];
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, waitBlockingSheets, waitPendingImports, wake: wakeWaiters, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, lossyRootNodes, applyConstructedSources, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, unheardCanvases, frameOrigin, activeForeign, opaqueBoxes, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, focusedNode, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, waitBlockingSheets, waitPendingImports, wake: wakeWaiters, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, lossyRootNodes, applyConstructedSources, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, unheardCanvases, canvasWheelChain, canvasWheelChainKey, afterScrollCanvasChainKey, frameOrigin, activeForeign, opaqueBoxes, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, focusedNode, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
   }
 }

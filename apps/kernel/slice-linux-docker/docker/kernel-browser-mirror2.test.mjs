@@ -10738,19 +10738,17 @@ test('row 3159: click or key marks wheelDirty when a chariox-wheel="0" canvas is
   }
 });
 
-test('row 3159 case (c) red: main-world wheel-listener binding immediately clears chariox-wheel=0 and refreshes without waiting 250ms or QUIET_MS', async () => {
-  const { runInNewContext } = await import('node:vm');
+test('row 3159 case (c): scroll_to on a page with chariox-wheel=0 runs targeted off-path listener check with zero page-world code and no depth:-1 walk when unchanged', async () => {
   const { MirrorService } = await import('./kernel-browser-mirror.mjs');
-  const subscribers = [];
   const addedBindings = [];
   const addedScripts = [];
+  const getListenersCalls = [];
   let wakeCount = 0;
-  let globalCalls = 0;
-  let docListeners = [];
+  let canvasHasListener = false;
 
   const connection = {
     isOpen: () => true,
-    subscribe: fn => { subscribers.push(fn); return () => {}; },
+    subscribe: () => () => {},
     send: async (method, params) => {
       if (method === 'Runtime.addBinding') { addedBindings.push(params); return {}; }
       if (method === 'Page.addScriptToEvaluateOnNewDocument') { addedScripts.push(params); return { identifier: 's-1' }; }
@@ -10758,15 +10756,33 @@ test('row 3159 case (c) red: main-world wheel-listener binding immediately clear
         const expr = params.expression || '';
         if (expr === 'globalThis') return { result: { objectId: 'obj-global' } };
         if (expr === 'document') return { result: { objectId: 'obj-doc' } };
+        if (expr.includes('.afterScrollCanvasChainKey')) return { result: { value: 'n5,n2' } };
+        if (expr.includes('.canvasWheelChainKey')) return { result: { value: 'n5,n2' } };
+        if (expr.includes('.canvasWheelChain')) return { result: { objectId: 'obj-chain' } };
+        if (expr.includes('.scrollTo(')) return { result: { value: [0, 100] } };
         if (expr.includes('.wake()')) { wakeCount++; return { result: { value: true } }; }
-        if (expr.includes('.unheardCanvases(')) return { result: { value: [] } };
+        if (expr.includes('.unheardCanvases(')) return { result: { value: canvasHasListener ? [] : ['n5'] } };
         return { result: { value: true } };
       }
-      if (method === 'DOMDebugger.getEventListeners') {
-        if (params.objectId === 'obj-global') { globalCalls++; return { listeners: [] }; }
-        return { listeners: docListeners };
+      if (method === 'Runtime.getProperties' && params.objectId === 'obj-chain') {
+        return { result: [{ name: '0', value: { objectId: 'iso-canvas-n5' } }, { name: '1', value: { objectId: 'iso-body' } }, { name: 'length', value: { value: 2 } }] };
       }
-      if (method === 'DOM.resolveNode') return { object: { objectId: 'obj-n5' } };
+      if (method === 'DOM.describeNode') {
+        if (params.objectId === 'iso-canvas-n5') return { node: { backendNodeId: 55 } };
+        if (params.objectId === 'iso-body') return { node: { backendNodeId: 12 } };
+        return {};
+      }
+      if (method === 'DOM.resolveNode') {
+        if (params.backendNodeId === 55) return { object: { objectId: params.executionContextId !== undefined ? 'iso-n5' : 'main-canvas-n5' } };
+        if (params.backendNodeId === 12) return { object: { objectId: 'main-body' } };
+        return {};
+      }
+      if (method === 'DOMDebugger.getEventListeners') {
+        getListenersCalls.push(params);
+        if (params.objectId === 'main-canvas-n5') return { listeners: canvasHasListener ? [{ type: 'wheel', passive: false, backendNodeId: 55 }] : [] };
+        if (params.objectId === 'obj-doc' && params.depth === -1) return { listeners: canvasHasListener ? [{ type: 'wheel', passive: false, backendNodeId: 55 }] : [] };
+        return { listeners: [] };
+      }
       if (method === 'Runtime.callFunctionOn') return { result: { value: 'n5' } };
       return {};
     },
@@ -10793,50 +10809,48 @@ test('row 3159 case (c) red: main-world wheel-listener binding immediately clear
     wheelEligible: new Set(['n5']),
     noWheelCanvases: new Set(['n5']),
     sentWheelAttrs: new Map([['n5', '0']]),
-    wheelAt: Date.now(),      // just polled 0 ms ago!
-    movedAt: Date.now(),      // actively scrolling!
-    inputAt: Date.now(),      // recent input (inside QUIET_MS)!
+    wheelAt: Date.now(), // freshly polled 0 ms ago (inside 250 ms window)
+    movedAt: Date.now(),
   });
   service.streams.set('m1', stream);
   try {
+    // 1. ensurePushBinding must NOT install any main-world binding or new-document script.
     service.v2.ensurePushBinding(connection, 's1');
     await new Promise(r => setTimeout(r, 15));
-    const wheelBinding = addedBindings.find(b => b.name && b.name.includes('Wheel') && !b.executionContextName);
-    assert.ok(wheelBinding, 'ensurePushBinding must register a main-world wheel listener binding');
-    const wheelScript = addedScripts.find(s => s.source && s.source.includes(wheelBinding.name) && s.runImmediately === true);
-    assert.ok(wheelScript, 'ensurePushBinding must install main-world wheel watch script with runImmediately: true');
+    assert.equal(addedBindings.some(b => !b.executionContextName), false, 'no main-world binding is registered');
+    assert.equal(addedScripts.length, 0, 'no Page.addScriptToEvaluateOnNewDocument script is injected');
 
-    // Execute the installed main-world script inside a sandboxed VM and verify addEventListener('wheel') & onwheel fire it, while 'click' does not, and the global binding name is removed!
-    const notifications = [];
-    const Et = function EventTarget() {};
-    Et.prototype.addEventListener = function addEventListener() {};
-    Et.prototype.removeEventListener = function removeEventListener() {};
-    const sandbox = {
-      EventTarget: Et,
-      Object, Reflect, Proxy, WeakMap, Function,
-      [wheelBinding.name]: payload => notifications.push(payload),
-    };
-    sandbox.globalThis = sandbox;
-    runInNewContext(wheelScript.source, sandbox);
-    assert.equal(wheelBinding.name in sandbox, false, 'global binding name must be deleted after capture');
-    const target = new Et();
-    target.addEventListener('click', () => {});
-    assert.deepEqual(notifications, [], 'non-wheel listener must not fire binding');
-    target.addEventListener('wheel', () => {}, { passive: false });
-    assert.deepEqual(notifications, ['add'], 'wheel addEventListener must fire binding immediately');
-    assert.equal(Function.prototype.toString.call(Et.prototype.addEventListener), 'function addEventListener() { [native code] }', 'native toString preserved');
-
-    // Now deliver that binding event to Mirror2 while movedAt/inputAt/wheelAt are ALL fresh (0 ms ago):
-    docListeners = [{ type: 'wheel', passive: false, backendNodeId: 55 }];
-    for (const sub of subscribers) {
-      sub({ method: 'Runtime.bindingCalled', sessionId: 's1', params: { name: wheelBinding.name, payload: 'add', executionContextId: 99 } });
-    }
-    assert.equal(stream.noWheelCanvases.has('n5'), false, 'binding "add" must IMMEDIATELY clear chariox-wheel="0" even before DOMDebugger completes');
-    assert.equal(service.v2.wheelNodeOpsDue(stream), true, 'clearing noWheelCanvases must immediately make wheelNodeOpsDue true');
-    assert.ok(wakeCount >= 1, 'binding "add" must immediately wake observer to push attr removal');
+    // 2. scroll_to moves the page while canvas STILL has no listener -> targeted O(depth) check only,
+    //    NO depth:-1 full-DOM walk, NO wake, chariox-wheel="0" preserved.
+    const plan1 = await service.resolveInput(
+      { tab_id: 't1', target_id: 'T', document_id: 'D' },
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'scroll_to', x: 0, y: 100 } },
+      'owner',
+    );
+    await plan1.perform();
     await new Promise(r => setTimeout(r, 25));
-    assert.equal(globalCalls, 1, 'binding "add" must trigger immediate background DOMDebugger refresh bypassing 250ms/QUIET_MS');
-    assert.equal(stream.wheelNodes.has('n5'), true, 'immediate refresh must mark n5 with chariox-wheel="1"');
+    assert.equal(getListenersCalls.some(c => c.depth === -1), false, 'unchanged decorative canvas must not trigger a depth:-1 full-DOM walk');
+    assert.ok(getListenersCalls.some(c => c.objectId === 'main-canvas-n5'), 'targeted check inspects the main-world resolved chariox-wheel="0" canvas node directly');
+    assert.equal(stream.noWheelCanvases.has('n5'), true, 'unchanged canvas retains chariox-wheel="0"');
+    assert.deepEqual(stream.noWheelChain, { key: 'n5,n2', backendNodeIds: [55, 12] }, 'canvas ancestor chain backendNodeIds are cached for 1-RTT subsequent scroll checks');
+    assert.equal(wakeCount, 0, 'unchanged canvas does not wake observer');
+
+    // 3. Page scroll handler attaches a wheel listener on the canvas -> next scroll_to immediately
+    //    detects it off the critical path, drops chariox-wheel="0", wakes observer, and updates to "1"
+    //    even while wheelAt is 0 ms old (no 250 ms wait!).
+    canvasHasListener = true;
+    stream.wheelAt = Date.now();
+    stream.ownScrolls.set(null, '[0,50]');
+    const plan2 = await service.resolveInput(
+      { tab_id: 't1', target_id: 'T', document_id: 'D' },
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'scroll_to', x: 0, y: 100 } },
+      'owner',
+    );
+    await plan2.perform();
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(stream.noWheelCanvases.has('n5'), false, 'newly listened canvas immediately loses chariox-wheel="0"');
+    assert.equal(stream.wheelNodes.has('n5'), true, 'follow-up refresh marks newly listened canvas chariox-wheel="1"');
+    assert.ok(wakeCount >= 1, 'observer is woken immediately to ship attr update');
   } finally {
     service.clear();
     clearInterval(service.expiry);
