@@ -461,3 +461,94 @@ test("row 2924 (R7b): phone viewport opens no keyboard by itself on load", async
   assert.equal(doc.activeElement, doc.body, "phone never focuses any field on load")
   assert.equal(doc.querySelector("[data-early-prompt-sink]"), null)
 })
+
+test("row 2924 (R8a): early Enter with follow-up text behind it leaves hidden bar open with caret focused in follow-up", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+  const agentRef = { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }
+  storage.write(focusKey("person-1"), { kind: "room", agent: agentRef })
+
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: true,
+    storage,
+  })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  browserType(doc, "first msg")
+  browserKey(doc, "Enter")
+  browserType(doc, "follow up")
+  const sink = doc.querySelector<HTMLTextAreaElement>("[data-early-prompt-sink]")!
+  sink.setSelectionRange(6, 6)
+
+  await shell.resolvePrincipal("person-1")
+  await until(() => shell.kernel.requests.some(r => "SubmitPrompt" in r), "first message submitted")
+  await until(() => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")?.value === "follow up", "follow-up text in box")
+  await until(() => doc.querySelector<HTMLElement>("[data-prompt-bar]")?.dataset.desktopFloating === "true", "hidden desktop bar stays open for follow-up")
+  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await until(() => doc.activeElement === input, "follow-up textarea receives focus")
+  assert.equal(input.value, "follow up")
+  assert.equal(input.selectionStart, 6)
+  assert.equal(input.selectionEnd, 6)
+  const submits = shell.kernel.requests.filter(r => "SubmitPrompt" in r)
+  assert.equal(submits.length, 1)
+  assert.equal((submits[0] as { SubmitPrompt: { prompt: string } }).SubmitPrompt.prompt, "first msg")
+})
+
+test("row 2924 (R8b): folded bar on phone/narrow viewport unfolds and focuses when early letters arrive", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+  storage.values.set("chariox.os.v1.phone-prompt.person-1", "folded")
+
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: false,
+    compact: true,
+    storage,
+    url: "https://app.chariox.test/terminal?top_inset=44",
+  })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "phone preview revealed")
+  browserType(doc, "hello phone")
+
+  await shell.resolvePrincipal("person-1")
+  await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
+  await until(() => doc.querySelector<HTMLElement>("[data-prompt-bar]")?.dataset.phoneFolded === "false", "folded phone bar unfolds when early letters arrive")
+  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await until(() => doc.activeElement === input, "unfolded phone textarea receives focus")
+  assert.equal(input.value, "hello phone")
+  assert.equal(input.selectionStart, "hello phone".length)
+  assert.equal(doc.querySelector("[data-early-prompt-sink]"), null)
+})
+
+test("row 2924 (R8c): none-to-agent migration preserves early caret while focus waits on folded bar", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+  storage.values.set("chariox.os.v1.phone-prompt.person-1", "folded")
+  const agentRef = { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }
+  savePromptDraft(storage, "person-1", promptDraftId({ kind: "agent", source: "window", agent: agentRef }), { text: "pre ", attachments: [] })
+
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: false,
+    compact: true,
+    storage,
+    url: "https://app.chariox.test/terminal?top_inset=44",
+  })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  browserType(doc, "abcd")
+  const sink = doc.querySelector<HTMLTextAreaElement>("[data-early-prompt-sink]")!
+  // Put caret between "ab" and "cd" (index 2).
+  sink.setSelectionRange(2, 2)
+
+  await shell.resolvePrincipal("person-1")
+  await until(() => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")?.value === "pre abcd", "migrated behind stored draft")
+  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await until(() => doc.activeElement === input, "focused after unfold + migration")
+  assert.equal(input.selectionStart, "pre ".length + 2, "early caret preserved across none->agent migration")
+  assert.equal(input.selectionEnd, "pre ".length + 2)
+})

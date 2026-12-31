@@ -1718,9 +1718,14 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }, [])
   const pendingEarlyFocusRef = useRef<{ readonly id: string; readonly start: number; readonly end: number; readonly focus: boolean } | null>(null)
   const [earlyFocusSeq, setEarlyFocusSeq] = useState(0)
-  const pendingEarlyEnterRef = useRef<{ readonly expectedRecipient: string | null; draftId: string; text: string; readonly followUp: string; readonly initialPicks: number } | null>(null)
+  const pendingEarlyEnterRef = useRef<{ readonly expectedRecipient: string | null; draftId: string; text: string; readonly followUp: string; readonly followUpStart: number; readonly followUpEnd: number; readonly initialPicks: number } | null>(null)
   const [earlyEnterSeq, setEarlyEnterSeq] = useState(0)
   const earlyUnresolvedDraftRef = useRef<{ readonly fromId: string; readonly earlyText: string; readonly initialPicks: number } | null>(null)
+  const revealPromptForEarlyTyping = () => {
+    if (phoneRouteRef.current.active && phoneRouteRef.current.folded) phoneRouteRef.current.fold(false)
+    if (desktopHiddenRef.current && !floatingOpenRef.current) openDesktopFloatingRef.current()
+    else markPromptUsedRef.current()
+  }
   useLayoutEffect(() => {
     if (!shellRevealed) return
     const doc = phoneRouteRef.current.bar.current?.ownerDocument
@@ -1741,6 +1746,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           draftId: targetKey,
           text: combinedSendText,
           followUp: handoff.text,
+          followUpStart: handoff.selectionStart,
+          followUpEnd: handoff.selectionEnd,
           initialPicks: shellPerson.current.picks,
         }
         setEarlyEnterSeq(n => n + 1)
@@ -1754,8 +1761,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       if (latest.current.target.kind === "none") {
         earlyUnresolvedDraftRef.current = { fromId: targetKey, earlyText: handoff.text, initialPicks: shellPerson.current.picks }
       }
-      if (desktopHiddenRef.current && !floatingOpenRef.current) openDesktopFloatingRef.current()
-      else markPromptUsedRef.current()
+      revealPromptForEarlyTyping()
       if (handoff.hadFocus) {
         pendingEarlyFocusRef.current = { id: targetKey, start, end, focus: true }
         setEarlyFocusSeq(n => n + 1)
@@ -1773,8 +1779,13 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const typedText = tempDraft.text || unresolved.earlyText
     if (!typedText) return
     const hadFocus = Boolean(input.current && phoneRouteRef.current.bar.current?.ownerDocument.activeElement === input.current)
-    const selStart = input.current?.selectionStart ?? typedText.length
-    const selEnd = input.current?.selectionEnd ?? selStart
+    const pendingFocus = pendingEarlyFocusRef.current?.id === unresolved.fromId ? pendingEarlyFocusRef.current : null
+    const selStart = hadFocus
+      ? (input.current?.selectionStart ?? typedText.length)
+      : (pendingFocus?.start ?? input.current?.selectionStart ?? typedText.length)
+    const selEnd = hadFocus
+      ? (input.current?.selectionEnd ?? selStart)
+      : (pendingFocus?.end ?? input.current?.selectionEnd ?? selStart)
     put(unresolved.fromId, { text: "", attachments: [] }, false)
     const realExisting = drafts.current.get(id) ?? readPromptDraft(storage, principal, id)
     const combined = realExisting.text + typedText
@@ -1783,7 +1794,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       pendingEarlyEnterRef.current.draftId = id
       pendingEarlyEnterRef.current.text = combined
       setEarlyEnterSeq(n => n + 1)
-    } else if (hadFocus || pendingEarlyFocusRef.current?.id === unresolved.fromId) {
+    } else if (hadFocus || pendingFocus !== null) {
       const start = realExisting.text.length + selStart
       const end = realExisting.text.length + selEnd
       pendingEarlyFocusRef.current = { id, start, end, focus: true }
@@ -1805,8 +1816,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         const merged = [pending.text, pending.followUp].filter(Boolean).join("\n")
         put(pending.draftId, { ...currentDraft, text: merged })
       }
-      if (desktopHiddenRef.current && !floatingOpenRef.current) openDesktopFloatingRef.current()
-      else markPromptUsedRef.current()
+      revealPromptForEarlyTyping()
       const finalLen = (drafts.current.get(liveId)?.text ?? pending.text).length
       pendingEarlyFocusRef.current = { id: liveId, start: finalLen, end: finalLen, focus: true }
       setEarlyFocusSeq(n => n + 1)
@@ -1823,7 +1833,15 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         void sendLatest.current().then(() => {
           if (!pending.followUp) return
           const after = drafts.current.get(pending.draftId) ?? readPromptDraft(storage, principal, pending.draftId)
-          put(pending.draftId, { ...after, text: after.text + pending.followUp })
+          const prefix = after.text ? `${after.text}\n` : ""
+          put(pending.draftId, { ...after, text: prefix + pending.followUp })
+          if (latest.current.id === pending.draftId) {
+            revealPromptForEarlyTyping()
+            const start = prefix.length + pending.followUpStart
+            const end = prefix.length + pending.followUpEnd
+            pendingEarlyFocusRef.current = { id: pending.draftId, start, end, focus: true }
+            setEarlyFocusSeq(n => n + 1)
+          }
         })
       } else {
         leaveInBox()
@@ -2892,7 +2910,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useLayoutEffect(() => {
     const pending = pendingEarlyFocusRef.current
     if (!pending) return
-    if (!shellRevealed || desktopHiddenPendingRef.current || (desktopHiddenRef.current && !floatingOpenRef.current)) return
+    if (!shellRevealed || (phone.active && phone.folded) || desktopHiddenPendingRef.current || (desktopHiddenRef.current && !floatingOpenRef.current)) return
     pendingEarlyFocusRef.current = null
     const element = input.current
     if (!element || latest.current.id !== pending.id) return
@@ -2900,7 +2918,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       element.focus()
       element.setSelectionRange(pending.start, pending.end)
     }
-  }, [earlyFocusSeq, shellRevealed, desktopHidden, desktopPromptHidePending, floatingOpen, id, revision])
+  }, [earlyFocusSeq, shellRevealed, phone.active, phone.folded, desktopHidden, desktopPromptHidePending, floatingOpen, id, revision])
   const onResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 && event.pointerType !== "touch") return
     const element = input.current
