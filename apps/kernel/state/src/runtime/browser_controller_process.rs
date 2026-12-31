@@ -234,21 +234,21 @@ pub fn resolve_browser_controller_node() -> Result<PathBuf, String> {
     let has_node_bin = std::env::var_os("CHARIOX_NODE_BIN")
         .as_deref()
         .is_some_and(|value| !value.is_empty());
-    match chariox_app_runtime::worker_process::node::NodeRuntime::trusted_node_candidates_for_kernel(
+    match chariox_app_runtime::worker_process::node::NodeRuntime::resolve_supported_node_for_kernel(
     ) {
-        Ok(chariox_app_runtime::worker_process::node::NodeCandidateSource::Explicit(path)) => {
-            Ok(path)
+        Ok(path) => Ok(path),
+        Err(chariox_app_runtime::release_store::aot_cache::AotError::Incompatible)
+            if has_node_bin =>
+        {
+            Err(
+                "MD-2: configured CHARIOX_NODE_BIN must be Node.js 22 or newer for the browser controller; update CHARIOX_NODE_BIN and retry".into(),
+            )
         }
-        Ok(chariox_app_runtime::worker_process::node::NodeCandidateSource::Discovered(
-            candidates,
-        )) => candidates.into_iter().next().ok_or_else(|| {
-            "MD-2: could not locate a trusted Node.js executable for the browser controller; install Node.js or set CHARIOX_NODE_BIN".into()
-        }),
         Err(_) if has_node_bin => Err(
-            "MD-2: configured CHARIOX_NODE_BIN is missing or untrusted for the browser controller; verify CHARIOX_NODE_BIN and retry".into(),
+            "MD-2: configured CHARIOX_NODE_BIN is missing, untrusted, or not a native executable for the browser controller; verify CHARIOX_NODE_BIN and retry".into(),
         ),
         Err(_) => Err(
-            "MD-2: could not locate a trusted Node.js executable for the browser controller; install Node.js or set CHARIOX_NODE_BIN".into(),
+            "MD-2: could not locate a trusted Node.js executable (22 or newer) for the browser controller; run Chariox Setup's repair on this machine or install Node.js 22 or newer, or set CHARIOX_NODE_BIN".into(),
         ),
     }
 }
@@ -3768,6 +3768,25 @@ done
     }
 
     #[cfg(unix)]
+    fn compile_native_node_stub(dir: &std::path::Path, name: &str, c_source: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let src = dir.join(format!("{name}.c"));
+        let bin = dir.join(name);
+        std::fs::write(&src, c_source).unwrap();
+        let compiler = std::env::var_os("CC").unwrap_or_else(|| std::ffi::OsString::from("cc"));
+        let status = std::process::Command::new(compiler)
+            .args(["-O0", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .status()
+            .expect("cc must be available to compile native test stub");
+        let _ = std::fs::remove_file(&src);
+        assert!(status.success(), "cc failed compiling test stub {name}");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[cfg(unix)]
     #[test]
     fn row1127_resolve_browser_controller_node_uses_chariox_node_bin_without_path_and_fails_closed()
     {
@@ -3777,9 +3796,11 @@ done
 
         let dir = crate::test_support::TestTempDir::new("chariox-r1127-node");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let trusted_node = dir.path().join("node");
-        std::fs::write(&trusted_node, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&trusted_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let trusted_node = compile_native_node_stub(
+            dir.path(),
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v22.0.0\");return 0;}\n",
+        );
         let canonical = std::fs::canonicalize(&trusted_node).unwrap();
 
         // 1. Strip PATH so bare `node` cannot be found; CHARIOX_NODE_BIN must be used directly.
@@ -3819,6 +3840,74 @@ done
         assert_eq!(
             resolve_browser_controller_node().unwrap(),
             PathBuf::from("/bin/sh")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row3110_resolve_browser_controller_node_skips_node_20_in_front_of_node_24() {
+        use super::{resolve_browser_controller_node, CONTROLLER_NODE_ENV};
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_support::isolated_env_test!();
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r3110-browser-node");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let script_dir = dir.path().join("bin-script");
+        let node20_dir = dir.path().join("bin20");
+        let node24_dir = dir.path().join("bin24");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir(&script_dir).unwrap();
+        std::fs::create_dir(&node20_dir).unwrap();
+        std::fs::create_dir(&node24_dir).unwrap();
+        std::fs::create_dir(&home_dir).unwrap();
+        std::fs::set_permissions(&script_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&node20_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&node24_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let script_node = script_dir.join("node");
+        std::fs::write(&script_node, "#!/bin/sh\necho v22.22.1\n").unwrap();
+        std::fs::set_permissions(&script_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let node20 = compile_native_node_stub(
+            &node20_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v20.20.2\");return 0;}\n",
+        );
+        let node24 = compile_native_node_stub(
+            &node24_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v24.20.0\");return 0;}\n",
+        );
+        let canonical24 = std::fs::canonicalize(&node24).unwrap();
+
+        std::env::remove_var(CONTROLLER_NODE_ENV);
+        std::env::remove_var("CHARIOX_NODE_BIN");
+        std::env::set_var("HOME", &home_dir);
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths([&script_dir, &node20_dir, &node24_dir]).unwrap(),
+        );
+        assert_eq!(
+            resolve_browser_controller_node().unwrap(),
+            canonical24,
+            "browser controller must skip wrapper script and Node 20 and select Node 24"
+        );
+
+        // Explicit CHARIOX_NODE_BIN pointing to a wrapper script must fail closed (no fallback).
+        std::env::set_var("CHARIOX_NODE_BIN", &script_node);
+        let script_err = resolve_browser_controller_node().unwrap_err();
+        assert!(
+            script_err.contains("CHARIOX_NODE_BIN") && script_err.contains("native executable"),
+            "expected CHARIOX_NODE_BIN native executable error, got: {script_err}"
+        );
+
+        // Explicit CHARIOX_NODE_BIN pointing to Node 20 must fail closed (never accepted, no fallback).
+        std::env::set_var("CHARIOX_NODE_BIN", &node20);
+        let explicit_err = resolve_browser_controller_node().unwrap_err();
+        assert!(
+            explicit_err.contains("CHARIOX_NODE_BIN") && explicit_err.contains("22"),
+            "expected CHARIOX_NODE_BIN >= 22 error, got: {explicit_err}"
         );
     }
 }

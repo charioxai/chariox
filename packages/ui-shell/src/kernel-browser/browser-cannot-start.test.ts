@@ -154,7 +154,9 @@ test("row 2089: every reason that stays until someone changes the machine is sai
     assert.doesNotMatch(controller.cannotStart ?? "", /MP-|MD-|kernel|browser_/)
   }
   for (const [raw, said] of [
-    ["could not locate a trusted Node.js executable", /Node\.js.*missing.*Setup/],
+    ["could not locate a trusted Node.js executable", /no Node\.js 22 or newer that Chariox can use\. Run Chariox Setup's repair on this machine \(Setup brings its own\) or install Node\.js 22 or newer/],
+    ["MD-2: configured CHARIOX_NODE_BIN is missing, untrusted, or not a native executable for the browser controller; verify CHARIOX_NODE_BIN and retry", /CHARIOX_NODE_BIN points to a Node\.js that is missing, older than 22, untrusted, or a wrapper script\. Point CHARIOX_NODE_BIN to a real Node\.js 22 or newer binary or unset it, then restart Chariox/],
+    ["MD-2: configured CHARIOX_NODE_BIN must be Node.js 22 or newer for the browser controller; update CHARIOX_NODE_BIN and retry", /CHARIOX_NODE_BIN points to a Node\.js that is missing, older than 22, untrusted, or a wrapper script/],
     ["browser controller script not found", /browser component is not installed.*Setup/],
   ] as const) {
     const { controller } = machine(failure(`kernel_browser_failed: ${raw}`))

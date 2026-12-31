@@ -629,7 +629,7 @@ impl KernelRuntimeState {
             else {
                 return;
             };
-            let launch_request = match self
+            let mut launch_request = match self
                 .prepare_provider_launch_request_if_vault_unlocked(request)
                 .await
             {
@@ -647,6 +647,21 @@ impl KernelRuntimeState {
                     return;
                 }
             };
+            if let Err(error) = self
+                .pre_resolve_provider_launch_hook_node(&mut launch_request)
+                .await
+            {
+                crate::logging::debug_with_fields(
+                    "daemon.provider",
+                    "assistant provider pre-warm hook node lookup failed",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "reason": error.to_string(),
+                    }),
+                );
+                return;
+            }
             #[cfg(any(test, feature = "test-support"))]
             pause_assistant_prewarm_after_prep(session_id, agent_id).await;
             let start_outcome = self

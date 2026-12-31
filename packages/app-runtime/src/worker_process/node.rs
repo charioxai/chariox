@@ -14,15 +14,33 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::{CString, OsStr},
     fs::File,
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::Duration,
 };
 
 const MIN_SUPPORTED_NODE_MAJOR: u32 = 22;
+const NODE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CACHED_NODE_PROBES: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NodeVersionCacheKey {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_secs: i64,
+    mtime_nsec: i64,
+    ctime_secs: i64,
+    ctime_nsec: i64,
+}
+
+static NODE_VERSION_CACHE: OnceLock<Mutex<HashMap<NodeVersionCacheKey, bool>>> = OnceLock::new();
 
 fn parse_supported_node_major(version: &str) -> Option<u32> {
     let stripped = version.trim().strip_prefix('v')?;
@@ -225,7 +243,36 @@ fn open_worker(program: &Path) -> Result<File, AotError> {
     Ok(installed)
 }
 
-/// Verifies that `path` is an absolute path to a trusted executable regular file
+/// Returns whether the first 4 bytes of a regular file match the host OS's native executable
+/// binary header (ELF on Linux, Mach-O / Fat Mach-O on macOS). Wrapper scripts (such as
+/// `#!/bin/sh` or `asdf`/`nodenv` shims) are rejected because contained Node workers cannot
+/// execute them.
+fn is_native_executable_magic(magic: [u8; 4]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        magic == [0x7f, b'E', b'L', b'F']
+    }
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            magic,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+                | [0xca, 0xfe, 0xba, 0xbf]
+                | [0xbf, 0xba, 0xfe, 0xca]
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        !magic.starts_with(b"#!")
+    }
+}
+
+/// Verifies that `path` is an absolute path to a trusted native executable regular file
 /// whose symlink parent and canonical ancestor chain are not writable by untrusted users,
 /// before any process is ever spawned for identity probing.
 fn verify_trusted_node_binary(path: &Path) -> Option<PathBuf> {
@@ -244,8 +291,17 @@ fn verify_trusted_node_binary(path: &Path) -> Option<PathBuf> {
     if !verify_trusted_directory_chain(canonical_parent, euid, egid, egid_is_private_user_group) {
         return None;
     }
-    let meta = std::fs::metadata(&canonical).ok()?;
+    // Pre-check regular file before opening so a FIFO can never block `File::open`.
+    let pre_meta = std::fs::metadata(&canonical).ok()?;
+    if !pre_meta.is_file() {
+        return None;
+    }
+    // Check ownership, permissions, and native executable header on one open descriptor.
+    let mut file = File::open(&canonical).ok()?;
+    let meta = file.metadata().ok()?;
     let trusted_file = meta.is_file()
+        && meta.dev() == pre_meta.dev()
+        && meta.ino() == pre_meta.ino()
         && (meta.mode() & 0o111 != 0)
         && (meta.uid() == 0 || meta.uid() == euid)
         && (meta.mode() & 0o002 == 0)
@@ -257,7 +313,11 @@ fn verify_trusted_node_binary(path: &Path) -> Option<PathBuf> {
                 egid,
                 egid_is_private_user_group,
             ));
-    trusted_file.then_some(canonical)
+    if !trusted_file {
+        return None;
+    }
+    let mut magic = [0u8; 4];
+    (file.read_exact(&mut magic).is_ok() && is_native_executable_magic(magic)).then_some(canonical)
 }
 
 fn collect_trusted_node_candidates(parent: &Path, path_env: Option<&OsStr>) -> Vec<PathBuf> {
@@ -282,6 +342,81 @@ fn collect_trusted_node_candidates(parent: &Path, path_env: Option<&OsStr>) -> V
     candidates
 }
 
+fn node_version_cache_key(canonical: &Path) -> Option<NodeVersionCacheKey> {
+    let meta = std::fs::metadata(canonical).ok()?;
+    Some(NodeVersionCacheKey {
+        path: canonical.to_path_buf(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.len(),
+        mtime_secs: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_secs: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    })
+}
+
+/// Verifies directory/file trust and probes `node --version` (`>= 22`) with a short timeout,
+/// caching the verdict per `(canonical_path, dev, ino, size, mtime, ctime)` without holding
+/// any lock across exec, and re-checking file identity after exec before caching.
+fn probe_supported_node_binary(path: &Path) -> Result<PathBuf, AotError> {
+    let canonical = verify_trusted_node_binary(path).ok_or(AotError::Runtime)?;
+    let before_key = node_version_cache_key(&canonical);
+    if let Some(key) = before_key.as_ref() {
+        let cached = NODE_VERSION_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .ok()
+            .and_then(|map| map.get(key).copied());
+        if let Some(supported) = cached {
+            return if supported {
+                Ok(canonical)
+            } else {
+                Err(AotError::Incompatible)
+            };
+        }
+    }
+
+    let output = compile::run_with_timeout(
+        &canonical,
+        &["--version"],
+        &[],
+        256,
+        NODE_VERSION_PROBE_TIMEOUT,
+    )
+    .map_err(|err| match err {
+        AotError::Io(_) | AotError::Compile(_) | AotError::Limit => AotError::Incompatible,
+        other => other,
+    })?;
+    let version = String::from_utf8_lossy(&output);
+    let supported = parse_supported_node_major(&version).is_some();
+    let after_key = node_version_cache_key(&canonical);
+    if let (Some(key), Some(after)) = (before_key, after_key) {
+        if key == after {
+            if let Ok(mut map) = NODE_VERSION_CACHE
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+            {
+                if map.len() >= MAX_CACHED_NODE_PROBES {
+                    map.clear();
+                }
+                map.insert(key, supported);
+            }
+        }
+    }
+    if supported {
+        Ok(canonical)
+    } else {
+        Err(AotError::Incompatible)
+    }
+}
+
+fn setup_node_bin_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
+    let path = PathBuf::from(home).join(".local/share/chariox/node/bin");
+    path.is_absolute().then_some(path)
+}
+
 fn kernel_node_search_path() -> Option<std::ffi::OsString> {
     let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).collect())
@@ -290,6 +425,11 @@ fn kernel_node_search_path() -> Option<std::ffi::OsString> {
         let dir = PathBuf::from(fallback);
         if !search_dirs.contains(&dir) {
             search_dirs.push(dir);
+        }
+    }
+    if let Some(setup_dir) = setup_node_bin_dir() {
+        if !search_dirs.contains(&setup_dir) {
+            search_dirs.push(setup_dir);
         }
     }
     std::env::join_paths(&search_dirs).ok()
@@ -360,6 +500,43 @@ impl NodeRuntime {
         })
     }
 
+    /// Resolve one verified, supported (`>= v22`) Node.js executable in strict precedence:
+    /// 1. Explicit `explicit_node` (`CHARIOX_NODE_BIN`), if non-empty (fails closed if invalid or `< 22`).
+    /// 2. Sibling `<parent>/node`, if present, trusted, and `>= 22`.
+    /// 3. First trusted `node` on `path_env` that satisfies `>= 22`.
+    pub fn resolve_supported_node_in(
+        parent: &Path,
+        explicit_node: Option<&OsStr>,
+        path_env: Option<&OsStr>,
+    ) -> Result<PathBuf, AotError> {
+        if let Some(explicit) = explicit_node.filter(|value| !value.is_empty()) {
+            return probe_supported_node_binary(Path::new(explicit));
+        }
+
+        let candidates = collect_trusted_node_candidates(parent, path_env);
+        let mut last_error = AotError::Runtime;
+        for candidate in candidates {
+            match probe_supported_node_binary(&candidate) {
+                Ok(canonical) => return Ok(canonical),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Single kernel-wide chooser for a trusted Node.js `>= 22` executable, shared by
+    /// Apps, the browser controller, and provider hooks. Never returns a Node older than 22.
+    pub fn resolve_supported_node_for_kernel() -> Result<PathBuf, AotError> {
+        let kernel = std::env::current_exe()?;
+        let parent = kernel.parent().ok_or(AotError::Incompatible)?;
+        let explicit = std::env::var_os("CHARIOX_NODE_BIN");
+        if explicit.as_deref().is_some_and(|value| !value.is_empty()) {
+            return Self::resolve_supported_node_in(parent, explicit.as_deref(), None);
+        }
+        let joined = kernel_node_search_path();
+        Self::resolve_supported_node_in(parent, None, joined.as_deref())
+    }
+
     /// Open `chariox-app-node-worker` inside `parent`, resolving Node.js LTS
     /// in strict precedence:
     /// 1. Explicit `explicit_node` (`CHARIOX_NODE_BIN`), if non-empty (fails closed if invalid).
@@ -372,14 +549,17 @@ impl NodeRuntime {
     ) -> Result<Self, AotError> {
         let worker = parent.join("chariox-app-node-worker");
         if let Some(explicit) = explicit_node.filter(|value| !value.is_empty()) {
-            return Self::open(&worker, Path::new(explicit));
+            let canonical = probe_supported_node_binary(Path::new(explicit))?;
+            return Self::open(&worker, &canonical);
         }
 
         let candidates = collect_trusted_node_candidates(parent, path_env);
 
         let mut last_error = AotError::Runtime;
         for candidate in candidates {
-            match Self::open(&worker, &candidate) {
+            match probe_supported_node_binary(&candidate)
+                .and_then(|canonical| Self::open(&worker, &canonical))
+            {
                 Ok(runtime) => return Ok(runtime),
                 Err(error) => last_error = error,
             }
@@ -831,5 +1011,456 @@ alice:x:1000:
         assert!(trusted_owner_and_dir_mode(
             0, 0, 0o1777, euid, egid, true, true
         ));
+    }
+
+    #[cfg(unix)]
+    fn compile_native_node_stub(
+        dir: &std::path::Path,
+        name: &str,
+        c_source: &str,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let src = dir.join(format!("{name}.c"));
+        let bin = dir.join(name);
+        std::fs::write(&src, c_source).unwrap();
+        let compiler = std::env::var_os("CC").unwrap_or_else(|| std::ffi::OsString::from("cc"));
+        let status = std::process::Command::new(compiler)
+            .args(["-O0", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .status()
+            .expect("cc must be available to compile native test stub");
+        let _ = std::fs::remove_file(&src);
+        assert!(status.success(), "cc failed compiling test stub {name}");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[cfg(unix)]
+    static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn row3110_apps_candidates_include_setup_node_behind_node_20() {
+        use super::{NodeCandidateSource, NodeRuntime};
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct RestoreEnv {
+            path: Option<std::ffi::OsString>,
+            home: Option<std::ffi::OsString>,
+            explicit: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.path {
+                    Some(v) => std::env::set_var("PATH", v),
+                    None => std::env::remove_var("PATH"),
+                }
+                match &self.home {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+                match &self.explicit {
+                    Some(v) => std::env::set_var("CHARIOX_NODE_BIN", v),
+                    None => std::env::remove_var("CHARIOX_NODE_BIN"),
+                }
+            }
+        }
+        let _restore = RestoreEnv {
+            path: std::env::var_os("PATH"),
+            home: std::env::var_os("HOME"),
+            explicit: std::env::var_os("CHARIOX_NODE_BIN"),
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("chariox-r3110-app-node-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = RemoveOnDrop(root.clone());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let node20_dir = root.join("bin20");
+        let home_dir = root.join("home");
+        let setup_node_dir = home_dir.join(".local/share/chariox/node/bin");
+        std::fs::create_dir_all(&node20_dir).unwrap();
+        std::fs::create_dir_all(&setup_node_dir).unwrap();
+        std::fs::set_permissions(&node20_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        compile_native_node_stub(
+            &node20_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v20.20.2\");return 0;}\n",
+        );
+        let setup_node = compile_native_node_stub(
+            &setup_node_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v24.20.0\");return 0;}\n",
+        );
+        let canonical_setup = std::fs::canonicalize(&setup_node).unwrap();
+
+        std::env::remove_var("CHARIOX_NODE_BIN");
+        std::env::set_var("HOME", &home_dir);
+        std::env::set_var("PATH", &node20_dir);
+
+        let NodeCandidateSource::Discovered(candidates) =
+            NodeRuntime::trusted_node_candidates_for_kernel().unwrap()
+        else {
+            panic!("expected discovered candidates");
+        };
+        assert!(
+            candidates.contains(&canonical_setup),
+            "kernel Node candidates must include Setup's own Node behind Node 20 in PATH; got: {candidates:?}"
+        );
+
+        // With Node 20 in front of Setup's Node 24 on PATH (the Setup service PATH layout),
+        // the shared chooser skips Node 20 and selects Setup's Node 24 (ahead of system fallbacks).
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths([&node20_dir, &setup_node_dir]).unwrap(),
+        );
+        assert_eq!(
+            NodeRuntime::resolve_supported_node_for_kernel().unwrap(),
+            canonical_setup,
+            "shared Node chooser must skip Node 20 and pick Setup's Node 24"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row3110_resolve_supported_node_skips_node_20_and_caches_probe_by_size_and_mtime() {
+        use super::NodeRuntime;
+        use crate::release_store::aot_cache::AotError;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("chariox-r3110-node-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = RemoveOnDrop(root.clone());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let empty_parent = root.join("kernel-bin");
+        let node20_dir = root.join("bin20");
+        let node24_dir = root.join("bin24");
+        let count_file = root.join("probe-count");
+        std::fs::create_dir_all(&empty_parent).unwrap();
+        std::fs::create_dir_all(&node20_dir).unwrap();
+        std::fs::create_dir_all(&node24_dir).unwrap();
+
+        compile_native_node_stub(
+            &node20_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v20.20.2\");return 0;}\n",
+        );
+        let count_c = count_file
+            .to_str()
+            .unwrap()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let node24 = compile_native_node_stub(
+            &node24_dir,
+            "node",
+            &format!(
+                "#include <stdio.h>\nint main(void){{FILE *f=fopen(\"{count_c}\",\"a\");if(f){{fputs(\"x\\n\",f);fclose(f);}}puts(\"v24.20.0\");return 0;}}\n"
+            ),
+        );
+        let canonical24 = std::fs::canonicalize(&node24).unwrap();
+
+        // 1. Native Node 20 alone is never returned.
+        let only_20 = std::env::join_paths([&node20_dir]).unwrap();
+        assert!(matches!(
+            NodeRuntime::resolve_supported_node_in(&empty_parent, None, Some(only_20.as_os_str())),
+            Err(AotError::Incompatible)
+        ));
+
+        // 2. Native Node 20 before native Node 24 skips Node 20 and selects Node 24.
+        let path_20_then_24 = std::env::join_paths([&node20_dir, &node24_dir]).unwrap();
+        assert_eq!(
+            NodeRuntime::resolve_supported_node_in(
+                &empty_parent,
+                None,
+                Some(path_20_then_24.as_os_str()),
+            )
+            .unwrap(),
+            canonical24
+        );
+        assert_eq!(
+            std::fs::read_to_string(&count_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // 3. Second lookup uses the (path, size, mtime) cache without spawning again.
+        assert_eq!(
+            NodeRuntime::resolve_supported_node_in(
+                &empty_parent,
+                None,
+                Some(path_20_then_24.as_os_str()),
+            )
+            .unwrap(),
+            canonical24
+        );
+        assert_eq!(
+            std::fs::read_to_string(&count_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "unchanged binary must hit the version cache instead of re-probing"
+        );
+
+        // 4. Replacing the binary (different size) invalidates the cache and re-probes.
+        compile_native_node_stub(
+            &node24_dir,
+            "node",
+            &format!(
+                "#include <stdio.h>\nstatic const char pad[8192] = {{1}};\nint main(void){{FILE *f=fopen(\"{count_c}\",\"a\");if(f){{fputs(\"x\\n\",f);fclose(f);}}if(pad[0])puts(\"v20.19.0\");return 0;}}\n"
+            ),
+        );
+        assert!(matches!(
+            NodeRuntime::resolve_supported_node_in(
+                &empty_parent,
+                None,
+                Some(path_20_then_24.as_os_str()),
+            ),
+            Err(AotError::Incompatible)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&count_file)
+                .unwrap()
+                .lines()
+                .count(),
+            2,
+            "modified binary must invalidate the version cache and re-probe"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row3110_wrapper_script_is_skipped_and_explicit_script_refused() {
+        use super::NodeRuntime;
+        use crate::release_store::aot_cache::AotError;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("chariox-r3110-node-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = RemoveOnDrop(root.clone());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let empty_parent = root.join("kernel-bin");
+        let script_dir = root.join("script-bin");
+        let node20_dir = root.join("bin20");
+        let node22_dir = root.join("bin22");
+        let script_sentinel = root.join("script-ran");
+        std::fs::create_dir_all(&empty_parent).unwrap();
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(&node20_dir).unwrap();
+        std::fs::create_dir_all(&node22_dir).unwrap();
+
+        let script_node = script_dir.join("node");
+        std::fs::write(
+            &script_node,
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho v22.22.1\n",
+                script_sentinel.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        compile_native_node_stub(
+            &node20_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v20.20.2\");return 0;}\n",
+        );
+        let real_node22 = compile_native_node_stub(
+            &node22_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v22.22.1\");return 0;}\n",
+        );
+        let canonical22 = std::fs::canonicalize(&real_node22).unwrap();
+
+        // 1. A wrapper script answering --version with v22 first, real Node 22 second:
+        //    the script is skipped without execution and the real Node 22 is chosen.
+        let script_then_real = std::env::join_paths([&script_dir, &node22_dir]).unwrap();
+        assert_eq!(
+            NodeRuntime::resolve_supported_node_in(
+                &empty_parent,
+                None,
+                Some(script_then_real.as_os_str()),
+            )
+            .unwrap(),
+            canonical22
+        );
+        assert!(
+            !script_sentinel.exists(),
+            "wrapper script must be rejected before spawning --version"
+        );
+
+        // 2. Only a wrapper script on PATH returns a plain "no Node" error (not a crash).
+        let only_script = std::env::join_paths([&script_dir]).unwrap();
+        assert!(matches!(
+            NodeRuntime::resolve_supported_node_in(
+                &empty_parent,
+                None,
+                Some(only_script.as_os_str()),
+            ),
+            Err(AotError::Runtime)
+        ));
+        assert!(!script_sentinel.exists());
+
+        // 3. Too-old native Node 20 before script before real Node 22 still selects real Node 22.
+        let old_script_real =
+            std::env::join_paths([&node20_dir, &script_dir, &node22_dir]).unwrap();
+        assert_eq!(
+            NodeRuntime::resolve_supported_node_in(
+                &empty_parent,
+                None,
+                Some(old_script_real.as_os_str()),
+            )
+            .unwrap(),
+            canonical22
+        );
+
+        // 4. Explicit CHARIOX_NODE_BIN pointing to a script is refused with no fallback to PATH.
+        assert!(matches!(
+            NodeRuntime::resolve_supported_node_in(
+                &empty_parent,
+                Some(script_node.as_os_str()),
+                Some(script_then_real.as_os_str()),
+            ),
+            Err(AotError::Runtime)
+        ));
+        assert!(!script_sentinel.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row3110_cache_invalidates_on_inode_replace_repair_removal_and_timeout_skips() {
+        use super::NodeRuntime;
+        use crate::release_store::aot_cache::AotError;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "chariox-r3110-node-cache-edge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = RemoveOnDrop(root.clone());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let empty_parent = root.join("kernel-bin");
+        let swap_dir = root.join("swap-bin");
+        let hang_dir = root.join("hang-bin");
+        let stage_dir = root.join("stage");
+        std::fs::create_dir_all(&empty_parent).unwrap();
+        std::fs::create_dir_all(&swap_dir).unwrap();
+        std::fs::create_dir_all(&hang_dir).unwrap();
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        // 1. Start with a Node 20 binary at swap_dir/node (cached as false), then atomically
+        //    replace it with an equal-length Node 24 binary (different inode) and verify repair
+        //    flips cached false -> true without stale cache hit.
+        let v20 = compile_native_node_stub(
+            &swap_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v20.20.2\");return 0;}\n",
+        );
+        let v24_staged = compile_native_node_stub(
+            &stage_dir,
+            "node-v24",
+            "#include <stdio.h>\nint main(void){puts(\"v24.20.2\");return 0;}\n",
+        );
+        let only_swap = std::env::join_paths([&swap_dir]).unwrap();
+        assert!(matches!(
+            NodeRuntime::resolve_supported_node_in(
+                &empty_parent,
+                None,
+                Some(only_swap.as_os_str())
+            ),
+            Err(AotError::Incompatible)
+        ));
+        std::fs::rename(&v24_staged, &v20).unwrap();
+        let canonical_repaired = std::fs::canonicalize(&v20).unwrap();
+        assert_eq!(
+            NodeRuntime::resolve_supported_node_in(
+                &empty_parent,
+                None,
+                Some(only_swap.as_os_str())
+            )
+            .unwrap(),
+            canonical_repaired,
+            "atomic inode replacement (v20 -> v24) must invalidate cached negative probe"
+        );
+
+        // 2. Removing the cached binary immediately stops matching it.
+        std::fs::remove_file(&v20).unwrap();
+        assert!(matches!(
+            NodeRuntime::resolve_supported_node_in(
+                &empty_parent,
+                None,
+                Some(only_swap.as_os_str())
+            ),
+            Err(AotError::Runtime)
+        ));
+
+        // 3. A hanging native candidate ahead of real Node 24 times out cleanly and falls through.
+        compile_native_node_stub(
+            &hang_dir,
+            "node",
+            "#include <unistd.h>\nint main(void){sleep(30);return 0;}\n",
+        );
+        let node24 = compile_native_node_stub(
+            &swap_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v24.20.2\");return 0;}\n",
+        );
+        let canonical24 = std::fs::canonicalize(&node24).unwrap();
+        let hang_then_24 = std::env::join_paths([&hang_dir, &swap_dir]).unwrap();
+        assert_eq!(
+            NodeRuntime::resolve_supported_node_in(
+                &empty_parent,
+                None,
+                Some(hang_then_24.as_os_str()),
+            )
+            .unwrap(),
+            canonical24,
+            "stalling Node candidate must time out and fall through to next supported Node"
+        );
     }
 }

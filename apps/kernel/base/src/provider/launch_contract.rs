@@ -799,6 +799,9 @@ pub struct LaunchProviderRequest {
     /// namespace gets the command, read-only, wherever the command is installed.
     #[serde(skip)]
     pub chariox_command: bool,
+    /// Host-local Node.js (>= 22) resolved once off async worker threads and locks before launch.
+    #[serde(skip)]
+    pub resolved_hook_node: Option<Result<PathBuf, String>>,
     #[serde(
         default,
         skip_serializing_if = "ProviderWriteAccessMode::is_unrestricted"
@@ -1025,6 +1028,7 @@ impl LaunchProviderRequest {
             preparation_environment: None,
             local_access_socket: None,
             chariox_command: false,
+            resolved_hook_node: None,
             write_access_mode: ProviderWriteAccessMode::Unrestricted,
             execution_mode: None,
             permission_level: None,

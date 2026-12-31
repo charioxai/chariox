@@ -727,11 +727,19 @@ pub fn materialize(root: &Path) -> Result<PathBuf, String> {
         if std::fs::read(&file).is_ok_and(|stored| stored == *bytes) {
             continue;
         }
-        let temporary = directory.join(format!("{name}.new"));
-        std::fs::write(&temporary, bytes)
-            .map_err(|_| "MD-2: cannot write browser controller asset")?;
-        std::fs::rename(temporary, file)
-            .map_err(|_| "MD-2: cannot publish browser controller asset")?;
+        let temporary = directory.join(format!(
+            "{name}.{}.{:016x}.new",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        if std::fs::write(&temporary, bytes).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err("MD-2: cannot write browser controller asset".into());
+        }
+        if std::fs::rename(&temporary, &file).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err("MD-2: cannot publish browser controller asset".into());
+        }
     }
     Ok(directory.join("kernel-browser-host.mjs"))
 }
@@ -797,5 +805,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn row3110_concurrent_materialize_publishes_intact_assets_without_temp_race() {
+        let root = std::env::temp_dir().join(format!(
+            "chariox-r3110-concurrent-assets-{:032x}",
+            rand::random::<u128>()
+        ));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let root = root.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    materialize(&root)
+                })
+            })
+            .collect();
+        let mut first_script = None;
+        for handle in handles {
+            let script = handle
+                .join()
+                .expect("materialize thread panicked")
+                .expect("concurrent materialize must not fail on temp file collision");
+            if let Some(expected) = &first_script {
+                assert_eq!(&script, expected);
+            } else {
+                first_script = Some(script);
+            }
+        }
+        let dir = first_script.unwrap().parent().unwrap().to_path_buf();
+        for (name, bytes) in ASSETS {
+            assert_eq!(
+                std::fs::read(dir.join(name)).expect("asset must exist"),
+                *bytes,
+                "published asset {name} must be intact"
+            );
+        }
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".new"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "no temporary .new files should remain: {leftover:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

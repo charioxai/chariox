@@ -220,7 +220,8 @@ impl Drop for Scratch {
 
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 const NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
-const NODE_UNAVAILABLE_ERR: &str = "Could not locate a trusted Node.js >= 22 executable to build this Node App; install Node.js 22+ LTS or set CHARIOX_NODE_BIN, then retry.";
+const NODE_UNAVAILABLE_ERR: &str = "Could not locate a trusted Node.js >= 22 executable to build this Node App; run Chariox Setup's repair on this machine (Setup brings its own) or install Node.js 22 or newer, then retry.";
+const NODE_CONFIGURED_UNUSABLE_ERR: &str = "Configured CHARIOX_NODE_BIN is missing, untrusted, or not a native executable (wrapper scripts are not accepted) to build this Node App; point CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then retry.";
 
 enum ProbeOutcome {
     Version(String),
@@ -238,10 +239,19 @@ fn resolve_node_for_build(
             "App build cancelled because the kernel is shutting down; retry after restart.".into(),
         );
     }
+    let has_explicit_node = std::env::var_os("CHARIOX_NODE_BIN")
+        .as_deref()
+        .is_some_and(|value| !value.is_empty());
     let source =
         chariox_app_runtime::worker_process::node::NodeRuntime::trusted_node_candidates_for_kernel(
         )
-        .map_err(|_| NODE_UNAVAILABLE_ERR.to_owned())?;
+        .map_err(|_| {
+            if has_explicit_node {
+                NODE_CONFIGURED_UNUSABLE_ERR.to_owned()
+            } else {
+                NODE_UNAVAILABLE_ERR.to_owned()
+            }
+        })?;
     resolve_node_from_source(source, scratch, stopped, deadline, NODE_PROBE_TIMEOUT)
 }
 
@@ -603,14 +613,28 @@ mod tests {
         )
         .unwrap();
 
-        // Trusted Node >= v22 executable outside PATH (mimics installer-configured CHARIOX_NODE_BIN).
+        // Trusted Node >= v22 native executable outside PATH (mimics installer-configured CHARIOX_NODE_BIN).
         let custom_node = private_node_dir.join("node-custom");
+        let custom_src = private_node_dir.join("node-custom.c");
         let marker = dir.path().join("custom-node-ran");
-        let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v24.11.0; exit 0; fi\nprintf '%s' \"$0\" > '{}'\nout=\"$3\"\nprintf 'export const handlers = {{ register() {{}} }};\\n' > \"$out\"\n",
-            marker.display()
+        let marker_c = marker
+            .to_str()
+            .unwrap()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let c_source = format!(
+            "#include <stdio.h>\n#include <string.h>\nint main(int argc, char **argv){{if(argc>1&&strcmp(argv[1],\"--version\")==0){{puts(\"v24.11.0\");return 0;}}FILE *m=fopen(\"{marker_c}\",\"w\");if(m){{fputs(argv[0],m);fclose(m);}}if(argc>3){{FILE *o=fopen(argv[3],\"w\");if(o){{fputs(\"export const handlers = {{ register() {{}} }};\\n\",o);fclose(o);}}}}return 0;}}\n"
         );
-        fs::write(&custom_node, script).unwrap();
+        fs::write(&custom_src, c_source).unwrap();
+        let cc_status =
+            Command::new(std::env::var_os("CC").unwrap_or_else(|| std::ffi::OsString::from("cc")))
+                .args(["-O0", "-o"])
+                .arg(&custom_node)
+                .arg(&custom_src)
+                .status()
+                .expect("cc must be available to compile custom node test stub");
+        let _ = fs::remove_file(&custom_src);
+        assert!(cc_status.success(), "cc failed compiling custom_node");
         fs::set_permissions(&custom_node, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(
             tools.join("build-node.mjs"),
@@ -655,13 +679,43 @@ mod tests {
             .err()
             .expect("world-writable CHARIOX_NODE_BIN must fail closed");
         assert!(
-            err.message.contains("trusted Node.js >= 22"),
+            err.message.contains("CHARIOX_NODE_BIN")
+                && err.message.contains("wrapper scripts are not accepted"),
             "unexpected error: {}",
             err.message
         );
         assert!(
             !trap_marker.exists(),
             "untrusted CHARIOX_NODE_BIN must never execute"
+        );
+
+        // Trusted-permissions wrapper script CHARIOX_NODE_BIN must also be refused clearly.
+        let script_marker = dir.path().join("script-ran");
+        let script_node = private_node_dir.join("script-node");
+        fs::write(
+            &script_node,
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho v24.11.0\n",
+                script_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script_node, fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("CHARIOX_NODE_BIN", &script_node);
+        let script_err = build(&source, &scratch, &stopped)
+            .err()
+            .expect("wrapper script CHARIOX_NODE_BIN must fail closed");
+        assert!(
+            script_err.message.contains("CHARIOX_NODE_BIN")
+                && script_err
+                    .message
+                    .contains("wrapper scripts are not accepted"),
+            "unexpected wrapper-script error: {}",
+            script_err.message
+        );
+        assert!(
+            !script_marker.exists(),
+            "wrapper script CHARIOX_NODE_BIN must never execute"
         );
     }
 
@@ -710,9 +764,23 @@ mod tests {
         )
         .unwrap();
 
-        // Trusted Node candidate that hangs on --version unless killed by cancellation.
+        // Trusted native Node candidate that hangs on --version unless killed by cancellation.
         let stalled_node = private_node_dir.join("node-stalled");
-        fs::write(&stalled_node, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        let stalled_src = private_node_dir.join("node-stalled.c");
+        fs::write(
+            &stalled_src,
+            "#include <unistd.h>\nint main(void){sleep(60);return 0;}\n",
+        )
+        .unwrap();
+        let cc_status =
+            Command::new(std::env::var_os("CC").unwrap_or_else(|| std::ffi::OsString::from("cc")))
+                .args(["-O0", "-o"])
+                .arg(&stalled_node)
+                .arg(&stalled_src)
+                .status()
+                .expect("cc must be available to compile stalled node test stub");
+        let _ = fs::remove_file(&stalled_src);
+        assert!(cc_status.success(), "cc failed compiling stalled_node");
         fs::set_permissions(&stalled_node, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(tools.join("build-node.mjs"), b"// never reached\n").unwrap();
 

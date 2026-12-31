@@ -27,6 +27,16 @@ pub(in crate::worker_process) fn run(
     input: &[u8],
     limit: usize,
 ) -> Result<Vec<u8>, AotError> {
+    run_with_timeout(program, args, input, limit, Duration::from_secs(120))
+}
+
+pub(in crate::worker_process) fn run_with_timeout(
+    program: &Path,
+    args: &[&str],
+    input: &[u8],
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, AotError> {
     let child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -60,7 +70,7 @@ pub(in crate::worker_process) fn run(
         })?;
     let stdin = child.stdin.take().ok_or(AotError::Incompatible)?;
     let input = input.to_owned();
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + timeout;
     let writer = thread::Builder::new()
         .name("app-compiler-input".into())
         .spawn(move || {

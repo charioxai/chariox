@@ -1932,13 +1932,46 @@ fn release_layout_discovers_supported_node_lts_and_rejects_old_versions() {
     fs::copy(env!("CARGO_BIN_EXE_chariox-app-node-worker"), &worker_dest).unwrap();
     fs::set_permissions(&worker_dest, fs::Permissions::from_mode(0o555)).unwrap();
 
-    // Fake unsupported Node v18 binary in an owner-private directory earlier on PATH.
+    // Fake unsupported Node v18 native binary in an owner-private directory earlier on PATH.
     let old_dir = root.join("old-node-bin");
     fs::create_dir(&old_dir).unwrap();
     fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o700)).unwrap();
     let old_node = old_dir.join("node");
-    fs::write(&old_node, "#!/bin/sh\necho v18.20.0\n").unwrap();
+    let old_src = old_dir.join("node.c");
+    fs::write(
+        &old_src,
+        "#include <stdio.h>\nint main(void){puts(\"v18.20.0\");return 0;}\n",
+    )
+    .unwrap();
+    let cc_status = std::process::Command::new(
+        std::env::var_os("CC").unwrap_or_else(|| std::ffi::OsString::from("cc")),
+    )
+    .args(["-O0", "-o"])
+    .arg(&old_node)
+    .arg(&old_src)
+    .status()
+    .expect("cc must be available to compile v18 test binary");
+    let _ = fs::remove_file(&old_src);
+    assert!(cc_status.success(), "cc failed compiling old_node");
     fs::set_permissions(&old_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Wrapper script answering --version with v22 (e.g. asdf/nodenv shim or /usr/local/bin/node
+    // bash wrapper): contained workers cannot exec scripts, so discovery must skip it and an
+    // explicit CHARIOX_NODE_BIN pointing to it must fail closed.
+    let script_dir = root.join("script-node-bin");
+    fs::create_dir(&script_dir).unwrap();
+    fs::set_permissions(&script_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let script_sentinel = root.join("script-probe-sentinel");
+    let script_node = script_dir.join("node");
+    fs::write(
+        &script_node,
+        format!(
+            "#!/bin/sh\ntouch '{}'\necho v22.22.1\n",
+            script_sentinel.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script_node, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Untrusted world-writable directory with an executable `node` probe trap: must NEVER execute!
     let unsafe_dir = root.join("world-writable-bin");
@@ -1995,11 +2028,42 @@ fn release_layout_discovers_supported_node_lts_and_rejects_old_versions() {
         Err(AotError::Incompatible)
     ));
 
-    // Explicit CHARIOX_NODE_BIN pointing at unsupported Node fails closed (no silent fallback).
+    // When only a wrapper script is on PATH, discovery returns a plain "no Node" error without running it.
+    let only_script = std::env::join_paths([&script_dir]).unwrap();
+    assert!(matches!(
+        NodeRuntime::open_beside_dir(&bin_dir, None, Some(only_script.as_os_str())),
+        Err(AotError::Runtime)
+    ));
+    assert!(
+        !script_sentinel.exists(),
+        "wrapper script must never execute during discovery"
+    );
+
+    // Explicit CHARIOX_NODE_BIN pointing at a wrapper script fails closed (no silent fallback).
     let real_node = fs::canonicalize(find_node()).unwrap();
     let real_node_dir = real_node.parent().unwrap().to_path_buf();
-    let combined =
-        std::env::join_paths([PathBuf::from("."), unsafe_dir, old_dir, real_node_dir]).unwrap();
+    let combined = std::env::join_paths([
+        PathBuf::from("."),
+        unsafe_dir,
+        script_dir,
+        old_dir,
+        real_node_dir,
+    ])
+    .unwrap();
+    assert!(matches!(
+        NodeRuntime::open_beside_dir(
+            &bin_dir,
+            Some(script_node.as_os_str()),
+            Some(combined.as_os_str())
+        ),
+        Err(AotError::Runtime)
+    ));
+    assert!(
+        !script_sentinel.exists(),
+        "explicit wrapper script CHARIOX_NODE_BIN must never execute or fall back"
+    );
+
+    // Explicit CHARIOX_NODE_BIN pointing at unsupported Node fails closed (no silent fallback).
     assert!(matches!(
         NodeRuntime::open_beside_dir(
             &bin_dir,
@@ -2009,7 +2073,7 @@ fn release_layout_discovers_supported_node_lts_and_rejects_old_versions() {
         Err(AotError::Incompatible)
     ));
 
-    // Normal discovery skips relative PATH, world-writable trap, and v18, and discovers real Node LTS.
+    // Normal discovery skips relative PATH, world-writable trap, wrapper script, and v18, and discovers real Node LTS.
     let runtime = NodeRuntime::open_beside_dir(&bin_dir, None, Some(combined.as_os_str()))
         .expect("release bin/ without sibling node must discover supported Node LTS on PATH");
     assert!(!sentinel.exists(), "trap binary must remain unexecuted");

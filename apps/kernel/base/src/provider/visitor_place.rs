@@ -645,21 +645,24 @@ pub fn instructions(_shared: &Path, _files: &Path, change_shared: bool) -> Strin
 
 /// Node executable path written into visitor hook settings so no host path outside system
 /// folders appears in `settings.json`.
-pub fn hook_node_path() -> Option<PathBuf> {
-    let path = super::claude::hook_node()?;
+pub fn hook_node_path_for(path: &Path) -> PathBuf {
     #[cfg(target_os = "linux")]
     {
-        let real = path.canonicalize().unwrap_or(path);
+        let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if is_under_system_folder(&real) {
-            Some(real)
+            real
         } else {
-            Some(PathBuf::from(RUNTIME_NODE_MOUNT))
+            PathBuf::from(RUNTIME_NODE_MOUNT)
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Some(path)
+        path.to_path_buf()
     }
+}
+
+pub fn hook_node_path() -> Option<PathBuf> {
+    super::claude::hook_node().map(|path| hook_node_path_for(&path))
 }
 
 /// One ordered mount operation inside a visitor's Bubblewrap view.
@@ -971,7 +974,11 @@ pub fn fence(
             launch.pty_env_remove.push(name);
         }
     }
-    let real_node = super::claude::hook_node().and_then(|path| path.canonicalize().ok());
+    let real_node = match request.resolved_hook_node.as_ref() {
+        Some(Ok(path)) => path.canonicalize().ok(),
+        Some(Err(_)) => None,
+        None => super::claude::hook_node().and_then(|path| path.canonicalize().ok()),
+    };
     let hook_dir = match launch.pty_env.get("CHARIOX_CLAUDE_SETTINGS_FILE") {
         Some(host_settings_str) => {
             let hook_dir = Path::new(host_settings_str)

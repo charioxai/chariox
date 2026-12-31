@@ -15,11 +15,13 @@ impl ClaudeUsageCapture {
         &self.usage_file
     }
 
-    pub fn command(&self) -> String {
-        self.command_in(
+    #[cfg(test)]
+    pub fn command(&self) -> Result<String, DaemonError> {
+        let node = resolve_hook_node()?;
+        Ok(self.command_in(
             self.usage_file.parent().unwrap_or_else(|| Path::new("")),
-            &claude_hook_node_command(),
-        )
+            &claude_hook_node_command_for(&node),
+        ))
     }
 
     pub fn command_in(&self, root: &Path, node_command: &str) -> String {
@@ -42,22 +44,38 @@ impl ClaudeUsageCapture {
     }
 }
 
-pub fn claude_hook_node_command() -> String {
-    hook_node().map_or_else(|| "node".to_string(), |path| shell_quote_path(&path))
+pub fn claude_hook_node_command_for(node: &Path) -> String {
+    shell_quote_path(node)
 }
 
-/// The Node program Claude's hooks run; none when only the PATH names one.
-pub fn hook_node() -> Option<PathBuf> {
-    match chariox_app_runtime::worker_process::node::NodeRuntime::trusted_node_candidates_for_kernel(
+#[cfg(test)]
+pub fn claude_hook_node_command() -> Result<String, DaemonError> {
+    resolve_hook_node().map(|path| claude_hook_node_command_for(&path))
+}
+
+/// Resolves the trusted native Node.js (>= 22) executable Claude's hooks run.
+/// Never falls back silently to bare `"node"`.
+pub fn resolve_hook_node() -> Result<PathBuf, DaemonError> {
+    let configured = std::env::var_os("CHARIOX_NODE_BIN")
+        .as_deref()
+        .is_some_and(|value| !value.is_empty());
+    match chariox_app_runtime::worker_process::node::NodeRuntime::resolve_supported_node_for_kernel(
     ) {
-        Ok(chariox_app_runtime::worker_process::node::NodeCandidateSource::Explicit(path)) => {
-            Some(path)
-        }
-        Ok(chariox_app_runtime::worker_process::node::NodeCandidateSource::Discovered(
-            candidates,
-        )) => candidates.into_iter().next(),
-        Err(_) => None,
+        Ok(path) => Ok(path),
+        Err(_) if configured => Err(DaemonError::LocalTransport {
+            operation: "resolve claude hook node",
+            message: "CHARIOX_NODE_BIN points to a Node.js that is missing, older than 22, untrusted, or a wrapper script. Point CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then restart Chariox.".into(),
+        }),
+        Err(_) => Err(DaemonError::LocalTransport {
+            operation: "resolve claude hook node",
+            message: "This machine has no Node.js 22 or newer that Chariox can use for Claude hooks. Run Chariox Setup's repair on this machine (Setup brings its own) or install Node.js 22 or newer, then restart Chariox.".into(),
+        }),
     }
+}
+
+/// The Node.js (>= 22) program Claude's hooks run; none when no trusted Node >= 22 is found.
+pub fn hook_node() -> Option<PathBuf> {
+    resolve_hook_node().ok()
 }
 
 pub fn shell_quote_path(path: &Path) -> String {
@@ -163,7 +181,7 @@ mod tests {
         use std::io::Write;
         let root = super::super::mcp_config::create_claude_runtime_files_root().unwrap();
         let capture = materialize_claude_usage_capture(&root).unwrap();
-        let command = capture.command();
+        let command = capture.command().unwrap();
         let mut child = crate::process_spawn::command("/bin/sh")
             .arg("-c")
             .arg(&command)
@@ -189,5 +207,89 @@ mod tests {
         let captured: serde_json::Value =
             serde_json::from_slice(&fs::read(capture.usage_file()).unwrap()).unwrap();
         assert_eq!(captured, payload);
+    }
+
+    #[cfg(unix)]
+    fn compile_native_node_stub(dir: &Path, name: &str, c_source: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let src = dir.join(format!("{name}.c"));
+        let bin = dir.join(name);
+        fs::write(&src, c_source).unwrap();
+        let compiler = std::env::var_os("CC").unwrap_or_else(|| std::ffi::OsString::from("cc"));
+        let status = std::process::Command::new(compiler)
+            .args(["-O0", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .status()
+            .expect("cc must be available to compile native test stub");
+        let _ = fs::remove_file(&src);
+        assert!(status.success(), "cc failed compiling test stub {name}");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row3110_hook_node_skips_node_20_in_front_of_node_24() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_support::isolated_env_test!();
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r3110-hook-node");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let script_dir = dir.path().join("bin-script");
+        let node20_dir = dir.path().join("bin20");
+        let node24_dir = dir.path().join("bin24");
+        let home_dir = dir.path().join("home");
+        fs::create_dir(&script_dir).unwrap();
+        fs::create_dir(&node20_dir).unwrap();
+        fs::create_dir(&node24_dir).unwrap();
+        fs::create_dir(&home_dir).unwrap();
+        fs::set_permissions(&script_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&node20_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&node24_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&home_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let script_node = script_dir.join("node");
+        fs::write(&script_node, "#!/bin/sh\necho v22.22.1\n").unwrap();
+        fs::set_permissions(&script_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+        compile_native_node_stub(
+            &node20_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v20.20.2\");return 0;}\n",
+        );
+        let node24 = compile_native_node_stub(
+            &node24_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v24.20.0\");return 0;}\n",
+        );
+        let canonical24 = fs::canonicalize(&node24).unwrap();
+
+        std::env::remove_var("CHARIOX_NODE_BIN");
+        std::env::set_var("HOME", &home_dir);
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths([&script_dir, &node20_dir, &node24_dir]).unwrap(),
+        );
+        assert_eq!(
+            hook_node(),
+            Some(canonical24),
+            "Claude usage hook must skip wrapper script and Node 20 and select Node 24"
+        );
+
+        // Explicit CHARIOX_NODE_BIN pointing to a script is refused with no fallback to bare "node".
+        std::env::set_var("CHARIOX_NODE_BIN", &script_node);
+        assert_eq!(
+            hook_node(),
+            None,
+            "explicit wrapper script CHARIOX_NODE_BIN must be refused with no PATH fallback"
+        );
+        let err = claude_hook_node_command()
+            .expect_err("explicit wrapper script CHARIOX_NODE_BIN must not fall back to bare node")
+            .to_string();
+        assert!(
+            err.contains("CHARIOX_NODE_BIN") && err.contains("wrapper script"),
+            "expected clear CHARIOX_NODE_BIN refusal, got: {err}"
+        );
     }
 }

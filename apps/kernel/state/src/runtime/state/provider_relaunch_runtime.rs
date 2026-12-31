@@ -54,6 +54,21 @@ impl KernelRuntimeState {
                     .await;
                 return;
             }
+            let mut launch_request = launch_request;
+            if let Err(error) = state
+                .pre_resolve_provider_launch_hook_node(&mut launch_request)
+                .await
+            {
+                crate::logging::warn_with_fields(
+                    "daemon.provider",
+                    "provider policy relaunch hook node resolution failed",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                state
+                    .drop_leased_prompt_without_relaunch(terminated_run_id.as_deref(), &error)
+                    .await;
+                return;
+            }
             let started = match state.owned.start_provider_launch(launch_request) {
                 Ok(started) => started,
                 Err(error) => {

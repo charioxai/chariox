@@ -387,7 +387,7 @@ pub(super) async fn resolve_local_gateway_node(
             tracing::warn!(
                 operation,
                 error = ?error,
-                "configured Node.js binary is missing or untrusted"
+                "configured Node.js binary is missing, untrusted, or not a native executable"
             );
             Err(fail(format!(
                 "Node.js 22 or newer is needed to start the {server_label}. Check the Node.js installation on this machine and try again."

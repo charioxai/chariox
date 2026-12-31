@@ -11,7 +11,7 @@ import { tmpdir } from "node:os"
 import test from "node:test"
 import { completionText, deviceEnroll, installLocal, openPage, targetPlatform, publicUrl } from "./installer.mjs"
 import { setupFixture } from "./fixture.mjs"
-import { privateUserGroup } from "./node.mjs"
+import { isNativeExecutableMagic, privateUserGroup } from "./node.mjs"
 import { linuxNodeArtifact } from "../../scripts/build-chariox-setup.mjs"
 import { launchdDefinition, launchdManager } from "./launchd.mjs"
 import { command, runMachine, requireUserManager } from "./machine/remote.mjs"
@@ -528,6 +528,14 @@ async function nodeHarness(t, { platform = "linux-x64", ...overrides } = {}) {
   const h = await harness(t, { platform, ...overrides }), notices = [], name = `node-v24.20.0-${platform}`
   const base = h.options.releaseBase, bin = join(h.dir, "bin"); await mkdir(bin)
   const program = async (path, version, mode = 0o755) => {
+    await mkdir(dirname(path), { recursive: true })
+    const src = `${path}.c`
+    await writeFile(src, `#include <stdio.h>\nint main(void){puts("v${version}");return 0;}\n`)
+    execFileSync(process.env.CC || "cc", ["-O0", "-o", path, src])
+    await rm(src, { force: true })
+    await chmod(path, mode)
+  }
+  const script = async (path, version, mode = 0o755) => {
     await mkdir(dirname(path), { recursive: true }); await writeFile(path, `#!/bin/sh\necho v${version}\n`); await chmod(path, mode)
   }
   const files = join(h.dir, "node-build")
@@ -537,7 +545,7 @@ async function nodeHarness(t, { platform = "linux-x64", ...overrides } = {}) {
   const nodeArtifact = { version: "24.20.0", url: `${base}/${name}.tar.gz`, sha256: createHash("sha256").update(bytes).digest("hex"), size: bytes.length }
   Object.assign(h.options, { nodeArtifact, nodeSystemBins: [], providerEnv: { HOME: h.home, PATH: bin }, notice: line => notices.push(line) })
   const folder = join(h.home, ".local/share/chariox/node")
-  return { ...h, bin, program, notices, folder, node: join(folder, "bin/node"), downloads: () => h.requests.filter(path => path.includes("/node-v")).length,
+  return { ...h, bin, program, script, notices, folder, node: join(folder, "bin/node"), downloads: () => h.requests.filter(path => path.includes("/node-v")).length,
     path: async () => (await readFile(join(h.home, ".config/systemd/user/chariox-machine-local.service"), "utf8")).match(/(?<=^Environment="PATH=).*(?="$)/gm).at(-1) }
 }
 
@@ -560,12 +568,22 @@ test("Setup uses a Node.js the kernel accepts and downloads none", async t => {
 })
 
 test("Setup brings its Node.js beside one the kernel refuses and leaves that one as it is", async t => {
-  for (const [version, mode] of [["18.19.1", 0o755], ["24.20.0", 0o757]]) {
-    const h = await nodeHarness(t), theirs = join(h.bin, "node"); await h.program(theirs, version, mode)
+  for (const [kind, version, mode] of [["program", "18.19.1", 0o755], ["program", "24.20.0", 0o757], ["script", "22.22.1", 0o755]]) {
+    const h = await nodeHarness(t), theirs = join(h.bin, "node")
+    await h[kind](theirs, version, mode)
     await installLocal(h.options)
     assert.equal(h.downloads(), 1); assert.equal(await h.path(), `${h.bin}:${h.folder}/bin`)
     assert.equal(execFileSync(theirs, { encoding: "utf8" }), `v${version}\n`); assert.equal((await lstat(theirs)).mode & 0o777, mode)
   }
+})
+
+test("Setup native executable check accepts ELF on Linux and Mach-O on macOS and rejects wrapper scripts", () => {
+  assert.equal(isNativeExecutableMagic(Buffer.from([0x7f, 0x45, 0x4c, 0x46]), "linux"), true)
+  assert.equal(isNativeExecutableMagic(Buffer.from("#!/bin/sh\n"), "linux"), false)
+  assert.equal(isNativeExecutableMagic(Buffer.from([0xcf, 0xfa, 0xed, 0xfe]), "darwin"), true)
+  assert.equal(isNativeExecutableMagic(Buffer.from([0xca, 0xfe, 0xba, 0xbe]), "darwin"), true)
+  assert.equal(isNativeExecutableMagic(Buffer.from("#!/bin/sh\n"), "darwin"), false)
+  assert.equal(isNativeExecutableMagic(Buffer.from([0x7f, 0x45, 0x4c, 0x46]), "darwin"), false)
 })
 
 test("Setup runs no Node.js that fails its pinned checksum and publishes no service", async t => {

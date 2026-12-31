@@ -240,6 +240,16 @@ pub fn prepare_claude_native_tui_files(
     let permission_response_dir = root.path().join("permission-responses");
     let settings_file = root.path().join("settings.json");
     let hook_handler_file = root.path().join("hook-handler.mjs");
+    let hook_node = match &request.resolved_hook_node {
+        Some(Ok(path)) => path.clone(),
+        Some(Err(message)) => {
+            return Err(DaemonError::LocalTransport {
+                operation: "resolve claude hook node",
+                message: message.clone(),
+            });
+        }
+        None => super::usage_capture::resolve_hook_node()?,
+    };
     let usage_capture = materialize_claude_usage_capture(&root)?;
     let usage_file = usage_capture.usage_file().to_path_buf();
     let terminal_pane = (!request.client_interface.is_chariox()
@@ -283,12 +293,11 @@ pub fn prepare_claude_native_tui_files(
         root.path().to_path_buf()
     };
     let hook_node_cmd = if visitor {
-        crate::provider::visitor_place::hook_node_path().map_or_else(
-            || "node".to_string(),
-            |path| super::usage_capture::shell_quote_path(&path),
-        )
+        super::usage_capture::shell_quote_path(&crate::provider::visitor_place::hook_node_path_for(
+            &hook_node,
+        ))
     } else {
-        super::usage_capture::claude_hook_node_command()
+        super::usage_capture::claude_hook_node_command_for(&hook_node)
     };
     let settings_hook_handler = settings_root.join("hook-handler.mjs");
     let settings_events_file = settings_root.join("events.jsonl");
@@ -322,11 +331,7 @@ pub fn prepare_claude_native_tui_files(
         .collect::<Vec<_>>();
     let mut status_line = serde_json::json!({
         "type": "command",
-        "command": if visitor {
-            usage_capture.command_in(&settings_root, &hook_node_cmd)
-        } else {
-            usage_capture.command()
-        }
+        "command": usage_capture.command_in(&settings_root, &hook_node_cmd)
     });
     if terminal_pane.is_some() {
         status_line["refreshInterval"] = CLAUDE_PANE_STATUS_REFRESH_SECS.into();
