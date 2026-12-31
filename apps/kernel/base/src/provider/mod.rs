@@ -130,11 +130,18 @@ pub use claude::{claude_provider_catalog_cached, invalidate_claude_account_catal
 pub use claude::{prepare_claude_launch_state, trusted_workspace_notice, CLAUDE_START_BUDGET};
 
 pub mod process_owner;
+#[cfg(any(test, feature = "test-support"))]
+pub use claude::{
+    claude_hook_binary_bind_paths, prepare_claude_native_tui_files_with_hook_binary,
+    run_claude_native_hook_for_test_subprocess,
+};
 pub use claude::{
     claude_native_hidden_context_room, ensure_claude_native_hidden_context_fits,
-    fit_claude_native_hidden_context, CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES,
-    CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS, CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS,
-    CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES,
+    fit_claude_native_hidden_context, permission_hook_wait_duration,
+    run_claude_native_hook_from_process, CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES,
+    CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS, CLAUDE_NATIVE_HOOK_ARG, CLAUDE_NATIVE_HOOK_BINARY_NAME,
+    CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES, CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS,
+    CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS, CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES,
 };
 pub use claude::{claude_provider_catalog, plan_claude_launch, resolve_claude_executable};
 pub use claude::{

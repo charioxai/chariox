@@ -1404,6 +1404,9 @@ pub fn apply_managed_provider_isolation(
         );
         for root in runtime_roots {
             append_bind(&mut args, &root, &root, &mut created_directories);
+            for (real, target) in super::claude::claude_hook_binary_bind_paths(&root) {
+                append_read_only_bind(&mut args, &real, &target, &mut created_directories);
+            }
         }
         for root in &workspace_roots {
             if !early_workspace_roots.contains(&root)
