@@ -92,9 +92,9 @@ test('the Linux release job executes the bundled kernel on minimal Ubuntu', () =
 test('the release build compiles the WASM and Node App workers with the kernel and ships them in bin/', () => {
   // The step may carry an env: block (the release version, #1611) before its run script; the script is what is checked.
   const build = workflow.match(/- name: Build the kernel, relay and helpers\n(?:\s{8}env:\n(?:\s{10}.*\n)+)?\s+run: \|\n((?:\s{10}.*\n)+)/)?.[1] ?? '';
-  assert.match(build, /bins=\(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker chariox-app-node-worker\)/);
-  assert.match(build, /cargo build --release --locked \$\{\{ matrix\.kernel_features \}\} -p chariox-kernel .*-p chariox-app-wasm-worker -p chariox-app-node-worker /);
-  assert.match(build, /cp target\/release\/\{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker\} unsigned\/bin\//);
+  assert.match(build, /bins=\(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker chariox-app-node-worker chariox-claude-hook\)/);
+  assert.match(build, /cargo build --release --locked \$\{\{ matrix\.kernel_features \}\} -p chariox-kernel .*-p chariox-app-wasm-worker -p chariox-app-node-worker -p chariox-claude-hook /);
+  assert.match(build, /cp target\/release\/\{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker,chariox-claude-hook\} unsigned\/bin\//);
 });
 
 test('the release build refuses a worker that does not report its identity', () => {

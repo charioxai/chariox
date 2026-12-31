@@ -420,18 +420,17 @@ fn sibling_standalone_hook(kernel_binary: &Path) -> Option<PathBuf> {
     } else {
         CLAUDE_NATIVE_HOOK_STANDALONE_NAME.to_string()
     };
-    let sibling = kernel_binary.parent()?.join(name);
+    // Prefer the un-canonicalized parent first (preserving `<setup>/current/bin` for atomic
+    // release flips), then fall back to the canonicalized target's directory when `kernel_binary`
+    // is a standalone symlink (for example `~/.local/bin/chariox-kernel -> /.../bin/chariox-kernel`).
+    if let Some(sibling) = kernel_binary.parent().map(|parent| parent.join(&name)) {
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    let canonical = kernel_binary.canonicalize().ok()?;
+    let sibling = canonical.parent()?.join(&name);
     sibling.is_file().then_some(sibling)
-}
-
-fn is_standalone_hook_binary(target: &Path) -> bool {
-    target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name == CLAUDE_NATIVE_HOOK_STANDALONE_NAME
-                || name == format!("{CLAUDE_NATIVE_HOOK_STANDALONE_NAME}.exe")
-        })
 }
 
 pub(in crate::provider) fn preferred_claude_hook_target() -> Result<PathBuf, DaemonError> {
@@ -550,15 +549,16 @@ fn shell_quote_path(path: &Path) -> String {
 }
 
 fn hook_invocation_args(target: &Path) -> &'static str {
-    if is_standalone_hook_binary(target) {
-        return "";
-    }
+    // Keep `--claude-native-hook` even for the standalone `chariox-claude-hook` binary (which
+    // ignores argv at zero cost) so hot-reload / rollback adoption falling back to `chariox-kernel`
+    // never execs `chariox-kernel` with 0 arguments.
     #[cfg(any(test, feature = "test-support"))]
     {
         if is_cargo_test_harness_binary(target) {
             return "claude_native_hook_test_subprocess --ignored --nocapture";
         }
     }
+    let _ = target;
     CLAUDE_NATIVE_HOOK_ARG
 }
 
@@ -2526,6 +2526,28 @@ mod tests {
             Some(standalone.as_path())
         );
 
+        // Symlinked kernel falls back to canonicalized parent when no sibling sits beside the link,
+        // and prefers the un-canonicalized link parent when a sibling does sit there.
+        #[cfg(unix)]
+        {
+            let link_dir = dir.path().join("link-bin");
+            fs::create_dir_all(&link_dir).unwrap();
+            let linked_kernel = link_dir.join("chariox-kernel");
+            std::os::unix::fs::symlink(&kernel, &linked_kernel).unwrap();
+            assert_eq!(
+                super::sibling_standalone_hook(&linked_kernel).as_deref(),
+                Some(standalone.canonicalize().unwrap().as_path())
+            );
+            let link_dir_hook = link_dir.join(super::CLAUDE_NATIVE_HOOK_STANDALONE_NAME);
+            fs::write(&link_dir_hook, b"link-hook").unwrap();
+            assert_eq!(
+                super::sibling_standalone_hook(&linked_kernel).as_deref(),
+                Some(link_dir_hook.as_path())
+            );
+        }
+
+        // Both standalone and kernel fallback invocations keep `--claude-native-hook` so adoption
+        // across releases (standalone -> kernel fallback) never execs `chariox-kernel` with 0 args.
         let standalone_cmd = super::claude_native_hook_command(
             &dir.path().join("chariox-hook"),
             &standalone,
@@ -2536,12 +2558,8 @@ mod tests {
             Some(0),
         );
         assert!(
-            !standalone_cmd.contains(super::CLAUDE_NATIVE_HOOK_ARG),
-            "standalone binary invocation should not need --claude-native-hook: {standalone_cmd}"
-        );
-        assert!(
-            !standalone_cmd.ends_with(' '),
-            "standalone binary invocation should not leave a trailing space: {standalone_cmd:?}"
+            standalone_cmd.ends_with(super::CLAUDE_NATIVE_HOOK_ARG),
+            "standalone invocation must keep --claude-native-hook for safe adopt fallback: {standalone_cmd}"
         );
 
         let fallback_cmd = super::claude_native_hook_command(

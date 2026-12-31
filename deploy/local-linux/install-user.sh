@@ -60,6 +60,7 @@ WORKER=$BIN_DIR/chariox-app-wasm-worker
 CODEC_DIR=$LIB_DIR/display-codecs
 CODEC_FILES=(libavcodec.so.61 libavutil.so.59 libva.so.2 libva-drm.so.2 libdrm.so.2 COPYING.LGPLv2.1 COPYING.VAAPI-MIT FFMPEG-NOTICE.txt)
 NODE_WORKER=$BIN_DIR/chariox-app-node-worker
+CLAUDE_HOOK=$BIN_DIR/chariox-claude-hook
 START=$LIB_DIR/start-kernel.sh
 UNIT=$HOME/.config/systemd/user/chariox-kernel.service
 NODE_ENV_FILE=$HOME/.config/chariox/node-runtime.env
@@ -306,10 +307,13 @@ put_symlink() {
 }
 
 compute_release_id() {
-  local cli_src=$1 kernel_src=$2 worker_src=$3 node_worker_src=$4 codec_src_dir=$5
+  local cli_src=$1 kernel_src=$2 worker_src=$3 node_worker_src=$4 codec_src_dir=$5 claude_hook_src=${6:-}
   local file
   {
     sha256sum -- "$cli_src" "$kernel_src" "$worker_src" "$node_worker_src" | awk '{print $1}'
+    if [[ -n "$claude_hook_src" ]]; then
+      sha256sum -- "$claude_hook_src" | awk '{print $1}'
+    fi
     for file in "${CODEC_FILES[@]}"; do
       sha256sum -- "$codec_src_dir/$file" | awk '{print $1}'
     done
@@ -322,12 +326,17 @@ release_file_matches() {
 }
 
 release_dir_matches() {
-  local dir=$1 cli_src=$2 kernel_src=$3 worker_src=$4 node_worker_src=$5 codec_src_dir=$6
+  local dir=$1 cli_src=$2 kernel_src=$3 worker_src=$4 node_worker_src=$5 codec_src_dir=$6 claude_hook_src=${7:-}
   is_installer_owned_release_dir "$dir" || return 1
   release_file_matches "$cli_src" "$dir/bin/chariox" 0755 || return 1
   release_file_matches "$kernel_src" "$dir/bin/chariox-kernel" 0755 || return 1
   release_file_matches "$worker_src" "$dir/bin/chariox-app-wasm-worker" 0555 || return 1
   release_file_matches "$node_worker_src" "$dir/bin/chariox-app-node-worker" 0555 || return 1
+  if [[ -n "$claude_hook_src" ]]; then
+    release_file_matches "$claude_hook_src" "$dir/bin/chariox-claude-hook" 0755 || return 1
+  elif [[ -e "$dir/bin/chariox-claude-hook" || -L "$dir/bin/chariox-claude-hook" ]]; then
+    return 1
+  fi
   local file
   for file in "${CODEC_FILES[@]}"; do
     release_file_matches "$codec_src_dir/$file" "$dir/lib/chariox/display-codecs/$file" 0644 || return 1
@@ -339,14 +348,14 @@ release_dir_matches() {
 # versioned directory under $RELEASES_DIR/<release_id> so any running kernel keeps the exact
 # files it started with until hot reload completes.
 stage_release() {
-  local release_id=$1 cli_src=$2 kernel_src=$3 worker_src=$4 node_worker_src=$5 codec_src_dir=$6
+  local release_id=$1 cli_src=$2 kernel_src=$3 worker_src=$4 node_worker_src=$5 codec_src_dir=$6 claude_hook_src=${7:-}
   is_valid_release_id "$release_id" || die "invalid release identifier: $release_id"
   local release_dir="$RELEASES_DIR/$release_id"
   ensure_real_dir "$HOME/.local" 0755
   ensure_real_dir "$HOME/.local/lib" 0755
   ensure_real_dir "$LIB_DIR" 0755
   ensure_real_dir "$RELEASES_DIR" 0755
-  if release_dir_matches "$release_dir" "$cli_src" "$kernel_src" "$worker_src" "$node_worker_src" "$codec_src_dir"; then
+  if release_dir_matches "$release_dir" "$cli_src" "$kernel_src" "$worker_src" "$node_worker_src" "$codec_src_dir" "$claude_hook_src"; then
     return 0
   fi
   if [[ -e "$release_dir" || -L "$release_dir" ]]; then
@@ -371,6 +380,9 @@ stage_release() {
   install -m 0755 -- "$kernel_src" "$staging/bin/chariox-kernel" || die "failed to stage chariox-kernel"
   install -m 0555 -- "$worker_src" "$staging/bin/chariox-app-wasm-worker" || die "failed to stage chariox-app-wasm-worker"
   install -m 0555 -- "$node_worker_src" "$staging/bin/chariox-app-node-worker" || die "failed to stage chariox-app-node-worker"
+  if [[ -n "$claude_hook_src" ]]; then
+    install -m 0755 -- "$claude_hook_src" "$staging/bin/chariox-claude-hook" || die "failed to stage chariox-claude-hook"
+  fi
   for file in "${CODEC_FILES[@]}"; do
     install -m 0644 -- "$codec_src_dir/$file" "$staging/lib/chariox/display-codecs/$file" || die "failed to stage $file"
   done
@@ -1084,12 +1096,17 @@ case "$command" in
     [[ ! -L "$CODEC_DIR" ]] || die "$CODEC_DIR must not be a symlink"
     [[ ! -e "$CURRENT" || -L "$CURRENT" ]] || die "$CURRENT must be a symlink"
     prev_release_id=$(active_release_id || true)
-    release_id=$(compute_release_id "$cli" "$kernel" "$worker" "$node_worker" "$bundle_codecs")
+    claude_hook=""
+    if [[ -f "$(dirname -- "$kernel")/chariox-claude-hook" && -x "$(dirname -- "$kernel")/chariox-claude-hook" ]]; then
+      claude_hook=$(dirname -- "$kernel")/chariox-claude-hook
+    fi
+    release_id=$(compute_release_id "$cli" "$kernel" "$worker" "$node_worker" "$bundle_codecs" "$claude_hook")
 
     # Determine per-file change status before switching $CURRENT so stdout stays accurate.
     cli_unchanged=0
     worker_unchanged=0
     node_worker_unchanged=0
+    claude_hook_unchanged=0
     kernel_unchanged=0
     codec_unchanged=()
     installed_facade_matches "$cli" "$CLI" "../lib/chariox/current/bin/chariox" 0755 && cli_unchanged=1
@@ -1102,11 +1119,14 @@ case "$command" in
       fi
     done
     installed_facade_matches "$node_worker" "$NODE_WORKER" "../lib/chariox/current/bin/chariox-app-node-worker" 0555 && node_worker_unchanged=1
+    if [[ -n "$claude_hook" ]]; then
+      installed_facade_matches "$claude_hook" "$CLAUDE_HOOK" "../lib/chariox/current/bin/chariox-claude-hook" 0755 && claude_hook_unchanged=1
+    fi
     installed_facade_matches "$kernel" "$KERNEL" "../lib/chariox/current/bin/chariox-kernel" 0755 && kernel_unchanged=1
 
     BACKUP_DIR=$(mktemp -d "$LOCK_DIR/.install-backup.XXXXXX") || die "failed to create backup directory"
     TX_ACTIVE=1
-    stage_release "$release_id" "$cli" "$kernel" "$worker" "$node_worker" "$bundle_codecs"
+    stage_release "$release_id" "$cli" "$kernel" "$worker" "$node_worker" "$bundle_codecs" "$claude_hook"
     ensure_real_dir "$BIN_DIR" 0755
     ensure_real_dir "$CODEC_DIR" 0755
     if put_symlink "releases/$release_id" "$CURRENT"; then
@@ -1137,6 +1157,14 @@ case "$command" in
       reload_only=1
     else
       say "unchanged $NODE_WORKER"
+    fi
+    if [[ -n "$claude_hook" ]]; then
+      if put_symlink "../lib/chariox/current/bin/chariox-claude-hook" "$CLAUDE_HOOK" || (( ! claude_hook_unchanged )); then
+        say "install $CLAUDE_HOOK"
+        reload_only=1
+      else
+        say "unchanged $CLAUDE_HOOK"
+      fi
     fi
     if put_symlink "../lib/chariox/current/bin/chariox-kernel" "$KERNEL" || (( ! kernel_unchanged )); then
       say "install $KERNEL"
