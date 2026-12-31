@@ -2979,3 +2979,115 @@ async fn row2505_talk_out_of_band_streamed_sentences_preserve_pending_user_follo
         .await
         .unwrap();
 }
+
+#[test]
+fn row_2521_overlapping_stored_agent_readbacks_do_not_mirror_twice() {
+    let shared = Shared::new(
+        "conv-row-2521-readback",
+        VoiceConversationTarget {
+            session_id: "sess-1".to_owned(),
+            agent_id: "agent-1".to_owned(),
+        },
+        "Home".to_owned(),
+        VoiceConversationEngine::Live {
+            provider_id: "openai".to_owned(),
+            stand_in: true,
+        },
+    );
+    let mut mirror = shared.history_mirror.subscribe();
+    let mut feed = shared.feed.subscribe();
+    let mut replies = super::TalkReplies::default();
+
+    // Two pane-stored agent answers complete before the first readback starts.
+    // Neither readback may mirror into pane history (the answers already stand in the pane),
+    // while both captions still reach the live watch feed and a later direct reply mirrors once.
+    replies.apply(
+        &shared,
+        DuplexAction::AgentToolCompleted {
+            call_id: "call_1".to_owned(),
+            prompt: "Check the calendar".to_owned(),
+            reply: "Your dentist appointment is at ten.".to_owned(),
+            stored_in_pane: true,
+        },
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::AgentToolCompleted {
+            call_id: "call_2".to_owned(),
+            prompt: "Check the train".to_owned(),
+            reply: "The next train leaves at four fifteen.".to_owned(),
+            stored_in_pane: true,
+        },
+    );
+
+    // Readback 1.
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Your dentist appointment is at ten.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // Readback 2: must also be suppressed from pane history instead of mirroring verbatim.
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "The next train leaves at four fifteen.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // Subsequent direct voice answer still mirrors once.
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Happy to help.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    let mut mirrored_voice = Vec::new();
+    while let Ok(event) = mirror.try_recv() {
+        if let VoiceConversationFeedEvent::Caption {
+            speaker: VoiceCaptionSpeaker::Voice,
+            text,
+            ..
+        } = event
+        {
+            mirrored_voice.push(text);
+        }
+    }
+    let mut feed_voice = Vec::new();
+    while let Ok(event) = feed.try_recv() {
+        if let VoiceConversationFeedEvent::Caption {
+            speaker: VoiceCaptionSpeaker::Voice,
+            text,
+            ..
+        } = event
+        {
+            feed_voice.push(text);
+        }
+    }
+
+    assert_eq!(
+        feed_voice,
+        vec![
+            "Your dentist appointment is at ten.".to_owned(),
+            "The next train leaves at four fifteen.".to_owned(),
+            "Happy to help.".to_owned(),
+        ],
+        "live feed must still carry every spoken caption"
+    );
+    assert_eq!(
+        mirrored_voice,
+        vec!["Happy to help.".to_owned()],
+        "both overlapping pane-stored agent readbacks must be suppressed from history_mirror"
+    );
+}

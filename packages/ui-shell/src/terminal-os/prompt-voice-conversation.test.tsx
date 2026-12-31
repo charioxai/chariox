@@ -598,3 +598,44 @@ test("Row 2567: PromptSound never opens the microphone during read-aloud by defa
   assert.equal(bargeInTriggers, 1, "explicit opt-in still interrupts on sustained speech")
   await unmountHost()
 })
+
+test("Row 2521: starting full-duplex Talk clears any standing prompt banner and normal Talk closure leaves no standing banner in the way", async t => {
+  const { DictationRecorderError } = await import("@chariox/terminal-domain")
+  const audio = fakeAudioDriver()
+  const failingDictation: import("@chariox/terminal-domain").DictationRecorder = {
+    async begin() { throw new DictationRecorderError("microphoneUnavailable") },
+  }
+  const shell = await mount(t, { compact: true, dictation: failingDictation, voiceAudioDriver: audio.driver })
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await shell.openRoom()
+  await settle(60)
+
+  // 1. Trigger a standing prompt banner before starting full-duplex Talk.
+  const micBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-microphone']")!
+  const talkBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-voice-conversation']")!
+  await act(async () => { micBtn.click() })
+  await settle(60)
+  assert.ok(shell.doc.querySelector("[data-dictation-problem]"), "standing prompt banner appears before Talk starts")
+
+  // 2. Starting full-duplex Talk must clear any standing banner above the Prompt bar.
+  await act(async () => { talkBtn.click() })
+  await settle(60)
+  assert.equal(talkBtn.dataset.voiceState, "listening", "full-duplex Talk is active")
+  assert.equal(
+    shell.doc.querySelector("[data-dictation-problem]"),
+    null,
+    "no standing notice may stay above the Prompt bar while full-duplex Talk runs",
+  )
+
+  // 3. Normal kernel closure of full-duplex Talk must not leave a standing alert banner in the way.
+  await act(async () => {
+    shell.kernel.emitVoiceConversation("voice-1", { kind: "ended", reason: "You ended the conversation." })
+  })
+  await settle(40)
+  assert.equal(talkBtn.dataset.voiceState, undefined, "Talk returned to idle")
+  assert.equal(
+    shell.doc.querySelector("[data-dictation-problem]"),
+    null,
+    "normal Talk closure must not raise a standing prompt banner",
+  )
+})

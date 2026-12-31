@@ -2140,3 +2140,128 @@ async fn row2505_active_response_defers_request_response_and_requeues_rejected_o
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn row_2521_odd_byte_audio_deltas_stay_sample_aligned_and_reset_on_interruption() {
+    let sine_pcm16 = |freq_hz: f32, samples: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(samples * 2);
+        for i in 0..samples {
+            let phase = 2.0 * std::f32::consts::PI * freq_hz * (i as f32) / 24_000.0;
+            let s = (0.1 * 32_767.0 * phase.sin()).round() as i16;
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    };
+
+    // Reply 1: clean 440 Hz -20 dBFS sine wave (1,600 samples = 3,200 B) split at odd 1,599 + 1,601 B.
+    let reply1_expected = sine_pcm16(440.0, 1_600);
+    let reply1_part1 = base64::engine::general_purpose::STANDARD.encode(&reply1_expected[..1_599]);
+    let reply1_part2 = base64::engine::general_purpose::STANDARD.encode(&reply1_expected[1_599..]);
+    // Reply 2: truncated odd-length delta (159 B) interrupted by barge-in.
+    let reply2_odd = base64::engine::general_purpose::STANDARD.encode(vec![0x5A_u8; 159]);
+    // Reply 3: clean 880 Hz sine wave (800 samples = 1,600 B) after interruption.
+    let reply3_expected = sine_pcm16(880.0, 800);
+    let reply3_b64 = base64::engine::general_purpose::STANDARD.encode(&reply3_expected);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _setup = next_ws_json(&mut ws).await;
+
+        for frame in [
+            json!({ "type": "response.created" }),
+            json!({ "type": "response.output_audio.delta", "delta": reply1_part1 }),
+            json!({ "type": "response.output_audio.delta", "delta": reply1_part2 }),
+            json!({ "type": "response.done" }),
+            json!({ "type": "response.created" }),
+            json!({ "type": "response.output_audio.delta", "delta": reply2_odd }),
+            json!({ "type": "input_audio_buffer.speech_started" }),
+        ] {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        let cancel = next_ws_json(&mut ws).await;
+        assert_eq!(cancel["type"], "response.cancel");
+
+        for frame in [
+            json!({ "type": "response.created" }),
+            json!({ "type": "response.output_audio.delta", "delta": reply3_b64 }),
+            json!({ "type": "response.done" }),
+        ] {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        while let Some(frame) = ws.next().await {
+            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    });
+
+    let manager = DuplexSessionManager::with_test_config(static_resolver(), Some(ws_url), 2, 4);
+    let mut started = manager
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .unwrap();
+
+    let mut reply1_got = Vec::new();
+    let mut reply3_got = Vec::new();
+    let mut reply_idx = 0usize;
+    let mut saw_stop = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let action = tokio::time::timeout(Duration::from_secs(3), started.actions.recv())
+            .await
+            .expect("timed out waiting for duplex action")
+            .expect("action channel closed early");
+        match action {
+            DuplexAction::Mark(DuplexMark::ResponseStarted) => {
+                reply_idx += 1;
+            }
+            DuplexAction::PlayAudio { pcm, .. } => {
+                assert!(
+                    pcm.len().is_multiple_of(2),
+                    "Row 2521: every PlayAudio chunk leaving the kernel must be PCM16LE even-byte aligned (reply {reply_idx}, got {} bytes)",
+                    pcm.len()
+                );
+                if reply_idx == 1 {
+                    reply1_got.extend_from_slice(&pcm);
+                } else if reply_idx == 3 {
+                    reply3_got.extend_from_slice(&pcm);
+                }
+            }
+            DuplexAction::StopPlayback => {
+                saw_stop = true;
+            }
+            DuplexAction::Mark(DuplexMark::ResponseFinished) if reply_idx == 3 => {
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_stop, "interruption must emit StopPlayback");
+    assert_eq!(
+        reply1_got, reply1_expected,
+        "Row 2521: odd-byte split across AudioDelta must reassemble sample-for-sample without byte-swap"
+    );
+    assert_eq!(
+        reply3_got, reply3_expected,
+        "Row 2521: leftover odd byte from an interrupted reply must reset before the next reply"
+    );
+
+    manager
+        .stop_session(OWNER_A, &started.summary.session_id)
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
