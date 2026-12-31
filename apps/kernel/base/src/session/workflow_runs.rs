@@ -11,7 +11,7 @@ use super::workflow_run_records::{WorkflowMessage, WorkflowNodeRun};
 use super::workflow_scheduling::{
     WorkflowPublicationInvocationEnvelope, WorkflowQueuedPromptSource,
 };
-use super::workflow_turns::WorkflowRunStatus;
+use super::workflow_turns::{WorkflowNodeRunStatus, WorkflowRunStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
@@ -278,6 +278,23 @@ impl WorkflowRun {
         self.runtime_instance_id = Some(runtime_instance_id.into());
         self.invocation_source = invocation_source;
         self.runtime_agent_ids_by_node = runtime_agent_ids_by_node;
+    }
+
+    /// The step whose final answer the kernel accepted and the run has not taken over yet.
+    pub fn answered_node_run_id(&self) -> Option<&str> {
+        self.node_runs
+            .iter()
+            .find(|node_run| node_run.has_valid_pending_final_output())
+            .map(WorkflowNodeRun::id)
+    }
+
+    /// The step's work is done: it completed, or its accepted final answer stands.
+    pub fn step_is_done(&self, workflow_node_run_id: &str) -> bool {
+        self.node_runs.iter().any(|node_run| {
+            node_run.id() == workflow_node_run_id
+                && (node_run.status() == WorkflowNodeRunStatus::Completed
+                    || (!self.status.is_terminal() && node_run.has_valid_pending_final_output()))
+        })
     }
 
     pub fn active_node_run_id(&self) -> Option<&str> {

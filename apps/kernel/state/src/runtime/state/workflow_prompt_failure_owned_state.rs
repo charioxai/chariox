@@ -5,13 +5,27 @@
 
 use super::*;
 
-struct WorkflowPromptFailureRollback {
+pub(super) struct WorkflowPromptFailureRollback {
     workflow_run: crate::session::WorkflowRun,
     runtime_instance: Option<crate::session::WorkflowEndpointRuntimeInstance>,
 }
 
+/// The step's end is already decided: its run was paused or has ended, or the step completed.
+/// Whatever ends its turn afterwards changes nothing of it.
+fn workflow_step_is_settled(
+    workflow_run: &crate::session::WorkflowRun,
+    workflow_node_run_id: &str,
+) -> bool {
+    workflow_run.status() == crate::session::WorkflowRunStatus::Paused
+        || workflow_run.status().is_terminal()
+        || workflow_run.node_runs().iter().any(|node_run| {
+            node_run.id() == workflow_node_run_id
+                && node_run.status() == crate::session::WorkflowNodeRunStatus::Completed
+        })
+}
+
 impl KernelRuntimeOwnedState {
-    fn workflow_run_before_prompt_failure(
+    pub(super) fn workflow_run_before_prompt_failure(
         &self,
         session_id: &str,
         workflow_run_id: &str,
@@ -34,7 +48,7 @@ impl KernelRuntimeOwnedState {
         })
     }
 
-    fn restore_workflow_run_after_prompt_failure(
+    pub(super) fn restore_workflow_run_after_prompt_failure(
         &self,
         session_id: &str,
         rollback: WorkflowPromptFailureRollback,
@@ -82,7 +96,7 @@ impl KernelRuntimeOwnedState {
             return Ok(());
         };
         let activity_mutation = self.begin_managed_activity_mutation();
-        let (workflow_run_before, workflow_run) = {
+        let (workflow_run_before, workflow_run, answered) = {
             let mut session_store = self.session_store.write();
             let session = session_store.get_session(session_id)?;
             let (active, queued) = self
@@ -99,12 +113,7 @@ impl KernelRuntimeOwnedState {
                 return Ok(());
             }
             let run = session_store.resolve_workflow_run_ref(session_id, workflow_run_id)?;
-            if matches!(
-                run.status(),
-                crate::session::WorkflowRunStatus::Paused
-                    | crate::session::WorkflowRunStatus::Stopped
-                    | crate::session::WorkflowRunStatus::Failed
-            ) {
+            if workflow_step_is_settled(&run, workflow_node_run_id) {
                 let terminal = run.status().is_terminal();
                 self.release_workflow_node_workspace_claim(
                     session_id,
@@ -142,12 +151,18 @@ impl KernelRuntimeOwnedState {
                 workflow_run,
                 runtime_instance,
             };
-            let stopped = session_store.stop_workflow_node_run(
-                session_id,
-                workflow_run_id,
-                workflow_node_run_id,
-            );
-            (rollback, stopped)
+            let completed = session_store
+                .complete_workflow_run_from_accepted_answer(session_id, workflow_run_id);
+            let answered = matches!(completed, Ok(Some(_)));
+            let ended = completed.and_then(|completed| match completed {
+                Some(completed) => Ok(completed),
+                None => session_store.stop_workflow_node_run(
+                    session_id,
+                    workflow_run_id,
+                    workflow_node_run_id,
+                ),
+            });
+            (rollback, ended, answered)
         };
         let workflow_run = match workflow_run {
             Ok(workflow_run) => workflow_run,
@@ -156,19 +171,25 @@ impl KernelRuntimeOwnedState {
                 return Err(error);
             }
         };
-        self.workflow_record_failure(
-            session_id,
-            workflow_run_id,
-            &crate::session::WorkflowFailureEvent::new(
-                crate::session::WorkflowFailureKind::RunStopped,
-                workflow_node_run_id,
-                Vec::new(),
-                "workflow node run was stopped before validated completion",
-            ),
-        );
+        if !answered {
+            self.workflow_record_failure(
+                session_id,
+                workflow_run_id,
+                &crate::session::WorkflowFailureEvent::new(
+                    crate::session::WorkflowFailureKind::RunStopped,
+                    workflow_node_run_id,
+                    Vec::new(),
+                    "workflow node run was stopped before validated completion",
+                ),
+            );
+        }
         self.persist_workflow_runtime_session_with_activity_mutation_and_rollback(
             session_id,
-            "workflow_prompt_cancelled",
+            if answered {
+                "workflow_prompt_completed"
+            } else {
+                "workflow_prompt_cancelled"
+            },
             activity_mutation,
             || {
                 self.restore_workflow_run_after_prompt_failure(session_id, workflow_run_before);
@@ -184,7 +205,11 @@ impl KernelRuntimeOwnedState {
             None,
             self.attachment_store
                 .list_session_attachment_ids(session_id),
-            format!("Workflow run `{}` was stopped.", workflow_run.id()),
+            format!(
+                "Workflow run `{}` {}.",
+                workflow_run.id(),
+                if answered { "completed" } else { "was stopped" }
+            ),
         );
         self.workflow_maybe_start_next_queued_prompt(session_id);
         Ok(())
@@ -290,21 +315,15 @@ impl KernelRuntimeOwnedState {
         // MP-08/MP-10: a native startup abort can report a dispatch failure
         // after the user's pause/stop committed. Acknowledge that settled
         // interrupt just as the cancellation path does; retain resumable state.
-        let interrupted_status = self
+        // A completed run stays completed the same way, whatever ends the turn.
+        let settled_status = self
             .session_store
             .read()
             .resolve_workflow_run_ref(session_id, workflow_run_id)
             .ok()
-            .map(|run| run.status())
-            .filter(|status| {
-                matches!(
-                    status,
-                    crate::session::WorkflowRunStatus::Paused
-                        | crate::session::WorkflowRunStatus::Stopped
-                        | crate::session::WorkflowRunStatus::Failed
-                )
-            });
-        if let Some(status) = interrupted_status {
+            .filter(|run| workflow_step_is_settled(run, workflow_node_run_id))
+            .map(|run| run.status());
+        if let Some(status) = settled_status {
             let released_claim = self.release_workflow_node_workspace_claim(
                 session_id,
                 workflow_run_id,
@@ -323,33 +342,44 @@ impl KernelRuntimeOwnedState {
         let activity_mutation = self.begin_managed_activity_mutation();
         let workflow_run_before =
             self.workflow_run_before_prompt_failure(session_id, workflow_run_id)?;
-        let workflow_run = {
-            self.workflow_record_failure(
-                session_id,
-                workflow_run_id,
-                &crate::session::WorkflowFailureEvent::new(
-                    kind,
+        let completed = self
+            .session_store
+            .write()
+            .complete_workflow_run_from_accepted_answer(session_id, workflow_run_id);
+        let answered = matches!(completed, Ok(Some(_)));
+        let ended = completed.and_then(|completed| match completed {
+            Some(completed) => Ok(completed),
+            None => {
+                self.workflow_record_failure(
+                    session_id,
+                    workflow_run_id,
+                    &crate::session::WorkflowFailureEvent::new(
+                        kind,
+                        workflow_node_run_id,
+                        Vec::new(),
+                        message,
+                    ),
+                );
+                let ran_on = self.workflow_node_ran_on(provider_run_id);
+                self.session_store.write().fail_workflow_node_run(
+                    session_id,
+                    workflow_run_id,
                     workflow_node_run_id,
-                    Vec::new(),
-                    message,
-                ),
-            );
-            let ran_on = self.workflow_node_ran_on(provider_run_id);
-            let mut session_store = self.session_store.write();
-            session_store.fail_workflow_node_run(
-                session_id,
-                workflow_run_id,
-                workflow_node_run_id,
-                ran_on,
-            )
-        };
-        if let Err(error) = workflow_run {
+                    ran_on,
+                )
+            }
+        });
+        if let Err(error) = ended {
             self.restore_workflow_run_after_prompt_failure(session_id, workflow_run_before);
             return Err(error);
         }
         self.persist_workflow_runtime_session_with_activity_mutation_and_rollback(
             session_id,
-            "workflow_provider_prompt_failed",
+            if answered {
+                "workflow_prompt_completed"
+            } else {
+                "workflow_provider_prompt_failed"
+            },
             activity_mutation,
             || {
                 self.restore_workflow_run_after_prompt_failure(session_id, workflow_run_before);
@@ -361,7 +391,7 @@ impl KernelRuntimeOwnedState {
             workflow_node_run_id,
         );
         // A step that needs help is told through the run's outcome, not a notice.
-        if kind == crate::session::WorkflowFailureKind::ProviderFailure {
+        if !answered && kind == crate::session::WorkflowFailureKind::ProviderFailure {
             self.record_error_notice(
                 session_id,
                 provider_run_id,
@@ -382,6 +412,8 @@ mod tests {
     use crate::session::{CreateSessionRequest, PromptQueueItem, PromptStatus};
     use std::sync::Arc;
     use tokio::sync::Mutex;
+
+    mod finished_step;
 
     struct TestWorktree(std::path::PathBuf);
 

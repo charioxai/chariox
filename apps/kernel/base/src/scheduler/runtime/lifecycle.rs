@@ -365,6 +365,40 @@ pub fn current_workflow_run_for_notice(
         .unwrap_or(workflow_run)
 }
 
+/// Ends the turn of a step whose work is done: its run was completed, or completes now from the
+/// final answer the kernel accepted. Returns whether it was, so the caller fails or stops only
+/// unfinished work.
+pub fn finish_answered_workflow_step(
+    app: &mut DaemonApp,
+    session_id: &str,
+    prompt: &PromptQueueItem,
+    provider_run_id: Option<&str>,
+) -> Result<bool, DaemonError> {
+    let Some(workflow_run_id) = prompt.workflow_run_id() else {
+        return Ok(false);
+    };
+    let Ok(workflow_run) = app
+        .sessions()
+        .resolve_workflow_run_ref(session_id, workflow_run_id)
+    else {
+        return Ok(false);
+    };
+    if workflow_run.status() != WorkflowRunStatus::Completed
+        && app
+            .sessions_mut()
+            .complete_workflow_run_from_accepted_answer(session_id, workflow_run_id)?
+            .is_none()
+    {
+        return Ok(false);
+    }
+    if release_settled_workflow_claims(app, session_id, prompt, provider_run_id) {
+        let _ = retry_blocked_workflow_claims(app);
+    }
+    maybe_start_next_queued_workflow_prompt(app, session_id);
+    persist_workflow_session_state(app, session_id, "workflow_prompt_completed")?;
+    Ok(true)
+}
+
 pub fn on_workflow_provider_failure(
     app: &mut DaemonApp,
     session_id: &str,
@@ -377,6 +411,9 @@ pub fn on_workflow_provider_failure(
     else {
         return Ok(());
     };
+    if finish_answered_workflow_step(app, session_id, prompt, provider_run_id)? {
+        return Ok(());
+    }
     record_and_route_workflow_failure(
         app,
         session_id,
@@ -416,6 +453,9 @@ pub fn on_workflow_prompt_cancelled(
     else {
         return Ok(());
     };
+    if finish_answered_workflow_step(app, session_id, prompt, None)? {
+        return Ok(());
+    }
     let already_interrupted = app
         .sessions()
         .resolve_workflow_run_ref(session_id, workflow_run_id)

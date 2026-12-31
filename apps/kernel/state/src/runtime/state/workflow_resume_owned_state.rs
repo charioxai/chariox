@@ -78,6 +78,10 @@ impl KernelRuntimeOwnedState {
             })?;
         activity_mutation.record();
         drop(admission);
+        if workflow_run.status() == crate::session::WorkflowRunStatus::Completed {
+            self.archive_and_publish_terminal_workflow_runs(session_id)?;
+            return Ok((workflow_run, WorkflowPromptDispatches::default()));
+        }
         // Prompt admission and provider dispatch must observe only a durably resumed run.
         self.session_snapshot(session_id)?;
         let session = self.session_store.get_session(session_id)?;
