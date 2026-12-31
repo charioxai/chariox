@@ -53,6 +53,9 @@ padding: var(--density-pad-block) calc(var(--density-gap) * 2) calc(var(--densit
 overflow-anchor: auto;
 container-type: inline-size;
 }
+/* When previews expand, the pane compensates layout itself. A second correction
+   from the browser would be indistinguishable from the reader scrolling. */
+.agent-terminal.ap[data-long-answers] { overflow-anchor: none; }
 .ap-start { margin: var(--ap-gap) 0; color: var(--muted); font-size: var(--ap-meta); text-align: center; }
 .ap-skeleton { margin: 0 0 var(--size-12); }
 .ap-skeleton i { display: block; height: var(--size-24); margin-bottom: var(--size-6); border: var(--rule); border-radius: var(--radius-6); background: var(--pane-prompt-surface); }

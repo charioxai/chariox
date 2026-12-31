@@ -18,7 +18,7 @@ import { SettingRefusal, type ReportedSettings } from "./agent-settings.js"
 import { Icon } from "./icon.js"
 import { useCarryAgent } from "./carry-state.js"
 import { WAIT_ALREADY_ENDED, fullReplyPending, launchOf, livenessWithoutShownCards, livenessWithoutSubAgents, longMessages, savingStopped, savingStoppedAdvice, savingStoppedForGuest, stopTurnOf, turnOutcomeFailed, waitReasonText, withRunningTurn } from "@chariox/terminal-domain"
-import { ReadOnlyUsageLimitCard, RoomTranscript, supersededTurnOutcomes, turnFailureMatchesText } from "./room-transcript.js"
+import { hasStoredAnswer, ReadOnlyUsageLimitCard, RoomTranscript, supersededTurnOutcomes, turnFailureMatchesText } from "./room-transcript.js"
 import { PaneFind, PromptFailures, RoomWork } from "./lazy-surfaces.js"
 import { useAgentNotices } from "./data/person-notices.js"
 import { PanePlanContext } from "./pane-plan.js"
@@ -208,10 +208,11 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   // What an App's offer left behind when the browser could not carry it out (the kernel closes the card when it hands the offer over).
   const [offerNotices, setOfferNotices] = useState<readonly OfferNotice[]>([])
   const findFrom = useRef<HTMLElement | null>(null)
+  const hasLongAnswers = useMemo(() => transcript?.turns.some(hasStoredAnswer) ?? false, [transcript?.turns])
   const selection = usePaneSelection(scroll, agent.id)
   const find = (event: { target: EventTarget; key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean; preventDefault(): void; stopPropagation(): void }) => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
-    if (event.key.toLowerCase() === "a" && scroll.current?.contains(event.target as Node)
+    if (hasLongAnswers && event.key.toLowerCase() === "a" && scroll.current?.contains(event.target as Node)
         && !(event.target as Element).closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=dialog]")) {
       event.preventDefault(); event.stopPropagation()
       selection.selectAll()
@@ -552,7 +553,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
       </header>
       {/* Above the conversation, not in it: a question that waits stays in sight wherever the person reads. */}
       <OperationStatusLines statuses={operationStatuses} actions={interactionActions} disabled={!ready} />
-      <div ref={scroll} className={`agent-terminal ap ap-column${filling || (restoring && !showRememberedStripe) ? " filling" : ""}`} role="log" aria-live="off" tabIndex={0} aria-label={`${agent.name} transcript`} {...follow.events} onScroll={() => { follow.events.onScroll(); page() }}>
+      <div ref={scroll} data-long-answers={hasLongAnswers || undefined} className={`agent-terminal ap ap-column${filling || (restoring && !showRememberedStripe) ? " filling" : ""}`} role="log" aria-live="off" tabIndex={0} aria-label={`${agent.name} transcript`} {...follow.events} onScroll={() => { follow.events.onScroll(); page() }}>
         {agent.id === room.firstAgentId ? <RoomSetupRows steps={room.setup} retry={() => { void session.retrySetup().catch(error => reportUiError("room-setup.retry", error)) }} dismiss={() => { void session.dismissSetup().catch(error => reportUiError("room-setup.dismiss", error)) }} /> : null}
         {room.connectionLost && !kernelRestarted ? <p className="pane-transcript-progress" role="status" data-connection-lost>Connection lost{room.manualRetry ? <> <ActionControl action="room.retry"><button type="button" className="button-secondary button-compact" disabled={retryRoom.busy} onClick={() => { void retryRoom.run() }}>Retry</button></ActionControl></> : null}</p> : null}
         {agent.subscriptionErrors?.map(id => <p key={id} className="pane-transcript-progress" role="alert" data-subscription-error={id}>Subscription stopped</p>)}

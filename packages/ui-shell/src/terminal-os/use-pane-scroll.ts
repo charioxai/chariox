@@ -80,6 +80,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     const scrollTop = pane.scrollTop
     const top = pane.getBoundingClientRect().top
     // A turn wholly above the pane holds no anchor, and reading a box inside a turn the browser skips (content-visibility) would lay it out.
+    const longAnswers = pane.hasAttribute("data-long-answers")
     const turns = pane.getElementsByClassName("ap-turn")
     let found: { readonly element: HTMLElement; readonly top: number; readonly scrollTop: number; readonly measuredScrollTop: number } | null = null
     if (turns.length > 0) {
@@ -101,7 +102,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
         const items = turn.querySelectorAll<HTMLElement>("[data-entry-key], [data-turn-prompt], .ap-md > *")
         // The rest of a cut answer is drawn at its mark and carries down whatever stands below it. While a mark is below the reader, only
         // what stands above it holds their place, if need be the block they are in the middle of.
-        const mark = [...turn.querySelectorAll<HTMLElement>("[data-answer-rest]")].find(rest => rest.getBoundingClientRect().top >= top)
+        const mark = longAnswers && [...turn.querySelectorAll<HTMLElement>("[data-answer-rest]")].find(rest => rest.getBoundingClientRect().top >= top)
         let above: { readonly element: HTMLElement; readonly top: number } | null = null
         for (let j = 0; j < items.length; j += 1) {
           const item = items[j]!
@@ -113,7 +114,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
             found = { element: item, top: rect.top, scrollTop, measuredScrollTop: scrollTop }
             break
           }
-          above = { element: item, top: rect.top }
+          if (mark) above = { element: item, top: rect.top }
         }
         if (!found && mark && above) found = { ...above, scrollTop, measuredScrollTop: scrollTop }
       }
@@ -130,16 +131,13 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
         }
       }
     }
-    // Only one anchor can compensate a layout change. Otherwise a browser correction
-    // before the scroll event is indistinguishable from a wheel or finger movement.
-    pane.style.overflowAnchor = found ? "none" : ""
     anchor.current = found
   }
   // Our scroll adjustment can report scroll and scrollend after a skipped turn gets its real
   // height but before ResizeObserver runs again. Keep the same line until the reader moves.
   const rememberScroll = () => {
     const current = anchor.current
-    if (current?.element.isConnected && current.measuredScrollTop === area.current?.scrollTop && current.scrollTop === current.measuredScrollTop) return
+    if (area.current?.hasAttribute("data-long-answers") && current?.element.isConnected && current.measuredScrollTop === area.current?.scrollTop && current.scrollTop === current.measuredScrollTop) return
     remember()
   }
   const publish = () => {
@@ -246,15 +244,18 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
       if (top !== null && Math.abs(top - pane.scrollTop) > 0.5) pane.scrollTop = top
     } else if (anchor.current?.element.isConnected) {
       const current = anchor.current
+      const longAnswers = pane.hasAttribute("data-long-answers")
       // The compositor may have scrolled before its event reaches us. Compensate
       // only the change in document coordinates, preserving that movement.
       const before = pane.scrollTop
-      const moved = anchorUntil.current > Date.now() ? 0 : before - current.scrollTop
+      const moved = longAnswers && anchorUntil.current <= Date.now() ? before - current.scrollTop : 0
       const drift = current.element.getBoundingClientRect().top - current.top + moved
       if (Math.abs(drift) > 0.1) {
         pane.scrollTop = before + drift
-        const scrollTop = pane.scrollTop
-        anchor.current = { ...current, top: current.top - moved, scrollTop, measuredScrollTop: scrollTop }
+        if (longAnswers) {
+          const scrollTop = pane.scrollTop
+          anchor.current = { ...current, top: current.top - moved, scrollTop, measuredScrollTop: scrollTop }
+        }
       }
     }
     // A pane following the end tracks its scroll height. It needs an anchor only when the reader leaves it.
@@ -387,7 +388,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     pane.ownerDocument.addEventListener("visibilitychange", shown)
     // ResizeObserver already measures after the first layout before paint; only schedule a rAF fallback when ResizeObserver is unavailable.
     if (!observer) schedule()
-    return () => { if (scrollFlushTimer.current !== null) { clearTimeout(scrollFlushTimer.current); scrollFlushTimer.current = null } inFrame.current = null; reserveHeight.current = ""; pane.style.overflowAnchor = ""; pane.ownerDocument.removeEventListener("visibilitychange", shown); pane.removeEventListener("touchmove", onTouchMove); pane.removeEventListener("scrollend", scrolled); pane.removeEventListener(PANE_DISCLOSE, keep); pane.removeEventListener(PANE_NAVIGATE, navigate); cancelFrame(); observedTurns.clear(); observer?.disconnect(); mutation.disconnect() }
+    return () => { if (scrollFlushTimer.current !== null) { clearTimeout(scrollFlushTimer.current); scrollFlushTimer.current = null } inFrame.current = null; reserveHeight.current = ""; pane.ownerDocument.removeEventListener("visibilitychange", shown); pane.removeEventListener("touchmove", onTouchMove); pane.removeEventListener("scrollend", scrolled); pane.removeEventListener(PANE_DISCLOSE, keep); pane.removeEventListener(PANE_NAVIGATE, navigate); cancelFrame(); observedTurns.clear(); observer?.disconnect(); mutation.disconnect() }
   }, [area])
   useLayoutEffect(() => {
     firstPromptRef.current = null
