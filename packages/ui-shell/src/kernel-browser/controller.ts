@@ -688,6 +688,9 @@ export class KernelBrowserController {
     // A single-tab browser whose only tab is already active never needs a passive pointerdown show_tab refresh
     // that races ahead of the user's click on the same kernel link.
     if (!deliberate && this.activeTabId === tabId && this.tabs.length <= 1) return
+    // While a click-opened popup warms in the background, passive input on the held opener keeps lastPageActivation
+    // without reclaiming Chrome's foreground window back to the opener.
+    if (!deliberate && this.pendingPopup) return
     void claimForeground(this.bandClient(), tabId, this.generation, deliberate)
   }
   /** The Tab this Browser shows now, as claimTab. Ignored while an open/close is in flight so the outgoing tab cannot reclaim foreground. */
@@ -993,8 +996,12 @@ export class KernelBrowserController {
       this.chromeWindow = native
       if (native && this.nativeSelection === nativeSelection) this.nativeSelection = null
       this.lockdownUnavailable = result.browser_lockdown === "unavailable"
+      const pendingTarget = retired && !changedGeneration && this.pendingPopup && this.pendingPopup.generation === result.generation
+        ? this.tabs.find(tab => tab.tab_id === this.pendingPopup!.tabId)
+        : undefined
       const backToOpener = closedOpener ? this.tabs.find(tab => tab.tab_id === closedOpener) : undefined
-      if (backToOpener && !this.reconnectView) switched = backToOpener
+      if (pendingTarget && !this.reconnectView) switched = pendingTarget
+      else if (backToOpener && !this.reconnectView) switched = backToOpener
       if (this.pendingPopup) {
         if (changedGeneration || this.reconnectView || !this.tabs.some(tab => tab.tab_id === this.pendingPopup!.tabId) || this.current?.tab.tab_id !== this.pendingPopup.openerTabId) {
           this.clearPendingPopup()
@@ -1347,7 +1354,10 @@ export class KernelBrowserController {
     if (!tabId || this.closing.has(tabId)) return
     if (!this.writable(tabId)) return
     const visible = this.tabs.filter(tab => !this.closing.has(tab.tab_id)), index = visible.findIndex(tab => tab.tab_id === tabId)
-    const next = visible[index + 1] ?? visible[index - 1]
+    const pendingNext = this.pendingPopup && this.current?.tab.tab_id === tabId && this.pendingPopup.openerTabId === tabId
+      ? visible.find(tab => tab.tab_id === this.pendingPopup!.tabId && tab.tab_id !== tabId)
+      : undefined
+    const next = pendingNext ?? visible[index + 1] ?? visible[index - 1]
     this.closing.add(tabId); this.publish()
     try {
       if (this.current?.tab.tab_id === tabId && next) { this.selectTab(next.tab_id); await this.waitPainted(this.current?.attachmentRevision, 2000) }

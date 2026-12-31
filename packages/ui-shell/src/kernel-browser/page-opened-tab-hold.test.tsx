@@ -7,6 +7,7 @@ import { act } from "react"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import { webFeatureMinimumProtocolVersion } from "@chariox/kernel-transport/web-feature-protocol"
 import { KernelBrowserController } from "./controller.js"
+import { resetForegroundClaim } from "./foreground-claim.js"
 import type { KernelBrowserModal as KernelBrowserModalType } from "./modal.js"
 
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
@@ -167,6 +168,13 @@ function createHarness(initialTabs: Tab[], initialActive: string, options?: { ch
       }
       if (op === "show_tab") {
         activeTabId = String(cmd.tab_id ?? activeTabId)
+        tabs = tabs.map(x => ({ ...x, active: x.tab_id === activeTabId }))
+        return { KernelBrowser: { result: stateResult() } } as T
+      }
+      if (op === "close") {
+        const closedId = String(cmd.tab_id ?? "")
+        tabs = tabs.filter(x => x.tab_id !== closedId)
+        if (activeTabId === closedId) activeTabId = tabs[0]?.tab_id ?? ""
         tabs = tabs.map(x => ({ ...x, active: x.tab_id === activeTabId }))
         return { KernelBrowser: { result: stateResult() } } as T
       }
@@ -446,5 +454,110 @@ test("Row 3123 (noopener, nativeBand, popupUnavailable, header click): covers mo
   await nativeCtrl.refreshWindowAccess(true)
   assert.equal(nativeCtrl.current?.tab.tab_id, "tab-2", "nativeBand switches immediately without holding popup")
   assert.equal(nativeCtrl.openingPopup, null)
+  void dom
+})
+
+test("Row 3123 (cal1 #1): wheel and key on opener during prewarm hold send no show_tab(opener) while keeping page activation", async t => {
+  const { dom, onCleanup } = setupDom(t)
+  resetForegroundClaim()
+  const tab1: Tab = { tab_id: "cal1-opener", url: "https://site.example/one", title: "Opener", document_id: "doc-1", generation: 1, active: true, ready: true, can_go_back: false, can_go_forward: false }
+  const tab2: Tab = { tab_id: "cal1-video", url: "https://site.example/video", title: "Video", document_id: "doc-2", generation: 1, active: true, ready: true, can_go_back: false, can_go_forward: false, opener_tab_id: "cal1-opener" }
+  const tab3: Tab = { tab_id: "cal1-second", url: "https://site.example/second", title: "Second", document_id: "doc-3", generation: 1, active: true, ready: true, can_go_back: false, can_go_forward: false, opener_tab_id: "cal1-opener" }
+
+  // Single-tab browser: initial click on cal1-opener sent no prior show_tab claim.
+  const harness = createHarness([tab1], "cal1-opener")
+  let now = 50_000
+  const controller = new KernelBrowserController({ client: () => harness.client, bindingKey: () => "owner/cal1-1", withoutBand: true, focused: true, now: () => now })
+  onCleanup(() => { harness.cleanup(); controller.dispose() })
+  await controller.refreshWindowAccess(true)
+  controller.presented(controller.current?.attachmentRevision)
+
+  // Click link in cal1-opener -> cal1-video arrives and enters prewarm hold.
+  controller.claimTab("cal1-opener", false, true)
+  now += 50
+  harness.setTabs([{ ...tab1, active: false }, tab2], "cal1-video")
+  await controller.refreshWindowAccess(true)
+  assert.equal(controller.current?.tab.tab_id, "cal1-opener")
+  assert.equal((controller.openingPopup as Tab | null)?.tab_id, "cal1-video")
+
+  // Passive wheel (pageInput=false) and key/press (pageInput=true) on opener during hold must send ZERO show_tab(cal1-opener).
+  const beforeCmds = harness.commands.length
+  now += 100
+  controller.claimTab("cal1-opener", false, false)
+  now += 100
+  controller.claimTab("cal1-opener", false, true)
+  await wait(20)
+  const showsDuringHold = harness.commands.slice(beforeCmds).filter(c => c.op === "show_tab")
+  assert.deepEqual(showsDuringHold, [], "wheel and key on opener during hold must not send show_tab(opener)")
+
+  // Because lastPageActivation was still updated on the key/press above, a second click-opened tab still prewarms.
+  now += 50
+  harness.setTabs([{ ...tab1, active: false }, { ...tab2, active: false }, tab3], "cal1-second")
+  await controller.refreshWindowAccess(true)
+  assert.equal((controller.openingPopup as Tab | null)?.tab_id, "cal1-second", "lastPageActivation preserved during hold")
+  void dom
+})
+
+test("Row 3123 (cal1 #2): opener gone or closed during prewarm hold switches to the pending popup instead of opener's opener, tabs[0], or neighbour", async t => {
+  const { dom, onCleanup } = setupDom(t)
+  const tab0: Tab = { tab_id: "tab-0", url: "https://site.example/root", title: "Root", document_id: "doc-0", generation: 1, active: false, ready: true, can_go_back: false, can_go_forward: false }
+  const tab1: Tab = { tab_id: "tab-1", url: "https://site.example/signin", title: "Sign-in", document_id: "doc-1", generation: 1, active: true, ready: true, can_go_back: false, can_go_forward: false, opener_tab_id: "tab-0" }
+  const tabMid: Tab = { tab_id: "tab-mid", url: "https://site.example/mid", title: "Neighbour", document_id: "doc-mid", generation: 1, active: false, ready: true, can_go_back: false, can_go_forward: false }
+  const tab2: Tab = { tab_id: "tab-2", url: "https://site.example/app", title: "App", document_id: "doc-2", generation: 1, active: true, ready: true, can_go_back: false, can_go_forward: false, opener_tab_id: "tab-1" }
+
+  // Case A: opener (tab-1, whose own opener is tab-0) closes itself during hold -> must land on tab-2, not tab-0.
+  const hA = createHarness([tab0, tab1], "tab-1")
+  let now = 60_000
+  const cA = new KernelBrowserController({ client: () => hA.client, bindingKey: () => "owner/cal1-2a", withoutBand: true, focused: true, now: () => now })
+  onCleanup(() => { hA.cleanup(); cA.dispose() })
+  await cA.refreshWindowAccess(true)
+  cA.presented(cA.current?.attachmentRevision)
+  cA.claimTab("tab-1", false, true)
+  now += 50
+  hA.setTabs([tab0, { ...tab1, active: false }, tab2], "tab-2")
+  await cA.refreshWindowAccess(true)
+  assert.equal((cA.openingPopup as Tab | null)?.tab_id, "tab-2")
+  // Now tab-1 closes itself while tab-2 is still active in Chrome.
+  hA.setTabs([tab0, tab2], "tab-2")
+  await cA.refreshWindowAccess(true)
+  assert.equal(cA.current?.tab.tab_id, "tab-2", "opener with own opener gone during hold lands on pending popup, not tab-0")
+  assert.equal(cA.openingPopup, null)
+
+  // Case B: Room Browser with another tab before opener (no opener_tab_id on tab-1); opener closes itself -> lands on tab-2, not tab-mid.
+  const tab1Plain: Tab = { ...tab1, opener_tab_id: undefined }
+  const hB = createHarness([tabMid, tab1Plain], "tab-1")
+  const cB = new KernelBrowserController({ client: () => hB.client, bindingKey: () => "owner/cal1-2b", roomId: "room-1", withoutBand: true, focused: true, now: () => now })
+  onCleanup(() => { hB.cleanup(); cB.dispose() })
+  const roomTabs = (list: Tab[]) => list.map(x => ({ ...x, owner_room_id: "room-1" })) as Tab[]
+  hB.setTabs(roomTabs([tabMid, tab1Plain]), "tab-1")
+  await cB.refreshWindowAccess(true)
+  cB.presented(cB.current?.attachmentRevision)
+  cB.claimTab("tab-1", false, true)
+  now += 50
+  hB.setTabs(roomTabs([tabMid, { ...tab1Plain, active: false }, tab2]), "tab-2")
+  await cB.refreshWindowAccess(true)
+  assert.equal((cB.openingPopup as Tab | null)?.tab_id, "tab-2")
+  hB.setTabs(roomTabs([tabMid, tab2]), "tab-2")
+  await cB.refreshWindowAccess(true)
+  assert.equal(cB.current?.tab.tab_id, "tab-2", "Room Browser opener gone during hold lands on pending popup, not tabs[0]")
+  assert.equal(cB.openingPopup, null)
+
+  // Case C: user calls close() on opener while a neighbour tab sits between opener and pending popup -> lands on tab-2, not tab-mid.
+  const hC = createHarness([tab1Plain, tabMid], "tab-1")
+  const cC = new KernelBrowserController({ client: () => hC.client, bindingKey: () => "owner/cal1-2c", withoutBand: true, focused: true, now: () => now })
+  onCleanup(() => { hC.cleanup(); cC.dispose() })
+  await cC.refreshWindowAccess(true)
+  cC.presented(cC.current?.attachmentRevision)
+  cC.claimTab("tab-1", false, true)
+  now += 50
+  hC.setTabs([{ ...tab1Plain, active: false }, tabMid, tab2], "tab-2")
+  await cC.refreshWindowAccess(true)
+  assert.equal((cC.openingPopup as Tab | null)?.tab_id, "tab-2")
+  const closePromise = cC.close("tab-1")
+  // Mark tab-2 painted so waitPainted resolves immediately.
+  cC.presented(cC.current?.attachmentRevision)
+  await closePromise
+  assert.equal(cC.current?.tab.tab_id, "tab-2", "close(opener) during hold switches to pending popup, not neighbour tab-mid")
+  assert.equal(cC.openingPopup, null)
   void dom
 })
