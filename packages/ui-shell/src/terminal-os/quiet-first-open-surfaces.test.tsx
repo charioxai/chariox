@@ -47,7 +47,7 @@ const listedConnectedKernel = (id: KernelId, name: string): OutlineKernel => ({
 }) as unknown as OutlineKernel
 
 test("StoreWindow stays quiet with data-deferred-loading while directory or catalog loads, never flashing Connect a machine", async t => {
-  const dir = storeOf<{ state: "loading" | "ready" }>({ state: "loading" })
+  const dir = storeOf<{ state: "loading" | "ready" | "failed"; reason?: string }>({ state: "loading" })
   const kernels = storeOf(emptyKernelsState())
   const navigator = {
     directoryPhase: dir,
@@ -73,6 +73,10 @@ test("StoreWindow stays quiet with data-deferred-loading while directory or cata
   assert.equal(host.querySelector("[data-store-no-machine]") === null, true, "must not flash Connect a machine while directory is loading")
   assert.ok(host.querySelector("[data-store-loading='true'][data-deferred-loading='true']") !== null, "renders deferred Store loader while directory loads")
 
+  await act(async () => { dir.set({ state: "failed", reason: "directory unavailable" }) })
+  assert.ok(host.querySelector("[data-store-no-machine]") !== null, "shows fallback rather than spinning forever when directory fails")
+  assert.equal(host.querySelector("[data-store-loading='true']") === null, true, "clears Store loading state when directory fails")
+
   await act(async () => { dir.set({ state: "ready" }) })
   assert.ok(host.querySelector("[data-store-no-machine]") !== null, "shows Connect a machine once directory settles with no machines")
 
@@ -93,7 +97,7 @@ test("StoreWindow stays quiet with data-deferred-loading while directory or cata
 })
 
 test("SettingsNotificationsPage stays quiet while directory loads and only shows Connect a machine once settled empty", async t => {
-  const dir = storeOf<{ state: "loading" | "ready" }>({ state: "loading" })
+  const dir = storeOf<{ state: "loading" | "ready" | "failed"; reason?: string }>({ state: "loading" })
   const navigator = {
     directoryPhase: dir,
     kernels: storeOf(emptyKernelsState()),
@@ -119,13 +123,17 @@ test("SettingsNotificationsPage stays quiet while directory loads and only shows
   assert.doesNotMatch(host.textContent ?? "", /Connect a machine to manage App notifications/)
   assert.ok(host.querySelector("[data-notifications-loading='true'][data-deferred-loading='true']") !== null)
 
+  await act(async () => { dir.set({ state: "failed", reason: "directory unavailable" }) })
+  assert.match(host.textContent ?? "", /Connect a machine to manage App notifications/)
+  assert.equal(host.querySelector("[data-notifications-loading='true']") === null, true, "clears App notifications loading state when directory fails")
+
   await act(async () => { dir.set({ state: "ready" }) })
   assert.match(host.textContent ?? "", /Connect a machine to manage App notifications/)
   assert.equal(host.querySelector("[data-notifications-loading='true']") === null, true)
 })
 
 test("AssistantsWindow stays quiet while directory or machine rooms load, never flashing No assistants yet", async t => {
-  const dir = storeOf<{ state: "loading" | "ready" }>({ state: "loading" })
+  const dir = storeOf<{ state: "loading" | "ready" | "failed"; reason?: string }>({ state: "loading" })
   const k1 = listedConnectedKernel(kid("k-asst"), "Studio")
   const rooms = storeOf({
     [k1.id]: {
@@ -164,8 +172,31 @@ test("AssistantsWindow stays quiet while directory or machine rooms load, never 
   assert.doesNotMatch(host.textContent ?? "", /No assistant selected/)
   assert.equal(host.querySelectorAll("[data-assistants-loading='true'][data-deferred-loading='true']").length, 2)
 
-  // Directory ready, but k1 rooms still loading: must stay quiet.
-  await act(async () => { dir.set({ state: "ready" }) })
+  // Directory failed and rooms settled: must show fallback, never spin on "Loading assistants…".
+  await act(async () => {
+    dir.set({ state: "failed", reason: "directory unavailable" })
+    rooms.set({
+      [k1.id]: {
+        projects: [],
+        rooms: [],
+        phase: { state: "ready" },
+      },
+    } as unknown as RoomsState)
+  })
+  assert.match(host.textContent ?? "", /No assistants yet\./)
+  assert.equal(host.querySelector("[data-assistants-loading='true']") === null, true, "clears Assistants loading state when directory fails")
+
+  // Restore loading rooms and verify directory ready still waits for rooms.
+  await act(async () => {
+    dir.set({ state: "ready" })
+    rooms.set({
+      [k1.id]: {
+        projects: [],
+        rooms: [],
+        phase: { state: "loading" },
+      },
+    } as unknown as RoomsState)
+  })
   assert.doesNotMatch(host.textContent ?? "", /No assistants yet/)
 
   // Once k1 rooms settle ready with 0 assistants, real empty state renders.

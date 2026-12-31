@@ -108,7 +108,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
       })
     },
   )
-  const loadingAssistants = visibleAssistants.length === 0 && (directoryState !== "ready" || loadingRooms)
+  const loadingAssistants = visibleAssistants.length === 0 && (directoryState === "loading" || loadingRooms)
 
   const defaultAssistant = useMemo(() => defaultAssistantOf(assistants), [assistants])
   const defaultKey = defaultAssistant ? assistantKey(defaultAssistant) : null

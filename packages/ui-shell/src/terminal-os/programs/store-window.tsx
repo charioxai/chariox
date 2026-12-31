@@ -238,7 +238,7 @@ export const StoreWindow = memo(function StoreWindow({
 
       <div className="store-body">
         {!targetKernel ? (
-          directoryState !== "ready" ? (
+          directoryState === "loading" ? (
             <div className="store-empty" data-deferred-loading="true" data-store-loading="true"><p>Loading Store…</p></div>
           ) : (
             <div className="store-empty" data-store-no-machine>

@@ -164,7 +164,7 @@ const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
 
       <h4 className="settings-window-section">Apps</h4>
       {mergedApps.length === 0 ? (
-        directoryState !== "ready" ? (
+        directoryState === "loading" ? (
           <p className="settings-notif-note" data-deferred-loading="true" data-notifications-loading="true">Loading App notifications…</p>
         ) : (
           <p className="settings-notif-note">Connect a machine to manage App notifications.</p>
