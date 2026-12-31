@@ -63,15 +63,15 @@ async function openConversation(t: TestContext, longPromptOf?: number, missing: 
     },
   })
   // What the reader comes near is said by the test: jsdom has no layout.
-  const watched = new Set<{ readonly target: Element; readonly tell: (near: boolean) => void }>()
+  const watched = new Set<{ readonly observer: object; readonly target: Element; readonly tell: (near: boolean) => void }>()
   Object.assign(page.doc.defaultView!, { IntersectionObserver: class {
-    readonly mine = new Set<{ readonly target: Element; readonly tell: (near: boolean) => void }>()
+    readonly mine = new Set<{ readonly observer: object; readonly target: Element; readonly tell: (near: boolean) => void }>()
     constructor(readonly callback: (entries: { isIntersecting: boolean; intersectionRatio: number; target: Element }[]) => void) {}
     observe(target: Element) {
-      const watch = { target, tell: (near: boolean) => this.callback([{ isIntersecting: near, intersectionRatio: near ? 1 : 0, target }]) }
+      const watch = { observer: this, target, tell: (near: boolean) => this.callback([{ isIntersecting: near, intersectionRatio: near ? 1 : 0, target }]) }
       this.mine.add(watch); watched.add(watch)
     }
-    unobserve() {}
+    unobserve(target: Element) { for (const watch of this.mine) if (watch.target === target) { this.mine.delete(watch); watched.delete(watch) } }
     disconnect() { for (const watch of this.mine) watched.delete(watch); this.mine.clear() }
   } })
   const settle = () => act(() => pass(60))
@@ -89,12 +89,17 @@ async function openConversation(t: TestContext, longPromptOf?: number, missing: 
     await act(async () => { come(number) })
     await settle()
   }
-  const press = async (key: string) => {
+  const press = async (key: string, metaKey = false) => {
     const pane = page.doc.querySelector("[data-room-pane='agent-1'] .agent-terminal")!
-    await act(async () => { pane.dispatchEvent(new (page.doc.defaultView as unknown as { KeyboardEvent: typeof KeyboardEvent }).KeyboardEvent("keydown", { key, ctrlKey: true, bubbles: true, cancelable: true })) })
+    await act(async () => { pane.dispatchEvent(new (page.doc.defaultView as unknown as { KeyboardEvent: typeof KeyboardEvent }).KeyboardEvent("keydown", { key, ctrlKey: !metaKey, metaKey, bubbles: true, cancelable: true })) })
     await settle()
   }
-  return { page, asked, come, near, press, said, whole }
+  const leave = async (number: number) => {
+    await act(async () => { for (const watch of [...watched]) if (turn(number)?.contains(watch.target)) watch.tell(false) })
+    await settle()
+  }
+  const watchers = () => new Set([...watched].filter(watch => watch.target.matches("[data-answer-rest], .ap-turn")).map(watch => watch.observer))
+  return { page, asked, come, near, press, said, whole, leave, watchers }
 }
 
 test("row 2815: an older long answer is neither read nor drawn whole before the reader comes near its rest", async t => {
@@ -174,4 +179,38 @@ test("row 2815: the rest of an answer that is gone is asked for a few times, the
     assert.equal(button(), null)
     assert.doesNotMatch(view.said(2), /the rest of this answer/i)
   } finally { t.mock.timers.reset() }
+})
+
+test("row 2815: one pane shares the watcher for all cut answers", async t => {
+  const view = await openConversation(t)
+  assert.equal(view.watchers().size, 1)
+})
+
+test("row 2815: an answer far outside the pane lets go of its full rendering", async t => {
+  const view = await openConversation(t)
+  await view.near(2)
+  assert.deepEqual(view.whole(), [2, 5])
+  await view.leave(2)
+  assert.deepEqual(view.whole(), [5])
+  await view.near(2)
+  assert.deepEqual(view.whole(), [2, 5])
+  assert.equal(view.asked.filter(id => id === blobOf(21)).length, 1)
+})
+
+for (const meta of [false, true]) test(`row 2815: ${meta ? "Cmd" : "Ctrl"}+A selects complete answers for copy and releases them on collapse`, async t => {
+  const view = await openConversation(t)
+  const doc = view.page.doc
+  await view.press("a", meta)
+  const selection = doc.getSelection()!
+  const copied = selection.toString()
+  for (let n = 1; n <= 5; n++) {
+    assert.ok(copied.includes(`Question ${n}`))
+    assert.ok(copied.includes(`Answer ${n} ends`))
+  }
+  assert.doesNotMatch(copied, /Loading the rest/)
+  await act(async () => {
+    selection.removeAllRanges()
+    doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"))
+  })
+  assert.deepEqual(view.whole(), [5])
 })
