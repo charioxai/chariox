@@ -65,8 +65,6 @@ export const materialStyles = materialThemes + materialSurfaces + `
   box-shadow: var(--glass-edge-ring) !important;
 }
 .terminal-os .shell.variant-a .agents-panel {
-  --agents-panel-bg: transparent;
-  --agents-panel-blur: var(--frost);
   background: var(--glass);
   border-color: var(--panel-edge, var(--edge));
   box-shadow: var(--lift) !important;
@@ -195,7 +193,7 @@ ${shell} .agent-pane.pane-active {
 }
 @media (min-width: 701px) {
   /* Preserve the palette’s secondary text colour over darker areas of a light landscape. */
-  :root[data-theme="light"] ${shell} .agents-panel { --wash: color-mix(in srgb, var(--panel) 22%, var(--glass)); --agents-panel-bg: transparent; --agents-panel-blur: var(--frost); background: var(--wash); }
+  :root[data-theme="light"] ${shell} .agents-panel { --wash: color-mix(in srgb, var(--panel) 22%, var(--glass)); background: var(--wash); }
   :root[data-theme="light"] ${shell} .prompt-bar .prompt-box { --wash: color-mix(in srgb, var(--panel) 58%, var(--glass)); background: var(--wash); }
   ${shell} :is(.agents-panel,.window-frame) {
     border: var(--px) solid var(--panel-edge, var(--edge));
@@ -214,10 +212,7 @@ ${shell} .agent-pane.pane-active {
   ${frosted}.agents-panel-beside .agents-panel.pinned:not([data-width="expanded"]),
   ${frosted} .dock:not(.auto-hidden),
   ${frosted} .prompt-bar .prompt-box {
-    --agents-panel-bg: linear-gradient(var(--wash, var(--glass)), var(--wash, var(--glass))), var(--wall-frosted), var(--wash, var(--glass));
-    --agents-panel-bg-attach: fixed;
-    --agents-panel-blur: none;
-    background: var(--agents-panel-bg);
+    background: linear-gradient(var(--wash, var(--glass)), var(--wash, var(--glass))), var(--wall-frosted), var(--wash, var(--glass));
     background-attachment: fixed;
     backdrop-filter: none;
     filter: opacity(1);

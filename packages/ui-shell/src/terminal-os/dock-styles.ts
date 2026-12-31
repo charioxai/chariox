@@ -56,7 +56,7 @@ export const dockStyles = `
 .terminal-os .settings-app-more { width: var(--density-row-compact); padding: 0; }
 .terminal-os .provider-menu .nav-row.danger { color: var(--danger); }
 .terminal-os .provider-menu.settings-app-uninstall-menu { width: auto; min-width: calc(var(--density-gap) * 18); padding: var(--density-pad-block); }
-.terminal-os .agents-panel { position: fixed; z-index: var(--z-panel); top: var(--system-row-h); bottom: 0; left: var(--dock-room); display: flex; flex-direction: column; width: var(--panel-compact); overflow: hidden; border-right: var(--rule); --agents-panel-bg: var(--paper); background: var(--agents-panel-bg); color: var(--ink); transition: width calc(var(--ms) * 320) cubic-bezier(.2, .8, .2, 1), box-shadow calc(var(--ms) * 320); }
+.terminal-os .agents-panel { position: fixed; z-index: var(--z-panel); top: var(--system-row-h); bottom: 0; left: var(--dock-room); display: flex; flex-direction: column; width: var(--panel-compact); overflow: hidden; border-right: var(--rule); background: var(--paper); color: var(--ink); transition: width calc(var(--ms) * 320) cubic-bezier(.2, .8, .2, 1), box-shadow calc(var(--ms) * 320); }
 .terminal-os .agents-panel:not(.pinned), .terminal-os .agents-panel[data-width="expanded"] { bottom: calc(var(--prompt-h) + var(--prompt-grown, var(--prompt-overlay-extra)) + var(--density-gap) * 2); box-shadow: var(--window-shadow) !important; }
 .terminal-os .agents-panel-host, .terminal-os .agents-panel { --prompt-grown: inherit; }
 .terminal-os .agents-panel[data-width="expanded"] { width: var(--panel-expanded); border-bottom: var(--rule); border-bottom-right-radius: calc(var(--density-radius) + var(--density-pad-block) / 2); }

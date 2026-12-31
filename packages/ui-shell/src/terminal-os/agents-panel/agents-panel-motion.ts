@@ -1,11 +1,18 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Soft FLIP moves between status groups (Row 1073, Row 1717) and thin overlay scroll indicator (Row 1078);
-// loaded strictly with the lazy agents-panel and phone-start chunks.
+// Sequential neighbour-by-neighbour FLIP moves between status groups (Row 1073, Row 1717, Row 3287)
+// and thin overlay scroll indicator (Row 1078); loaded strictly with the lazy agents-panel and phone-start chunks.
 import { useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from "react"
 
-export const STATUS_FLIP_MS = 460
-export const STATUS_FLIP_EASING = "cubic-bezier(0.22, 1, 0.36, 1)"
+export const STEP_MS_PER_NEIGHBOR = 150
+export const MIN_CROSSING_MS = 240
+export const MAX_CROSSING_MS = 1200
+export const NEIGHBOR_SWAP_MS = 180
+export const ENTER_FADE_MS = 240
+/** Hide any covered row or heading once overlap exceeds 20% (safely below a quarter) so text never lies on text. */
+export const OVERLAP_HIDE_RATIO = 0.20
+
+const PHONE_PANEL_OPEN_FALLBACK_MS = 460
 
 /** A status group of the list and the agents it holds, shown or not (folded, or past the phone's first rows). */
 export type StatusGroup = readonly [section: string, agents: readonly string[]]
@@ -14,6 +21,7 @@ interface ItemRect {
   readonly kind: "header" | "row" | "match"
   readonly top: number
   readonly bottom: number
+  readonly height: number
   readonly section: string
   readonly agentKey?: string
 }
@@ -22,7 +30,9 @@ interface ActiveFlight {
   readonly startTop: number
   readonly targetTop: number
   readonly startTime: number
+  readonly delay: number
   readonly duration: number
+  readonly crossing: boolean
 }
 
 interface Snapshot {
@@ -37,6 +47,23 @@ interface MeasuredEntry extends ItemRect {
   readonly key: string
 }
 
+interface PlannedItem {
+  readonly entry: MeasuredEntry
+  readonly startTop: number
+  readonly targetTop: number
+  readonly height: number
+  readonly delay: number
+  readonly duration: number
+  readonly crossing: boolean
+  readonly entering: boolean
+  readonly priority: number
+  visualTop: number
+  visualBottom: number
+  lastTransform: string
+  lastOpacity: string
+  lastCovered: boolean
+}
+
 function headerKey(section: string): string {
   return `header:${section}`
 }
@@ -45,29 +72,45 @@ function matchKey(agentKey: string): string {
   return `match:${agentKey}`
 }
 
-/** Evaluates cubic-bezier(0.22, 1, 0.36, 1) at normalized time u in [0, 1] for exact mid-flight retargeting. */
-export function evalStatusFlipEasing(u: number): number {
+/** Symmetric cosine ease-in-out in [0, 1]: unhurried start and landing with steady mid-travel pace. */
+export function evalGentleEase(u: number): number {
   if (u <= 0) return 0
   if (u >= 1) return 1
-  const x1 = 0.22, y1 = 1, x2 = 0.36, y2 = 1
-  const sampleX = (t: number) => ((1 - 3 * x2 + 3 * x1) * t + (3 * x2 - 6 * x1)) * t * t + 3 * x1 * t
-  const sampleY = (t: number) => ((1 - 3 * y2 + 3 * y1) * t + (3 * y2 - 6 * y1)) * t * t + 3 * y1 * t
-  let lo = 0, hi = 1, t = u
-  for (let i = 0; i < 12; i += 1) {
-    t = 0.5 * (lo + hi)
-    if (sampleX(t) < u) lo = t
-    else hi = t
-  }
-  return sampleY(t)
+  return 0.5 - 0.5 * Math.cos(Math.PI * u)
+}
+
+/** Exact inverse of evalGentleEase: returns normalized time u where evalGentleEase(u) === progress. */
+export function invertGentleEase(progress: number): number {
+  if (progress <= 0) return 0
+  if (progress >= 1) return 1
+  return Math.acos(1 - 2 * progress) / Math.PI
+}
+
+function evalFlightTop(flight: ActiveFlight, nowMs: number): number {
+  const elapsed = nowMs - flight.startTime
+  if (elapsed <= flight.delay) return flight.startTop
+  if (elapsed >= flight.delay + flight.duration || flight.duration <= 0) return flight.targetTop
+  const progress = evalGentleEase((elapsed - flight.delay) / flight.duration)
+  return flight.startTop + (flight.targetTop - flight.startTop) * progress
+}
+
+function resetMotionStyles(element: HTMLElement): void {
+  element.style.transition = ""
+  element.style.transform = ""
+  element.style.opacity = ""
+  delete element.dataset.moving
+  delete element.dataset.crossing
+  delete element.dataset.entering
+  delete element.dataset.covered
 }
 
 /**
  * Animates agents-panel rows, search-match lines, and headers when an agent moves between status groups
- * (Row 3287): the moved row glides slowly past neighbours from its live visual position into its new group
- * while staying neighbours and group titles give way on the same clock. A second change arriving mid-flight
- * continues smoothly from where each row stands right now without snapping. Only truly new agents fade in.
- * Skips all motion under prefers-reduced-motion and resets its baseline on grouping, width, filter, search,
- * or collapse changes.
+ * (Row 3287): a moved row travels at a calm neighbour-by-neighbour pace (duration grows with passed neighbours
+ * up to MAX_CROSSING_MS), each passed neighbour gives way in order right as the travelling row reaches it,
+ * and any row or heading covered by more than OVERLAP_HIDE_RATIO temporarily hides so two readable texts never
+ * lie over each other in any frame or appearance. A second change mid-flight continues smoothly from each row's
+ * live position. Only truly new agents fade in. Skips all motion under prefers-reduced-motion.
  */
 export function useStatusRowFlip(
   listRef: RefObject<HTMLElement | null>,
@@ -94,31 +137,26 @@ export function useStatusRowFlip(
     const combinedSelector = [headerSelector, rowSelector, matchSelector].filter(Boolean).join(", ")
     const nowMs = performance.now()
 
-    // Capture live visual tops of any items currently in flight before clearing inline transforms,
+    // Capture live visual tops and crossing flags of any items currently in flight before clearing inline transforms,
     // so a second change arriving mid-flight continues smoothly from where each row stands right now.
     const liveVisualTops = new Map<string, number>()
+    const liveCrossingKeys = new Set<string>()
     if (flightsRef.current.size > 0) {
       for (const [key, flight] of flightsRef.current) {
-        const elapsed = nowMs - flight.startTime
-        if (elapsed < flight.duration) {
-          const progress = evalStatusFlipEasing(elapsed / flight.duration)
-          liveVisualTops.set(key, flight.targetTop + (1 - progress) * (flight.startTop - flight.targetTop))
+        if (nowMs - flight.startTime < flight.delay + flight.duration) {
+          liveVisualTops.set(key, evalFlightTop(flight, nowMs))
+          if (flight.crossing) liveCrossingKeys.add(key)
         }
       }
       flightsRef.current.clear()
     }
 
-    // Cancel any in-flight FLIP timers, listeners, and inline motion styles so final layout measures cleanly.
+    // Cancel any in-flight animation frames and inline motion styles so final layout measures cleanly.
     if (cleanupsRef.current.size > 0) {
       for (const cleanup of cleanupsRef.current) cleanup()
       cleanupsRef.current.clear()
-      for (const el of list.querySelectorAll<HTMLElement>('[data-moving="true"], [data-crossing="true"], [data-entering="true"]')) {
-        el.style.transition = "none"
-        el.style.transform = ""
-        el.style.opacity = ""
-        delete el.dataset.moving
-        delete el.dataset.crossing
-        delete el.dataset.entering
+      for (const el of list.querySelectorAll<HTMLElement>('[data-moving="true"], [data-crossing="true"], [data-entering="true"], [data-covered="true"]')) {
+        resetMotionStyles(el)
       }
     }
 
@@ -146,9 +184,10 @@ export function useStatusRowFlip(
         if (rect.height <= 0) continue
         const top = rect.top - listTop + scrollTop
         const bottom = rect.bottom - listTop + scrollTop
+        const height = rect.height
         const kind: "header" | "row" | "match" = isRow ? "row" : isMatch ? "match" : "header"
-        nextPositions.set(key, { kind, top, bottom, section, agentKey })
-        entries.push({ element, key, kind, top, bottom, section, agentKey })
+        nextPositions.set(key, { kind, top, bottom, height, section, agentKey })
+        entries.push({ element, key, kind, top, bottom, height, section, agentKey })
       }
       return { nextPositions, entries }
     }
@@ -188,7 +227,7 @@ export function useStatusRowFlip(
           const onTransEnd = (event: TransitionEvent) => { if (event.target === panel && (event.propertyName === "transform" || event.propertyName === "translate")) finish() }
           panel.addEventListener("animationend", onAnimEnd)
           panel.addEventListener("transitionend", onTransEnd)
-          transitionTimer = setTimeout(finish, STATUS_FLIP_MS)
+          transitionTimer = setTimeout(finish, PHONE_PANEL_OPEN_FALLBACK_MS)
           transitionCleanup = () => {
             panel.removeEventListener("animationend", onAnimEnd)
             panel.removeEventListener("transitionend", onTransEnd)
@@ -222,14 +261,20 @@ export function useStatusRowFlip(
     })
     if (!movedAcrossSections && !continuingMidFlight) return
 
+    const groupAgents = new Map(groups)
+    const startTops = new Array<number>(entries.length)
     const dy = new Array<number>(entries.length).fill(0)
     const crossing = new Array<boolean>(entries.length).fill(false)
     const entering = new Array<boolean>(entries.length).fill(false)
-    const rowMotion = new Map<string, { readonly dy: number; readonly crossing: boolean; readonly entering: boolean }>()
-    const groupAgents = new Map(groups)
+    const rowIndices = new Map<string, number>()
 
+    // Pass 1: classify each row and header (start position, crossing vs staying neighbour vs entering).
     for (let i = 0; i < entries.length; i += 1) {
       const entry = entries[i]!
+      if (entry.kind === "match") {
+        startTops[i] = entry.top
+        continue
+      }
       const before = prev.positions.get(entry.key)
       const beforeTop = liveVisualTops.get(entry.key) ?? before?.top
       let desired = 0
@@ -239,98 +284,273 @@ export function useStatusRowFlip(
         } else if (!groupAgents.get(entry.section)?.some(agent => prev.listed.has(agent))) {
           entering[i] = true
         }
-      } else if (entry.kind === "match") {
-        // Move or fade each search-match line in lockstep with the agent row directly above it.
-        const parent = entry.agentKey ? rowMotion.get(entry.agentKey) : undefined
-        if (parent) {
-          desired = parent.dy
-          crossing[i] = parent.crossing
-          entering[i] = parent.entering
-        } else if (beforeTop !== undefined) {
-          desired = beforeTop - entry.top
-        } else {
-          entering[i] = true
-        }
       } else if (!before && !prev.listed.has(entry.key)) {
         entering[i] = true
       } else if (beforeTop !== undefined) {
         desired = beforeTop - entry.top
-        if (before && before.section !== entry.section && Math.abs(desired) >= 1) {
+        if (Math.abs(desired) >= 1 && ((before && before.section !== entry.section) || liveCrossingKeys.has(entry.key))) {
           crossing[i] = true
         }
       }
-
       dy[i] = Math.abs(desired) < 1 ? 0 : desired
-      if (entry.kind === "row") {
-        rowMotion.set(entry.key, { dy: dy[i]!, crossing: crossing[i]!, entering: entering[i]! })
+      startTops[i] = entry.top + dy[i]!
+      if (entry.kind === "row") rowIndices.set(entry.key, i)
+    }
+
+    const delays = new Array<number>(entries.length).fill(0)
+    const durations = new Array<number>(entries.length).fill(0)
+
+    // Pass 2: compute each crossing row's duration from the count of neighbours it passes,
+    // and schedule each passed neighbour to give way in order right as the crossing row reaches it.
+    const neighborReachMs = new Array<number>(entries.length).fill(Number.POSITIVE_INFINITY)
+    let maxCrossingDuration = 0
+
+    for (let c = 0; c < entries.length; c += 1) {
+      if (!crossing[c] || entries[c]!.kind !== "row") continue
+      const cEntry = entries[c]!
+      const cStartMid = startTops[c]! + cEntry.height / 2
+      const cTargetMid = cEntry.top + cEntry.height / 2
+      const movingDown = cTargetMid > cStartMid
+
+      const passed: { readonly idx: number; readonly startMid: number }[] = []
+      for (let j = 0; j < entries.length; j += 1) {
+        if (j === c) continue
+        const jEntry = entries[j]!
+        if (jEntry.kind === "match" || entering[j]) continue
+        const jStartMid = startTops[j]! + jEntry.height / 2
+        const jTargetMid = jEntry.top + jEntry.height / 2
+        const swapped = movingDown
+          ? (cStartMid < jStartMid && cTargetMid > jTargetMid)
+          : (cStartMid > jStartMid && cTargetMid < jTargetMid)
+        if (swapped) passed.push({ idx: j, startMid: jStartMid })
+      }
+
+      passed.sort((a, b) => (movingDown ? a.startMid - b.startMid : b.startMid - a.startMid))
+      const passedCount = Math.max(1, passed.length)
+      const cDuration = Math.min(MAX_CROSSING_MS, Math.max(MIN_CROSSING_MS, passedCount * STEP_MS_PER_NEIGHBOR))
+      durations[c] = cDuration
+      if (cDuration > maxCrossingDuration) maxCrossingDuration = cDuration
+
+      for (let k = 0; k < passed.length; k += 1) {
+        const j = passed[k]!.idx
+        if (crossing[j]) continue
+        const fraction = (k + 0.5) / passed.length
+        const tReach = cDuration * invertGentleEase(fraction)
+        if (tReach < neighborReachMs[j]!) neighborReachMs[j] = tReach
       }
     }
 
-    const animated: { readonly entry: MeasuredEntry; readonly deltaY: number; readonly hasTransform: boolean; readonly isCrossing: boolean; readonly hasOpacity: boolean }[] = []
-    for (let i = 0; i < entries.length; i += 1) {
-      const deltaY = dy[i]!
-      const hasTransform = Math.abs(deltaY) >= 1
-      const isCrossing = hasTransform && crossing[i]!
-      const hasOpacity = entering[i]!
-      if (!hasTransform && !hasOpacity) continue
-      const entry = entries[i]!
-      const element = entry.element
-      element.style.transition = "none"
-      if (hasTransform) {
-        element.style.transform = `translate3d(0px, ${deltaY}px, 0)`
-        element.dataset.moving = "true"
-        if (isCrossing) element.dataset.crossing = "true"
+    const fallbackDuration = maxCrossingDuration > 0 ? Math.min(MIN_CROSSING_MS, maxCrossingDuration) : MIN_CROSSING_MS
+
+    for (let j = 0; j < entries.length; j += 1) {
+      if (entries[j]!.kind === "match" || crossing[j] || dy[j] === 0) continue
+      const reach = neighborReachMs[j]!
+      if (Number.isFinite(reach)) {
+        const swapDur = Math.min(NEIGHBOR_SWAP_MS, maxCrossingDuration)
+        const maxDelay = Math.max(0, maxCrossingDuration - swapDur)
+        delays[j] = Math.max(0, Math.min(maxDelay, reach - swapDur / 2))
+        durations[j] = swapDur
+      } else {
+        delays[j] = 0
+        durations[j] = fallbackDuration
       }
-      if (hasOpacity) {
-        element.style.opacity = "0"
+    }
+
+    // Pass 3: move or fade each search-match line in exact lockstep with the agent row directly above it.
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!
+      if (entry.kind !== "match") continue
+      const parentIdx = entry.agentKey ? rowIndices.get(entry.agentKey) : undefined
+      if (parentIdx !== undefined) {
+        dy[i] = dy[parentIdx]!
+        startTops[i] = entry.top + dy[i]!
+        crossing[i] = crossing[parentIdx]!
+        entering[i] = entering[parentIdx]!
+        delays[i] = delays[parentIdx]!
+        durations[i] = durations[parentIdx]!
+      } else {
+        const before = prev.positions.get(entry.key)
+        const beforeTop = liveVisualTops.get(entry.key) ?? before?.top
+        if (beforeTop !== undefined) {
+          const desired = beforeTop - entry.top
+          dy[i] = Math.abs(desired) < 1 ? 0 : desired
+          startTops[i] = entry.top + dy[i]!
+          if (dy[i] !== 0) {
+            crossing[i] = liveCrossingKeys.has(entry.key)
+            durations[i] = fallbackDuration
+          }
+        } else {
+          entering[i] = true
+        }
+      }
+    }
+
+    let totalDuration = 0
+    let anyAnimated = false
+    const plan: PlannedItem[] = []
+
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!
+      const hasTransform = Math.abs(dy[i]!) >= 1
+      const isCrossing = hasTransform && crossing[i]!
+      const isEntering = entering[i]!
+      const duration = hasTransform ? durations[i]! : 0
+      const delay = hasTransform ? delays[i]! : 0
+      if (hasTransform) {
+        anyAnimated = true
+        if (delay + duration > totalDuration) totalDuration = delay + duration
+      }
+      if (isEntering) {
+        anyAnimated = true
+        if (ENTER_FADE_MS > totalDuration) totalDuration = ENTER_FADE_MS
+      }
+      const priority = isCrossing ? 0 : (!hasTransform && !isEntering ? 1 : (hasTransform ? 2 : 3))
+      plan.push({
+        entry,
+        startTop: startTops[i]!,
+        targetTop: entry.top,
+        height: entry.height,
+        delay,
+        duration,
+        crossing: isCrossing,
+        entering: isEntering,
+        priority,
+        visualTop: startTops[i]!,
+        visualBottom: startTops[i]! + entry.height,
+        lastTransform: "",
+        lastOpacity: "",
+        lastCovered: false,
+      })
+    }
+    if (!anyAnimated || totalDuration <= 0) return
+
+    const priorityOrder = [...plan].sort((a, b) => a.priority - b.priority)
+    const startTime = performance.now()
+
+    for (const item of plan) {
+      const { element, key } = item.entry
+      element.style.transition = "none"
+      if (item.duration > 0) {
+        element.dataset.moving = "true"
+        if (item.crossing) element.dataset.crossing = "true"
+        flightsRef.current.set(key, {
+          startTop: item.startTop,
+          targetTop: item.targetTop,
+          startTime,
+          delay: item.delay,
+          duration: item.duration,
+          crossing: item.crossing,
+        })
+      }
+      if (item.entering) {
         element.dataset.entering = "true"
       }
-      animated.push({ entry, deltaY, hasTransform, isCrossing, hasOpacity })
     }
-    if (animated.length === 0) return
 
-    // Single layout flush so inverted start states commit before transitioning to identity.
-    void list.offsetHeight
+    const visibleRects: { top: number; bottom: number; height: number }[] = []
+
+    const applyFrame = (now: number) => {
+      const elapsed = Math.max(0, now - startTime)
+      for (let i = 0; i < plan.length; i += 1) {
+        const item = plan[i]!
+        if (item.duration > 0) {
+          let curDy: number
+          if (elapsed <= item.delay) {
+            curDy = item.startTop - item.targetTop
+          } else if (elapsed >= item.delay + item.duration) {
+            curDy = 0
+          } else {
+            const p = evalGentleEase((elapsed - item.delay) / item.duration)
+            curDy = (item.startTop - item.targetTop) * (1 - p)
+          }
+          const transform = Math.abs(curDy) < 0.05 ? "" : `translate3d(0px, ${curDy.toFixed(2)}px, 0)`
+          if (transform !== item.lastTransform) {
+            item.entry.element.style.transform = transform
+            item.lastTransform = transform
+          }
+          item.visualTop = item.targetTop + curDy
+          item.visualBottom = item.visualTop + item.height
+        } else {
+          item.visualTop = item.targetTop
+          item.visualBottom = item.targetTop + item.height
+        }
+      }
+
+      visibleRects.length = 0
+      for (let i = 0; i < priorityOrder.length; i += 1) {
+        const item = priorityOrder[i]!
+        let covered = false
+        for (let k = 0; k < visibleRects.length; k += 1) {
+          const v = visibleRects[k]!
+          const overlap = Math.min(item.visualBottom, v.bottom) - Math.max(item.visualTop, v.top)
+          const minH = Math.min(item.height, v.height)
+          if (minH > 0 && overlap > minH * OVERLAP_HIDE_RATIO) {
+            covered = true
+            break
+          }
+        }
+        let nextOpacity = ""
+        if (covered) {
+          nextOpacity = "0"
+        } else if (item.entering) {
+          const op = evalGentleEase(Math.min(1, elapsed / ENTER_FADE_MS))
+          nextOpacity = op >= 0.995 ? "" : op.toFixed(3)
+          if (op > 0.05) visibleRects.push({ top: item.visualTop, bottom: item.visualBottom, height: item.height })
+        } else {
+          visibleRects.push({ top: item.visualTop, bottom: item.visualBottom, height: item.height })
+        }
+        if (nextOpacity !== item.lastOpacity) {
+          item.entry.element.style.opacity = nextOpacity
+          item.lastOpacity = nextOpacity
+        }
+        if (covered !== item.lastCovered) {
+          if (covered) item.entry.element.dataset.covered = "true"
+          else delete item.entry.element.dataset.covered
+          item.lastCovered = covered
+        }
+      }
+    }
+
+    // Apply frame 0 synchronously before first paint so moved rows start cleanly at their prior visual positions.
+    applyFrame(startTime)
     if (list.scrollTop !== savedScrollTop) list.scrollTop = savedScrollTop
 
-    const startTime = performance.now()
-    for (const { entry, deltaY, hasTransform, hasOpacity } of animated) {
-      const { element, key, top } = entry
-      if (hasTransform) {
-        flightsRef.current.set(key, { startTop: top + deltaY, targetTop: top, startTime, duration: STATUS_FLIP_MS })
-      }
-      const transitions: string[] = []
-      if (hasTransform) transitions.push(`transform ${STATUS_FLIP_MS}ms ${STATUS_FLIP_EASING}`)
-      if (hasOpacity) transitions.push(`opacity ${STATUS_FLIP_MS}ms ${STATUS_FLIP_EASING}`)
-      element.style.transition = transitions.join(", ")
-      if (hasTransform) element.style.transform = ""
-      if (hasOpacity) element.style.opacity = ""
-      let done = false
-      const cleanup = () => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        element.removeEventListener("transitionend", onEnd)
-        cleanupsRef.current.delete(cleanup)
-      }
-      const finish = () => {
-        cleanup()
-        if (flightsRef.current.get(key)?.startTime === startTime) flightsRef.current.delete(key)
-        if (element.dataset.moving !== "true" && element.dataset.crossing !== "true" && element.dataset.entering !== "true") return
-        element.style.transition = ""
-        element.style.transform = ""
-        element.style.opacity = ""
-        delete element.dataset.moving
-        delete element.dataset.crossing
-        delete element.dataset.entering
-      }
-      const onEnd = (event: TransitionEvent) => {
-        if (event.target === element && (event.propertyName === "transform" || event.propertyName === "opacity")) finish()
-      }
-      element.addEventListener("transitionend", onEnd)
-      const timer = setTimeout(finish, STATUS_FLIP_MS + 80)
-      cleanupsRef.current.add(cleanup)
+    let rafId = 0
+    let done = false
+    const cleanup = () => {
+      if (done) return
+      done = true
+      if (rafId && view?.cancelAnimationFrame) view.cancelAnimationFrame(rafId)
+      rafId = 0
+      cleanupsRef.current.delete(cleanup)
     }
+    const finish = () => {
+      cleanup()
+      for (const item of plan) {
+        if (flightsRef.current.get(item.entry.key)?.startTime === startTime) {
+          flightsRef.current.delete(item.entry.key)
+        }
+        resetMotionStyles(item.entry.element)
+      }
+    }
+
+    if (!view?.requestAnimationFrame) {
+      finish()
+      return
+    }
+
+    const tick = () => {
+      if (done) return
+      const now = performance.now()
+      if (now - startTime >= totalDuration) {
+        finish()
+        return
+      }
+      applyFrame(now)
+      rafId = view.requestAnimationFrame(tick)
+    }
+    rafId = view.requestAnimationFrame(tick)
+    cleanupsRef.current.add(cleanup)
   }, [listRef, active, rowSelector, headerSelector, matchSelector, sectionAttr, resetKey, signature])
 
   useLayoutEffect(() => () => {
