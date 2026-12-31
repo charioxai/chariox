@@ -1459,3 +1459,58 @@ test("row 3142: person on machine A dictating into an agent on machine B transcr
   assert.equal(webField.value, "transcribed on remote B")
   assert.ok(dictationCalls.some(call => call.kernel === "B" && call.op === "transcribe"))
 })
+
+test("row 1819: starting dictation clears a stale Talk problem banner and unfolds a folded compact prompt bar", async t => {
+  const recorder: DictationRecorder = {
+    async begin(_onPcm, _onLevel, events) {
+      events?.onAudioPiece?.()
+      return { stop: async () => speech, abort() {} }
+    },
+    async beginLive(_onPcm, _onLevel, events) {
+      events?.onAudioPiece?.()
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const origAudio = globalThis.AudioContext
+  try {
+    const shell = await mount(t, { compact: true, dictation: recorder })
+    await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+    await shell.openRoom()
+
+    // 1. Trigger a stale Talk failure banner (voiceConversationProblem) before starting dictation.
+    const origSend = shell.kernel.send.bind(shell.kernel)
+    shell.kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+      if ("VoiceConversation" in request) throw new Error("Voice conversation unavailable right now.")
+      return origSend(request as never) as Promise<T>
+    }) as typeof shell.kernel.send
+    await shell.click("[data-action='toggle-voice-conversation']")
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    assert.match(toast(shell), /Voice conversation unavailable/i, "stale Talk error banner must be visible before Mic click")
+    shell.kernel.send = origSend
+
+    // 2. Fold the compact prompt bar by scrolling the room transcript, then tap Mic.
+    const scroller = shell.doc.querySelector<HTMLElement>("[data-terminal-pane-scroll], .pane-scroll, .terminal-messages")
+    if (scroller) {
+      Object.defineProperty(scroller, "scrollTop", { configurable: true, value: 400, writable: true })
+      await act(async () => { scroller.dispatchEvent(new Event("scroll", { bubbles: true })) })
+    }
+
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+
+    const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+    assert.equal(bar.dataset.dictating, "true", "dictation must be active")
+    assert.equal(
+      shell.doc.querySelector("[data-dictation-problem]"),
+      null,
+      "starting dictation must clear any stale Talk problem banner so no extra top status bar remains",
+    )
+    assert.notEqual(
+      bar.getAttribute("data-phone-folded"),
+      "true",
+      "compact prompt bar must stay unfolded while dictation is live so waveform and X cancel remain visible",
+    )
+  } finally {
+    if (origAudio !== undefined) globalThis.AudioContext = origAudio
+  }
+})
