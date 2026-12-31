@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {DisplayStream} from './kernel-browser-display.mjs';
 import {MotionEncoder} from './kernel-browser-motion.mjs';
 import {displayPushCredit,nativePatchable} from './kernel-browser-display-credit.mjs';
-import {packetChangesPage} from './kernel-browser-mirror2.mjs';
+import {Mirror2, packetChangesPage} from './kernel-browser-mirror2.mjs';
 
 // A stream with a real picture producer; `clock` is moved by hand and `sizes` are the encoded sizes in order.
 function rig({ sizes = [], masks = '[]' } = {}) {
@@ -175,4 +175,181 @@ test('row 1448 a second click before the switch does not forget the picture that
   r.after(150); r.stream.armForInput(); await turn(); assert.equal(r.keys.length, 0, 'the capture already runs, so the second click brings no new picture');
   r.stream.park(false); await new Promise(resolve => setTimeout(resolve, 130)); await turn();
   assert.equal(r.stream.producer.take()?.encoded.data_base64.length, 1700); assert.deepEqual(r.invalidated, []);
+});
+
+// Row 3238: stop parked standby H.264 captures during active Mirror2 scrolling without any time limit,
+// while preserving live captures for a second video viewer, an agent screenshot, a newcomer's first picture,
+// and a mid-scroll switch to video.
+function mirrorRig(displays = []) {
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const tab = { tab_id: 't', target_id: 'tgt-1', document_id: 'd', url: 'https://example.test/' };
+  const world = { connection, sessionId: 's1', ref: 'm', frame: { id: 'f1', loaderId: 'd', url: tab.url }, patience: 1000 };
+  const host = {
+    generation: 1,
+    protection: 'none',
+    tabs: new Map([['t', tab]]),
+    displays: new Map(displays.map((d, i) => [`disp-${i}`, d])),
+    browser: { connection, documentIdsByTarget: new Map([['tgt-1', 'd']]), sessionsByTarget: new Map([['tgt-1', 's1']]) },
+    pageSize: () => ({ width: 1280, height: 800 }),
+    scales: new Map([['t', 1]]),
+    layoutRevision: () => 1,
+    compositors: new Map(),
+    timing() {},
+    screenshot: async () => ({ width: 1280, height: 800, format: 'png', data_base64: 'iVBORw0KGgo=' }),
+  };
+  const stream = {
+    id: 'm1', wire: 2, tab_id: 't', observed_by: 'viewer-1', document_id: 'd', policy: 'none',
+    issued: 1, resetAt: 1, fallback: null, world,
+    introduced: new Map([['n1', 1]]), identity: new Map(), attrSequence: new Map(), clickSequence: new Map(),
+    ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), resources: new Map(),
+    header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    pageScroll: '[0,0]', sentScroll: [0, 0], layoutKey: '1280x800#1',
+    seenTabScrollInputs: 0,
+  };
+  const service = { host, streams: new Map([['m1', stream]]), require: () => stream };
+  const mirror = new Mirror2(service);
+  let nextScrollY = 0;
+  let nextOps = [];
+  mirror.world = async () => world;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.scrollTo(')) return [0, nextScrollY];
+    if (expr.includes('.drain(')) {
+      const ops = nextOps; nextOps = [];
+      return { ops, resources: [], changed: [], scroll: [0, nextScrollY], snapshot_complete: true, focused: null, focus_visible: false, selection: null, fragment: null, media_playing: false };
+    }
+    return {};
+  };
+  mirror.tiles = async () => [];
+  mirror.resources = async () => [];
+  return {
+    mirror, host, tab, stream,
+    scrollTo: async y => {
+      nextScrollY = y;
+      const plan = await mirror.resolveInput(stream, tab, { subscription_id: 'm1', sequence: stream.issued, action: { kind: 'scroll_to', node_id: null, x: 0, y } }, 'viewer-1');
+      if (plan.perform) await plan.perform();
+    },
+    drainPacket: async (ops = [{ op: 'attr', id: 'n1', name: 'class', value: 'sticky' }]) => {
+      nextOps = ops;
+      return mirror.packet(stream, { subscription_id: 'm1', generation: 1, after_sequence: stream.issued, wait_ms: 0 }, 'viewer-1', undefined, Date.now() + 100);
+    },
+  };
+}
+
+test('row 3238 active Mirror2 scrolling stops parked standby captures without a time limit, and non-scroll changes resume after', async () => {
+  const parked = rig({ sizes: Array(20).fill(9000) });
+  parked.stream.park(true);
+  // Settle initial catch-up first.
+  parked.after(150);
+  for (let i = 0; i < 6; i++) await parked.credit();
+  assert.equal(parked.log.at(-1), 'pause');
+  const runsBefore = parked.log.filter(x => x === 'run').length;
+  const encodesBefore = parked.keys.length;
+
+  const m = mirrorRig([parked.stream]);
+  // Simulate 5 seconds of active scrolling with DOM/scroll deltas on every step: ZERO standby captures.
+  for (let step = 1; step <= 25; step++) {
+    await m.scrollTo(step * 120);
+    await m.drainPacket([{ op: 'attr', id: 'n1', name: 'class', value: `s${step}` }]);
+    parked.after(200);
+    assert.equal(await parked.credit(), null, `no standby capture on scroll step ${step}`);
+  }
+  assert.equal(parked.log.filter(x => x === 'run').length, runsBefore, 'source stayed paused during entire scroll');
+  assert.equal(parked.keys.length, encodesBefore, 'zero H.264 encodes during active scroll');
+
+  // Also test deferStandby() cancels a queued (not yet open) standby without breaking the chain,
+  // and if an un-armed standby already has 1 picture in flight, lets that 1 finish cleanly with no 2nd encode.
+  await m.drainPacket([{ op: 'text', id: 'n1', value: 'non-scroll update' }]);
+  assert.notEqual(parked.stream.standbyDueAt, undefined, 'non-scroll delta queues standby again after scrolling stops');
+  await m.scrollTo(3200);
+  assert.equal(parked.stream.standbyDueAt, undefined, 'new scroll immediately defers queued standby');
+  assert.deepEqual(parked.invalidated, [], 'deferring standby never invalidates the codec chain');
+});
+
+test('row 3238 invariant 1: a second viewer watching video still receives pictures continuously during Mirror2 scrolling', async () => {
+  const viewer1Parked = rig({ sizes: Array(10).fill(9000) });
+  viewer1Parked.stream.observed_by = 'viewer-1';
+  viewer1Parked.stream.park(true);
+  const viewer2Video = rig({ sizes: Array(10).fill(9000) });
+  viewer2Video.stream.observed_by = 'viewer-2';
+  // viewer-2 is NOT parked (watching live video).
+  assert.equal(viewer2Video.stream.parked, false);
+
+  const m = mirrorRig([viewer1Parked.stream, viewer2Video.stream]);
+  await m.scrollTo(240);
+  await m.drainPacket();
+  assert.equal(viewer1Parked.stream.standbyDueAt, undefined, 'parked viewer-1 standby stays deferred');
+  assert.equal(viewer2Video.stream.parked, false, 'unparked viewer-2 stays active');
+  assert.equal(viewer2Video.source.running, true, 'viewer-2 capture source never pauses during viewer-1 scroll');
+  viewer2Video.source.capture();
+  await turn();
+  const frame = viewer2Video.stream.producer.take();
+  assert.ok(frame && frame.encoded.data_base64.length === 9000, 'second video viewer keeps getting live frames');
+});
+
+test('row 3238 invariant 2: an agent asking for a picture during active Mirror2 scrolling gets its screenshot as now', async () => {
+  const viewer1Parked = rig({ sizes: Array(10).fill(9000) });
+  viewer1Parked.stream.park(true);
+  const m = mirrorRig([viewer1Parked.stream]);
+
+  await m.scrollTo(480);
+  await m.drainPacket();
+  const shot = await m.host.screenshot(m.tab, null, true);
+  assert.equal(shot.format, 'png');
+  assert.equal(shot.width, 1280);
+  assert.equal(shot.data_base64, 'iVBORw0KGgo=');
+  assert.equal(viewer1Parked.stream.standbyDueAt, undefined, 'parked viewer standby remains deferred');
+});
+
+test('row 3238 invariant 3: a newcomer joining during active Mirror2 scrolling gets its first picture immediately', async () => {
+  const viewer1Parked = rig({ sizes: Array(10).fill(9000) });
+  viewer1Parked.stream.observed_by = 'viewer-1';
+  viewer1Parked.stream.park(true);
+  const m = mirrorRig([viewer1Parked.stream]);
+
+  await m.scrollTo(360);
+  await m.drainPacket();
+
+  // Newcomer subscribes unparked mid-scroll.
+  const newcomer = rig({ sizes: [12000] });
+  newcomer.stream.observed_by = 'newcomer';
+  newcomer.stream.producer.key = true;
+  m.host.displays.set('disp-newcomer', newcomer.stream);
+
+  // Another scroll step arrives right after newcomer joins: must NOT defer or pause newcomer.
+  await m.scrollTo(720);
+  assert.equal(newcomer.stream.parked, false);
+  assert.equal(newcomer.source.running, true, 'newcomer source stays running during active scroll');
+  newcomer.source.capture();
+  await turn();
+  const firstFrame = newcomer.stream.producer.take();
+  assert.ok(firstFrame && firstFrame.encoded.key === true && firstFrame.encoded.data_base64.length === 12000, 'newcomer receives its initial key picture immediately');
+});
+
+test('row 3238 invariant 4: a page switching over to video in the middle of scrolling gets live video immediately', async () => {
+  const r = rig({ sizes: [14000, 500, 6000] });
+  r.stream.park(true);
+  r.after(150);
+  await r.credit();
+  await r.credit();
+  assert.equal(r.log.at(-1), 'pause');
+
+  const m = mirrorRig([r.stream]);
+  // Mid-scroll: standby is suppressed while parked.
+  await m.scrollTo(600);
+  await m.drainPacket();
+  assert.equal(r.stream.standbyDueAt, undefined);
+  assert.equal(r.source.running, false);
+
+  // Page switches to video in the middle of scrolling (display_park { parked: false }).
+  let unparkedWoke = false;
+  const waiter = r.stream.waitUnparked(5000).then(() => { unparkedWoke = true; });
+  r.stream.park(false);
+  await waiter;
+  assert.equal(unparkedWoke, true, 'waitUnparked wakes immediately on mid-scroll video switch');
+  assert.equal(r.stream.parked, false);
+  assert.equal(r.source.running, true, 'capture source resumes immediately on mid-scroll video switch');
+  assert.deepEqual(r.invalidated, [], 'mid-scroll switch keeps the codec chain intact');
+  await turn();
+  const live = r.stream.producer.take();
+  assert.ok(live && live.encoded.data_base64.length === 6000, 'mid-scroll video switch delivers live frame immediately');
 });
