@@ -1002,10 +1002,16 @@ impl KernelRuntimeState {
         let Ok(Ok(bound)) = bound else {
             return failed(AppRequestErrorCode::StorageUnavailable);
         };
-        let Ok(entries) = crate::credential::load_user_credentials() else {
+        let inventory = crate::credential::CharioxCredentialRegistry::user()
+            .and_then(|registry| registry.inventory());
+        let Ok(inventory) = inventory else {
             return failed(AppRequestErrorCode::StorageUnavailable);
         };
-        let kept = entries.iter().find(|entry| entry.id == credential_id);
+        // An entry that cannot be read is not a missing one: this sign-in could not store over it.
+        let Ok(kept) = inventory.find(&credential_id) else {
+            return failed(AppRequestErrorCode::StorageUnavailable);
+        };
+        let entries = &inventory.credentials;
         let another_address = |entry: &crate::config::UserCredentialConfig| {
             matches!(&entry.injection, crate::config::UserCredentialInjectionConfig::Basic { username }
                 if username.contains('@') && !username.eq_ignore_ascii_case(email))

@@ -56,13 +56,9 @@ pub fn resolve_provider_account_credentials(
         return Ok(ProviderCredentialEnvironment::default());
     }
     let credential_id = provider_account_credential_id(owner_user_id, provider, profile_id);
-    let credentials = crate::credential::load_user_credentials()?;
-    if !credentials
-        .iter()
-        .any(|credential| credential.id == credential_id)
-    {
+    let Some(credential) = crate::credential::load_user_credential(&credential_id)? else {
         return Ok(ProviderCredentialEnvironment::default());
-    }
+    };
 
     let env_name = match crate::provider::canonical_provider_family(provider) {
         Some("claude") => CLAUDE_OAUTH_TOKEN_ENV,
@@ -74,7 +70,7 @@ pub fn resolve_provider_account_credentials(
         }
     };
     let service = crate::secret::RuntimeSecretService::with_vault_config(
-        credentials,
+        vec![credential],
         &config.user_config.credential_vault,
     )?;
     let mut environment = ProviderCredentialEnvironment::default();
@@ -161,9 +157,7 @@ pub fn provider_account_credential_registered(
     profile_id: &str,
 ) -> Result<bool, DaemonError> {
     let credential_id = provider_account_credential_id(owner_user_id, provider, profile_id);
-    Ok(crate::credential::load_user_credentials()?
-        .iter()
-        .any(|credential| credential.id == credential_id))
+    Ok(crate::credential::load_user_credential(&credential_id)?.is_some())
 }
 
 pub fn provider_account_credential_uses_vault(
@@ -172,15 +166,14 @@ pub fn provider_account_credential_uses_vault(
     profile_id: &str,
 ) -> Result<bool, DaemonError> {
     let credential_id = provider_account_credential_id(owner_user_id, provider, profile_id);
-    Ok(crate::credential::load_user_credentials()?
-        .iter()
-        .find(|credential| credential.id == credential_id)
-        .is_some_and(|credential| {
+    Ok(
+        crate::credential::load_user_credential(&credential_id)?.is_some_and(|credential| {
             matches!(
                 credential.source,
                 crate::config::UserCredentialSourceConfig::Vault { .. }
             )
-        }))
+        }),
+    )
 }
 
 pub fn provider_account_credential_issued_at_ms(
@@ -189,16 +182,14 @@ pub fn provider_account_credential_issued_at_ms(
     profile_id: &str,
 ) -> Result<Option<u64>, DaemonError> {
     let credential_id = provider_account_credential_id(owner_user_id, provider, profile_id);
-    Ok(crate::credential::load_user_credentials()?
-        .iter()
-        .find(|credential| {
-            credential.id == credential_id
-                && matches!(
-                    credential.source,
-                    crate::config::UserCredentialSourceConfig::Vault { .. }
-                )
+    Ok(crate::credential::load_user_credential(&credential_id)?
+        .filter(|credential| {
+            matches!(
+                credential.source,
+                crate::config::UserCredentialSourceConfig::Vault { .. }
+            )
         })
-        .and_then(|credential| credential.metadata.as_ref())
+        .and_then(|credential| credential.metadata)
         .and_then(|metadata| metadata.updated_at_ms.or(metadata.created_at_ms)))
 }
 
@@ -330,6 +321,9 @@ pub fn remove_provider_account_credential(
     profile_id: &str,
 ) -> Result<(), DaemonError> {
     let credential_id = provider_account_credential_id(owner_user_id, provider, profile_id);
+    // A record that cannot be read keeps its value too.
+    let registry = crate::credential::CharioxCredentialRegistry::user()?;
+    let registered = registry.get(&credential_id)?.is_some();
     if crate::managed_context::target_vault::target_vault_exists(config)? {
         let service = crate::secret::RuntimeSecretService::with_vault_config(
             Vec::new(),
@@ -339,8 +333,7 @@ pub fn remove_provider_account_credential(
             service.delete_vault_secret(&credential_id)?;
         }
     }
-    let registry = crate::credential::CharioxCredentialRegistry::user()?;
-    if registry.get(&credential_id)?.is_some() {
+    if registered {
         registry.remove(&credential_id)?;
     }
     Ok(())
@@ -577,6 +570,53 @@ mod tests {
         std::env::remove_var("CHARIOX_TEST_CLAUDE_SETUP_TOKEN");
         std::env::remove_var("CHARIOX_HOME");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Row 3274: a damaged entry of one account stops only that account, is not taken for a missing
+    /// sign-in, and keeps its record and its value.
+    #[test]
+    fn an_unreadable_account_entry_leaves_the_other_accounts_signed_in() {
+        crate::test_support::isolated_env_test!();
+        let _guard = crate::env_lock::lock();
+        let root = crate::test_support::TestWorktree::new("provider-account-unreadable");
+        std::env::set_var("CHARIOX_HOME", root.path());
+        std::env::set_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", "1");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::ProcessMemory;
+        let store = |profile: &str, overwrite| {
+            store_provider_account_credential(
+                &config,
+                "local",
+                "claude",
+                profile,
+                "setup-token-secret",
+                overwrite,
+            )
+        };
+        store("work", false).unwrap();
+        let damaged = store("home", false).unwrap().credential_id;
+        let path = crate::credential::CharioxCredentialRegistry::user()
+            .unwrap()
+            .path_for(&damaged)
+            .unwrap();
+        std::fs::write(&path, "id: cut").unwrap();
+
+        let resolved = resolve_provider_account_credentials(&config, "local", "claude", "work")
+            .expect("the other account stays signed in");
+        assert_eq!(resolved.iter().count(), 1);
+        assert!(provider_account_credential_uses_vault("local", "claude", "work").unwrap());
+        assert!(provider_account_credential_registered("local", "claude", "home").is_err());
+        assert!(resolve_provider_account_credentials(&config, "local", "claude", "home").is_err());
+        assert!(store("home", true).is_err());
+        assert!(remove_provider_account_credential(&config, "local", "claude", "home").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "id: cut");
+        let service = crate::secret::RuntimeSecretService::with_vault_config(
+            Vec::new(),
+            &config.user_config.credential_vault,
+        )
+        .unwrap();
+        assert!(service.vault_slot_holds_value(&damaged).unwrap());
     }
 
     #[test]

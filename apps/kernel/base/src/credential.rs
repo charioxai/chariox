@@ -30,6 +30,14 @@ pub fn made_by_sign_in(credential: &UserCredentialConfig) -> bool {
             == Some("app_oauth")
 }
 
+const UNREADABLE_SENTENCE: &str =
+    "Chariox cannot read this entry. It was left as it is, and your other entries work.";
+
+/// The bytes of an entry that cannot be read, as text; empty when even those cannot be read.
+fn unreadable_text(path: &Path) -> String {
+    String::from_utf8_lossy(&fs::read(path).unwrap_or_default()).into_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharioxCredentialRegistry {
     root: PathBuf,
@@ -39,6 +47,73 @@ pub struct CharioxCredentialRegistry {
 pub struct CredentialRegistryEntry {
     pub credential: UserCredentialConfig,
     pub path: PathBuf,
+}
+
+/// An entry whose file this kernel cannot read: cut off, empty, or written with a word it does not
+/// know. The file stays as it is and every other entry stays usable (row 3274).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadableCredential {
+    /// The name of the entry's file, which is the entry's id.
+    pub id: String,
+    /// The name the owner gave the entry, as far as the file still says it; else its id.
+    pub name: String,
+    /// The one sentence the owner sees beside the name.
+    pub message: String,
+}
+
+/// Every entry of the folder, the readable ones and those this kernel cannot read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CredentialInventory {
+    pub credentials: Vec<UserCredentialConfig>,
+    pub unreadable: Vec<UnreadableCredential>,
+}
+
+impl CredentialInventory {
+    /// The entry `id`; an error when it exists and cannot be read, so that nobody takes it for a
+    /// missing one and signs in, stores or deletes in its place.
+    pub fn find(&self, id: &str) -> Result<Option<&UserCredentialConfig>, DaemonError> {
+        if let Some(credential) = self.credentials.iter().find(|entry| entry.id == id) {
+            return Ok(Some(credential));
+        }
+        if self.unreadable.iter().any(|entry| entry.id == id) {
+            return Err(unreadable_entry(id));
+        }
+        Ok(None)
+    }
+}
+
+fn unreadable_entry(id: &str) -> DaemonError {
+    DaemonError::LocalTransport {
+        operation: "credential.read",
+        message: format!("Chariox cannot read the Vault entry `{id}`. It was left as it is."),
+    }
+}
+
+fn bare_scalar(text: &str) -> &str {
+    text.trim()
+        .trim_matches(|quote| matches!(quote, '"' | '\''))
+        .trim()
+}
+
+/// The owner's name for an entry that cannot be read, when its text still holds the whole line.
+fn unreadable_text_name(text: &str) -> Option<&str> {
+    text.split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .find_map(|line| line.strip_prefix("description:"))
+        .map(bare_scalar)
+        .filter(|name| !name.is_empty())
+}
+
+/// Whether the text of an entry that cannot be read names the Vault key `key`. Its file name counts
+/// too: the kernel stores most values under the id of their entry.
+fn unreadable_text_names_vault_key(id: &str, text: &str, key: &str) -> bool {
+    id == key
+        || text
+            .split(['\n', ',', '{', '}'])
+            .filter_map(|piece| piece.split_once(':'))
+            .any(|(name, value)| {
+                matches!(bare_scalar(name), "key" | "vault_key") && bare_scalar(value) == key
+            })
 }
 
 impl CharioxCredentialRegistry {
@@ -237,7 +312,7 @@ impl CharioxCredentialRegistry {
                 operation: "credential.remove",
                 message: format!("credential `{id}` is not registered"),
             })?;
-        let credential = Self::read_yaml(&path)?;
+        let credential = Self::read_yaml(&path).map_err(|_| unreadable_entry(id))?;
         fs::remove_file(&path).map_err(io_error("credential.remove"))?;
         Ok((credential, path))
     }
@@ -246,39 +321,89 @@ impl CharioxCredentialRegistry {
         let Some(path) = self.find_path(id)? else {
             return Ok(None);
         };
-        Self::read_yaml(&path).map(Some)
+        Self::read_yaml(&path)
+            .map(Some)
+            .map_err(|_| unreadable_entry(id))
     }
 
+    /// The readable entries. One that cannot be read never hides the others; `inventory` names it.
     pub fn list(&self) -> Result<Vec<UserCredentialConfig>, DaemonError> {
+        Ok(self.inventory()?.credentials)
+    }
+
+    pub fn inventory(&self) -> Result<CredentialInventory, DaemonError> {
         let mut entries = BTreeMap::new();
+        let mut unreadable = BTreeMap::new();
         if !self.root.exists() {
-            return Ok(Vec::new());
+            return Ok(CredentialInventory::default());
         }
         for entry in fs::read_dir(&self.root).map_err(io_error("credential.list"))? {
             let path = entry.map_err(io_error("credential.list"))?.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
                 continue;
             }
-            let credential = Self::read_yaml(&path)?;
-            entries.entry(credential.id.clone()).or_insert(credential);
+            match Self::read_yaml(&path) {
+                Ok(credential) => {
+                    entries.entry(credential.id.clone()).or_insert(credential);
+                }
+                // Removed since the folder was read.
+                Err(_) if fs::symlink_metadata(&path).is_err() => {}
+                Err(_) => {
+                    let id = path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let name = unreadable_text_name(&unreadable_text(&path))
+                        .unwrap_or(&id)
+                        .to_owned();
+                    unreadable.insert(
+                        id.clone(),
+                        UnreadableCredential {
+                            id,
+                            name,
+                            message: UNREADABLE_SENTENCE.to_owned(),
+                        },
+                    );
+                }
+            }
         }
-        Ok(entries.into_values().collect())
+        Ok(CredentialInventory {
+            credentials: entries.into_values().collect(),
+            unreadable: unreadable.into_values().collect(),
+        })
     }
 
-    /// The id of a handle other than `excluding` that keeps its value under the Vault key `key`.
+    /// The id of an entry other than `excluding` that cannot be read and keeps its value under the Vault key `key`, as far
+    /// as its text still says so. Nobody replaces or deletes that value.
+    pub fn unreadable_handle_using_vault_key(
+        &self,
+        key: &str,
+        excluding: Option<&str>,
+    ) -> Result<Option<String>, DaemonError> {
+        let holder = self.inventory()?.unreadable.into_iter().find(|entry| {
+            let text = unreadable_text(&self.root.join(format!("{}.yaml", entry.id)));
+            Some(entry.id.as_str()) != excluding
+                && unreadable_text_names_vault_key(&entry.id, &text, key.trim())
+        });
+        Ok(holder.map(|entry| entry.id))
+    }
+
+    /// The id of a handle other than `excluding` that keeps its value under the Vault key `key`,
+    /// one that cannot be read included.
     pub fn other_handle_using_vault_key(
         &self,
         key: &str,
         excluding: &str,
     ) -> Result<Option<String>, DaemonError> {
-        Ok(self
-            .list()?
-            .into_iter()
-            .find(|credential| {
-                credential.id != excluding
-                    && matches!(&credential.source, UserCredentialSourceConfig::Vault { key: used } if used.trim() == key.trim())
-            })
-            .map(|credential| credential.id))
+        let readable = self.list()?.into_iter().find(|credential| {
+            credential.id != excluding
+                && matches!(&credential.source, UserCredentialSourceConfig::Vault { key: used } if used.trim() == key.trim())
+        });
+        match readable {
+            Some(credential) => Ok(Some(credential.id)),
+            None => self.unreadable_handle_using_vault_key(key, Some(excluding)),
+        }
     }
 
     pub fn path_for(&self, id: &str) -> Result<PathBuf, DaemonError> {
@@ -384,6 +509,14 @@ pub fn validate_credential_registration(
         });
     }
     Ok(())
+}
+
+/// The owner's entry `id`; an error when it exists and cannot be read.
+pub fn load_user_credential(id: &str) -> Result<Option<UserCredentialConfig>, DaemonError> {
+    Ok(CharioxCredentialRegistry::user()?
+        .inventory()?
+        .find(id)?
+        .cloned())
 }
 
 pub fn load_user_credentials() -> Result<Vec<UserCredentialConfig>, DaemonError> {
@@ -631,7 +764,7 @@ mod unreadable_entry_tests {
         ("empty", ""),
         (
             "newer-word",
-            "id: newer-word\nsource:\n  type: vault\n  key: shared-slot\ninjection:\n  kind: from_a_newer_version\n",
+            "id: newer-word\ndescription: 'Mail password'\nsource:\n  type: vault\n  key: shared-slot\ninjection:\n  kind: from_a_newer_version\n",
         ),
     ];
 
@@ -659,5 +792,68 @@ mod unreadable_entry_tests {
         registry.remove("good-two").unwrap();
         assert_eq!(ids(registry.list().unwrap()), ["good-one", "good-three"]);
         assert_damaged_files_unchanged(&registry);
+    }
+
+    #[test]
+    fn an_unreadable_entry_is_named_and_never_taken_for_a_missing_one() {
+        let (_root, registry) = folder("credential-unreadable-named");
+        let inventory = registry.inventory().unwrap();
+        assert_eq!(
+            inventory
+                .unreadable
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("cut-off", "cut-off"),
+                ("empty", "empty"),
+                ("newer-word", "Mail password")
+            ]
+        );
+        assert!(inventory
+            .unreadable
+            .iter()
+            .all(|entry| entry.message == UNREADABLE_SENTENCE));
+        assert!(inventory.find("good-one").unwrap().is_some());
+        assert!(inventory.find("missing").unwrap().is_none());
+        assert!(registry.get("missing").unwrap().is_none());
+        for (id, _) in DAMAGED {
+            assert!(inventory.find(id).is_err());
+            assert!(registry.get(id).is_err());
+        }
+    }
+
+    #[test]
+    fn an_unreadable_entry_and_its_value_are_never_overwritten_or_deleted() {
+        let (_root, registry) = folder("credential-unreadable-kept");
+        for (id, _) in DAMAGED {
+            assert!(registry.upsert(entry(id, id)).is_err());
+            assert!(registry.rebind(entry(id, id)).is_err());
+            assert!(registry.store_sign_in(entry(id, id)).is_err());
+            assert!(registry.remove(id).is_err());
+        }
+        assert_damaged_files_unchanged(&registry);
+        // Its value lives under the key its text names, or under its own name.
+        for (key, holder) in [
+            ("shared-slot", Some("newer-word")),
+            ("cut-off", Some("cut-off")),
+            ("empty", Some("empty")),
+            ("good-one", None),
+            ("vault", None),
+        ] {
+            assert_eq!(
+                registry
+                    .other_handle_using_vault_key(key, "good-one")
+                    .unwrap()
+                    .as_deref(),
+                holder,
+                "{key}"
+            );
+        }
+        assert!(unreadable_text_names_vault_key(
+            "other",
+            "{source: {type: vault, key: 'flow-key'}, injec",
+            "flow-key"
+        ));
     }
 }

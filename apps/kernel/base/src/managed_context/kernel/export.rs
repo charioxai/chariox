@@ -831,7 +831,15 @@ fn export_credentials(
     budget: &mut SnapshotMemoryBudget,
 ) -> Result<(), DaemonError> {
     let registry = crate::credential::CharioxCredentialRegistry::new(root.to_path_buf());
-    for mut credential in registry.list()? {
+    let inventory = registry.inventory()?;
+    // A copy that lacks an entry must not look complete.
+    if let Some(entry) = inventory.unreadable.first() {
+        return Err(kernel_context_error(format!(
+            "credential `{}` cannot be read",
+            entry.id
+        )));
+    }
+    for mut credential in inventory.credentials {
         if let Some(allowed) = allowed_claude_ids {
             if is_claude_provider_account_credential(&credential) {
                 let vault_key_allowed = match &credential.source {

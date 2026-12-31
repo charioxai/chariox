@@ -26,6 +26,7 @@ fn local_daemon_protocol_provider_credential_policy_shape_is_versioned() {
             injection: crate::config::UserCredentialInjectionConfig::Provider,
             metadata: None,
         }],
+        unreadable: Vec::new(),
     };
     let serialized = serde_json::to_string(&response).expect("credential response should encode");
     assert_eq!(
@@ -46,6 +47,49 @@ fn local_daemon_protocol_provider_credential_policy_shape_is_versioned() {
         format!("{:x}", Sha256::digest(serialized.as_bytes())),
         "872fcb6015e458ab2cccee1292da8b25a9af94cae376a8630961aafc2d14fbad"
     );
+}
+
+/// Row 3274: an entry the kernel cannot read is named beside the others; without one the answer is
+/// the one from before, so a client that does not know the field reads both.
+#[test]
+fn local_daemon_protocol_unreadable_credential_shape_is_versioned() {
+    let answer = |unreadable| LocalDaemonResponse::CredentialsListed {
+        credentials: Vec::new(),
+        unreadable,
+    };
+    assert_eq!(
+        serde_json::to_value(answer(Vec::new())).unwrap(),
+        serde_json::json!({ "CredentialsListed": { "credentials": [] } })
+    );
+    let named = answer(vec![crate::credential::UnreadableCredential {
+        id: "owner-1".into(),
+        name: "Mail password".into(),
+        message: "One sentence.".into(),
+    }]);
+    let value = serde_json::to_value(&named).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({ "CredentialsListed": {
+            "credentials": [],
+            "unreadable": [{ "id": "owner-1", "name": "Mail password", "message": "One sentence." }]
+        } })
+    );
+    // An answer without the field reads as one with no unreadable entry.
+    let LocalDaemonResponse::CredentialsListed { unreadable, .. } =
+        serde_json::from_value(serde_json::json!({ "CredentialsListed": { "credentials": [] } }))
+            .unwrap()
+    else {
+        panic!("expected CredentialsListed")
+    };
+    assert!(unreadable.is_empty());
+    // A client from before the field reads the entries and passes over the rest.
+    #[derive(serde::Deserialize)]
+    struct BeforeTheField {
+        credentials: Vec<crate::config::UserCredentialConfig>,
+    }
+    let before: BeforeTheField =
+        serde_json::from_value(value["CredentialsListed"].clone()).unwrap();
+    assert!(before.credentials.is_empty());
 }
 
 #[test]

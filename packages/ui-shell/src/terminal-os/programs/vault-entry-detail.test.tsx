@@ -396,3 +396,28 @@ test("row 2989: Vault Use display hides only https://, keeps http:// visible, ex
   assert.equal(phoneMetas[2]!.textContent, "Password · http://localhost:8080")
   assert.equal(phoneMetas[2]!.getAttribute("title"), "http://localhost:8080")
 })
+
+test("Row 3274: an entry the machine cannot read shows its name and one sentence, with nothing to open or change", async t => {
+  const dom = new JSDOM("<!doctype html><html><body><div id='app'></div></body></html>", { url: "https://chariox.test/", pretendToBeVisual: true })
+  const win = dom.window, doc = win.document
+  const names = ["window", "document", "HTMLElement", "Node", "Element", "IS_REACT_ACT_ENVIRONMENT"] as const
+  const prev = names.map(name => (globalThis as Record<string, unknown>)[name])
+  Object.assign(globalThis, { window: win, document: doc, HTMLElement: win.HTMLElement, Node: win.Node, Element: win.Element, IS_REACT_ACT_ENVIRONMENT: true })
+  const root = createRoot(doc.querySelector("#app")!)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    Object.assign(globalThis, Object.fromEntries(names.map((name, i) => [name, prev[i]])))
+    win.close()
+  })
+  const entries = vaultEntries({ CredentialsListed: {
+    credentials: [{ id: "good", description: "Good entry", source: { type: "vault", key: "good" }, injection: { kind: "browser" } }],
+    unreadable: [{ id: "damaged", name: "Mail password", message: "One sentence." }],
+  } })
+  await act(async () => root.render(<VaultSecretTable entries={entries} kernel={{ id: "kernel", projects: [] } as unknown as OutlineKernel} expanded="damaged" choose={() => {}} close={() => {}} detail={() => <p data-detail>detail</p>} />))
+  const row = doc.querySelector("[data-vault-unreadable=damaged]")!
+  assert.equal(row.querySelector("th span")!.textContent, "Mail password")
+  assert.equal(row.querySelector("td")!.textContent, "One sentence.")
+  assert.equal(row.querySelectorAll("button").length, 0)
+  assert.equal(doc.querySelectorAll("[data-detail]").length, 0)
+  assert.equal(doc.querySelectorAll("[data-vault-entry=good]").length, 1)
+})

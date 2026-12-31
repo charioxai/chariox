@@ -1104,6 +1104,107 @@ async fn a_once_unlock_covers_the_next_write_only() {
     assert!(!f.status().await.unlocked);
 }
 
+/// Row 3274: beside a damaged entry the owner still lists, opens, saves and deletes the others; the
+/// damaged one is named, and neither it nor its value changes.
+#[tokio::test]
+async fn an_unreadable_vault_entry_leaves_the_others_usable() {
+    crate::test_support::isolated_env_test!();
+    use crate::local::{OwnerVaultRequest as Request, OwnerVaultResult as Result};
+    let fixture = Fixture::locked();
+    fixture.unlock(PASSPHRASE).await.unwrap();
+    let send = |request| fixture.send(LocalDaemonRequest::OwnerVault(request));
+    let create = |name: &str| Request::Create {
+        name: name.into(),
+        kind: "Password".into(),
+        use_binding: crate::config::VaultUseBinding {
+            target: crate::config::VaultUseTarget::Site {
+                origin: "https://github.com".into(),
+            },
+            extra_targets: Vec::new(),
+            value_kind: Default::default(),
+        },
+        value: VaultPassphrase::new(SENTINEL),
+    };
+    let mut ids = Vec::new();
+    for name in ["One", "Two", "Damaged"] {
+        let LocalDaemonResponse::OwnerVault {
+            result: Result::Saved { id },
+        } = send(create(name)).await.unwrap()
+        else {
+            panic!("save not confirmed")
+        };
+        ids.push(id);
+    }
+    let damaged = ids.pop().unwrap();
+    let path = crate::credential::CharioxCredentialRegistry::user()
+        .unwrap()
+        .path_for(&damaged)
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let newer = text.replace("kind: site", "kind: from_a_newer_version");
+    assert_ne!(newer, text);
+    std::fs::write(&path, &newer).unwrap();
+
+    let LocalDaemonResponse::CredentialsListed {
+        credentials,
+        unreadable,
+    } = fixture
+        .send(LocalDaemonRequest::ListCredentials(
+            crate::local::ListCredentialsRequest,
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("list not confirmed")
+    };
+    assert_eq!(credentials.len(), 2);
+    assert_eq!(unreadable.len(), 1);
+    assert_eq!(
+        (unreadable[0].id.as_str(), unreadable[0].name.as_str()),
+        (damaged.as_str(), "Damaged")
+    );
+
+    assert!(matches!(
+        send(Request::Reveal { id: ids[0].clone() }).await.unwrap(),
+        LocalDaemonResponse::OwnerVault {
+            result: Result::Revealed { .. }
+        }
+    ));
+    send(create("Three")).await.unwrap();
+    send(Request::Delete { id: ids[1].clone() }).await.unwrap();
+
+    assert!(send(Request::Delete {
+        id: damaged.clone()
+    })
+    .await
+    .is_err());
+    for request in [
+        LocalDaemonRequest::SetCredentialSecret(crate::local::SetCredentialSecretRequest {
+            session_id: None,
+            agent_id: None,
+            key: damaged.clone(),
+            value: "other".into(),
+        }),
+        LocalDaemonRequest::DeleteCredentialSecret(crate::local::DeleteCredentialSecretRequest {
+            session_id: None,
+            agent_id: None,
+            key: damaged.clone(),
+        }),
+    ] {
+        assert!(fixture.send(request).await.is_err());
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    // Readable again, it still opens with its own value.
+    std::fs::write(&path, &text).unwrap();
+    let LocalDaemonResponse::OwnerVault {
+        result: Result::Revealed { value, .. },
+    } = send(Request::Reveal { id: damaged }).await.unwrap()
+    else {
+        panic!("reveal not confirmed")
+    };
+    assert_eq!(value.expose_secret(), SENTINEL);
+}
+
 // MP-08 / MP-10 / MP-11: owner operations use the real admission/router path.
 #[tokio::test]
 async fn owner_vault_roundtrip_preserves_identity_and_audits_reveal() {
@@ -1141,6 +1242,7 @@ async fn owner_vault_roundtrip_preserves_identity_and_audits_reveal() {
     assert!(!serde_json::to_string(&list).unwrap().contains(SENTINEL));
     let LocalDaemonResponse::CredentialsListed {
         credentials: entries,
+        ..
     } = list
     else {
         panic!("list not confirmed")
@@ -1183,7 +1285,9 @@ async fn owner_vault_roundtrip_preserves_identity_and_audits_reveal() {
     })
     .await
     .unwrap();
-    let LocalDaemonResponse::CredentialsListed { credentials: after } = fixture
+    let LocalDaemonResponse::CredentialsListed {
+        credentials: after, ..
+    } = fixture
         .send(LocalDaemonRequest::ListCredentials(
             crate::local::ListCredentialsRequest,
         ))
@@ -1218,6 +1322,7 @@ async fn owner_vault_roundtrip_preserves_identity_and_audits_reveal() {
     send(Request::Delete { id }).await.unwrap();
     let LocalDaemonResponse::CredentialsListed {
         credentials: entries,
+        ..
     } = fixture
         .send(LocalDaemonRequest::ListCredentials(
             crate::local::ListCredentialsRequest,

@@ -54,7 +54,7 @@ const DetailRow = memo(function DetailRow({ open, onGone, children }: { readonly
 
 export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel, expanded, choose, newRow, detail, close }: { readonly close: () => void; readonly newRow?: ReactNode; readonly entries: readonly VaultEntry[]; readonly kernel: OutlineKernel; /** The entry whose detail is open under its row; choosing it again closes it. */ readonly expanded: string | null; readonly choose: (id: string, action: VaultEntryAction) => void; readonly detail: (entry: VaultEntry) => ReactNode }) {
   const phone = useCompact()
-  const selected = entries.find(entry => entry.id === expanded)
+  const selected = entries.find(entry => entry.id === expanded && !entry.unreadable)
   // The entry that was open until the last click keeps its row until it has shrunk away.
   const [closing, setClosing] = useState<string | null>(null)
   const [seen, setSeen] = useState(expanded)
@@ -140,6 +140,7 @@ export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel
       </Overlay> : null,
     }}
     renderRow={entry => {
+      if (entry.unreadable) return <tr key={entry.id} data-vault-unreadable={entry.id}><th scope="row"><span>{entry.name}</span><span className="vault-phone-meta">{entry.unreadable}</span></th><td className="vault-unreadable" colSpan={6}>{entry.unreadable}</td></tr>
       const open = expanded === entry.id
       const use = vaultUseDisplay(entry)
       const phoneMeta = `${kindOf(entry)}${use.title ? ` · ${use.text}` : ""}`

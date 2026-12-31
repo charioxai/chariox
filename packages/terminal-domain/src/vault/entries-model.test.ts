@@ -25,6 +25,16 @@ test("one inventory boundary discards unexpected secret values", () => {
   assert.throws(() => vaultEntries({ CredentialsListed: { credentials: [ownerCredential, ownerCredential] } }))
 })
 
+test("Row 3274: an entry the machine cannot read is named beside the others and offered nowhere", () => {
+  const unreadable = [{ id: "owner-3", name: "Mail password", message: "One sentence." }]
+  const entries = vaultEntries({ CredentialsListed: { credentials: [credential("one"), credential("two")], unreadable } })
+  assert.deepEqual(entries.map(entry => [entry.name, entry.unreadable]), [["Entry one", undefined], ["Entry two", undefined], ["Mail password", "One sentence."]])
+  assert.deepEqual(filterVaultEntries(entries, "mail", "").map(entry => entry.id), ["owner-3"])
+  assert.deepEqual([entries[2]!.ownerCreated, entries[2]!.vaultKey, entries[2]!.usage, entries[2]!.hosts, entries[2]!.commandVariable], [false, null, null, [], null])
+  assert.deepEqual(vaultEntries(listed("one")).map(entry => entry.id), ["one"], "a machine that leaves the field out")
+  assert.throws(() => vaultEntries({ CredentialsListed: { credentials: [], unreadable: [{ id: "x" }] } }))
+})
+
 test("reordered reports preserve rows and failed background reads retain the last inventory", async () => {
   let response = listed("one", "two", owner.id), fail = false
   const model = new VaultEntriesModel({ send: async request => {
