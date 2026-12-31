@@ -314,13 +314,12 @@ test("batch 6 (orch21 981732): Apps hides unknown Browser action & H.264 switch 
     )
   })
 
-  // 1. Apps Browser row: while state is unknown, no state word and no Restart/Start button, slot reserved.
+  // 1. Apps Browser row: while state is unknown, state word stays quiet while Restart stays available as on main (only button for a hung browser).
   const apps = host.querySelector("[data-test-apps]")!
   assert.equal(apps.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent, "")
-  assert.ok(apps.querySelector("[data-settings-app='browser'] [data-action='restart-browser']") === null, "must not offer Restart before Browser state is known")
-  const pendingAction = apps.querySelector<HTMLElement>("[data-settings-app='browser'] [data-settings-app-action-pending]")
-  assert.ok(pendingAction, "reserves Browser action button space while loading")
-  assert.equal(pendingAction.style.visibility, "hidden")
+  const loadingRestart = apps.querySelector<HTMLButtonElement>("[data-settings-app='browser'] [data-action='restart-browser']")
+  assert.ok(loadingRestart && !loadingRestart.disabled, "keeps working Restart button available while Browser sites are loading")
+  assert.equal(loadingRestart.textContent, "Restart")
 
   // 2. Apps H.264 switch: while value is unknown, no OFF checkbox is drawn, switch space reserved.
   assert.ok(apps.querySelector("input[data-setting='browser-h264']") === null, "must not draw H.264 switch as OFF before value is known")
@@ -412,7 +411,6 @@ test("batch 6 (orch21 981732): Apps hides unknown Browser action & H.264 switch 
   // Apps settled: Stopped / Start + H.264 ON.
   assert.equal(apps.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent, "Stopped")
   assert.equal(apps.querySelector("[data-settings-app='browser'] [data-action='restart-browser']")?.textContent, "Start")
-  assert.ok(apps.querySelector("[data-settings-app='browser'] [data-settings-app-action-pending]") === null)
   const h264Switch = apps.querySelector<HTMLInputElement>("input[data-setting='browser-h264']")
   assert.ok(h264Switch)
   assert.equal(h264Switch.checked, true)
@@ -851,4 +849,152 @@ test("batch 6 (orch21 996752): later background refresh failures keep loaded Voi
   await act(async () => { talkBtn.click() })
   await act(async () => { h264Switch.click() })
   assert.equal(h264Written, false, "H.264 switch still writes user choice after refresh failure")
+})
+
+test("batch 6: Browser row keeps working Restart while loading and shows Running + Restart on signed-in-sites error (hung browser recovery)", async t => {
+  const data = createDataStore({ principal: "person-1", persistence: null })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  let restartCalls = 0
+  const isRestartRequest = (request: unknown) =>
+    typeof request === "object" && request !== null && "RestartKernelBrowser" in request
+      || (typeof request === "object" && request !== null && "KernelBrowser" in request
+        && (request as { KernelBrowser?: { command?: { op?: string } } }).KernelBrowser?.command?.op === "restart")
+  const browserHost = {
+    open: () => ({
+      client: Promise.resolve({
+        send: (request: unknown) => {
+          if (isRestartRequest(request)) {
+            restartCalls += 1
+            return Promise.resolve({})
+          }
+          return new Promise(() => {})
+        },
+      }),
+      close: async () => {},
+    }),
+  } as unknown as RoomBrowserHost
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <SelectedMachineContext.Provider value={{ kernel: selectedKernel, select: () => {} }}>
+          <AppsSettings kernels={[selectedKernel]} host={browserHost} navigator={neverNavigator} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+
+  // While sitesStatus === "loading", Restart is present and sends the browser restart request.
+  const loadingBtn = host.querySelector<HTMLButtonElement>("[data-settings-app='browser'] [data-action='restart-browser']")
+  assert.ok(loadingBtn && !loadingBtn.disabled, "Browser Restart button stays enabled while loading")
+  assert.equal(loadingBtn.textContent, "Restart")
+  await act(async () => {
+    loadingBtn.click()
+    await new Promise(resolve => setTimeout(resolve, 25))
+  })
+  assert.equal(restartCalls, 1, "clicking Restart while loading actually restarts a hung browser")
+
+  // Re-mount cleanly to test sitesStatus === "error" with state === undefined.
+  const hostErr = document.createElement("div")
+  document.body.appendChild(hostErr)
+  const rootErr = createRoot(hostErr)
+  t.after(async () => { await act(async () => rootErr.unmount()); hostErr.remove() })
+
+  let errRestartCalls = 0
+  const errBrowserHost = {
+    open: () => ({
+      client: Promise.resolve({
+        send: (request: unknown) => {
+          if (isRestartRequest(request)) {
+            errRestartCalls += 1
+            return Promise.resolve({})
+          }
+          return Promise.reject(new Error("browser timed out"))
+        },
+      }),
+      close: async () => {},
+    }),
+  } as unknown as RoomBrowserHost
+
+  await act(async () => {
+    rootErr.render(
+      <DataProvider store={data}>
+        <SelectedMachineContext.Provider value={{ kernel: selectedKernel, select: () => {} }}>
+          <AppsSettings kernels={[selectedKernel]} host={errBrowserHost} navigator={neverNavigator} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+    await new Promise(resolve => setTimeout(resolve, 25))
+  })
+
+  assert.equal(hostErr.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent, "Running", "Browser state reads Running on signed-in-sites error as on main")
+  const errorBtn = hostErr.querySelector<HTMLButtonElement>("[data-settings-app='browser'] [data-action='restart-browser']")
+  assert.ok(errorBtn && !errorBtn.disabled, "Browser Restart button stays enabled on signed-in-sites error")
+  assert.equal(errorBtn.textContent, "Restart")
+  await act(async () => {
+    errorBtn.click()
+    await new Promise(resolve => setTimeout(resolve, 25))
+  })
+  assert.equal(errRestartCalls, 1, "clicking Restart on signed-in-sites error actually restarts a hung browser")
+})
+
+test("batch 6: Voice in Talk hides cleanly on older kernels (kernelOutdated) while keeping Try again on transient read errors", async t => {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  let mode: "outdated" | "transient" = "outdated"
+  const nav = {
+    ...neverNavigator,
+    requestKernel: () => Promise.reject(
+      mode === "outdated"
+        ? Object.assign(new Error("unknown command"), { failure: "kernelOutdated" })
+        : new Error("temporary read failure"),
+    ),
+  } as unknown as Navigator
+
+  const { LiveVoiceRow } = await import("./live-voice-row.js")
+  await act(async () => {
+    root.render(
+      <LiveVoiceRow
+        scope="talk"
+        label="Voice in Talk"
+        failureMessage="Could not change voice in Talk."
+        noteAttr="data-talk-voice-note"
+        unlockAction="unlock-talk-voice-vault"
+        navigator={nav}
+        kernelId={k1}
+      />,
+    )
+    await new Promise(resolve => setTimeout(resolve, 25))
+  })
+  assert.equal(host.querySelector("[data-talk-voice-load-error]") === null, true, "older kernel (kernelOutdated) must show nothing as on main")
+  assert.equal(host.textContent, "", "older kernel renders empty LiveVoiceRow")
+
+  mode = "transient"
+  const host2 = document.createElement("div")
+  document.body.appendChild(host2)
+  const root2 = createRoot(host2)
+  t.after(async () => { await act(async () => root2.unmount()); host2.remove() })
+  await act(async () => {
+    root2.render(
+      <LiveVoiceRow
+        scope="talk"
+        label="Voice in Talk"
+        failureMessage="Could not change voice in Talk."
+        noteAttr="data-talk-voice-note"
+        unlockAction="unlock-talk-voice-vault"
+        navigator={nav}
+        kernelId={k1}
+      />,
+    )
+    await new Promise(resolve => setTimeout(resolve, 25))
+  })
+  assert.ok(host2.querySelector("[data-talk-voice-load-error]") !== null, "transient error still shows Could not load voice in Talk. + Try again")
+  assert.ok(host2.querySelector("[data-action='retry-talk-voice']") !== null)
 })

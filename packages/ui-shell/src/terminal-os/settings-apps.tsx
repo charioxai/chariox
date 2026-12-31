@@ -47,7 +47,6 @@ function browserStateLabel(
   if (state === "restarted") return "Restarted"
   if (sitesStatus === "stopped") return "Stopped"
   if (sitesStatus === "loading") return slow ? "Loading…" : ""
-  if (sitesStatus === "error") return ""
   return "Running"
 }
 
@@ -303,7 +302,6 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
             const supportsSites = kernelSupportsBrowserSignedInSites(kernel)
             const sitesState = supportsSites ? byKernel.get(kernel.id) : undefined
             const sitesStatus = supportsSites && host ? (sitesState?.status ?? "loading") : sitesState?.status
-            const actionPending = state === undefined && (sitesStatus === "loading" || sitesStatus === "error")
             const action = browserAction(state, sitesStatus)
             return (
               <div key={`browser:${kernel.id}`}>
@@ -313,9 +311,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                     <span className="settings-kernel-name">Browser</span>
                   </span>
                   <small className="nav-row-count" data-settings-app-state>{browserStateLabel(state, sitesStatus, sitesSlow)}</small>
-                  {actionPending
-                    ? <span className="button-secondary settings-app-action" data-settings-app-action-pending aria-hidden="true" style={{ visibility: "hidden", pointerEvents: "none" }}>{"\u00a0"}</span>
-                    : <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={action.busy} aria-label={action.ariaLabel} onClick={() => { void runBrowserAction(kernel, action.mode).catch(() => {}) }}>{action.label}</button></ActionControl>}
+                  <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={action.busy} aria-label={action.ariaLabel} onClick={() => { void runBrowserAction(kernel, action.mode).catch(() => {}) }}>{action.label}</button></ActionControl>
                 </div>
                 {supportsSites ? (
                   <div className="settings-kernels" data-settings-browser-sites={kernel.id} aria-label="Signed-in sites">

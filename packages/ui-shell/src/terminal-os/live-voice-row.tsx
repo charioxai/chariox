@@ -46,7 +46,7 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
   readonly lastCallFailure?: string | null | undefined
 }) {
   const source = useMemo(() => ({ status: (id: KernelId) => readLiveVoice(navigator, id, scope) }), [navigator, scope])
-  const { status, unreadable, setStatus, pause, refresh } = useSpeechStatus<LiveVoiceStatus & { readonly model?: never }>(source, kernelId, "voice.status")
+  const { status, unreadable, unsupported, setStatus, pause, refresh } = useSpeechStatus<LiveVoiceStatus & { readonly model?: never }>(source, kernelId, "voice.status")
   const [predicted, setPredicted] = useState<Mode | null>(null)
   const alive = useRef(true)
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
@@ -72,7 +72,7 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
   const pending = !status && !unreadable
   const slow = useSlowSetting(pending)
   if (!status && unreadable) {
-    if (scope === "call") return null
+    if (scope === "call" || unsupported) return null
     return (
       <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-talk-voice-load-error>
         <span className="settings-kernel-name">{label}</span>
