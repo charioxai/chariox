@@ -6,6 +6,7 @@ import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-ker
 
 import { FakeLink, kernelId } from "../navigator/test-support.js"
 import { historyBlobReader } from "./history-blob-reader.js"
+import { createOutlineFitLoader } from "./load-outline-fit.js"
 import { startRoomSession } from "./room-session.js"
 
 const replyTooLarge = () =>
@@ -1142,7 +1143,7 @@ test("row3127: small <=6-agent Room fetches idle omitted agent listed in remaini
   assert.deepEqual(room.state.get().transcripts.a2?.turns.map(turn => turn.turn_id), ["t2"])
 })
 
-test("row3127: attachView sends AttachSessionView at once while history-outline-fit is still loading", async t => {
+test("row3127: attachView sends AttachSessionView in parallel while history-outline-fit is loading", async t => {
   const link = new FakeLink(kernelId("k1"))
   link.statusValue = { state: "ready", protocol: 1146 }
   let releaseFit!: () => void
@@ -1170,16 +1171,19 @@ test("row3127: attachView sends AttachSessionView at once while history-outline-
     return {}
   }
 
+  const loader = createOutlineFitLoader({
+    importChunk: async () => {
+      await fitGate
+      return import("./history-outline-fit.js")
+    },
+  })
   const room = startRoomSession({
     kernelId: link.kernelId,
     roomId: "r1",
     openKernelLink: () => link,
     acknowledge: async () => ({ acknowledged: true }),
     now: () => 0,
-    importOutlineFit: async () => {
-      await fitGate
-      return import("./history-outline-fit.js")
-    },
+    outlineFitLoader: loader,
   })
   t.after(() => room.close())
   await settle()
@@ -1191,11 +1195,10 @@ test("row3127: attachView sends AttachSessionView at once while history-outline-
   assert.deepEqual(room.state.get().transcripts.a1?.turns.map(turn => turn.turn_id), ["t1"])
 })
 
-test("row3127: failed history-outline-fit download clears cached promise so automatic retry opens the Room", async t => {
+test("row3127: failed history-outline-fit download retries with cache-busting load_retry URL so Chrome opens the Room", async t => {
   const link = new FakeLink(kernelId("k1"))
   link.statusValue = { state: "ready", protocol: 1146 }
   const scheduled: (() => void)[] = []
-  let importAttempts = 0
   let attachCount = 0
   link.answer = request => {
     if ("AttachSessionView" in request) {
@@ -1219,6 +1222,23 @@ test("row3127: failed history-outline-fit download clears cached promise so auto
     return {}
   }
 
+  let initialCalls = 0
+  const retriedUrls: string[] = []
+  const loader = createOutlineFitLoader({
+    origin: "https://app.example",
+    importChunk: async () => {
+      initialCalls += 1
+      throw new TypeError("Failed to fetch dynamically imported module: https://app.example/assets/part.OUTLINE.js")
+    },
+    importUrl: async url => {
+      retriedUrls.push(url)
+      if (retriedUrls.length === 1) {
+        throw new TypeError(`Failed to fetch dynamically imported module: ${url}`)
+      }
+      return import("./history-outline-fit.js")
+    },
+  })
+
   const room = startRoomSession({
     kernelId: link.kernelId,
     roomId: "r1",
@@ -1226,22 +1246,30 @@ test("row3127: failed history-outline-fit download clears cached promise so auto
     acknowledge: async () => ({ acknowledged: true }),
     schedule: run => { scheduled.push(run); return () => {} },
     now: () => 0,
-    importOutlineFit: async () => {
-      importAttempts += 1
-      if (importAttempts === 1) throw new Error("Failed to fetch dynamically imported module")
-      return import("./history-outline-fit.js")
-    },
+    outlineFitLoader: loader,
   })
   t.after(() => room.close())
   await settle()
 
-  assert.equal(importAttempts, 1)
+  assert.equal(initialCalls, 1)
   assert.equal(room.state.get().phase, "failed")
-  assert.ok(scheduled.length > 0, "automatic retry timer must be scheduled after transient module fetch failure")
+  assert.ok(scheduled.length > 0, "automatic retry timer must be scheduled after transient chunk failure")
 
+  // Retry 1: must bypass Chrome's poisoned module map with ?load_retry=1 (not re-calling bare importChunk).
   scheduled.shift()!()
   await settle()
-  assert.equal(importAttempts, 2, "retry must re-attempt downloading history-outline-fit.js instead of reusing the rejected promise")
-  assert.equal(room.state.get().phase, "ready", "Room must open once history-outline-fit.js succeeds on retry")
+  assert.equal(initialCalls, 1)
+  assert.deepEqual(retriedUrls, ["https://app.example/assets/part.OUTLINE.js?load_retry=1"])
+  assert.equal(room.state.get().phase, "failed")
+
+  // Retry 2: must increment to ?load_retry=2 and open the Room cleanly.
+  scheduled.shift()!()
+  await settle()
+  assert.equal(initialCalls, 1)
+  assert.deepEqual(retriedUrls, [
+    "https://app.example/assets/part.OUTLINE.js?load_retry=1",
+    "https://app.example/assets/part.OUTLINE.js?load_retry=2",
+  ])
+  assert.equal(room.state.get().phase, "ready", "Room must open once cache-busted history-outline-fit.js succeeds")
   assert.deepEqual(room.state.get().transcripts.a1?.turns.map(turn => turn.turn_id), ["t1"])
 })

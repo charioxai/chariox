@@ -239,29 +239,7 @@ const readPausesMs = [2_000, 4_000, 8_000, 16_000, 30_000]
  */
 const attachTurns = 4
 
-type OutlineFit = typeof import("./history-outline-fit.js")
-function createOutlineFitLoader(importer: () => Promise<OutlineFit> = () => import("./history-outline-fit.js")) {
-  let loaded: OutlineFit | null = null
-  let loading: Promise<OutlineFit> | null = null
-  return {
-    current: (): OutlineFit | null => loaded,
-    load: (): Promise<OutlineFit> => {
-      if (loaded) return Promise.resolve(loaded)
-      if (!loading) {
-        const pending = importer().then(
-          module => (loaded = module),
-          error => {
-            if (loading === pending) loading = null
-            throw error
-          },
-        )
-        loading = pending
-      }
-      return loading
-    },
-  }
-}
-const sharedOutlineFit = createOutlineFitLoader()
+import { sharedOutlineFitLoader, type OutlineFitLoader, type OutlineFitModule } from "./load-outline-fit.js"
 
 export function startRoomSession(deps: {
   readonly kernelId: KernelId
@@ -280,9 +258,9 @@ export function startRoomSession(deps: {
   readonly preferredAgentId?: string
   readonly schedule?: (run: () => void, delayMs: number) => () => void
   readonly now?: () => number
-  readonly importOutlineFit?: () => Promise<OutlineFit>
+  readonly outlineFitLoader?: OutlineFitLoader
 }): RoomSession {
-  const outlineFitLoader = deps.importOutlineFit ? createOutlineFitLoader(deps.importOutlineFit) : sharedOutlineFit
+  const outlineFitLoader = deps.outlineFitLoader ?? sharedOutlineFitLoader
   const changeSetup = async (shown: RoomState["setup"], send: () => Promise<unknown>) => {
     const before = state.get().setup
     set({ setup: shown })
@@ -1742,7 +1720,7 @@ function agentsWithFinishedJobs(transcripts: Readonly<Record<string, RoomTranscr
   return affected
 }
 
-function mergeTranscript(previous: RoomTranscript | undefined, agent: SessionHistoryOutlineAgent, older: boolean, fit: OutlineFit | null): RoomTranscript {
+function mergeTranscript(previous: RoomTranscript | undefined, agent: SessionHistoryOutlineAgent, older: boolean, fit: OutlineFitModule | null): RoomTranscript {
   // An outline agent entry whose turns field is absent carries no turn replacement: keep previous turns rather than wiping them.
   if (agent.turns === undefined && previous !== undefined) return previous
   // A disjoint latest page may have skipped arbitrarily many turns while this

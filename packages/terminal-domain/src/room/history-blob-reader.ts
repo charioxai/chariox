@@ -3,6 +3,7 @@
 import type { KernelLink } from "../platform/kernel-link.js"
 import { getSessionHistoryBlobContentRequest, getSessionHistoryBlobContentsRequest, type SessionHistoryBlobContent, type SessionHistoryOutlineBlob } from "@chariox/kernel-transport/session-history-requests"
 import { parseSessionHistoryBlobContentResponse } from "./history.js"
+import { sharedOutlineFitLoader } from "./load-outline-fit.js"
 
 type Read = { readonly blobId: string; readonly estimatedBytes: number; readonly resolve: (blob: SessionHistoryBlobContent) => void; readonly reject: (error: unknown) => void }
 
@@ -43,7 +44,7 @@ export function historyBlobReader(link: Pick<KernelLink, "send">, sessionId: str
           currentBatch.forEach((read, i) => read.resolve(blobs[i]!))
         } catch (error) {
           if (currentBatch.length > 1) {
-            const { isReplyTooLargeError } = await import("./history-outline-fit.js")
+            const { isReplyTooLargeError } = await sharedOutlineFitLoader.load()
             if (isReplyTooLargeError(error)) {
               const mid = Math.ceil(currentBatch.length / 2)
               await Promise.all([sendBatch(currentBatch.slice(0, mid)), sendBatch(currentBatch.slice(mid))])
