@@ -307,6 +307,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         // Row 1448: the page names the point now, and the press follows without another question unless a further guard waits in between.
         if(resolved.aim){assertNotCancelled(signal);input={...input,...await resolved.aim(Boolean(inputGuard))};}
       }
+      let deferredCleanup = false;
+      try {
       if (input.kind === "text") {
         if (typeof input.text !== "string" || input.text.length > 16384) throw new Error("MD-2: input text exceeds limit");
         if (inputToken && input.text) {
@@ -481,16 +483,21 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
             await check(); await mirrorGuard?.();
             // MP-11: a retired source has dispatched nothing. Fall back to
             // fenced CDP input without claiming an uncertain native action.
-            if (await nativeOnce(() => nativeWheel(input.x, input.y, nx, ny))) { clearLastClick(); onDispatch?.(); return; }
+            if (await nativeOnce(() => nativeWheel(input.x, input.y, nx, ny))) { clearLastClick(); onDispatch?.(); await resolved?.cleanup?.().catch(() => {}); return; }
           }
           const params = { type: "mouseWheel", x: input.x * viewScale, y: input.y * viewScale, deltaX: input.delta_x, deltaY: input.delta_y };
-          if (!asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) { await sendInput("Input.dispatchMouseEvent", params, clearLastClick); return; }
+          if (!asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) {
+            await sendInput("Input.dispatchMouseEvent", params, clearLastClick);
+            if (typeof resolved?.after === "function") return await resolved.after();
+            return;
+          }
           // MP-08/MP-10: the document fence and dispatch stay serialized; the
           // caller does not hold the input lane for the renderer's
           // frame-aligned wheel ack. CDP preserves dispatch order.
           await check(); await mirrorGuard?.(); clearLastClick(); onDispatch?.();
+          deferredCleanup = true;
           const ack = connection.send("Input.dispatchMouseEvent", params, sessionId);
-          ack.catch(() => {});
+          ack.finally(() => { resolved?.cleanup?.().catch(() => {}); }).catch(() => {});
           return { ack };
         } else if (input.kind === "drag" && !resolved) {
           // Protocol 530: a primary-button drag in the page (text selection for Notes on the video path).
@@ -532,6 +539,9 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           }
           assertNotCancelled(signal);
         } else throw new Error("MD-2: unsupported input");
+      }
+      } finally {
+        if (!deferredCleanup && typeof resolved?.cleanup === "function") await resolved.cleanup().catch(() => {});
       }
     }, { resumeFocus: input.kind !== 'scroll' && effective.kind !== 'scroll' && resolved?.resumeFocus !== false && effective.kind !== 'move', knownVisible: resolved?.visible === true });
   }

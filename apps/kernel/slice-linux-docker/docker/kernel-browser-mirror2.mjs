@@ -168,10 +168,12 @@ async function pageWheelTargets(world) {
     // on dropbox.com) short-circuit before running the expensive depth:-1 full-DOM walk.
     const global = await send('Runtime.evaluate', { expression: 'globalThis', objectGroup, silent: true });
     const globalList = await send('DOMDebugger.getEventListeners', { objectId: global.result.objectId });
-    if (globalList.listeners.some(isActiveWheelListener)) return { page: true, nodes: new Set(), noWheelCanvases: new Set() };
+    const hasGlobalLegacyMousewheel = globalList.listeners.some(l => l.type === 'mousewheel');
+    if (globalList.listeners.some(isActiveWheelListener)) return { page: true, nodes: new Set(), noWheelCanvases: new Set(), hasLegacyMousewheel: hasGlobalLegacyMousewheel };
     const hasPassiveGlobalWheel = globalList.listeners.some(isWheelListener);
     const doc = await send('Runtime.evaluate', { expression: 'document', objectGroup, silent: true });
     const docList = await send('DOMDebugger.getEventListeners', { objectId: doc.result.objectId, depth: -1 });
+    const hasLegacyMousewheel = hasGlobalLegacyMousewheel || docList.listeners.some(l => l.type === 'mousewheel');
     let page = false;
     let canMarkNoWheel = !hasPassiveGlobalWheel;
     const activeIds = [];
@@ -194,7 +196,7 @@ async function pageWheelTargets(world) {
         else canMarkNoWheel = false;
       }
     }
-    if (page) return { page: true, nodes: new Set(), noWheelCanvases: new Set() };
+    if (page) return { page: true, nodes: new Set(), noWheelCanvases: new Set(), hasLegacyMousewheel };
     const passiveOnlyIds = passiveIds.filter(id => !seenActive.has(id));
     const nodes = new Set();
     const anyWheelNodes = new Set();
@@ -213,7 +215,7 @@ async function pageWheelTargets(world) {
       canMarkNoWheel ? Promise.all(passiveOnlyIds.map(id => resolveOne(id).catch(() => null))) : Promise.resolve([]),
     ]);
     for (const id of activeResolved) {
-      if (id === 'page') return { page: true, nodes: new Set(), noWheelCanvases: new Set() };
+      if (id === 'page') return { page: true, nodes: new Set(), noWheelCanvases: new Set(), hasLegacyMousewheel };
       if (typeof id === 'string' && id) { nodes.add(id); anyWheelNodes.add(id); }
       else canMarkNoWheel = false;
     }
@@ -233,7 +235,7 @@ async function pageWheelTargets(world) {
       const ids = !reply?.exceptionDetails && Array.isArray(reply?.result?.value) ? reply.result.value : [];
       for (const id of ids) if (typeof id === 'string' && id) noWheelCanvases.add(id);
     }
-    return { page: false, nodes, noWheelCanvases };
+    return { page: false, nodes, noWheelCanvases, hasLegacyMousewheel };
   } finally { send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {}); }
 }
 const MOVED = Symbol('document moved');
@@ -2280,6 +2282,7 @@ export class Mirror2 {
   // yet been inspected (e.g. viewport_first continuation or lazy-mount), still allow bounded
   // off-critical-path rechecks during scrolling.
   wheelRefreshDeferred(stream) {
+    if ((stream.wheelProbing ?? 0) > 0) return true;
     const now = Date.now();
     if (this.recentInput(stream)) return true;
     if (this.hasNoWheelCanvases(stream) || this.hasUninspectedCanvases(stream)) return false;
@@ -2309,6 +2312,7 @@ export class Mirror2 {
     const next = await pageWheelTargets(world).catch(() => null);
     if (next) {
       stream.pageWheel = next.page; stream.wheelNodes = next.nodes; stream.noWheelCanvases = next.noWheelCanvases;
+      stream.hasLegacyMousewheel = next.hasLegacyMousewheel === true;
       if (stream.uninspectedCanvases) for (const id of inspected) stream.uninspectedCanvases.delete(id);
     }
   }
@@ -3512,8 +3516,9 @@ export class Mirror2 {
     if (action.kind === 'click' || action.kind === 'scroll') {
       this.cancelPostScrollRehover(stream);
       const entry = frameOf(action.node_id);
+      const probeWheel = action.kind === 'scroll' && !entry && stream.hasLegacyMousewheel !== true && !stream.noWheelCanvases?.has(action.node_id);
       const askPage = async () => {
-        const pointAt = () => call(`${m}.point(${JSON.stringify({ node_id: action.node_id, x: action.x, y: action.y, ...(action.kind === 'scroll' ? { wheel: true } : {}) })})`);
+        const pointAt = () => call(`${m}.point(${JSON.stringify({ node_id: action.node_id, x: action.x, y: action.y, ...(action.kind === 'scroll' ? { wheel: true, ...(probeWheel ? { probeWheel: true } : {}) } : {}) })})`);
         try { return await retryOffscreen(pointAt); } catch (error) {
           // Still outside the native viewport: scroll the native page to the node the viewer showed (the echo is this viewer's own).
           if (error?.mirrorReason !== 'offscreen_node') throw error;
@@ -3525,14 +3530,35 @@ export class Mirror2 {
       // resumes focus emulation), asks the page once right before dispatch unless an external guard runs in between.
       if (late && !entry && (action.kind === 'scroll' || action.kind === 'click' && action.button === undefined && this.host.browser.inputCapture?.displayLeases?.has(world.sessionId))) {
         if (action.kind === 'scroll' && (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y))) throw new Error('MP-11: invalid mirror input');
-        let pt, recheck = true;
+        let pt, recheck = true, wheelProbeId = 0;
+        const releaseProbe = async (readOutcome) => {
+          const id = wheelProbeId;
+          if (!id) return undefined;
+          wheelProbeId = 0;
+          try {
+            const kept = await call(`${m}.finishWheelProbe(${id})`).catch(() => null);
+            return readOutcome && typeof kept === 'boolean' ? { wheel_kept: kept } : undefined;
+          } finally {
+            stream.wheelProbing = Math.max(0, (stream.wheelProbing ?? 1) - 1);
+          }
+        };
         return {
           input: action.kind === 'scroll' ? { kind: 'scroll', delta_x: action.delta_x, delta_y: action.delta_y } : { kind: 'click' },
           fenced: true,
           ...(action.kind === 'scroll' ? { visible: true, resumeFocus: false } : {}),
-          aim: async again => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); const at = await askPage(); recheck = again; return pt = { x: at.x, y: at.y }; },
+          aim: async again => {
+            assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream);
+            if (wheelProbeId) await releaseProbe(false);
+            const at = await askPage();
+            if (Number.isInteger(at.probe_id) && at.probe_id > 0) {
+              wheelProbeId = at.probe_id;
+              stream.wheelProbing = (stream.wheelProbing ?? 0) + 1;
+            }
+            recheck = again;
+            return pt = { x: at.x, y: at.y };
+          },
           guard: async () => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); if (recheck) await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`); recheck = false; },
-          ...(action.kind === 'click' ? { after: focusAfter } : {}),
+          ...(action.kind === 'click' ? { after: focusAfter } : { after: () => releaseProbe(true), cleanup: () => releaseProbe(false) }),
         };
       }
       let at, local = null;

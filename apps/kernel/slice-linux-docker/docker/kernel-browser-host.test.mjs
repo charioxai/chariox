@@ -11522,3 +11522,26 @@ test("row 3159: human mirror scroll queues as 'wheel' without synchronous reconc
     host.mirror.streams.delete("m-drag");
   }
 }));
+
+test("row 3184: human mirror scroll forwards wheel_kept boolean in host reply", () => using(async ({ host }) => {
+  const opened = await host.request({ op: "open", url: "https://example.com/wheel-kept" });
+  const tab = host.tabs.get(opened.tab_id);
+  for (const expected of [false, true]) {
+    host.mirror.resolveInput = async () => ({
+      input: { kind: "scroll", x: 100, y: 100, delta_x: 0, delta_y: 120 },
+      fenced: true,
+      visible: true,
+      resumeFocus: false,
+      guard: async () => {},
+      after: async () => ({ wheel_kept: expected }),
+    });
+    const reply = await host.request({
+      op: "input",
+      tab_id: tab.tab_id,
+      generation: host.generation,
+      document_id: tab.document_id,
+      input: { kind: "mirror", subscription_id: "m1", sequence: 1, action: { kind: "scroll", node_id: "n5", x: 10, y: 10, delta_x: 0, delta_y: 120 } },
+    }, { scope: "owner" });
+    assert.equal(reply.wheel_kept, expected, `host reply must forward wheel_kept=${expected}`);
+  }
+}));

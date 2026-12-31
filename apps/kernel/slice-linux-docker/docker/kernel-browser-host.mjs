@@ -4183,7 +4183,7 @@ export class KernelBrowserHost {
         return this.observe(await this.reconcile(), null, scope);
       }
       const at = timestamp();
-      let dispatched = false, uploadResult, historyUrl = null, stillLoading = false, contextMenu = null, hasMirrorFocused = false, mirrorFocused = null;
+      let dispatched = false, uploadResult, historyUrl = null, stillLoading = false, contextMenu = null, hasMirrorFocused = false, mirrorFocused = null, wheelKept;
       // MD-DISPLAY-02/04: input retires exact verification through its epoch.
       // MP-08/MP-10: all physical input keeps bounded video dependencies.
       // Retiring an encoded row on each key forces an IDR and can delay echo
@@ -4276,6 +4276,7 @@ export class KernelBrowserHost {
             hasMirrorFocused = true;
             mirrorFocused = typeof result.mirror_focused === 'string' ? result.mirror_focused : null;
           }
+          if (typeof result?.wheel_kept === 'boolean') wheelKept = result.wheel_kept;
           rememberSelection();
           return result;
         });
@@ -4314,7 +4315,7 @@ export class KernelBrowserHost {
       // wheel throughput on a synchronous all-tab reconcile when tabGroups.cachedActive() is unavailable.
       if (!agentRequest && !uploadResult && command.input.kind === 'mirror' && ['scroll', 'scroll_to'].includes(command.input.action?.kind)) {
         if (selection && this.pendingActive === selection) this.pendingActive = null;
-        return this.observe(this.tabState(), null, scope);
+        return this.observe(wheelKept !== undefined ? { ...this.tabState(), wheel_kept: wheelKept } : this.tabState(), null, scope);
       }
       // Mirror inputs on a Tab confirmed to be in front by the cached native active snapshot do not need
       // a synchronous all-tab reconcile blocking the input lane (target/frame events update state).
@@ -4392,6 +4393,7 @@ export class KernelBrowserHost {
       if (historyUrl && !agentRequest) result.history_url = historyUrl;
       if (contextMenu && !agentRequest) result.context_menu = contextMenu;
       if (hasMirrorFocused && !agentRequest) result.mirror_focused = mirrorFocused;
+      if (wheelKept !== undefined && !agentRequest) result.wheel_kept = wheelKept;
       return result;
     }
     if (command.op === "screenshot") {

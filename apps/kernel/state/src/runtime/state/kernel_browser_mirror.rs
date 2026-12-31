@@ -157,6 +157,10 @@ fn mirror_reply(input: bool, result: Value) -> Value {
         {
             reply["mirror_focused"] = focused.clone();
         }
+        // Row 3184: whether the page called preventDefault() on a probed canvas wheel event.
+        if let Some(wheel_kept) = result.get("wheel_kept").filter(|kept| kept.is_boolean()) {
+            reply["wheel_kept"] = wheel_kept.clone();
+        }
         reply
     } else {
         result
@@ -187,6 +191,15 @@ mod tests {
         }
         let malformed = json!({"tabs":[],"mirror_focused":{"url":"https://example.com/"}});
         assert_eq!(mirror_reply(true, malformed), json!({"accepted": true}));
+        for kept in [true, false] {
+            let with_wheel = json!({"state":"running","tabs":[],"wheel_kept":kept});
+            assert_eq!(
+                mirror_reply(true, with_wheel),
+                json!({"accepted": true, "wheel_kept": kept})
+            );
+        }
+        let bad_wheel = json!({"tabs":[],"wheel_kept":"yes"});
+        assert_eq!(mirror_reply(true, bad_wheel), json!({"accepted": true}));
         let packet = json!({"wire":2,"sequence":4,"encoding":"deflate","packet_bytes":900,"packet_base64":"AAAA"});
         assert_eq!(mirror_reply(false, packet.clone()), packet);
     }
