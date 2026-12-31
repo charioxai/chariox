@@ -117,7 +117,10 @@ export class MailActions {
   recordChange(kind, detail = {}) {
     if (kind === 'account_connected' && detail?.accountId) {
       this.serverReachedAccounts.add(detail.accountId);
-    } else if ((kind === 'account_registered' || kind === 'account_removed') && detail?.accountId) {
+    } else if (
+      (kind === 'account_registered' || kind === 'account_removed' || kind === 'sync_failed') &&
+      detail?.accountId
+    ) {
       this.serverReachedAccounts.delete(detail.accountId);
     }
     this.changeSeq += 1;
@@ -163,7 +166,7 @@ export class MailActions {
         authKind: a.authKind,
         vaultAccountLabel: a.vaultAccountLabel,
         status: a.status,
-        serverReached: this.serverReachedAccounts.has(a.id),
+        serverReached: a.status !== 'error' && this.serverReachedAccounts.has(a.id),
         lastErrorCode: a.lastErrorCode,
         ...mailServers(a),
         unreadCount: a.unreadCount,

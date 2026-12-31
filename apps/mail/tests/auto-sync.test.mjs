@@ -650,4 +650,100 @@ describe('Row 1381: Mail auto first sync, visible progress, and reliable backgro
       globalThis.document = origDocument;
     }
   });
+
+  it('failed sync after IMAP login clears serverReached and leaves account in error', async () => {
+    const dir = makeTempDir('chariox-mail-r1381-list-fail-');
+    try {
+      const db = new MailDatabase(dir);
+      let actions;
+      const sync = new MailSyncEngine({
+        db,
+        tcp: null,
+        log: { write: () => {} },
+        onChange: (kind, detail) => actions?.recordChange(kind, detail),
+        createImapClient: () => ({
+          on: () => {},
+          connect: async () => {},
+          list: async () => {
+            throw Object.assign(new Error('LIST failed'), { code: 'IMAP_LIST_FAILED' });
+          },
+          logout: async () => {},
+          close: () => {},
+        }),
+      });
+      actions = new MailActions({ db, sync, outbox: null, uiActions: [] });
+
+      db.upsertAccount({
+        id: 'acc-fail',
+        email: 'fail@example.test',
+        vaultAccountLabel: 'fail',
+        providerId: 'custom',
+        authKind: 'password',
+        imap: { host: '127.0.0.1', port: 993, tls: true, starttls: false },
+        smtp: { host: '127.0.0.1', port: 465, tls: true, starttls: false },
+      });
+
+      await assert.rejects(() => sync.syncAccount('acc-fail'), /LIST failed/);
+      const view = actions.viewState();
+      assert.equal(view.accounts[0].status, 'error');
+      assert.equal(view.accounts[0].serverReached, false, 'failed sync clears serverReached');
+
+      // Re-entering syncing before a new login must stay serverReached=false.
+      db.setAccountStatus('acc-fail', 'syncing', null);
+      assert.equal(actions.viewState().accounts[0].serverReached, false, 'serverReached stays cleared on retry');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('followNewAccount does not close Settings when account is in error even if letIn or serverReached is set', async () => {
+    const origDocument = globalThis.document;
+    globalThis.document = { createElement: (tag) => makeEl(tag) };
+    try {
+      const modalEl = makeEl('div');
+      const setupPanel = makeEl('div');
+      const accountsPanel = makeEl('div');
+      const displayPanel = makeEl('div');
+      const privacyPanel = makeEl('div');
+      const ctrl = createSettingsController({
+        modalEl,
+        panelsByTab: { setup: setupPanel, accounts: accountsPanel, display: displayPanel, privacy: privacyPanel },
+        tabButtons: [],
+        callBackend: async (method) => {
+          if (method === 'mail_account_register') return { account: { id: 'bob', email: 'bob@example.test' } };
+          return undefined;
+        },
+        callbacks: {},
+      });
+      ctrl.open({
+        accounts: [],
+        preferences: {},
+        uiPrefs: { fontScale: 'normal', density: 'comfortable', theme: 'auto', threadedView: true },
+        remoteImagePolicy: { listAllowedSenders: () => [], listAllowedEntries: () => [] },
+        identitiesByAccount: {},
+      }, 'setup');
+      const emailInp = walk(setupPanel, (n) => n.tagName === 'INPUT' && n.type === 'email')[0];
+      const imapHostInp = walk(setupPanel, (n) => n.tagName === 'INPUT' && n.placeholder === 'imap.example.com')[0];
+      const smtpHostInp = walk(setupPanel, (n) => n.tagName === 'INPUT' && n.placeholder === 'smtp.example.com')[0];
+      const saveBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Save account')[0];
+      emailInp.value = 'bob@example.test';
+      imapHostInp.value = '127.0.0.1';
+      smtpHostInp.value = '127.0.0.1';
+      await saveBtn.click();
+
+      // Login succeeded (letIn has 'bob'), then reading folders failed (status === 'error').
+      const res = ctrl.followNewAccount(
+        [{ id: 'bob', email: 'bob@example.test', status: 'error', lastErrorCode: 'SYNC_FAILED', serverReached: true }],
+        new Set(['bob']),
+      );
+      assert.equal(res, null, 'followNewAccount must not claim Connected when account is in error');
+      assert.equal(ctrl.isOpen(), true, 'Settings stays open to show the error');
+      const errs = walk(setupPanel, (n) => n.className === 'setup-error' && n.textContent.trim().length > 0);
+      assert.ok(errs.length > 0, 'error box shows account trouble');
+      const statuses = walk(setupPanel, (n) => n.className === 'setup-status' && n.textContent.trim().length > 0);
+      assert.equal(statuses.length, 0, 'connecting status text is cleared on error');
+    } finally {
+      globalThis.document = origDocument;
+    }
+  });
 });
