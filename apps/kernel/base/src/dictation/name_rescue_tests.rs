@@ -320,3 +320,33 @@ fn three_hundred_invented_names_produce_zero_false_hits_on_ordinary_prose() {
         "Open Calendar and ToDo for Chariox and Maren Lind."
     );
 }
+
+#[test]
+fn row3142_preserves_ordinary_words_near_app_names_without_app_context() {
+    let hints = invented_17_hints();
+    // "message" is close to "Messages" but ordinary prose without an app context must stay intact.
+    assert_eq!(
+        rescue_local_names("I sent a message.", &hints),
+        "I sent a message."
+    );
+    assert_eq!(
+        rescue_local_names("Check the message before leaving.", &hints),
+        "Check the message before leaving."
+    );
+    assert_eq!(
+        rescue_local_names("Check message before leaving.", &hints),
+        "Check message before leaving."
+    );
+    assert_eq!(
+        rescue_local_names(
+            "Add a contact and change a setting.",
+            &["Contacts".to_owned(), "Settings".to_owned()]
+        ),
+        "Add a contact and change a setting."
+    );
+    // Genuine misheard app name inside an explicit app context still rescues cleanly.
+    assert_eq!(
+        rescue_local_names("I sent a message in Messakes.", &hints),
+        "I sent a message in Messages."
+    );
+}

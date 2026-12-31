@@ -437,6 +437,47 @@ fn clock_minutes_and_sub_hundred_grammar_never_fuse_separate_numbers() {
 }
 
 #[test]
+fn row3142_year_ranges_and_ambiguous_four_digit_numbers_are_not_clock_times() {
+    // Year ranges and bare years after general prepositions must never become HH:MM.
+    assert_eq!(
+        spoken_text("Compare results from 2020 to 2025."),
+        "Compare results from 2020 to 2025."
+    );
+    assert_eq!(
+        spoken_text("History from 1945 to 2025."),
+        "History from 1945 to 2025."
+    );
+    assert_eq!(spoken_text("Upgrade to 2026."), "Upgrade to 2026.");
+    assert_eq!(
+        spoken_text("Supported until 2030."),
+        "Supported until 2030."
+    );
+    assert_eq!(spoken_text("Ship by 2026."), "Ship by 2026.");
+    assert_eq!(spoken_text("Around 2020."), "Around 2020.");
+    assert_eq!(
+        spoken_text("Values range from 1200 to 1500."),
+        "Values range from 1200 to 1500."
+    );
+    // Genuine clock ranges and explicit clock contexts still format as HH:MM.
+    assert_eq!(
+        spoken_text("Move the Helsinki sync from 1100 to 1545."),
+        "Move the Helsinki sync from 11:00 to 15:45."
+    );
+    assert_eq!(
+        spoken_text("Move the call from 0900 to 2030."),
+        "Move the call from 09:00 to 20:30."
+    );
+    assert_eq!(
+        spoken_text("Wrap up before 1800 tonight."),
+        "Wrap up before 18:00 tonight."
+    );
+    assert_eq!(
+        spoken_text("Meet at 1430 and wrap up before 1800 hours."),
+        "Meet at 14:30 and wrap up before 18:00 hours."
+    );
+}
+
+#[test]
 fn all_144_transcripts_have_zero_regressions_and_parakeet_improves_every_language() {
     assert_eq!(CORPUS_144_TRANSCRIPTS.len(), 144);
     let mut parakeet_saved = std::collections::HashMap::<&str, isize>::new();
