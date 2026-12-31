@@ -6,6 +6,7 @@ import assert from "node:assert/strict"
 import { registerHooks } from "node:module"
 import test from "node:test"
 import { act } from "react"
+import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 import { deferredChunk, useDeferredChunk, waitForForegroundChunks } from "./deferred-chunk.js"
 import { overviewStyles } from "./overview-styles.js"
@@ -92,4 +93,67 @@ test("row 3094: wide overlays paint immediately without fade/blur while phone ke
     await waiter
   })
   assert.equal(resumed, true, "background prefetch resumes once the user-opened chunk settles")
+})
+
+test("row 3094: background prefetch loads secondary chunks in waves of 8 on both phone (390 px) and wide (1440 px) while still yielding to foreground chunks between waves", async () => {
+  for (const width of [390, 1440]) {
+    let releaseForeground: ((value: { readonly ok: true }) => void) | null = null
+    const fgChunk = deferredChunk(`row-3094-wave8-${width}`, () => new Promise<{ readonly ok: true }>(resolve => { releaseForeground = resolve }))
+    const host = document.createElement("div")
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    let mountedFg = false
+    function FgProbe() {
+      const state = useDeferredChunk(fgChunk)
+      return <span>{state === "loading" || state === "failed" ? state : "ready"}</span>
+    }
+
+    const asked: string[] = []
+    let blockedWave2 = false
+    const prevInnerWidth = (globalThis as { innerWidth?: number }).innerWidth
+    const prevMatchMedia = (globalThis as { matchMedia?: unknown }).matchMedia
+    Object.defineProperty(globalThis, "innerWidth", { value: width, configurable: true, writable: true })
+    Object.defineProperty(globalThis, "matchMedia", { value: (q: string) => ({ matches: q.includes("701px") ? width > 700 : false }), configurable: true, writable: true })
+    try {
+      const fresh = await import(`./lazy-surfaces.js?row3094-wave8-${width}-${Date.now()}`) as typeof import("./lazy-surfaces.js")
+      let markWave1Started!: () => void
+      const wave1Started = new Promise<void>(resolve => { markWave1Started = resolve })
+      const hooks = registerHooks({
+        resolve: (specifier, context, next) => {
+          asked.push(specifier)
+          if (specifier === "./interaction-cards.js" && !blockedWave2) {
+            blockedWave2 = true
+            // Synchronously start a foreground chunk during wave 1 so waitForForegroundChunks() pauses right before wave 2.
+            flushSync(() => { root.render(<FgProbe />) })
+            mountedFg = true
+            markWave1Started()
+          }
+          return next(specifier, context)
+        },
+      })
+      try {
+        let loaded: Promise<unknown> | undefined
+        fresh.prefetchLazySurfaces(run => { loaded = run() })
+        await wave1Started
+        await new Promise(resolve => setTimeout(resolve, 40))
+        // Wave 1 (indices 0..7) MUST include index 6 (agent-trigger-menu) and index 7 (room-contents-flyout) in one batch of 8,
+        // while wave 2 (index 8: model-chooser) waits for the foreground chunk to settle.
+        assert.ok(asked.includes("./agent-trigger-menu.js"), `width=${width}: wave 1 of 8 must include index 6 (./agent-trigger-menu.js)`)
+        assert.ok(asked.includes("./room-contents-flyout.js"), `width=${width}: wave 1 of 8 must include index 7 (./room-contents-flyout.js)`)
+        assert.equal(asked.includes("./model-chooser.js"), false, `width=${width}: wave 2 (index 8 ./model-chooser.js) must wait while a foreground chunk is loading`)
+        await act(async () => {
+          releaseForeground?.({ ok: true })
+          await loaded
+        })
+        assert.ok(asked.includes("./model-chooser.js"), `width=${width}: wave 2 resumes after foreground chunk settles`)
+      } finally {
+        hooks.deregister()
+      }
+    } finally {
+      if (mountedFg) await act(async () => { root.unmount() })
+      host.remove()
+      Object.defineProperty(globalThis, "innerWidth", { value: prevInnerWidth, configurable: true, writable: true })
+      Object.defineProperty(globalThis, "matchMedia", { value: prevMatchMedia, configurable: true, writable: true })
+    }
+  }
 })

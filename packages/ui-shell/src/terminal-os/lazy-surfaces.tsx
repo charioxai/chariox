@@ -254,9 +254,9 @@ export function prefetchLazySurfaces(schedule: (run: () => Promise<unknown>) => 
       await waitForForegroundChunks()
       out.push(...await Promise.all(wideOverlayPrefetchLoaders.map(f => f().catch(() => null))))
     }
-    for (let i = 0; i < prefetchLoaders.length; i += 4) {
+    for (let i = 0; i < prefetchLoaders.length; i += 8) {
       await waitForForegroundChunks()
-      out.push(...await Promise.all(prefetchLoaders.slice(i, i + 4).map(f => f().catch(() => null))))
+      out.push(...await Promise.all(prefetchLoaders.slice(i, i + 8).map(f => f().catch(() => null))))
     }
     return out
   })
