@@ -3419,6 +3419,17 @@ export class Mirror2 {
           after: focusAfter,
         };
       }
+      // Row 3121: a same-document mirror wheel (maps / chariox-wheel="1" / pageWheel) needs no focus
+      // emulation, so resolve its point once right before dispatch when capture is held instead of paying two round-trips per tick.
+      if (late && !entry && action.kind === 'scroll' && this.host.browser.inputCapture?.displayLeases?.has(world.sessionId)) {
+        if (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) throw new Error('MP-11: invalid mirror input');
+        let pt, recheck = true;
+        return {
+          input: { kind: 'scroll', delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, resumeFocus: false,
+          aim: async again => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); const at = await askPage(); recheck = again; return pt = { x: at.x, y: at.y }; },
+          guard: async () => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); if (recheck) await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`); recheck = false; },
+        };
+      }
       let at, local = null;
       const chain = entry ? hosts(entry) : [], hostPoints = [];
       if (entry) {
@@ -3483,7 +3494,7 @@ export class Mirror2 {
       };
       if (action.kind === 'click') return { input: { kind: 'click', ...pt, ...(action.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, ...(visible ? { visible: true } : {}), guard, after: focusAfter };
       if (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) throw new Error('MP-11: invalid mirror input');
-      return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, ...(visible ? { visible: true } : {}), guard };
+      return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, resumeFocus: false, ...(visible ? { visible: true } : {}), guard };
     }
     if (action.kind === 'scroll_to') {
       if (action.node_id !== undefined && action.node_id !== null && !validId(action.node_id) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || Math.abs(action.x) > 1e7 || Math.abs(action.y) > 1e7) throw new Error('MP-11: invalid mirror input');
