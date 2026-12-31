@@ -1185,6 +1185,8 @@ test('row 3159: only kernel-verified chariox-wheel="0" canvas scrolls locally; u
     records: Map<string, Mirror2Record>
     navigation: { painted: boolean }
     wheel: { settle(): void }
+    lastInteractiveInputAt: number
+    enqueue(action: unknown): void
     bind(doc: Document): void
   }
   r.doc = innerDoc
@@ -1311,6 +1313,39 @@ test('row 3159: only kernel-verified chariox-wheel="0" canvas scrolls locally; u
       [['nMap', -120], ['nUninspected', -120], ['nDeco', -120]],
       'Ctrl+wheel / pinch over canvas forwards to kernel as on main',
     )
+
+    // 8) Click or key on/near a chariox-wheel="0" canvas ("click to zoom"):
+    //    Forward wheel immediately like main during the post-input refresh window (~1.5 s) so a listener
+    //    attached inside the click/key handler zooms at once instead of scrolling the page away while the
+    //    kernel's QUIET_MS (1 s) wheel recheck is deferred; after the window expires without "1", local scroll resumes.
+    sent.length = 0
+    const yBeforeClick = scrollY
+    r.enqueue({ kind: 'click', node_id: 'nDeco', x: 20, y: 20 })
+    const evAfterClick = dispatchWheel(deco, { deltaY: -120 })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(evAfterClick.defaultPrevented, true)
+    assert.equal(scrollY, yBeforeClick, 'wheel right after click on chariox-wheel="0" canvas must forward instead of scrolling page')
+    assert.deepEqual(sent.filter(a => a.kind === 'scroll').map(a => [a.node_id, a.delta_y]), [['nDeco', -120]], 'post-click wheel forwards to kernel')
+
+    // Same for a key press right before wheeling over a "0" canvas.
+    sent.length = 0
+    r.lastInteractiveInputAt = -Infinity
+    r.enqueue({ kind: 'key', key: 'z' })
+    const evAfterKey = dispatchWheel(deco, { deltaY: -120 })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(evAfterKey.defaultPrevented, true)
+    assert.equal(scrollY, yBeforeClick, 'wheel right after key on chariox-wheel="0" canvas must forward instead of scrolling page')
+    assert.deepEqual(sent.filter(a => a.kind === 'scroll').map(a => [a.node_id, a.delta_y]), [['nDeco', -120]], 'post-key wheel forwards to kernel')
+
+    // Once the post-input window has elapsed (>1.5 s) and kernel still reports chariox-wheel="0", local scroll resumes.
+    sent.length = 0
+    r.lastInteractiveInputAt = performance.now() - 1600
+    const evAfterWindow = dispatchWheel(deco, { deltaY: 120 })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.equal(evAfterWindow.defaultPrevented, true)
+    assert.ok(scrollY > yBeforeClick, 'after 1.5 s without listener, chariox-wheel="0" canvas resumes local scroll')
+    assert.equal(sent.filter(a => a.kind === 'scroll').length, 0)
+    r.wheel.settle()
 
     // c#1207: inline <video> scrolls locally on scrollable page; both <video> and chariox-wheel="0" <canvas> forward when page cannot scroll.
     sent.length = 0

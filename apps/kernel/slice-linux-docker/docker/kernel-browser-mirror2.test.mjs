@@ -10672,3 +10672,59 @@ test('row 3159: main-frame mirror scroll resolves in a single aim() evaluate wit
     clearInterval(service.expiry);
   }
 });
+
+test('row 3159: click or key marks wheelDirty when a chariox-wheel="0" canvas is live so silent click-to-zoom re-inspects right after QUIET_MS', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'T', loaderId: 'D' } } };
+      if (method !== 'Runtime.evaluate') return {};
+      if (params.expression.includes('.point(')) return { result: { value: { x: 40, y: 20, visible: true } } };
+      return { result: { value: true } };
+    },
+  };
+  const host = {
+    generation: 1, protection: { unknown: false, targets: [], values: [] },
+    pageSize: () => ({ width: 1280, height: 800 }), scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]), inputCapture: { displayLeases: new Map() } },
+  };
+  const service = new MirrorService(host);
+  const stream = service.v2.stream({
+    id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  Object.assign(stream, {
+    wire: 2, document_id: 'D', issued: 1, resetAt: 1,
+    world: { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } },
+    sentWheelAttrs: new Map([['n5', '0']]),
+    wheelDirty: false,
+    wheelAt: Date.now() - 400,
+    movedAt: 0,
+    scrollInputAt: 0,
+  });
+  service.streams.set('m1', stream);
+  try {
+    await service.resolveInput(
+      { tab_id: 't1', target_id: 'T', document_id: 'D' },
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'click', node_id: 'n5', x: 5, y: 5 } },
+      'owner',
+    );
+    assert.equal(stream.wheelDirty, true, 'click with a live chariox-wheel="0" canvas marks wheelDirty even without DOM ops');
+    // Immediately after QUIET_MS (1s), wheelDue is true (well inside the viewer 1.5s click/key forward window).
+    stream.inputAt = Date.now() - 1050;
+    assert.equal(service.v2.wheelDue(stream), true, 'wheelDue triggers immediately after QUIET_MS even when no DOM ops occurred');
+
+    stream.wheelDirty = false;
+    await service.resolveInput(
+      { tab_id: 't1', target_id: 'T', document_id: 'D' },
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'key', key: 'z' } },
+      'owner',
+    );
+    assert.equal(stream.wheelDirty, true, 'key with a live chariox-wheel="0" canvas also marks wheelDirty');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});

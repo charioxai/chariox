@@ -689,6 +689,9 @@ export class BrowserMirror2Renderer {
   private deferredFlushTimer: ReturnType<typeof setTimeout> | undefined
   private atRestAnchor: { base: [number, number]; timer: ReturnType<typeof setTimeout> } | null = null
   private scrollCooldownSuppressed = false // after a click/key handoff: the in-flight scroll_to answer ends viewer ownership at once
+  // After an own click or key, forward canvas wheels like main for 1.5 s (past the kernel's 1 s QUIET_MS
+  // wheel-listener refresh delay) so click-to-zoom / key-activated maps zoom at once.
+  private lastInteractiveInputAt = -Infinity
   private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle), doc => this.placeKept && doc === this.doc, el => this.wheelWritten(el))
   private scrollPendingForDoc(): boolean {
     return [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId)
@@ -1199,6 +1202,7 @@ export class BrowserMirror2Renderer {
     }
     if (action.kind === 'selection' && this.records.get(action.anchor_id)?.kind === 'text') { this.selectionSent = JSON.stringify(action); this.selectionHold = { key: this.selectionSent, until: Infinity, epoch: epoch.sequence }; this.selectionFailure = false; this.selectionWithheld = undefined }
     if (['click', 'focus', 'blur'].includes(action.kind)) this.clearFocusHold()
+    if (action.kind === 'click' || action.kind === 'key') this.lastInteractiveInputAt = performance.now()
     const target = 'node_id' in action && action.node_id ? this.dom.get(action.node_id) : undefined
     this.queue.push({ action, epoch, serial: ++this.enqueued, resetSerial: this.resetSerial, ...(region ? { region } : {}), ...(localEchoId ? { localEchoId } : {}), ...(onReply ? { onReply } : {}), ...(pickedHoldId ? { pickedHoldId } : {}), ...(optionHoldId ? { optionHoldId } : {}), ...(checkedEchoIds?.length ? { checkedEchoIds } : {}), ...(target?.nodeType === 1 && ['click', 'focus', 'blur', 'set', 'text'].includes(action.kind) ? { aim: aimOf(target as Element, action.kind === 'click' ? this.pressed : undefined, this.doc) } : {}) }); this.pressed = undefined; if (!pointerOnly(action)) this.pendingInputs++
     if (action.kind === 'scroll_to' && action.node_id === null) this.rootScrollExpected = this.enqueued
@@ -2740,6 +2744,7 @@ export class BrowserMirror2Renderer {
       // and closed host still forwards the wheel as on main (c#1207, c#1195, c#1216).
       const localCanvas = hitRecord?.kind === 'tile' && !hitRecord.ns && hitRecord.tag === 'canvas'
         && !wheel.ctrlKey && hit?.el.getAttribute('chariox-wheel') === '0'
+        && performance.now() - this.lastInteractiveInputAt >= 1500
       let forward = hitRecord?.kind === 'tile' && !(!hitRecord.ns && (hitRecord.tag === 'video' || hitRecord.tag === 'audio')) && !localCanvas
       // Y3-C1a + Row 1106: the page's own script takes the wheel on the whole document (`pageWheel`) or on a
       // kernel-marked subtree (`chariox-wheel="1"`, including interactive `<canvas>` tiles): as in Chrome, the
@@ -4078,6 +4083,7 @@ export class BrowserMirror2Renderer {
       if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
       this.pointerReported = false
       this.wheelRest = new WheelScrollAccumulator(); this.wheelRestTarget = null
+      this.lastInteractiveInputAt = -Infinity
       this.clearScrollOwnership()
       this.lastKernelRootScroll = null
       this.releasePointer()
