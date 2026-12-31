@@ -474,7 +474,13 @@ impl KernelRuntimeState {
                     kind,
                     merge_key: Some(merge_key),
                     sequence: stored.map(|event| event.sequence),
-                    prompt: None,
+                    prompt: Some(
+                        super::prompt_transcript_owned_state::ActivePromptTranscriptMetadata {
+                            prompt_id: Some(turn_prompt_id.to_owned()),
+                            prompt_origin: None,
+                            source_attachment_id: None,
+                        },
+                    ),
                     bytes: delta_text.as_bytes().to_vec(),
                 },
             ],

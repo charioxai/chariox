@@ -627,15 +627,65 @@ test("Row 2521: starting full-duplex Talk clears any standing prompt banner and 
     "no standing notice may stay above the Prompt bar while full-duplex Talk runs",
   )
 
-  // 3. Normal kernel closure of full-duplex Talk must not leave a standing alert banner in the way.
-  await act(async () => {
-    shell.kernel.emitVoiceConversation("voice-1", { kind: "ended", reason: "You ended the conversation." })
-  })
-  await settle(40)
-  assert.equal(talkBtn.dataset.voiceState, undefined, "Talk returned to idle")
-  assert.equal(
-    shell.doc.querySelector("[data-dictation-problem]"),
-    null,
-    "normal Talk closure must not raise a standing prompt banner",
-  )
+  const currentVoiceId = () => `voice-${shell.kernel.voiceConversations.filter(c => c.op === "read_aloud" || c.op === "start").length}`
+
+  // 3. Normal endings the person caused (ending Talk, locking the device) must stay silent.
+  for (const normalReason of [
+    "You ended the conversation.",
+    "This device was locked.",
+  ]) {
+    if (talkBtn.dataset.voiceState === undefined) {
+      await act(async () => { talkBtn.click() })
+      await settle(60)
+      assert.equal(talkBtn.dataset.voiceState, "listening", `Talk restarted before checking ${normalReason}`)
+    }
+    const id = currentVoiceId()
+    await act(async () => {
+      shell.kernel.emitVoiceConversation(id, { kind: "ended", reason: normalReason })
+    })
+    await settle(40)
+    assert.equal(talkBtn.dataset.voiceState, undefined, `Talk returned to idle on ${normalReason}`)
+    assert.equal(
+      shell.doc.querySelector("[data-dictation-problem]"),
+      null,
+      `normal Talk closure (${normalReason}) must not raise a standing prompt banner`,
+    )
+  }
+
+  // 4. Mid-talk dropout ("No device was listening any more.") and service faults must show once
+  //    so the person knows nobody hears them, and each clears when live Talk starts again.
+  for (const faultReason of [
+    "No device was listening any more.",
+    "The voice service closed the conversation.",
+  ]) {
+    await act(async () => { talkBtn.click() })
+    await settle(60)
+    assert.equal(talkBtn.dataset.voiceState, "listening", `Talk restarted before checking ${faultReason}`)
+    const faultId = currentVoiceId()
+    await act(async () => {
+      shell.kernel.emitVoiceConversation(faultId, { kind: "ended", reason: faultReason })
+    })
+    await settle(40)
+    const faultBanner = shell.doc.querySelector("[data-dictation-problem]")
+    assert.ok(faultBanner, `unexpected Talk ending (${faultReason}) must show once so the person knows`)
+    assert.equal(
+      faultBanner.textContent?.includes(faultReason),
+      true,
+      `banner must carry the ending reason (${faultReason}), got: ${faultBanner.textContent}`,
+    )
+
+    await act(async () => { talkBtn.click() })
+    await settle(60)
+    assert.equal(talkBtn.dataset.voiceState, "listening")
+    assert.equal(
+      shell.doc.querySelector("[data-dictation-problem]"),
+      null,
+      `starting live Talk again must clear the previous banner (${faultReason})`,
+    )
+    const cleanId = currentVoiceId()
+    await act(async () => {
+      shell.kernel.emitVoiceConversation(cleanId, { kind: "ended", reason: "You ended the conversation." })
+    })
+    await settle(40)
+  }
 })

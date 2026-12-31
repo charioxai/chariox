@@ -1541,6 +1541,7 @@ pub async fn run_live_voice(
                                     caller_turn.wordless();
                                 }
                                 DuplexMark::ResponseStarted
+                                | DuplexMark::ReadbackResponseStarted { .. }
                                 | DuplexMark::OutOfBandResponseStarted => {
                                     if let Some(pb) = pending_backchannel.take() {
                                         confirm_pending_backchannel_interrupt(

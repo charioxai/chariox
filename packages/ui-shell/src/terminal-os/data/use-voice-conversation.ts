@@ -45,6 +45,12 @@ const TERMINAL_VOICE_PUSH_CODES: ReadonlySet<string> = new Set([
   "voice_conversation_not_found",
   "not_found",
 ])
+const EXPECTED_VOICE_END_REASONS: ReadonlySet<string> = new Set([
+  "You ended the conversation.",
+  "This device was locked.",
+  "Talk started.",
+  "The speaker follows another agent now.",
+])
 
 export interface VoiceCaption {
   readonly line: number
@@ -225,8 +231,10 @@ export function useVoiceConversation(
               session.downlink = null
             }
             return
-          case "ended":
-            teardown(session, event.reason)
+          case "ended": {
+            const reason = event.reason.trim()
+            teardown(session, !reason || EXPECTED_VOICE_END_REASONS.has(reason) ? null : reason)
+          }
         }
       },
       refused(refusal) {

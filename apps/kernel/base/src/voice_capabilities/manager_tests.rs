@@ -714,12 +714,14 @@ All unit tests pass.
             prompt,
             reply,
             stored_in_pane,
+            readback_id,
         } => {
             assert_eq!(call_id, "fc_e2e_1");
             assert_eq!(prompt, "Summarize the refactor");
             assert!(reply.contains("Refactored the duplex manager cleanly."));
             assert!(!reply.contains("secret_rust_code"));
             assert!(stored_in_pane);
+            assert_eq!(readback_id, Some(1));
         }
         other => panic!("expected AgentToolCompleted, got: {other:?}"),
     }
@@ -1274,6 +1276,7 @@ async fn manager_slow_agent_tool_does_not_block_caller_barge_in() {
             prompt: "Run the full test suite".into(),
             reply: "Slow agent finished.".into(),
             stored_in_pane: true,
+            readback_id: Some(1),
         }
     );
     manager
@@ -2264,4 +2267,184 @@ async fn row_2521_odd_byte_audio_deltas_stay_sample_aligned_and_reset_on_interru
         .await
         .unwrap();
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn row_2521_manager_numbers_readbacks_so_intervening_inband_reply_never_steals_late_readback()
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _setup = next_ws_json(&mut ws).await;
+
+        // 1) Initial in-band reply starts and triggers ask_chariox_agent while still active.
+        for frame in [
+            json!({ "type": "response.created", "response": { "conversation_id": "conv_1" } }),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "fc_late",
+                "name": "ask_chariox_agent",
+                "arguments": "{\"prompt\":\"Check status\"}"
+            }),
+        ] {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        // Manager returns function_call_output while response_active == true (defers response.create).
+        let tool_item = next_ws_json(&mut ws).await;
+        assert_eq!(tool_item["type"], "conversation.item.create");
+        assert_eq!(tool_item["item"]["call_id"], "fc_late");
+
+        // 2) Initial reply finishes; manager flushes deferred response.create #1 for readback #1.
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let first_create = next_ws_json(&mut ws).await;
+        assert_eq!(first_create["type"], "response.create");
+
+        // 3) Simulate a colliding in-band reply rejecting response.create #1, then finishing.
+        for frame in [
+            json!({
+                "type": "error",
+                "error": {
+                    "code": "conversation_already_has_active_response",
+                    "message": "Conversation already has an active response"
+                }
+            }),
+            json!({ "type": "response.done" }),
+        ] {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        // 4) Manager retries response.create #2 with readback_id #1 still preserved.
+        let retry_create = next_ws_json(&mut ws).await;
+        assert_eq!(retry_create["type"], "response.create");
+        for frame in [
+            json!({ "type": "response.created", "response": { "conversation_id": "conv_1" } }),
+            json!({
+                "type": "response.output_audio_transcript.done",
+                "transcript": "All green."
+            }),
+            json!({ "type": "response.done" }),
+        ] {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        // 5) Subsequent unsolicited direct reply starts with no in-flight readback.
+        for frame in [
+            json!({ "type": "response.created", "response": { "conversation_id": "conv_1" } }),
+            json!({
+                "type": "response.output_audio_transcript.done",
+                "transcript": "Anything else?"
+            }),
+            json!({ "type": "response.done" }),
+        ] {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        while let Some(frame) = ws.next().await {
+            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    });
+
+    let manager = DuplexSessionManager::with_test_config(static_resolver(), Some(ws_url), 2, 4);
+    let mut started = manager
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            None,
+            bridge_returning("All green."),
+        ))
+        .await
+        .unwrap();
+
+    let mut actions = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let action = tokio::time::timeout(Duration::from_secs(3), started.actions.recv())
+            .await
+            .expect("timed out waiting for duplex action")
+            .expect("action channel closed early");
+        let done = matches!(
+            &action,
+            DuplexAction::Transcript { text, .. } if text == "Anything else?"
+        );
+        actions.push(action);
+        if done {
+            break;
+        }
+    }
+
+    let tool_readback_id = actions
+        .iter()
+        .find_map(|action| match action {
+            DuplexAction::AgentToolCompleted {
+                call_id,
+                stored_in_pane,
+                readback_id,
+                ..
+            } if call_id == "fc_late" => {
+                assert!(*stored_in_pane);
+                *readback_id
+            }
+            _ => None,
+        })
+        .expect("tool completion must carry a readback_id");
+    let readback_mark_pos = actions
+        .iter()
+        .position(|action| {
+            *action
+                == mark(DuplexMark::ReadbackResponseStarted {
+                    readback_id: tool_readback_id,
+                })
+        })
+        .expect("retried readback response must carry its matching ReadbackResponseStarted mark");
+    let readback_text_pos = actions
+        .iter()
+        .position(
+            |action| matches!(action, DuplexAction::Transcript { text, .. } if text == "All green."),
+        )
+        .expect("readback transcript must arrive");
+    assert!(
+        readback_mark_pos < readback_text_pos,
+        "ReadbackResponseStarted must precede the readback transcript: {actions:?}"
+    );
+    let direct_mark_pos = actions
+        .iter()
+        .rposition(|action| *action == mark(DuplexMark::ResponseStarted))
+        .expect("later direct reply must emit plain ResponseStarted");
+    let direct_text_pos = actions
+        .iter()
+        .position(
+            |action| matches!(action, DuplexAction::Transcript { text, .. } if text == "Anything else?"),
+        )
+        .expect("direct transcript must arrive");
+    assert!(
+        direct_mark_pos > readback_text_pos && direct_mark_pos < direct_text_pos,
+        "later direct reply must emit plain ResponseStarted before its transcript: {actions:?}"
+    );
+
+    manager
+        .stop_session(OWNER_A, &started.summary.session_id)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
 }

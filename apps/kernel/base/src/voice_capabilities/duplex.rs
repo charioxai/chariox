@@ -58,6 +58,10 @@ pub struct DuplexGuidance {
     /// When `true`, ask the voice model to speak immediately rather than waiting for the caller.
     #[serde(default)]
     pub speak_now: bool,
+    /// When set, binds the spoken reply triggered by this guidance to a pane-stored answer number
+    /// so live Talk suppresses mirroring only that readback response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readback_id: Option<u64>,
 }
 
 impl DuplexGuidance {
@@ -66,6 +70,7 @@ impl DuplexGuidance {
             text: text.into(),
             updated_instructions: None,
             speak_now: false,
+            readback_id: None,
         }
     }
 
@@ -76,6 +81,11 @@ impl DuplexGuidance {
 
     pub fn with_speak_now(mut self, speak_now: bool) -> Self {
         self.speak_now = speak_now;
+        self
+    }
+
+    pub fn with_readback_id(mut self, readback_id: u64) -> Self {
+        self.readback_id = Some(readback_id);
         self
     }
 
@@ -99,6 +109,7 @@ impl DuplexGuidance {
             text,
             updated_instructions,
             speak_now: self.speak_now,
+            readback_id: self.readback_id,
         })
     }
 }
@@ -424,6 +435,12 @@ pub enum DuplexMark {
     /// answer to it starts.
     CallerWords,
     ResponseStarted,
+    /// An in-band reply started that is reading back the pane-stored agent answer identified by
+    /// `readback_id` (matching [`DuplexAction::AgentToolCompleted::readback_id`] or
+    /// [`DuplexGuidance::readback_id`]).
+    ReadbackResponseStarted {
+        readback_id: u64,
+    },
     /// An out-of-band spoken update (`conversation: "none"`, e.g. handover ack or streamed answer
     /// sentence) started; it does not serve pending caller follow-ups.
     OutOfBandResponseStarted,
@@ -459,6 +476,9 @@ pub enum DuplexAction {
         prompt: String,
         reply: String,
         stored_in_pane: bool,
+        /// Sequence number binding this pane-stored answer to its matching
+        /// [`DuplexMark::ReadbackResponseStarted`] when the voice front speaks it back.
+        readback_id: Option<u64>,
     },
     GuidanceApplied {
         text: String,
@@ -725,16 +745,22 @@ impl OpenAiRealtimeCodec {
         let value: Value = serde_json::from_str(text).ok()?;
         let kind = value.get("type")?.as_str()?;
         match kind {
-            "response.created" => match value
-                .get("response")
-                .and_then(|response| response.get("conversation_id"))
-            {
-                Some(Value::Null) => Some(DuplexEvent::OutOfBandResponseStarted),
-                Some(Value::String(id)) if !id.is_empty() => {
-                    Some(DuplexEvent::InBandResponseStarted)
+            "response.created" => {
+                let response = value.get("response");
+                let conv = response
+                    .and_then(|r| r.get("conversation_id"))
+                    .or_else(|| response.and_then(|r| r.get("conversation")));
+                match conv {
+                    Some(Value::Null) => Some(DuplexEvent::OutOfBandResponseStarted),
+                    Some(Value::String(id)) if id.eq_ignore_ascii_case("none") => {
+                        Some(DuplexEvent::OutOfBandResponseStarted)
+                    }
+                    Some(Value::String(id)) if !id.is_empty() => {
+                        Some(DuplexEvent::InBandResponseStarted)
+                    }
+                    _ => Some(DuplexEvent::ResponseStarted),
                 }
-                _ => Some(DuplexEvent::ResponseStarted),
-            },
+            }
             "response.done" => Some(DuplexEvent::ResponseFinished(reply_usage(&value))),
             "response.output_audio.delta" => {
                 let encoded = value.get("delta")?.as_str()?;

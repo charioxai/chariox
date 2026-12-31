@@ -1873,7 +1873,7 @@ fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_r
     let mut replies = super::TalkReplies::default();
 
     // 1) Direct response starts; slow agent completes mid-response; direct transcript must still
-    //    mirror, and the subsequent readback response must be suppressed.
+    //    mirror, and the subsequent numbered readback response must be suppressed.
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
     replies.apply(
         &shared,
@@ -1882,6 +1882,7 @@ fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_r
             prompt: "Run audit".to_owned(),
             reply: "Audit passed.".to_owned(),
             stored_in_pane: true,
+            readback_id: Some(1),
         },
     );
     replies.apply(
@@ -1892,7 +1893,10 @@ fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_r
         },
     );
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
-    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 1 }),
+    );
     replies.apply(
         &shared,
         DuplexAction::Transcript {
@@ -1902,7 +1906,7 @@ fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_r
     );
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
 
-    // 2) Barge-in after AgentToolCompleted before ResponseStarted must not lose pending readback.
+    // 2) Barge-in after AgentToolCompleted before ReadbackResponseStarted must not lose pending readback.
     replies.apply(
         &shared,
         DuplexAction::AgentToolCompleted {
@@ -1910,11 +1914,15 @@ fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_r
             prompt: "Check stock".to_owned(),
             reply: "In stock.".to_owned(),
             stored_in_pane: true,
+            readback_id: Some(2),
         },
     );
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::CallerSpeechStarted));
     replies.apply(&shared, DuplexAction::StopPlayback);
-    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 2 }),
+    );
     replies.apply(
         &shared,
         DuplexAction::Transcript {
@@ -1932,6 +1940,7 @@ fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_r
             prompt: "Deploy".to_owned(),
             reply: "The agent stopped without an answer.".to_owned(),
             stored_in_pane: false,
+            readback_id: None,
         },
     );
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
@@ -2998,9 +3007,10 @@ fn row_2521_overlapping_stored_agent_readbacks_do_not_mirror_twice() {
     let mut feed = shared.feed.subscribe();
     let mut replies = super::TalkReplies::default();
 
-    // Two pane-stored agent answers complete before the first readback starts.
-    // Neither readback may mirror into pane history (the answers already stand in the pane),
-    // while both captions still reach the live watch feed and a later direct reply mirrors once.
+    // Two pane-stored agent answers complete before either readback starts, AND an intervening
+    // direct in-band reply arrives before the late readbacks (which also arrive out of order).
+    // Neither readback may mirror into pane history, the intervening direct reply must still
+    // mirror once, and every caption still reaches the live watch feed.
     replies.apply(
         &shared,
         DuplexAction::AgentToolCompleted {
@@ -3008,6 +3018,7 @@ fn row_2521_overlapping_stored_agent_readbacks_do_not_mirror_twice() {
             prompt: "Check the calendar".to_owned(),
             reply: "Your dentist appointment is at ten.".to_owned(),
             stored_in_pane: true,
+            readback_id: Some(1),
         },
     );
     replies.apply(
@@ -3017,27 +3028,45 @@ fn row_2521_overlapping_stored_agent_readbacks_do_not_mirror_twice() {
             prompt: "Check the train".to_owned(),
             reply: "The next train leaves at four fifteen.".to_owned(),
             stored_in_pane: true,
+            readback_id: Some(2),
         },
     );
 
-    // Readback 1.
+    // Intervening direct in-band reply (no readback_id): must mirror and must NOT steal #1 or #2.
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
     replies.apply(
         &shared,
         DuplexAction::Transcript {
             role: "assistant".to_owned(),
-            text: "Your dentist appointment is at ten.".to_owned(),
+            text: "Noon is twelve.".to_owned(),
         },
     );
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
 
-    // Readback 2: must also be suppressed from pane history instead of mirroring verbatim.
-    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    // Late readback 2 arrives first: must be suppressed from pane history.
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 2 }),
+    );
     replies.apply(
         &shared,
         DuplexAction::Transcript {
             role: "assistant".to_owned(),
             text: "The next train leaves at four fifteen.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // Late readback 1 arrives second: must also be suppressed from pane history.
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 1 }),
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Your dentist appointment is at ten.".to_owned(),
         },
     );
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
@@ -3079,15 +3108,16 @@ fn row_2521_overlapping_stored_agent_readbacks_do_not_mirror_twice() {
     assert_eq!(
         feed_voice,
         vec![
-            "Your dentist appointment is at ten.".to_owned(),
+            "Noon is twelve.".to_owned(),
             "The next train leaves at four fifteen.".to_owned(),
+            "Your dentist appointment is at ten.".to_owned(),
             "Happy to help.".to_owned(),
         ],
         "live feed must still carry every spoken caption"
     );
     assert_eq!(
         mirrored_voice,
-        vec!["Happy to help.".to_owned()],
-        "both overlapping pane-stored agent readbacks must be suppressed from history_mirror"
+        vec!["Noon is twelve.".to_owned(), "Happy to help.".to_owned()],
+        "overlapping and late numbered readbacks must stay suppressed while direct replies mirror once"
     );
 }

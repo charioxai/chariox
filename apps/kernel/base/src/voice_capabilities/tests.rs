@@ -837,3 +837,30 @@ fn row_1334_gemini_live_setup_disables_thinking_and_sets_fast_vad() {
     assert_eq!(vad["endOfSpeechSensitivity"], "END_SENSITIVITY_HIGH");
     assert_eq!(vad["silenceDurationMs"], 350);
 }
+
+#[test]
+fn row_2521_response_created_with_conversation_none_is_out_of_band() {
+    let parse = OpenAiRealtimeCodec::parse_server_frame;
+    assert_eq!(
+        parse(r#"{"type":"response.created","response":{"conversation":"none"}}"#),
+        Some(DuplexEvent::OutOfBandResponseStarted),
+        "conversation:\"none\" must never classify as an in-band reply"
+    );
+    assert_eq!(
+        parse(r#"{"type":"response.created","response":{"conversation_id":"none"}}"#),
+        Some(DuplexEvent::OutOfBandResponseStarted),
+        "conversation_id:\"none\" must classify as out-of-band"
+    );
+    assert_eq!(
+        parse(r#"{"type":"response.created","response":{"conversation_id":"NONE"}}"#),
+        Some(DuplexEvent::OutOfBandResponseStarted)
+    );
+    assert_eq!(
+        parse(r#"{"type":"response.created","response":{"conversation_id":null}}"#),
+        Some(DuplexEvent::OutOfBandResponseStarted)
+    );
+    assert_eq!(
+        parse(r#"{"type":"response.created","response":{"conversation_id":"conv_live"}}"#),
+        Some(DuplexEvent::InBandResponseStarted)
+    );
+}

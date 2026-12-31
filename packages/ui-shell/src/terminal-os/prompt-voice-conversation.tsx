@@ -112,8 +112,9 @@ export default function PromptVoiceConversation({
       lastReportedRef.current = currentProblem
       if (problemRef.current) problemRef.current(currentProblem)
       else notifyRef.current(currentProblem)
-    } else if (!currentProblem) {
+    } else if (!currentProblem && lastReportedRef.current !== null) {
       lastReportedRef.current = null
+      problemRef.current?.(null)
     }
   }, [currentProblem])
 
