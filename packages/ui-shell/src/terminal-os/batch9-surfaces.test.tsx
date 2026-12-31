@@ -5,7 +5,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
 import test from "node:test"
-import { cleanup, render } from "@testing-library/react"
+import { act, cleanup, render } from "@testing-library/react"
 import { createDataStore, isAssistantsLoading, phoneStatusResource, type CallSnapshot, type KernelConnectivity, type KernelId, type KernelsState, type Navigator, type OutlineKernel, type PhoneStatus } from "@chariox/terminal-domain"
 import { stylesheet } from "../styles.js"
 import { terminalOsStyles } from "./styles.js"
@@ -14,6 +14,8 @@ import { DataProvider } from "./data/data-context.js"
 import { AssistantsMenuSection } from "./agents-panel/agents-panel-parts.js"
 import { overviewStyles } from "./overview-styles.js"
 import { workflowStyles } from "./workflows/workflow-styles.js"
+import { OpenCallAgentRemedyContext } from "./pane-turn-info.js"
+import { callAgentWhyStyles } from "./programs/phone/call-agent-why.js"
 import { CompactPersonCallBanner, personCallBannerStyles } from "./programs/phone/person-call-banner.js"
 import { incomingCallStyles } from "./programs/phone/incoming-call-surface.js"
 import { PhoneFiles } from "./programs/files/phone-files.js"
@@ -249,14 +251,61 @@ test("Batch 9 #62/#63 real browser (390/360/344/320px, light & dark, English/Mut
   simRender.unmount()
   assert.ok(simSheetHtml.includes("data-sim-pin-input"), "SimUnlockSheet rendered its popup markup")
 
-  const allCss = [stylesheet, terminalOsStyles, phoneTypeStyles, personCallBannerStyles, simUnlockStyles, incomingCallStyles].join("\n")
+  const blockedStore = createDataStore({ principal: "test-user", persistence: null })
+  t.after(() => { blockedStore.close() })
+  blockedStore.put(phoneStatusResource, kernel.id, undefined, {
+    voice_capable: true,
+    open_calls: [initialCall],
+    missed_count: 0,
+    policy: {},
+  } as unknown as PhoneStatus)
+  const blockedRender = render(
+    <DataProvider store={blockedStore}>
+      <OpenCallAgentRemedyContext.Provider value={() => {}}>
+        <CompactPersonCallBanner navigator={nav} kernel={kernel} callId="c-4989" initialCall={initialCall} nowMs={43_000} expanded={false} />
+      </OpenCallAgentRemedyContext.Provider>
+    </DataProvider>,
+  )
+  const blockedBeforeHtml = blockedRender.container.innerHTML.replace(`data-person-call-banner="c-4989"`, `data-person-call-banner="c-4989-blocked-before"`)
+  const blockedTap = blockedRender.container.querySelector<HTMLButtonElement>('[data-action="phone-hand-to-agent"]')!
+  assert.ok(blockedTap, "unavailable call still renders Let agent take over")
+  await act(async () => { blockedTap.click() })
+  assert.ok(blockedRender.container.querySelector("[data-hand-over-blocked]"), "tapping unavailable Let agent take over sets data-hand-over-blocked")
+  assert.ok(blockedRender.container.querySelector("[data-call-agent-why]"), "tapping unavailable Let agent take over reveals CallAgentWhy")
+  const blockedAfterHtml = blockedRender.container.innerHTML.replace(`data-person-call-banner="c-4989"`, `data-person-call-banner="c-4989-blocked-after"`)
+  // Reconnecting after status drops keeps Let agent take over & CallAgentWhy steady without blinking out.
+  const reconnectingKernel = { ...kernel, connectivity: { state: "reconnecting", reason: "dropped" } } as unknown as OutlineKernel
+  blockedRender.rerender(
+    <DataProvider store={blockedStore}>
+      <OpenCallAgentRemedyContext.Provider value={() => {}}>
+        <CompactPersonCallBanner navigator={nav} kernel={reconnectingKernel} callId="c-4989" initialCall={initialCall} reconnecting={true} nowMs={43_000} expanded={false} />
+      </OpenCallAgentRemedyContext.Provider>
+    </DataProvider>,
+  )
+  assert.ok(blockedRender.container.querySelector('[data-action="phone-hand-to-agent"]'), "reconnecting preserves Let agent take over instead of unmounting it")
+  assert.ok(blockedRender.container.querySelector("[data-call-agent-why]"), "reconnecting preserves revealed CallAgentWhy")
+  blockedRender.unmount()
+
+  // Even when status has never arrived (handOverUnavailable === undefined) so Let agent take over is unmounted, Hang up stays in Row 3.
+  const noStatusStore = createDataStore({ principal: "test-user", persistence: null })
+  t.after(() => { noStatusStore.close() })
+  const noHandOverRender = render(
+    <DataProvider store={noStatusStore}>
+      <CompactPersonCallBanner navigator={nav} kernel={reconnectingKernel} callId="c-4989" initialCall={initialCall} reconnecting={true} nowMs={43_000} expanded={false} />
+    </DataProvider>,
+  )
+  assert.equal(noHandOverRender.container.querySelector('[data-action="phone-hand-to-agent"]'), null, "cold reconnect without status omits Let agent take over")
+  const noHandOverHtml = noHandOverRender.container.innerHTML.replace(`data-person-call-banner="c-4989"`, `data-person-call-banner="c-4989-no-handover"`)
+  noHandOverRender.unmount()
+
+  const allCss = [stylesheet, terminalOsStyles, phoneTypeStyles, callAgentWhyStyles, personCallBannerStyles, simUnlockStyles, incomingCallStyles].join("\n")
   const { chromium } = await import("playwright-core")
   const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
   try {
     for (const [theme, look] of [["light", "original"], ["dark", "catppuccin-mocha"]] as const) {
       for (const width of [390, 360, 344, 320] as const) {
-        const page = await browser.newPage({ viewport: { width, height: 1600 }, isMobile: true, hasTouch: true, colorScheme: theme })
-        await page.setContent(`<!doctype html><html data-theme="${theme}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${allCss}</style></head><body style="margin:0"><div class="terminal-os" data-look="${look}" data-density="comfortable"><div class="shell variant-a" data-has-call-dock="true"><div class="person-call-dock-layer">${compactBannerHtml}${longNameBannerHtml}${mutedBannerHtml}${germanBannerHtml}${finnishBannerHtml}${expandedBannerHtml}</div><div style="position:fixed;bottom:16px;left:16px;display:flex;gap:8px;"><button type="button" class="button-danger" data-solid="true" data-standalone-danger="true">Delete</button><button type="button" class="button-danger button-compact" data-standalone-danger-compact="true">Remove</button><button type="button" class="button-inverted" data-standalone-primary="true">Save</button><button type="button" class="button-inverted button-compact" data-standalone-primary-compact="true">Apply</button></div></div></div></body></html>`)
+        const page = await browser.newPage({ viewport: { width, height: 2600 }, isMobile: true, hasTouch: true, colorScheme: theme })
+        await page.setContent(`<!doctype html><html data-theme="${theme}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${allCss}</style></head><body style="margin:0"><div class="terminal-os" data-look="${look}" data-density="comfortable"><div class="shell variant-a" data-has-call-dock="true"><div class="person-call-dock-layer">${compactBannerHtml}${longNameBannerHtml}${mutedBannerHtml}${germanBannerHtml}${finnishBannerHtml}${blockedBeforeHtml}${blockedAfterHtml}${noHandOverHtml}${expandedBannerHtml}</div><div style="position:fixed;bottom:16px;left:16px;display:flex;gap:8px;"><button type="button" class="button-danger" data-solid="true" data-standalone-danger="true">Delete</button><button type="button" class="button-danger button-compact" data-standalone-danger-compact="true">Remove</button><button type="button" class="button-inverted" data-standalone-primary="true">Save</button><button type="button" class="button-inverted button-compact" data-standalone-primary-compact="true">Apply</button></div></div></div></body></html>`)
         const banner = await page.evaluate(() => {
           const rect = (sel: string) => {
             const el = document.querySelector<HTMLElement>(sel)
@@ -338,16 +387,53 @@ test("Batch 9 #62/#63 real browser (390/360/344/320px, light & dark, English/Mut
           speakerBtn.setAttribute("aria-pressed", "false")
           muteBtn.setAttribute("aria-pressed", "false")
           muteSpan.textContent = "Mute"
+          // Transition: tapping unavailable Let agent take over (sets data-hand-over-blocked + CallAgentWhy)
+          const rowEl = root.querySelector<HTMLElement>(".person-call-banner-row")!
+          const leadEl = root.querySelector<HTMLElement>(".person-call-banner-lead")!
+          const handOverForm = leadEl.querySelector<HTMLElement>(".person-call-banner-hand-over")
+          handOverForm?.remove()
+          rowEl.setAttribute("data-hand-over-blocked", "")
+          leadEl.setAttribute("data-hand-over-blocked", "")
+          const whyBtn = document.createElement("button")
+          whyBtn.type = "button"
+          whyBtn.className = "call-agent-why"
+          whyBtn.setAttribute("data-call-agent-why", "")
+          whyBtn.textContent = "Choose a call agent in Phone settings."
+          leadEl.append(whyBtn)
+          transitions.push(["hand-over-blocked", snapRects()])
+          const whyRect = whyBtn.getBoundingClientRect()
+          const blockedWhy = {
+            left: whyRect.left,
+            top: whyRect.top,
+            right: whyRect.right,
+            bottom: whyRect.bottom,
+            width: whyRect.width,
+            height: whyRect.height,
+          }
+          // Transition: Let agent take over unmounts completely (e.g. handOverUnavailable === undefined during reconnect)
+          const handOverBtn = root.querySelector<HTMLButtonElement>('[data-action="phone-hand-to-agent"]')!
+          handOverBtn.remove()
+          transitions.push(["hand-over-unmounted", snapRects()])
+          // Restore DOM back to initial before static variant checks
+          whyBtn.remove()
+          rowEl.removeAttribute("data-hand-over-blocked")
+          leadEl.removeAttribute("data-hand-over-blocked")
+          if (handOverForm) leadEl.append(handOverForm)
+          root.querySelector(".person-call-banner-actions")!.insertBefore(handOverBtn, hangupBtn)
           return {
             scrollWidth: document.documentElement.scrollWidth,
             transitions,
+            blockedWhy,
             variants: [
               ["number", measureBanner("c-4989")],
               ["longName", measureBanner("c-4989-long")],
               ["muted", measureBanner("c-4989-muted")],
               ["german", measureBanner("c-4989-de")],
               ["finnish", measureBanner("c-4989-fi")],
+              ["blockedBefore", measureBanner("c-4989-blocked-before")],
+              ["blockedAfter", measureBanner("c-4989-blocked-after")],
             ] as const,
+            noHandOver: measureBanner("c-4989-no-handover"),
             collapse: rect('[data-call-banner-mode="expanded"] [data-action="collapse-call-banner"]'),
             standaloneDanger: rect('[data-standalone-danger="true"]'),
             standaloneDangerCompact: rect('[data-standalone-danger-compact="true"]'),
@@ -382,6 +468,26 @@ test("Batch 9 #62/#63 real browser (390/360/344/320px, light & dark, English/Mut
             }
           }
         }
+        assert.ok(banner.blockedWhy.top >= baseHangup.bottom - 0.5, `${theme}@${width}: CallAgentWhy stands below Hang up (why.top=${banner.blockedWhy.top} hangup.bottom=${baseHangup.bottom})`)
+        assert.ok(banner.blockedWhy.width >= baseHangup.width - 1, `${theme}@${width}: CallAgentWhy spans full row width (why.width=${banner.blockedWhy.width} hangup.width=${baseHangup.width})`)
+        assert.ok(banner.blockedWhy.left >= 0 && banner.blockedWhy.right <= width + 0.5, `${theme}@${width}: CallAgentWhy stays inside viewport [${banner.blockedWhy.left}..${banner.blockedWhy.right}]`)
+        assert.ok(banner.blockedWhy.height >= 44, `${theme}@${width}: interactive CallAgentWhy button >= 44px (got ${banner.blockedWhy.height})`)
+        // Compare standalone rendered blockedBefore vs blockedAfter (real CompactPersonCallBanner click) & cold reconnect without Let agent take over.
+        const blockedBefore = banner.variants.find(([k]) => k === "blockedBefore")![1]
+        const blockedAfter = banner.variants.find(([k]) => k === "blockedAfter")![1]
+        const blockedBeforeHangup = blockedBefore.buttons.find(b => b.action === "phone-hangup")!
+        const blockedAfterHangup = blockedAfter.buttons.find(b => b.action === "phone-hangup")!
+        assert.ok(
+          Math.abs(blockedAfterHangup.width - blockedBeforeHangup.width) <= 0.5 && blockedAfterHangup.width >= width - 20,
+          `${theme}@${width}: real blocked click keeps Hang up full width (${blockedBeforeHangup.width} -> ${blockedAfterHangup.width})`,
+        )
+        const noHandOverHangup = banner.noHandOver.buttons.find(b => b.action === "phone-hangup")!
+        const noHandOverMute = banner.noHandOver.buttons.find(b => b.action === "phone-mute")!
+        assert.equal(banner.noHandOver.buttons.length, 3, `${theme}@${width}: cold reconnect without status renders 3 controls`)
+        assert.ok(
+          Math.abs((noHandOverHangup.top - noHandOverMute.top) - (baseHangup.top - baseState["phone-mute"]!.top)) <= 0.5,
+          `${theme}@${width}: unmounted Let agent take over keeps Hang up at identical vertical offset from Row 1 (${noHandOverHangup.top - noHandOverMute.top} vs ${baseHangup.top - baseState["phone-mute"]!.top})`,
+        )
         for (const [kind, b] of banner.variants) {
           assert.equal(b.buttons.length, 4, `${theme}@${width} ${kind}: 4 call actions rendered`)
           assert.ok(b.head && b.head.right <= width, `${theme}@${width} ${kind}: caller head fits inside ${width}px viewport`)
@@ -444,6 +550,12 @@ test("Batch 9 #62/#63 real browser (390/360/344/320px, light & dark, English/Mut
     assert.equal(wideHeights.danger, 28, "wide 1440px: .button-danger stays 28px")
     assert.equal(wideHeights.primary, 28, "wide 1440px: .button-inverted stays 28px")
     await wide.close()
+
+    const mid = await browser.newPage({ viewport: { width: 760, height: 600 }, colorScheme: "light" })
+    await mid.setContent(`<!doctype html><html data-theme="light"><head><meta charset="utf-8"><style>${allCss}</style></head><body style="margin:0"><div class="terminal-os" data-look="original" data-density="comfortable"><div class="shell variant-a" data-has-call-dock="true"><div class="person-call-dock-layer">${blockedAfterHtml}</div></div></div></body></html>`)
+    const midRowWidth = await mid.evaluate(() => document.querySelector<HTMLElement>(".person-call-banner-row")!.getBoundingClientRect().width)
+    assert.ok(midRowWidth >= 700, `desktop 760px with data-hand-over-blocked keeps full row width (got ${midRowWidth})`)
+    await mid.close()
   } finally {
     await browser.close()
   }
