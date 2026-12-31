@@ -10,12 +10,13 @@ export class SampleLane {
   }
   pump() {
     if(this.active||!this.waiting.length)return;
-    const input=this.waiting.findIndex(x=>x.kind==='input');
-    let pick=input;
-    if(pick<0){
+    let pick=this.waiting.findIndex(x=>x.kind==='input'||x.kind==='wheel');
+    if(pick>=0&&this.waiting[pick].kind==='wheel'){
+      const hasNonWheelInput=this.waiting.some(x=>x.kind==='input');
       const oldest=this.waiting[0];
-      const starvingSample=oldest.kind!=='wheel'&&Date.now()-oldest.queuedAt>=this.starveMs;
-      pick=starvingSample?0:this.waiting.findIndex(x=>x.kind==='wheel');
+      if(!hasNonWheelInput&&oldest.kind!=='input'&&oldest.kind!=='wheel'&&Date.now()-oldest.queuedAt>=this.starveMs){
+        pick=0;
+      }
     }
     const next=this.waiting.splice(pick<0?0:pick,1)[0];this.active=true;
     Promise.resolve().then(next.operation).then(next.resolve,next.reject).finally(()=>{this.active=false;this.pump()});
