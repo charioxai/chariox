@@ -1,9 +1,9 @@
 // The one list of what belongs in a Chariox release. The packagers build from it and refuse to sign when a file is missing.
 // The machines do not know it: they install whatever files the signed release names, in the places Chariox may use.
-import { readFileSync } from 'node:fs'
+// An import, not a read: the Setup program is packed into one file and must carry the list.
+import list from './release-files.json' with { type: 'json' }
 
 const machines = ['rented', 'shared']
-const list = JSON.parse(readFileSync(new URL('./release-files.json', import.meta.url), 'utf8'))
 
 function pick(field, machine) {
   if (!machines.includes(machine)) throw new Error(`unknown kind of machine: ${machine}`)

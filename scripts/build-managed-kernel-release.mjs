@@ -19,6 +19,7 @@ import {
   validateBuildMetadata,
 } from "./managed-release-settlement.mjs"
 import { assertLinuxElfPortability } from "./lib/linux-elf-portability.mjs"
+import { recordedFiles } from "../deploy/runtime-release/release-files.mjs"
 
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex")
 const DEFAULT_BUILD_TARGET = "x86_64-unknown-linux-gnu"
@@ -28,38 +29,13 @@ const TARGET_PLATFORMS = new Map([
 ])
 const ARTIFACT_STAGE = "managed-release-artifacts"
 const BUILDER_DOCKERFILE = "apps/kernel/slice-linux-docker/docker/Dockerfile"
+// What this builder makes and records. The built-in Apps are given to it as a folder.
+const RECORDED = recordedFiles("shared")
+const BUILTIN_APPS = "chariox-builtin-apps"
 // Sorted: compared index by index with the sorted export listing.
-const ARTIFACTS = [
-  "COPYING.LGPLv2.1",
-  "COPYING.VAAPI-MIT",
-  "FFMPEG-NOTICE.txt",
-  "agent-trigger-main.mjs",
-  "chariox",
-  "chariox-app-node-worker",
-  "chariox-app-package",
-  "chariox-app-wasm-worker",
-  "chariox-kernel",
-  "chariox-managed-bootstrap",
-  "chariox-relay",
-  "libavcodec.so.61",
-  "libavutil.so.59",
-  "libdrm.so.2",
-  "libva-drm.so.2",
-  "libva.so.2",
-  "workflow-publication-main.mjs",
-]
-const LIBRARY_ARTIFACTS = new Set([
-  "COPYING.LGPLv2.1",
-  "COPYING.VAAPI-MIT",
-  "FFMPEG-NOTICE.txt",
-  "agent-trigger-main.mjs",
-  "libavcodec.so.61",
-  "libavutil.so.59",
-  "libdrm.so.2",
-  "libva-drm.so.2",
-  "libva.so.2",
-  "workflow-publication-main.mjs",
-])
+const ARTIFACTS = [...RECORDED.keys()].filter((name) => name !== BUILTIN_APPS).sort()
+// Everything but the programs; the relay is a program inside the folder of the slice.
+const LIBRARY_ARTIFACTS = new Set(ARTIFACTS.filter((name) => name !== "chariox-relay" && !RECORDED.get(name).startsWith("/usr/local/bin/")))
 const REQUIRED_OPTIONS = ["source-repository", "source-commit", "builder-signing-key", "builtin-apps-dir", "output", "builder"]
 const BUILDER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/
 const NODE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,255}$/
@@ -991,31 +967,16 @@ export async function runManagedKernelReleaseBuild(options, {
       await chmod(destination, 0o644)
     }
     const builtinAppsDigest = await sha256FlatTree(stagedBuiltinApps)
+    const recorded = []
+    for (const name of RECORDED.keys()) {
+      recorded.push({ name, sha256: name === BUILTIN_APPS ? builtinAppsDigest : await sha256File(join(pending, name)) })
+    }
     const attestation = Buffer.from(JSON.stringify({
       schemaVersion: 1,
       sourceCommit: commit,
       sourceTree: tree,
       target: options.target,
-      artifacts: [
-        { name: "chariox-kernel", sha256: await sha256File(join(pending, "chariox-kernel")) },
-        { name: "chariox-managed-bootstrap", sha256: await sha256File(join(pending, "chariox-managed-bootstrap")) },
-        { name: "chariox-relay", sha256: await sha256File(join(pending, "chariox-relay")) },
-        { name: "chariox-app-package", sha256: await sha256File(join(pending, "chariox-app-package")) },
-        { name: "chariox-app-wasm-worker", sha256: await sha256File(join(pending, "chariox-app-wasm-worker")) },
-        { name: "chariox-app-node-worker", sha256: await sha256File(join(pending, "chariox-app-node-worker")) },
-        { name: "chariox", sha256: await sha256File(join(pending, "chariox")) },
-        { name: "libavcodec.so.61", sha256: await sha256File(join(pending, "libavcodec.so.61")) },
-        { name: "libavutil.so.59", sha256: await sha256File(join(pending, "libavutil.so.59")) },
-        { name: "libva.so.2", sha256: await sha256File(join(pending, "libva.so.2")) },
-        { name: "libva-drm.so.2", sha256: await sha256File(join(pending, "libva-drm.so.2")) },
-        { name: "libdrm.so.2", sha256: await sha256File(join(pending, "libdrm.so.2")) },
-        { name: "COPYING.LGPLv2.1", sha256: await sha256File(join(pending, "COPYING.LGPLv2.1")) },
-        { name: "COPYING.VAAPI-MIT", sha256: await sha256File(join(pending, "COPYING.VAAPI-MIT")) },
-        { name: "FFMPEG-NOTICE.txt", sha256: await sha256File(join(pending, "FFMPEG-NOTICE.txt")) },
-        { name: "workflow-publication-main.mjs", sha256: await sha256File(join(pending, "workflow-publication-main.mjs")) },
-        { name: "agent-trigger-main.mjs", sha256: await sha256File(join(pending, "agent-trigger-main.mjs")) },
-        { name: "chariox-builtin-apps", sha256: builtinAppsDigest },
-      ],
+      artifacts: recorded,
     }))
     await writeFile(join(pending, "build-attestation.json"), attestation, { flag: "wx", mode: 0o644 })
     await writeFile(
