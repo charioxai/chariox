@@ -154,6 +154,7 @@ export class MailActions {
   viewState() {
     const accounts = this.db.listAccounts();
     const folders = this.db.listFolders();
+    const syncedAccounts = new Set(folders.filter((f) => f.uidValidity > 0).map((f) => f.accountId));
     const outbox = this.db.listOutbox(['queued', 'sending', 'partial_failure', 'paused_rebind', 'uncertain', 'failed']);
     const recent = this.db.searchMessages({ limit: 30 });
     return {
@@ -167,6 +168,7 @@ export class MailActions {
         vaultAccountLabel: a.vaultAccountLabel,
         status: a.status,
         serverReached: a.status !== 'error' && this.serverReachedAccounts.has(a.id),
+        hasSynced: syncedAccounts.has(a.id),
         lastErrorCode: a.lastErrorCode,
         ...mailServers(a),
         unreadCount: a.unreadCount,

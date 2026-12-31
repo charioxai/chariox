@@ -264,7 +264,7 @@ describe('Row 1381: Mail auto first sync, visible progress, and reliable backgro
       const syncingText = walk(listEl.children[0], (n) => Boolean(n.textContent)).map((n) => n.textContent).join(' ');
       assert.match(syncingText, /Syncing your mail/i);
       assert.doesNotMatch(syncingText, /No messages in this folder/i);
-      assert.match(statusEl.textContent, /Syncing/i);
+      assert.equal(statusEl.textContent, 'Inbox');
 
       // Once connected with 0 messages, normal empty folder copy appears.
       view.render({ ...baseState, accounts: [{ id: 'acc-1', email: 'miguel@gmail.com', status: 'connected' }] });
@@ -742,6 +742,68 @@ describe('Row 1381: Mail auto first sync, visible progress, and reliable backgro
       assert.ok(errs.length > 0, 'error box shows account trouble');
       const statuses = walk(setupPanel, (n) => n.className === 'setup-status' && n.textContent.trim().length > 0);
       assert.equal(statuses.length, 0, 'connecting status text is cleared on error');
+    } finally {
+      globalThis.document = origDocument;
+    }
+  });
+
+  it('empty list shows fetch-failed sentence with Try again button (not 0 conversations) when first fetch breaks off, and keeps good mailbox mail with two accounts', () => {
+    const origDocument = globalThis.document;
+    globalThis.document = { createElement: (tag) => makeEl(tag) };
+    try {
+      const listEl = makeEl('ul');
+      const statusEl = makeEl('span');
+      let retries = 0;
+      const view = createMessageListView({
+        listEl,
+        statusEl,
+        callbacks: { onRetrySync: () => { retries += 1; } },
+      });
+
+      const baseState = {
+        accounts: [{ id: 'acc-1', email: 'midfail@example.test', status: 'error', hasSynced: false }],
+        messages: [],
+        selectedIds: new Set(),
+        selectedFolder: 'inbox',
+        unifiedInbox: true,
+        selectedAccountId: null,
+        searchFilters: { rawQuery: '' },
+        quickFilter: 'all',
+        preferences: {},
+        uiPrefs: { threadedView: true },
+        sortBy: 'date',
+        sortDir: 'desc',
+        syncing: false,
+      };
+      view.render(baseState);
+      assert.equal(statusEl.textContent, 'Inbox', 'does not claim 0 conversations when first fetch failed');
+      assert.doesNotMatch(statusEl.textContent, /0 conversations/i);
+      const texts = walk(listEl.children[0], (n) => Boolean(n.textContent)).map((n) => n.textContent).join(' ');
+      assert.match(texts, /could not be fetched yet/i);
+      assert.doesNotMatch(texts, /No messages in this folder/i);
+      const retryBtn = walk(listEl.children[0], (n) => n.tagName === 'BUTTON' && n.textContent === 'Try again')[0];
+      assert.ok(retryBtn, 'renders Try again button');
+      retryBtn.click();
+      assert.equal(retries, 1, 'Try again triggers sync');
+
+      // While syncing an empty inbox, header does not duplicate Syncing... (empty list already shows Syncing your mail...).
+      view.render({ ...baseState, accounts: [{ id: 'acc-1', email: 'midfail@example.test', status: 'syncing', hasSynced: false }] });
+      assert.equal(statusEl.textContent, 'Inbox', 'header omits duplicate Syncing... while empty list shows syncing sentence');
+
+      // With two mailboxes (one good with messages, one never-synced error): list shows the good mailbox mail.
+      view.render({
+        ...baseState,
+        accounts: [
+          { id: 'acc-good', email: 'good@example.test', status: 'connected', hasSynced: true },
+          { id: 'acc-bad', email: 'midfail@example.test', status: 'error', hasSynced: false },
+        ],
+        messages: [{
+          id: 'm1', accountId: 'acc-good', threadId: 't1', from: { name: 'Ada', address: 'ada@example.test' },
+          subject: 'Hello', snippet: 'Hi', dateMs: Date.now(), flags: [],
+        }],
+      });
+      assert.equal(listEl.children.length, 1);
+      assert.equal(listEl.children[0].classList.contains('list-empty'), false, 'shows good mailbox message');
     } finally {
       globalThis.document = origDocument;
     }

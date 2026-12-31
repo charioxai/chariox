@@ -127,6 +127,7 @@ const state = {
 };
 
 let manualSyncInFlight = false;
+let pendingConnectedEmail = null;
 let manualSyncAccountId = null;
 function hasSyncingAccount() {
   return (state.accounts ?? []).some((a) => a.status === 'syncing');
@@ -452,6 +453,9 @@ const messageList = createMessageListView({
   listEl: el('message-list'),
   statusEl: el('list-summary'),
   callbacks: {
+    onRetrySync() {
+      void triggerSync();
+    },
     onSearchChange(filters) {
       state.searchFilters = filters;
       void refreshMessages();
@@ -1209,7 +1213,16 @@ async function refreshAll({ skipAgentCompose = false } = {}) {
     }
     composer.accountsLoaded(state);
     const connected = settings.followNewAccount(state.accounts, letIn);
-    if (connected) showToast(`Connected ${connected}`);
+    if (connected) pendingConnectedEmail = connected;
+    if (pendingConnectedEmail) {
+      const pendingAcc = state.accounts.find((a) => a.email === pendingConnectedEmail);
+      if (pendingAcc?.status === 'error') {
+        pendingConnectedEmail = null;
+      } else if (pendingAcc?.status === 'connected' && pendingAcc.hasSynced) {
+        showToast(`Connected ${pendingConnectedEmail}`);
+        pendingConnectedEmail = null;
+      }
+    }
     updateHealthBanner();
     state.syncing = manualSyncInFlight;
     state.syncingAccountId = manualSyncInFlight ? manualSyncAccountId : null;
@@ -1221,7 +1234,7 @@ async function refreshAll({ skipAgentCompose = false } = {}) {
         view.activeComposeDraft.draftVersion,
       );
     }
-    setStatus(manualSyncInFlight || hasSyncingAccount() ? 'Syncing…' : '');
+    setStatus(state.messages.length > 0 && (manualSyncInFlight || hasSyncingAccount()) ? 'Syncing…' : '');
   } catch (err) {
     setStatus(err?.message || 'Error');
   }
@@ -1233,7 +1246,7 @@ async function triggerSync() {
   manualSyncAccountId = targetAccountId;
   state.syncing = true;
   state.syncingAccountId = targetAccountId;
-  setStatus('Syncing…');
+  setStatus(state.messages.length > 0 ? 'Syncing…' : '');
   messageList.render(state);
   try {
     const input = targetAccountId ? { accountId: targetAccountId } : {};

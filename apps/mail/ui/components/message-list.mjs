@@ -344,15 +344,18 @@ export function createMessageListView({
 
     const matchesScope = (accId) =>
       state.unifiedInbox || !state.selectedAccountId || accId === state.selectedAccountId;
+    const scopedAccounts = (state.accounts ?? []).filter((a) => matchesScope(a.id));
     const isSyncing =
       (Boolean(state.syncing) && (!state.syncingAccountId || matchesScope(state.syncingAccountId))) ||
       (Boolean(state.syncingAccountId) && matchesScope(state.syncingAccountId)) ||
-      (state.accounts ?? []).some((a) => a.status === 'syncing' && matchesScope(a.id));
+      scopedAccounts.some((a) => a.status === 'syncing');
+    const neverSyncedError =
+      scopedAccounts.length > 0 && scopedAccounts.some((a) => a.status === 'error' && !a.hasSynced);
 
     if (statusEl) {
       const folderName = searchesEverywhere(state) ? 'All folders' : formatFolderDisplayName(state.searchFilters?.folder || state.selectedFolder);
-      if (items.length === 0 && isSyncing) {
-        statusEl.textContent = `${folderName} · Syncing…`;
+      if (items.length === 0 && (isSyncing || neverSyncedError)) {
+        statusEl.textContent = folderName;
       } else {
         const unit = state.uiPrefs.threadedView !== false ? 'conversation' : 'message';
         statusEl.textContent = `${folderName} · ${formatCount(items.length, unit)}`;
@@ -400,6 +403,18 @@ export function createMessageListView({
         hint.className = 'list-empty-hint';
         hint.textContent = 'Your messages will appear here automatically.';
         empty.append(heading, hint);
+      } else if (!state.searchFilters.rawQuery && neverSyncedError) {
+        empty.classList.add('list-empty-error');
+        const heading = document.createElement('p');
+        heading.className = 'list-empty-title';
+        heading.textContent = 'Your mail could not be fetched yet.';
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'btn-primary list-empty-retry-sync';
+        retryBtn.dataset.action = 'empty-retry-sync';
+        retryBtn.textContent = 'Try again';
+        retryBtn.addEventListener('click', () => callbacks.onRetrySync?.());
+        empty.append(heading, retryBtn);
       } else {
         empty.textContent = state.searchFilters.rawQuery
           ? 'No messages match your search.'
