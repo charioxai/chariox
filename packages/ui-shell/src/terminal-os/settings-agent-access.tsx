@@ -9,6 +9,7 @@ import {
   type OutlineKernel,
 } from "@chariox/terminal-domain"
 import { useAgentAccess, type DisplayedAgentAccessGrant } from "./data/use-agent-access.js"
+import { ListLoadFailed } from "./list-load-state.js"
 import { formatLocaleShortTime } from "./locale-format.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 
@@ -39,7 +40,7 @@ export const SettingsAgentAccess = memo(function SettingsAgentAccess({ kernels, 
   readonly pollMs?: number
 }) {
   useProviderRegistry()
-  const { visible, loaded, stale, showKernelName, grants, busyKeys, readFailure, revokeFailure, holdReorder, revoke } = useAgentAccess(kernels, access, pollMs)
+  const { visible, loaded, stale, showKernelName, grants, busyKeys, readFailure, revokeFailure, retry, holdReorder, revoke } = useAgentAccess(kernels, access, pollMs)
 
   if (!visible) return null
 
@@ -60,7 +61,16 @@ export const SettingsAgentAccess = memo(function SettingsAgentAccess({ kernels, 
     >
       <h3 className="settings-window-section">External agent access</h3>
       {stale ? <p className="settings-accounts-note" data-agent-access-stale="true">Offline — showing last known external agent access.</p> : null}
-      {readFailure && !stale ? <p className="settings-accounts-note" role="status" data-agent-access-error="true">{readFailure}</p> : null}
+      {readFailure && !stale ? (
+        <ListLoadFailed
+          layout="inline"
+          message={readFailure}
+          onRetry={retry}
+          className="settings-accounts-note"
+          retryAction="agent-access-retry"
+          wrapperProps={{ "data-agent-access-error": "true" }}
+        />
+      ) : null}
       {!loaded && !readFailure ? <p role="status" data-agent-access-loading data-deferred-loading="true">Loading external agent access…</p> : null}
       {loaded && !readFailure && grants.length === 0
         ? <p data-agent-access-empty>No external agent holds access.</p>

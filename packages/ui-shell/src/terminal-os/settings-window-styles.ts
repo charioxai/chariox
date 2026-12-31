@@ -95,5 +95,9 @@ export const settingsWindowStyles = `
 .terminal-os .settings-window > small.nav-row-count, .terminal-os .settings-kernels > small.nav-row-count { color: var(--muted); }
 .terminal-os [data-dictation-settings] .nav-row-compact + .settings-window-rule { display: none; }
 .terminal-os [data-dictation-settings] .choice-row-split + .settings-window-rule { display: none; }
+.terminal-os [data-dictation-settings] .status-row + .settings-window-rule { display: none; }
+.terminal-os [data-settings-apps] :is(.device-switch-row, .nav-row-compact) { padding-inline: 0; }
+.terminal-os .setting-pending-slot { display: inline-grid; align-items: center; justify-items: end; flex: 0 0 auto; }
+.terminal-os .setting-pending-slot > * { grid-area: 1 / 1; }
 .terminal-os .settings-sidebar-group { padding: var(--density-pad-block) var(--density-pad-inline); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 `

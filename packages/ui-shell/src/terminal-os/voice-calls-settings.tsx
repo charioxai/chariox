@@ -140,7 +140,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
   if (unreadable) {
     return (
       <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-calls-load-error>
-        <span>Could not load phone settings. Check the machine connection and reopen Voice.</span>
+        <span>Could not load phone settings. Check the machine connection.</span>
         <ActionButton kind="secondary" data-action="calls-retry" onClick={() => setRetryCount(c => c + 1)}>Try again</ActionButton>
       </div>
     )

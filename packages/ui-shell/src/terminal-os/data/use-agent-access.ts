@@ -53,7 +53,7 @@ export function useAgentAccess(
   const store = useDataStore()
   const holders = useHolders(kernelAccessGrantsResource)
   const [revokeFailure, setRevokeFailure] = useState<string | null>(null)
-  const [readFailure, setReadFailure] = useState<string | null>(null)
+  const [coldFailedKernels, setColdFailedKernels] = useState<ReadonlySet<KernelId>>(() => new Set())
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set())
   const [failedKernels, setFailedKernels] = useState<ReadonlySet<KernelId>>(() => new Set())
   const [retired, setRetired] = useState(false)
@@ -71,6 +71,11 @@ export function useAgentAccess(
   }, [])
 
   const [retireEpoch, setRetireEpoch] = useState(0)
+  const [retryEpoch, setRetryEpoch] = useState(0)
+  const retry = useCallback(() => {
+    setColdFailedKernels(new Set())
+    setRetryEpoch(n => n + 1)
+  }, [])
   useEffect(() => {
     setRetired(false)
     const stopRetired = store.onRetired(() => {
@@ -83,8 +88,8 @@ export function useAgentAccess(
       frozenGrantsRef.current = null
       setHoldingReorder(false)
       setFailedKernels(new Set())
+      setColdFailedKernels(new Set())
       setRevokeFailure(null)
-      setReadFailure(null)
     })
     const stopSettled = store.onSettledAfterRetirement(() => setRetired(false))
     const stopSub = store.subscribe(() => setStoreVersion(n => n + 1))
@@ -122,7 +127,12 @@ export function useAgentAccess(
           if (live && readEpoch.current.get(kernel.id) === epoch) {
             store.put(kernelAccessGrantsResource, kernel.id, undefined, listed)
             if (mounted.current) {
-              setReadFailure(null)
+              setColdFailedKernels(prev => {
+                if (!prev.has(kernel.id)) return prev
+                const next = new Set(prev)
+                next.delete(kernel.id)
+                return next
+              })
               setFailedKernels(prev => {
                 if (!prev.has(kernel.id)) return prev
                 const next = new Set(prev)
@@ -144,16 +154,31 @@ export function useAgentAccess(
                   next.delete(kernel.id)
                   return next
                 })
-                setReadFailure("Could not load external agent access.")
-              }
-            } else if (isOfflineReadError(error)) {
-              if (mounted.current) {
-                setFailedKernels(prev => {
+                setColdFailedKernels(prev => {
                   if (prev.has(kernel.id)) return prev
                   const next = new Set(prev)
                   next.add(kernel.id)
                   return next
                 })
+              }
+            } else {
+              if (mounted.current) {
+                if (isOfflineReadError(error)) {
+                  setFailedKernels(prev => {
+                    if (prev.has(kernel.id)) return prev
+                    const next = new Set(prev)
+                    next.add(kernel.id)
+                    return next
+                  })
+                }
+                if (store.view(kernelAccessGrantsResource, kernel.id, undefined).state !== "data") {
+                  setColdFailedKernels(prev => {
+                    if (prev.has(kernel.id)) return prev
+                    const next = new Set(prev)
+                    next.add(kernel.id)
+                    return next
+                  })
+                }
               }
             }
           }
@@ -171,7 +196,7 @@ export function useAgentAccess(
     }
     void refreshAll()
     return () => { live = false; clearRetry() }
-  }, [service, store, eligibleIds, pollMs, retired, retireEpoch])
+  }, [service, store, eligibleIds, pollMs, retired, retireEpoch, retryEpoch])
 
   const revokeAction = useKeyedAction(
     "agent-access.revoke",
@@ -289,6 +314,7 @@ export function useAgentAccess(
 
   // An empty result requires every answering kernel to have returned an authoritative list; unknown inventories stay never-loaded.
   const allEligibleLoaded = eligible.every(kernel => byKernel.has(kernel.id))
+  const hasColdFailure = eligible.some(kernel => coldFailedKernels.has(kernel.id) && !byKernel.has(kernel.id))
 
   return {
     visible: !retired && (eligible.length > 0 || rememberedKernelCount > 0),
@@ -297,8 +323,9 @@ export function useAgentAccess(
     showKernelName: representedKernels.size > 1,
     grants,
     busyKeys,
-    readFailure: retired ? null : readFailure,
+    readFailure: retired || !hasColdFailure ? null : "Could not load external agent access.",
     revokeFailure,
+    retry,
     holdReorder,
     revoke,
   }

@@ -13,11 +13,12 @@ import {
   type OutlineKernel,
 } from "@chariox/terminal-domain"
 import type { NotificationAgentKind } from "@chariox/terminal-os-model"
-import { usePersonInboxAppRules, useSetAppNotificationRule } from "./data/use-notification-center-inbox.js"
+import { notificationAppKernelsSummary, usePersonInboxAppRules, useSetAppNotificationRule } from "./data/use-notification-center-inbox.js"
 import { useNotificationPreferences } from "./data/use-notification-preferences.js"
 import { useOptionalHolders } from "./data/use-resource.js"
 import { AppIconArtwork } from "./app-icon.js"
 import { Icon } from "./icon.js"
+import { ListLoadFailed, useDirectoryListState } from "./list-load-state.js"
 import { originIconName } from "./notification-center/origin-badge.js"
 import "./press-styles.js"
 
@@ -32,6 +33,8 @@ const settingsNotificationsStyles = `
 .terminal-os .settings-notif-switch-row + .settings-notif-switch-row { border-top:var(--rule); }
 .terminal-os .settings-notif-switch-row[data-disabled="true"] { color:var(--muted); cursor:var(--cursor-default); }
 .terminal-os .settings-notif-note { margin:0; color:var(--muted); }
+@keyframes settings-notif-deferred-reveal { from { opacity:0; } to { opacity:1; } }
+.terminal-os .settings-notif-note[data-deferred-loading="true"] { animation:settings-notif-deferred-reveal var(--motion-120) ease calc(var(--ms) * 300) both; }
 @media (max-width: 700px) {
   .terminal-os .settings-notif-switch-row { min-height:var(--touch-target); }
 }
@@ -100,12 +103,16 @@ const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
     return icons
   }, [appHolders])
 
+  const { activeIds, hasWaitingMachine, hasConnectedMachine, hasOutdatedMachine } = useMemo(
+    () => notificationAppKernelsSummary(kernels),
+    [kernels],
+  )
+
   // Include installed apps that have not yet appeared in appRules so every installed App (e.g. ToDo) is manageable here.
   const mergedApps = useMemo(() => {
-    const listedIds = kernels.filter(k => k.availability.listed).map(k => k.id)
     const byId = new Map(appRules.map(row => [row.appId, row]))
     for (const holder of appHolders) {
-      if (!holder.kernel || !listedIds.includes(holder.kernel)) continue
+      if (!holder.kernel || !activeIds.includes(holder.kernel)) continue
       for (const app of holder.data) {
         if (!byId.has(app.appId)) {
           byId.set(app.appId, {
@@ -118,7 +125,8 @@ const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
       }
     }
     return [...byId.values()]
-  }, [appRules, appHolders, kernels])
+  }, [appRules, appHolders, activeIds])
+  const appListState = useDirectoryListState(navigator, { hasItems: mergedApps.length > 0 })
 
   const setAppEnabled = (kernelIds: readonly KernelId[], appId: string, displayName: string, nextEnabled: boolean) => {
     const nextRule: AppNotificationRule = nextEnabled ? "banner_and_sound" : "off"
@@ -156,8 +164,25 @@ const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
       <p className="settings-notif-note">Choose which Apps and agents can notify you, and whether they show a banner or play a sound.</p>
 
       <h4 className="settings-window-section">Apps</h4>
-      {mergedApps.length === 0 ? (
-        <p className="settings-notif-note">Connect a machine to manage App notifications.</p>
+      {appListState.state === "loading" || (mergedApps.length === 0 && hasWaitingMachine) ? (
+        <p className="settings-notif-note" data-deferred-loading="true" data-notifications-loading="true">Loading App notifications…</p>
+      ) : appListState.state === "failed" ? (
+        <ListLoadFailed
+          layout="inline"
+          message="Couldn’t load App notifications."
+          onRetry={appListState.retry}
+          className="settings-notif-note"
+          retryAction="notifications-retry"
+          wrapperProps={{ "data-notifications-error": "" }}
+        />
+      ) : mergedApps.length === 0 ? (
+        <p className="settings-notif-note" data-notifications-empty={hasConnectedMachine ? "connected" : hasOutdatedMachine ? "needs-update" : "none"}>
+          {hasConnectedMachine
+            ? "No App notifications to manage on your connected machines."
+            : hasOutdatedMachine
+              ? "Update Chariox on your machine to manage App notifications."
+              : "Connect a machine to manage App notifications."}
+        </p>
       ) : (
         <div className="settings-notif-list" role="list" aria-label="App notifications">
           {mergedApps.map(row => {

@@ -159,10 +159,10 @@ export const DictationSettings = memo(function DictationSettings({ dictation, vo
       <div className="notification-exit-switch device-switch-row">
         <label>
           <span className="settings-kernel-name">Interrupt while speaking</span>
-          {bargeInPending ? <>
+          {bargeInPending ? <span className="setting-pending-slot">
             {bargeInSlow ? <small className="nav-row-count" data-setting-loading-text="voice-barge-in">Loading…</small> : null}
             <span className="device-switch" data-setting-pending="voice-barge-in" aria-hidden="true" style={{ visibility: "hidden" }} />
-          </> : <input type="checkbox" className="device-switch" role="switch" data-voice-barge-in
+          </span> : <input type="checkbox" className="device-switch" role="switch" data-voice-barge-in
             checked={bargeIn === "enabled"}
             onChange={event => {
               const next = event.currentTarget.checked ? "enabled" : "disabled"
