@@ -392,6 +392,11 @@ export function eventSheet(invoke, refresh) {
     el('save').click();
   };
   el('form').addEventListener('input', clearRepeatScope);
+  dialog.addEventListener('cancel', (event) => {
+    if (!datePicker?.activeField()) return;
+    event.preventDefault();
+    datePicker.close({ restoreFocus: true });
+  });
   dialog.addEventListener('close', () => {
     datePicker?.close();
     clearRepeatScope();

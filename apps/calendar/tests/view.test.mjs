@@ -2212,6 +2212,30 @@ test('row 1447: editor small month picker works on Starts, Ends, and End repeat 
     await page.locator('#datePicker[hidden]').waitFor({ state: 'attached' });
     assert.equal(await page.locator('#editor[open]').count(), 1, 'Escape closes only the date picker, not the editor');
 
+    // Month-step buttons keep focus inside the picker across re-renders so repeated Enter keeps stepping and Escape closes only the picker.
+    await page.click('[data-date-pick="startDate"]');
+    await page.locator('#datePicker:not([hidden])').waitFor();
+    await page.locator('#datePicker [aria-label="Next month"]').focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator('#datePicker .dp-title').textContent(), 'January 2027');
+    assert.equal(
+      await page.evaluate(() => document.getElementById('datePicker')?.contains(document.activeElement) && document.activeElement?.getAttribute('aria-label')),
+      'Next month',
+      'Next month button must keep focus after stepping forward',
+    );
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator('#datePicker .dp-title').textContent(), 'February 2027');
+    await page.click('#datePicker [aria-label="Previous month"]');
+    assert.equal(await page.locator('#datePicker .dp-title').textContent(), 'January 2027');
+    assert.equal(
+      await page.evaluate(() => document.getElementById('datePicker')?.contains(document.activeElement) && document.activeElement?.getAttribute('aria-label')),
+      'Previous month',
+      'Previous month button must keep focus after clicking back',
+    );
+    await page.keyboard.press('Escape');
+    await page.locator('#datePicker[hidden]').waitFor({ state: 'attached' });
+    assert.equal(await page.locator('#editor[open]').count(), 1, 'Escape after stepping months must close only the picker, not the editor');
+
     // Digit-only typing (iPhone numeric keyboard): 15122026 -> 15/12/2026.
     await page.fill('#startDate', '15122026');
     await page.locator('#startDate').dispatchEvent('change');

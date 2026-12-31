@@ -55,7 +55,7 @@ export function createDatePicker(panel, { onSelect }) {
     if (fieldId) onSelect(fieldId, iso);
   }
 
-  function render(focusGrid = false) {
+  function render(focusTarget = 'none') {
     if (!focusedDay) return;
     const year = focusedDay.getFullYear();
     const month = focusedDay.getMonth();
@@ -82,7 +82,7 @@ export function createDatePicker(panel, { onSelect }) {
     todayBtn.textContent = 'Today';
     todayBtn.onclick = () => {
       focusedDay = todayDate();
-      render(true);
+      render('grid');
     };
 
     const prevBtn = document.createElement('button');
@@ -92,7 +92,7 @@ export function createDatePicker(panel, { onSelect }) {
     prevBtn.setAttribute('aria-label', 'Previous month');
     prevBtn.onclick = () => {
       focusedDay = shiftMonthClamped(focusedDay, -1);
-      render(false);
+      render('prev');
     };
 
     const nextBtn = document.createElement('button');
@@ -102,7 +102,7 @@ export function createDatePicker(panel, { onSelect }) {
     nextBtn.setAttribute('aria-label', 'Next month');
     nextBtn.onclick = () => {
       focusedDay = shiftMonthClamped(focusedDay, 1);
-      render(false);
+      render('next');
     };
 
     nav.append(todayBtn, prevBtn, nextBtn);
@@ -120,7 +120,7 @@ export function createDatePicker(panel, { onSelect }) {
       grid.append(wd);
     }
 
-    let focusTarget = null;
+    let focusedDayBtn = null;
     for (let d = 1; d <= daysInMonth; d++) {
       const day = new Date(year, month, d);
       const iso = toIso(day);
@@ -135,7 +135,7 @@ export function createDatePicker(panel, { onSelect }) {
       btn.tabIndex = iso === focusedIso ? 0 : -1;
       if (d === 1 && lead > 0) btn.style.gridColumnStart = String(lead + 1);
       btn.onclick = () => commit(day);
-      if (iso === focusedIso) focusTarget = btn;
+      if (iso === focusedIso) focusedDayBtn = btn;
       grid.append(btn);
     }
 
@@ -183,11 +183,13 @@ export function createDatePicker(panel, { onSelect }) {
       event.preventDefault();
       event.stopPropagation();
       focusedDay = next;
-      render(true);
+      render('grid');
     };
 
     panel.append(grid);
-    if (focusGrid && focusTarget) focusTarget.focus();
+    if (focusTarget === 'grid' && focusedDayBtn) focusedDayBtn.focus();
+    else if (focusTarget === 'prev') prevBtn.focus();
+    else if (focusTarget === 'next') nextBtn.focus();
   }
 
   panel.addEventListener('keydown', (event) => {
@@ -215,7 +217,7 @@ export function createDatePicker(panel, { onSelect }) {
     row.after(panel);
     panel.hidden = false;
     setExpanded(true);
-    render(focusGrid);
+    render(focusGrid ? 'grid' : 'none');
     panel.scrollIntoView?.({ block: 'nearest' });
   }
 
@@ -224,7 +226,7 @@ export function createDatePicker(panel, { onSelect }) {
     chosenIso = iso || '';
     const parsed = fromIso(iso);
     if (parsed) focusedDay = parsed;
-    render(false);
+    render('none');
   }
 
   return {
