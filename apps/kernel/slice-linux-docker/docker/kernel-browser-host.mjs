@@ -18,6 +18,7 @@ import { rememberCardReferences, resolveCardRegion, forgetCardAnchor, POPUP_OPEN
 import {capturePageScreenshot} from './kernel-browser-screenshot.mjs';
 import {REGION_KEYS,regionScreenshot} from './kernel-browser-screenshot-region.mjs';
 import {saveResource} from './kernel-browser-save.mjs';
+import {planWorkspaceFile} from './kernel-browser-workspace-file.mjs';
 import {waitForPage} from './kernel-browser-wait.mjs';
 import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
 import {captureVisiblePage,pngFallbackCommand,subscribeVisiblePage,visiblePageInputSource,viewerPageInputActive,nativeInputDocumentTarget} from './kernel-browser-page-display.mjs';
@@ -4469,17 +4470,32 @@ export class KernelBrowserHost {
       return result;
     }
     if (command.op === "screenshot") {
+      const hasPath = command.path !== undefined;
+      if (hasPath && !agentRequest) throw new UserDomainRefusal("not_granted");
+      const plan = hasPath ? await planWorkspaceFile(command._save_roots, command.path) : null;
+      const generation = this.generation;
+      let frame;
       if (REGION_KEYS.some(key => command[key] !== undefined)) {
         if (!agentRequest) throw new UserDomainRefusal("not_granted");
-        return this.observe(await regionScreenshot(this, tab, command), tab, scope);
+        frame = await regionScreenshot(this, tab, command);
+      } else {
+        // A frame laid out at the viewer's size (protocol 560/168) is the whole page; any other size is a crop of it.
+        const hint=command._capture_viewport,scale=this.scales.get(tab.tab_id)??this.viewport().device_scale_factor,page=this.layouts.get(tab.tab_id)??geometry;
+        const crop=hint&&(hint.width!==page.width*scale||hint.height!==page.height*scale);
+        frame = command._capture_protection===true||command._agent_input===true?(crop?await captureVisiblePage(this,tab,hint,scope):await this.screenshot(tab,null,true)):await this.displayScreenshot(tab);
+        // MD-3: explicit binding is an internal display/MCP seam. Legacy 417
+        // still emits its existing frame shape until the coordinator adapter lands.
+        if (!command.focused_agent && !command.bound_frames) delete frame.document_id;
       }
-      // A frame laid out at the viewer's size (protocol 560/168) is the whole page; any other size is a crop of it.
-      const hint=command._capture_viewport,scale=this.scales.get(tab.tab_id)??this.viewport().device_scale_factor,page=this.layouts.get(tab.tab_id)??geometry;
-      const crop=hint&&(hint.width!==page.width*scale||hint.height!==page.height*scale);
-      const frame = command._capture_protection===true||command._agent_input===true?(crop?await captureVisiblePage(this,tab,hint,scope):await this.screenshot(tab,null,true)):await this.displayScreenshot(tab);
-      // MD-3: explicit binding is an internal display/MCP seam. Legacy 417
-      // still emits its existing frame shape until the coordinator adapter lands.
-      if (!command.focused_agent && !command.bound_frames) delete frame.document_id;
+      if (plan) {
+        const bytes = Buffer.from(frame.data_base64, "base64");
+        const saved = await plan.commit(bytes, async () => {
+          assertNotCancelled(signal);
+          if (this.generation !== generation) throw new UserDomainRefusal("stale_epoch");
+        });
+        frame.path = saved;
+        frame.bytes = bytes.length;
+      }
       return this.observe(frame, tab, scope);
     }
     throw new Error("MD-2: unsupported browser operation");

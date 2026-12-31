@@ -18,7 +18,8 @@ struct Arguments {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum ToolCommand {
-    /// An element, a viewport region (CSS px) or the whole page instead of the viewport.
+    /// An element, a viewport region (CSS px) or the whole page instead of the viewport,
+    /// optionally also written as a PNG file inside the Room workspace.
     Screenshot {
         tab_id: String,
         generation: u64,
@@ -28,6 +29,8 @@ enum ToolCommand {
         clip: Option<Clip>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         full_page: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
     /// The bytes of a resource the page shows, written to a file in the Room workspace.
     Save {
@@ -89,7 +92,7 @@ struct Clip {
 pub fn handles(arguments: &serde_json::Value) -> bool {
     let command = &arguments["command"];
     match command["op"].as_str() {
-        Some("screenshot") => ["node_ref", "clip", "full_page"]
+        Some("screenshot") => ["node_ref", "clip", "full_page", "path"]
             .iter()
             .any(|key| command.get(key).is_some()),
         Some("save" | "wait" | "rest") => true,
@@ -133,14 +136,18 @@ pub fn params(arguments: serde_json::Value) -> Result<serde_json::Value, DaemonE
             node_ref,
             clip,
             full_page,
+            path,
         } => {
             if !observed_tab(tab_id, *generation) {
                 return Err(invalid("screenshot needs tab_id and generation"));
             }
-            let chosen = [node_ref.is_some(), clip.is_some(), full_page.is_some()];
-            if chosen.into_iter().filter(|chosen| *chosen).count() != 1 {
+            let chosen = [node_ref.is_some(), clip.is_some(), full_page.is_some()]
+                .into_iter()
+                .filter(|chosen| *chosen)
+                .count();
+            if chosen > 1 || (chosen == 0 && path.is_none()) {
                 return Err(invalid(
-                    "screenshot takes one of node_ref, clip or full_page",
+                    "screenshot takes at most one of node_ref, clip or full_page",
                 ));
             }
             if *full_page == Some(false) {
@@ -157,6 +164,12 @@ pub fn params(arguments: serde_json::Value) -> Result<serde_json::Value, DaemonE
                 .is_some_and(|clip| clip.width == 0 || clip.height == 0)
             {
                 return Err(invalid("clip width and height must be at least 1"));
+            }
+            if path
+                .as_deref()
+                .is_some_and(|path| path.is_empty() || path.len() > 4096 || path.contains('\0'))
+            {
+                return Err(invalid("screenshot needs a path of 1 through 4096 bytes"));
             }
         }
         ToolCommand::Rest { tab_id, generation } => {
@@ -294,6 +307,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(page["full_page"], true);
+        let to_file = params(
+            json!({"command":{"op":"screenshot","tab_id":"t","generation":2,"path":"qa/view.png"}}),
+        )
+        .unwrap();
+        assert_eq!(to_file["path"], "qa/view.png");
+        assert_eq!(to_file["focused_agent"], true);
+        let full_to_file = params(
+            json!({"command":{"op":"screenshot","tab_id":"t","generation":2,"full_page":true,"path":"qa/full.png"}}),
+        )
+        .unwrap();
+        assert_eq!(full_to_file["full_page"], true);
+        assert_eq!(full_to_file["path"], "qa/full.png");
+        assert!(params(
+            json!({"command":{"op":"screenshot","tab_id":"t","generation":2,"path":""}})
+        )
+        .is_err());
+        assert!(params(json!({"command":{"op":"screenshot","tab_id":"t","generation":2,"path":"qa/view.png","_save_roots":["/"]}})).is_err());
     }
 
     #[test]

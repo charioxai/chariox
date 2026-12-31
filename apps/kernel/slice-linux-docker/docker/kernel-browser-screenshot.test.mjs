@@ -163,3 +163,81 @@ test('Row 1449: the viewer-density still of a scrolled page asks Chrome for the 
  assert.deepEqual(shot.params.clip, { x: 0, y: 1200, width: 300, height: 120, scale: 2 });
  assert.equal(cdpCalls.filter(call => call.method === 'Page.getLayoutMetrics').length, 2, 'only the checks around the capture read the scroll position');
 });
+
+test('Row 3250: screenshot with path writes the captured PNG inside the workspace and refuses escapes', async () => {
+ const { mkdtemp, mkdir, readFile, rm, symlink, writeFile } = await import('node:fs/promises');
+ const { tmpdir } = await import('node:os');
+ const path = await import('node:path');
+ const root = await mkdtemp(path.join(tmpdir(), 'kernel-shot-path-'));
+ const workspace = path.join(root, 'workspace');
+ const outside = path.join(root, 'outside');
+ await mkdir(workspace);
+ await mkdir(outside);
+ await symlink(outside, path.join(workspace, 'escape-link'));
+ await writeFile(path.join(outside, 'target.png'), 'keep');
+ const pngBase64 = pngHeader(300, 120);
+ const expectedBytes = Buffer.from(pngBase64, 'base64');
+ const tab = { tab_id: 'tab-1', target_id: 'target', document_id: 'doc-1' };
+ const host = Object.assign(Object.create(KernelBrowserHost.prototype), {
+  generation: 2,
+  browser: {},
+  scales: new Map([['tab-1', 1]]),
+  layouts: new Map([['tab-1', { width: 300, height: 120 }]]),
+  viewport: () => ({ device_scale_factor: 1 }),
+  protection: { unknown: false, values: [], targets: [] },
+  displays: new Map(),
+  tabs: new Map([['tab-1', tab]]),
+  deferredRestoreTabs: new Set(),
+  unloadedTabs: new Set(),
+  agentBusy: new Map(),
+  noteAgentTabActivity: () => {},
+  isDeferredUnloaded: () => false,
+  start: async () => {},
+  target: async () => tab,
+  wakeTarget: async () => {},
+  holdBackground: async () => {},
+  screenshot: async () => ({
+   generation: 2,
+   tab_id: 'tab-1',
+   document_id: 'doc-1',
+   mime_type: 'image/png',
+   data_base64: pngBase64,
+   width: 300,
+   height: 120,
+  }),
+  displayScreenshot: async () => ({
+   generation: 2,
+   tab_id: 'tab-1',
+   document_id: 'doc-1',
+   mime_type: 'image/png',
+   data_base64: pngBase64,
+   width: 300,
+   height: 120,
+  }),
+  observe: (result) => result,
+ });
+ try {
+  const saved = await KernelBrowserHost.prototype.requestNow.call(
+   host,
+   { op: 'screenshot', tab_id: 'tab-1', generation: 2, focused_agent: true, path: 'qa/shot.png', _save_roots: [workspace] },
+  );
+  assert.equal(saved.path, 'qa/shot.png');
+  assert.equal(saved.bytes, expectedBytes.length);
+  assert.equal(saved.data_base64, pngBase64);
+  assert.deepEqual(await readFile(path.join(workspace, 'qa/shot.png')), expectedBytes);
+
+  for (const badPath of ['../outside/p.png', path.join(outside, 'abs.png'), 'escape-link/p.png']) {
+   await assert.rejects(
+    () => KernelBrowserHost.prototype.requestNow.call(
+     host,
+     { op: 'screenshot', tab_id: 'tab-1', generation: 2, focused_agent: true, path: badPath, _save_roots: [workspace] },
+    ),
+    error => error?.code === 'user_domain_not_granted',
+    `must refuse escape path ${badPath}`,
+   );
+  }
+  assert.equal(await readFile(path.join(outside, 'target.png'), 'utf8'), 'keep');
+ } finally {
+  await rm(root, { recursive: true, force: true });
+ }
+});
