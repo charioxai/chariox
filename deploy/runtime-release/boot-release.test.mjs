@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, sign, createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, mkdir, writeFile, stat } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, mkdir, writeFile, stat, lstat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createMinimalLinuxElfFixture } from '../../scripts/lib/linux-elf-fixture.mjs'
+import { changedList, signedFiles } from './release-files.mjs'
 
 const sha = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`
-const names = ['chariox-kernel', 'chariox-managed-bootstrap', 'chariox-managed-bootstrap.service', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'workflow-publication-main.mjs', 'agent-trigger-main.mjs', 'libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt', 'com.chariox.calendar.chariox-app', 'com.chariox.calendar.publisher.json', 'com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json', 'chariox-build-attestation', 'chariox-build-attestation-signature', 'chariox-builder-public-key', 'chariox-enrollment-observer', 'LICENSE', 'THIRD_PARTY_LICENSES.md']
-const paths = ['/usr/local/bin/chariox-kernel', '/usr/local/bin/chariox-managed-bootstrap', '/etc/systemd/system/chariox-managed-bootstrap.service', '/usr/local/bin/chariox-app-package', '/usr/local/bin/chariox-app-wasm-worker', '/usr/local/bin/chariox-app-node-worker', '/usr/local/share/chariox/agent-trigger-gateway/workflow-publication-main.mjs', '/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs', '/usr/local/lib/chariox/display-codecs/libavcodec.so.61', '/usr/local/lib/chariox/display-codecs/libavutil.so.59', '/usr/local/lib/chariox/display-codecs/libva.so.2', '/usr/local/lib/chariox/display-codecs/libva-drm.so.2', '/usr/local/lib/chariox/display-codecs/libdrm.so.2', '/usr/local/lib/chariox/display-codecs/COPYING.LGPLv2.1', '/usr/local/lib/chariox/display-codecs/COPYING.VAAPI-MIT', '/usr/local/lib/chariox/display-codecs/FFMPEG-NOTICE.txt', '/usr/local/share/chariox/apps/com.chariox.calendar.chariox-app', '/usr/local/share/chariox/apps/com.chariox.calendar.publisher.json', '/usr/local/share/chariox/apps/com.chariox.mail.chariox-app', '/usr/local/share/chariox/apps/com.chariox.mail.publisher.json', '/usr/lib/chariox/build-attestation.json', '/usr/lib/chariox/build-attestation.sig', '/usr/lib/chariox/builder-public-key', '/usr/lib/chariox/enrollment-evidence.mjs', '/usr/local/share/doc/chariox/LICENSE', '/usr/local/share/doc/chariox/THIRD_PARTY_LICENSES.md']
+const files26 = signedFiles('rented')
+const names = [...files26.keys()]
 const { privateKey, publicKey } = generateKeyPairSync('ed25519')
 const key = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64')
 async function fixture(t, alter = () => {}) {
@@ -18,8 +19,8 @@ async function fixture(t, alter = () => {}) {
   t.after(() => rm(root, { recursive: true, force: true }))
   await mkdir(join(root, 'etc/chariox/boot'), { recursive: true })
   await writeFile(join(root, 'etc/chariox/boot/release-public-key'), key)
-  const files = new Map(names.map((name, i) => [`artifacts/${name}`, Buffer.from(i === 2 ? '[Service]\nExecStart=/usr/local/bin/chariox-managed-bootstrap\n' : `test-${name}`)]))
-  const manifest = Buffer.from(JSON.stringify({ schemaVersion: 2, sourceCommit: 'a'.repeat(40), sourceTree: 'b'.repeat(40), artifacts: names.map((name, i) => ({ name, path: paths[i], sha256: sha(files.get(`artifacts/${name}`)) })) }))
+  const files = new Map(names.map(name => [`artifacts/${name}`, Buffer.from(name === 'chariox-managed-bootstrap.service' ? '[Service]\nExecStart=/usr/local/bin/chariox-managed-bootstrap\n' : `test-${name}`)]))
+  const manifest = Buffer.from(JSON.stringify({ schemaVersion: 2, sourceCommit: 'a'.repeat(40), sourceTree: 'b'.repeat(40), artifacts: names.map(name => ({ name, path: files26.get(name), sha256: sha(files.get(`artifacts/${name}`)) })) }))
   files.set('release-manifest.json', manifest)
   files.set('release-manifest.sig', Buffer.from(sign(null, manifest, privateKey).toString('base64')))
   alter(files)
@@ -38,7 +39,7 @@ test('authenticated release installs then activates only the common bootstrap un
   await assert.rejects(installBootRelease(f.options), /already has a release/)
   assert.equal(f.activated(), 1)
 })
-test('the WASM worker installs read-only beside the kernel and a manifest without it is refused', async t => {
+test('the WASM worker installs read-only beside the kernel', async t => {
   const { installBootRelease } = await import('./boot-release.mjs')
   const f = await fixture(t)
   await installBootRelease(f.options)
@@ -57,34 +58,91 @@ test('the WASM worker installs read-only beside the kernel and a manifest withou
     assert.equal((await stat(join(f.root, 'usr/lib/chariox/current/usr/local/share/chariox/apps', name))).mode & 0o777, 0o644)
     assert.equal(await readFile(join(f.root, 'usr/local/share/chariox/apps', name), 'utf8'), `test-${name}`)
   }
-  for (const omitted of ['chariox-app-wasm-worker', 'agent-trigger-main.mjs', 'com.chariox.calendar.chariox-app', 'com.chariox.calendar.publisher.json', 'com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json']) {
-    const without = await fixture(t, files => {
-      const manifest = JSON.parse(files.get('release-manifest.json'))
-      manifest.artifacts = manifest.artifacts.filter(artifact => artifact.name !== omitted)
-      const bytes = Buffer.from(JSON.stringify(manifest))
-      files.set('release-manifest.json', bytes)
-      files.set('release-manifest.sig', Buffer.from(sign(null, bytes, privateKey).toString('base64')))
-    })
-    await assert.rejects(installBootRelease({ ...without.options, digest: sha(without.files.get('release-manifest.json')) }), /unsupported boot release manifest/)
-    assert.equal(without.activated(), 0)
-  }
 })
-test('a signed release with another built-in App is refused', async t => {
-  const { installBootRelease } = await import('./boot-release.mjs')
-  for (const instead of [undefined, 'com.chariox.calendar.chariox-app']) {
-    const f = await fixture(t, files => {
-      const manifest = JSON.parse(files.get('release-manifest.json'))
-      manifest.artifacts = manifest.artifacts.filter(artifact => artifact.name !== instead)
-      const name = 'com.chariox.camera.chariox-app'
-      files.set(`artifacts/${name}`, Buffer.from('camera'))
-      manifest.artifacts.push({ name, path: `/usr/local/share/chariox/apps/${name}`, sha256: sha(Buffer.from('camera')) })
-      const bytes = Buffer.from(JSON.stringify(manifest))
-      files.set('release-manifest.json', bytes)
-      files.set('release-manifest.sig', Buffer.from(sign(null, bytes, privateKey).toString('base64')))
+const cases = JSON.parse(await readFile(new URL('./release-list-cases.json', import.meta.url), 'utf8')).filter(({ machines }) => machines.includes('rented'))
+// The same release with another signed list; its files are served under their names.
+async function changed(t, change) {
+  let digest
+  const f = await fixture(t, files => {
+    const body = name => files.get(`artifacts/${name}`) ?? Buffer.from(`test-${name}`)
+    const artifacts = changedList('rented', change, name => sha(body(name)))
+    for (const { name } of artifacts) files.set(`artifacts/${name}`, body(name))
+    const manifest = Buffer.from(JSON.stringify({ schemaVersion: 2, sourceCommit: 'a'.repeat(40), sourceTree: 'b'.repeat(40), artifacts }))
+    files.set('release-manifest.json', manifest)
+    files.set('release-manifest.sig', Buffer.from(sign(null, manifest, privateKey).toString('base64')))
+    digest = sha(manifest)
+  })
+  const asked = []
+  const fetcher = f.options.fetcher
+  return { ...f, asked, options: { ...f.options, digest, fetcher: url => { asked.push(url.pathname); return fetcher(url) } } }
+}
+for (const { title, change, refused } of cases) {
+  test(`signed list: ${title} is ${refused ? 'refused' : 'accepted'}`, async t => {
+    const { installBootRelease } = await import('./boot-release.mjs')
+    const f = await changed(t, change)
+    if (!refused) {
+      await installBootRelease(f.options)
+      assert.equal(f.activated(), 1)
+      for (const { name, path } of change.add ?? []) assert.equal(await readFile(join(f.root, path), 'utf8'), `test-${name}`)
+      for (const name of change.remove ?? []) await assert.rejects(lstat(join(f.root, files26.get(name))), { code: 'ENOENT' })
+      return
+    }
+    await assert.rejects(installBootRelease(f.options), error => {
+      assert.ok(error.message.includes(refused), error.message)
+      assert.equal(error.message.split('\n').length, 1)
+      return true
     })
-    await assert.rejects(installBootRelease({ ...f.options, digest: sha(f.files.get('release-manifest.json')) }), /unsupported boot release manifest|invalid boot release artifact/)
     assert.equal(f.activated(), 0)
-  }
+    // Refused from the list alone: no file was asked for, none was written.
+    assert.deepEqual(f.asked, ['/immutable/release-manifest.json', '/immutable/release-manifest.sig'])
+    await assert.rejects(lstat(join(f.root, 'usr/lib/chariox/releases')), { code: 'ENOENT' })
+  })
+}
+test('rights come from the place, not from the release', async t => {
+  const { installBootRelease } = await import('./boot-release.mjs')
+  const add = [
+    { name: 'chariox-new', path: '/usr/local/bin/chariox-new', mode: 0o755 },
+    { name: 'chariox-app-new-worker', path: '/usr/local/bin/chariox-app-new-worker', mode: 0o555 },
+    { name: 'libnew.so.1', path: '/usr/local/lib/chariox/new/libnew.so.1', mode: 0o644 },
+  ]
+  const f = await changed(t, { add: add.map(({ name, path }) => ({ name, path })) })
+  await installBootRelease(f.options)
+  for (const { path, mode } of add) assert.equal((await stat(join(f.root, path))).mode & 0o777, mode, path)
+})
+test('a release without built-in Apps installs', async t => {
+  const { installBootRelease } = await import('./boot-release.mjs')
+  const f = await changed(t, { remove: names.filter(name => name.startsWith('com.chariox.')) })
+  await installBootRelease(f.options)
+  assert.equal(f.activated(), 1)
+})
+test('a file that the picture already has is never replaced', async t => {
+  const { installBootRelease } = await import('./boot-release.mjs')
+  const f = await changed(t, { add: [{ name: 'tool.py', path: '/usr/local/lib/chariox/tool.py' }] })
+  await mkdir(join(f.root, 'usr/local/lib/chariox'), { recursive: true })
+  await writeFile(join(f.root, 'usr/local/lib/chariox/tool.py'), 'from the picture')
+  await assert.rejects(installBootRelease(f.options), /"tool\.py" refused: the picture already has \/usr\/local\/lib\/chariox\/tool\.py/)
+  assert.equal(await readFile(join(f.root, 'usr/local/lib/chariox/tool.py'), 'utf8'), 'from the picture')
+  assert.equal(f.activated(), 0)
+})
+test('the log says in one sentence which file was refused and why, and never the request', async t => {
+  const { installBootRelease, failureLines } = await import('./boot-release.mjs')
+  const fixed = 'authenticated boot install failed; do not enroll; inspect operator diagnostics and delete the failed allocation'
+  const lines = async options => { try { await installBootRelease(options) } catch (error) { return failureLines(error) } assert.fail('must be refused') }
+  const place = await changed(t, { add: [{ name: 'passwd', path: '/etc/passwd' }] })
+  assert.deepEqual(await lines(place.options), ['release file "passwd" refused: its path /etc/passwd is outside the folders of Chariox', fixed])
+  const wrongSum = await fixture(t, files => files.set('artifacts/libva.so.2', Buffer.from('tampered')))
+  assert.deepEqual(await lines(wrongSum.options), ['release file "libva.so.2" refused: its content does not have the signed sha256', fixed])
+  const absent = await fixture(t, files => files.delete('artifacts/libva.so.2'))
+  assert.deepEqual(await lines(absent.options), ['release file "libva.so.2" not installed: the download failed with status 404', fixed])
+  const wrongKey = await fixture(t, files => files.set('release-manifest.sig', Buffer.from(sign(null, files.get('release-manifest.json'), generateKeyPairSync('ed25519').privateKey).toString('base64'))))
+  assert.deepEqual(await lines(wrongKey.options), ['release manifest signature mismatch', fixed])
+  const broken = await fixture(t)
+  const failing = async url => { if (url.pathname.endsWith('/libva.so.2')) throw new Error(`connect ${url.href}?token=secret`); return broken.options.fetcher(url) }
+  assert.deepEqual(await lines({ ...broken.options, fetcher: failing }), ['release file "libva.so.2" not installed: the download failed', fixed])
+  assert.deepEqual(await lines({ ...broken.options, fetcher: async () => { throw new Error('token=secret') } }), [fixed])
+  const strange = await changed(t, { add: [{ name: 'a\u001b[2J\u202e\n' + 'x'.repeat(300), path: '/usr/local/share/chariox/x' }] })
+  const [line] = await lines(strange.options)
+  assert.match(line, /^release file "[ -~]{1,120}" refused: its name is not a plain file name$/)
 })
 test('a packaged release installs the licence and the notices of its own source commit', async t => {
   const { installBootRelease } = await import('./boot-release.mjs')
