@@ -92,6 +92,24 @@ export const AssistantsWindow = memo(function AssistantsWindow({
   )
   const minuteNow = useMinuteNow(panelVisible && visibleAssistants.length > 0)
 
+  const directoryState = useSyncExternalStore(
+    navigator.directoryPhase?.subscribe ?? noopSubscribe,
+    () => navigator.directoryPhase?.get().state ?? "ready",
+  )
+  const loadingRooms = useSyncExternalStore(
+    navigator.rooms?.subscribe ?? noopSubscribe,
+    () => {
+      if (!navigator.rooms) return false
+      const state = navigator.rooms.get()
+      return kernels.some(kernel => {
+        if (!kernel.availability.listed) return false
+        if (activeMachineFilter && kernel.id !== activeMachineFilter) return false
+        return roomsOf(state, kernel.id).phase.state === "loading"
+      })
+    },
+  )
+  const loadingAssistants = visibleAssistants.length === 0 && (directoryState !== "ready" || loadingRooms)
+
   const defaultAssistant = useMemo(() => defaultAssistantOf(assistants), [assistants])
   const defaultKey = defaultAssistant ? assistantKey(defaultAssistant) : null
 
@@ -221,9 +239,13 @@ export const AssistantsWindow = memo(function AssistantsWindow({
 
             <div className="assistants-panel-list" role="group" aria-label="Assistants">
               {visibleAssistants.length === 0 ? (
-                <p className="assistants-panel-empty">
-                  {activeMachineLabel ? `No assistants on ${activeMachineLabel}.` : "No assistants yet."}
-                </p>
+                loadingAssistants ? (
+                  <p className="assistants-panel-empty" data-deferred-loading="true" data-assistants-loading="true">Loading assistants…</p>
+                ) : (
+                  <p className="assistants-panel-empty">
+                    {activeMachineLabel ? `No assistants on ${activeMachineLabel}.` : "No assistants yet."}
+                  </p>
+                )
               ) : (
                 visibleAssistants.map(row => {
                   const key = assistantKey(row)
@@ -281,6 +303,10 @@ export const AssistantsWindow = memo(function AssistantsWindow({
             roomBrowser={roomBrowser}
             onOpenBrowserTab={onOpenBrowserTab}
           />
+        ) : loadingAssistants && !selectedRemoved ? (
+          <div className="assistants-empty-canvas" data-assistants-loading="true" data-deferred-loading="true">
+            <p>Loading assistants…</p>
+          </div>
         ) : (
           <div className="assistants-empty-canvas" data-assistants-empty data-assistant-removed={selectedRemoved || undefined}>
             <h2>{selectedRemoved ? "This assistant was removed" : "No assistant selected"}</h2>

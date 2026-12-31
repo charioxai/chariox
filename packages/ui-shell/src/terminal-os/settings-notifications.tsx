@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Notifications (lazy-loaded chunk): per-App and per-agent-kind notification delivery switches (Allow, Banner, Sound).
 import { Switch } from "../design-system/Switch.js"
-import { memo, useMemo } from "react"
+import { memo, useMemo, useSyncExternalStore } from "react"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
   desktopAppsResource,
@@ -31,6 +31,8 @@ const settingsNotificationsStyles = `
 .terminal-os .settings-notif-switch-row + .settings-notif-switch-row { border-top:var(--rule); }
 .terminal-os .settings-notif-switch-row[data-disabled="true"] { color:var(--muted); cursor:var(--cursor-default); }
 .terminal-os .settings-notif-note { margin:0; color:var(--muted); }
+@keyframes settings-notif-deferred-reveal { from { opacity:0; } to { opacity:1; } }
+.terminal-os .settings-notif-note[data-deferred-loading="true"] { animation:settings-notif-deferred-reveal var(--motion-120) ease calc(var(--ms) * 300) both; }
 @media (max-width: 700px) {
   .terminal-os .settings-notif-switch-row { min-height:var(--touch-target); }
 }
@@ -73,6 +75,8 @@ function NotificationSwitchRow({
   )
 }
 
+const noopSubscribe = () => () => {}
+
 const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
   navigator,
   kernels,
@@ -84,6 +88,10 @@ const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
   readonly storage: ClientStorage
   readonly principal: string | null
 }) {
+  const directoryState = useSyncExternalStore(
+    navigator.directoryPhase?.subscribe ?? noopSubscribe,
+    () => navigator.directoryPhase?.get().state ?? "ready",
+  )
   const appRules = usePersonInboxAppRules(kernels, "all")
   const setAppRule = useSetAppNotificationRule(navigator)
   const appHolders = useOptionalHolders(desktopAppsResource)
@@ -156,7 +164,11 @@ const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
 
       <h4 className="settings-window-section">Apps</h4>
       {mergedApps.length === 0 ? (
-        <p className="settings-notif-note">Connect a machine to manage App notifications.</p>
+        directoryState !== "ready" ? (
+          <p className="settings-notif-note" data-deferred-loading="true" data-notifications-loading="true">Loading App notifications…</p>
+        ) : (
+          <p className="settings-notif-note">Connect a machine to manage App notifications.</p>
+        )
       ) : (
         <div className="settings-notif-list" role="list" aria-label="App notifications">
           {mergedApps.map(row => {

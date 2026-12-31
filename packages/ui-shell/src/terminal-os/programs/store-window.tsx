@@ -4,7 +4,7 @@
 import { SettingButton } from "../../design-system/SettingButton.js"
 import { SearchInput } from "../../design-system/SearchInput.js"
 import { ActionButton } from "../../design-system/ActionButton.js"
-import { memo, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { isSystemAppId, pickDefaultStoreKernel, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
 import { AppIconArtwork } from "../app-icon.js"
@@ -21,6 +21,7 @@ ensureStoreStyles()
 type FilterTab = "all" | "installed"
 
 const RING_RADIUS = 13
+const noopSubscribe = () => () => {}
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 const INDETERMINATE_OFFSET = RING_CIRCUMFERENCE * 0.72
 
@@ -81,6 +82,10 @@ export const StoreWindow = memo(function StoreWindow({
 }) {
   ensureStoreStyles()
   const kernelStore = useStore(navigator.kernels)
+  const directoryState = useSyncExternalStore(
+    navigator.directoryPhase?.subscribe ?? noopSubscribe,
+    () => navigator.directoryPhase?.get().state ?? "ready",
+  )
   const ownKernels = useMemo(() => kernels.filter(k => !k.shared), [kernels])
   const userPickedRef = useRef(false)
   const [unusableKernelIds, setUnusableKernelIds] = useState<ReadonlySet<KernelId>>(() => new Set())
@@ -233,12 +238,16 @@ export const StoreWindow = memo(function StoreWindow({
 
       <div className="store-body">
         {!targetKernel ? (
-          <div className="store-empty" data-store-no-machine>
-            <p>Connect a machine to browse and install Apps from the Store.</p>
-          </div>
+          directoryState !== "ready" ? (
+            <div className="store-empty" data-deferred-loading="true" data-store-loading="true"><p>Loading Store…</p></div>
+          ) : (
+            <div className="store-empty" data-store-no-machine>
+              <p>Connect a machine to browse and install Apps from the Store.</p>
+            </div>
+          )
         ) : selectedAppId ? (
           detailLoading && !detail ? (
-            <div className="store-empty"><p>Loading App details…</p></div>
+            <div className="store-empty" data-deferred-loading="true" data-store-detail-loading="true"><p>Loading App details…</p></div>
           ) : detail ? (
             <div className="store-detail" data-store-detail={detail.appId}>
               <div className="store-detail-top">
@@ -361,7 +370,7 @@ export const StoreWindow = memo(function StoreWindow({
                 <p>{notConfigured}</p>
               </div>
             ) : loading && apps.length === 0 ? (
-              <div className="store-empty"><p>Loading Store…</p></div>
+              <div className="store-empty" data-deferred-loading="true" data-store-loading="true"><p>Loading Store…</p></div>
             ) : visibleApps.length === 0 ? (
               <div className="store-empty" data-store-empty>
                 <p>{filter === "installed" ? `No Store Apps installed on ${targetKernel.name} yet.` : "No matching Apps found."}</p>
