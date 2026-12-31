@@ -44,7 +44,7 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-account-bar { display: block; width: 38%; height: var(--density-gap); border-radius: var(--density-pad-block); background: color-mix(in srgb, var(--ink) 9%, transparent); }
 @keyframes settings-account-placeholder { to { opacity: 1; } }
 .terminal-os .settings-account-fixed { grid-column: 3 / -1; }
-.terminal-os .settings-account-popup .room-setup-row { grid-template-columns: minmax(5.5rem, auto) minmax(0, 1fr); padding-inline: var(--density-pad-inline); }
+.terminal-os .settings-account-popup .room-setup-row { grid-template-columns: minmax(4.5rem, auto) minmax(0, 1fr); padding-inline: var(--density-pad-inline); }
 .terminal-os .settings-account-popup .room-setup-row .settings-account-fixed { grid-column: 2 / -1; }
 .terminal-os .settings-account-popup .room-setup-list { margin-bottom: var(--ap-gap); }
 .terminal-os .settings-account-popup p { margin: 0 0 var(--ap-kind); }

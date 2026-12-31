@@ -332,9 +332,9 @@ const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, on
             <select className="ui-select" aria-label="Provider" disabled={busy} value={provider} onChange={event => { setProvider(event.target.value); setMethod(null); setError(null) }}>{options.map(entry => <option key={entry.id} value={entry.id}>{entry.label}</option>)}</select></label>
           <label className="room-setup-row"><span className="room-setup-label">Name</span>
             <input className="ui-input" aria-label="Name" placeholder="Optional" data-autofocus disabled={busy} maxLength={80} autoComplete="off" value={label} onChange={event => { setLabel(event.target.value); setError(null) }} /></label>
-          <label className="room-setup-row"><span className="room-setup-label">Sign in with</span>
+          <label className="room-setup-row"><span className="room-setup-label">Sign-in</span>
             {methods.length > 1
-              ? <select className="ui-select" aria-label="Sign in with" disabled={busy} value={chosen.value} onChange={event => { setMethod(event.target.value); setError(null) }}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select>
+              ? <select className="ui-select" aria-label="Sign-in" disabled={busy} value={chosen.value} onChange={event => { setMethod(event.target.value); setError(null) }}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select>
               : <span className="settings-account-fixed">{chosen.label}</span>}</label>
         </div>
         {error ? <p className="settings-account-error" role="alert" data-add-account-error>{error}</p> : null}
@@ -413,8 +413,8 @@ const LoginDialog = memo(function LoginDialog({ model, account, method: initial,
     <Overlay label="Sign in" className="app-popup settings-account-popup" layer="app-popup-layer" onClose={close}>
       <div className="app-popup-body" data-account-login>
         {!started ? (
-          <div className="room-setup-list"><label className="room-setup-row"><span className="room-setup-label">Sign in with</span>
-            <select className="ui-select" aria-label="Sign in with" value={method} onChange={event => setMethod(event.target.value)}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select></label></div>
+          <div className="room-setup-list"><label className="room-setup-row"><span className="room-setup-label">Sign-in</span>
+            <select className="ui-select" aria-label="Sign-in" value={method} onChange={event => setMethod(event.target.value)}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select></label></div>
         ) : session ? <LoginBody key={attempt} session={session} entries={providerLoginVaultEntries(vaultEntries, providerLoginVaultOrigin(account.provider, method) ?? "")} onSignedIn={signedIn} />
           : startError ? <p role="alert">{startError}</p>
             : <LoginWaiting text="Starting sign-in…" />}
