@@ -289,6 +289,16 @@ impl ProviderRunActorMailbox {
         self.runtime_registry.park_idle_claude_process(run)
     }
 
+    pub fn prepare_claude_context_warmup(
+        &self,
+        run_id: &str,
+        now_ms: u64,
+        min_idle_ms: u64,
+    ) -> Option<crate::provider::claude_runtime::ClaudeContextWarmupSpec> {
+        self.runtime_registry
+            .prepare_claude_context_warmup(run_id, now_ms, min_idle_ms)
+    }
+
     pub fn insert_claude_runtime(&self, run_id: String, state: ClaudeRuntimeState) {
         state
             .output_notifier

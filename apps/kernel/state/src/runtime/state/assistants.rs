@@ -436,18 +436,21 @@ impl KernelRuntimeState {
         {
             return;
         }
-        if self
+        if let Some(run) = self
             .owned
             .provider_store
             .get_run_for_agent(session_id, agent_id)
-            .is_some_and(|run| {
+            .filter(|run| {
                 matches!(
                     run.state(),
                     crate::provider::ProviderRunState::Starting
                         | crate::provider::ProviderRunState::Running
-                ) && !super::agent_settings_change::run_profile_is_stale_for_agent(&run, &agent)
+                ) && !super::agent_settings_change::run_profile_is_stale_for_agent(run, &agent)
             })
         {
+            if run.state() == crate::provider::ProviderRunState::Running {
+                self.maybe_spawn_claude_context_warmup(run.id());
+            }
             return;
         }
         let Some(claim) = AssistantPrewarmClaim::try_acquire(
@@ -464,6 +467,24 @@ impl KernelRuntimeState {
             state
                 .run_assistant_provider_prewarm(&session_id, &agent_id)
                 .await;
+        });
+    }
+
+    fn maybe_spawn_claude_context_warmup(&self, run_id: &str) {
+        let now_ms = crate::session::unix_epoch_ms();
+        let Some(spec) = self.owned.provider_store.prepare_claude_context_warmup(
+            run_id,
+            now_ms,
+            crate::provider::claude_runtime::CLAUDE_CONTEXT_WARMUP_IDLE_THRESHOLD_MS,
+        ) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let _ = crate::provider::claude_runtime::run_claude_context_warmup(
+                spec,
+                crate::provider::claude_runtime::CLAUDE_CONTEXT_WARMUP_TIMEOUT,
+            )
+            .await;
         });
     }
 

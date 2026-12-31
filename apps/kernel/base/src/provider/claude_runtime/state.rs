@@ -83,6 +83,10 @@ pub struct ClaudeRuntimeState {
     pub runtime_tools_unavailable: Option<String>,
     pub next_turn_number: u64,
     pub result_number: u64,
+    /// Unix ms of the last completed turn (or resumed activity), used to detect stale prompt cache.
+    pub last_turn_completed_at_ms: Option<u64>,
+    /// Unix ms of the last background prompt-cache warm-up request, for cooldown coalescing.
+    pub last_context_warmup_at_ms: Option<u64>,
     pub emitted_text_by_block: BTreeMap<String, String>,
     pub tool_transcript: super::tool_transcript::ClaudeToolTranscript,
     pub completed_text_blocks: BTreeSet<String>,

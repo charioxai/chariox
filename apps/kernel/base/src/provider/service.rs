@@ -133,6 +133,16 @@ impl ProviderProcessService {
     pub fn park_idle_claude_process(&self, run: &RuntimeProviderRun) -> bool {
         self.run_actor_mailbox.park_idle_claude_process(run)
     }
+
+    pub fn prepare_claude_context_warmup(
+        &self,
+        run_id: &str,
+        now_ms: u64,
+        min_idle_ms: u64,
+    ) -> Option<crate::provider::claude_runtime::ClaudeContextWarmupSpec> {
+        self.run_actor_mailbox
+            .prepare_claude_context_warmup(run_id, now_ms, min_idle_ms)
+    }
 }
 
 impl Default for ProviderProcessService {
