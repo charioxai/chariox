@@ -11453,3 +11453,67 @@ test("passive state_wait read after freezing does not wake frozen tab or evaluat
   assert.equal(explicit.ok, true);
   assert.deepEqual(states(), ["frozen", "active"], "explicit op:state still wakes the frozen tab");
 }, { shownIdleMs: 50 }));
+
+test("Row 2990: human mirror wheel never waits for scroll settle, while agent scroll and a subsequent agent snapshot still settle", () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://example.com/" });
+  const tab = opened.tabs[0];
+  let settleEvals = 0;
+  let wheels = 0;
+  let snapshotSettleSeen = false;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Input.dispatchMouseEvent" && params?.type === "mouseWheel") {
+      wheels += 1;
+      return {};
+    }
+    if (method === "Page.createIsolatedWorld") return { executionContextId: 77 };
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string" && params.expression.includes("__charioxScrollObserver")) {
+      settleEvals += 1;
+      return { result: { value: { hidden: false, snapshot: [0, 0, 120, 0, 0] } } };
+    }
+    return origSend(method, params, sessionId);
+  };
+  const origSnapshot = host.browser.snapshot.bind(host.browser);
+  host.browser.snapshot = async binding => {
+    snapshotSettleSeen = settleEvals > 0;
+    return origSnapshot(binding);
+  };
+  host.mirror.resolveInput = async () => ({ input: { kind: "scroll", x: 10, y: 20, delta_x: 0, delta_y: 120 } });
+
+  // 1. Human mirror wheel: dispatches mouseWheel without awaiting scroll-settle, and marks scrolling unsettled for a later snapshot.
+  await host.request({
+    op: "input",
+    tab_id: tab.tab_id,
+    generation: opened.generation,
+    document_id: tab.document_id,
+    input: { kind: "mirror", subscription_id: "sub-1", sequence: 1, action: { kind: "scroll", x: 10, y: 20, delta_x: 0, delta_y: 120 } },
+  });
+  assert.equal(wheels, 1, "human mirror wheel dispatches mouseWheel");
+  assert.equal(settleEvals, 0, "human mirror wheel must never await waitForScrollSettle");
+  const rec = host.scrolling.get(tab.tab_id);
+  assert.equal(rec?.settled, false, "human mirror wheel records unsettled scroll for a following agent snapshot");
+
+  // 2. Subsequent agent snapshot settles the human mirror scroll before capturing the snapshot.
+  await host.request({
+    op: "snapshot",
+    tab_id: tab.tab_id,
+    generation: opened.generation,
+    document_id: tab.document_id,
+  });
+  assert.equal(settleEvals, 1, "agent snapshot settles a recent unsettled human mirror scroll");
+  assert.equal(snapshotSettleSeen, true, "settleTabScroll runs before browser.snapshot");
+  assert.equal(host.scrolling.get(tab.tab_id)?.settled, true, "snapshot marks scroll settled");
+
+  // 3. Direct agent scroll still settles before returning.
+  await host.request({
+    op: "input",
+    _agent_input: true,
+    tab_id: tab.tab_id,
+    generation: opened.generation,
+    document_id: tab.document_id,
+    input: { kind: "scroll", x: 10, y: 20, delta_x: 0, delta_y: 120 },
+  });
+  assert.equal(wheels, 2, "agent scroll dispatches mouseWheel");
+  assert.equal(settleEvals, 2, "agent scroll still awaits waitForScrollSettle before returning");
+  assert.equal(host.scrolling.get(tab.tab_id)?.settled, true, "agent scroll marks scrolling settled");
+}));

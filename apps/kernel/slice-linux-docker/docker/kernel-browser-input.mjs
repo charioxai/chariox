@@ -5,7 +5,7 @@ import { uploadHostFiles } from './kernel-browser-upload.mjs';
 // MD-3: document-bound physical input, sharing Room cancellation and document checks.
 import { AgentToolRefusal, PointerOutsideViewport, UserDomainRefusal } from "./kernel-browser-refusal.mjs";
 import { topLevelNodeId, withLiveNode } from "./kernel-browser-node-ref.mjs";
-import { BrowserActionError, assertCurrentDocument, assertNotCancelled } from "./browser-controller-actions.mjs";
+import { BrowserActionError, assertCurrentDocument, assertNotCancelled, raceNotCancelled } from "./browser-controller-actions.mjs";
 import { knownCrossDocumentHistoryUrl, liveCommittedDocumentId, recordHistoryEntryDocument } from "./kernel-browser-header.mjs";
 // A definitive text refusal holds no keys/buttons and needs no browser reset.
 export class TextInsertionRefused extends BrowserActionError {
@@ -56,8 +56,225 @@ async function nativeOnce(dispatch) {
 // Match Chromium's native multi-click window so rapid clicks fire dblclick / triple-click.
 const MULTI_CLICK_MAX_MS = 500;
 const MULTI_CLICK_MAX_PX = 4;
+// Row 2990: bound scroll-settle waits so continuously scrolling pages return honestly with no error.
+const SCROLL_SETTLE_MAX_MS = 500;
 
-export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
+function scrollSettleExpression(maxWaitMs) {
+  return `(maxWaitMs => new Promise(resolve => {
+    const start = performance.now();
+    const state = globalThis.__charioxScrollObserver ??= (() => {
+      const obs = { seq: 0, targets: new Map() };
+      const onScroll = event => {
+        obs.seq += 1;
+        const target = event?.target;
+        if (!target || target === window || target === document) return;
+        if (typeof target.scrollLeft === "number" && typeof target.scrollTop === "number") {
+          obs.targets.set(target, [target.scrollLeft, target.scrollTop]);
+          if (obs.targets.size > 32) obs.targets.delete(obs.targets.keys().next().value);
+        }
+      };
+      window.addEventListener("scroll", onScroll, true);
+      document.addEventListener("scroll", onScroll, true);
+      return obs;
+    })();
+    const readSnapshot = () => {
+      const boxes = [];
+      for (const el of state.targets.keys()) {
+        if (!el.isConnected) { state.targets.delete(el); continue; }
+        boxes.push(el.scrollLeft, el.scrollTop);
+      }
+      return [
+        state.seq,
+        window.scrollX,
+        window.scrollY,
+        window.visualViewport ? window.visualViewport.pageLeft : 0,
+        window.visualViewport ? window.visualViewport.pageTop : 0,
+        ...boxes,
+      ];
+    };
+    const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+    if (document.hidden) {
+      resolve({ hidden: true, snapshot: readSnapshot() });
+      return;
+    }
+    let last = readSnapshot();
+    let quietFrames = 0;
+    let settled = false;
+    let rafId = 0;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (rafId) cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", onVisibility);
+      resolve(result);
+    };
+    const onVisibility = () => {
+      if (document.hidden) finish({ hidden: true, snapshot: readSnapshot() });
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    const timer = setTimeout(() => finish({ hidden: false, snapshot: readSnapshot() }), maxWaitMs);
+    const step = () => {
+      if (settled) return;
+      if (document.hidden) { finish({ hidden: true, snapshot: readSnapshot() }); return; }
+      const next = readSnapshot();
+      if (!same(next, last)) {
+        last = next;
+        quietFrames = 0;
+      } else {
+        quietFrames += 1;
+        if (quietFrames >= 2) { finish({ hidden: false, snapshot: next }); return; }
+      }
+      if (performance.now() - start >= maxWaitMs) { finish({ hidden: false, snapshot: next }); return; }
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+  }))(${Math.max(1, Math.trunc(maxWaitMs))})`;
+}
+
+const READ_SCROLL_STATE_EXPRESSION = `(() => {
+  const state = globalThis.__charioxScrollObserver;
+  const boxes = [];
+  if (state) {
+    for (const el of state.targets.keys()) {
+      if (!el.isConnected) { state.targets.delete(el); continue; }
+      boxes.push(el.scrollLeft, el.scrollTop);
+    }
+  }
+  return [
+    state ? state.seq : 0,
+    window.scrollX,
+    window.scrollY,
+    window.visualViewport ? window.visualViewport.pageLeft : 0,
+    window.visualViewport ? window.visualViewport.pageTop : 0,
+    ...boxes,
+  ];
+})()`;
+
+function sameScrollSnapshot(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+const HIDDEN_POLL_MS = 20;
+
+async function boundedEvaluate(connection, params, sessionId, { timeoutMs, signal }) {
+  const budgetMs = Math.ceil(timeoutMs);
+  if (budgetMs <= 0) return null;
+  let timeoutId;
+  const hostCap = new Promise(resolve => {
+    timeoutId = setTimeout(() => resolve(null), budgetMs);
+    timeoutId.unref?.();
+  });
+  try {
+    const evalPromise = connection.send("Runtime.evaluate", params, sessionId, {
+      timeoutMs: budgetMs,
+      signal,
+    });
+    evalPromise.catch(() => {});
+    const pending = Promise.race([evalPromise, hostCap]);
+    return await (signal ? raceNotCancelled(pending, signal) : pending);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/** Wait until the document and any scrolled element keep identical offsets across two drawn frames (or two host-timed polls when the tab is hidden), bounded by maxWaitMs. */
+export async function waitForScrollSettle(connection, sessionId, { signal, contextId, maxWaitMs = SCROLL_SETTLE_MAX_MS } = {}) {
+  assertNotCancelled(signal);
+  const start = performance.now();
+  const deadline = start + maxWaitMs;
+  let first;
+  try {
+    first = await boundedEvaluate(connection, {
+      ...(contextId ? { contextId } : {}),
+      expression: scrollSettleExpression(maxWaitMs),
+      awaitPromise: true,
+      returnByValue: true,
+    }, sessionId, { timeoutMs: maxWaitMs + 250, signal });
+  } catch (error) {
+    assertNotCancelled(signal);
+    return;
+  }
+  // Row 2990: a background tab draws no rAF frames and throttles page timers to ~1 Hz.
+  // Poll offsets from the unthrottled host until two consecutive readings match.
+  const firstValue = first?.result?.value;
+  if (!firstValue?.hidden) return;
+  let last = Array.isArray(firstValue.snapshot) ? firstValue.snapshot : null;
+  let quietPolls = 0;
+  while (true) {
+    const remainingBeforeSleep = deadline - performance.now();
+    if (remainingBeforeSleep <= 0) return;
+    const stepMs = Math.min(HIDDEN_POLL_MS, Math.max(1, remainingBeforeSleep));
+    let pollTimer;
+    const sleep = new Promise(resolve => {
+      pollTimer = setTimeout(resolve, stepMs);
+      pollTimer.unref?.();
+    });
+    try {
+      await (signal ? raceNotCancelled(sleep, signal) : sleep);
+    } finally {
+      clearTimeout(pollTimer);
+    }
+    assertNotCancelled(signal);
+    const remainingForRead = deadline - performance.now();
+    if (remainingForRead <= 0) return;
+    let reply;
+    try {
+      reply = await boundedEvaluate(connection, {
+        ...(contextId ? { contextId } : {}),
+        expression: READ_SCROLL_STATE_EXPRESSION,
+        returnByValue: true,
+      }, sessionId, { timeoutMs: remainingForRead, signal });
+    } catch (error) {
+      assertNotCancelled(signal);
+      return;
+    }
+    const next = reply?.result?.value;
+    if (!Array.isArray(next)) return;
+    if (last && sameScrollSnapshot(next, last)) {
+      quietPolls += 1;
+      if (quietPolls >= 2) return;
+    } else {
+      last = next;
+      quietPolls = 0;
+    }
+  }
+}
+
+// MP-08/MP-10 (2.3): one isolated world per document, reused across input and scroll-settle reads;
+// a destroyed context (navigation, reload) is recreated once.
+async function getOrCreateTextWorld(browser, tab, connection, sessionId, fresh = false) {
+  const cache = browser.chariox_text_worlds ??= new Map();
+  const cached = cache.get(tab.target_id);
+  if (!fresh && cached?.document === tab.document_id) return cached.contextId;
+  const { frameTree } = await connection.send("Page.getFrameTree", {}, sessionId);
+  if (frameTree?.frame?.loaderId !== tab.document_id) {
+    throw new BrowserActionError("stale_document_reference", "browser document retired before focus world creation");
+  }
+  const { executionContextId } = await connection.send("Page.createIsolatedWorld", {
+    frameId: frameTree.frame.id, worldName: "chariox-host-input", grantUniveralAccess: false,
+  }, sessionId);
+  if (frameTree.frame.loaderId === tab.document_id) {
+    cache.set(tab.target_id, { document: tab.document_id, contextId: executionContextId });
+  }
+  return executionContextId;
+}
+
+/** Settle any in-flight scroll on a tab (e.g. a recent display wheel tick before an agent snapshot). */
+export async function settleTabScroll(browser, tab, { signal, maxWaitMs = SCROLL_SETTLE_MAX_MS } = {}) {
+  assertNotCancelled(signal);
+  try {
+    const cachedTarget = !browser.rendererRecovery?.crashed?.has?.(tab.target_id) ? browser.committedPageDocument?.(tab.target_id) : null;
+    const { connection, sessionId } = cachedTarget ?? await browser.resolvePageTarget(tab.target_id);
+    const contextId = await getOrCreateTextWorld(browser, tab, connection, sessionId);
+    if (!Number.isSafeInteger(contextId)) return;
+    await waitForScrollSettle(connection, sessionId, { signal, contextId, maxWaitMs });
+  } catch (error) {
+    assertNotCancelled(signal);
+  }
+}
+
+export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, settleScroll = false, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
     assertNotCancelled(signal);
     const lastClicks = (browser.chariox_last_clicks ??= new Map());
     const clearLastClick = () => lastClicks.delete(tab.target_id);
@@ -91,24 +308,22 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       else await slow('document_fence', assertCurrentDocument(connection, sessionId, tab.target_id, tab.document_id));
       assertNotCancelled(signal);
     };
-    // MP-08/MP-10 (2.3): one isolated world per document, reused by every
-    // keystroke; a destroyed context (navigation, reload) is recreated once.
-    const textWorld = async (fresh = false) => {
-      const cache = browser.chariox_text_worlds ??= new Map();
-      const cached = cache.get(tab.target_id);
-      if (!fresh && cached?.document === tab.document_id) return cached.contextId;
-      const { frameTree } = await connection.send("Page.getFrameTree", {}, sessionId);
-      if (frameTree?.frame?.loaderId !== tab.document_id) throw new BrowserActionError("stale_document_reference", "browser document retired before focus world creation");
-      const { executionContextId } = await connection.send("Page.createIsolatedWorld", {
-        frameId: frameTree.frame.id, worldName: "chariox-host-input", grantUniveralAccess: false,
-      }, sessionId);
-      if (frameTree.frame.loaderId === tab.document_id) cache.set(tab.target_id, { document: tab.document_id, contextId: executionContextId });
-      return executionContextId;
-    };
+    const textWorld = (fresh = false) => getOrCreateTextWorld(browser, tab, connection, sessionId, fresh);
     const evaluateText = async expression => {
       const evaluate = async contextId => (await connection.send("Runtime.evaluate", { contextId, expression, returnByValue: true }, sessionId)).result?.value;
       try { return await evaluate(await textWorld()); }
       catch (error) { if (error?.code === "stale_document_reference") throw error; return await evaluate(await textWorld(true)); }
+    };
+    const settleCurrentScroll = async () => {
+      assertNotCancelled(signal);
+      let contextId;
+      try { contextId = await textWorld(); }
+      catch (error) {
+        assertNotCancelled(signal);
+        return;
+      }
+      if (!Number.isSafeInteger(contextId)) return;
+      await waitForScrollSettle(connection, sessionId, { signal, contextId });
     };
     // `document.hasFocus()` cannot tell who holds the window's keyboard: after an address opened a page it is still
     // Chrome's own address field, and a key pressed on the window there loads the page again. A click pressed on the
@@ -397,6 +612,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         await withLiveNode(() => connection.send("DOM.scrollIntoViewIfNeeded", { backendNodeId }, sessionId));
         assertNotCancelled(signal);
         onDispatch?.()?.();
+        if (settleScroll) await settleCurrentScroll();
       } else {
         // B3: the viewer's pointer left the page: the mouse moves off the page (Chrome fires mouseout/leave, :hover ends).
         if (input.kind === "leave" && resolved) {
@@ -484,7 +700,11 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
             if (await nativeOnce(() => nativeWheel(input.x, input.y, nx, ny))) { clearLastClick(); onDispatch?.(); return; }
           }
           const params = { type: "mouseWheel", x: input.x * viewScale, y: input.y * viewScale, deltaX: input.delta_x, deltaY: input.delta_y };
-          if (!asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) { await sendInput("Input.dispatchMouseEvent", params, clearLastClick); return; }
+          if (!asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) {
+            await sendInput("Input.dispatchMouseEvent", params, clearLastClick);
+            if (settleScroll && !resolved) await settleCurrentScroll();
+            return;
+          }
           // MP-08/MP-10: the document fence and dispatch stay serialized; the
           // caller does not hold the input lane for the renderer's
           // frame-aligned wheel ack. CDP preserves dispatch order.
