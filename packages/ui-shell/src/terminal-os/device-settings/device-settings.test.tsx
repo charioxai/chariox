@@ -1290,9 +1290,11 @@ test("Settings > About shows ChunkLoadFailed when deviceSettingsChunk fails and 
   })
 
   await harness.render(phone.id)
+  assert.equal(loadCalls, 0, "failed background preload is not retried while only the list is open")
   await act(async () => harness.shell.querySelector<HTMLButtonElement>("[data-settings-section='about']")!.click())
   await flush()
 
+  assert.equal(loadCalls, 1, "opening About after a failed background preload retries deviceSettingsChunk.load() once")
   assert.equal(
     harness.shell.querySelector("[data-chunk-load-failed]")?.textContent,
     "Device settings did not load.",
@@ -1301,12 +1303,11 @@ test("Settings > About shows ChunkLoadFailed when deviceSettingsChunk fails and 
   assert.ok(harness.shell.querySelector("[data-action='reload-after-failed-chunk']") !== null, "ChunkLoadFailed offers reload action")
   assert.ok(harness.shell.querySelector("[data-loading-mark]") === null, "LoadingMark is not left spinning on failed deviceSettingsChunk")
 
-  const callsAfterOpen = loadCalls
   // Re-render with a fresh OutlineKernel object for the same machine id (e.g. heartbeat / machine list refresh).
   const phoneRefreshed = makeKernel("phone-fail" as KernelId, "Phone", 1052)
   await harness.render(phoneRefreshed.id, [phoneRefreshed])
   await flush()
-  assert.equal(loadCalls, callsAfterOpen, "same-id kernel object change must not restart deviceSettingsChunk.load()")
+  assert.equal(loadCalls, 1, "same-id kernel object change must not restart deviceSettingsChunk.load()")
 })
 
 test("Settings defers background preloads (accounts registry) until idle after opening on the section list (cal1 rv4999 #4)", async t => {

@@ -369,9 +369,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   useEffect(() => {
     if (!shown || deviceModule) return
     if (deviceSectionOpen) {
-      if (deviceSettingsChunk.state() === "loading") {
-        deviceSettingsChunk.load().catch(error => reportUiError("device-settings.load", error))
-      }
+      void deviceSettingsChunk.load().catch(() => { /* deferredChunk already reports fetch failures */ })
       return
     }
     return scheduleIdle(() => {
