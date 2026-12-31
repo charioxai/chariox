@@ -11506,4 +11506,19 @@ test("row 3159: human mirror scroll queues as 'wheel' without synchronous reconc
     input: { kind: "key", key: "a" },
   }, { scope: "owner" });
   assert.equal(laneKinds[laneKinds.length - 1], "input", "ordinary key input enters SampleLane as 'input'");
+  // Direct op:'input' drag on a tab with a live chariox-wheel="0" canvas marks stream.wheelDirty = true.
+  const stream = { tab_id: tab.tab_id, wire: 2, sentWheelAttrs: new Map([["n5", "0"]]), wheelDirty: false };
+  host.mirror.streams.set("m-drag", stream);
+  try {
+    await host.request({
+      op: "input",
+      tab_id: tab.tab_id,
+      generation: host.generation,
+      document_id: tab.document_id,
+      input: { kind: "drag", x: 20, y: 20, to_x: 80, to_y: 80 },
+    }, { scope: "owner" });
+    assert.equal(stream.wheelDirty, true, "direct drag input marks stream.wheelDirty when a chariox-wheel=\"0\" canvas is live");
+  } finally {
+    host.mirror.streams.delete("m-drag");
+  }
 }));

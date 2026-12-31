@@ -10723,6 +10723,15 @@ test('row 3159: click or key marks wheelDirty when a chariox-wheel="0" canvas is
       'owner',
     );
     assert.equal(stream.wheelDirty, true, 'key with a live chariox-wheel="0" canvas also marks wheelDirty');
+
+    // Any other interactive mirror input (e.g. right-click, focus, text) also marks wheelDirty.
+    stream.wheelDirty = false;
+    await service.resolveInput(
+      { tab_id: 't1', target_id: 'T', document_id: 'D' },
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'text', text: 'a' } },
+      'owner',
+    );
+    assert.equal(stream.wheelDirty, true, 'text input with a live chariox-wheel="0" canvas also marks wheelDirty');
   } finally {
     service.clear();
     clearInterval(service.expiry);

@@ -3343,7 +3343,7 @@ export class Mirror2 {
     // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
     if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) {
       stream.inputAt = inputNow;
-      if ((action.kind === 'click' || action.kind === 'key') && this.hasNoWheelCanvases(stream)) stream.wheelDirty = true;
+      if (this.hasNoWheelCanvases(stream)) stream.wheelDirty = true;
     }
     else if (action.kind === 'scroll') stream.scrollInputAt = inputNow;
     // Scroll inputs use scrollTilesPending (SETTLE_MS) instead of 24 ms inputTilesDue so wheel

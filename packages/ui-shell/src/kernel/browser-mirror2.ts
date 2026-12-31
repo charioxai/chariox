@@ -1202,7 +1202,7 @@ export class BrowserMirror2Renderer {
     }
     if (action.kind === 'selection' && this.records.get(action.anchor_id)?.kind === 'text') { this.selectionSent = JSON.stringify(action); this.selectionHold = { key: this.selectionSent, until: Infinity, epoch: epoch.sequence }; this.selectionFailure = false; this.selectionWithheld = undefined }
     if (['click', 'focus', 'blur'].includes(action.kind)) this.clearFocusHold()
-    if (action.kind === 'click' || action.kind === 'key') this.lastInteractiveInputAt = performance.now()
+    if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) this.lastInteractiveInputAt = performance.now()
     const target = 'node_id' in action && action.node_id ? this.dom.get(action.node_id) : undefined
     this.queue.push({ action, epoch, serial: ++this.enqueued, resetSerial: this.resetSerial, ...(region ? { region } : {}), ...(localEchoId ? { localEchoId } : {}), ...(onReply ? { onReply } : {}), ...(pickedHoldId ? { pickedHoldId } : {}), ...(optionHoldId ? { optionHoldId } : {}), ...(checkedEchoIds?.length ? { checkedEchoIds } : {}), ...(target?.nodeType === 1 && ['click', 'focus', 'blur', 'set', 'text'].includes(action.kind) ? { aim: aimOf(target as Element, action.kind === 'click' ? this.pressed : undefined, this.doc) } : {}) }); this.pressed = undefined; if (!pointerOnly(action)) this.pendingInputs++
     if (action.kind === 'scroll_to' && action.node_id === null) this.rootScrollExpected = this.enqueued
@@ -2454,6 +2454,7 @@ export class BrowserMirror2Renderer {
       setTimeout(() => { dragged = false; if (!mousePress) flushPointerFocus() }, 0)
     }
     on('pointerdown', event => {
+      this.lastInteractiveInputAt = performance.now()
       this.clearSelectAllContextMenuSuppression()
       this.pendingSelectAll = null
       const e = event as PointerEvent, pid = e.pointerId ?? 0
@@ -2691,6 +2692,7 @@ export class BrowserMirror2Renderer {
     on('input', this.pickedInput)
     on('change', this.committed)
     on('mousedown', event => {
+      this.lastInteractiveInputAt = performance.now()
       this.clearSelectAllContextMenuSuppression()
       const button = (event as MouseEvent).button
       if (button === 1) { event.preventDefault(); return }

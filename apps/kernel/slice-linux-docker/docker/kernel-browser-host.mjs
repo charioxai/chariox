@@ -4258,6 +4258,11 @@ export class KernelBrowserHost {
           try {
             result = await dispatch();
           } finally {
+            if (dispatched && command.input?.kind && !['scroll', 'move', 'leave', 'mirror'].includes(command.input.kind)) {
+              for (const s of this.mirror?.streams?.values?.() ?? []) {
+                if (s.tab_id === tab.tab_id && s.wire === 2 && this.mirror.v2?.hasNoWheelCanvases?.(s)) s.wheelDirty = true;
+              }
+            }
             if (command.input.kind === 'upload') {
               this.activeUploads.delete(tab.tab_id);
               this.scheduleUnwatchedCheck();

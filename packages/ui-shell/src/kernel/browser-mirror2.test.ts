@@ -1337,6 +1337,28 @@ test('row 3159: only kernel-verified chariox-wheel="0" canvas scrolls locally; u
     assert.equal(scrollY, yBeforeClick, 'wheel right after key on chariox-wheel="0" canvas must forward instead of scrolling page')
     assert.deepEqual(sent.filter(a => a.kind === 'scroll').map(a => [a.node_id, a.delta_y]), [['nDeco', -120]], 'post-key wheel forwards to kernel')
 
+    // Same for a drag, right-click, and pointer/touch press (pointerdown) right before wheeling over a "0" canvas.
+    sent.length = 0
+    r.lastInteractiveInputAt = -Infinity
+    r.enqueue({ kind: 'drag', x: 10, y: 10, to_x: 60, to_y: 60 })
+    const evAfterDrag = dispatchWheel(deco, { deltaY: -120 })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(evAfterDrag.defaultPrevented, true)
+    assert.equal(scrollY, yBeforeClick, 'wheel right after drag on chariox-wheel="0" canvas must forward instead of scrolling page')
+    assert.deepEqual(sent.filter(a => a.kind === 'scroll').map(a => [a.node_id, a.delta_y]), [['nDeco', -120]], 'post-drag wheel forwards to kernel')
+
+    sent.length = 0
+    r.lastInteractiveInputAt = -Infinity
+    const down = new innerWin.Event('pointerdown', { bubbles: true, cancelable: true })
+    Object.defineProperties(down, { button: { value: 2 }, pointerType: { value: 'touch' }, clientX: { value: 20 }, clientY: { value: 20 }, pointerId: { value: 1 }, isPrimary: { value: true } })
+    down.composedPath = () => [deco, innerDoc.body, innerDoc.documentElement, innerDoc, innerWin]
+    deco.dispatchEvent(down)
+    const evAfterPress = dispatchWheel(deco, { deltaY: -120 })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(evAfterPress.defaultPrevented, true)
+    assert.equal(scrollY, yBeforeClick, 'wheel right after right/touch pointerdown on chariox-wheel="0" canvas must forward')
+    assert.deepEqual(sent.filter(a => a.kind === 'scroll').map(a => [a.node_id, a.delta_y]), [['nDeco', -120]], 'post-pointerdown wheel forwards to kernel')
+
     // Once the post-input window has elapsed (>1.5 s) and kernel still reports chariox-wheel="0", local scroll resumes.
     sent.length = 0
     r.lastInteractiveInputAt = performance.now() - 1600
