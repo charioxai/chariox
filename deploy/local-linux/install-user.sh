@@ -759,6 +759,22 @@ scan_other_in_use_releases() {
     fi
   done < <(find /proc/[0-9]*/fd -maxdepth 1 -type l -lname "$real_releases/*" 2>/dev/null || true)
 
+  # 3. A living process may name a release without holding a file of it: an agent finds the chariox command by its
+  #    PATH and CHARIOX_CLI, and a program can be told a path by its arguments. Such a release stays until it ends.
+  local named_file
+  while IFS= read -r named_file; do
+    [[ -n "$named_file" ]] || continue
+    other_pid=${named_file#/proc/}
+    other_pid=${other_pid%%/*}
+    [[ "$other_pid" != "$skip_pid" && "$other_pid" != "$$" ]] || continue
+    while IFS= read -r rel; do
+      is_valid_release_id "$rel" && IN_USE_RELEASES+=("$rel")
+    done < <(tr '\0:' '\n\n' 2>/dev/null < "$named_file" \
+      | awk -v real="$real_releases/" -v given="$RELEASES_DIR/" '
+          { for (n = 1; n <= 2; n++) { p = n == 1 ? real : given; i = index($0, p)
+              if (i > 0) { s = substr($0, i + length(p)); sub(/\/.*/, "", s); print s } } }' | sort -u)
+  done < <(grep -Fsl -e "$real_releases/" -e "$RELEASES_DIR/" /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null || true)
+
   local proc_dir comm argv0 real_bin real_lib real_argv0
   real_bin=$(realpath -m -- "$BIN_DIR" 2>/dev/null || printf '%s' "$BIN_DIR")
   real_lib=$(realpath -m -- "$LIB_DIR" 2>/dev/null || printf '%s' "$LIB_DIR")
@@ -824,7 +840,8 @@ release_dir_in_use() {
 
 # Removes superseded installer-owned release directories ONLY when every check is certain:
 # service state is unambiguous, the new release answers as running, and no other living process
-# of this user holds any release files open or runs from an unknown release. In doubt, keeps all.
+# of this user holds any release files open, names one in its environment or arguments, or runs
+# from an unknown release. In doubt, keeps all.
 prune_old_releases() {
   [[ -d "$RELEASES_DIR" && ! -L "$RELEASES_DIR" ]] || return 0
   local keep_active keep_running= state service_pid=

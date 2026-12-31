@@ -1863,6 +1863,56 @@ fn the_kernel_finds_chariox_beside_itself_in_the_release_bundle_layout() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// An installed kernel runs from the folder of one release, which the updates that
+/// follow remove. An agent keeps running, so it gets the command by the link that
+/// every update moves.
+#[test]
+fn an_installed_kernel_names_chariox_by_the_link_that_updates_move() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("agent-cli-updates-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let install = |release: &str| {
+        let bin = root.join("releases").join(release).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["chariox", "chariox-kernel"] {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho {release}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        bin
+    };
+    let current = root.join("current");
+    let first = install("one");
+    let kernel = first.join("chariox-kernel");
+
+    // Without the link the command is the one beside the kernel, as in a loose bundle.
+    assert_eq!(
+        crate::provider::chariox_cli_beside(&kernel),
+        Some(first.join("chariox"))
+    );
+    // A link to somewhere else is not this install's.
+    std::os::unix::fs::symlink(&first, &current).unwrap();
+    assert_eq!(
+        crate::provider::chariox_cli_beside(&kernel),
+        Some(first.join("chariox"))
+    );
+    std::fs::remove_file(&current).unwrap();
+
+    std::os::unix::fs::symlink("releases/one", &current).unwrap();
+    let named = crate::provider::chariox_cli_beside(&kernel).expect("the command is found");
+    assert_eq!(named, current.join("bin/chariox"));
+
+    // The next update moves the link and removes the first release.
+    install("two");
+    std::fs::remove_file(&current).unwrap();
+    std::os::unix::fs::symlink("releases/two", &current).unwrap();
+    std::fs::remove_dir_all(root.join("releases/one")).unwrap();
+    let answer = std::process::Command::new(&named).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&answer.stdout), "two\n");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Review P2 on #1772: on a real launch the launch preparation has already put
 /// `CHARIOX_CLI` into the run's environment (with the local access socket). The
 /// agent's PATH must still lead with that command's folder, or `chariox` is "not

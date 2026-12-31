@@ -1139,3 +1139,69 @@ exec /usr/bin/env PATH="${process.env.PATH}" install "$@"
   assert.ok(rmRelIdx < firstMvBackupIdx, `newly created release must be freed BEFORE restoring file backups: ${afterFail}`)
   assert.equal(afterFail.some(l => l.startsWith("COPY_BACKUP ")), false, `same-fs rollback must not copy backups with install: ${afterFail}`)
 })
+
+// An agent as the kernel starts it: a process that lives on across updates and finds the command by its environment.
+async function runningAgent(t, base, name, environment) {
+  const ask = join(base, `${name}.ask`)
+  const answer = join(base, `${name}.answer`)
+  const child = spawn("/bin/bash", ["-c", `
+while :; do
+  if [ -e "$ASK" ]; then
+    { chariox; echo "path=$?"; "$CHARIOX_CLI"; echo "named=$?"; } > "$ANSWER.new" 2>&1
+    rm -f "$ASK"
+    mv "$ANSWER.new" "$ANSWER"
+  fi
+  sleep 0.05
+done`], { stdio: "ignore", env: { ...environment, ASK: ask, ANSWER: answer } })
+  const ended = new Promise(resolve => child.once("exit", resolve))
+  const end = async () => { child.kill("SIGKILL"); await ended }
+  t.after(end)
+  const chariox = async () => {
+    await rm(answer, { force: true })
+    await writeFile(ask, "")
+    for (let i = 0; i < 100 && !existsSync(answer); i++) await new Promise(resolve => setTimeout(resolve, 50))
+    return readFile(answer, "utf8")
+  }
+  return { chariox, end }
+}
+
+test("row 3268: an agent in the middle of its work still runs chariox after the updates that follow", async t => {
+  const { base, home, bundle, runWith } = await harness(t)
+  const kernel = join(bundle, "chariox-kernel")
+  const lib = join(home, ".local/lib/chariox")
+  const install = async version => {
+    await writeFile(join(bundle, "chariox"), `#!/bin/sh\necho chariox-${version}\n`)
+    await writeFile(kernel, `#!/bin/sh\necho kernel-${version}\n`)
+    const result = runWith({ CHARIOX_INSTALL_RELOAD_TIMEOUT_SECS: "2" }, "install", "--kernel", kernel)
+    assert.equal(result.status, 0, result.stderr)
+    return readlink(join(lib, "current"))
+  }
+  const ran = (version, answer) => assert.equal(answer, `chariox-${version}\npath=0\nchariox-${version}\nnamed=0\n`)
+  const releases = async () => (await readdir(join(lib, "releases"))).map(name => `releases/${name}`).sort()
+
+  // This version names the folder of its own release to the agents it starts.
+  const first = await install("one")
+  const bin = join(lib, first, "bin")
+  const old = await runningAgent(t, base, "old", { PATH: `${bin}:/usr/bin:/bin`, CHARIOX_CLI: join(bin, "chariox") })
+  ran("one", await old.chariox())
+
+  const second = await install("two")
+  assert.notEqual(second, first)
+  ran("one", await old.chariox())
+  assert.deepEqual(await releases(), [first, second].sort())
+
+  // The next version names the link that every update moves.
+  const lasting = join(lib, "current/bin")
+  const next = await runningAgent(t, base, "next", { PATH: `${lasting}:/usr/bin:/bin`, CHARIOX_CLI: join(lasting, "chariox") })
+  ran("two", await next.chariox())
+
+  const third = await install("three")
+  ran("one", await old.chariox())
+  ran("three", await next.chariox())
+  assert.deepEqual(await releases(), [first, third].sort(), "only the release that an agent still names stays")
+
+  await old.end()
+  const fourth = await install("four")
+  ran("four", await next.chariox())
+  assert.deepEqual(await releases(), [fourth], "with the last agent that names it, the old release goes")
+})

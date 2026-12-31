@@ -1207,9 +1207,11 @@ pub fn apply_managed_provider_isolation(
             launch
                 .pty_env_remove
                 .retain(|name| name != "CHARIOX_CLI" && name != "CHARIOX_DAEMON_SOCKET");
+            // The name that lasts, not the file it names today: the process sees the host's folders.
+            let named = chariox_cli_command().unwrap_or_else(|| cli.clone());
             launch
                 .pty_env
-                .insert("CHARIOX_CLI".into(), cli.display().to_string());
+                .insert("CHARIOX_CLI".into(), named.display().to_string());
             launch
                 .pty_env
                 .insert("CHARIOX_DAEMON_SOCKET".into(), socket.display().to_string());
@@ -1552,8 +1554,9 @@ pub fn chariox_cli_executable() -> Option<PathBuf> {
 
 /// The `chariox` command an agent's shell runs, as the install names it:
 /// `CHARIOX_CLI_BIN` when set (an override), otherwise the `chariox` that sits
-/// beside the running kernel program (a release bundle's bin/). A link is kept as
-/// a link, so the folder that names the command is the folder for PATH.
+/// beside the running kernel program (a release bundle's bin/), by a name that
+/// lasts across updates. A link is kept as a link, so the folder that names the
+/// command is the folder for PATH.
 pub fn chariox_cli_command() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("CHARIOX_CLI_BIN") {
         return runnable(PathBuf::from(path));
@@ -1563,9 +1566,28 @@ pub fn chariox_cli_command() -> Option<PathBuf> {
 
 pub fn chariox_cli_beside(kernel: &Path) -> Option<PathBuf> {
     let bin = kernel.parent()?;
-    ["chariox", "chariox-cli"]
+    lasting_bin(bin)
         .into_iter()
-        .find_map(|name| runnable(bin.join(name)))
+        .chain([bin.to_path_buf()])
+        .find_map(|bin| {
+            ["chariox", "chariox-cli"]
+                .into_iter()
+                .find_map(|name| runnable(bin.join(name)))
+        })
+}
+
+/// An installed kernel runs from `<root>/releases/<release>/bin`, and every update
+/// moves the link `<root>/current` to the next release. An agent outlives the
+/// release it started with, so it is given `<root>/current/bin`.
+fn lasting_bin(bin: &Path) -> Option<PathBuf> {
+    let releases = bin.parent()?.parent()?;
+    if bin.file_name()? != "bin" || releases.file_name()? != "releases" {
+        return None;
+    }
+    let current = releases.parent()?.join("current");
+    let target = std::fs::read_link(&current).ok()?;
+    (target.parent() == Some(Path::new("releases")) && target.file_name().is_some())
+        .then(|| current.join("bin"))
 }
 
 fn runnable(path: PathBuf) -> Option<PathBuf> {
