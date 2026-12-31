@@ -166,6 +166,9 @@ impl KernelRuntimeState {
 
         let mut children_by_parent: BTreeMap<&str, Vec<&AgentInstance>> = BTreeMap::new();
         for agent in &all_agents {
+            if agent.session_id() != session_id {
+                continue;
+            }
             if let Some(parent_id) = agent.parent_agent_id() {
                 children_by_parent.entry(parent_id).or_default().push(agent);
             }

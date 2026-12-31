@@ -2,17 +2,9 @@
 //! subtree before any of it is torn down, and the deletion pass finishes it.
 use super::DurableKernelStateStore;
 use crate::error::DaemonError;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 
 pub const AGENT_SUBTREE_DELETING: &str = "agent.subtree_deleting";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MarkedDeletingAgent {
-    pub event_sequence: i64,
-    pub agent_id: String,
-    pub deleted_parent_room_id: Option<String>,
-    pub deleted_room_agent_ids: Vec<String>,
-}
 
 const AGENT_DELETED_SINCE_QUERY: &str =
     "SELECT sequence, subject_id, json_extract(payload_json, '$.agent.id')
@@ -24,26 +16,16 @@ const AGENT_SUBTREE_DELETING_SINCE_QUERY: &str = "SELECT event.sequence, agent.v
      WHERE event.kind = ?1 AND event.sequence > ?2";
 
 impl DurableKernelStateStore {
-    /// Every agent a cascade marked as deleting, each subtree root first.
-    pub fn agents_marked_deleting(&self) -> Result<Vec<String>, DaemonError> {
-        Ok(self
-            .marked_deleting_agents()?
-            .into_iter()
-            .map(|entry| entry.agent_id)
-            .collect())
-    }
-
-    /// Every agent currently named in an `agent.subtree_deleting` mark together with its event
-    /// sequence and (when marked by a Room deletion) the deleted parent Room context.
-    pub fn marked_deleting_agents(&self) -> Result<Vec<MarkedDeletingAgent>, DaemonError> {
-        let operation = "durable_state.marked_deleting_agents";
+    /// Every agent a cascade marked as deleting, as `(mark_session_id, agent_id)`, each subtree
+    /// root first. Marks written by older active-Room deletion (`deleted_parent_room_id`, no
+    /// `session_id`) return `None` for `mark_session_id` so callers never end agents in other
+    /// Rooms from them.
+    pub fn agents_marked_deleting(&self) -> Result<Vec<(Option<String>, String)>, DaemonError> {
+        let operation = "durable_state.agents_marked_deleting";
         let connection = self.lock_connection(operation)?;
         let mut statement = connection
             .prepare_cached(
-                "SELECT event.sequence,
-                        agent.value,
-                        json_extract(event.payload_json, '$.deleted_parent_room_id'),
-                        json_extract(event.payload_json, '$.deleted_room_agent_ids')
+                "SELECT json_extract(event.payload_json, '$.session_id'), agent.value
                  FROM durable_state_events AS event, json_each(event.payload_json, '$.agent_ids') AS agent
                  WHERE event.kind = ?1
                  ORDER BY event.sequence, agent.key",
@@ -51,45 +33,11 @@ impl DurableKernelStateStore {
             .map_err(|error| storage_error(operation, error))?;
         let rows = statement
             .query_map(params![AGENT_SUBTREE_DELETING], |row| {
-                let event_sequence: i64 = row.get(0)?;
-                let agent_id: String = row.get(1)?;
-                let deleted_parent_room_id: Option<String> = row.get(2)?;
-                let deleted_room_agents_json: Option<String> = row.get(3)?;
-                let deleted_room_agent_ids = deleted_room_agents_json
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
-                    .unwrap_or_default();
-                Ok(MarkedDeletingAgent {
-                    event_sequence,
-                    agent_id,
-                    deleted_parent_room_id,
-                    deleted_room_agent_ids,
-                })
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|error| storage_error(operation, error))?;
-        rows.collect::<Result<Vec<MarkedDeletingAgent>, _>>()
+        rows.collect::<Result<Vec<(Option<String>, String)>, _>>()
             .map_err(|error| storage_error(operation, error))
-    }
-
-    /// Removes `agent_id` from the `agent.subtree_deleting` mark at `event_sequence` (deleting
-    /// the event row when no agent IDs remain) and clears it from the cached deleted-agents set
-    /// when it was spared by re-parenting.
-    pub fn remove_agent_from_deleting_mark(
-        &self,
-        event_sequence: i64,
-        agent_id: &str,
-    ) -> Result<(), DaemonError> {
-        self.writer
-            .execute(super::DurableWriteOperation::RemoveAgentFromDeletingMark {
-                event_sequence,
-                agent_id: agent_id.to_owned(),
-            })?;
-        let mut deleted = self
-            .deleted_agents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        deleted.agent_ids.remove(agent_id);
-        Ok(())
     }
 
     /// Whether an agent's deletion is durable: its own record, or a cascade
@@ -192,39 +140,6 @@ impl DurableKernelStateStore {
         )?;
         Ok((deleted_plan, cascade_plan))
     }
-}
-
-pub(super) fn write_remove_agent_from_deleting_mark(
-    transaction: &rusqlite::Transaction<'_>,
-    event_sequence: i64,
-    agent_id: &str,
-) -> rusqlite::Result<u64> {
-    let payload_json: Option<String> = transaction
-        .query_row(
-            "SELECT payload_json FROM durable_state_events WHERE sequence = ?1 AND kind = ?2",
-            params![event_sequence, AGENT_SUBTREE_DELETING],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(raw) = payload_json {
-        if let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(ids) = payload.get_mut("agent_ids").and_then(|v| v.as_array_mut()) {
-                ids.retain(|value| value.as_str() != Some(agent_id));
-                if ids.is_empty() {
-                    transaction.execute(
-                        "DELETE FROM durable_state_events WHERE sequence = ?1 AND kind = ?2",
-                        params![event_sequence, AGENT_SUBTREE_DELETING],
-                    )?;
-                } else if let Ok(updated) = serde_json::to_string(&payload) {
-                    transaction.execute(
-                        "UPDATE durable_state_events SET payload_json = ?1 WHERE sequence = ?2 AND kind = ?3",
-                        params![updated, event_sequence, AGENT_SUBTREE_DELETING],
-                    )?;
-                }
-            }
-        }
-    }
-    Ok(0)
 }
 
 /// The agents whose deletion the durable events name, read up to

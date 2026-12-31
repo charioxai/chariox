@@ -1,26 +1,21 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Peers a room agent created in other rooms are deleted when that agent ends: the agent is
-//! deleted, or its room ends or is deleted. A peer goes through the same delete as `agent delete`
-//! (on another kernel, a delete request over the peer link), and its link stays until the delete
-//! is done, so a restart or an unreachable kernel in between only delays it.
+//! Tracks `created_peers` links for agents a room agent spawned in other rooms (on this kernel or
+//! another). Ending, closing, archiving, or deleting an agent or its room ends only what lives in
+//! that same room: peers in other rooms stay alive, and the creator's `created_peers` link is
+//! released once the creator or its room is deleted.
 use super::CommandRouter;
-use crate::durable_state::agent_lifecycle::created_peers::CreatedPeer;
 use crate::error::DaemonError;
-use crate::local::{DestroyAgentRequest, LocalDaemonRequest};
-use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::state::peer_agent_inbound::peer_spawn_key;
 use crate::transport::relay_peer::{
     RelayPeerRequest, RelayPeerResponse, PEER_AGENT_PROTOCOL_VERSION,
 };
 use std::time::Duration;
 
-/// How often the pass runs without a delete to trigger it: it finishes what a restart or an
-/// unreachable kernel left.
+/// How often the pass runs without a delete to trigger it: it finishes releasing links left by a
+/// restart or interrupted delete.
 const RELEASE_INTERVAL: Duration = Duration::from_secs(30);
-/// A peer that cannot be deleted for this long is given up on, loudly: its kernel is gone.
-const GIVE_UP_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
 impl CommandRouter {
     /// Runs for the life of the kernel.
@@ -31,14 +26,16 @@ impl CommandRouter {
         }
     }
 
-    /// An agent or room that ended may have left peers behind: delete them now, without making
-    /// the caller of the delete wait for another kernel.
+    /// An agent or room that ended may have left `created_peers` links behind: release those links
+    /// now in the background without touching any surviving peers in other rooms or kernels.
     pub(super) fn finish_created_peers_in_background(&self) {
         let router = self.clone();
         tokio::spawn(async move { router.finish_created_peers().await });
     }
 
-    /// Deletes the peers of every creator that has ended. Returns how many links it finished.
+    /// Releases `created_peers` links for every creator agent or creator room that has been
+    /// deleted, without deleting the peers living in other rooms or on other kernels. Returns how
+    /// many links it released.
     pub(crate) async fn finish_created_peers(&self) -> usize {
         let _one_pass = self
             .runtime_state
@@ -54,72 +51,28 @@ impl CommandRouter {
         };
         let mut finished = 0;
         for link in links {
-            if !self.runtime_state.created_peer_creator_ended(&link) {
+            let room_deleted = self
+                .runtime_state
+                .session_deletion_recorded(&link.creator_room);
+            let creator_deleted =
+                room_deleted || self.runtime_state.created_peer_creator_ended(&link);
+            if !creator_deleted {
                 continue;
-            }
-            if let Err(error) = self.delete_created_peer(&link).await {
-                let age = crate::session::unix_epoch_ms().saturating_sub(link.created_at_ms);
-                if age < GIVE_UP_AFTER_MS {
-                    tracing::warn!(%error, creator = %link.creator_agent, kernel = %link.kernel, peer = %link.peer,
-                        "created peers: the peer of an ended agent is not deleted yet; retried on the next pass");
-                    continue;
-                }
-                tracing::error!(%error, creator = %link.creator_agent, kernel = %link.kernel, peer = %link.peer,
-                    "created peers: giving up on the peer of an ended agent");
             }
             match self.runtime_state.release_created_peer(link) {
                 Ok(()) => finished += 1,
                 Err(error) => {
-                    tracing::warn!(%error, "created peers: the link could not be released; retried on the next pass")
+                    tracing::warn!(%error, "created peers: the link for a deleted creator could not be released; retried on the next pass")
                 }
             }
         }
         finished
     }
 
-    /// The delete itself; a peer that is already gone is a finished delete.
-    async fn delete_created_peer(&self, link: &CreatedPeer) -> Result<(), DaemonError> {
-        self.runtime_state.delete_created_peer_on_kernel(link).await
-    }
-
-    /// `agent delete` for an agent whose creator ended: the owner's own delete, so the room, its
-    /// clients and the audit trail see an ordinary deletion.
-    async fn destroy_created_agent(&self, agent_id: &str) -> Result<(), DaemonError> {
-        let Some(agent) = self.runtime_state.agent(agent_id) else {
-            return Ok(());
-        };
-        let request = LocalDaemonRequest::DestroyAgent(DestroyAgentRequest {
-            session_id: agent.session_id().into(),
-            agent_id: agent_id.into(),
-        });
-        let source = KernelCommandSource::DaemonBackground;
-        let caller = KernelCaller {
-            user_id: Some(agent.owner_user_id().to_string()),
-            ..KernelCaller::for_source(&source)
-        };
-        let command = KernelCommand::from_local_request_with_caller(
-            format!("created-peer-delete-{agent_id}"),
-            source,
-            caller,
-            None,
-            None,
-            &request,
-        );
-        match Box::pin(self.dispatch(command, request)).await {
-            Ok(_)
-            | Err(
-                DaemonError::AgentNotFound { .. }
-                | DaemonError::AgentNotInSession { .. }
-                | DaemonError::SessionNotFound { .. },
-            ) => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// A creator on another kernel ended: delete the agent its spawn request created. The agent
-    /// is found by the spawn's key, whatever its room is called now. A spawn that has not created
-    /// it yet is answered first (it holds the claim) or cancelled: this delete is remembered as
-    /// the spawn's answer, so the spawn that comes later creates nothing.
+    /// A creator on another kernel ended: an agent already running in a Room on this kernel stays
+    /// alive (ending/deleting an agent or Room on another kernel never ends work in this Room). A
+    /// spawn that has not created it yet is answered first (it holds the claim) or cancelled: this
+    /// notice is remembered as the spawn's answer, so a late spawn creates nothing.
     pub(super) async fn delete_room_peer(
         &self,
         kernel: &str,
@@ -176,7 +129,7 @@ impl CommandRouter {
                 refusal,
             });
         }
-        self.destroy_created_agent(peer.id()).await?;
+        // Keep the existing peer alive in its own Room; acknowledge the link release cleanly.
         Ok(deleted(false))
     }
 }

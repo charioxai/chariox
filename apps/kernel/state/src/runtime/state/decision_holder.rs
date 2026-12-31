@@ -278,8 +278,8 @@ impl KernelRuntimeOwnedState {
             })
     }
 
-    /// The decisions held by this agent, including cards raised in a different Room.
-    fn decisions_held_by(&self, holder: &str) -> Vec<String> {
+    /// The decisions currently held by `holder`, including cards raised in a different Room.
+    pub fn decisions_held_by(&self, holder: &str) -> Vec<String> {
         self.pending_interactions
             .write()
             .iter()
@@ -665,6 +665,18 @@ impl KernelRuntimeOwnedState {
         only: Option<&str>,
         settled: Option<&str>,
     ) -> Result<Vec<MovedDecision>, DaemonError> {
+        let empty = std::collections::HashSet::new();
+        self.move_decisions_up_from_excluding(holder_room, agent, only, settled, &empty)
+    }
+
+    fn move_decisions_up_from_excluding(
+        &self,
+        holder_room: &str,
+        agent: &str,
+        only: Option<&str>,
+        settled: Option<&str>,
+        excluding: &std::collections::HashSet<&str>,
+    ) -> Result<Vec<MovedDecision>, DaemonError> {
         let _mutation =
             self.pending_interactions
                 .mutation
@@ -704,8 +716,16 @@ impl KernelRuntimeOwnedState {
             else {
                 continue;
             };
+            // Skip cards whose asker is departing in the same deletion step so neither the person
+            // nor a surviving parent receives a false alert or wake for a disappearing question.
+            if subject_agent(&interaction).is_some_and(|asker| excluding.contains(asker)) {
+                continue;
+            }
             let ask = interaction.clone();
-            let holder = self.eligible_holder(&sessions, &pending, &interaction, agent, |_| true);
+            let holder =
+                self.eligible_holder(&sessions, &pending, &interaction, agent, |candidate| {
+                    !excluding.contains(candidate.id())
+                });
             let old_tenure = pending.holder_tenure;
             self.hand_decision_to(session_id, &id, &holder)?;
             let mut handed_to_user = false;
@@ -841,7 +861,7 @@ impl KernelRuntimeOwnedState {
                     id,
                     announce: rehanded && pending.holder != DecisionHolder::User,
                 });
-                placed.push((interaction.shown_in(shown), pending));
+                placed.push((interaction.shown_in(shown), pending, rehanded));
             }
         }
         // A recheck that moved no card leaves the session as it is.
@@ -854,9 +874,14 @@ impl KernelRuntimeOwnedState {
                 self.withdraw_child_decision_event(agent.session_id(), holder, *tenure, id);
             }
         }
-        // The follower hears of each card the user holds where it is now listed.
-        for (interaction, pending) in &placed {
+        // The follower hears of each card the user holds where it is now listed, and the person
+        // is alerted when a card newly moves from an agent holder to them.
+        for (interaction, pending, rehanded) in &placed {
             if pending.holder == DecisionHolder::User {
+                if *rehanded {
+                    self.alert_owner_of_handed_up_task(interaction.id());
+                    self.alert_owner_of_ask(session_id, interaction);
+                }
                 self.publish_outside_interaction(
                     session_id,
                     interaction,
@@ -1268,6 +1293,20 @@ impl KernelRuntimeState {
                 tracing::warn!(%error, interaction_id = %id, "a decision stays with its holder until the next pass");
             }
         }
+    }
+
+    /// Moves every decision held by `agent` up past any departing agents in `excluding`, so a
+    /// Room or subtree deletion never hands a card to another agent being deleted in the same step.
+    pub async fn move_decisions_up_excluding(
+        &self,
+        session_id: &str,
+        agent: &str,
+        excluding: &std::collections::HashSet<&str>,
+    ) -> Result<(), DaemonError> {
+        let moved = self
+            .owned
+            .move_decisions_up_from_excluding(session_id, agent, None, None, excluding)?;
+        self.finish_moved_decisions(&moved).await
     }
 
     /// `agent` finished a normal turn (`Done`): decisions that arrived while the turn was ending

@@ -936,14 +936,24 @@ impl KernelRuntimeState {
         self.destroy_agent(agent_id, caller_user_id).await
     }
 
-    /// Marks the agent's subtree as deleting, then destroys the agent and its
-    /// sub-agents depth-first (A4).
+    /// Marks a local agent's subtree as deleting, then destroys the agent and its
+    /// sub-agents depth-first (A4). Remote-execution agents are not marked before their worker
+    /// acknowledges deletion, so an unreachable worker leaves the agent, its children, its cards,
+    /// and its links completely unchanged and retryable.
     pub async fn destroy_agent(
         &self,
         agent_id: &str,
         caller_user_id: &str,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        self.mark_subtree_deleting(agent_id, caller_user_id)?;
+        let is_remote = self
+            .owned
+            .agent_store
+            .get_agent(agent_id)
+            .ok()
+            .is_some_and(|agent| agent.remote_execution().is_some());
+        if !is_remote {
+            self.mark_subtree_deleting(agent_id, caller_user_id)?;
+        }
         self.destroy_subtree(agent_id, caller_user_id).await
     }
 
@@ -1024,8 +1034,9 @@ impl KernelRuntimeState {
         self.retract_stale_task_owner_interactions(destroyed.session_id())
             .await;
         // MP-08 / MP-09 / MP-10 / MP-11 A12-S02: a removed delegate is a
-        // terminal source now; wake its waiting parent through the shared
-        // reconciliation path rather than the next 30-second periodic sweep.
+        // terminal source now; settle peer follows and wake waiting agents immediately
+        // rather than waiting for the next 30-second periodic sweep.
+        self.notify_lost_peer_follows();
         self.schedule_agent_lifecycle_sweep();
         Ok(destroyed)
     }
@@ -1329,8 +1340,6 @@ impl KernelRuntimeState {
         let session_id = session_id.to_string();
         let owned = &self.owned;
         let session_before_delete = owned.session_store.get_session(&session_id)?;
-        let room_was_active =
-            session_before_delete.status() != crate::session::SessionStatus::Ended;
         let mut agent_id_set: BTreeSet<String> = session_before_delete
             .agents()
             .iter()
@@ -1339,8 +1348,6 @@ impl KernelRuntimeState {
         for agent in owned.agent_store.get_session_agents(&session_id) {
             agent_id_set.insert(agent.id().to_string());
         }
-        let room_agent_id_set: std::collections::HashSet<String> =
-            agent_id_set.iter().cloned().collect();
         let agent_ids: Vec<String> = agent_id_set.into_iter().collect();
         let durable_session = owned.session_end_snapshot(&session_id)?;
         let durable_project_delete = owned.project_removed_by_session_delete(&session_id)?;
@@ -1354,16 +1361,12 @@ impl KernelRuntimeState {
             self.room_browser_controller_command(&session_id,
                 crate::transport::room_browser_controller::RoomBrowserControllerCommand::ClearSecretObservation { disposition: Default::default() }).await?;
         }
-        if !room_was_active {
-            // Deleting an already closed/archived Room leaves agents in other Rooms alive and
-            // clears only their dormant creator edge before `session.deleted` is recorded. Any
-            // failure aborts before `session.deleted` is written so it can be retried safely.
-            self.detach_cross_room_children_of_ended_room(
-                &session_id,
-                session_before_delete.agents(),
-            )
+        // Deleting any Room (active or closed/archived), Assistant, or Project ends only the
+        // agents that live in that Room. Agents in other Rooms keep running, stay visible in their
+        // own Room with unchanged rights, and belong to the person (`None`) from then on;
+        // cross-room/cross-kernel created_peers links are released without deleting remote peers.
+        self.detach_cross_room_children_of_deleted_room(&session_id, &agent_ids)
             .await?;
-        }
         if words_kept {
             owned
                 .durable_state_store
@@ -1379,35 +1382,6 @@ impl KernelRuntimeState {
             )
             .await?;
         }
-        // Only AFTER `session.deleted` is durably stored do we collect and mark cross-room
-        // agents taken by deleting an active Room, so a failed `session.deleted` write or a stop
-        // beforehand never marks or ends any agent in another Room.
-        let (cross_room_taken, cross_room_mark_sequence) = if room_was_active {
-            let taken =
-                self.cross_room_agents_taken_for_room_agents(&session_id, &room_agent_id_set);
-            let mark_seq = if !taken.is_empty() {
-                match self.mark_room_deletion_cross_room_agents(
-                    &session_id,
-                    &room_agent_id_set,
-                    &taken,
-                ) {
-                    Ok(seq) => seq,
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            session_id = %session_id,
-                            "could not write subtree deletion recovery mark after session.deleted"
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            (taken, mark_seq)
-        } else {
-            (Vec::new(), None)
-        };
         if let Some(project) = durable_project_delete.as_ref() {
             self.append_project_durable_event("project.deleted", project)?;
         }
@@ -1446,15 +1420,6 @@ impl KernelRuntimeState {
         for provider_run_id in terminated_run_ids {
             let _ = self.retire_provider_run_process(&provider_run_id).await;
         }
-        if room_was_active && !cross_room_taken.is_empty() {
-            self.destroy_cross_room_agents_for_deleted_room(
-                &session_id,
-                &room_agent_id_set,
-                cross_room_mark_sequence,
-                &cross_room_taken,
-            )
-            .await;
-        }
         // Row 2594: now that the session is gone from active stores and all its provider runs
         // have stopped, purge every remaining stored copy of its words (operational history,
         // FTS search index, archive outbox, handoff briefs, artifacts/blobs, legacy transcripts,
@@ -1467,8 +1432,9 @@ impl KernelRuntimeState {
                 .map(|_| ())
         };
         // Row 2594 / Row 3025: after scrubbing any pending outbox words, notify cross-kernel
-        // followers immediately that this Room's agents are gone (`source_lost`).
+        // followers and wake local agents waiting on deleted Room agents (`source_lost`).
         self.notify_lost_peer_follows();
+        self.schedule_agent_lifecycle_sweep();
         if self.detach_session_slices(&session).await.is_err() {
             tracing::warn!(
                 "MP-08/MP-10/MP-11: Room deleted; slice detachment cleanup remains incomplete"

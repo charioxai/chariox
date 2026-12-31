@@ -500,10 +500,6 @@ pub enum DurableWriteOperation {
         session_id: String,
         agent_ids: Vec<String>,
     },
-    RemoveAgentFromDeletingMark {
-        event_sequence: i64,
-        agent_id: String,
-    },
 }
 
 #[derive(Debug)]
@@ -2774,14 +2770,6 @@ fn commit_durable_write_batch(
                 owner_id,
                 session_id,
                 agent_ids,
-            ),
-            DurableWriteOperation::RemoveAgentFromDeletingMark {
-                event_sequence,
-                agent_id,
-            } => agent_subtree_deletion::write_remove_agent_from_deleting_mark(
-                &transaction,
-                *event_sequence,
-                agent_id,
             ),
         };
         match result {
