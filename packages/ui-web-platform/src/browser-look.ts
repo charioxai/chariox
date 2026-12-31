@@ -4,7 +4,7 @@
 // follows it when another tab rewrites it, and hands layout changes and Reset look to the person-doc client (Settings writes through it too), which loads after the
 // first render (person-doc-start.ts) and rewrites the copy whenever the merged person document changes. A failure here is a background one
 // (UI rule 1): the last look stays painted and the reason is logged.
-import { builtInLook, defaultLook, lookResetStorageName, lookStorageKey, lookStorageName, resetLookEvent, themes, type PersonLook, type PersonLookBackground } from "@chariox/terminal-os-model"
+import { builtInLook, defaultLook, lookOwnerStorageName, lookResetStorageName, lookStorageKey, lookStorageName, resetLookEvent, themes, type PersonLook, type PersonLookBackground } from "@chariox/terminal-os-model"
 import type { PersonDocValue, PersonDocWrite, PersonDocWriteContext, PersonLayoutChange, ResolvedPersonDoc } from "@chariox/terminal-domain"
 
 import type { LookHost } from "./look-host.js"
@@ -37,9 +37,34 @@ export const resetLookValues = (themeId: string) => (document: ResolvedPersonDoc
 type LookStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">
 
 /** `localStorage`: where the look copy and the Reset look note are kept; the page's own, which the boot script reads. */
-export function browserLook(window: Window, start: StartLookPersonDoc, localStorage: () => LookStorage = () => window.localStorage, confirmedLook?: PersonLook): LookHost {
+export function browserLook(
+  window: Window,
+  start: StartLookPersonDoc,
+  localStorage: () => LookStorage = () => window.localStorage,
+  confirmedLook?: PersonLook,
+  principal?: string,
+): LookHost {
   const stored = (name: string): string | null => { try { return localStorage().getItem(name) } catch { return null } }
-  const parseStored = (): PersonLook | undefined => { const text = stored(lookStorageName); return text === null ? undefined : lookStorageKey.parse(text) }
+  const removeStored = (name: string) => { try { localStorage().removeItem(name) } catch { /* ignore unavailable storage */ } }
+  const parseStored = (): PersonLook | undefined => {
+    const text = stored(lookStorageName)
+    if (text === null) return undefined
+    const parsed = lookStorageKey.parse(text)
+    if (parsed === undefined) {
+      removeStored(lookStorageName)
+      removeStored(lookOwnerStorageName)
+      return undefined
+    }
+    if (principal !== undefined) {
+      const owner = stored(lookOwnerStorageName)
+      if (owner !== principal) {
+        removeStored(lookStorageName)
+        removeStored(lookOwnerStorageName)
+        return undefined
+      }
+    }
+    return parsed
+  }
   const read = (): PersonLook => parseStored() ?? defaultLook()
   const initialStored = parseStored()
   const known = initialStored !== undefined || confirmedLook !== undefined
@@ -55,7 +80,12 @@ export function browserLook(window: Window, start: StartLookPersonDoc, localStor
       try { listener(look) } catch (error) { report("look listener failed", error) }
     }
   }
-  const keep = (text: string) => { try { localStorage().setItem(lookStorageName, text) } catch (error) { report("look cache save failed", error) } }
+  const keep = (text: string) => {
+    try {
+      localStorage().setItem(lookStorageName, text)
+      if (principal !== undefined) localStorage().setItem(lookOwnerStorageName, principal)
+    } catch (error) { report("look cache save failed", error) }
+  }
   // A look the kernel confirmed before this browser kept one is the person's: it is kept at once, and stands until the document holds
   // something about the look.
   let confirmed = initialStored === undefined && confirmedLook !== undefined
@@ -88,6 +118,10 @@ export function browserLook(window: Window, start: StartLookPersonDoc, localStor
   // Another tab (a pop-out included) rewrote or cleared the copy: the merged document changed there first.
   window.addEventListener("storage", event => {
     if (event.key === lookStorageName || event.key === null) {
+      if (principal !== undefined) {
+        const owner = stored(lookOwnerStorageName)
+        if (owner !== null && owner !== principal) return
+      }
       const next = read()
       baseLook = next
       tell(next)

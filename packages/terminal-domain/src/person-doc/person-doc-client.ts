@@ -82,6 +82,7 @@ export function startPersonDocClient(options: {
   const report = options.report ?? ((message, error) => { console.debug(`[chariox:person-doc] ${message}`, error ?? "") })
   let principal: string | null = null
   let shown: { readonly copy: PersonDocCopy; readonly document: ResolvedPersonDoc } | null = null
+  let initialRead: { readonly owner: string; readonly promise: Promise<PersonDocCopy | undefined> } | null = null
   let closed = false
   let initialSettled = false
   let resolveInitial!: () => void
@@ -111,11 +112,23 @@ export function startPersonDocClient(options: {
     data.put(options.resource, null, undefined, { ...document, deviceOnly: Object.keys(copy.deviceOnly) }, { revision: String(copy.sequence) })
     options.onResolved?.(document, !copy.entries.some(({ entry }) => entry.path.startsWith("appearance.") || entry.path.startsWith("themes.")))
   }
+  const readInitial = (owner: string): Promise<PersonDocCopy | undefined> => {
+    if (initialRead?.owner === owner) return initialRead.promise
+    const promise = persistence.read(owner).catch(error => {
+      report("the person document copy was not read", error)
+      return undefined
+    })
+    initialRead = { owner, promise }
+    return promise
+  }
   // No stored copy is an empty document, which the person has: the record Settings reads then says so (the default theme).
-  const reread = (owner: string) => persistence.read(owner).then(copy => {
-    show(copy ?? newPersonDocCopy(owner, options.replica()))
-    if (copy && copy.entries.length > 0) resolveInitial()
-  }, error => report("the person document copy was not read", error))
+  const reread = (owner: string) => {
+    const read = initialRead?.owner === owner ? persistence.read(owner) : readInitial(owner)
+    return read.then(copy => {
+      show(copy ?? newPersonDocCopy(owner, options.replica()))
+      if (copy && (copy.entries.length > 0 || Object.keys(copy.deviceOnly).length > 0)) resolveInitial()
+    }, error => report("the person document copy was not read", error))
+  }
   const update = (owner: string, change: (copy: PersonDocCopy) => PersonDocCopy) =>
     persistence.update(owner, stored => change(stored ?? newPersonDocCopy(owner, options.replica())))
 
@@ -136,21 +149,21 @@ export function startPersonDocClient(options: {
       outgoing: async (kernel: KernelId, firstContact = false) => {
         const owner = data.principal()
         if (owner === null) return null
-        // On a brand-new browser with no remembered person_doc, first contact sends no entries anyway;
-        // send SyncPersonDoc(0, []) immediately instead of blocking on IndexedDB database creation.
-        if (firstContact && shown === null && data.view(options.resource, null, undefined).state !== "data") {
-          return { after: 0, upTo: 0, entries: [] }
-        }
-        const copy = await persistence.read(owner) ?? newPersonDocCopy(owner, options.replica())
+        // Always read this browser's stored copy before first contact so persisted deviceOnly overrides
+        // and unsent local edits are never skipped or clobbered when a local kernel answers first.
+        const stored = firstContact ? await readInitial(owner) : await persistence.read(owner)
+        const copy = stored ?? newPersonDocCopy(owner, options.replica())
         return personDocOutgoing(copy, kernel)
       },
       synced: async (kernel, upTo, synced) => {
         const owner = data.principal()
         if (owner === null) return null
-        // Paint and resolve initialSync immediately on first contact before awaiting the IndexedDB write
-        // so first-load desk reveal is not stalled behind IndexedDB upgrade/commit latency. A browser that holds nothing may
-        // have shown its empty copy already (reread): that one is no look of the person's, so the kernel's answer still comes first.
-        if (!initialSettled && upTo === 0 && (shown === null || shown.copy.entries.length === 0)) {
+        // Paint and resolve initialSync immediately before awaiting the IndexedDB write ONLY when this browser's
+        // stored copy has been read and confirmed empty (no deviceOnly overrides and no unsent local edits).
+        const localBefore = await readInitial(owner)
+        const localEmpty = localBefore === undefined
+          && (shown === null || (shown.copy.entries.length === 0 && Object.keys(shown.copy.deviceOnly).length === 0))
+        if (!initialSettled && upTo === 0 && localEmpty) {
           const quick = personDocSynced(newPersonDocCopy(owner, options.replica()), kernel, 0, synced, now()).copy
           show(quick)
           resolveInitial()
@@ -194,6 +207,7 @@ export function startPersonDocClient(options: {
     if (next === principal) return
     principal = next
     shown = null
+    initialRead = null
     assets.close()
     options.assets.deleteExcept(next).catch(error => report("another person's files were not deleted from this browser", error))
     if (next === null) return

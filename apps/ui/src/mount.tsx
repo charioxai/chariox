@@ -5,7 +5,7 @@ import { DEFAULT_CONTROL_PLANE_URL } from "@chariox/kernel-client/default-contro
 import { browserRelayKeyStore } from "@chariox/kernel-transport/browser-relay-identity"
 import { createDataStore, personDocResource, RelayAccessEndedError, startNavigator, whenKernelReady, type ClientStorage } from "@chariox/terminal-domain"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
-import { closeOtherMachineWindows, loadShellState, lookKit, saveShellState, type PersonLook, type ShellState } from "@chariox/terminal-os-model"
+import { closeOtherMachineWindows, loadShellState, lookKit, lookOwnerStorageName, lookResetStorageName, lookStorageName, saveShellState, type PersonLook, type ShellState } from "@chariox/terminal-os-model"
 import { startTerminalOs } from "@chariox/ui-shell"
 import { promptCaptureHost } from "@chariox/ui-shell/platform/prompt-capture"
 import { promptNotesHost } from "@chariox/ui-shell/platform/prompt-notes"
@@ -56,17 +56,31 @@ function takeBringAlong(view: Window): boolean {
   } catch { return false } // Without storage the page still offers it, and only does not open it by itself.
 }
 
+/** Clears the browser's cached first-paint look on sign-in or sign-out so another person never sees the previous owner's colours or wallpaper. */
+function clearStoredLook(view: Window) {
+  try {
+    view.localStorage.removeItem(lookStorageName)
+    view.localStorage.removeItem(lookOwnerStorageName)
+    view.localStorage.removeItem(lookResetStorageName)
+  } catch { /* ignore unavailable storage */ }
+}
+
 /** The account of the device this page belongs to. A change opens every page of the device anew. */
 function deviceAccount(view: Window, storage: ClientStorage, principal: string, kernelId: KernelId, cloudOrigin: string, navigator: Navigator) {
   const pages = new BroadcastChannel("chariox-local-account")
   const openAnew = (change: (state: ShellState) => ShellState) => {
+    clearStoredLook(view)
     saveShellState(storage, principal, change(loadShellState(storage, principal).state))
     // An agent that signed in or out hears so before this page goes, as with its own reload of the page.
     view.setTimeout(() => view.location.reload(), 50)
   }
   // Each page keeps its own windows, so each closes those of the machines it no longer reaches.
   const signedOut = () => openAnew(state => closeOtherMachineWindows(state, kernelId))
-  pages.onmessage = (event: MessageEvent<"signed-in" | "signed-out">) => event.data === "signed-out" ? signedOut() : view.location.reload()
+  pages.onmessage = (event: MessageEvent<"signed-in" | "signed-out">) => {
+    clearStoredLook(view)
+    if (event.data === "signed-out") signedOut()
+    else view.location.reload()
+  }
   return localUiAccount({
     cloudOrigin,
     request: request => navigator.requestKernel(kernelId, request),
@@ -122,7 +136,7 @@ export async function mount(document: Document, local: Awaited<ReturnType<typeof
     const { startPersonDoc, navigatorPersonDocKernels } = await import("@chariox/ui-web-platform/person-doc-start")
     return startPersonDoc({ kernels: navigatorPersonDocKernels(navigator), data, resource: personDocResource, lookKit, show, preview,
       store: globalThis.indexedDB ? { database: personDocDatabase() } : null })
-  }, undefined, confirmedLook?.())
+  }, undefined, confirmedLook?.(), principal)
   const accountUrl = new URL("/terminal", local?.accountOrigin ?? DEFAULT_CONTROL_PLANE_URL)
   // Only a page of the device's own kernel that names its Cloud signs that device in; any other page links to Cloud.
   const account = local?.accountOrigin ? deviceAccount(view, storage, principal, local.localKernelId, local.accountOrigin, navigator) : null

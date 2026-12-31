@@ -22,6 +22,7 @@ import {
   builtInLook,
   initialShellState,
   lookKit,
+  lookOwnerStorageName,
   lookStorageKey,
   lookStorageName,
   openOrRevealRoomWindow,
@@ -1292,4 +1293,161 @@ test("Row 3061 (D24): preloaded wallpaper sets --landscape before reveal, but ho
   await until(() => canvasCalls >= 1 && cacheOpenCalls >= 1, "post-paint frost and cache warm run once after reveal")
   assert.equal(canvasCalls, 1, "frost blur canvas ran once after reveal")
   assert.equal(cacheOpenCalls, 1, "offline cache warm ran once after reveal")
+})
+
+for (const hiddenAtReveal of [true, false] as const) {
+  test(`Row 3061 (D25, hiddenAtReveal=${hiddenAtReveal}): window opened in background or without rAF still runs frost blur and offline cache warm`, async t => {
+    setupAppContainer(t)
+    const harness = installLandscapeHarness(t, { compact: false })
+    const view = document.defaultView!
+    const originalCreateElement = document.createElement.bind(document)
+    const originalGetComputedStyle = view.getComputedStyle.bind(view)
+    const originalHidden = Object.getOwnPropertyDescriptor(document, "hidden")
+    let canvasCalls = 0
+    let cacheOpenCalls = 0
+
+    // Simulate a background tab where requestAnimationFrame never fires.
+    const neverRaf = (() => 1) as unknown as typeof requestAnimationFrame
+    const noopCancel = () => {}
+    view.requestAnimationFrame = neverRaf
+    view.cancelAnimationFrame = noopCancel
+    globalThis.requestAnimationFrame = neverRaf
+    globalThis.cancelAnimationFrame = noopCancel
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hiddenAtReveal })
+
+    Object.defineProperty(view, "caches", {
+      configurable: true,
+      writable: true,
+      value: {
+        open: async () => {
+          cacheOpenCalls += 1
+          return { match: async () => ({ ok: true }), put: async () => {} }
+        },
+      },
+    })
+    const origCreate = document.createElement
+    document.createElement = ((tag: string, options?: ElementCreationOptions) => {
+      const el = originalCreateElement(tag, options)
+      if (tag.toLowerCase() === "canvas") {
+        canvasCalls += 1
+        Object.defineProperty(el, "getContext", {
+          configurable: true,
+          value: () => ({ filter: "none", drawImage() {} }),
+        })
+        Object.defineProperty(el, "toBlob", {
+          configurable: true,
+          value: (cb: (blob: Blob | null) => void) => cb(new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" })),
+        })
+      }
+      return el
+    }) as typeof document.createElement
+    view.getComputedStyle = ((el: Element, pseudo?: string | null) => {
+      const base = originalGetComputedStyle(el, pseudo)
+      if ((el as HTMLElement).classList?.contains("terminal-os")) {
+        return new Proxy(base, {
+          get(target, prop, receiver) {
+            if (prop === "getPropertyValue") {
+              return (name: string) => name === "--frost" ? "blur(12px)" : target.getPropertyValue(name)
+            }
+            return Reflect.get(target, prop, receiver)
+          },
+        })
+      }
+      return base
+    }) as typeof view.getComputedStyle
+    t.after(() => {
+      document.createElement = origCreate
+      view.getComputedStyle = originalGetComputedStyle
+      if (originalHidden) Object.defineProperty(document, "hidden", originalHidden)
+      else delete (document as unknown as Record<string, unknown>).hidden
+    })
+
+    preloadLandscape(view, "catppuccin-mocha", false)
+    await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop/.test(d.src)), "preloaded desktop decode started")
+    await act(async () => { harness.resolveAllDecodes() })
+    await flush(15)
+
+    const storage = memoryStorage()
+    const data = createDataStore({ principal: `person-d25-${hiddenAtReveal}`, persistence: null })
+    const nav = makeNav(`k-d25-${hiddenAtReveal}` as KernelId, data)
+    const look: TerminalOsOptions["look"] = {
+      current: () => builtInLook("catppuccin-mocha"),
+      subscribe: () => () => {},
+      changeLayout: () => {},
+      reset: () => {},
+      document: () => new Promise(() => {}),
+      known: true,
+      settled: () => Promise.resolve(),
+    }
+    const dispose = startTerminalOs(document, {
+      identity: { principal: async () => `person-d25-${hiddenAtReveal}`, lastPrincipal: () => `person-d25-${hiddenAtReveal}`, userId: () => `person-d25-${hiddenAtReveal}` },
+      storage: storage as unknown as ClientStorage,
+      navigator: nav.navigator,
+      data,
+      look,
+      ...outOfReach,
+    })
+    t.after(async () => { await act(async () => dispose()); await nav.navigator.close() })
+
+    await until(() => document.documentElement.dataset.terminalBoot === "ready", "shell revealed")
+    await until(() => canvasCalls >= 1 && cacheOpenCalls >= 1, "frost blur and cache warm ran in background without rAF")
+    assert.equal(canvasCalls, 1, "frost blur ran once without rAF")
+    assert.equal(cacheOpenCalls, 1, "offline cache warm ran once without rAF")
+  })
+}
+
+test("Row 3061 (D26): stored look is scoped to its owner principal (never leaks another person's look or picture) and damaged stored values count as absent", async () => {
+  const view = document.defaultView!
+  const makeMemLs = (initial: Record<string, string>) => {
+    const map = new Map(Object.entries(initial))
+    return {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v) },
+      removeItem: (k: string) => { map.delete(k) },
+    }
+  }
+  const neverStart = () => new Promise<never>(() => {})
+  const personALook: PersonLook = {
+    ...builtInLook("catppuccin-mocha"),
+    background: { sha256: "a".repeat(64), size: 1234, type: "image/webp" },
+  }
+
+  // 1. Person B opening after Person A must NOT see Person A's dark look or custom background picture.
+  const lsCross = makeMemLs({
+    [lookStorageName]: lookStorageKey.serialize(personALook),
+    [lookOwnerStorageName]: "person-a",
+  })
+  const lookB = browserLook(view, neverStart, () => lsCross, undefined, "person-b")
+  assert.equal(lookB.known, false, "Person A's stored look does not count as known for Person B")
+  assert.equal(lookB.current().theme, "original", "Person B starts on plain default instead of Person A's theme")
+  assert.equal(lookB.current().background, undefined, "Person B never receives Person A's background picture")
+  assert.equal(lsCross.getItem(lookStorageName), null, "Person A's stale look was cleared from storage")
+  assert.equal(lsCross.getItem(lookOwnerStorageName), null, "Person A's stale owner mark was cleared from storage")
+
+  // 2. Un-owned stored look (missing owner key) also counts as absent when principal is known.
+  const lsUnowned = makeMemLs({ [lookStorageName]: lookStorageKey.serialize(personALook) })
+  const lookUnowned = browserLook(view, neverStart, () => lsUnowned, undefined, "person-b")
+  assert.equal(lookUnowned.known, false, "un-owned stored look does not count as known")
+  assert.equal(lookUnowned.current().theme, "original")
+  assert.equal(lookUnowned.current().background, undefined)
+  assert.equal(lsUnowned.getItem(lookStorageName), null)
+
+  // 3. Damaged stored JSON counts as absent and is cleared.
+  for (const broken of ["{not-json", JSON.stringify({ theme: "not-a-theme" })]) {
+    const lsBroken = makeMemLs({ [lookStorageName]: broken, [lookOwnerStorageName]: "person-b" })
+    const lookBroken = browserLook(view, neverStart, () => lsBroken, undefined, "person-b")
+    assert.equal(lookBroken.known, false, "damaged stored look counts as absent")
+    assert.equal(lookBroken.current().theme, "original")
+    assert.equal(lsBroken.getItem(lookStorageName), null)
+  }
+
+  // 4. Same person returning keeps their stored look and picture immediately.
+  const lsSame = makeMemLs({
+    [lookStorageName]: lookStorageKey.serialize(personALook),
+    [lookOwnerStorageName]: "person-a",
+  })
+  const lookA = browserLook(view, neverStart, () => lsSame, undefined, "person-a")
+  assert.equal(lookA.known, true, "same person returning gets stored look immediately")
+  assert.equal(lookA.current().theme, "catppuccin-mocha")
+  assert.deepEqual(lookA.current().background, personALook.background)
 })

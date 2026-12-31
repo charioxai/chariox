@@ -143,6 +143,7 @@ export function createLandscape(
   let pendingCachePath: string | undefined
   let postPaintRaf: number | undefined
   let postPaintTimer: number | undefined
+  let postPaintFallback: number | undefined
 
   function clearFrost() {
     frostOf = ""
@@ -188,9 +189,16 @@ export function createLandscape(
     view!.clearTimeout(resized)
     resized = view!.setTimeout(() => void frost(), 200)
   }
-  function flushPostPaint() {
+  function cancelPostPaintTimers() {
+    if (postPaintRaf !== undefined) view!.cancelAnimationFrame?.(postPaintRaf)
+    if (postPaintTimer !== undefined) view!.clearTimeout(postPaintTimer)
+    if (postPaintFallback !== undefined) view!.clearTimeout(postPaintFallback)
     postPaintRaf = undefined
     postPaintTimer = undefined
+    postPaintFallback = undefined
+  }
+  function flushPostPaint() {
+    cancelPostPaintTimers()
     if (disposed || postPaintReady) return
     postPaintReady = true
     const cachePath = pendingCachePath
@@ -201,11 +209,16 @@ export function createLandscape(
     if (runFrost && picture) void frost()
   }
   function onRevealed() {
-    if (disposed || postPaintReady || postPaintRaf !== undefined || postPaintTimer !== undefined) return
-    if (typeof view!.requestAnimationFrame === "function") {
+    if (disposed || postPaintReady || postPaintRaf !== undefined || postPaintTimer !== undefined || postPaintFallback !== undefined) return
+    // A window opened in the background receives no animation frames; flush immediately via timer so the frosted
+    // wallpaper is already ready before the person switches to it. When visible, wait one paint frame with a
+    // bounded fallback timer in case the tab becomes hidden before the frame arrives.
+    if (!host.ownerDocument.hidden && typeof view!.requestAnimationFrame === "function") {
+      postPaintFallback = view!.setTimeout(flushPostPaint, 150)
       postPaintRaf = view!.requestAnimationFrame(() => {
         postPaintRaf = undefined
         if (disposed || postPaintReady) return
+        if (postPaintFallback !== undefined) { view!.clearTimeout(postPaintFallback); postPaintFallback = undefined }
         postPaintTimer = view!.setTimeout(flushPostPaint, 0)
       })
     } else {
@@ -381,10 +394,7 @@ export function createLandscape(
       mediaEpoch += 1
       mediaAbort.abort()
       mediaPending?.abort()
-      if (postPaintRaf !== undefined) view.cancelAnimationFrame?.(postPaintRaf)
-      if (postPaintTimer !== undefined) view.clearTimeout(postPaintTimer)
-      postPaintRaf = undefined
-      postPaintTimer = undefined
+      cancelPostPaintTimers()
       observer.disconnect()
       view.removeEventListener("resize", resize)
       view.clearTimeout(resized)

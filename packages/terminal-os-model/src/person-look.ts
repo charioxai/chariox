@@ -41,8 +41,9 @@ export interface PersonLook {
   readonly background?: PersonLookBackground
 }
 
-/** Where the copy is kept, and the key the boot script writes when Reset look is pressed before the shell could take it. */
+/** Where the copy is kept, its owner principal, and the key the boot script writes when Reset look is pressed before the shell could take it. */
 export const lookStorageName = "chariox.os.v1.look"
+export const lookOwnerStorageName = "chariox.os.v1.look-owner"
 export const lookResetStorageName = "chariox.os.v1.look-reset"
 
 /** The built-in theme Reset look and a person without a choice fall back to, for the device's light or dark mode: the first of that base. */
