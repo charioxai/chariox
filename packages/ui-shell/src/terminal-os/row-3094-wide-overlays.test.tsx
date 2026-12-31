@@ -157,3 +157,51 @@ test("row 3094: background prefetch loads secondary chunks in waves of 8 on both
     }
   }
 })
+
+test("row 3094: first priority group starts immediately even when a foreground chunk never finishes, while later groups still wait", async () => {
+  let releaseForeground: ((value: { readonly ok: true }) => void) | null = null
+  const stuckChunk = deferredChunk(`row-3094-stuck-fg-${Date.now()}`, () => new Promise<{ readonly ok: true }>(resolve => { releaseForeground = resolve }))
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  function StuckProbe() {
+    const state = useDeferredChunk(stuckChunk)
+    return <span>{state === "loading" || state === "failed" ? state : "ready"}</span>
+  }
+  await act(async () => { root.render(<StuckProbe />) })
+
+  const asked: string[] = []
+  const prevInnerWidth = (globalThis as { innerWidth?: number }).innerWidth
+  const prevMatchMedia = (globalThis as { matchMedia?: unknown }).matchMedia
+  Object.defineProperty(globalThis, "innerWidth", { value: 390, configurable: true, writable: true })
+  Object.defineProperty(globalThis, "matchMedia", { value: () => ({ matches: false }), configurable: true, writable: true })
+  let loaded: Promise<unknown> | undefined
+  const hooks = registerHooks({ resolve: (specifier, context, next) => { asked.push(specifier); return next(specifier, context) } })
+  try {
+    const fresh = await import(`./lazy-surfaces.js?row3094-first-group-${Date.now()}`) as typeof import("./lazy-surfaces.js")
+    asked.length = 0
+    fresh.prefetchLazySurfaces(run => { loaded = run() })
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    for (const code of [
+      "./programs/phone/incoming-call-surface.js",
+      "./lock-screen.js",
+      "./prompt-voice-conversation.js",
+      "./prompt-sound.js",
+      "./device-talk-notice.js",
+    ]) {
+      assert.ok(asked.includes(code), `first priority group must start ${code} even while a foreground chunk hangs`)
+    }
+    assert.equal(asked.includes("./interaction-cards.js"), false, "secondary wave must still wait for the pending foreground chunk")
+  } finally {
+    hooks.deregister()
+    await act(async () => {
+      releaseForeground?.({ ok: true })
+      await loaded
+      root.unmount()
+    })
+    host.remove()
+    Object.defineProperty(globalThis, "innerWidth", { value: prevInnerWidth, configurable: true, writable: true })
+    Object.defineProperty(globalThis, "matchMedia", { value: prevMatchMedia, configurable: true, writable: true })
+  }
+})

@@ -247,7 +247,6 @@ export function prefetchLazySurfaces(schedule: (run: () => Promise<unknown>) => 
   else setTimeout(() => void run(), 0)
 }): void {
   schedule(async () => {
-    await waitForForegroundChunks()
     const out: unknown[] = [...await Promise.all(priorityPrefetchLoaders.map(f => f().catch(() => null)))]
     const wide = typeof globalThis.matchMedia === "function" ? globalThis.matchMedia("(min-width: 701px)").matches : (globalThis.innerWidth ?? 0) > 700
     if (wide) {
