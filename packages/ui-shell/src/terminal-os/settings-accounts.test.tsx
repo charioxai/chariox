@@ -343,10 +343,22 @@ test("row 3288: optional AddDialog name, push-only Use on another machine menu, 
 
   // 1. No bottom "Copy login from another machine" section.
   assert.doesNotMatch(host.textContent!, /Copy login from another machine/)
-  // 2. Identical email omitted from subtitle, pending rename peer shown.
-  const rowText = host.querySelector('[data-settings-account="claude-alice"]')?.textContent ?? ""
+  // 2. Identical email omitted from subtitle, pending rename peer shown quietly (no alert role) and clears automatically when resolved/removed.
+  const rowEl = host.querySelector('[data-settings-account="claude-alice"]')!
+  const rowText = rowEl.textContent ?? ""
   assert.equal((rowText.match(/alice@one\.example/g) ?? []).length, 1, "email identical to label must not repeat in subtitle")
-  assert.match(rowText, /Studio Mac/, "pending rename peer must be visible on the row")
+  const pendingNote = rowEl.querySelector("[data-account-pending-renames]")!
+  assert.ok(pendingNote, "pending rename peer must be visible on the row")
+  assert.equal(pendingNote.getAttribute("role"), null, "pending rename note must stay quiet without alert role")
+  assert.match(pendingNote.textContent ?? "", /Studio Mac/)
+
+  // Simulate peer returning or being removed -> pending_rename_peers clears automatically with no user action.
+  const accountsModel = registry.forKernel(kernel.id, (await import("@chariox/terminal-domain/dist/provider-accounts/model.js")).ProviderAccountsModel)
+  await act(async () => { accountsModel.show([{ ...profiles[0], pending_rename_peers: [] } as never]) })
+  await settle()
+  assert.equal(host.querySelector('[data-settings-account="claude-alice"] [data-account-pending-renames]'), null, "pending note disappears by itself once machine returns or is removed")
+  await act(async () => { accountsModel.show(profiles as never) })
+  await settle()
 
   // 3. AddDialog allows blank Name.
   await act(async () => { host.querySelector<HTMLElement>('[data-account-provider="claude"] [data-action="add-account"]')!.click() })
