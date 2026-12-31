@@ -480,12 +480,47 @@ fn format_repair_failure(exit_code: Option<i32>, stdout: &str, stderr: &str) -> 
     }
 }
 
+fn format_pkexec_failure(code: i32, stdout: &str, stderr: &str) -> String {
+    if code == 126 {
+        return "Slices repair was cancelled.".into();
+    }
+    if code == 127 {
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("dismissed") || lower.contains("cancel") {
+            return "Slices repair was cancelled.".into();
+        }
+        return "Slices repair could not be started.".into();
+    }
+    format_repair_failure(Some(code), stdout, stderr)
+}
+
 impl KernelRuntimeState {
     fn repair_error(message: impl Into<String>) -> DaemonError {
         DaemonError::LocalTransport {
             operation: "slice.repair",
             message: message.into(),
         }
+    }
+
+    fn slice_access_denied() -> DaemonError {
+        DaemonError::LocalTransport {
+            operation: "slice.authorize",
+            message: "Only the owner of this machine or their own agents can access slices."
+                .to_string(),
+        }
+    }
+
+    fn authorize_agent_slice_repair(
+        &self,
+        context: &super::vault_use::VaultAgentContext,
+    ) -> Result<(), DaemonError> {
+        if context.home.is_some()
+            || !self.acts_for_kernel_owner(&context.owner_user_id)
+            || !self.is_live_owner_agent_for_slices(&context.agent_id)
+        {
+            return Err(Self::slice_access_denied());
+        }
+        Ok(())
     }
 
     /// Owner request (`LocalDaemonRequest::RepairMachineSlices`, local protocol 1147).
@@ -513,7 +548,22 @@ impl KernelRuntimeState {
         token: &str,
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
+        let runs = self
+            .owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(token);
+        let [run] = runs.as_slice() else {
+            return Err(Self::slice_access_denied());
+        };
+        let home = self.remote_credential_context_for_provider_run(run).await;
+        let Some(agent_id) = run.agent_instance_id() else {
+            return Err(Self::slice_access_denied());
+        };
+        if home.is_some() || !self.is_live_owner_agent_for_slices(agent_id) {
+            return Err(Self::slice_access_denied());
+        }
         let context = self.vault_leased_context(token).await?;
+        self.authorize_agent_slice_repair(&context)?;
         self.recheck_privileged_command_context(&context)?;
         let args: AgentRepairArgs = serde_json::from_value(arguments)
             .map_err(|e| error(format!("invalid slices repair arguments: {e}")))?;
@@ -700,10 +750,8 @@ impl KernelRuntimeState {
                         status: "repaired".into(),
                         detail: "Slices are ready on this machine.".into(),
                     })
-                } else if code == 126 || code == 127 {
-                    Err("Slices repair was cancelled.".into())
                 } else {
-                    Err(format_repair_failure(Some(code), &stdout, &stderr))
+                    Err(format_pkexec_failure(code, &stdout, &stderr))
                 }
             }
             SliceRepairElevation::MacosOsascript { osascript } => {
@@ -745,6 +793,8 @@ impl KernelRuntimeState {
         explicit_credential_id: Option<String>,
         timeout: Duration,
     ) -> Result<SliceRepairOutcome, String> {
+        self.authorize_agent_slice_repair(&context)
+            .map_err(|e| e.to_string())?;
         let kernel_exe = std::env::current_exe()
             .map_err(|_| "Could not resolve the running Chariox kernel.".to_string())?;
         let verified =
@@ -752,7 +802,7 @@ impl KernelRuntimeState {
                 .await
                 .map_err(|_| "Slices repair verification failed.".to_string())??;
 
-        let resolved_vault_id = if context.home.is_some() || explicit_credential_id.is_some() {
+        let resolved_vault_id = if explicit_credential_id.is_some() {
             explicit_credential_id
         } else {
             let matching = tokio::task::spawn_blocking({
@@ -774,8 +824,7 @@ impl KernelRuntimeState {
         };
 
         if let Some(credential_id) = resolved_vault_id {
-            // Reuses `chariox.privileged.run`, which enforces Vault unlock (never falling through)
-            // and supports leased agents reading their home kernel's Vault per Rule 8.
+            // Reuses `chariox.privileged.run`, which enforces Vault unlock (never falling through).
             let argv = root_verify_wrapper_argv(
                 &verified.sha256,
                 &verified.path,
@@ -864,13 +913,6 @@ impl KernelRuntimeState {
                     Err(format_repair_failure(Some(code), &stdout, &stderr))
                 };
             }
-        }
-
-        if let Some(home) = context.home {
-            return Err(format!(
-                "Pass credential_id for a Machine login entry for {own} in {}'s Vault to repair Slices on {own}.",
-                home.home_kernel_id
-            ));
         }
 
         Err(format!(
@@ -1117,6 +1159,38 @@ mod tests {
         assert!(
             !evil_marker.exists(),
             "replaced path on disk must never run"
+        );
+    }
+
+    #[test]
+    fn pkexec_exit_126_and_127_distinguish_cancelled_from_could_not_be_started() {
+        assert_eq!(
+            format_pkexec_failure(126, "", ""),
+            "Slices repair was cancelled."
+        );
+        assert_eq!(
+            format_pkexec_failure(
+                127,
+                "",
+                "Error executing command as another user: Request dismissed"
+            ),
+            "Slices repair was cancelled."
+        );
+        assert_eq!(
+            format_pkexec_failure(
+                127,
+                "",
+                "Error executing command as another user: No authentication agent found."
+            ),
+            "Slices repair could not be started."
+        );
+        assert_eq!(
+            format_pkexec_failure(127, "", ""),
+            "Slices repair could not be started."
+        );
+        assert_eq!(
+            format_pkexec_failure(1, "", "docker daemon missing"),
+            "docker daemon missing"
         );
     }
 }

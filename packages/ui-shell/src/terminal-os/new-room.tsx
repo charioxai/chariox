@@ -255,6 +255,16 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
     if (unfinished) { setPendingCreate(() => startAfterUnfinished); setLeavingMachine(unfinished); return }
     startAfterUnfinished()
   }
+  const repairChoiceSnapshot = JSON.stringify({
+    kernel,
+    pendingMachine: pendingMachine?.label ?? null,
+    alias: currentAlias,
+    agentName: currentAgentName,
+    folder: directoryPath.trim(),
+    picks,
+  })
+  const latestCreateRef = useRef({ create, snapshot: repairChoiceSnapshot })
+  latestCreateRef.current = { create, snapshot: repairChoiceSnapshot }
   // A Room that follows a Cloud machine launch opens by itself as soon as the new machine can create it.
   const autoCreated = useRef(false)
   useEffect(() => { if (autoCreate && !waiting && !autoCreated.current) { autoCreated.current = true; create() } })
@@ -432,12 +442,14 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
               disabled={sliceRepairing}
               onClick={() => {
                 if (sliceRepairing || !kernel) return
+                const targetKernel = kernel
+                const choicesAtPress = latestCreateRef.current.snapshot
                 setSliceRepairing(true)
                 setSliceRepairError(null)
                 void (async () => {
                   let succeeded = false
                   try {
-                    const reply = await navigator.requestKernel(kernel as KernelId, repairMachineSlicesRequest())
+                    const reply = await navigator.requestKernel(targetKernel as KernelId, repairMachineSlicesRequest())
                     const rec = typeof reply === "object" && reply !== null ? reply as Record<string, unknown> : null
                     const err = rec && typeof rec.Error === "object" && rec.Error !== null ? rec.Error as Record<string, unknown> : null
                     if (typeof err?.message === "string" && err.message.trim()) {
@@ -457,7 +469,9 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
                   }
                   if (succeeded && mountedRef.current) {
                     setSliceRepairCleared(true)
-                    create()
+                    if (latestCreateRef.current.snapshot === choicesAtPress) {
+                      latestCreateRef.current.create()
+                    }
                   }
                 })()
               }}

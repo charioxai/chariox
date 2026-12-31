@@ -251,6 +251,8 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     setSelectedId(null)
     setInspection(null)
     setPendingById({})
+    setRepairing(false)
+    setRepairError(null)
     setStarts({})
     setLoadError(null)
     setLoaded(view.state === "data")
