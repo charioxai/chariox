@@ -359,3 +359,25 @@ test("row 1447: wheel steps through months, pressing 't' or the month heading ju
   assert.equal(created.length, 1)
   assert.deepEqual([created[0]!.getFullYear(), created[0]!.getMonth(), created[0]!.getDate()], [2028, 1, 14])
 })
+
+test("row 1447: popover agenda times follow the same 12h/24h locale as the bar and place titles in a left-aligned column behind time", async () => {
+  const renderAgenda = async (locale: string) => {
+    cleanup()
+    render(<div className="terminal-os"><div className="shell">
+      <button>Clock</button>
+      <CalendarPopover now={now} locale={locale} loadEvents={async () => [entry("Design review", 29, 16)]} onDismiss={() => {}} openCalendar={() => {}} />
+    </div></div>)
+    await screen.findByText("Design review")
+    return screen.getByRole("dialog")
+  }
+
+  const esPanel = await renderAgenda("es-ES")
+  const esRow = esPanel.querySelector<HTMLElement>(".calendar-agenda-row")!
+  assert.equal(esRow.querySelector(".calendar-agenda-time")?.textContent, "16:00")
+  assert.equal(esRow.querySelector(".calendar-agenda-title")?.textContent, "Design review")
+
+  const usPanel = await renderAgenda("en-US")
+  const usRow = usPanel.querySelector<HTMLElement>(".calendar-agenda-row")!
+  assert.match(usRow.querySelector(".calendar-agenda-time")?.textContent ?? "", /4:00\s*PM/i)
+  assert.equal(usRow.querySelector(".calendar-agenda-title")?.textContent, "Design review")
+})

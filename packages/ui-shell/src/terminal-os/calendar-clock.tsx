@@ -32,11 +32,13 @@ export function calendarDateNavigation(date: Date, options?: { readonly create?:
 
 const barDateFormatCache = new Map<string, Intl.DateTimeFormat>()
 const barTimeFormatCache = new Map<string, Intl.DateTimeFormat>()
+const compactDateFormatCache = new Map<string, Intl.DateTimeFormat>()
 
-function barFormatters(locale?: string) {
+function clockFormatters(locale?: string) {
   const key = locale ?? ""
   let dateFmt = barDateFormatCache.get(key)
   let timeFmt = barTimeFormatCache.get(key)
+  let compactDateFmt = compactDateFormatCache.get(key)
   if (!dateFmt) {
     dateFmt = new Intl.DateTimeFormat(locale, { weekday: "short", day: "numeric", month: "short" })
     barDateFormatCache.set(key, dateFmt)
@@ -45,18 +47,25 @@ function barFormatters(locale?: string) {
     timeFmt = new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" })
     barTimeFormatCache.set(key, timeFmt)
   }
-  return { dateFmt, timeFmt }
+  if (!compactDateFmt) {
+    compactDateFmt = new Intl.DateTimeFormat(locale, { day: "2-digit", month: "2-digit" })
+    compactDateFormatCache.set(key, compactDateFmt)
+  }
+  return { dateFmt, timeFmt, compactDateFmt }
 }
 
 /** Formats the desktop System bar clock in one line using the person's system locale (weekday, day, month, time; 12h or 24h). */
 export function formatSystemBarClock(now: Date, locale?: string): { readonly date: string; readonly time: string; readonly isoTime: string } {
-  const { dateFmt, timeFmt } = barFormatters(locale)
+  const { dateFmt, timeFmt } = clockFormatters(locale)
   const isoTime = [now.getHours(), now.getMinutes()].map(pad2).join(":")
   return { date: dateFmt.format(now), time: timeFmt.format(now), isoTime }
 }
 
-function compactDate(now: Date) {
-  return [now.getDate(), now.getMonth() + 1].map(pad2).join("/")
+/** Formats the compact phone status bar clock in the same system locale (12h/24h time and locale day/month order). */
+export function formatCompactClock(now: Date, locale?: string): { readonly date: string; readonly time: string; readonly isoTime: string } {
+  const { timeFmt, compactDateFmt } = clockFormatters(locale)
+  const isoTime = [now.getHours(), now.getMinutes()].map(pad2).join(":")
+  return { date: compactDateFmt.format(now), time: timeFmt.format(now), isoTime }
 }
 
 const StatusTime = memo(function StatusTime({ date, time, isoTime }: { date: string; time: string; isoTime: string }) {
@@ -87,13 +96,7 @@ export const Clock = memo(function Clock({ calendar, compact = false, locale }: 
 }) {
   const nowMs = useMinuteNow(true)
   const now = useMemo(() => new Date(nowMs), [nowMs])
-  const formatted = useMemo(() => {
-    if (compact) {
-      const isoTime = [now.getHours(), now.getMinutes()].map(pad2).join(":")
-      return { date: compactDate(now), time: isoTime, isoTime }
-    }
-    return formatSystemBarClock(now, locale)
-  }, [now, compact, locale])
+  const formatted = useMemo(() => (compact ? formatCompactClock(now, locale) : formatSystemBarClock(now, locale)), [now, compact, locale])
   if (calendar) return <CalendarClock key={calendar.app.key} {...calendar} now={now} {...formatted} compact={compact} locale={locale} />
   return <StatusTime {...formatted} />
 })

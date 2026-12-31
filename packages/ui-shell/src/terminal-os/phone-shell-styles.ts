@@ -293,7 +293,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell .window-layer { --desktop-tile-gap: 0px; }
   .terminal-os .shell .window-frame { min-width: 0; min-height: 0; border: 0; border-radius: 0; }
   .terminal-os .session-flyout-panel[aria-label="Calendar"] :is(.bar-button, .nav-row, .calendar-heading-button, .calendar-day-cell) { height: auto; min-height: var(--touch-target); }
-  .terminal-os .session-flyout-panel[aria-label="Calendar"] .calendar-day-cell { justify-content: center; padding-block: calc(var(--px) * 4) calc(var(--px) * 8); }
+  .terminal-os .session-flyout-panel[aria-label="Calendar"] .calendar-day-cell { justify-content: flex-start; padding-block: calc(var(--px) * 8) calc(var(--px) * 4); }
   .terminal-os .session-flyout-panel[aria-label="Calendar"] .bar-button { min-width: var(--touch-target); }
   .terminal-os .shell .agent-head.finding { height: auto; max-height: none; min-height: calc(var(--touch-target) + var(--density-pad-block) * 2); }
   .terminal-os .agent-head .command-search.pane-find { height: auto; min-height: var(--touch-target); }

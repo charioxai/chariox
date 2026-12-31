@@ -6,7 +6,7 @@ import test from "node:test"
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import type { ComponentProps } from "react"
 import type { AppNavigationRequest } from "./app-deep-links.js"
-import { Clock, formatSystemBarClock } from "./calendar-clock.js"
+import { Clock, formatCompactClock, formatSystemBarClock } from "./calendar-clock.js"
 
 const calendar = {
   app: { key: "calendar", kernel: "studio" }, openCalendar: () => {}, navigator: { requestKernel: async () => ({}) },
@@ -73,24 +73,33 @@ test("Open Calendar sends a day navigation request for the chosen date", async (
   assert.equal(parsed2.getDate(), 1)
 })
 
-test("row 1447: desktop clock formats weekday, day, month and locale 12h/24h time, while compact mode stays HH:MM DD/MM", () => {
+test("row 1447: desktop and phone clocks both follow the person's system locale (12h/24h and day/month order)", () => {
   const sample = new Date(2026, 11, 31, 17, 5)
   const us = formatSystemBarClock(sample, "en-US")
   assert.match(us.date, /Thu.*Dec.*31|Thu.*31.*Dec/)
   assert.match(us.time, /5:05\s*PM/i)
   assert.equal(us.isoTime, "17:05")
+  const usCompact = formatCompactClock(sample, "en-US")
+  assert.match(usCompact.time, /5:05\s*PM/i)
+  assert.equal(usCompact.date, "12/31")
 
   const gb = formatSystemBarClock(sample, "en-GB")
   assert.match(gb.date, /Thu.*31.*Dec/)
   assert.equal(gb.time, "17:05")
   assert.equal(gb.isoTime, "17:05")
+  const gbCompact = formatCompactClock(sample, "en-GB")
+  assert.equal(gbCompact.time, "17:05")
+  assert.equal(gbCompact.date, "31/12")
 
   const es = formatSystemBarClock(sample, "es-ES")
   assert.match(es.date, /31/)
   assert.equal(es.time, "17:05")
+  const esCompact = formatCompactClock(sample, "es-ES")
+  assert.equal(esCompact.time, "17:05")
+  assert.equal(esCompact.date, "31/12")
 
-  const { container } = render(<Clock compact />)
-  assert.match(container.textContent!, /^\d{2}:\d{2} \d{2}\/\d{2}$/)
+  const { container } = render(<Clock compact locale="es-ES" />)
+  assert.match(container.textContent!, /^\d{1,2}:\d{2} \d{2}\/\d{2}$/)
 })
 
 test("row 1447: New entry in the clock popover opens Calendar with the chosen day pre-filled for creation", async () => {

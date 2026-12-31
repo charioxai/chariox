@@ -4,7 +4,7 @@ import { NavRowButton } from "../design-system/NavRowButton.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { createPortal } from "react-dom"
-import { clockTime, type Navigator } from "@chariox/terminal-domain"
+import type { Navigator } from "@chariox/terminal-domain"
 import { useCalendarEvents } from "./data/use-calendar-events.js"
 import type { MachineAppEntry } from "./machine-apps.js"
 import { Icon } from "./icon.js"
@@ -104,10 +104,11 @@ function isoWeek(date: Date) {
   return Math.ceil((((utc.getTime() - yearStart.getTime()) / 86400000) + 1) / 7)
 }
 
-const Agenda = memo(function Agenda({ events, date, shortDate, onOpen }: {
+const Agenda = memo(function Agenda({ events, date, shortDate, formatTime, onOpen }: {
   events: readonly CalendarEvent[]
   date: Date
   shortDate: (date: Date) => string
+  formatTime: (date: Date) => string
   onOpen: (targetDate: Date) => void
 }) {
   const { selected, upcoming, dayStart, tomorrow } = useMemo(() => {
@@ -127,11 +128,11 @@ const Agenda = memo(function Agenda({ events, date, shortDate, onOpen }: {
   }, [events, date])
   function row(event: typeof selected[number]) {
     const start = new Date(event.start)
-    const time = event.allDay ? "All day" : clockTime(start)
+    const time = event.allDay ? "All day" : formatTime(start)
     const targetDay = event.start >= tomorrow ? midnight(start) : date
-    return <button key={event.id} type="button" className="nav-row nav-row-primary" style={{ justifyContent: "space-between", gap: "calc(var(--px) * 8)" }} onClick={() => onOpen(targetDay)}>
-      <span>{event.start < dayStart ? "Ongoing" : event.start >= tomorrow ? shortDate(start) + " · " + time : time}</span>
-      <span className="room-footer-value">{event.title}</span>
+    return <button key={event.id} type="button" className="nav-row nav-row-primary calendar-agenda-row" onClick={() => onOpen(targetDay)}>
+      <span className="calendar-agenda-time">{event.start < dayStart ? "Ongoing" : event.start >= tomorrow ? shortDate(start) + " · " + time : time}</span>
+      <span className="calendar-agenda-title" title={event.title}>{event.title}</span>
     </button>
   }
   return <>
@@ -187,13 +188,15 @@ export const CalendarPopover = memo(function CalendarPopover({ now, locale, load
   const todayMs = today.getTime()
   const date = picked ?? today
   const year = date.getFullYear(), month = date.getMonth()
-  const { shortDate, monthYearFormat, fullDateFormat, firstDay, weekdays } = useMemo(() => {
+  const { shortDate, formatTime, monthYearFormat, fullDateFormat, firstDay, weekdays } = useMemo(() => {
     const shortFmt = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric" })
+    const timeFmt = new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" })
     const monthYearFormat = new Intl.DateTimeFormat(locale, { month: "long", year: "numeric" })
     const fullDateFormat = new Intl.DateTimeFormat(locale, { dateStyle: "full" })
     const { firstDay, labels } = weekdayHeadersForLocale(locale)
     return {
       shortDate: (value: Date) => shortFmt.format(value),
+      formatTime: (value: Date) => timeFmt.format(value),
       monthYearFormat,
       fullDateFormat,
       firstDay,
@@ -364,7 +367,7 @@ export const CalendarPopover = memo(function CalendarPopover({ now, locale, load
             </div>}
           </div>
           {loadingEvents ? (lateLoad ? <div className="agent-option-row">Loading events…</div> : null)
-            : result.events ? <Agenda events={result.events} date={date} shortDate={shortDate} onOpen={targetDay => { onDismiss(); openCalendar(targetDay) }} />
+            : result.events ? <Agenda events={result.events} date={date} shortDate={shortDate} formatTime={formatTime} onOpen={targetDay => { onDismiss(); openCalendar(targetDay) }} />
             : <div className="nav-row-primary">Events unavailable
               <NavRowButton className="nav-row-compact" onClick={() => setRetry(value => value + 1)}>Try again</NavRowButton>
             </div>}
