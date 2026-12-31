@@ -30,6 +30,7 @@ use super::{
 use crate::config::{DaemonConfig, ManagedRuntimeIdentity, PersistedCloudRelayProfile};
 use crate::error::DaemonError;
 
+mod blank_enrollment;
 mod disposable_worker;
 mod lease_worker;
 

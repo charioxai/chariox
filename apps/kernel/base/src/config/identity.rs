@@ -418,6 +418,27 @@ pub fn load_or_create_managed_runtime_identity(
     })
 }
 
+/// The managed home's identity as it stands on disk. It never makes one, so a machine without an
+/// identity stays without one. Damaged keys are no identity, and a slice keeps its own elsewhere.
+pub fn read_managed_runtime_identity(host: &str, port: u16) -> Option<ManagedRuntimeIdentity> {
+    if protected_slice_identity_required() {
+        return None;
+    }
+    let registry = fs::read_to_string(DaemonConfig::default_kernel_registry_path()).ok()?;
+    let registry = serde_json::from_str::<KernelRegistry>(&registry).ok()?;
+    let record = existing_home_identity(&registry, &kernel_identity_key(host, port))?;
+    let public_key =
+        relay_crypto::public_key_from_private_key_base64(&record.relay_private_key).ok()?;
+    if public_key != record.relay_public_key {
+        return None;
+    }
+    Some(ManagedRuntimeIdentity {
+        kernel_id: record.kernel_id,
+        machine_id: resolve_machine_id(),
+        relay_public_key: record.relay_public_key,
+    })
+}
+
 /// Prepare a fresh managed slice identity without starting transport or providers.
 /// The host broker must retain and verify its protected backup before normal boot.
 pub fn prepare_protected_slice_identity(
