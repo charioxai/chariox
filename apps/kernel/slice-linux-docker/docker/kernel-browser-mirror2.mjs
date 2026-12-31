@@ -159,35 +159,41 @@ const WHEEL_RECHECK_MS = 2000;
 const MAX_WHEEL_TARGETS = 64;
 // Row 3277: demote a non-passive wheel listener target after consecutive un-prevented wheel events so non-canceling observers keep local 60fps scroll.
 const WHEEL_DEMOTE_THRESHOLD = 2;
-const createWheelProbe = () => ({ pagePrevented: false, pageDemoted: false, pageUnprevented: 0, activeNodes: new Set(), passiveNodes: new Set(), unpreventedCounts: new Map() });
+const createWheelProbe = () => ({ pagePrevented: false, pageDemoted: false, pageDemotePending: false, subtreeScanned: false, pageUnprevented: 0, activeNodes: new Set(), passiveNodes: new Set(), unpreventedCounts: new Map() });
 const isActiveWheelListener = listener => (listener.type === 'wheel' || listener.type === 'mousewheel') && !listener.passive;
 const sameIdSet = (a, b) => a.size === b.size && [...a].every(id => b.has(id));
-// Y3-C1a + Row 1106: detect non-passive wheel/mousewheel listeners across the main world's global and document tree.
+// Y3-C1a + Row 1106 + Row 3277: detect non-passive wheel/mousewheel listeners across the main world's global and document tree.
 // Listeners on window, document, html or body set `page: true` (full-page smooth-scroll / wheel hijack). Listeners on
 // deeper elements (e.g. embedded maps, editors, custom scrollbars) are resolved to observer node ids in `nodes` so the
 // viewer forwards wheel only over those subtrees while keeping local 60fps scroll on the rest of the page.
-async function pageWheelTargets(world) {
+// When `includeSubtree` is true (requested before demoting a non-canceling page observer), still resolve subtree targets
+// so embedded canceling editors/maps keep `chariox-wheel="1"` once page-wide forwarding turns off.
+async function pageWheelTargets(world, { includeSubtree = false } = {}) {
   const send = (method, params) => world.connection.send(method, params, world.sessionId, { timeoutMs: world.patience?.() });
   const objectGroup = `chariox-mirror-wheel:${randomUUID()}`; // a second question may start before the first has its answer
   try {
-    // Check globalThis first so pages with window-level wheel listeners (e.g. Lenis/smooth-scroll
-    // on dropbox.com) short-circuit before running the expensive depth:-1 full-DOM walk.
+    // Check globalThis first so pages with canceling window-level wheel listeners (e.g. Lenis/smooth-scroll
+    // on dropbox.com) short-circuit before running the depth:-1 full-DOM walk unless subtree targets are needed.
     const global = await send('Runtime.evaluate', { expression: 'globalThis', objectGroup, silent: true });
     const globalList = await send('DOMDebugger.getEventListeners', { objectId: global.result.objectId });
-    if (globalList.listeners.some(isActiveWheelListener)) return { page: true, nodes: new Set() };
+    let page = globalList.listeners.some(isActiveWheelListener);
+    if (page && !includeSubtree) return { page: true, nodes: new Set(), subtreeScanned: false };
     const doc = await send('Runtime.evaluate', { expression: 'document', objectGroup, silent: true });
     const docList = await send('DOMDebugger.getEventListeners', { objectId: doc.result.objectId, depth: -1 });
-    let page = false;
     const backendIds = [];
     const seen = new Set();
     for (const listener of docList.listeners) {
       if (!isActiveWheelListener(listener)) continue;
-      if (!Number.isSafeInteger(listener.backendNodeId) || listener.backendNodeId <= 0) { page = true; break; }
+      if (!Number.isSafeInteger(listener.backendNodeId) || listener.backendNodeId <= 0) {
+        page = true;
+        if (!includeSubtree) break;
+        continue;
+      }
       if (seen.has(listener.backendNodeId)) continue;
       seen.add(listener.backendNodeId);
       if (backendIds.length < MAX_WHEEL_TARGETS) backendIds.push(listener.backendNodeId);
     }
-    if (page || !backendIds.length) return { page, nodes: new Set() };
+    if ((page && !includeSubtree) || !backendIds.length) return { page, nodes: new Set(), subtreeScanned: includeSubtree || !page };
     const nodes = new Set();
     const resolveOne = async backendNodeId => {
       const { object } = await send('DOM.resolveNode', { backendNodeId, ...(world.contextId !== undefined ? { executionContextId: world.contextId } : {}), objectGroup });
@@ -201,10 +207,14 @@ async function pageWheelTargets(world) {
     };
     const resolved = await Promise.all(backendIds.map(id => resolveOne(id).catch(() => null)));
     for (const id of resolved) {
-      if (id === 'page') return { page: true, nodes: new Set() };
-      if (typeof id === 'string' && id) nodes.add(id);
+      if (id === 'page') {
+        page = true;
+        if (!includeSubtree) return { page: true, nodes: new Set(), subtreeScanned: false };
+      } else if (typeof id === 'string' && id) {
+        nodes.add(id);
+      }
     }
-    return { page: false, nodes };
+    return { page, nodes, subtreeScanned: true };
   } finally { send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {}); }
 }
 const MOVED = Symbol('document moved');
@@ -2515,8 +2525,10 @@ export class Mirror2 {
   rearmWheelProbe(stream) {
     const probe = stream.wheelProbe;
     if (!probe) return false;
-    const hadDemoted = probe.pageDemoted || probe.passiveNodes.size > 0;
+    const hadDemoted = probe.pageDemoted || probe.pageDemotePending || probe.passiveNodes.size > 0;
     probe.pageDemoted = false;
+    probe.pageDemotePending = false;
+    probe.subtreeScanned = false;
     probe.pageUnprevented = 0;
     probe.passiveNodes.clear();
     probe.unpreventedCounts.clear();
@@ -2529,13 +2541,25 @@ export class Mirror2 {
     if (next.page !== (stream.pageWheel === true)) {
       probe.pagePrevented = false;
       probe.pageDemoted = false;
+      probe.pageDemotePending = false;
+      probe.subtreeScanned = false;
       probe.pageUnprevented = 0;
     }
-    for (const id of [...probe.activeNodes]) if (!next.nodes.has(id)) probe.activeNodes.delete(id);
-    for (const id of [...probe.passiveNodes]) if (!next.nodes.has(id)) probe.passiveNodes.delete(id);
-    for (const id of [...probe.unpreventedCounts.keys()]) if (!next.nodes.has(id)) probe.unpreventedCounts.delete(id);
+    if (next.subtreeScanned) {
+      probe.subtreeScanned = true;
+      for (const id of [...probe.activeNodes]) if (!next.nodes.has(id)) probe.activeNodes.delete(id);
+      for (const id of [...probe.passiveNodes]) if (!next.nodes.has(id)) probe.passiveNodes.delete(id);
+      for (const id of [...probe.unpreventedCounts.keys()]) if (!next.nodes.has(id)) probe.unpreventedCounts.delete(id);
+      stream.wheelNodes = next.nodes;
+      if (next.page && probe.pageDemotePending && !probe.pagePrevented) {
+        probe.pageDemotePending = false;
+        probe.pageDemoted = true;
+      }
+    } else if (!next.page) {
+      probe.subtreeScanned = true;
+      stream.wheelNodes = next.nodes;
+    }
     stream.pageWheel = next.page;
-    stream.wheelNodes = next.nodes;
     return this.effectivePageWheel(stream) !== prevEffPage || !sameIdSet(this.effectiveWheelNodes(stream), prevEffNodes);
   }
   recordWheelOutcomes(stream, outcomes) {
@@ -2562,12 +2586,21 @@ export class Mirror2 {
         if (hasPage && !matchedInner) {
           probe.pagePrevented = true;
           probe.pageDemoted = false;
+          probe.pageDemotePending = false;
           probe.pageUnprevented = 0;
         }
       } else {
         if (hasPage && !probe.pagePrevented && !probe.pageDemoted) {
           probe.pageUnprevented += 1;
-          if (probe.pageUnprevented >= WHEEL_DEMOTE_THRESHOLD) probe.pageDemoted = true;
+          if (probe.pageUnprevented >= WHEEL_DEMOTE_THRESHOLD) {
+            if (probe.subtreeScanned) {
+              probe.pageDemoted = true;
+              probe.pageDemotePending = false;
+            } else {
+              probe.pageDemotePending = true;
+              if (stream.world) this.askWheelBackground(stream, stream.world, false, true);
+            }
+          }
         }
         if (nodes?.size) {
           const seen = new Set();
@@ -2582,32 +2615,43 @@ export class Mirror2 {
       }
     }
   }
+  needsSubtreeWheelScan(stream) {
+    const probe = stream.wheelProbe;
+    return Boolean(probe && (probe.pageDemoted || probe.pageDemotePending));
+  }
   // The viewer's own scroll position coming back is not news to that viewer.
   // Y3-C1a: whether the page takes the wheel is asked on a snapshot, after the page's script changed its DOM (a library sets
   // itself up) at most once a second, and otherwise every WHEEL_RECHECK_MS (a listener added or removed by a timer).
   async askWheel(stream, world) {
+    const forceSubtree = Boolean(stream.wheelProbe?.pageDemotePending);
     const since = Date.now() - (stream.wheelAt ?? 0);
-    if (this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
+    if (!forceSubtree && (this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS)) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
     // A busy renderer that does not answer keeps the last answer.
-    const next = await pageWheelTargets(world).catch(() => null);
+    const next = await pageWheelTargets(world, { includeSubtree: this.needsSubtreeWheelScan(stream) }).catch(() => null);
     if (next) this.updateWheelTargets(stream, next);
   }
   // Off the critical path, so DOMDebugger.getEventListeners stalls neither clicks and keys nor a first copy.
   // A new copy (`reset`) numbers its nodes again: the last answer's nodes no longer hold.
-  askWheelBackground(stream, world, reset = false) {
+  askWheelBackground(stream, world, reset = false, forceSubtree = false) {
     const since = Date.now() - (stream.wheelAt ?? 0);
+    const includeSubtree = forceSubtree || this.needsSubtreeWheelScan(stream);
     if (reset) {
       stream.wheelNodes = new Set();
       const probe = this.wheelProbeOf(stream);
+      probe.subtreeScanned = false;
       probe.activeNodes.clear(); probe.passiveNodes.clear(); probe.unpreventedCounts.clear();
+    } else if (forceSubtree) {
+      if (stream.wheelPending && stream.wheelPendingSubtree) return;
+    } else if (stream.wheelPending || this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) {
+      return;
     }
-    else if (stream.wheelPending || this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
-    const asked = stream.wheelPending = pageWheelTargets(world).then(next => {
+    stream.wheelPendingSubtree = includeSubtree;
+    const asked = stream.wheelPending = pageWheelTargets(world, { includeSubtree }).then(next => {
       if (stream.world !== world || stream.wheelPending !== asked) return;
       if (this.updateWheelTargets(stream, next)) this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
-    }, () => {}).finally(() => { if (stream.wheelPending === asked) stream.wheelPending = null; });
+    }, () => {}).finally(() => { if (stream.wheelPending === asked) { stream.wheelPending = null; stream.wheelPendingSubtree = false; } });
   }
   wheelNodeOpsDue(stream) {
     const eligible = stream.wheelEligible ?? new Set();

@@ -186,7 +186,7 @@ test('canceling nested descendant wheel listener stays active while non-cancelin
   assert.equal(mirror.wheelNodeOpsDue(stream), false, 'confirmed active target must never demote');
 });
 
-test('page-level wheel listener demotes page_wheel when un-prevented and stays active when prevented', async () => {
+test('page-level wheel listener demotes page_wheel after subtree scan when un-prevented and stays active when prevented', async () => {
   const { mirror, stream, world } = makeHarness({
     globalListeners: [{ type: 'wheel', passive: false }],
   });
@@ -194,7 +194,7 @@ test('page-level wheel listener demotes page_wheel when un-prevented and stays a
   await mirror.askWheel(stream, world);
   assert.equal(mirror.effectivePageWheel(stream), true);
 
-  // Two un-prevented ticks demote page_wheel to false.
+  // Two un-prevented ticks trigger subtree discovery before demoting page_wheel to false.
   mirror.register(stream, {
     resources: [],
     ops: [],
@@ -203,6 +203,7 @@ test('page-level wheel listener demotes page_wheel when un-prevented and stays a
       { prevented: false, ids: ['n2'] },
     ],
   });
+  await stream.wheelPending;
   assert.equal(mirror.effectivePageWheel(stream), false);
 
   // Re-arm restores page_wheel, and a prevented tick pins it active.
@@ -220,7 +221,57 @@ test('page-level wheel listener demotes page_wheel when un-prevented and stays a
   assert.equal(mirror.effectivePageWheel(stream), true, 'confirmed page-level wheel hijacker must stay active');
 });
 
-test('observer captures wheel defaultPrevented in microtask even with stopPropagation or late bubble preventDefault, and ignores ctrlKey', async () => {
+test('demoting a non-canceling page wheel observer discovers and preserves canceling subtree wheel targets', async () => {
+  const { mirror, stream, world } = makeHarness({
+    globalListeners: [{ type: 'wheel', passive: false }],
+    docListeners: [{ type: 'wheel', passive: false, backendNodeId: 200 }], // #editor (n6)
+    resolveMap: new Map([[200, 'n6']]),
+  });
+
+  // Initial scan short-circuits on window listener (page: true, nodes empty).
+  await mirror.askWheel(stream, world);
+  assert.equal(mirror.effectivePageWheel(stream), true);
+  assert.deepEqual([...stream.wheelNodes], []);
+
+  // Two un-prevented ticks outside #editor trigger subtree discovery before demoting page_wheel.
+  mirror.register(stream, {
+    resources: [],
+    ops: [],
+    wheel_outcomes: [
+      { prevented: false, ids: ['n2'] },
+      { prevented: false, ids: ['n2'] },
+    ],
+  });
+  assert.equal(mirror.effectivePageWheel(stream), true, 'must keep page_wheel until subtree scan completes');
+  await stream.wheelPending;
+
+  // Once subtree scan completes: page_wheel turns off AND #editor (n6) gets chariox-wheel="1".
+  assert.equal(mirror.effectivePageWheel(stream), false);
+  assert.equal(mirror.wheelNodeOpsDue(stream), true);
+  const delta = mirror.applyWheelAttrs(stream, false, null, []);
+  assert.deepEqual(delta, [{ op: 'attr', id: 'n6', name: 'chariox-wheel', value: '1' }]);
+
+  // Periodic re-poll while page is demoted must continue preserving #editor (n6).
+  stream.wheelAt = 0;
+  await mirror.askWheel(stream, world);
+  assert.equal(mirror.effectivePageWheel(stream), false);
+  assert.deepEqual([...mirror.effectiveWheelNodes(stream)], ['n6']);
+  assert.equal(mirror.wheelNodeOpsDue(stream), false);
+
+  // Moving into #editor and preventing wheel pins n6 active.
+  mirror.register(stream, { resources: [], ops: [], wheel_outcomes: [{ prevented: true, ids: ['n6', 'n2'] }] });
+  mirror.register(stream, {
+    resources: [],
+    ops: [],
+    wheel_outcomes: [
+      { prevented: false, ids: ['n6', 'n2'] },
+      { prevented: false, ids: ['n6', 'n2'] },
+    ],
+  });
+  assert.deepEqual([...mirror.effectiveWheelNodes(stream)], ['n6'], 'canceling subtree editor must stay active');
+});
+
+test('observer reads wheel defaultPrevented after native dispatch macrotask even with intervening microtask checkpoint, and ignores ctrlKey', async () => {
   const listeners = new Map();
   const addListener = (bucket, type, fn, opts) => {
     const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
@@ -298,8 +349,8 @@ test('observer captures wheel defaultPrevented in microtask even with stopPropag
     PerformanceObserver: class { observe() {} disconnect() {} },
     AbortController,
     URL,
-    setTimeout: () => 0,
-    clearTimeout() {},
+    setTimeout,
+    clearTimeout,
     queueMicrotask,
     Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 },
   };
@@ -318,7 +369,7 @@ test('observer captures wheel defaultPrevented in microtask even with stopPropag
   const mainId = obs.idOfNode.call(main);
   assert.ok(mainId, 'main element must have a mirrored id');
 
-  const dispatchWheel = ({ preventInBubble = false, ctrlKey = false } = {}) => {
+  const dispatchWheelWithInterveningMicrotask = async ({ preventInBubble = false, ctrlKey = false } = {}) => {
     const ev = {
       type: 'wheel',
       ctrlKey,
@@ -327,21 +378,24 @@ test('observer captures wheel defaultPrevented in microtask even with stopPropag
       composedPath: () => [main, body, html, doc, win],
     };
     for (const fn of listeners.get('win:wheel:cap') ?? []) fn(ev);
+    // Simulate Chromium native event dispatch running a microtask checkpoint right after the capture listener returns,
+    // BEFORE target/bubble listeners execute.
+    await Promise.resolve();
     if (preventInBubble) ev.preventDefault();
     for (const fn of listeners.get('win:wheel:bub') ?? []) fn(ev);
   };
 
-  dispatchWheel({ preventInBubble: false });
-  dispatchWheel({ preventInBubble: true });
-  dispatchWheel({ preventInBubble: false, ctrlKey: true }); // ignored
-  await Promise.resolve();
+  await dispatchWheelWithInterveningMicrotask({ preventInBubble: false });
+  await dispatchWheelWithInterveningMicrotask({ preventInBubble: true });
+  await dispatchWheelWithInterveningMicrotask({ preventInBubble: false, ctrlKey: true }); // ignored
+  await new Promise((r) => setTimeout(r, 10));
 
   const drained = obs.drain();
   assert.ok(Array.isArray(drained.wheel_outcomes), 'observer drain must report wheel_outcomes');
   assert.equal(drained.wheel_outcomes.length, 2, 'ctrlKey wheel event must be ignored');
   assert.equal(drained.wheel_outcomes[0].prevented, false);
   assert.ok(drained.wheel_outcomes[0].ids.includes(mainId));
-  assert.equal(drained.wheel_outcomes[1].prevented, true);
+  assert.equal(drained.wheel_outcomes[1].prevented, true, 'bubble preventDefault after microtask checkpoint must still be observed');
   assert.ok(drained.wheel_outcomes[1].ids.includes(mainId));
   obs.dispose();
 });
