@@ -7,10 +7,13 @@ import { kernelsResource, roomListResource } from "../data/resources.js"
 import { createDataStore } from "../data/store.js"
 import { recordedKernelReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import type { KernelEventRecord, KernelId } from "../platform/kernel-link.js"
+import { personAgentTotals } from "../agents/person-agents.js"
 import { agentsOfRoom } from "./agents-store.js"
 import { inventoryReadGapMs } from "./kernel-inventory-store.js"
+import { kernelPresenceValue } from "./kernels-store.js"
 import { startNavigator } from "./navigator.js"
-import { entry, FakeDirectory, FakeLink, kernelId, manualTimers, reply, settle, snapshot, virtualClock } from "./test-support.js"
+import { navigatorOutline } from "./outline.js"
+import { entry, FakeDirectory, FakeLink, kernelId, kernelRefusal, manualTimers, reply, settle, snapshot, virtualClock } from "./test-support.js"
 
 function setup(entries = [entry("k1")]) {
   const directory = new FakeDirectory()
@@ -711,6 +714,517 @@ test("row 2448: room_list_rows_changed arriving during an in-flight snapshot rea
     )
   } finally {
     if (releaseSecondRead) (releaseSecondRead as (value: unknown) => void)(reply({ ...snapshot([]), assistants: [idleAssistant] }))
+    await settle()
+    await navigator.close()
+  }
+})
+
+test("batch 9: remembered empty assistants wait for this connection's live snapshot before claiming zero assistants, while remembered non-empty assistants paint immediately", async () => {
+  const ada = {
+    assistant_id: "asst-ada",
+    name: "Ada",
+    provider: "claude",
+    model: null,
+    account_profile: "default",
+    effort: null,
+    is_default: true,
+    default_since_ms: 1,
+    thread: { session_id: "hidden-ada", agent_id: "ada-agent" },
+    machine_alias: "k1",
+    activity: "idle" as const,
+    created_at_ms: 1,
+  }
+
+  // Case 1: Reload remembers assistants: [] (persisted snapshot, not fresh in this connection); one assistant was created while closed and the machine answers late.
+  const runReload = async (rememberedAssistants: readonly (typeof ada)[], liveAssistants: readonly (typeof ada)[]) => {
+    const clock = virtualClock()
+    const baseAt = clock.now()
+    const data = createDataStore({ principal: "user-1", persistence: null, now: clock.now })
+    const k1 = kernelId("k1")
+    data.put(kernelsResource, null, undefined, [{ kernelId: k1, displayName: "k1", issuer: "cloud", lastPresence: "online", presenceAt: baseAt }])
+    data.put(roomListResource, k1, undefined, { ...snapshot([]), assistants: [...rememberedAssistants] }, { confirmedAt: baseAt })
+    await clock.advance(60_000)
+    const directory = new FakeDirectory()
+    directory.entries = [entry("k1")]
+    const links = new Map<string, FakeLink[]>()
+    let releaseRead: ((value: unknown) => void) | null = null
+    const navigator = startNavigator({
+      directory,
+      data,
+      openKernelLink: (id: KernelId) => {
+        const link = new FakeLink(id)
+        link.answer = request => {
+          if (!("GetRoomListSnapshot" in request)) return {}
+          return new Promise(resolve => { releaseRead = resolve })
+        }
+        links.set(id, [...(links.get(id) ?? []), link])
+        return link
+      },
+      schedule: clock.schedule,
+      now: clock.now,
+      retryDelaysMs: [2_000],
+      jitter: delay => delay,
+    })
+    try {
+      const beforeConnect = { ...navigator.assistants.get() }
+      await settle()
+      links.get("k1")!.at(-1)!.setStatus({ state: "ready", protocol: 1040 })
+      await settle()
+      const whileWaiting = { ...navigator.assistants.get() }
+      assert.ok(releaseRead, "live connection requested GetRoomListSnapshot")
+      ;(releaseRead as (value: unknown) => void)(reply({ ...snapshot([]), assistants: [...liveAssistants] }))
+      await settle()
+      const afterAnswer = { ...navigator.assistants.get() }
+      return { beforeConnect, whileWaiting, afterAnswer }
+    } finally {
+      await navigator.close()
+      data.close()
+    }
+  }
+
+  const k1 = kernelId("k1")
+  const lateCreated = await runReload([], [ada])
+  assert.equal(k1 in lateCreated.beforeConnect, false, "remembered empty assistants must not mark kernel answered before connecting")
+  assert.equal(k1 in lateCreated.whileWaiting, false, "remembered empty assistants must stay unanswered while live read is in flight")
+  assert.deepEqual(lateCreated.afterAnswer[k1]?.map(a => a.name), ["Ada"], "live answer populates newly created assistant")
+
+  const stillEmpty = await runReload([], [])
+  assert.equal(k1 in stillEmpty.whileWaiting, false, "empty remembered list waits for live answer")
+  assert.equal(k1 in stillEmpty.afterAnswer, true, "live empty answer settles kernel as answered")
+  assert.deepEqual(stillEmpty.afterAnswer[k1], [])
+
+  const warmKnown = await runReload([ada], [ada])
+  assert.deepEqual(warmKnown.beforeConnect[k1]?.map(a => a.name), ["Ada"], "remembered non-empty assistants still paint immediately on reload")
+
+  // Fast reload (< 60s fresh cache, like late.mjs): while connecting/paused before watchRoomList resolves,
+  // k1 stays unanswered (no false "No assistants yet."); once watchRoomList settles with no change it settles to [].
+  const clock = virtualClock()
+  const baseAt = clock.now()
+  const data = createDataStore({ principal: "user-1", persistence: null, now: clock.now })
+  data.put(kernelsResource, null, undefined, [{ kernelId: k1, displayName: "k1", issuer: "cloud", lastPresence: "online", presenceAt: baseAt }])
+  data.put(roomListResource, k1, undefined, { ...snapshot([]), assistants: [] }, { confirmedAt: baseAt })
+  await clock.advance(500)
+  const directory = new FakeDirectory()
+  directory.entries = [entry("k1")]
+  let releaseWatch: (() => void) | null = null
+  const links: FakeLink[] = []
+  const navigator = startNavigator({
+    directory,
+    data,
+    openKernelLink: (id: KernelId) => {
+      const link = new FakeLink(id)
+      link.watchRoomList = () => new Promise<void>(resolve => { releaseWatch = resolve })
+      links.push(link)
+      return link
+    },
+    schedule: clock.schedule,
+    now: clock.now,
+    retryDelaysMs: [2_000],
+    jitter: delay => delay,
+  })
+  try {
+    await settle()
+    assert.equal(k1 in navigator.assistants.get(), false, "fast reload with empty remembered assistants stays unanswered before link connects")
+    links[0]!.setStatus({ state: "ready", protocol: 1040 })
+    await settle()
+    assert.ok(releaseWatch, "watchRoomList started on live link")
+    assert.equal(k1 in navigator.assistants.get(), false, "fast reload stays unanswered while watchRoomList is still in flight")
+    ;(releaseWatch as () => void)()
+    await settle()
+    assert.equal(k1 in navigator.assistants.get(), true, "fast reload settles empty assistants once watchRoomList confirms this connection")
+    assert.deepEqual(navigator.assistants.get()[k1], [])
+  } finally {
+    await navigator.close()
+    data.close()
+  }
+})
+
+test("row 2448: cold-starting an Assistant prompt marks navigator.assistants working and counts 1 working immediately before SubmitPrompt settles", async () => {
+  const directory = new FakeDirectory()
+  directory.entries = [entry("k1")]
+  const links = new Map<string, FakeLink[]>()
+  const clock = virtualClock()
+  const navigator = startNavigator({
+    directory,
+    openKernelLink: (id: KernelId) => {
+      const link = new FakeLink(id)
+      links.set(id, [...(links.get(id) ?? []), link])
+      return link
+    },
+    schedule: clock.schedule,
+    now: clock.now,
+    retryDelaysMs: [2_000],
+    jitter: delay => delay,
+  })
+  const idleAssistant = {
+    assistant_id: "asst-1",
+    name: "Assistant",
+    provider: "claude",
+    model: null,
+    account_profile: "default",
+    effort: null,
+    is_default: true,
+    default_since_ms: 1,
+    thread: { session_id: "hidden-room-1", agent_id: "asst-agent-1" },
+    machine_alias: "k1",
+    activity: "idle" as const,
+    created_at_ms: 1,
+  }
+  let releaseSubmit: ((value: unknown) => void) | null = null
+  try {
+    await settle()
+    const link = links.get("k1")!.at(-1)!
+    link.answer = request => {
+      if ("GetRoomListSnapshot" in request) return reply({ ...snapshot([]), assistants: [idleAssistant] })
+      if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: "att-1", session_id: "hidden-room-1" } } }
+      if ("SubmitPrompt" in request) return new Promise(resolve => { releaseSubmit = resolve })
+      return {}
+    }
+    link.setStatus({ state: "ready", protocol: 1040 })
+    await settle()
+
+    const totals = () => personAgentTotals({
+      outline: navigatorOutline(navigator.kernels.get(), navigator.rooms.get(), navigator.agents.get()),
+      kernels: navigator.kernels.get(),
+      inboxes: new Map(),
+      assistants: navigator.assistants.get(),
+    })
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "idle")
+    assert.equal(totals().working, 0)
+
+    // Send a prompt to the Assistant whose provider is still starting (SubmitPrompt held by kernel).
+    const submitPromise = navigator.prompts.submit(
+      { kind: "agent", source: "explicit", agent: { kernelId: kernelId("k1"), sessionId: "hidden-room-1", agentId: "asst-agent-1" } },
+      "Check my calendar",
+      [],
+    )
+    await settle()
+    assert.equal(
+      navigator.assistants.get()[kernelId("k1")]?.[0]?.activity,
+      "working",
+      "Assistant starting a prompt must show activity=working immediately before the kernel answers",
+    )
+    assert.equal(totals().working, 1, "Start totals must count a starting Assistant as 1 working within one second")
+
+    releaseSubmit!({ PromptSubmitted: { session_id: "hidden-room-1", outcome: { Started: { prompt: { id: "p-1" } } } } })
+    await submitPromise
+    await settle()
+    assert.equal(
+      navigator.assistants.get()[kernelId("k1")]?.[0]?.activity,
+      "working",
+      "accepted Assistant prompt must stay working until a newer list from the machine arrives",
+    )
+    assert.equal(totals().working, 1)
+
+    navigator.applyAssistantResult(kernelId("k1"), { kind: "default_cleared", default_cleared_at_ms: 10 })
+    assert.equal(totals().working, 1, "clearing a default without an Assistant reports no turn activity")
+
+    // Once a newer list confirms the turn ended, the Assistant returns to idle immediately without any timer.
+    link.emit({
+      ...rowsChanged([], "v2"),
+      assistants: [{ ...idleAssistant, activity: "idle" }],
+      removed_assistant_ids: [],
+    } as unknown as KernelEventRecord)
+    await settle()
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "idle")
+    assert.equal(totals().working, 0)
+  } finally {
+    if (releaseSubmit) (releaseSubmit as (value: unknown) => void)({ PromptSubmitted: { session_id: "hidden-room-1", outcome: { Started: { prompt: { id: "p-1" } } } } })
+    await settle()
+    await navigator.close()
+  }
+})
+
+test("row 2448: accepted prompt stays working across stale lists until a newer list settles it for both Assistant and Room agent", async () => {
+  const directory = new FakeDirectory()
+  directory.entries = [entry("k1")]
+  const links = new Map<string, FakeLink[]>()
+  const clock = virtualClock()
+  const navigator = startNavigator({
+    directory,
+    openKernelLink: (id: KernelId) => {
+      const link = new FakeLink(id)
+      links.set(id, [...(links.get(id) ?? []), link])
+      return link
+    },
+    schedule: clock.schedule,
+    now: clock.now,
+    retryDelaysMs: [2_000],
+    jitter: delay => delay,
+  })
+  const idleAssistant = {
+    assistant_id: "asst-1",
+    name: "Assistant",
+    provider: "claude",
+    model: null,
+    account_profile: "default",
+    effort: null,
+    is_default: true,
+    default_since_ms: 1,
+    thread: { session_id: "hidden-room-1", agent_id: "asst-agent-1" },
+    machine_alias: "k1",
+    activity: "idle" as const,
+    created_at_ms: 1,
+  }
+  const idleRoomSnap = (version: string, generatedAtMs: number, working = false) => ({
+    ...snapshot([
+      { id: "r1", agents: [{ id: "a1", alias: "alpha", working }] },
+      { id: "r2", agents: [{ id: "a2", alias: "beta", working: false }] },
+    ]),
+    inventory_version: version,
+    activity_revision: `act-${version}`,
+    generated_at_ms: generatedAtMs,
+    assistants: [{ ...idleAssistant, activity: working ? ("working" as const) : ("idle" as const) }],
+  })
+  let releaseOldRead: ((value: unknown) => void) | null = null
+  let readCount = 0
+  try {
+    await settle()
+    const link = links.get("k1")!.at(-1)!
+    link.answer = request => {
+      if ("GetRoomListSnapshot" in request) {
+        readCount++
+        if (readCount === 1) return reply(idleRoomSnap("v1", 1_000, false))
+        return new Promise(resolve => { releaseOldRead = resolve })
+      }
+      if ("AttachSessionView" in request) {
+        const sessionId = (request.AttachSessionView as { session_id: string }).session_id
+        return { SessionViewAttached: { attachment: { id: `att-${sessionId}`, session_id: sessionId } } }
+      }
+      if ("SubmitPrompt" in request) {
+        const sessionId = (request.SubmitPrompt as { session_id: string }).session_id
+        return { PromptSubmitted: { session_id: sessionId, outcome: { Started: { prompt: { id: `p-${sessionId}` } } } } }
+      }
+      return {}
+    }
+    link.setStatus({ state: "ready", protocol: 1040 })
+    await settle()
+
+    // Start an in-flight snapshot read BEFORE submitting prompts (old read that will land after acceptance).
+    link.emit({ event: "room_list_changed" } as KernelEventRecord)
+    await clock.advance(inventoryReadGapMs)
+    assert.equal(readCount, 2, "stale read must be in flight before prompt acceptance")
+
+    const assistantSamples: string[] = []
+    const agentSamples: string[] = []
+    const stopAssistants = navigator.assistants.subscribe(() => {
+      const activity = navigator.assistants.get()[kernelId("k1")]?.[0]?.activity
+      if (activity) assistantSamples.push(activity)
+    })
+
+    // Warm SubmitPrompt returns immediately (Accepted) for both the Assistant and the Room agent.
+    await navigator.prompts.submit(
+      { kind: "agent", source: "explicit", agent: { kernelId: kernelId("k1"), sessionId: "hidden-room-1", agentId: "asst-agent-1" } },
+      "Warm assistant prompt",
+      [],
+    )
+    const stopAgents = navigator.agents.subscribe(() => {
+      const agent = agentsOfRoom(navigator.agents.get(), kernelId("k1"), "r1").find(item => item.id === "a1")
+      if (agent) agentSamples.push(agent.status)
+    })
+    await navigator.prompts.submit(
+      { kind: "agent", source: "explicit", agent: { kernelId: kernelId("k1"), sessionId: "r1", agentId: "a1" } },
+      "Warm room agent prompt",
+      [],
+    )
+    await settle()
+
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "working")
+    assert.equal(agentsOfRoom(navigator.agents.get(), kernelId("k1"), "r1")[0]?.status, "working")
+
+    // Old in-flight snapshot (started before acceptance, reporting idle) lands now: neither may blink to idle.
+    releaseOldRead!(reply(idleRoomSnap("v1", 1_000, false)))
+    releaseOldRead = null
+    await settle()
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "working")
+    assert.equal(agentsOfRoom(navigator.agents.get(), kernelId("k1"), "r1")[0]?.status, "working")
+
+    // Unrelated room delta (v2 touches only r2) and stale delta (same v1 / older timestamp) must not drop the hold.
+    link.emit({
+      ...rowsChanged(snapshot([{ id: "r2", agents: [{ id: "a2", alias: "beta", working: true }] }]).sessions, "v2"),
+      activity_revision: "act-v2",
+      generated_at_ms: 1_200,
+    } as unknown as KernelEventRecord)
+    link.emit({
+      ...rowsChanged(idleRoomSnap("v1", 900, false).sessions.slice(0, 1), "v1"),
+      activity_revision: "act-v1",
+      generated_at_ms: 900,
+      assistants: [idleAssistant],
+      removed_assistant_ids: [],
+    } as unknown as KernelEventRecord)
+    await settle()
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "working")
+    assert.equal(agentsOfRoom(navigator.agents.get(), kernelId("k1"), "r1")[0]?.status, "working")
+
+    // Newer list arrives confirming both are working: seamless handoff to the machine's own state.
+    link.emit({
+      ...rowsChanged(idleRoomSnap("v3", 1_500, true).sessions.slice(0, 1), "v3"),
+      activity_revision: "act-v3",
+      generated_at_ms: 1_500,
+      assistants: [{ ...idleAssistant, activity: "working" }],
+      removed_assistant_ids: [],
+    } as unknown as KernelEventRecord)
+    await settle()
+
+    assert.equal(assistantSamples.includes("idle"), false, `Assistant blinked to idle: ${JSON.stringify(assistantSamples)}`)
+    assert.equal(agentSamples.includes("idle"), false, `Room agent blinked to idle: ${JSON.stringify(agentSamples)}`)
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "working")
+    assert.equal(agentsOfRoom(navigator.agents.get(), kernelId("k1"), "r1")[0]?.status, "working")
+
+    // Newer list confirming both turns ended transitions cleanly back to idle with no timer.
+    link.emit({
+      ...rowsChanged(idleRoomSnap("v4", 2_000, false).sessions.slice(0, 1), "v4"),
+      activity_revision: "act-v4",
+      generated_at_ms: 2_000,
+      assistants: [{ ...idleAssistant, activity: "idle" }],
+      removed_assistant_ids: [],
+    } as unknown as KernelEventRecord)
+    await settle()
+    stopAssistants()
+    stopAgents()
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "idle")
+    assert.equal(agentsOfRoom(navigator.agents.get(), kernelId("k1"), "r1")[0]?.status, "idle")
+  } finally {
+    if (releaseOldRead) (releaseOldRead as (value: unknown) => void)(reply(idleRoomSnap("v1", 1_000, false)))
+    await settle()
+    await navigator.close()
+  }
+})
+
+test("row 2448: accepted working hold clears on prompt refusal, offline machine, and a newer post-accept snapshot where the turn already ended", async () => {
+  const directory = new FakeDirectory()
+  directory.entries = [entry("k1")]
+  const links = new Map<string, FakeLink[]>()
+  const clock = virtualClock()
+  const navigator = startNavigator({
+    directory,
+    openKernelLink: (id: KernelId) => {
+      const link = new FakeLink(id)
+      links.set(id, [...(links.get(id) ?? []), link])
+      return link
+    },
+    schedule: clock.schedule,
+    now: clock.now,
+    retryDelaysMs: [2_000],
+    jitter: delay => delay,
+  })
+  const idleAssistant = {
+    assistant_id: "asst-1",
+    name: "Assistant",
+    provider: "claude",
+    model: null,
+    account_profile: "default",
+    effort: null,
+    is_default: true,
+    default_since_ms: 1,
+    thread: { session_id: "hidden-room-1", agent_id: "asst-agent-1" },
+    machine_alias: "k1",
+    activity: "idle" as const,
+    created_at_ms: 1,
+  }
+  let refuseSubmit = false
+  let generatedAtMs = 1_000
+  try {
+    await settle()
+    const link = links.get("k1")!.at(-1)!
+    link.answer = request => {
+      if ("GetRoomListSnapshot" in request) {
+        return reply({
+          ...snapshot([{ id: "r1", agents: [{ id: "a1", alias: "alpha", working: false }] }]),
+          generated_at_ms: generatedAtMs,
+          assistants: [idleAssistant],
+        })
+      }
+      if ("AttachSessionView" in request) {
+        const sessionId = (request.AttachSessionView as { session_id: string }).session_id
+        return { SessionViewAttached: { attachment: { id: `att-${sessionId}`, session_id: sessionId } } }
+      }
+      if ("SubmitPrompt" in request) {
+        if (refuseSubmit) return kernelRefusal("Refused")
+        const sessionId = (request.SubmitPrompt as { session_id: string }).session_id
+        return { PromptSubmitted: { session_id: sessionId, outcome: { Started: { prompt: { id: `p-${sessionId}` } } } } }
+      }
+      return {}
+    }
+    link.setStatus({ state: "ready", protocol: 1040 })
+    await settle()
+
+    // 1. Refused prompt clears immediately without creating an accepted hold.
+    refuseSubmit = true
+    await assert.rejects(
+      navigator.prompts.submit(
+        { kind: "agent", source: "explicit", agent: { kernelId: kernelId("k1"), sessionId: "hidden-room-1", agentId: "asst-agent-1" } },
+        "Refused prompt",
+        [],
+      ),
+    )
+    await settle()
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "idle")
+
+    // 2. Fast turn already ended before a newer full GetRoomListSnapshot (started AFTER acceptance) returns idle.
+    refuseSubmit = false
+    await navigator.prompts.submit(
+      { kind: "agent", source: "explicit", agent: { kernelId: kernelId("k1"), sessionId: "hidden-room-1", agentId: "asst-agent-1" } },
+      "Fast assistant turn",
+      [],
+    )
+    await navigator.prompts.submit(
+      { kind: "agent", source: "explicit", agent: { kernelId: kernelId("k1"), sessionId: "r1", agentId: "a1" } },
+      "Fast room agent turn",
+      [],
+    )
+    await settle()
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "working")
+    assert.equal(agentsOfRoom(navigator.agents.get(), kernelId("k1"), "r1")[0]?.status, "working")
+
+    generatedAtMs = 2_000
+    link.emit({ event: "room_list_changed" } as KernelEventRecord)
+    await clock.advance(inventoryReadGapMs)
+    await settle()
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "idle")
+    assert.equal(agentsOfRoom(navigator.agents.get(), kernelId("k1"), "r1")[0]?.status, "idle")
+
+    // 3. Machine going offline clears accepted holds and does not revive them when it returns online.
+    await navigator.prompts.submit(
+      { kind: "agent", source: "explicit", agent: { kernelId: kernelId("k1"), sessionId: "hidden-room-1", agentId: "asst-agent-1" } },
+      "Before offline assistant",
+      [],
+    )
+    await navigator.prompts.submit(
+      { kind: "agent", source: "explicit", agent: { kernelId: kernelId("k1"), sessionId: "r1", agentId: "a1" } },
+      "Before offline agent",
+      [],
+    )
+    await settle()
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "working")
+    assert.equal(agentsOfRoom(navigator.agents.get(), kernelId("k1"), "r1")[0]?.status, "working")
+
+    directory.entries = [entry("k1", { presence: "offline" })]
+    directory.changed()
+    link.setStatus({ state: "unreachable", reason: "offline" })
+    // Advance past the reconnect grace window with retry attempts also unreachable so the machine settles to offline.
+    for (let second = 0; second < 90; second++) {
+      await clock.advance(1_000)
+      const current = links.get("k1")!.at(-1)!
+      if (current.status().state !== "unreachable") current.setStatus({ state: "unreachable", reason: "offline" })
+    }
+    await settle()
+    assert.equal(kernelPresenceValue(navigator.kernels.get().byId[kernelId("k1")]!).state, "offline")
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "idle")
+    assert.equal(agentsOfRoom(navigator.agents.get(), kernelId("k1"), "r1")[0]?.status, "unreachable")
+    assert.equal(agentsOfRoom(navigator.agents.get(), kernelId("k1"), "r1")[0]?.working, false)
+
+    // Bringing the machine back online with the previous idle state must not resurrect the old pre-offline hold.
+    directory.entries = [entry("k1", { presence: "online" })]
+    directory.changed()
+    await settle()
+    const nextLink = links.get("k1")!.at(-1)!
+    nextLink.answer = link.answer
+    nextLink.setStatus({ state: "ready", protocol: 1040 })
+    await settle()
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "idle")
+    assert.equal(agentsOfRoom(navigator.agents.get(), kernelId("k1"), "r1")[0]?.status, "idle")
+  } finally {
     await settle()
     await navigator.close()
   }

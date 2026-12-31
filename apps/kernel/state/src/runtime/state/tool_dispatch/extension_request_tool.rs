@@ -142,13 +142,20 @@ impl KernelRuntimeState {
                 let active = false;
                 if active {
                     if self.agent_can_use_app_tools_immediately(&granted_agent) {
+                        let requested_installation = args.name.as_str();
                         let mut added: Vec<_> = run_token
                             .as_deref()
                             .map(|token| {
                                 self.runtime_tool_catalog_for_current_grants(token)
                                     .0
                                     .into_iter()
-                                    .filter(|spec| !previous_listed_names.contains(&spec.name))
+                                    .filter(|spec| {
+                                        !previous_listed_names.contains(&spec.name)
+                                            || chariox_app_runtime::app_catalog::is_installation_tool_name(
+                                                &spec.name,
+                                                requested_installation,
+                                            )
+                                    })
                                     .collect()
                             })
                             .unwrap_or_default();

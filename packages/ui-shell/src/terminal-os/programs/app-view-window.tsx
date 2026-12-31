@@ -17,7 +17,9 @@ import { appViewThemeOf } from "../theme-paint.js"
 import { createBuiltInAppThemeDeliverer, loadBuiltInAppFontFaces } from "./app-view-fonts.js"
 import type { AppNavigationRequest } from "../app-deep-links.js"
 import { useAction } from "../data/use-action.js"
+import { startStoppedAppWorker } from "../data/app-worker-start.js"
 import { useAppContractUpdate } from "../data/use-app-contract-update.js"
+import { readAppStartFailure } from "./app-start-failure.js"
 import type { RemoteDevPackPayload } from "../data/use-app-dev-mode.js"
 import {
   claimOpenWithDelivery,
@@ -68,7 +70,7 @@ import { InstalledAppIcon } from "../dock.js"
 import { useScreenBlanked, useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
 import { useAppAgentPick } from "./use-app-agent-pick.js"
-import { isDictationLive, useDictation } from "../use-dictation.js"
+import { isDictationLive, useDictation, useDictationKernel } from "../use-dictation.js"
 import { reportUiError } from "../ui-error.js"
 import { notifyEmbeddedUserActivity } from "../../embedded-user-activity.js"
 import { KioskLinkContext } from "../shell-link.js"
@@ -76,7 +78,7 @@ import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { appViewStyles } from "./app-view-styles.js"
 
 const appViewPhoneStyles = `@media (max-width: 700px) {
-  .terminal-os .workspace-app-view { box-sizing: border-box; padding: 0 0 var(--phone-prompt-reserve,64px); min-width: 0; }
+  .terminal-os .workspace-app-view { box-sizing: border-box; padding: 0 0 var(--phone-prompt-reserve, calc(var(--px) * 64)); min-width: 0; }
   .terminal-os .workspace-app-view .app-view-frame { min-width: 0; overflow: hidden; }
   .terminal-os .app-view-agent-pane.placement-floating { max-width: calc(100% - var(--ap-gap) * 2); }
 }`
@@ -140,6 +142,8 @@ export const AppViewWindow = memo(function AppViewWindow({
   openWithDeliveries,
   onAckOpenWith,
   onOpenMachineUpdate,
+  hasMachineUpdate = false,
+  onOpenAppSettings,
   onCopyDraft,
   onPackRemoteFolder,
   onWatchRemoteFolder,
@@ -168,6 +172,8 @@ export const AppViewWindow = memo(function AppViewWindow({
   readonly openWithDeliveries?: readonly OpenWithDelivery[]
   readonly onAckOpenWith?: (deliveryId: string) => unknown
   readonly onOpenMachineUpdate?: (kernelId: KernelId) => void
+  readonly hasMachineUpdate?: boolean
+  readonly onOpenAppSettings?: (kernelId: KernelId) => void
   readonly onCopyDraft?: (text: string) => void | Promise<void>
   readonly onPackRemoteFolder?: (directory: string) => Promise<RemoteDevPackPayload>
   readonly onWatchRemoteFolder?: (
@@ -226,8 +232,9 @@ export const AppViewWindow = memo(function AppViewWindow({
     if (active?.trusted) active.bridge.dispatchDictation(payload)
   }
 
+  const dictationKernelId = useDictationKernel(kernelId)
   const dictation = useDictation(
-    { recorder: dictationRecorder, navigator, kernelId },
+    { recorder: dictationRecorder, navigator, kernelId: dictationKernelId },
     words => { dispatchTrustedDictation({ phase: "idle", words }) },
     message => {
       if (message) reportUiError("app-view.dictation", message)
@@ -236,7 +243,7 @@ export const AppViewWindow = memo(function AppViewWindow({
     `app-view:${kernelId}:${installationId}:${windowId}`,
     () => {
       dispatchTrustedDictation({ phase: "idle", error: "Set up dictation in Settings → Dictation, then try again." })
-      onOpenDictationSettingsRef.current?.(kernelId)
+      onOpenDictationSettingsRef.current?.(dictationKernelId)
     },
   )
   dictationActionRef.current = action => {
@@ -280,6 +287,7 @@ export const AppViewWindow = memo(function AppViewWindow({
   const [activeSlot, setActiveSlot] = useState<0 | 1>(0)
   const [phase, setPhase] = useState<"opening" | "ready" | "failed" | "blocked">("opening")
   const [contentReady, setContentReady] = useState(false)
+  const contentReadyRef = useRef(false)
   const [loadProgress, setLoadProgress] = useState<AppViewLoadProgress | null>(null)
   const [resumingHint, setResumingHint] = useState(false)
   const activeMountTokenRef = useRef(0)
@@ -358,10 +366,15 @@ export const AppViewWindow = memo(function AppViewWindow({
         bootCallTimerRef.current = null
       }
     }
+    let startFailedToken = -1
+    const updateContentReady = (ready: boolean) => {
+      contentReadyRef.current = ready
+      setContentReady(ready)
+    }
     const revealContent = (token: number) => {
-      if (!mountedRef.current || activeMountTokenRef.current !== token) return
+      if (!mountedRef.current || activeMountTokenRef.current !== token || startFailedToken === token) return
       clearContentTimers()
-      setContentReady(true)
+      updateContentReady(true)
       setLoadProgress(null)
     }
     const revealAfterBootCall = (token: number) => {
@@ -383,7 +396,7 @@ export const AppViewWindow = memo(function AppViewWindow({
     activeSlotRef.current = 0
     setActiveSlot(0)
     setPhase("opening")
-    setContentReady(false)
+    updateContentReady(false)
     setLoadProgress(null)
     setFailure(null)
     setFooter(emptyAppFooter)
@@ -475,7 +488,7 @@ export const AppViewWindow = memo(function AppViewWindow({
           clearContentTimers()
           contentReadySignaledRef.current = false
           bootCallInFlightRef.current = null
-          setContentReady(false)
+          updateContentReady(false)
           setViewGeneration(String(++mountCounter.current))
         }
         const manifestAgentPane = readManifestAgentPane(view.bundle)
@@ -491,12 +504,41 @@ export const AppViewWindow = memo(function AppViewWindow({
         const initialTheme: AppViewTheme = initialBuiltIn ? initialBuiltIn.initialTheme : baseInitialTheme
         const trackedCall: typeof view.call = (method, input, callOptions) => {
           const pending = view.call(method, input, callOptions)
+          const isBackgroundPoll = method === "view_changes" || method === "chariox.lease"
+          // Only foreground boot calls before the App has shown content can fail the window open;
+          // once the App is already visible, background polling failures during worker restart
+          // backoff keep the last-known view on screen and recover on the next successful poll.
+          const openingCall = !isStaged && !isBackgroundPoll && !contentReadyRef.current
+          if (openingCall) {
+            void pending.then(
+              () => undefined,
+              error => {
+                if (!mountedRef.current || activeMountTokenRef.current !== token || contentReadyRef.current) return
+                const detail = readAppStartFailure(error)
+                if (!detail) return
+                startFailedToken = token
+                clearContentTimers()
+                bootCallInFlightRef.current = null
+                updateContentReady(false)
+                setLoadProgress(null)
+                setFailure(
+                  detail.action === "update-app"
+                    ? { kind: "app-needs-update" }
+                    : {
+                        kind: "start-failed",
+                        message: detail.message,
+                        action: detail.action,
+                      },
+                )
+                setPhase("failed")
+              },
+            )
+          }
           if (
             !isStaged
             && activeMountTokenRef.current === token
             && bootCallInFlightRef.current === null
-            && method !== "view_changes"
-            && method !== "chariox.lease"
+            && !isBackgroundPoll
           ) {
             const tracked = pending.then(() => undefined, () => undefined)
             bootCallInFlightRef.current = tracked
@@ -553,7 +595,7 @@ export const AppViewWindow = memo(function AppViewWindow({
         contentReadySignaledRef.current = false
         bootCallInFlightRef.current = null
         setFailure(null)
-        setContentReady(false)
+        updateContentReady(false)
         setLoadProgress(null)
         setPhase("opening")
       },
@@ -595,7 +637,7 @@ export const AppViewWindow = memo(function AppViewWindow({
       onFailed: reason => {
         clearContentTimers()
         bootCallInFlightRef.current = null
-        setContentReady(false)
+        updateContentReady(false)
         setLoadProgress(null)
         setFailure(reason ?? { kind: "failed" })
         setPhase("failed")
@@ -603,7 +645,7 @@ export const AppViewWindow = memo(function AppViewWindow({
       onRefused: guidance => {
         clearContentTimers()
         bootCallInFlightRef.current = null
-        setContentReady(false)
+        updateContentReady(false)
         setLoadProgress(null)
         setFailure(null)
         setContainmentGuidance(guidance)
@@ -1066,6 +1108,11 @@ export const AppViewWindow = memo(function AppViewWindow({
   const machineLabel = kernelEntry?.machineName?.trim() || kernelEntry?.name?.trim() || null
   const isUpdateNeeded = failure?.kind === "needs-update"
   const isAppUpdateNeeded = phase === "failed" && failure?.kind === "app-needs-update"
+  const isStartFailed = phase === "failed" && failure?.kind === "start-failed"
+  const startAppWorker = useAction("app-view.start-worker", async () => {
+    await startStoppedAppWorker(navigator, kernelId, installationId)
+    sessionRef.current?.retry()
+  })
   const appContractUpdate = useAppContractUpdate({
     active: isAppUpdateNeeded,
     developer,
@@ -1082,7 +1129,9 @@ export const AppViewWindow = memo(function AppViewWindow({
       ? (appContractUpdate.state.kind === "idle"
         ? formatAppUpdateRequiredMessage(title)
         : appContractUpdate.state.message)
-      : `Could not open ${title}. Try again.`
+      : isStartFailed
+        ? failure.message
+        : `Could not open ${title}. Open it again.`
   const appIconNode = appIcon
     ? <span className="app-view-placeholder-icon" data-app-view-icon="image"><AppIconArtwork src={appIcon} /></span>
     : <span className="app-view-placeholder-icon" data-app-view-icon="fallback"><InstalledAppIcon icon={null} /></span>
@@ -1273,6 +1322,57 @@ export const AppViewWindow = memo(function AppViewWindow({
                     {appContractUpdate.state.kind === "store-error" ? "Try again" : "Check again"}
                   </button>
                 )
+              ) : isStartFailed ? (
+                <div className="app-view-failure-actions">
+                  {failure.action === "start" ? (
+                    <button
+                      type="button"
+                      className="button-inverted"
+                      data-action="start-app-worker"
+                      disabled={startAppWorker.busy}
+                      onClick={() => void startAppWorker.run()}
+                    >
+                      {startAppWorker.busy ? "Starting…" : "Start App"}
+                    </button>
+                  ) : failure.action === "open-settings" && onOpenAppSettings ? (
+                    <button
+                      type="button"
+                      className="button-inverted"
+                      data-action="open-app-settings"
+                      onClick={() => onOpenAppSettings(kernelId)}
+                    >
+                      Open Settings
+                    </button>
+                  ) : failure.action === "update-machine" && hasMachineUpdate && onOpenMachineUpdate ? (
+                    <>
+                      <button
+                        type="button"
+                        className="button-inverted"
+                        data-action="update-app-machine"
+                        onClick={() => onOpenMachineUpdate(kernelId)}
+                      >
+                        Update Chariox
+                      </button>
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        data-action="retry-app-view"
+                        onClick={() => sessionRef.current?.retry()}
+                      >
+                        Open again
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="button-inverted"
+                      data-action="retry-app-view"
+                      onClick={() => sessionRef.current?.retry()}
+                    >
+                      Open again
+                    </button>
+                  )}
+                </div>
               ) : (
                 <button
                   type="button"
@@ -1280,7 +1380,7 @@ export const AppViewWindow = memo(function AppViewWindow({
                   data-action="retry-app-view"
                   onClick={() => sessionRef.current?.retry()}
                 >
-                  Retry
+                  Open again
                 </button>
               )}
             </PlaceholderView>

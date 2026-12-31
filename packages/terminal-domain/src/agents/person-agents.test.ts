@@ -9,7 +9,7 @@ import { noAssistants, personAssistantRows } from "../navigator/assistants-store
 import { navigatorOutline } from "../navigator/outline.js"
 import { applySnapshot as applyRooms, noRooms } from "../navigator/rooms-store.js"
 import { entry, kernelId, snapshot } from "../navigator/test-support.js"
-import type { PersonInbox } from "../notification-center/person-inbox.js"
+import { personInboxResource, type PersonInbox } from "../notification-center/person-inbox.js"
 import type { RoomInteraction } from "../room/room-state.js"
 import { agentsPanelView } from "./agents-panel-view.js"
 import { noAgentsPanelFilters } from "./agents-panel-state.js"
@@ -154,6 +154,91 @@ test("row 2448: Assistants (hosted in hidden Rooms) count in totals identically 
   assert.deepEqual(
     personAgents({ ...base, inboxes: withAssistantCard, assistants: overlappingAssistants }).totals,
     reachable.totals,
+  )
+
+  // Row 2995: a working assistant with an open inbox card still counts as Working (never Waiting);
+  // once its turn ends (activity -> waiting), the counts shift from Working to Waiting.
+  const withWorkingAssistantCard = new Map([
+    [
+      mac,
+      {
+        cards: [
+          ...withAssistantCard.get(mac)!.cards,
+          card("hidden-asst-work", "ag-asst-work", "Continue with branch?"),
+        ],
+        mutes: [],
+        appRules: [],
+      },
+    ],
+  ])
+  assert.deepEqual(
+    personAgents({ ...base, inboxes: withWorkingAssistantCard, assistants }).totals,
+    reachable.totals,
+  )
+  const afterWorkingAssistantTurnEnds = {
+    ...assistants,
+    [mac]: assistants[mac].map(item =>
+      item.assistant_id === "asst-work" ? { ...item, activity: "waiting" as const } : item,
+    ),
+  }
+  assert.deepEqual(
+    personAgents({ ...base, inboxes: withWorkingAssistantCard, assistants: afterWorkingAssistantTurnEnds }).totals,
+    { ...reachable.totals, working: reachable.totals.working - 1, waiting: reachable.totals.waiting + 1 },
+  )
+
+  // Row 2995: a parsed needs_you kernel question from a helper (`agent_id: null`,
+  // `related_agent_id: helper`, `shown_in_agent_id: root`, `origin.agent_id: helper`) stays
+  // visible in the Inbox while leaving the idle root Assistant counted as Idle (not Waiting).
+  const parsedHelperInbox = personInboxResource.sanitize({
+    cards: [
+      {
+        card_id: "work-blocked-helper-99",
+        session_id: "hidden-asst-idle",
+        snoozed_until_ms: null,
+        origin: {
+          kind: "assistant",
+          label: "Quiet",
+          agent_id: "ag-helper-99",
+          agent_name: "Quiet",
+          room_title: "Quiet",
+          item_target: { kind: "open_assistant", session_id: "hidden-asst-idle" },
+        },
+        body: {
+          needs_you: {
+            interaction: {
+              surface: "card",
+              card_type: "Question",
+              id: "work-blocked-helper-99",
+              kernel_operation_id: "work-blocked-helper-99",
+              related_agent_id: "ag-helper-99",
+              shown_in_agent_id: "ag-asst-idle",
+              kind: "choice",
+              level: "warning",
+              title: "Question",
+              message: "Helper asks which file to edit?",
+              requested_at_ms: 500,
+              choices: [{ id: "dismiss", label: "Dismiss" }],
+            },
+          },
+        },
+      },
+    ],
+    mutes: [],
+  })
+  assert.ok(parsedHelperInbox && parsedHelperInbox.cards.length === 1, "helper card stays visible in Inbox")
+  const helperCard = parsedHelperInbox.cards[0]!
+  assert.equal(helperCard.kind, "needs_you")
+  assert.equal(helperCard.interaction.agentId, null)
+  assert.equal(helperCard.interaction.relatedAgentId, "ag-helper-99")
+  assert.equal(helperCard.interaction.shownInAgentId, "ag-asst-idle")
+  assert.equal(helperCard.origin.agentId, "ag-helper-99")
+  const withHelperCard = new Map([
+    [mac, { cards: [...withAssistantCard.get(mac)!.cards, helperCard], mutes: [], appRules: [] }],
+  ])
+  assert.deepEqual(
+    personAgents({ ...base, inboxes: withHelperCard, assistants }).totals,
+    reachable.totals,
+    "a helper's card displayed at the idle root assistant must not count the root as Waiting",
   )
 })
 

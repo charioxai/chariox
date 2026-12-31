@@ -241,6 +241,11 @@ impl RelayClientState {
         self.connected_relay_url.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_pair_directly(&self, worker: chariox_relay::protocol::RelayKernelPresence) {
+        self.peer_direct.test_install_worker(worker);
+    }
+
     pub(crate) fn direct_worker(
         &self,
         id: &str,

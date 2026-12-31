@@ -188,7 +188,12 @@ impl KernelRuntimeState {
                         .and_then(|profile| profile.usage_limit_reset_at_ms(agent.model(), now))
                 })
                 .or_else(|| crate::provider::usage_limit_reset_at_ms(&failure.reason, now))
-                .map(super::usage_limit_runtime::clock)
+                .map(|at_ms| {
+                    super::usage_limit_runtime::clock(
+                        at_ms,
+                        self.owned.owner_time_zone().as_deref(),
+                    )
+                })
         });
         plain_call_agent_failure_cause(failure.kind, usage_reset_clock.flatten().as_deref())
     }

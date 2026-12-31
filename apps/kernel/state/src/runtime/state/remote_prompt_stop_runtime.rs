@@ -325,25 +325,46 @@ impl KernelRuntimeState {
         }
     }
 
-    /// The worker sends a turn's completion once: whichever request fetched it, it proves that a
-    /// stopped turn is over.
-    pub fn note_completions_of_stopped_runs(
+    /// Only a completion for this lease, run and settled home turn proves the stop.
+    fn stopped_run_ended<'a>(
+        &self,
+        run: &UnstoppedWorkerRun,
+        binding: &crate::agent::RemoteAgentBinding,
+        worker_run: &str,
+        mut completed: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        run.binding.execution_lease_id == binding.execution_lease_id
+            && run.binding.worker_kernel_id == binding.worker_kernel_id
+            && run.binding.leased_agent_id == binding.leased_agent_id
+            && (run.worker_provider_run_id.is_empty() || run.worker_provider_run_id == worker_run)
+            && completed.any(|id| id == run.home_prompt_id)
+            && self.home_turn_is_settled(run)
+    }
+
+    pub(super) fn note_completions_of_stopped_runs(
         &self,
         room_id: &str,
         agent_id: &str,
-        home_prompt_ids: &[String],
-    ) -> Result<(), DaemonError> {
-        if home_prompt_ids.is_empty() {
-            return Ok(());
+        receipt: &super::remote_prompt_ending_runtime::ProjectionReceipt,
+    ) -> Result<bool, DaemonError> {
+        if receipt.stopped_prompt_ids.is_empty() {
+            return Ok(false);
         }
+        let mut noted = false;
         for run in self.stops_not_over_where(|run| {
             run.room_id == room_id
                 && run.agent_id == agent_id
-                && home_prompt_ids.contains(&run.home_prompt_id)
+                && self.stopped_run_ended(
+                    run,
+                    &receipt.binding,
+                    &receipt.worker_run,
+                    receipt.stopped_prompt_ids.iter().map(String::as_str),
+                )
         })? {
-            self.discharge_worker_stop(run)?;
+            self.discharge_worker_stop_with_projection_ack(run, receipt.sequence)?;
+            noted = true;
         }
-        Ok(())
+        Ok(noted)
     }
 
     /// Takes and drops what the worker still holds of a stopped turn that no longer runs there:
@@ -421,14 +442,27 @@ impl KernelRuntimeState {
                             ),
                         )?;
                     }
-                    if completions.iter().any(|completion| {
-                        completion.home_prompt_id.as_deref() == Some(&run.home_prompt_id)
-                    }) {
-                        // Kept before it is acknowledged, for the case that the next answer is lost.
-                        self.discharge_worker_stop(run.clone())?;
+                    let completed = completions
+                        .iter()
+                        .filter(|c| !c.is_notification_end())
+                        .filter_map(|c| c.home_prompt_id.as_deref());
+                    if self.stopped_run_ended(run, &run.binding, &worker_provider_run_id, completed)
+                    {
+                        let receipt = super::remote_prompt_ending_runtime::ProjectionReceipt {
+                            binding: run.binding.clone(),
+                            sequence: projection_sequence,
+                            worker_run: worker_provider_run_id.clone(),
+                            stopped_prompt_ids: vec![run.home_prompt_id.clone()],
+                            accepted: false,
+                        };
+                        if let Err(error) =
+                            self.save_projection_receipt(&run.room_id, &run.agent_id, &receipt)
+                        {
+                            self.retry_stopped_projection(&run.room_id, &run.agent_id, receipt);
+                            return Err(error);
+                        }
                         answer = WorkerStopAnswer::Stopped;
-                    }
-                    if let Some(sequence) = projection_sequence {
+                    } else if let Some(sequence) = projection_sequence {
                         self.acknowledge_remote_projection(&run.binding, sequence)?;
                     }
                     // A worker that keeps the run answers with its state when nothing is left.

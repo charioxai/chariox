@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::runtime::bounded_process::BoundedCommandExt as _;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -59,11 +59,22 @@ struct CachedWorktreeLabel {
 pub struct RoomListCaller<'a> {
     user_id: &'a str,
     config: &'a DaemonConfigProjectionStore,
+    /// Cards some agent holds: they do not ask for the person yet.
+    held_by_agents: HashSet<String>,
 }
 
 impl<'a> RoomListCaller<'a> {
     pub fn new(user_id: &'a str, config: &'a DaemonConfigProjectionStore) -> Self {
-        Self { user_id, config }
+        Self {
+            user_id,
+            config,
+            held_by_agents: HashSet::new(),
+        }
+    }
+
+    pub fn holding(mut self, held_by_agents: HashSet<String>) -> Self {
+        self.held_by_agents = held_by_agents;
+        self
     }
 
     fn user_id(&self) -> &str {
@@ -94,6 +105,7 @@ struct CachedSessionSummaries {
     metaagent_event_revision: u64,
     external_working_generation: u64,
     external_working_agents: BTreeMap<String, BTreeSet<String>>,
+    held_by_agents: HashSet<String>,
     projection_revision: u64,
     entries: HashMap<String, CachedSessionSummaryEntry>,
     summaries: Arc<[RoomListSessionSummary]>,
@@ -137,6 +149,7 @@ impl RoomListSessionSummaryProjectionStore {
                 && cached.metaagent_event_revision == metaagent_event_revision
                 && cached.external_working_generation == external_working_generation
                 && &cached.external_working_agents == external_working_agents
+                && cached.held_by_agents == caller.held_by_agents
                 && cached_session_sources_match(cached, runtime_sessions, caller)
         }) {
             return ProjectedSessionSummaries {
@@ -223,6 +236,7 @@ impl RoomListSessionSummaryProjectionStore {
                 metaagent_event_revision,
                 external_working_generation,
                 external_working_agents: external_working_agents.clone(),
+                held_by_agents: caller.held_by_agents.clone(),
                 projection_revision,
                 entries,
                 summaries: Arc::clone(&summaries),
@@ -571,6 +585,7 @@ fn build_room_list_snapshot_from_summaries(
         provider_accounts: Vec::new(),
         git_credentials: Vec::new(),
         assistants: Vec::new(),
+        assistant_default_cleared_at_ms: None,
     })
 }
 
@@ -873,6 +888,11 @@ fn refresh_room_list_projected_activity(
 ) {
     let member_id = caller.member_id_in(session);
     summary.activity = room_list_session_activity_summary(session, &member_id);
+    summary.activity.pending_interaction_count -= session
+        .active_interactions()
+        .iter()
+        .filter(|card| card.is_card() && caller.held_by_agents.contains(card.id()))
+        .count();
     for agent_summary in &mut summary.agents {
         let Some(agent) = session
             .agents()

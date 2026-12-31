@@ -425,6 +425,7 @@ impl KernelRuntimeState {
                 tracing::debug!(%error, "uninstalled App catalog refresh failed");
             }
         }
+        let _ = crate::boundary_stores::mcp_catalog_changes().send(());
     }
 
     pub async fn revoke_agent_app(

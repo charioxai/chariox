@@ -15,7 +15,7 @@ export type AgentPaneCommand =
   | { readonly kind: "copy"; readonly index?: number }
   | { readonly kind: "imagePreview"; readonly action: "open" | "close" | "previous" | "next" | "toggle_zoom"; readonly index?: number }
   | { readonly kind: "find"; readonly action?: "open" | "close" | "next" | "previous"; readonly query?: string }
-  | { readonly kind: "cancelWait"; readonly taskId?: string; readonly startedAtMs?: number; readonly wakeId?: string }
+  | { readonly kind: "cancelWait"; readonly all?: boolean; readonly taskId?: string; readonly startedAtMs?: number; readonly wakeId?: string }
 
 export interface AgentPaneCommandEnvelope {
   readonly command: AgentPaneCommand

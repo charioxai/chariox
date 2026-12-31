@@ -3,7 +3,8 @@
 // Settings > Apps: installed Chariox Apps (including background/headless Apps with their state and Uninstall)
 // and the selected machine's browser restart & signed-in sites controls in one uniform row layout.
 import { memo, useEffect, useRef, useState } from "react"
-import { appDisplayName, isSystemAppId, kernelSupportsBrowserH264, kernelSupportsBrowserRestart, kernelSupportsBrowserSignedInSites, type AppInstallationRecord, type KernelBrowserH264, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
+import { appDisplayName, isSystemAppId, kernelSupportsBrowserH264, kernelSupportsBrowserRestart, type AppInstallationRecord, type KernelBrowserH264, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
+import { kernelSupportsBrowserSignedInSites } from "@chariox/terminal-domain/settings-actions"
 import { appInstallationsResource, builtinAppsMissingResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { AgentTextsSetting } from "./agent-texts-setting.js"
@@ -14,6 +15,7 @@ import { useResource } from "./data/use-resource.js"
 import { DictationMenu } from "./dictation-menu.js"
 import { InstalledAppIcon } from "./dock.js"
 import { ActionControl } from "./action-control.js"
+import { useSlowSetting } from "./choice-row.js"
 import { Icon } from "./icon.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useBrowserH264 } from "./data/use-browser-h264.js"
@@ -21,6 +23,7 @@ import { useBrowserRestart, type BrowserRestartMode, type BrowserRestartProgress
 import { useBrowserSignedInSites, type BrowserSitesState } from "./data/use-browser-signed-in-sites.js"
 import { useSettingsCommands } from "./ui-actions/settings-commands.js"
 import type { UninstallAppTarget } from "./uninstall-app-confirm.js"
+import "./press-styles.js"
 
 export type UninstallAppRequest = UninstallAppTarget
 
@@ -38,13 +41,14 @@ function appStateLabel(app: AppInstallationRecord, system: boolean): string {
 function browserStateLabel(
   state: BrowserRestartProgress | undefined,
   sitesStatus?: BrowserSitesState["status"],
+  slow?: boolean,
 ): string {
   if (state === "starting") return "Starting…"
   if (state === "started") return "Started"
   if (state === "restarting") return "Restarting…"
   if (state === "restarted") return "Restarted"
   if (sitesStatus === "stopped") return "Stopped"
-  if (sitesStatus === "loading") return "Checking…"
+  if (sitesStatus === "loading") return slow ? "Loading…" : ""
   return "Running"
 }
 
@@ -140,26 +144,34 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
       ...(app.generation ? { generation: app.generation } : {}),
     })
   }
+  const hasMoreMenu = Boolean((canOpen || canUpdate) && canUninstall)
   return (<>
-    <div className="status-row settings-kernel settings-kernel-management-row settings-app-row" data-settings-installed-app={app.installationId} data-settings-app-id={app.appId} data-settings-kernel={kernel.id} data-has-view={String(app.hasView !== false)} data-app-state={state}>
-      <InstalledAppIcon icon={app.icon ?? null} compact />
-      <span className="settings-app-identity">
-        <span className="settings-kernel-name">{name}</span>
-        {hasRules || subtitle ? <small className="settings-app-meta">{[hasRules ? agentGroupsSummary(app.agentGroups, app.appId) : "", subtitle].filter(Boolean).join(" · ")}</small> : null}
-      </span>
-      {hasRules && !app.admissionPaused && !needsUpdate ? null : <small className="nav-row-count" data-settings-app-state>{state}</small>}
-      {hasRules || canUpdate || canOpen || canUninstall ? <span className="status-row-actions">
-        {hasRules ? <button type="button" className="button-secondary settings-app-action" data-action="app-agent-rules" aria-haspopup="dialog" aria-label={`What agents may do in ${name}`} onClick={() => setRulesOpen(true)}>Agents</button> : null}
-        {canUpdate ? <button type="button" className="button-secondary settings-app-action" data-action="update-installed-app" disabled={updating} aria-label={`Update ${name}`} onClick={appUpdate.startUpdate}>{updating ? "Updating…" : "Update"}</button> : null}
-        {canOpen ? <button type="button" className="button-secondary settings-app-action" data-action="open-installed-app" aria-label={`Open ${name}`} onClick={() => openApp!(kernel.id, { installationId: app.installationId, name, ...(app.windowMode ? { windowMode: app.windowMode } : {}) })}>Open</button> : null}
-        {(canOpen || canUpdate) && canUninstall ? <button ref={moreRef} type="button" className="button-secondary settings-app-action settings-app-more" data-action="app-row-menu" data-installation-id={app.installationId} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`More actions for ${name}`} onClick={() => setMenuOpen(open => !open)}><Icon name="more-vertical" /></button>
-          : canUninstall ? <button type="button" className="button-danger settings-app-action" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}>Uninstall</button> : null}
-        {menuOpen && moreRef.current ? (
-          <DictationMenu trigger={moreRef.current} label={`${name} actions`} className="settings-app-uninstall-menu" below close={() => setMenuOpen(false)}>
-            <button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}><Icon name="trash" /><span>Uninstall</span></button>
-          </DictationMenu>
-        ) : null}
-      </span> : null}
+    <div
+      className="status-row settings-kernel settings-kernel-management-row settings-app-row"
+      data-settings-installed-app={app.installationId}
+      data-settings-app-id={app.appId}
+      data-settings-kernel={kernel.id}
+      data-has-view={String(app.hasView !== false)}
+      data-app-state={state}
+    >
+    <InstalledAppIcon icon={app.icon ?? null} compact />
+    <span className="settings-app-identity">
+      <span className="settings-kernel-name">{name}</span>
+      {hasRules || subtitle ? <small className="settings-app-meta">{[hasRules ? agentGroupsSummary(app.agentGroups, app.appId) : "", subtitle].filter(Boolean).join(" · ")}</small> : null}
+    </span>
+    {hasRules && !app.admissionPaused && !needsUpdate ? null : <small className="nav-row-count" data-settings-app-state>{state}</small>}
+    {hasRules || canUpdate || canOpen || canUninstall ? <span className="status-row-actions">
+      {hasRules ? <button type="button" className="button-secondary settings-app-action" data-action="app-agent-rules" aria-haspopup="dialog" aria-label={`What agents may do in ${name}`} onClick={() => setRulesOpen(true)}>Agents</button> : null}
+      {canUpdate ? <button type="button" className="button-secondary settings-app-action" data-action="update-installed-app" disabled={updating} aria-label={`Update ${name}`} onClick={appUpdate.startUpdate}>{updating ? "Updating…" : "Update"}</button> : null}
+      {canOpen ? <button type="button" className="button-secondary settings-app-action" data-action="open-installed-app" aria-label={`Open ${name}`} onClick={() => openApp!(kernel.id, { installationId: app.installationId, name, ...(app.windowMode ? { windowMode: app.windowMode } : {}) })}>Open</button> : null}
+      {hasMoreMenu ? <button ref={moreRef} type="button" className="button-secondary settings-app-action settings-app-more" data-action="app-row-menu" data-installation-id={app.installationId} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`More actions for ${name}`} onClick={() => setMenuOpen(open => !open)}><Icon name="more-vertical" /></button>
+        : canUninstall ? <button type="button" className="button-danger settings-app-action" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}>Uninstall</button> : null}
+      {menuOpen && moreRef.current ? (
+        <DictationMenu trigger={moreRef.current} label={`${name} actions`} className="settings-app-uninstall-menu" below close={() => setMenuOpen(false)}>
+          <button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}><Icon name="trash" /><span>Uninstall</span></button>
+        </DictationMenu>
+      ) : null}
+    </span> : null}
     </div>
     {needsUpdate && updateError ? <p className="settings-accounts-note" data-settings-app-update-error={app.installationId}>{updateError}</p> : null}
     {app.hasActiveRelease ? <AppAgentPermissions navigator={navigator} kernel={kernel} installationId={app.installationId} name={name} /> : null}
@@ -192,7 +204,14 @@ const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigato
   return (
     <>
       {visible.map(app => (
-        <InstalledAppRow key={`${kernel.id}:${app.installationId}`} kernel={kernel} app={app} navigator={navigator} openApp={openApp} onUninstallApp={onUninstallApp} />
+        <InstalledAppRow
+          key={`${kernel.id}:${app.installationId}`}
+          kernel={kernel}
+          app={app}
+          navigator={navigator}
+          openApp={openApp}
+          onUninstallApp={onUninstallApp}
+        />
       ))}
       {missing.state === "data" && missing.data ? <p className="settings-accounts-note" data-builtin-apps-missing>{missing.data}</p> : null}
     </>
@@ -201,15 +220,30 @@ const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigato
 
 /** Which video codec the machine's browser and screens may use. The kernel owns the choice, so every client shows the same one. */
 const BrowserVideoSetting = memo(function BrowserVideoSetting({ kernel, service }: { readonly kernel: OutlineKernel; readonly service: KernelBrowserH264 }) {
-  const { value, run } = useBrowserH264(service, kernel.id)
+  const { value, error, retry, run } = useBrowserH264(service, kernel.id)
+  const pending = value === null && !error
+  const slow = useSlowSetting(pending)
   return (
     <div data-settings-browser-video={kernel.id}>
-      <div className="notification-exit-switch device-switch-row">
-        <label>
+      {error ? (
+        <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-setting-error="browser-h264">
           <span className="settings-kernel-name">H.264 video</span>
-          <input type="checkbox" className="device-switch" role="switch" data-setting="browser-h264" aria-label={`H.264 video on ${kernel.name}`} checked={value ?? false} disabled={value === null} onChange={event => { void run(event.currentTarget.checked).catch(() => {}) }} />
-        </label>
-      </div>
+          <small className="nav-row-count">Could not load H.264 video setting.</small>
+          <button type="button" className="button-secondary settings-app-action" data-action="retry-browser-h264" onClick={retry}>Try again</button>
+        </div>
+      ) : (
+        <div className="notification-exit-switch device-switch-row">
+          <label>
+            <span className="settings-kernel-name">H.264 video</span>
+            {value === null
+              ? <>
+                {slow ? <small className="nav-row-count" data-setting-loading-text="browser-h264">Loading…</small> : null}
+                <span className="device-switch" data-setting-pending="browser-h264" aria-hidden="true" style={{ visibility: "hidden" }} />
+              </>
+              : <input type="checkbox" className="device-switch" role="switch" data-setting="browser-h264" aria-label={`H.264 video on ${kernel.name}`} checked={value} onChange={event => { void run(event.currentTarget.checked).catch(() => {}) }} />}
+          </label>
+        </div>
+      )}
       <p className="settings-accounts-note">OpenH264 Video Codec provided by Cisco Systems, Inc.</p>
       <p className="settings-accounts-note">Turning this off also stops hardware H.264, so video can use more of this machine’s processor.</p>
     </div>
@@ -231,7 +265,12 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
   const allRestartable = host ? kernels.filter(kernel => !kernel.shared && kernelSupportsBrowserRestart(kernel)) : []
   const restartable = allRestartable.filter(kernel => kernel.id === selected?.id)
   const siteKernels = restartable.filter(kernelSupportsBrowserSignedInSites)
-  const { byKernel, signingOut, refresh, signOut } = useBrowserSignedInSites(host, siteKernels.map(kernel => kernel.id), navigator)
+  const { byKernel, signingOut, holdReorder, refresh, signOut } = useBrowserSignedInSites(host, siteKernels.map(kernel => kernel.id), navigator)
+  const anySitesLoading = siteKernels.some(kernel => {
+    const sitesState = byKernel.get(kernel.id)
+    return !sitesState || sitesState.status === "loading"
+  })
+  const sitesSlow = useSlowSetting(anySitesLoading)
 
   useEffect(() => {
     const previous = prevSitesStatusRef.current
@@ -288,12 +327,22 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                   <span className="settings-app-identity">
                     <span className="settings-kernel-name">Browser</span>
                   </span>
-                  <small className="nav-row-count" data-settings-app-state>{browserStateLabel(state, sitesStatus)}</small>
+                  <small className="nav-row-count" data-settings-app-state data-deferred-loading={state === undefined && sitesStatus === "loading" ? "true" : undefined}>{browserStateLabel(state, sitesStatus, sitesSlow)}</small>
                   <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={action.busy} aria-label={action.ariaLabel} onClick={() => { void runBrowserAction(kernel, action.mode).catch(() => {}) }}>{action.label}</button></ActionControl>
                 </div>
                 {supportsSites ? (
-                  <div className="settings-kernels" data-settings-browser-sites={kernel.id} aria-label="Signed-in sites">
-                    {!sitesState || sitesState.status === "loading" ? <small className="nav-row-count" data-signed-in-sites-loading>Checking signed-in sites…</small>
+                  <div
+                    className="settings-kernels"
+                    data-settings-browser-sites={kernel.id}
+                    aria-label="Signed-in sites"
+                    onPointerDown={() => holdReorder(true)}
+                    onPointerUp={() => holdReorder(false)}
+                    onPointerCancel={() => holdReorder(false)}
+                  >
+                    {sitesState?.stale && (sitesState.status === "ready" || sitesState.status === "stopped") ? (
+                      <small className="nav-row-count" role="status" data-signed-in-sites-stale="true">Offline — showing last known signed-in sites.</small>
+                    ) : null}
+                    {!sitesState || sitesState.status === "loading" ? <small className="nav-row-count" data-signed-in-sites-loading data-deferred-loading="true" aria-hidden={!sitesSlow}>{sitesSlow ? "Loading…" : "\u00a0"}</small>
                       : sitesState.status === "stopped" ? <small className="nav-row-count" data-signed-in-sites-stopped>Start the browser to view signed-in sites.</small>
                       : sitesState.status === "error" ? (
                         <div className="status-row settings-kernel settings-kernel-management-row">

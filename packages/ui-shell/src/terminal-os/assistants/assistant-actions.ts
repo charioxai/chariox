@@ -43,26 +43,33 @@ function assistantAccountProfile(
 
 const NO_PROVIDER_SIGN_IN_MESSAGE = "No provider is signed in on this machine. Sign in through Accounts."
 
+const normalizeEffort = (value: string | undefined): string | undefined => {
+  const trimmed = value?.trim()
+  return !trimmed || trimmed === "default" || trimmed === "null" ? undefined : trimmed
+}
+
 /**
- * Resolves the provider, model, and account for a new or default assistant using the same
+ * Resolves the provider, model, account, and effort for a new or default assistant using the same
  * `resolveNewRoom` rules as the prompt bar, never inventing a hardcoded provider such as `claude`.
  */
 function resolveAssistantProviderAndModel(
   machineId: KernelId,
   launch: KernelLaunch | undefined,
   formRows: readonly { readonly key: string; readonly value: string }[] | undefined,
-  picks: { readonly provider?: string; readonly model?: string; readonly account?: string },
-): { readonly provider: string | null; readonly model: string | undefined; readonly accountFromRows: string | undefined } {
+  picks: { readonly provider?: string; readonly model?: string; readonly account?: string; readonly variant?: string },
+): { readonly provider: string | null; readonly model: string | undefined; readonly accountFromRows: string | undefined; readonly effort: string | undefined } {
   const rows = formRows ?? (launch
     ? resolveNewRoom({ kernelId: machineId, kernelName: "", launch, alias: "", picks, now: Date.now() }).rows
     : undefined)
   const rowValue = (key: string) => rows?.find(row => row.key === key)?.value || undefined
   const provider = rowValue("provider") ?? picks.provider ?? null
   if (!provider) {
-    return { provider: null, model: undefined, accountFromRows: undefined }
+    return { provider: null, model: undefined, accountFromRows: undefined, effort: undefined }
   }
   const model = rowValue("model") ?? picks.model ?? undefined
-  return { provider, model, accountFromRows: rowValue("account") }
+  const variantRow = rows?.find(row => row.key === "variant")
+  const effort = normalizeEffort(variantRow !== undefined ? variantRow.value : picks.variant)
+  return { provider, model, accountFromRows: rowValue("account"), effort }
 }
 
 export async function runCreateAssistant(options: {
@@ -81,7 +88,7 @@ export async function runCreateAssistant(options: {
     return
   }
   const launch = await waitForLaunchReady(options.navigator, target.id)
-  const { provider, model } = resolveAssistantProviderAndModel(target.id, launch, undefined, {})
+  const { provider, model, effort } = resolveAssistantProviderAndModel(target.id, launch, undefined, {})
   if (!provider) {
     options.announce(NO_PROVIDER_SIGN_IN_MESSAGE)
     return
@@ -94,6 +101,7 @@ export async function runCreateAssistant(options: {
       provider,
       ...(model ? { model } : {}),
       accountProfile,
+      ...(effort ? { effort } : {}),
       makeDefault: false,
     })
     options.openAssistant(created)
@@ -140,12 +148,12 @@ export async function resolveAndEnsureDefaultAssistant(options: {
   readonly machineId: KernelId
   readonly launch?: ReturnType<typeof launchOf>
   readonly formRows: readonly { readonly key: string; readonly value: string }[] | undefined
-  readonly picks: { readonly provider?: string; readonly model?: string; readonly account?: string }
+  readonly picks: { readonly provider?: string; readonly model?: string; readonly account?: string; readonly variant?: string }
   readonly ensure: (draft: EnsureDefaultAssistantInput) => Promise<PersonAssistantRow | null>
   /** Tells the person why no Assistant was started; their words stay in the composer. */
   readonly refuse: (reason: string) => void
 }): Promise<PersonAssistantRow | null> {
-  const { provider, model, accountFromRows } = resolveAssistantProviderAndModel(options.machineId, options.launch, options.formRows, options.picks)
+  const { provider, model, accountFromRows, effort } = resolveAssistantProviderAndModel(options.machineId, options.launch, options.formRows, options.picks)
   if (!provider) {
     options.refuse(NO_PROVIDER_SIGN_IN_MESSAGE)
     return null
@@ -165,6 +173,7 @@ export async function resolveAndEnsureDefaultAssistant(options: {
     provider,
     ...(model ? { model } : {}),
     accountProfile,
+    ...(effort ? { effort } : {}),
   })
 }
 
@@ -267,7 +276,7 @@ export async function sendFirstAssistantPrompt(c: {
   readonly request: number | null
   readonly preEnsureEdits: number
   readonly draft: PromptDraft
-  readonly hold: { readonly before: Promise<unknown>; readonly release: () => void }
+  readonly hold: { readonly before: Promise<unknown> | null; readonly release: () => void }
   readonly ensuring: (on: boolean) => void
   readonly ensure: () => Promise<PersonAssistantRow | null>
   readonly adopt: (request: number, row: PersonAssistantRow) => boolean
@@ -275,7 +284,7 @@ export async function sendFirstAssistantPrompt(c: {
   readonly clearIfUntouched: (edits: number) => void
   readonly handoff: (row: PersonAssistantRow, pendingSend: { readonly preEnsureEdits: number; readonly sent: PromptDraft }) => Promise<{ readonly preserveDraft: boolean }>
   readonly redraw: () => void
-  readonly deliver: (row: PersonAssistantRow, sent: PromptDraft, preserveDraft: boolean, after: Promise<unknown>) => Promise<void>
+  readonly deliver: (row: PersonAssistantRow, sent: PromptDraft, preserveDraft: boolean, after: Promise<unknown> | null) => Promise<void>
 }): Promise<void> {
   try {
     let made: PersonAssistantRow | null

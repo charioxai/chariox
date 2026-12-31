@@ -243,6 +243,12 @@ impl<'a> ReplayState<'a> {
         if replayed_event_count > 0 {
             self.refresh_restored_session_projections()?;
         }
+        if let Some(app) = self.app {
+            for (key, sequence) in durable_state.worker_stop_projection_acks()? {
+                app.operational_history_store()
+                    .save_remote_projection_acknowledgement(&key, sequence)?;
+            }
+        }
         let replay_ms = replay_started.elapsed().as_millis();
         diagnostics.log_summary();
 
@@ -534,6 +540,26 @@ impl<'a> ReplayState<'a> {
                     self.agents
                         .apply_committed_agent_fields(&prompt_state.agent_id, &committed)?;
                     self.refresh_restored_agent_session_projection(&prompt_state.session_id)?;
+                }
+                // Even a finished settlement may have lost its operational receipt. Restore
+                // the sequence at this event's binding before a queued repeat can run.
+                if let (Some(app), Some(ending)) =
+                    (self.app, prompt_state.remote_settlement.as_ref())
+                {
+                    if let (Some(sequence), Some(leased)) = (
+                        ending.projection_sequence,
+                        ending.leased_agent_id.as_deref(),
+                    ) {
+                        let agent = self.agents.get_agent(&prompt_state.agent_id)?;
+                        if let Some(binding) = agent
+                            .remote_execution()
+                            .filter(|b| b.leased_agent_id == leased)
+                        {
+                            let key = format!("{}:{}", binding.worker_kernel_id, leased);
+                            app.operational_history_store()
+                                .save_remote_projection_acknowledgement(&key, sequence)?;
+                        }
+                    }
                 }
                 self.sessions.note_session_activity(
                     &prompt_state.session_id,

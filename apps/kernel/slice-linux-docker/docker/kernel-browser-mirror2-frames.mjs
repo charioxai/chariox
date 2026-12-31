@@ -50,6 +50,61 @@ export const rebaseDelta = (delta, slot) => apply(delta, DELTA(slot), 'delta');
 // A child's focused leaf and selection in viewer ids (its page sees only the owner focused).
 const rebaseFocus = (header, slot) => { const { focused, selection } = rebaseDelta({ focused: header.focused, selection: header.selection }, slot); return { focused, focus_visible: header.focus_visible === true, selection }; };
 
+const intersectRect = (a, b) => {
+  const x = Math.max(a[0], b[0]), y = Math.max(a[1], b[1]);
+  const w = Math.max(0, Math.min(a[0] + a[2], b[0] + b[2]) - x);
+  const h = Math.max(0, Math.min(a[1] + a[3], b[1] + b[3]) - y);
+  return [x, y, w, h];
+};
+const rectVisibleArea = (rect, viewport) => {
+  if (!Array.isArray(rect) || rect.length !== 4 || !viewport || !(viewport.width > 0 && viewport.height > 0)) return 0;
+  const [, , w, h] = intersectRect(rect, [0, 0, viewport.width, viewport.height]);
+  return w * h;
+};
+// Prioritize visible frames first, then frames ahead in the scroll direction (attached before entering view),
+// then nearby frames behind, then far off-screen frames, and hidden/0x0 frames last.
+function framePriority(rect, viewport, scrollDirY = 0, scrollDirX = 0) {
+  if (!Array.isArray(rect) || rect.length !== 4 || !(rect[2] > 0 && rect[3] > 0)) {
+    return { tier: 3, visible: 0, distance: Infinity, rawDistance: Infinity };
+  }
+  if (!viewport || !(viewport.width > 0 && viewport.height > 0)) {
+    return { tier: 1, visible: 0, distance: 0, rawDistance: 0 };
+  }
+  const visible = rectVisibleArea(rect, viewport);
+  if (visible > 0) return { tier: 0, visible, distance: 0, rawDistance: 0 };
+  const dyBelow = Math.max(0, rect[1] - viewport.height);
+  const dyAbove = Math.max(0, -(rect[1] + rect[3]));
+  const dxRight = Math.max(0, rect[0] - viewport.width);
+  const dxLeft = Math.max(0, -(rect[0] + rect[2]));
+  const aheadY = Math.max(viewport.height * 2, 1200);
+  const behindY = Math.max(viewport.height * 0.75, 450);
+  const aheadX = Math.max(viewport.width * 1.5, 600);
+  const behindX = Math.max(viewport.width * 0.5, 300);
+  const yLimit = scrollDirY < 0 ? (dyAbove > 0 ? aheadY : behindY) : (dyBelow > 0 ? aheadY : behindY);
+  const xLimit = scrollDirX < 0 ? (dxLeft > 0 ? aheadX : behindX) : (dxRight > 0 ? aheadX : behindX);
+  const dy = dyBelow + dyAbove, dx = dxRight + dxLeft;
+  const rawDistance = Math.hypot(dy, dx);
+  const inLookAhead = dy <= yLimit && dx <= xLimit;
+  const yAhead = scrollDirY < 0 ? dyAbove : dyBelow;
+  const yBehind = scrollDirY < 0 ? dyBelow : dyAbove;
+  const xAhead = scrollDirX < 0 ? dxLeft : dxRight;
+  const xBehind = scrollDirX < 0 ? dxRight : dxLeft;
+  const weighted = (yAhead * 0.5) + yBehind + (xAhead * 0.5) + xBehind;
+  return { tier: inLookAhead ? 1 : 2, visible: 0, distance: inLookAhead ? weighted : rawDistance, rawDistance };
+}
+const comparePriority = (a, b) =>
+  (a.tier - b.tier)
+  || (a.tier === 0 ? b.visible - a.visible : a.distance - b.distance)
+  || (a.rawDistance - b.rawDistance);
+const canEvictVictim = (incoming, victim, viewport) => {
+  if (!victim || victim.tier === 0) return false;
+  if (incoming.tier === 0) return true;
+  if (incoming.tier > 1) return false;
+  const keepMargin = Math.max((viewport?.height ?? 800) * 0.75, 500);
+  if (victim.rawDistance <= keepMargin) return false;
+  return comparePriority(incoming, victim) < 0;
+};
+
 export class MirrorFrames {
   constructor(mirror) { this.mirror = mirror; this.failures = []; }
   // Private diagnostics (fixed CDP step labels only), bounded.
@@ -151,18 +206,61 @@ export class MirrorFrames {
     }
     return ops;
   }
+  // Allocate monotonic frame slots within 1..999 so rebased resource keys (`r<slot*1e6+k>`) stay within the viewer's
+  // 9-digit schema without ever reusing an evicted slot on the same viewer document (the next credit resets at >= 900).
+  nextSlot(stream) {
+    if ((stream.frameSlot ?? 0) >= 999) return null;
+    return ++stream.frameSlot;
+  }
+  disposeChild(stream, entry) {
+    const child = entry?.child;
+    if (!child?.connection?.send || !stream?.id) return;
+    const drop = `globalThis.__charioxMirror2?.drop?.(${JSON.stringify(String(stream.id))})`;
+    const params = { expression: drop, ...(Number.isSafeInteger(child.contextId) ? { contextId: child.contextId } : {}), returnByValue: true };
+    Promise.resolve(child.connection.send('Runtime.evaluate', params, child.sessionId)).catch(() => {});
+  }
+  // Evict a far-off-screen attached frame without touching Chrome's live iframe DOM (so playing media never restarts).
+  evict(stream, entry, ops) {
+    const slots = [];
+    const collect = target => {
+      slots.push(target.slot);
+      this.disposeChild(stream, target);
+      for (const nested of [...stream.frames.values()]) if (nested.hostSlot === target.slot) collect(nested);
+    };
+    collect(entry);
+    for (const slot of slots) {
+      this.mirror.regions?.retireSlot?.(stream, slot);
+      if (stream.tileHashes) for (const id of [...stream.tileHashes.keys()]) if (slotOf(id) === slot) stream.tileHashes.delete(id);
+      if (stream.opaqueStills) for (const id of [...stream.opaqueStills]) if (slotOf(id) === slot) stream.opaqueStills.delete(id);
+      if (stream.realStills) for (const id of [...stream.realStills]) if (slotOf(id) === slot) stream.realStills.delete(id);
+      if (stream.resources) for (const [key, res] of [...stream.resources]) if (res?.slot === slot) stream.resources.delete(key);
+    }
+    this.forget(stream, entry, { evicting: true });
+    if (entry.hostSlot === 0) {
+      const pendingPublish = Boolean(stream.regionRecords && !stream.regionRecords.has(entry.owner));
+      (stream.deferredFrames ??= new Map()).set(entry.owner, { hostSlot: entry.hostSlot, depth: entry.depth, ...(pendingPublish ? { pendingPublish: true } : {}) });
+    }
+    ops.push({ op: 'children', id: entry.owner, children: [], nodes: [] });
+  }
+  async measureRects(host, ids) {
+    if (!ids.length || typeof this.mirror?.evaluate !== 'function') return null;
+    const raw = await this.mirror.evaluate(host, `${host.ref}.frameRects(${JSON.stringify(ids)})`).catch(() => null);
+    return raw && typeof raw === 'object' ? raw : null;
+  }
   // A child document mounted under its owner (an element of `host`, at slot `hostSlot`): its records, ops and resources in
   // viewer ids, with the cross-origin frames it hosts attached below it.
   async mount(host, hostSlot, stream, owner, frame, policy, tab, depth, holdBulk = false) {
     // A src mutation can replace the mirror owner while Chrome keeps its frame.
     // Its observer belongs to this subscription: only the new owner may drain it.
     for (const previous of [...stream.frames.values()]) if (previous.child.frame.id === frame.id) this.forget(stream, previous);
-    const slot = ++stream.frameSlot;
+    const slot = this.nextSlot(stream);
+    if (!slot) throw new Error('MP-11: frame slot budget exhausted');
     const child = await this.world(host, frame, stream.id);
     const loaderId = await this.loaderId(child);
     const snap = await this.snapshot(child, loaderId, policy, tab, slot, stream, holdBulk);
     const entry = { slot, owner, child, loaderId, hostSlot, depth, documentId: rebaseId(snap.nodes[0].id, slot), scroll: JSON.stringify(snap.scroll), fragment: snap.fragment ?? null, focus: rebaseFocus(snap, slot), playing: snap.media_playing === true, opaqueCount: Number.isInteger(snap.opaque_count) ? snap.opaque_count : 0, pendingSheets: [...(snap.deferredRawSheets ?? [])] };
     stream.frames.set(owner, entry); stream.frameSlots.set(slot, entry);
+    stream.deferredFrames?.delete(owner);
     const records = snap.nodes.map(r => rebaseRecord(r, slot));
     // The child's own fragment (its header) is its document record's (protocol 503).
     records[0] = { ...records[0], parent: owner, ...(entry.fragment ? { fragment: entry.fragment } : {}) };
@@ -181,27 +279,140 @@ export class MirrorFrames {
     this.mirror.opaque(records, [...nested.opaque, ...hidden]);
     out.records.push(...nested.records); out.ops.push(...nested.ops); if (nested.sheetOps?.length) (out.sheetOps ??= []).push(...nested.sheetOps); out.resources.push(...(nested.resources ?? []));
   }
-  // Attach every foreign frame named in this packet's records (ids of `hostSlot`'s document); others become
-  // opaque regions. Returns rebased child snapshot records (document under owner).
+  // Attach every foreign frame named in this packet's records (ids of `hostSlot`'s document); frames that cannot be
+  // attached become opaque regions, while top-level frames deferred solely by MAX_FRAMES stay kind:'frame' so scroll
+  // rebalancing can attach them ahead of the viewport without reloading Chrome's live iframe.
   async attach(host, stream, foreignIds, policy, tab, hostSlot = 0, depth = 1, holdBulk = false) {
     const out = { records: [], ops: [], sheetOps: [], opaque: [] };
     if (!foreignIds.length) return out;
     const owners = depth > MAX_DEPTH ? new Map() : await this.owners(host);
+    const candidates = [];
     for (const id of foreignIds) {
       const frame = owners.get(hostSlot ? localId(id) : id);
-      if (!frame || stream.frames.size >= MAX_FRAMES) { this.failed('unowned', `${owners.size} owners`); out.opaque.push(id); continue; }
+      if (!frame) { this.failed('unowned', `${owners.size} owners`); out.opaque.push(id); continue; }
+      candidates.push({ id, frame });
+    }
+    if (!candidates.length) return out;
+    const viewport = this.mirror?.host?.pageSize?.(tab?.tab_id ?? stream.tab_id) ?? null;
+    const scrollDirY = stream.scrollDirY ?? 0, scrollDirX = stream.scrollDirX ?? 0;
+    let rects = null;
+    if (hostSlot === 0 && (stream.frames.size + candidates.length > MAX_FRAMES || candidates.length > 1)) {
+      const topAttached = [...stream.frames.values()].filter(entry => entry.hostSlot === 0).map(entry => entry.owner);
+      rects = await this.measureRects(host, [...new Set([...candidates.map(c => c.id), ...topAttached])]);
+      if (rects) {
+        for (const item of candidates) item.score = framePriority(rects[item.id], viewport, scrollDirY, scrollDirX);
+        candidates.sort((a, b) => comparePriority(a.score, b.score));
+      }
+    }
+    for (const item of candidates) {
+      if ((stream.frameSlot ?? 0) >= 999) {
+        if (hostSlot === 0) (stream.deferredFrames ??= new Map()).set(item.id, { hostSlot, depth, pendingPublish: true });
+        else out.opaque.push(item.id);
+        continue;
+      }
+      if (stream.frames.size >= MAX_FRAMES) {
+        if (hostSlot === 0) {
+          let victim = null;
+          if (rects && item.score) {
+            for (const entry of stream.frames.values()) {
+              if (entry.hostSlot !== 0) continue;
+              const score = framePriority(rects[entry.owner], viewport, scrollDirY, scrollDirX);
+              if (canEvictVictim(item.score, score, viewport) && (!victim || comparePriority(score, victim.score) > 0)) {
+                victim = { entry, score };
+              }
+            }
+          }
+          if (victim) {
+            this.evict(stream, victim.entry, out.ops);
+          } else {
+            (stream.deferredFrames ??= new Map()).set(item.id, { hostSlot, depth, pendingPublish: true });
+            continue;
+          }
+        } else {
+          this.failed('unowned', `${owners.size} owners`);
+          out.opaque.push(item.id);
+          continue;
+        }
+      }
       try {
-        const mounted = await this.mount(host, hostSlot, stream, id, frame, policy, tab, depth, holdBulk);
+        const mounted = await this.mount(host, hostSlot, stream, item.id, item.frame, policy, tab, depth, holdBulk);
         out.records.push(...mounted.records); out.ops.push(...mounted.ops); if (mounted.sheetOps?.length) out.sheetOps.push(...mounted.sheetOps); out.resources = [...(out.resources ?? []), ...mounted.resources];
-      } catch (error) { this.failed('attach', error); out.opaque.push(id); }
+      } catch (error) { this.failed('attach', error); out.opaque.push(item.id); }
+    }
+    return out;
+  }
+  // Rebalance top-level cross-origin frames across scroll: evict far-off-screen observers and mount
+  // visible or scroll-direction look-ahead frames BEFORE they enter the viewport.
+  async rebalance(stream, policy, tab, holdBulk = false) {
+    const out = { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
+    if (!stream.deferredFrames?.size) return out;
+    for (const [owner, meta] of [...stream.deferredFrames]) {
+      if (stream.frames.has(owner) || (!meta?.pendingPublish && stream.regionRecords && !stream.regionRecords.has(owner))) {
+        stream.deferredFrames.delete(owner);
+      }
+    }
+    if (!stream.deferredFrames.size) return out;
+    const parent = this.mirror.parentWorld?.(stream) ?? stream.world;
+    if (!parent) return out;
+    const deferredIds = [...stream.deferredFrames.keys()];
+    const topAttached = [...stream.frames.values()].filter(entry => entry.hostSlot === 0);
+    const rects = await this.measureRects(parent, [...new Set([...deferredIds, ...topAttached.map(e => e.owner)])]);
+    if (!rects) return out;
+    const viewport = this.mirror?.host?.pageSize?.(tab?.tab_id ?? stream.tab_id) ?? null;
+    const scrollDirY = stream.scrollDirY ?? 0, scrollDirX = stream.scrollDirX ?? 0;
+    const freeSlots = Math.max(0, MAX_FRAMES - stream.frames.size);
+    const wanting = deferredIds
+      .map(owner => ({ owner, meta: stream.deferredFrames.get(owner), score: framePriority(rects[owner], viewport, scrollDirY, scrollDirX) }))
+      .filter(item => item.score.tier <= 1 || (freeSlots > 0 && item.score.tier <= 2))
+      .sort((a, b) => comparePriority(a.score, b.score));
+    if (!wanting.length) return out;
+    const victims = topAttached
+      .map(entry => ({ entry, score: framePriority(rects[entry.owner], viewport, scrollDirY, scrollDirX) }))
+      .sort((a, b) => comparePriority(b.score, a.score));
+    const plan = [];
+    let available = freeSlots;
+    const usedVictims = new Set();
+    for (const item of wanting) {
+      if (available > 0) {
+        plan.push({ item, victim: null });
+        available--;
+      } else {
+        const victim = victims.find(v => !usedVictims.has(v.entry.owner) && canEvictVictim(item.score, v.score, viewport));
+        if (!victim) continue;
+        usedVictims.add(victim.entry.owner);
+        plan.push({ item, victim: victim.entry });
+      }
+    }
+    if (!plan.length) return out;
+    const owners = await this.owners(parent);
+    for (const { item, victim } of plan) {
+      if ((stream.frameSlot ?? 0) >= 999) break;
+      const frame = owners.get(item.owner);
+      if (!frame) { stream.deferredFrames.delete(item.owner); continue; }
+      if (stream.frames.size >= MAX_FRAMES) {
+        if (!victim || stream.frames.get(victim.owner) !== victim) continue;
+        this.evict(stream, victim, out.ops);
+      }
+      try {
+        const mounted = await this.mount(parent, 0, stream, item.owner, frame, policy, tab, item.meta?.depth ?? 1, holdBulk);
+        out.ops.push({ op: 'children', id: item.owner, children: [mounted.records[0].id], nodes: mounted.records }, ...mounted.ops);
+        if (mounted.sheetOps?.length) out.sheetOps.push(...mounted.sheetOps);
+        out.resources.push(...mounted.resources);
+        if ((stream.frames.get(item.owner)?.opaqueCount ?? 0) > 0 || mounted.records.some(r => r.kind === 'tile' || r.foreign)) out.opaqueGrew = true;
+      } catch (error) {
+        if (error?.mirrorReason === 'css_incomplete') throw error;
+        stream.deferredFrames.delete(item.owner);
+        this.failed('rebalance', error);
+      }
     }
     return out;
   }
   // The entry and everything mounted below it are gone (navigated child, lost world).
-  forget(stream, entry) {
+  forget(stream, entry, { evicting = false } = {}) {
     stream.frames.delete(entry.owner); stream.frameSlots.delete(entry.slot);
+    if (!evicting && stream.deferredFrames?.size > 0) stream.scrollRebalancePending = true;
     if (stream.deferredSheets?.length) stream.deferredSheets = stream.deferredSheets.filter(op => slotOf(op.id) !== entry.slot);
-    for (const nested of [...stream.frames.values()]) if (nested.hostSlot === entry.slot) this.forget(stream, nested);
+    for (const nested of [...stream.frames.values()]) if (nested.hostSlot === entry.slot) this.forget(stream, nested, { evicting });
   }
   hasPendingSheets(stream) {
     for (const entry of stream.frames?.values() ?? []) if (entry.pendingSheets?.length) return true;
@@ -225,7 +436,7 @@ export class MirrorFrames {
     return out;
   }
   // The world an entry's owner element lives in.
-  hostWorld(stream, entry) { return entry.hostSlot ? stream.frameSlots.get(entry.hostSlot)?.child : this.mirror.parentWorld(stream); }
+  hostWorld(stream, entry) { return entry.hostSlot ? stream.frameSlots.get(entry.hostSlot)?.child : this.mirror.parentWorld?.(stream); }
   // Deltas of attached children; a navigated child is re-snapshotted under its owner.
   async drain(stream, policy, tab, holdBulk = false) {
     const out = { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
@@ -312,19 +523,25 @@ export class MirrorFrames {
       return {...base,scroll_gen:(Number.isSafeInteger(base.scroll_gen)?base.scroll_gen:0)+(Number.isSafeInteger(extra?.scroll_gen)?extra.scroll_gen:0)};
     };
     const currentChild = async entry => await this.loaderId(entry.child).catch(() => null) === entry.loaderId;
+    const viewport = this.mirror?.host?.pageSize?.(tab?.tab_id ?? stream.tab_id) ?? null;
+    const topOwners = [...stream.frames.values()].filter(e => !e.hostSlot).map(e => e.owner);
+    const topRects = viewport && topOwners.length ? await this.measureRects(parent, topOwners) : null;
     for(const [owner,entry] of [...stream.frames]){
       if(stream.frames.get(owner)!==entry)continue;
+      if(!entry.hostSlot&&topRects&&Object.hasOwn(topRects,owner)&&rectVisibleArea(topRects[owner],viewport)<=0)continue;
       const host=this.hostWorld(stream,entry),at=entry.hostSlot?placed.get(entry.hostSlot):{offset:[0,0],distorted:false,page_origin:null};
       if(!host||!at)continue;
-      if(!await currentChild(entry)) continue;
       try {
-        await this.mirror.protectTargets(entry.child,tab,policy,`frame:${entry.child.frame.id}:${entry.loaderId}:`);
-        // A frame owner with no visible box (a 0x0 iframe in a closed dialog) holds no region; it must not fail the page's others.
+        // Check host visibility before paying child CDP calls (loaderId, protectTargets, child.regionBoxes).
         const geometry=await this.mirror.evaluate(host,`${host.ref}.regionShape(${JSON.stringify(entry.hostSlot?localId(owner):owner)})`).catch(error=>{if(error?.message==='MP-11: mirror observation unavailable')return null;throw error;});
         if(!geometry||geometry.moved)continue;
+        if(!await currentChild(entry)) continue;
+        await this.mirror.protectTargets(entry.child,tab,policy,`frame:${entry.child.frame.id}:${entry.loaderId}:`);
         const [hx,hy]=at.offset,distorted=geometry.distorted||at.distorted,content=[geometry.contentBox[0]+hx,geometry.contentBox[1]+hy,geometry.contentBox[2],geometry.contentBox[3]];
         let clip=[geometry.clip[0]+hx,geometry.clip[1]+hy,geometry.clip[2],geometry.clip[3]];
         if(at.clip)clip=intersect(clip,at.clip);
+        if(viewport)clip=intersect(clip,[0,0,viewport.width,viewport.height]);
+        if(!(clip[2]>0&&clip[3]>0))continue;
         const page_origin=entry.hostSlot?mergeOrigin(at.page_origin,geometry.page_origin):(geometry.page_origin??null);
         const boxes=(await this.mirror.evaluate(entry.child,`${entry.child.ref}.regionBoxes()`)).filter(b=>!stream.frames.has(rebaseId(b.id,entry.slot)));
         if(!await currentChild(entry)) continue;
@@ -350,15 +567,43 @@ export class MirrorFrames {
     const up = await this.origin(stream, stream.frameSlots.get(entry.hostSlot), top), [sx, sy] = [up[2] ?? 1, up[3] ?? 1];
     return [up[0] + sx * own[0], up[1] + sy * own[1], sx * (own[2] ?? 1), sy * (own[3] ?? 1)];
   }
-  // Viewport boxes of child opaque regions, in top-level coordinates.
-  async opaqueBoxes(stream, parent) {
+  // Viewport boxes of child opaque regions, in top-level coordinates, clipped to the visible top-level page so off-screen frames cost no bytes or CDP calls.
+  async opaqueBoxes(stream, parent, viewport = this.mirror?.host?.pageSize?.(stream.tab_id) ?? null) {
     const out = [];
+    if (!stream.frames?.size) return out;
+    const vp = viewport && viewport.width > 0 && viewport.height > 0 ? [0, 0, viewport.width, viewport.height] : null;
+    const topOwners = [...stream.frames.values()].filter(e => !e.hostSlot).map(e => e.owner);
+    const topRects = vp && topOwners.length ? await this.measureRects(parent, topOwners) : null;
+    const topClip = new Map();
     for (const [owner, entry] of stream.frames) {
+      if (!entry.hostSlot) {
+        if (topRects && Object.hasOwn(topRects, owner)) {
+          const rect = topRects[owner];
+          if (!rect || rectVisibleArea(rect, viewport) <= 0) continue;
+          topClip.set(entry.slot, intersectRect(rect, vp));
+        } else if (vp) {
+          topClip.set(entry.slot, vp);
+        }
+      } else {
+        const hostClip = topClip.get(entry.hostSlot);
+        if (topRects && !hostClip) continue;
+        if (hostClip) topClip.set(entry.slot, hostClip);
+      }
       try {
         const origin = await this.origin(stream, entry, parent);
         const boxes = await this.mirror.evaluate(entry.child, `${entry.child.ref}.opaqueBoxes()`);
         const place = box => [origin[0] + (origin[2] ?? 1) * box[0], origin[1] + (origin[3] ?? 1) * box[1], (origin[2] ?? 1) * box[2], (origin[3] ?? 1) * box[3]];
-        for (const { id, box, ink, distorted, tag, foreign, posterOnly } of boxes) if (!foreign || !stream.frames.has(rebaseId(id, entry.slot))) out.push({ id: rebaseId(id, entry.slot), box: place(box), ...(ink ? { ink: place(ink) } : {}), ...(foreign ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(distorted ? { distorted, tag } : {}) });
+        const clip = topClip.get(entry.slot) ?? vp;
+        for (const { id, box, ink, distorted, tag, foreign, posterOnly } of boxes) {
+          if (foreign && stream.frames.has(rebaseId(id, entry.slot))) continue;
+          const placedBox = place(box);
+          const placedInk = ink ? place(ink) : null;
+          if (clip) {
+            const [, , vw, vh] = intersectRect(placedInk ?? placedBox, clip);
+            if (!(vw > 0 && vh > 0)) continue;
+          }
+          out.push({ id: rebaseId(id, entry.slot), box: placedBox, ...(placedInk ? { ink: placedInk } : {}), ...(foreign ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(distorted ? { distorted, tag } : {}) });
+        }
       } catch {}
     }
     return out;

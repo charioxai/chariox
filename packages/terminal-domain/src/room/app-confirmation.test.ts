@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
+import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { appConfirmationRows } from "./app-confirmation.js"
 import { readRoomSnapshot } from "./room-state.js"
 
@@ -11,7 +12,7 @@ const choices = [{ id: "confirm", label: "Confirm", reply: "confirm", style: "pr
 const frame = { installation_id: "campaign", app_id: "com.chariox.campaign", app_name: "Campaign", publisher_id: "com.chariox", publisher_name: "Chariox", action_name: "pay", group_name: "Pay for campaigns", labels: ["spends"], input: "{\n  \"amount\": 1200\n}" }
 const view = { browser_region: { tab_id: "tab-1", ref: "backend:42", generation: 1, document_id: "doc", origin: "https://app.campaign.example", rect: { x: 0, y: 0, width: 480, height: 120 }, viewport_width: 1280, viewport_height: 800 } }
 const card = (id: string, extra: Record<string, unknown> = {}) => ({ surface: "card", card_type: "app_view_confirmation", id, agent_id: "a1", kind: "choice", level: "warning", title: "Confirm pay", message: "Campaign by Chariox asks you to confirm pay.", requested_at_ms: 5, timeout_sec: 300, choices, app_confirmation: frame, view, ...extra })
-const snapshot = (...active_interactions: unknown[]) => ({ SessionState: { session: { id: "room-1", title: "Ads", owner_user_id: "local", agents: [{ id: "a1", name: "Marketer", provider: "codex", model: "m", status: "running" }], active_interactions }, agent_activity: {} } })
+const snapshot = (...active_interactions: unknown[]) => recordedSessionStateReply({ session: { id: "room-1", title: "Ads", owner_user_id: "local", agents: [{ id: "a1", name: "Marketer", provider: "codex", model: "m", status: "running" }], active_interactions }, agent_activity: {} })
 
 test("an App confirmation card carries the kernel's App and publisher frame", () => {
   const { interactions } = readRoomSnapshot(snapshot(card("app-confirm-1")), "room-1")

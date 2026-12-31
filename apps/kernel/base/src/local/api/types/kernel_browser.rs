@@ -119,6 +119,9 @@ pub enum KernelBrowserCommand {
         /// Protocol 1024: retained font digests passed with `inline_initial_packet` (<= 128, each 24 hex chars).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         known_fonts: Vec<String>,
+        /// Protocol 1135 (row 3011): background prewarm; never loads, wakes, or mirrors a postponed tab.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefetch: Option<bool>,
     },
     /// MP-08/MP-10: protocol 482 `wait_ms` (<= 2000) makes a v2 credit a long
     /// poll answered by the next page change; credits apply in sequence.
@@ -208,6 +211,9 @@ pub enum KernelBrowserCommand {
         /// the focused view at full rate while other watched views lower fps.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         focused: Option<bool>,
+        /// Protocol 1135 (row 3011): background prewarm; never loads, wakes, or streams a postponed tab.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prefetch: bool,
     },
     DisplayNext {
         subscription_id: String,

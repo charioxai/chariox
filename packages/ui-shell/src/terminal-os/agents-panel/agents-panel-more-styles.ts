@@ -15,10 +15,10 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-filters-wide .agents-filter.plain { flex: 0 0 auto; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-filters-compact { opacity: 0; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-filters-wide { opacity: 1; transition-delay: var(--motion-120); }
-.terminal-os .agents-cell-where { display: grid; min-width: 0; grid-template-columns: minmax(var(--size-48), 1fr) minmax(0, max-content); grid-auto-rows: var(--panel-line-height); gap: 0 var(--size-8); align-items: center; opacity: 0; transition: opacity var(--motion-160); }
+.terminal-os .agents-cell-where { display: grid; min-width: 0; grid-template-columns: minmax(var(--size-48), 1fr) minmax(0, max-content); grid-auto-rows: var(--size-20); gap: 0 var(--size-8); align-items: center; opacity: 0; transition: opacity var(--motion-160); }
 /* Expanded rows are two lines like their text: the compact third line (machine and Room) takes no height there, and the Room column
    puts the Project and the machine side by side under the Room. */
-.terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-content { grid-template-rows: var(--panel-line-height) minmax(0, auto) 0; overflow: hidden; }
+.terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-content { grid-template-rows: var(--size-20) minmax(0, auto) 0; overflow: hidden; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row[data-waiting-line] .room-agent-content { grid-template-rows: none; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row[data-waiting-line] .room-agent-route { display: none; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-secondary[data-empty="true"],
@@ -26,10 +26,10 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-where-room { grid-column: 1 / -1; }
 .terminal-os .agents-where-project:only-child, .terminal-os .agents-where-room + .agents-where-project:last-child, .terminal-os .agents-where-machine:only-child, .terminal-os .agents-where-room + .agents-where-machine { grid-column: 1 / -1; }
 .terminal-os .agents-cell-where > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .agents-panel[data-width="expanded"] .agents-cell-where { opacity: 1; transition-delay: var(--motion-140); margin-left: var(--panel-column-gap); }
+.terminal-os .agents-panel[data-width="expanded"] .agents-cell-where { opacity: 1; transition-delay: var(--motion-140); margin-left: var(--size-10); }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-route { opacity: 0; height: 0; overflow: hidden; contain: inline-size; }
 .terminal-os .agents-row .room-agent-route { transition: opacity var(--motion-160); }
-.terminal-os .agents-filter-menu { position: fixed; z-index: 400; width: calc(var(--px) * 200); }
+.terminal-os .agents-filter-menu { position: fixed; z-index: var(--z-menu); width: var(--size-200); }
 .terminal-os .agents-filter-menu .agent-option-choice { justify-content: space-between; }
 .terminal-os .agents-filter-popover { width: calc(var(--px) * 236); }
 .terminal-os .agents-filter-popover .agent-option-row { grid-template-columns: auto minmax(0, 1fr) auto; }
@@ -40,7 +40,7 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-panel[data-width="expanded"] .agents-row:hover { border-radius: var(--density-radius); }
 .terminal-os .agents-section-actions { display: inline-flex; gap: calc(var(--density-pad-block) / 2); margin-left: auto; opacity: 0; }
 .terminal-os .agents-section:hover .agents-section-actions, .terminal-os .agents-section-actions:focus-within { opacity: 1; }
-.terminal-os .agents-section-action { display: grid; width: var(--panel-header-height); height: var(--panel-header-height); padding: 0; place-items: center; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--muted); cursor: var(--cursor-pointer); }
+.terminal-os .agents-section-action { display: grid; width: var(--size-20); height: var(--size-20); padding: 0; place-items: center; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--muted); cursor: var(--cursor-pointer); }
 .terminal-os .agents-section-action:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .agents-section-action .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
 .terminal-os .agents-now { color: color-mix(in srgb, var(--ink) 82%, var(--muted)); }
@@ -61,8 +61,8 @@ export const agentsPanelMoreStyles = `
    (subgrid), so every row's columns line up; the agent column (name + status marks) and the Room column each fit their widest line up to
    a compact cap with one gap token between them, while a trailing flexible track, never narrower than the Usage column's widest value or
    header, stretches rows, headers and empty states to the panel width: Agent and Where give way first. */
-.terminal-os .agents-panel.agents-panel[data-width="expanded"] { width: max-content; min-width: min(var(--panel-expanded-min), var(--panel-expanded)); max-width: var(--panel-expanded); }
-.terminal-os .agents-panel[data-width="expanded"] .agents-list { display: grid; grid-template-columns: fit-content(var(--panel-agent-max)) fit-content(calc(var(--panel-where-max) + var(--panel-column-gap))) minmax(max-content, 1fr); column-gap: 0; align-content: start; }
+.terminal-os .agents-panel.agents-panel[data-width="expanded"] { width: max-content; min-width: min(calc(var(--px) * 524), var(--panel-expanded)); max-width: var(--panel-expanded); }
+.terminal-os .agents-panel[data-width="expanded"] .agents-list { display: grid; grid-template-columns: fit-content(calc(var(--px) * 224)) fit-content(calc(var(--size-200) + var(--size-10))) minmax(max-content, 1fr); column-gap: 0; align-content: start; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-list[data-has-where="false"] { grid-template-columns: minmax(0, 1fr) minmax(max-content, auto); }
 .terminal-os .agents-panel[data-width="expanded"] .agents-list[data-has-where="false"] :is(.agents-head-where, .agents-cell-where) { display: none; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-list > .agents-empty { grid-column: 1 / -1; }

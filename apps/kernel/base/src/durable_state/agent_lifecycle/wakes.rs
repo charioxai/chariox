@@ -11,6 +11,10 @@ use types::{AgentWake, WakeEnd};
 
 /// Per-agent bound on armed wakes; an agent cancels before arming more.
 pub const MAX_ACTIVE_WAKES: i64 = 32;
+/// Typed kernel error code when a wait or wake ended (fired, exited, lost, or cancelled) before an owner cancel landed.
+pub const WAIT_ALREADY_ENDED_CODE: &str = "wait_already_ended";
+/// Typed kernel error code when cancelling a task's wait cannot close the task because other open obligations remain.
+pub const WAIT_HAS_OTHER_OPEN_WORK_CODE: &str = "wait_has_other_open_work";
 /// Per-agent bound on retained finished wakes (the projection shows 64).
 const FINISHED_WAKES_RETAINED: i64 = 64;
 pub const ARMED: &[&str] = &["scheduled", "starting", "running", "cancelling"];
@@ -1219,13 +1223,14 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 save(tx, &t)?;
                 cancel_settle(tx, &mut wake, now)?;
                 let mut t = load(tx, &wake.task_id)?;
-                if wake.detail[CANCEL_ASKED_BY_OWNER] == true
-                    && super::settled_waits::close_if_last_owner_cancel(tx, &mut t)?
-                {
-                    t.revision += 1;
-                    save(tx, &t)?;
+                if wake.detail[CANCEL_ASKED_BY_OWNER] == true {
+                    handle_cancel_receipt(tx, &wake)?;
+                    if super::settled_waits::close_if_last_owner_cancel(tx, &mut t)? {
+                        t.revision += 1;
+                        save(tx, &t)?;
+                        mark_owner_wait_closed(&mut wake);
+                    }
                     record_owner_cancel_work_notice(tx, &wake)?;
-                    mark_owner_wait_closed(&mut wake);
                 } else if t.state != ExecutionState::Waiting
                     || wake.detail[CANCEL_ASKED_BY_AGENT] == true
                 {
@@ -1270,15 +1275,19 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 return Err(error("stale or foreign owner wake cancellation"));
             }
             if terminal(&wake) && wake.state != "cancelled" {
-                return Err(error(format!(
-                    "{} already ended as {}; reload its current state",
-                    wake.kind, wake.state
-                )));
+                return Err(DaemonError::MachineRequest {
+                    code: WAIT_ALREADY_ENDED_CODE.into(),
+                    message: format!(
+                        "{} already ended as {}; reload its current state",
+                        wake.kind, wake.state
+                    ),
+                });
             }
-            // Row 868: the person ended the wait of a turn that already ended; the agent reads it as
-            // a notice at its next turn, and the cancellation starts none. A yield on it still gets
-            // the receipt while other sources remain; when this is the last source of a non-goal
-            // wait, the wait ends quietly right here with notice=true.
+            // Row 868 + Row 3029: the person ending one wait source never starts a turn by itself.
+            // A physical source (watched process or placed job) settles on supervisor exit
+            // confirmation; any non-physical source settles right here with its cancel receipt
+            // handled, `notice = true` for the agent's next turn, and closes the wait quietly if
+            // no other live source remains on a non-goal wait.
             let mut notice = task.state != ExecutionState::Waiting;
             if !terminal(&wake) && wake.state != "cancelling" {
                 // A watched process or placed job settles once its supervisor confirms exit.
@@ -1319,10 +1328,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         obligation.status = "cancelled".into();
                         obligation.dispatch_state = "cancelled".into();
                     }
-                    if notice {
-                        handle_cancel_receipt(tx, &wake)?;
-                    } else if super::settled_waits::close_if_last_owner_cancel(tx, &mut task)? {
-                        notice = true;
+                    handle_cancel_receipt(tx, &wake)?;
+                    notice = true;
+                    if super::settled_waits::close_if_last_owner_cancel(tx, &mut task)? {
                         mark_owner_wait_closed(&mut wake);
                     }
                 }
@@ -1537,9 +1545,10 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                             });
                         }
                     }
-                    return Err(error(
-                        "the wait has already ended; reload its current state",
-                    ));
+                    return Err(DaemonError::MachineRequest {
+                        code: WAIT_ALREADY_ENDED_CODE.into(),
+                        message: "the wait has already ended; reload its current state".into(),
+                    });
                 }
             };
             if t.goal.is_some() {
@@ -1591,9 +1600,11 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 .iter()
                 .any(AgentObligation::requires_resolution)
             {
-                return Err(error(
-                    "the agent has other open work; cancel the agent's work to end it",
-                ));
+                return Err(DaemonError::MachineRequest {
+                    code: WAIT_HAS_OTHER_OPEN_WORK_CODE.into(),
+                    message: "the agent has other open work; cancel the agent's work to end it"
+                        .into(),
+                });
             }
             super::settled_waits::close(tx, &mut t, CANCELLED_WAIT_REASON.into())?;
             t.revision += 1;
@@ -1658,6 +1669,11 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                             }
                             Err(_) => {
                                 quarantine::registrations(tx, &t.task_id)?;
+                                tx.execute(
+                                    "DELETE FROM agent_registration_labels WHERE registration_id IN (SELECT id FROM agent_registrations WHERE task_id=?1)",
+                                    [&t.task_id],
+                                )
+                                .map_err(sql)?;
                                 tx.execute(
                                     "DELETE FROM agent_registrations WHERE task_id=?1",
                                     [&t.task_id],
@@ -1768,16 +1784,17 @@ fn settle_process_exit(
         wake.exit_code = exit_code;
         cancel_settle(tx, &mut wake, now)?;
         let mut t = load(tx, &wake.task_id)?;
-        // Row 868: a stop someone asked for ends the wait; its exit starts no turn when the
-        // owner stopped the last source of a non-goal wait, or when no yield waits on it, or when
-        // the agent asked for the stop itself (row 1738).
-        if wake.detail[CANCEL_ASKED_BY_OWNER] == true
-            && super::settled_waits::close_if_last_owner_cancel(tx, &mut t)?
-        {
-            t.revision += 1;
-            save(tx, &t)?;
+        // Row 868 + Row 3029: a stop someone asked for ends the wait source without starting a
+        // turn (whether other sources remain or this was the last source of a non-goal wait), or
+        // when no yield waits on it, or when the agent asked for the stop itself (row 1738).
+        if wake.detail[CANCEL_ASKED_BY_OWNER] == true {
+            handle_cancel_receipt(tx, &wake)?;
+            if super::settled_waits::close_if_last_owner_cancel(tx, &mut t)? {
+                t.revision += 1;
+                save(tx, &t)?;
+                mark_owner_wait_closed(&mut wake);
+            }
             record_owner_cancel_work_notice(tx, &wake)?;
-            mark_owner_wait_closed(&mut wake);
         } else if t.state != ExecutionState::Waiting || wake.detail[CANCEL_ASKED_BY_AGENT] == true {
             handle_cancel_receipt(tx, &wake)?;
         }

@@ -45,6 +45,7 @@ impl FolderSyncPeerBridge for InMemoryPeerBridge {
         let online = Arc::clone(&self.online);
         let peer_service = Arc::clone(&self.peer_service);
         let peer_machine = self.peer_machine.clone();
+        let self_machine_name = self.machine_name.clone();
         Box::pin(async move {
             if !online.load(Ordering::SeqCst) {
                 return Err("peer disconnected".to_owned());
@@ -66,6 +67,49 @@ impl FolderSyncPeerBridge for InMemoryPeerBridge {
                 RelayPeerRequest::FolderSyncNotify { sync_id } => {
                     peer_service.notify_from_peer(&sync_id)?;
                     Ok(RelayPeerResponse::FolderSyncNotified)
+                }
+                RelayPeerRequest::JoinFolderSyncPeer {
+                    sync_id,
+                    name,
+                    local_path,
+                    peer_kernel_id,
+                    peer_machine,
+                    peer_path,
+                    ignore_patterns,
+                } => {
+                    let record = FolderSyncRecord {
+                        sync_id: sync_id.clone(),
+                        name,
+                        local_path,
+                        paused: false,
+                        ignore_patterns,
+                        peers: vec![FolderSyncPeerRecord {
+                            kernel_id: peer_kernel_id,
+                            machine: peer_machine,
+                            remote_path: peer_path,
+                            state: FolderSyncState::Syncing,
+                            last_synced_ms: None,
+                            error: None,
+                            baseline: BTreeMap::new(),
+                        }],
+                        entries: BTreeMap::new(),
+                        next_clock: 0,
+                        pending_files: 0,
+                        last_synced_ms: None,
+                    };
+                    let joined_name = if self_machine_name == "laptop" {
+                        "workstation".to_owned()
+                    } else {
+                        "laptop".to_owned()
+                    };
+                    match peer_service.register_joined_sync(record) {
+                        Ok(summary) => Ok(RelayPeerResponse::FolderSyncPeerJoined {
+                            sync_id,
+                            machine_name: joined_name,
+                            local_path: summary.path,
+                        }),
+                        Err(reason) => Ok(RelayPeerResponse::FileRefused { reason }),
+                    }
                 }
                 other => Ok(serve(&peer_machine, other)),
             }
@@ -655,7 +699,7 @@ async fn row2599_removed_peer_stops_sync_without_removing_local_files() {
     assert_eq!(stopped.peers[0].state, FolderSyncState::Paused);
     assert_eq!(
         stopped.peers[0].error.as_deref(),
-        Some("This machine no longer syncs this folder.")
+        Some("workstation stopped syncing this folder.")
     );
     // A watcher wake or a later outage must not start another request.
     online.store(false, Ordering::SeqCst);
@@ -763,4 +807,546 @@ async fn row2599_absent_creator_does_not_strand_a_joining_worker() {
         b.get_sync_status(&id).unwrap().state,
         FolderSyncState::Synced
     );
+}
+
+#[tokio::test]
+async fn row2965_peer_stop_notifies_other_machine_quickly_and_resume_reenrolls() {
+    let (_tmp, a, b, _online, dir_a, dir_b, id) = setup_pair();
+    a.reconcile_once_for_test(&id).await.unwrap();
+    assert_eq!(
+        a.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Synced
+    );
+
+    // Stopping on machine B notifies machine A without waiting for a local file edit.
+    b.remove_sync(&id).unwrap();
+
+    let mut stopped = a.get_sync_status(&id).unwrap();
+    for _ in 0..40 {
+        if stopped.state == FolderSyncState::Paused
+            && stopped.peers[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("stopped syncing"))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        stopped = a.get_sync_status(&id).unwrap();
+    }
+    assert_eq!(stopped.state, FolderSyncState::Paused);
+    assert_eq!(stopped.peers[0].state, FolderSyncState::Paused);
+    assert_eq!(
+        stopped.peers[0].error.as_deref(),
+        Some("workstation stopped syncing this folder.")
+    );
+
+    // Syncing again re-enrolls machine B and copies new files.
+    fs::write(dir_a.join("after-resume.txt"), b"synced again").unwrap();
+    a.resume_sync(&id, "kernel-a").await.unwrap();
+    a.reconcile_once_for_test(&id).await.unwrap();
+    b.reconcile_once_for_test(&id).await.unwrap();
+
+    assert_eq!(
+        fs::read_to_string(dir_b.join("after-resume.txt")).unwrap(),
+        "synced again"
+    );
+    assert_eq!(
+        a.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Synced
+    );
+    assert_eq!(
+        b.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Synced
+    );
+
+    a.shutdown();
+    b.shutdown();
+}
+
+#[derive(Clone)]
+struct MeshNode {
+    machine_name: String,
+    machine: Machine,
+    service: Arc<FolderSyncService>,
+    online: Arc<AtomicBool>,
+}
+
+struct MeshPeerBridge {
+    local_kernel_id: String,
+    local_machine_name: String,
+    local_machine: Machine,
+    peers: BTreeMap<String, MeshNode>,
+}
+
+impl FolderSyncPeerBridge for MeshPeerBridge {
+    fn local_machine_name(&self) -> String {
+        self.local_machine_name.clone()
+    }
+
+    fn machine(&self) -> Machine {
+        self.local_machine.clone()
+    }
+
+    fn send_peer_request(
+        &self,
+        kernel_id: &str,
+        _machine_name: &str,
+        request: RelayPeerRequest,
+    ) -> PeerFuture {
+        let sender_kernel_id = self.local_kernel_id.clone();
+        let target = self.peers.get(kernel_id).cloned();
+        Box::pin(async move {
+            let Some(target) = target else {
+                return Err(format!("unknown peer `{sender_kernel_id}`"));
+            };
+            if !target.online.load(Ordering::SeqCst) {
+                return Err("peer disconnected".to_owned());
+            }
+            match request {
+                RelayPeerRequest::GetFolderSyncManifest { sync_id } => {
+                    if !target
+                        .service
+                        .accept_peer_request(&sync_id, &sender_kernel_id)
+                    {
+                        return Ok(RelayPeerResponse::FileRefused {
+                            reason: format!("peer is not enrolled in synced folder `{sync_id}`"),
+                        });
+                    }
+                    let Ok((machine_name, entries)) = target.service.manifest_for_peer(&sync_id)
+                    else {
+                        return Ok(RelayPeerResponse::FileRefused {
+                            reason: format!("peer is not enrolled in synced folder `{sync_id}`"),
+                        });
+                    };
+                    Ok(RelayPeerResponse::FolderSyncManifest {
+                        sync_id,
+                        machine_name,
+                        entries,
+                    })
+                }
+                RelayPeerRequest::FolderSyncNotify { sync_id } => {
+                    target.service.notify_from_peer(&sync_id)?;
+                    Ok(RelayPeerResponse::FolderSyncNotified)
+                }
+                RelayPeerRequest::JoinFolderSyncPeer {
+                    sync_id,
+                    name,
+                    local_path,
+                    peer_kernel_id: _,
+                    peer_machine,
+                    peer_path,
+                    ignore_patterns,
+                } => {
+                    let record = FolderSyncRecord {
+                        sync_id: sync_id.clone(),
+                        name,
+                        local_path,
+                        paused: false,
+                        ignore_patterns,
+                        peers: vec![FolderSyncPeerRecord {
+                            kernel_id: sender_kernel_id,
+                            machine: peer_machine,
+                            remote_path: peer_path,
+                            state: FolderSyncState::Syncing,
+                            last_synced_ms: None,
+                            error: None,
+                            baseline: BTreeMap::new(),
+                        }],
+                        entries: BTreeMap::new(),
+                        next_clock: 0,
+                        pending_files: 0,
+                        last_synced_ms: None,
+                    };
+                    match target.service.register_joined_sync(record) {
+                        Ok(summary) => Ok(RelayPeerResponse::FolderSyncPeerJoined {
+                            sync_id,
+                            machine_name: target.machine_name,
+                            local_path: summary.path,
+                        }),
+                        Err(reason) => Ok(RelayPeerResponse::FileRefused { reason }),
+                    }
+                }
+                other => Ok(serve(&target.machine, other)),
+            }
+        })
+    }
+
+    fn peer_files(&self, kernel_id: &str, machine_name: &str) -> Result<PeerFiles, String> {
+        let target = self
+            .peers
+            .get(kernel_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown peer `{kernel_id}`"))?;
+        let link: PeerLink = Arc::new(move |request| {
+            let target = target.clone();
+            Box::pin(async move {
+                if !target.online.load(Ordering::SeqCst) {
+                    return Err(crate::error::DaemonError::RelayTransport {
+                        operation: "folder sync test",
+                        code: "offline".into(),
+                        message: "peer offline".into(),
+                        retryable: true,
+                    });
+                }
+                Ok(serve(&target.machine, request))
+            })
+        });
+        Ok(PeerFiles::new(machine_name, link))
+    }
+}
+
+struct TrioFixture {
+    _tmp: TempDir,
+    a: Arc<FolderSyncService>,
+    b: Arc<FolderSyncService>,
+    c: Arc<FolderSyncService>,
+    online_a: Arc<AtomicBool>,
+    online_b: Arc<AtomicBool>,
+    online_c: Arc<AtomicBool>,
+    dir_a: std::path::PathBuf,
+    dir_b: std::path::PathBuf,
+    dir_c: std::path::PathBuf,
+    id: String,
+}
+
+fn setup_trio() -> TrioFixture {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir_a = tmp.path().join("machine-a");
+    let dir_b = tmp.path().join("machine-b");
+    let dir_c = tmp.path().join("machine-c");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&dir_c).unwrap();
+
+    let guard = StateGuard::default();
+    let machine_a = Machine::new(guard.clone());
+    let machine_b = Machine::new(guard.clone());
+    let machine_c = Machine::new(guard);
+
+    let online_a = Arc::new(AtomicBool::new(true));
+    let online_b = Arc::new(AtomicBool::new(true));
+    let online_c = Arc::new(AtomicBool::new(true));
+
+    let a = Arc::new(FolderSyncService::default());
+    let b = Arc::new(FolderSyncService::default());
+    let c = Arc::new(FolderSyncService::default());
+
+    let node_a = MeshNode {
+        machine_name: "laptop".into(),
+        machine: machine_a.clone(),
+        service: Arc::clone(&a),
+        online: Arc::clone(&online_a),
+    };
+    let node_b = MeshNode {
+        machine_name: "workstation".into(),
+        machine: machine_b.clone(),
+        service: Arc::clone(&b),
+        online: Arc::clone(&online_b),
+    };
+    let node_c = MeshNode {
+        machine_name: "builder".into(),
+        machine: machine_c.clone(),
+        service: Arc::clone(&c),
+        online: Arc::clone(&online_c),
+    };
+
+    a.attach(
+        tmp.path().join("state-a"),
+        Arc::new(MeshPeerBridge {
+            local_kernel_id: "kernel-a".into(),
+            local_machine_name: "laptop".into(),
+            local_machine: machine_a,
+            peers: BTreeMap::from([
+                ("kernel-b".into(), node_b.clone()),
+                ("kernel-c".into(), node_c.clone()),
+            ]),
+        }),
+    );
+    b.attach(
+        tmp.path().join("state-b"),
+        Arc::new(MeshPeerBridge {
+            local_kernel_id: "kernel-b".into(),
+            local_machine_name: "workstation".into(),
+            local_machine: machine_b,
+            peers: BTreeMap::from([("kernel-a".into(), node_a.clone())]),
+        }),
+    );
+    c.attach(
+        tmp.path().join("state-c"),
+        Arc::new(MeshPeerBridge {
+            local_kernel_id: "kernel-c".into(),
+            local_machine_name: "builder".into(),
+            local_machine: machine_c,
+            peers: BTreeMap::from([("kernel-a".into(), node_a)]),
+        }),
+    );
+
+    let id = "sync-trio-1".to_owned();
+    let rec_a = FolderSyncRecord {
+        sync_id: id.clone(),
+        name: "Notes".into(),
+        local_path: dir_a.to_string_lossy().into_owned(),
+        paused: false,
+        ignore_patterns: vec![],
+        peers: vec![
+            FolderSyncPeerRecord {
+                kernel_id: "kernel-b".into(),
+                machine: "workstation".into(),
+                remote_path: dir_b.to_string_lossy().into_owned(),
+                state: FolderSyncState::Syncing,
+                last_synced_ms: None,
+                error: None,
+                baseline: BTreeMap::new(),
+            },
+            FolderSyncPeerRecord {
+                kernel_id: "kernel-c".into(),
+                machine: "builder".into(),
+                remote_path: dir_c.to_string_lossy().into_owned(),
+                state: FolderSyncState::Syncing,
+                last_synced_ms: None,
+                error: None,
+                baseline: BTreeMap::new(),
+            },
+        ],
+        entries: BTreeMap::new(),
+        next_clock: 0,
+        pending_files: 0,
+        last_synced_ms: None,
+    };
+    let rec_b = FolderSyncRecord {
+        sync_id: id.clone(),
+        name: "Notes".into(),
+        local_path: dir_b.to_string_lossy().into_owned(),
+        paused: false,
+        ignore_patterns: vec![],
+        peers: vec![FolderSyncPeerRecord {
+            kernel_id: "kernel-a".into(),
+            machine: "laptop".into(),
+            remote_path: dir_a.to_string_lossy().into_owned(),
+            state: FolderSyncState::Syncing,
+            last_synced_ms: None,
+            error: None,
+            baseline: BTreeMap::new(),
+        }],
+        entries: BTreeMap::new(),
+        next_clock: 0,
+        pending_files: 0,
+        last_synced_ms: None,
+    };
+    let rec_c = FolderSyncRecord {
+        sync_id: id.clone(),
+        name: "Notes".into(),
+        local_path: dir_c.to_string_lossy().into_owned(),
+        paused: false,
+        ignore_patterns: vec![],
+        peers: vec![FolderSyncPeerRecord {
+            kernel_id: "kernel-a".into(),
+            machine: "laptop".into(),
+            remote_path: dir_a.to_string_lossy().into_owned(),
+            state: FolderSyncState::Syncing,
+            last_synced_ms: None,
+            error: None,
+            baseline: BTreeMap::new(),
+        }],
+        entries: BTreeMap::new(),
+        next_clock: 0,
+        pending_files: 0,
+        last_synced_ms: None,
+    };
+    a.register_sync(rec_a, true).unwrap();
+    b.register_sync(rec_b, true).unwrap();
+    c.register_sync(rec_c, true).unwrap();
+
+    TrioFixture {
+        _tmp: tmp,
+        a,
+        b,
+        c,
+        online_a,
+        online_b,
+        online_c,
+        dir_a,
+        dir_b,
+        dir_c,
+        id,
+    }
+}
+
+#[tokio::test]
+async fn row2965_partial_resume_unpauses_and_reconciles_restored_peer_when_another_peer_fails() {
+    let t = setup_trio();
+    let _ = (&t.online_a, &t.online_b);
+    t.a.reconcile_once_for_test(&t.id).await.unwrap();
+    assert_eq!(
+        t.a.get_sync_status(&t.id).unwrap().state,
+        FolderSyncState::Synced
+    );
+
+    // Both B and C stop syncing so A pauses the whole group.
+    t.b.remove_sync(&t.id).unwrap();
+    t.c.remove_sync(&t.id).unwrap();
+    t.a.reconcile_once_for_test(&t.id).await.unwrap();
+    let paused = t.a.get_sync_status(&t.id).unwrap();
+    assert!(paused.paused);
+    assert_eq!(paused.state, FolderSyncState::Paused);
+
+    // Take C offline, then resume on A: B re-enrolls while C fails.
+    t.online_c.store(false, Ordering::SeqCst);
+    fs::write(t.dir_b.join("from-b-while-c-offline.txt"), b"from B").unwrap();
+    let err = t.a.resume_sync(&t.id, "kernel-a").await.unwrap_err();
+    assert!(err.contains("builder"), "unexpected resume error: {err}");
+
+    let partial = t.a.get_sync_status(&t.id).unwrap();
+    assert!(
+        !partial.paused,
+        "partial resume must unpause the group so restored peers reconcile"
+    );
+    let peer_b = partial
+        .peers
+        .iter()
+        .find(|p| p.machine == "workstation")
+        .unwrap();
+    let peer_c = partial
+        .peers
+        .iter()
+        .find(|p| p.machine == "builder")
+        .unwrap();
+    assert_ne!(peer_b.state, FolderSyncState::Paused);
+    assert!(peer_b.error.is_none());
+    assert_eq!(peer_c.state, FolderSyncState::Paused);
+    assert!(peer_c
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("builder")));
+
+    // A's background worker (woken by resume_sync) must now pull B's local change even though C
+    // is still offline, leaving B Synced and C Paused with its error.
+    let mut after_pull = t.a.get_sync_status(&t.id).unwrap();
+    for _ in 0..80 {
+        let b_synced = after_pull
+            .peers
+            .iter()
+            .find(|p| p.machine == "workstation")
+            .is_some_and(|p| p.state == FolderSyncState::Synced);
+        if b_synced && t.dir_a.join("from-b-while-c-offline.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        after_pull = t.a.get_sync_status(&t.id).unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(t.dir_a.join("from-b-while-c-offline.txt")).unwrap(),
+        "from B"
+    );
+    assert_eq!(
+        after_pull
+            .peers
+            .iter()
+            .find(|p| p.machine == "workstation")
+            .unwrap()
+            .state,
+        FolderSyncState::Synced
+    );
+    assert_eq!(
+        after_pull
+            .peers
+            .iter()
+            .find(|p| p.machine == "builder")
+            .unwrap()
+            .state,
+        FolderSyncState::Paused
+    );
+
+    // Once C returns, a second resume restores C without disturbing B.
+    t.online_c.store(true, Ordering::SeqCst);
+    t.a.resume_sync(&t.id, "kernel-a").await.unwrap();
+    let mut all_synced = t.a.get_sync_status(&t.id).unwrap();
+    for _ in 0..80 {
+        if all_synced.state == FolderSyncState::Synced
+            && t.dir_c.join("from-b-while-c-offline.txt").exists()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        all_synced = t.a.get_sync_status(&t.id).unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(t.dir_c.join("from-b-while-c-offline.txt")).unwrap(),
+        "from B"
+    );
+    assert_eq!(all_synced.state, FolderSyncState::Synced);
+
+    t.a.shutdown();
+    t.b.shutdown();
+    t.c.shutdown();
+}
+
+#[tokio::test]
+async fn row2965_sequential_peer_resumes_preserve_previously_restored_participant() {
+    let t = setup_trio();
+    let _ = (&t.online_a, &t.online_b, &t.online_c);
+    t.a.reconcile_once_for_test(&t.id).await.unwrap();
+    assert_eq!(
+        t.a.get_sync_status(&t.id).unwrap().state,
+        FolderSyncState::Synced
+    );
+
+    // Creator A stops syncing; surviving participants B and C notice and pause.
+    t.a.remove_sync(&t.id).unwrap();
+    t.b.reconcile_once_for_test(&t.id).await.unwrap();
+    t.c.reconcile_once_for_test(&t.id).await.unwrap();
+    assert_eq!(
+        t.b.get_sync_status(&t.id).unwrap().state,
+        FolderSyncState::Paused
+    );
+    assert_eq!(
+        t.c.get_sync_status(&t.id).unwrap().state,
+        FolderSyncState::Paused
+    );
+
+    // B resumes first, then C resumes; C must NOT overwrite A's restored membership for B.
+    t.b.resume_sync(&t.id, "kernel-b").await.unwrap();
+    assert!(t.a.accept_peer_request(&t.id, "kernel-b"));
+
+    t.c.resume_sync(&t.id, "kernel-c").await.unwrap();
+    assert!(
+        t.a.accept_peer_request(&t.id, "kernel-b"),
+        "C resuming must preserve B's restored membership on A"
+    );
+    assert!(
+        t.a.accept_peer_request(&t.id, "kernel-c"),
+        "C must be enrolled on A after resuming"
+    );
+
+    fs::write(t.dir_b.join("from-b.txt"), b"b ok").unwrap();
+    fs::write(t.dir_c.join("from-c.txt"), b"c ok").unwrap();
+    t.b.reconcile_once_for_test(&t.id).await.unwrap();
+    t.c.reconcile_once_for_test(&t.id).await.unwrap();
+    t.a.reconcile_once_for_test(&t.id).await.unwrap();
+
+    assert_eq!(
+        fs::read_to_string(t.dir_a.join("from-b.txt")).unwrap(),
+        "b ok"
+    );
+    assert_eq!(
+        fs::read_to_string(t.dir_a.join("from-c.txt")).unwrap(),
+        "c ok"
+    );
+    assert_eq!(
+        t.b.get_sync_status(&t.id).unwrap().state,
+        FolderSyncState::Synced
+    );
+    assert_eq!(
+        t.c.get_sync_status(&t.id).unwrap().state,
+        FolderSyncState::Synced
+    );
+    assert_eq!(
+        t.a.get_sync_status(&t.id).unwrap().state,
+        FolderSyncState::Synced
+    );
+
+    t.a.shutdown();
+    t.b.shutdown();
+    t.c.shutdown();
 }

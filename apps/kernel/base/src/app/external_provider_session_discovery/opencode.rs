@@ -187,6 +187,7 @@ pub fn opencode_observed_turn_from_value(value: &Value) -> Option<ObservedExtern
         provider_turn_id: string_field(value, &["id", "messageID", "messageId", "message_id"]),
         observed_at_ms: string_field(value, &["created", "createdAt", "timestamp"])
             .and_then(|timestamp| parse_timestamp_millis(&timestamp)),
+        user_origin: Default::default(),
     })
 }
 
@@ -251,6 +252,7 @@ pub fn opencode_message_observed_turns(value: &Value) -> Vec<ObservedExternalPro
                             index,
                         ),
                         observed_at_ms,
+                        user_origin: Default::default(),
                     });
                 }
             }
@@ -265,6 +267,7 @@ pub fn opencode_message_observed_turns(value: &Value) -> Vec<ObservedExternalPro
                         index,
                     ),
                     observed_at_ms,
+                    user_origin: Default::default(),
                 });
             }
             (Some("assistant"), "text") => {
@@ -284,6 +287,7 @@ pub fn opencode_message_observed_turns(value: &Value) -> Vec<ObservedExternalPro
                             index,
                         ),
                         observed_at_ms,
+                        user_origin: Default::default(),
                     });
                 }
             }
@@ -298,6 +302,7 @@ pub fn opencode_message_observed_turns(value: &Value) -> Vec<ObservedExternalPro
                         index,
                     ),
                     observed_at_ms,
+                    user_origin: Default::default(),
                 });
             }
             _ => {}
@@ -312,6 +317,7 @@ pub fn opencode_message_observed_turns(value: &Value) -> Vec<ObservedExternalPro
                 text,
                 provider_turn_id: message_id.clone(),
                 observed_at_ms,
+                user_origin: Default::default(),
             },
         );
     }
@@ -375,6 +381,7 @@ pub fn opencode_message_status_turn(
             .map(|id| format!("message-status-{id}"))
             .or_else(|| observed_at_ms.map(|ms| format!("message-status-{ms}"))),
         observed_at_ms,
+        user_origin: Default::default(),
     })
 }
 
@@ -716,5 +723,6 @@ fn opencode_sqlite_part_observed_turn(
         text,
         provider_turn_id: Some(turn_id.to_string()),
         observed_at_ms,
+        user_origin: Default::default(),
     })
 }

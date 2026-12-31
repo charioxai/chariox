@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Whether the screen is narrow enough that the Desktop shows one window at a time.
-import { useEffect, useState } from "react"
+import { useLayoutEffect, useState } from "react"
 import { phoneMediaQuery } from "@chariox/terminal-os-model"
 
 export const compactScreen = phoneMediaQuery
@@ -10,7 +10,7 @@ export const overlayPanelScreen = `(max-width: ${OVERLAY_PANEL_MAX_WIDTH}px)`
 
 export function useMedia(query: string): boolean {
   const [matches, setMatches] = useState(() => globalThis.document?.defaultView?.matchMedia?.(query).matches ?? false)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const list = globalThis.document?.defaultView?.matchMedia?.(query)
     if (!list) return
     const update = () => setMatches(list.matches)

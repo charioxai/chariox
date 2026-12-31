@@ -36,7 +36,13 @@ export function useMessagePlace(ref: RefObject<HTMLElement | null>, visible: boo
       .map(node => node.getBoundingClientRect()).filter(box => box.width > 0 && box.height > 0)
     const place = () => {
       const own = el.getBoundingClientRect(), pressable = boxes(PRESSABLE)
-      const area = (desktop ?? shell).getBoundingClientRect()
+      const rawArea = (desktop ?? shell).getBoundingClientRect()
+      // On phone, a docked .phone-assistant sheet sits above .toast in z-order; keep toasts in the visible band above it.
+      const phoneSheet = shell.querySelector<HTMLElement>(".phone-assistant")
+      const sheetBox = phoneSheet && phoneSheet.checkVisibility?.({ visibilityProperty: true }) !== false ? phoneSheet.getBoundingClientRect() : null
+      const area: Box = sheetBox && sheetBox.height > 0 && sheetBox.top - rawArea.top >= own.height + GAP * 2
+        ? { left: rawArea.left, top: rawArea.top, right: rawArea.right, bottom: Math.min(rawArea.bottom, sheetBox.top) }
+        : rawArea
       const inside = own.left >= area.left && own.right <= area.right && own.top >= area.top && own.bottom <= area.bottom
       if (el.style.top && inside && !pressable.some(box => meets(own, box))) return
       const origin = (el.offsetParent ?? shell).getBoundingClientRect()

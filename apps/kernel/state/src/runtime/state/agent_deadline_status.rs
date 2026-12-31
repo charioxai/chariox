@@ -151,7 +151,7 @@ impl KernelRuntimeState {
                             .owned
                             .attachment_store
                             .list_session_attachment_ids(&deadline.session_id),
-                        error.to_string(),
+                        crate::error::person_error_message(&error),
                     );
                 }
             }

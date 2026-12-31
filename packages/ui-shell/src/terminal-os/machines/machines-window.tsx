@@ -20,7 +20,7 @@ warmHeadStyle("machines-window", machinesStyles)
 import { offlineRows, type OfflineRow } from "./offline-machines.js"
 import { machineTree, TreeOrder, type MachineNode } from "./process-tree.js"
 import { RemovedKernels } from "./removed-kernels.js"
-import { useProcessSamples } from "./use-process-samples.js"
+import { useProcessSamples } from "../data/use-process-samples.js"
 import { ActionControl } from "../action-control.js"
 import { useRelayRefusal } from "../data/use-relay-refusal.js"
 import { LocalDeviceKernelContext } from "../use-dictation.js"

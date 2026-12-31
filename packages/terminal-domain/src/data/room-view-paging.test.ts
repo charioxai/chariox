@@ -3,13 +3,14 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { FakeLink, kernelId } from "../navigator/test-support.js"
 import { startRoomSession, type RoomSession } from "../room/room-session.js"
 import { roomViewResource } from "./resources.js"
 import { createDataStore } from "./store.js"
 import { flushPromises, manualTime, memoryPersistence } from "./test-support.js"
 
-const sessionState = () => ({ SessionState: { session: { id: "r1", active_interactions: [], agents: [{ id: "a1", alias: "Agent", provider: "codex", model: "gpt-0-demo" }] }, agent_activity: {} } })
+const sessionState = () => recordedSessionStateReply({ session: { id: "r1", active_interactions: [], agents: [{ id: "a1", alias: "Agent", provider: "codex", model: "gpt-0-demo" }] }, agent_activity: {} })
 /** A turn of ten rows, as the kernel's outline returns it; its prompt has the kernel sequence `10 * (index + 1)`. */
 const turn = (index: number) => ({
   turn_id: `t${index}`, started_at_ms: index, lifecycle: "completed", user_prompt: { entry_index: 10 * (index + 1), entry: { kind: "user_prompt", text: `prompt ${index}` } },

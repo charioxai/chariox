@@ -284,6 +284,7 @@ mod shapes {
                 subscription_id: "follow-1".into(),
                 generation: 2,
                 target: b.clone(),
+                alias: None,
             },
             RelayPeerResponse::RoomPeerSpawned {
                 protocol_version: v,
@@ -366,6 +367,48 @@ mod shapes {
                 Sha256::digest(serde_json::to_vec(deadline).unwrap())
             ),
             "f8f95c5976539ed4d027aa1e56b9a66959be0c5fc3ff7a26602302ddf95ef320"
+        );
+    }
+
+    #[test]
+    fn row_3025_peer_agent_subscribed_carries_optional_alias_at_peer_492() {
+        const { assert!(crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION >= 492) };
+        assert_eq!(PEER_AGENT_PROTOCOL_VERSION, 481);
+        let stamp = PeerAgentStamp {
+            kernel_id: "k-worker".into(),
+            room_id: "room-b".into(),
+            agent_id: "agent-0123456789abcdef0123456789abcdef".into(),
+        };
+        let with_alias = RelayPeerResponse::PeerAgentSubscribed {
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
+            subscription_id: "follow-1".into(),
+            generation: 1,
+            target: stamp.clone(),
+            alias: Some("helper-b".into()),
+        };
+        let wire = serde_json::to_value(&with_alias).unwrap();
+        assert_eq!(wire["alias"], "helper-b");
+        assert_eq!(
+            serde_json::from_value::<RelayPeerResponse>(wire).unwrap(),
+            with_alias
+        );
+
+        let without_alias = serde_json::json!({
+            "kind": "peer_agent_subscribed",
+            "protocol_version": PEER_AGENT_PROTOCOL_VERSION,
+            "subscription_id": "follow-2",
+            "generation": 1,
+            "target": stamp,
+        });
+        assert_eq!(
+            serde_json::from_value::<RelayPeerResponse>(without_alias).unwrap(),
+            RelayPeerResponse::PeerAgentSubscribed {
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
+                subscription_id: "follow-2".into(),
+                generation: 1,
+                target: stamp,
+                alias: None,
+            }
         );
     }
 }

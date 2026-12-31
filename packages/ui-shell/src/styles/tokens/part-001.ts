@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { layerDeclarations, structureDeclarations, tokenByName, tokenDeclarations } from "@chariox/terminal-os-model"
+import { layerDeclarations, neutralPagePalette, structureDeclarations, tokenByName, tokenDeclarations } from "@chariox/terminal-os-model"
 
 /** A token's own default, for the first frame: the rules below give `--desktop`, `--ink` and `--muted` the page's colours. */
 const firstColour = (name: string) => tokenByName(name)!.default
@@ -11,9 +11,9 @@ export const tokenStylesPart001 = `
   ${layerDeclarations()}
   ${structureDeclarations()}
   color-scheme: dark light;
-  --accent-neutral: #d6d6d6;
-  --send-bg: #dedede;
-  --syntax-keyword: #dedede;
+  --accent-neutral: ${neutralPagePalette.accentNeutral};
+  --send-bg: ${neutralPagePalette.sendBg};
+  --syntax-keyword: ${neutralPagePalette.syntaxKeyword};
   --font-body: "ABC Diatype", "Suisse Intl", "Helvetica Neue", ui-sans-serif, system-ui, sans-serif;
   --background: var(--page);
   --color-danger: var(--danger);
@@ -21,14 +21,14 @@ export const tokenStylesPart001 = `
 
 :root,
 :root[data-theme="dark"] {
-  --page: #080808;
+  --page: ${neutralPagePalette.dark.page};
   --page-soft: color-mix(in srgb, var(--page) 97%, var(--text));
-  --text: #f2f2f2;
+  --text: ${neutralPagePalette.dark.text};
   --ink: var(--text);
   --paper: var(--page);
   --desktop: var(--page);
-  --muted: #a6a6a6;
-  --line: #292929;
+  --muted: ${neutralPagePalette.dark.muted};
+  --line: ${neutralPagePalette.dark.line};
   --line-strong: color-mix(in srgb, var(--line) 86%, var(--text));
   --panel: color-mix(in srgb, var(--page) 96%, var(--text));
   --surface-selected: color-mix(in srgb, var(--page) 93%, var(--text));
@@ -46,14 +46,14 @@ export const tokenStylesPart001 = `
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) {
-    --page: #f7f7f7;
+    --page: ${neutralPagePalette.light.page};
     --page-soft: color-mix(in srgb, var(--page) 95%, var(--text));
-    --text: #111111;
+    --text: ${neutralPagePalette.light.text};
     --ink: var(--text);
     --paper: var(--page);
     --desktop: var(--page);
-    --muted: #5f5f5f;
-    --line: #dedede;
+    --muted: ${neutralPagePalette.light.muted};
+    --line: ${neutralPagePalette.light.line};
     --line-strong: color-mix(in srgb, var(--line) 90%, var(--text));
     --panel: white;
     --surface-selected: color-mix(in srgb, var(--page) 97%, var(--text));
@@ -72,14 +72,14 @@ export const tokenStylesPart001 = `
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --page: #f7f7f7;
+  --page: ${neutralPagePalette.light.page};
   --page-soft: color-mix(in srgb, var(--page) 95%, var(--text));
-  --text: #111111;
+  --text: ${neutralPagePalette.light.text};
   --ink: var(--text);
   --paper: var(--page);
   --desktop: var(--page);
-  --muted: #5f5f5f;
-  --line: #dedede;
+  --muted: ${neutralPagePalette.light.muted};
+  --line: ${neutralPagePalette.light.line};
   --line-strong: color-mix(in srgb, var(--line) 90%, var(--text));
   --panel: white;
   --surface-selected: color-mix(in srgb, var(--page) 97%, var(--text));
@@ -127,7 +127,7 @@ body[data-shell="terminal"] {
 
 html[data-route-shell="terminal"],
 html[data-route-shell="terminal"] body {
-  background: var(--skin-page, #ffffeb);
+  background: var(--skin-page, ${firstColour("desktop")});
   color-scheme: var(--skin-scheme, light);
 }
 
@@ -158,7 +158,7 @@ input[type="checkbox"] {
   border-color: color-mix(in srgb, var(--line) 82%, transparent);
   border-radius: var(--tooltip-radius);
   background: transparent;
-  cursor: pointer;
+  cursor: var(--cursor-pointer);
   transition: background var(--desk-slide-duration), border-color var(--desk-slide-duration);
 }
 
@@ -201,14 +201,14 @@ input[type="checkbox"]:focus-visible {
 .app-shell[data-shell="terminal"],
 body[data-shell="terminal"] {
   color-scheme: dark;
-  --page: #080808;
+  --page: ${neutralPagePalette.dark.page};
   --page-soft: color-mix(in srgb, var(--page) 97%, var(--text));
-  --text: #f2f2f2;
+  --text: ${neutralPagePalette.dark.text};
   --ink: var(--text);
   --paper: var(--page);
   --desktop: var(--page);
-  --muted: #a6a6a6;
-  --line: #292929;
+  --muted: ${neutralPagePalette.dark.muted};
+  --line: ${neutralPagePalette.dark.line};
   --line-strong: color-mix(in srgb, var(--line) 86%, var(--text));
   --panel: color-mix(in srgb, var(--page) 96%, var(--text));
   --surface-selected: color-mix(in srgb, var(--page) 93%, var(--text));
@@ -316,7 +316,7 @@ body[data-shell="terminal"] {
   padding: 0 var(--ap-gap);
   color: var(--text);
   background: color-mix(in srgb, var(--panel) 62%, transparent);
-  cursor: pointer;
+  cursor: var(--cursor-pointer);
 }
 
 .main-panel {
@@ -351,7 +351,7 @@ html[data-route-shell="terminal"] .terminal-document-loading {
 
 /* A cold load that finishes quickly shows nothing; the status appears only once the wait is long enough to notice. */
 html[data-route-shell="terminal"] .terminal-document-loading[role="status"] {
-  animation: terminal-loading-appear 0s linear 700ms both;
+  animation: terminal-loading-appear var(--motion-0) linear calc(var(--ms) * 700) both;
 }
 
 @keyframes terminal-loading-appear {

@@ -3,9 +3,8 @@
 // Shared models reach the browser and account services through their platform ports.
 //
 // Windows show the connection to a machine only through <KernelStatus> and never branch on it: a window that waits for its data
-// also works while a machine is away. `connection-branch` flags a window that reads the connection state itself; the status
-// indicator, the kernel choosers, terminal-os/data and tests may. Reads that existed before the rule are listed in
-// terminal-connection-branch.baseline as "<file> <name> <how many>". A number that is too high fails too, so the list only shrinks.
+// also works while a machine is away. `connection-branch` flags any window that reads the connection state itself; the status
+// indicator, the kernel choosers, terminal-os/data and tests may.
 import { readFileSync, readdirSync } from "node:fs"
 import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -15,7 +14,6 @@ const script = fileURLToPath(import.meta.url)
 const repo = resolve(dirname(script), "..")
 const apps = join(repo, "apps") + sep
 const windows = join(repo, "packages/ui-shell/src/terminal-os") + sep
-const baselinePath = join(dirname(script), "terminal-connection-branch.baseline")
 const connectionReaders = new Set(["kernel-status.tsx", "sidebar-kernel-chooser.tsx", "kernel-choices.tsx", "files-kernel-picker.tsx"])
 const pageGlobals = new Set(["location", "localStorage", "sessionStorage"])
 const globalObjects = new Set(["window", "document", "globalThis", "self", "top", "parent"])
@@ -84,8 +82,8 @@ function connectionRead(node, source) {
   return null
 }
 
-/** What differs between the reads in `files` ([path, text] pairs) and the number `known` allows for each "<file> <name>". */
-export function connectionErrors(files, known) {
+/** Every forbidden connection-state read in `files` ([path, text] pairs). */
+export function connectionErrors(files) {
   const found = new Map()
   for (const [file, text] of files) {
     const path = relative(repo, resolve(repo, file)).split(sep).join("/")
@@ -96,12 +94,7 @@ export function connectionErrors(files, known) {
   }
   const errors = []
   for (const [entry, places] of found) {
-    const allowed = known.get(entry) ?? 0
-    if (places.length > allowed) errors.push(`${places.join(", ")} connection-branch: ${places.length} reads of ${entry.slice(entry.indexOf(" ") + 1)}, ${allowed} known; a window shows the connection through <KernelStatus> and waits for its data`)
-  }
-  for (const [entry, allowed] of known) {
-    const count = found.get(entry)?.length ?? 0
-    if (count < allowed) errors.push(`scripts/${basename(baselinePath)}: "${entry} ${allowed}" has ${count} reads left; ${count ? "lower the number" : "delete the line"}`)
+    errors.push(`${places.join(", ")} connection-branch: ${places.length} reads of ${entry.slice(entry.indexOf(" ") + 1)}; a window shows the connection through <KernelStatus> and waits for its data`)
   }
   return errors
 }
@@ -139,9 +132,7 @@ function sourceFiles(dir) {
 if (process.argv[1] && resolve(process.argv[1]) === script) {
   const root = resolve(process.argv[2] ?? "src")
   const files = sourceFiles(root).map(file => [file, readFileSync(file, "utf8")])
-  const known = readFileSync(baselinePath, "utf8").split("\n").filter(line => line && !line.startsWith("#") && resolve(repo, line.split(" ")[0]).startsWith(root + sep))
-    .map(line => [line.slice(0, line.lastIndexOf(" ")), Number(line.slice(line.lastIndexOf(" ") + 1))])
-  const errors = [...files.flatMap(([file, text]) => violations(file, text)), ...connectionErrors(files, new Map(known))]
+  const errors = [...files.flatMap(([file, text]) => violations(file, text)), ...connectionErrors(files)]
   if (errors.length) {
     console.error(errors.join("\n"))
     process.exitCode = 1

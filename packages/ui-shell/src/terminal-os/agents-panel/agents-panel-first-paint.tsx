@@ -6,7 +6,7 @@
 // Project. Search, filters and menus come with the chunk; when its download failed, the panel says so and offers a reload.
 import { SettingButton } from "../../design-system/SettingButton.js"
 import { memo } from "react"
-import { agentsPanelView, assistantKey, defaultAssistantOf, narrowFilters, personAgentKey, sortAssistants, type AgentSearchHit, type AgentsPanelChoices, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type PersonAgentRow, type PersonAgents, type PersonAgentStatus, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { agentsPanelView, assistantKey, defaultAssistantOf, narrowFilters, personAgentKey, sortAssistants, type AgentSearchHit, type AgentsPanelChoices, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type KernelId, type PersonAgentRow, type PersonAgents, type PersonAgentStatus, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { ActionControl } from "../action-control.js"
 import { ChunkLoadFailed } from "../chunk-load-failed.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle } from "./agents-panel-parts.js"
@@ -23,11 +23,13 @@ export interface FirstPaintOpeners {
   readonly assistant?: (row: PersonAssistantRow) => void
   readonly newAssistant?: () => void
   readonly newRoom?: () => void
+  readonly warm?: (kernelId: KernelId, roomId: string, agentId?: string) => void
 }
 
-export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agents, assistants = noAssistants, selectedAssistant = null, choices, collapsedStatuses = [], onToggleStatus, place, selected, open, failed, showAll, onBack }: {
+export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agents, assistants = noAssistants, assistantsLoading = false, selectedAssistant = null, choices, collapsedStatuses = [], onToggleStatus, place, selected, open, failed, showAll, onBack }: {
   readonly agents: PersonAgents
   readonly assistants?: readonly PersonAssistantRow[]
+  readonly assistantsLoading?: boolean
   readonly selectedAssistant?: string | null
   readonly choices: AgentsPanelChoices
   readonly collapsedStatuses?: readonly PersonAgentStatus[]
@@ -55,13 +57,13 @@ export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agent
       <PanelTop width={width} pinned={pinned} search="" onPin={() => place.setPinned(!pinned)} onWidth={() => place.setWidth(width === "compact" ? "expanded" : "compact")} onBack={onBack} />
       <AssistantsMenuSection
         rows={shownAssistants}
-        totalCount={assistants.length}
+        totalCount={assistantsLoading && assistants.length === 0 ? null : assistants.length}
         machineLabel="All"
         machineFiltered={false}
         machineMenuOpen={false}
         selectedKey={selectedAssistant}
         defaultAssistantKey={defaultAssistantKey}
-        emptyText={assistants.length === 0 ? "No assistants yet." : null}
+        emptyText={assistants.length === 0 ? (assistantsLoading ? null : "No assistants yet.") : null}
         onCreate={open.newAssistant}
         onOpen={open.assistant}
       />
@@ -90,9 +92,10 @@ export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agent
                   <header className="agents-section-header"><SectionTitle label={section.label} count={section.rows.length} hidden={section.hidden} collapsible={isStatus} collapsed={collapsed}
                     onToggle={isStatus ? () => onToggleStatus?.(section.key as PersonAgentStatus) : undefined}
                     openKind={section.project ? "project" : section.room ? "room" : undefined}
+                    onWarm={section.room && open.warm ? () => open.warm!(section.room!.kernel_id, section.room!.room_id) : undefined}
                     onOpen={() => { if (section.room) open.room(section.room); else if (section.project) open.project(section.project) }} /></header>
                   {collapsed ? null : visibleRows.map(({ row }) =>
-                    <AgentRow key={personAgentKey(row)} row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} menuOpen={false} now={now} onOpen={() => open.agent(row)} />)}
+                    <AgentRow key={personAgentKey(row)} row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} menuOpen={false} now={now} onWarm={open.warm ? () => open.warm!(row.kernel_id, row.room_id, row.agent_id) : undefined} onOpen={() => open.agent(row)} />)}
                 </section>
               )
             })

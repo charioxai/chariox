@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { realpathSync } from "node:fs"
 import { kernelUnixClient } from "./kernel-unix-client.js"
 import { LocalIpcClient } from "@chariox/kernel-client/ipc"
@@ -57,8 +59,15 @@ export function parseAccessRequest(argv: string[]) {
 function followsFields(follows: number | undefined): { follows?: number; note?: string } {
   return follows === undefined ? {} : { follows, ...(follows === 0 ? { note: FOLLOWS_NOTHING_NOTE } : {}) }
 }
-function pendingHolderNote(holderPid: number, includeStatusCommand: boolean): string {
-  const hold = `Keep holder PID ${holderPid} running while waiting for approval (if it exits, the request is withdrawn).`
+// Row 3000: omit holder_pid from agent-facing access output. It is the asking
+// agent's own host process, and cleanup scripts that record returned PIDs end
+// up terminating the agent itself.
+function publicGrantFields(grant: Record<string, unknown>): Record<string, unknown> {
+  const { holder_pid: _holderPid, ...rest } = grant
+  return rest
+}
+function pendingHolderNote(includeStatusCommand: boolean): string {
+  const hold = "Access is bound to your running agent session (if your agent exits, the request is withdrawn)."
   return includeStatusCommand ? `${hold} Run chariox access status to check the decision.` : hold
 }
 
@@ -73,11 +82,10 @@ function isExitingSelfHolder(status: KernelAccessStatus): boolean {
 }
 
 function printStatus(status: KernelAccessStatus): void {
-  const { state, holder_pid, reason, follows, kernels } = status
-  const note = state === "pending" ? pendingHolderNote(holder_pid, false) : undefined
+  const { state, reason, follows, kernels } = status
+  const note = state === "pending" ? pendingHolderNote(false) : undefined
   console.log(JSON.stringify({
     status: state,
-    holder_pid,
     ...followsFields(follows),
     ...(reason ? { reason: reason.code, message: reason.message } : {}),
     ...(note ? { note } : {}),
@@ -94,7 +102,7 @@ async function requestAccess(argv: string[]): Promise<void> {
       const status = expectOwnRecord(payload, "status") as unknown as KernelAccessStatus
       if (status.state === "granted" && status.grant) {
         console.log(JSON.stringify({
-          ...status.grant,
+          ...publicGrantFields(status.grant as unknown as Record<string, unknown>),
           ...followsFields(status.follows),
           ...(status.kernels?.length ? { kernels: status.kernels } : {}),
         }))
@@ -109,16 +117,15 @@ async function requestAccess(argv: string[]): Promise<void> {
       if (isExitingSelfHolder(status)) {
         throw new CommandFailure(
           "kernel_access_holder_unavailable",
-          `This short-lived CLI process (PID ${status.holder_pid}) was chosen as the holder and is exiting now, so the access request will be withdrawn. Run from a persistent shell or agent, or pass --holder-pid with a long-lived host PID.`,
+          "This short-lived CLI process was chosen as the holder and is exiting now, so the access request will be withdrawn. Run from a persistent shell or agent, or pass --holder-pid with a long-lived host PID.",
         )
       }
       // The kernel waits for the owner and binds the answer to the holder: this process may exit,
       // while the holder process itself must stay running or the kernel withdraws the request.
       console.log(JSON.stringify({
         status: status.state,
-        holder_pid: status.holder_pid,
         message: status.reason?.message ?? "Waiting for the owner.",
-        note: pendingHolderNote(status.holder_pid, true),
+        note: pendingHolderNote(true),
       }))
       process.exitCode = 6
       return
@@ -127,7 +134,7 @@ async function requestAccess(argv: string[]): Promise<void> {
     const granted = expectOwnRecord(await client.send<KernelAccessGrantedResponse>(request), "KernelAccessGranted")
     const grant = expectOwnRecord(granted, "grant")
     // A grant just issued has made no subscription yet.
-    console.log(JSON.stringify({ ...grant, ...followsFields(0) }))
+    console.log(JSON.stringify({ ...publicGrantFields(grant), ...followsFields(0) }))
   } finally { await client.close() }
 }
 
@@ -172,7 +179,7 @@ async function reattachAccess(argv: string[]): Promise<void> {
     }), "KernelAccessStatus")
     const status = expectOwnRecord(payload, "status") as unknown as KernelAccessStatus
     if (status.state === "granted" && status.grant) {
-      console.log(JSON.stringify({ ...status.grant, ...followsFields(status.follows) }))
+      console.log(JSON.stringify({ ...publicGrantFields(status.grant as unknown as Record<string, unknown>), ...followsFields(status.follows) }))
       return
     }
     throw new CommandFailure(

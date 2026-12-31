@@ -28,6 +28,31 @@ pub const VISITOR_OVERRIDE: &str = "chariox.visitor";
 /// The folder of the kernel home that holds every place. It is one of the kernel's secret folders,
 /// so no other agent reads a visitor's files.
 pub const PLACES: &str = "visitors";
+/// Short folder paths a visitor's process sees inside its empty mount namespace. None of them
+/// collides with Linux system folders (`/usr`, `/bin`, `/sbin`, `/lib*`, `/etc`, `/proc`, `/dev`,
+/// `/tmp`), and no owner host path crosses into the visitor's process.
+pub const FILES_MOUNT: &str = "/files";
+pub const SHARED_MOUNT: &str = "/shared";
+pub const PROFILE_MOUNT: &str = "/profile";
+pub const PROFILE_PROJECTS_MOUNT: &str = "/profile/projects";
+pub const PROFILE_PROJECT_MOUNT: &str = "/profile/projects/-files";
+pub const RUNTIME_HOOKS_MOUNT: &str = "/run/visitor/hooks";
+#[cfg(target_os = "linux")]
+const RUNTIME_BIN_MOUNT: &str = "/run/visitor/bin";
+#[cfg(target_os = "linux")]
+const RUNTIME_PROGRAM_MOUNT: &str = "/run/visitor/bin/claude";
+#[cfg(target_os = "linux")]
+const RUNTIME_NODE_MOUNT: &str = "/run/visitor/bin/node";
+#[cfg(target_os = "linux")]
+const VISITOR_SETTINGS_MOUNT: &str = "/run/visitor/hooks/settings.json";
+#[cfg(target_os = "linux")]
+const VISITOR_USERNAME: &str = "visitor";
+/// Roots inside the visitor's mount namespace that Claude's file tools must never read or search
+/// (blocks `/proc/self/mountinfo`, `/proc/self/environ`, `/etc/passwd`, `/profile`, `/run`, etc.).
+const DISALLOWED_READ_ROOTS: &[&str] = &[
+    "/proc", "/sys", "/dev", "/etc", "/profile", "/run", "/tmp", "/usr", "/bin", "/sbin", "/lib",
+    "/lib32", "/lib64", "/libx32",
+];
 /// Marks a visitor's run whose owner lets it change the shared folder.
 const CHANGES_OVERRIDE: &str = "chariox.visitor.change_files";
 /// What the owner allows this agent now. The kernel writes it beside the agent's folders, where the
@@ -69,10 +94,22 @@ const KEPT_ENVIRONMENT: &[&str] = &[
     "LANGUAGE",
     "TZ",
     "TERM",
-    "USER",
-    "LOGNAME",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+];
+
+/// Environment variables cleared inside the visitor's namespace so host paths or machine names
+/// cannot slip in through inherited values.
+#[cfg(target_os = "linux")]
+const UNSET_ENVIRONMENT: &[&str] = &[
+    "PWD",
+    "OLDPWD",
+    "HOSTNAME",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
 ];
 
 pub struct VisitorPlace {
@@ -96,6 +133,98 @@ impl VisitorPlace {
     /// The provider's own folder, with this agent's conversation and nothing of another's.
     fn profile(&self) -> PathBuf {
         self.root.join("profile")
+    }
+
+    /// Host path to this visitor's provider profile folder.
+    pub fn profile_path(&self) -> PathBuf {
+        self.profile()
+    }
+
+    /// Host folder mounted at `/profile/projects/-files`, without moving or rewriting anything on
+    /// disk. If this visitor already has conversations under its former host-path project slug,
+    /// that existing directory is mounted directly at `/profile/projects/-files` so old and new
+    /// conversations stay together; otherwise `projects/-files` is used.
+    pub fn existing_claude_project_dir(&self) -> Option<PathBuf> {
+        let projects = self.profile().join("projects");
+        if let Ok(meta) = std::fs::symlink_metadata(&projects) {
+            if !meta.file_type().is_dir() {
+                return None;
+            }
+        }
+        let target_slug = claude_project_slug(Path::new(FILES_MOUNT));
+        let default_dir = projects.join(&target_slug);
+        if let Ok(meta) = std::fs::symlink_metadata(&default_dir) {
+            if !meta.file_type().is_dir() {
+                return None;
+            }
+            let non_empty = std::fs::read_dir(&default_dir)
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some();
+            if non_empty {
+                return Some(default_dir);
+            }
+        }
+        for slug in self.former_claude_project_slugs(&target_slug) {
+            let candidate = projects.join(&slug);
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_dir()) {
+                return Some(candidate);
+            }
+        }
+        Some(default_dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_claude_project_dir(&self) -> Result<PathBuf, DaemonError> {
+        let projects = self.profile().join("projects");
+        if let Ok(meta) = std::fs::symlink_metadata(&projects) {
+            if !meta.file_type().is_dir() {
+                return Err(refused(format!(
+                    "visitor projects folder {} must be a real directory, not a link",
+                    projects.display()
+                )));
+            }
+        }
+        let target_slug = claude_project_slug(Path::new(FILES_MOUNT));
+        let default_dir = projects.join(&target_slug);
+        if let Ok(meta) = std::fs::symlink_metadata(&default_dir) {
+            if !meta.file_type().is_dir() {
+                return Err(refused(format!(
+                    "visitor project folder {} must be a real directory, not a link",
+                    default_dir.display()
+                )));
+            }
+        }
+        let chosen = self.existing_claude_project_dir().ok_or_else(|| {
+            refused(format!(
+                "visitor project folder under {} cannot be verified",
+                self.profile().display()
+            ))
+        })?;
+        if chosen == default_dir {
+            crate::agent_temp::ensure_private_directory(&projects).map_err(|error| {
+                refused(format!("could not use {}: {error}", projects.display()))
+            })?;
+            crate::agent_temp::ensure_private_directory(&default_dir).map_err(|error| {
+                refused(format!("could not use {}: {error}", default_dir.display()))
+            })?;
+        }
+        Ok(chosen)
+    }
+
+    fn former_claude_project_slugs(&self, target_slug: &str) -> Vec<String> {
+        let mut slugs = Vec::new();
+        let files = self.files();
+        for path in [Some(files.clone()), files.canonicalize().ok()]
+            .into_iter()
+            .flatten()
+        {
+            let slug = claude_project_slug(&path);
+            if slug != target_slug && !slugs.contains(&slug) {
+                slugs.push(slug);
+            }
+        }
+        slugs
     }
 
     fn create(&self) -> Result<(), DaemonError> {
@@ -427,31 +556,69 @@ pub fn ends_soon(ends_at_ms: u64, now_ms: u64) -> bool {
     ends_at_ms < now_ms.saturating_add(SIGN_IN_MARGIN_MS)
 }
 
+/// Claude's project folder name for a working directory (every character outside ASCII letters,
+/// digits, and `-` becomes `-`; e.g. `/files` -> `-files`).
+pub fn claude_project_slug(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
 /// Claude's own walls. Everything not named here is refused without asking anybody, so a visitor
-/// never raises a question to the owner.
-pub fn claude_args(shared: &Path, files: &Path, change_shared: bool) -> Vec<String> {
-    let mut args = [
-        "--restricted",
-        "--strict-mcp-config",
-        "--disable-slash-commands",
-        "--permission-mode",
-        "dontAsk",
-        "--tools",
-        FILE_TOOLS,
-        "--allowedTools",
-        &format!("Edit(/{}/**)", files.display()),
-    ]
-    .map(str::to_string)
-    .to_vec();
+/// never raises a question to the owner. Every rule names only the short mounted paths (`/files`,
+/// `/shared`) and denies file tools on system/proc/profile roots so the agent cannot inspect host
+/// mount paths or environment files.
+pub fn claude_args(_shared: &Path, _files: &Path, change_shared: bool) -> Vec<String> {
+    let mut args = vec![
+        "--restricted".to_string(),
+        "--strict-mcp-config".to_string(),
+        "--disable-slash-commands".to_string(),
+        "--permission-mode".to_string(),
+        "dontAsk".to_string(),
+        "--tools".to_string(),
+        FILE_TOOLS.to_string(),
+        "--allowedTools".to_string(),
+        format!("Read(/{FILES_MOUNT}/**)"),
+        format!("Glob(/{FILES_MOUNT}/**)"),
+        format!("Grep(/{FILES_MOUNT}/**)"),
+        format!("Edit(/{FILES_MOUNT}/**)"),
+        format!("Write(/{FILES_MOUNT}/**)"),
+        format!("Read(/{SHARED_MOUNT}/**)"),
+        format!("Glob(/{SHARED_MOUNT}/**)"),
+        format!("Grep(/{SHARED_MOUNT}/**)"),
+    ];
     if change_shared {
-        args.push(format!("Edit(/{}/**)", shared.display()));
-        args.push("--disallowedTools".to_string());
-        for name in OWNERS_OWN {
-            args.push(format!("Edit(/{}/**/{name})", shared.display()));
-            args.push(format!("Edit(/{}/**/{name}/**)", shared.display()));
+        args.push(format!("Edit(/{SHARED_MOUNT}/**)"));
+        args.push(format!("Write(/{SHARED_MOUNT}/**)"));
+    }
+    args.push("--disallowedTools".to_string());
+    for root in DISALLOWED_READ_ROOTS {
+        for tool in ["Read", "Glob", "Grep"] {
+            args.push(format!("{tool}(/{root})"));
+            args.push(format!("{tool}(/{root}/**)"));
         }
     }
-    args.extend(["--add-dir".to_string(), shared.display().to_string()]);
+    if change_shared {
+        for name in OWNERS_OWN {
+            for tool in ["Edit", "Write"] {
+                args.push(format!("{tool}(/{SHARED_MOUNT}/{name})"));
+                args.push(format!("{tool}(/{SHARED_MOUNT}/{name}/**)"));
+                args.push(format!("{tool}(/{SHARED_MOUNT}/**/{name})"));
+                args.push(format!("{tool}(/{SHARED_MOUNT}/**/{name}/**)"));
+            }
+        }
+    } else {
+        args.push(format!("Edit(/{SHARED_MOUNT}/**)"));
+        args.push(format!("Write(/{SHARED_MOUNT}/**)"));
+    }
+    args.extend(["--add-dir".to_string(), SHARED_MOUNT.to_string()]);
     args
 }
 
@@ -461,18 +628,14 @@ pub fn are_visitor_args(args: &[String]) -> bool {
 }
 
 /// What the agent is told about where it is.
-pub fn instructions(shared: &Path, files: &Path, change_shared: bool) -> String {
+pub fn instructions(_shared: &Path, _files: &Path, change_shared: bool) -> String {
     let folders = if change_shared {
         format!(
-            "You can read and change files in the shared folder {}, which others use too: change only what this request needs. The files that set up programs and agents there stay as they are. You also have your own folder {}; nobody else reads it, and the visitor sees a picture you make there when your answer names its path.",
-            shared.display(),
-            files.display()
+            "You can read and change files in the shared folder {SHARED_MOUNT}, which others use too: change only what this request needs. The files that set up programs and agents there stay as they are. You also have your own folder {FILES_MOUNT}; nobody else reads it, and the visitor sees a picture you make there when your answer names its path."
         )
     } else {
         format!(
-            "You can read the shared folder {} and cannot change it. You can read and change files only in your own folder {}; nobody else reads it, and the visitor sees a picture you make there when your answer names its path.",
-            shared.display(),
-            files.display()
+            "You can read the shared folder {SHARED_MOUNT} and cannot change it. You can read and change files only in your own folder {FILES_MOUNT}; nobody else reads it, and the visitor sees a picture you make there when your answer names its path."
         )
     };
     format!(
@@ -480,16 +643,45 @@ pub fn instructions(shared: &Path, files: &Path, change_shared: bool) -> String 
     )
 }
 
+/// Node executable path written into visitor hook settings so no host path outside system
+/// folders appears in `settings.json`.
+pub fn hook_node_path() -> Option<PathBuf> {
+    let path = super::claude::hook_node()?;
+    #[cfg(target_os = "linux")]
+    {
+        let real = path.canonicalize().unwrap_or(path);
+        if is_under_system_folder(&real) {
+            Some(real)
+        } else {
+            Some(PathBuf::from(RUNTIME_NODE_MOUNT))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Some(path)
+    }
+}
+
+/// One ordered mount operation inside a visitor's Bubblewrap view.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub enum Mount {
+    /// `(where it is, where the process sees it)`, read-only.
+    ReadOnly(PathBuf, PathBuf),
+    /// `(where it is, where the process sees it)`, writable.
+    Writable(PathBuf, PathBuf),
+    /// Fresh empty tmpfs mounted at this path to hide host subdirectories underneath.
+    EmptyDir(PathBuf),
+}
+
 /// The view of a visitor's process, applied in this order. This is the one list of visible places.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 pub struct View {
     pub links: Vec<(PathBuf, PathBuf)>,
-    /// (where it is, where the process sees it), read-only.
-    pub read_only: Vec<(PathBuf, PathBuf)>,
-    pub writable: Vec<PathBuf>,
-    /// Read-only again inside a writable folder.
-    pub pinned: Vec<PathBuf>,
+    pub mounts: Vec<Mount>,
+    pub env_unset: Vec<String>,
+    pub env_set: Vec<(String, String)>,
     pub directory: PathBuf,
 }
 
@@ -524,70 +716,226 @@ const SYSTEM_FILES: &[&str] = &[
 ];
 
 #[cfg(target_os = "linux")]
+fn is_under_system_folder(path: &Path) -> bool {
+    SYSTEM_FOLDERS
+        .iter()
+        .any(|folder| path.starts_with(Path::new(folder)))
+}
+
+#[cfg(target_os = "linux")]
+fn is_system_or_etc_path(path: &Path) -> bool {
+    is_under_system_folder(path) || path.starts_with(Path::new("/etc"))
+}
+
+#[cfg(target_os = "linux")]
+fn sanitized_visitor_path(
+    host_path: Option<&std::ffi::OsStr>,
+    include_runtime_bin: bool,
+) -> String {
+    let mut kept = Vec::new();
+    if include_runtime_bin {
+        kept.push(RUNTIME_BIN_MOUNT.to_string());
+    }
+    if let Some(raw) = host_path {
+        for entry in std::env::split_paths(raw) {
+            if is_under_system_folder(&entry) {
+                let text = entry.display().to_string();
+                if !kept.contains(&text) {
+                    kept.push(text);
+                }
+            }
+        }
+    }
+    if kept.is_empty() || (include_runtime_bin && kept.len() == 1) {
+        for fallback in ["/usr/bin", "/bin"] {
+            if !kept.iter().any(|item| item == fallback) {
+                kept.push(fallback.to_string());
+            }
+        }
+    }
+    kept.join(":")
+}
+
+#[cfg(target_os = "linux")]
+struct VisitorHookMounts<'a> {
+    real_node: Option<&'a Path>,
+    hook_dir: Option<&'a Path>,
+}
+
+#[cfg(target_os = "linux")]
 fn visible(
     program: &Path,
     shared: &Path,
     change_shared: bool,
     place: &VisitorPlace,
+    project_dir: &Path,
     environment: &BTreeMap<String, String>,
-) -> View {
+    hooks: VisitorHookMounts<'_>,
+) -> (View, String) {
     let mut view = View {
-        directory: place.files(),
+        directory: PathBuf::from(FILES_MOUNT),
         ..View::default()
     };
     for folder in SYSTEM_FOLDERS.iter().map(PathBuf::from) {
         match std::fs::read_link(&folder) {
             Ok(target) => view.links.push((target, folder)),
-            Err(_) if folder.is_dir() => view.read_only.push((folder.clone(), folder)),
+            Err(_) if folder.is_dir() => view.mounts.push(Mount::ReadOnly(folder.clone(), folder)),
             Err(_) => {}
         }
     }
     for path in SYSTEM_FILES.iter().map(PathBuf::from) {
         if let Ok(real) = path.canonicalize() {
-            view.read_only.push((real, path));
+            view.mounts.push(Mount::ReadOnly(real, path));
         }
     }
-    let node = super::claude::hook_node();
-    for path in std::iter::once(program.to_path_buf()).chain(node) {
-        if let Ok(real) = path.canonicalize() {
-            view.read_only.push((real, path));
-        }
-    }
-    view.writable = vec![place.files(), place.profile()];
-    if change_shared {
-        view.writable.push(shared.to_path_buf());
-        // Those that exist are held by the system too; the provider refuses to make new ones.
-        view.pinned.extend(
-            OWNERS_OWN
-                .iter()
-                .map(|name| shared.join(name))
-                .filter(|path| path.symlink_metadata().is_ok_and(|kind| !kind.is_symlink())),
-        );
+    let mut include_runtime_bin = false;
+    let sandbox_program = if is_under_system_folder(program) {
+        program.display().to_string()
     } else {
-        view.read_only
-            .push((shared.to_path_buf(), shared.to_path_buf()));
+        include_runtime_bin = true;
+        view.mounts.push(Mount::ReadOnly(
+            program.to_path_buf(),
+            PathBuf::from(RUNTIME_PROGRAM_MOUNT),
+        ));
+        RUNTIME_PROGRAM_MOUNT.to_string()
+    };
+    if let Some(real) = hooks.real_node {
+        if !is_under_system_folder(real) {
+            include_runtime_bin = true;
+            view.mounts.push(Mount::ReadOnly(
+                real.to_path_buf(),
+                PathBuf::from(RUNTIME_NODE_MOUNT),
+            ));
+        }
     }
-    view.writable
-        .extend(environment.get("TMPDIR").map(PathBuf::from));
+    view.mounts
+        .push(Mount::Writable(place.files(), PathBuf::from(FILES_MOUNT)));
+    view.mounts.push(Mount::Writable(
+        place.profile(),
+        PathBuf::from(PROFILE_MOUNT),
+    ));
+    // Hide host-slug subdirectories under `/profile/projects` and expose the visitor's real
+    // conversation folder (existing host-slug or `projects/-files`) at `/profile/projects/-files`.
+    view.mounts
+        .push(Mount::EmptyDir(PathBuf::from(PROFILE_PROJECTS_MOUNT)));
+    view.mounts.push(Mount::Writable(
+        project_dir.to_path_buf(),
+        PathBuf::from(PROFILE_PROJECT_MOUNT),
+    ));
+    if change_shared {
+        view.mounts.push(Mount::Writable(
+            shared.to_path_buf(),
+            PathBuf::from(SHARED_MOUNT),
+        ));
+        // Those that exist are held by the system too; the provider refuses to make new ones.
+        for name in OWNERS_OWN {
+            let host = shared.join(name);
+            if host.symlink_metadata().is_ok_and(|kind| !kind.is_symlink()) {
+                view.mounts.push(Mount::ReadOnly(
+                    host,
+                    PathBuf::from(SHARED_MOUNT).join(name),
+                ));
+            }
+        }
+    } else {
+        view.mounts.push(Mount::ReadOnly(
+            shared.to_path_buf(),
+            PathBuf::from(SHARED_MOUNT),
+        ));
+    }
+    let mut hook_env_mounts: Vec<(String, String)> = Vec::new();
+    let mut hook_dir_prefixes: Vec<PathBuf> = Vec::new();
     // The kernel's own files for this process; it writes its events there.
-    if let Some(files) = environment
-        .get("CHARIOX_CLAUDE_SETTINGS_FILE")
-        .and_then(|settings| Path::new(settings).parent())
-    {
-        view.writable.push(files.to_path_buf());
-        view.pinned.extend(
-            std::fs::read_dir(files)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name().is_some_and(|name| name == "settings.json")
-                        || path.extension().is_some_and(|kind| kind == "mjs")
-                }),
-        );
+    if let Some(hook_dir) = hooks.hook_dir {
+        hook_dir_prefixes.push(hook_dir.to_path_buf());
+        if let Ok(canonical_hooks) = hook_dir.canonicalize() {
+            if canonical_hooks != hook_dir {
+                hook_dir_prefixes.push(canonical_hooks);
+            }
+        }
+        view.mounts.push(Mount::Writable(
+            hook_dir.to_path_buf(),
+            PathBuf::from(RUNTIME_HOOKS_MOUNT),
+        ));
+        for entry in std::fs::read_dir(hook_dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name == "settings.json" || path.extension().is_some_and(|kind| kind == "mjs") {
+                view.mounts.push(Mount::ReadOnly(
+                    path,
+                    PathBuf::from(RUNTIME_HOOKS_MOUNT).join(&name),
+                ));
+            }
+        }
+        for (key, value) in environment {
+            let val_path = Path::new(value);
+            if let Some(rel) = hook_dir_prefixes
+                .iter()
+                .find_map(|prefix| val_path.strip_prefix(prefix).ok())
+            {
+                let mounted = if rel.as_os_str().is_empty() {
+                    PathBuf::from(RUNTIME_HOOKS_MOUNT)
+                } else {
+                    PathBuf::from(RUNTIME_HOOKS_MOUNT).join(rel)
+                };
+                hook_env_mounts.push((key.clone(), mounted.display().to_string()));
+            }
+        }
     }
-    view
+
+    for name in UNSET_ENVIRONMENT {
+        view.env_unset.push((*name).to_string());
+    }
+    for cert_env in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        let host_cert = environment
+            .get(cert_env)
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os(cert_env).map(PathBuf::from));
+        if let Some(path) = host_cert {
+            if !is_system_or_etc_path(&path) {
+                view.env_unset.push(cert_env.to_string());
+            }
+        }
+    }
+    let host_path = environment
+        .get("PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    let mut env_set = vec![
+        ("HOME".to_string(), PROFILE_MOUNT.to_string()),
+        ("CLAUDE_CONFIG_DIR".to_string(), PROFILE_MOUNT.to_string()),
+        ("TMPDIR".to_string(), "/tmp".to_string()),
+        ("TMP".to_string(), "/tmp".to_string()),
+        ("TEMP".to_string(), "/tmp".to_string()),
+        ("USER".to_string(), VISITOR_USERNAME.to_string()),
+        ("LOGNAME".to_string(), VISITOR_USERNAME.to_string()),
+        (
+            "PATH".to_string(),
+            sanitized_visitor_path(host_path.as_deref(), include_runtime_bin),
+        ),
+    ];
+    env_set.extend(hook_env_mounts);
+    for (key, value) in environment {
+        let already_set = env_set.iter().any(|(name, _)| name == key);
+        if already_set || view.env_unset.iter().any(|name| name == key) {
+            continue;
+        }
+        let path = Path::new(value);
+        let safe_path = !value.starts_with('/')
+            || path.starts_with(FILES_MOUNT)
+            || path.starts_with(SHARED_MOUNT)
+            || path.starts_with(PROFILE_MOUNT)
+            || path.starts_with("/run/visitor")
+            || path.starts_with("/tmp")
+            || is_system_or_etc_path(path);
+        if !safe_path {
+            view.env_unset.push(key.clone());
+        }
+    }
+    view.env_set = env_set;
+    (view, sandbox_program)
 }
 
 /// The launch of a visitor's agent inside its view. It fails when the view cannot be made; nothing
@@ -611,6 +959,7 @@ pub fn fence(
         .map_err(|error| refused(format!("{program}: {error}")))?;
     let place = VisitorPlace::of(&request.session_id, agent_id);
     place.verified_files_directory(&request.session_id, agent_id)?;
+    let project_dir = place.ensure_claude_project_dir()?;
     for (name, _) in std::env::vars_os() {
         let Some(name) = name.to_str().map(str::to_owned) else {
             continue;
@@ -622,10 +971,41 @@ pub fn fence(
             launch.pty_env_remove.push(name);
         }
     }
+    let real_node = super::claude::hook_node().and_then(|path| path.canonicalize().ok());
+    let hook_dir = match launch.pty_env.get("CHARIOX_CLAUDE_SETTINGS_FILE") {
+        Some(host_settings_str) => {
+            let hook_dir = Path::new(host_settings_str)
+                .parent()
+                .ok_or_else(|| refused("Claude settings file has no parent folder"))?
+                .to_path_buf();
+            let mut idx = 0;
+            while idx + 1 < launch.pty_args.len() {
+                if launch.pty_args[idx] == "--settings" {
+                    launch.pty_args[idx + 1] = VISITOR_SETTINGS_MOUNT.to_string();
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            Some(hook_dir)
+        }
+        None => None,
+    };
     let change_shared = started_with(&request.provider_config_overrides).change_files;
-    let view = visible(&program, shared, change_shared, &place, &launch.pty_env);
+    let (view, sandbox_program) = visible(
+        &program,
+        shared,
+        change_shared,
+        &place,
+        &project_dir,
+        &launch.pty_env,
+        VisitorHookMounts {
+            real_node: real_node.as_deref(),
+            hook_dir: hook_dir.as_deref(),
+        },
+    );
     let (program, args) = super::state_confinement::confine_to_view(
-        program.display().to_string(),
+        sandbox_program,
         std::mem::take(&mut launch.pty_args),
         &view,
     )?;

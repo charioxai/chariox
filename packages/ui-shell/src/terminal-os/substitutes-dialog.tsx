@@ -26,6 +26,7 @@ import { ProviderIcon } from "./provider-icon.js"
 import { ensureSettingsAccountsStyles } from "./settings-accounts-styles.js"
 import { reportUiError } from "./ui-error.js"
 import { useCompact } from "./use-compact.js"
+import "./press-styles.js"
 
 ensureSettingsAccountsStyles()
 

@@ -23,7 +23,8 @@ import { RoomSettingsMenu } from "./room-settings.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { orderAgentsByActivity } from "./sub-agent-list.js"
 import { installProjectFlyoutStyles } from "./shell-sheets.js"
-import { useRoomCollaborators } from "./use-room-collaborators.js"
+import { useRoomCollaborators } from "./data/use-room-collaborators.js"
+import "./press-styles.js"
 
 installProjectFlyoutStyles(projectFlyoutStyles)
 

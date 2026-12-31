@@ -3,9 +3,24 @@
 import type { KernelId, Navigator, RoomSession } from "@chariox/terminal-domain"
 import { deferredWorkflowSession } from "./data/deferred-workflow-session.js"
 import { prefetchRoomSurfaces } from "./lazy-surfaces.js"
-import type { WorkflowSession } from "./workflows/workflow-session.js"
+import type { WorkflowSession } from "./data/workflow-session.js"
 
 export interface RoomViews { readonly room: RoomSession; readonly workflows: WorkflowSession; readonly stop: () => void }
+
+export const roomReadyForFirstPaint = (room: RoomSession): boolean => {
+  const phase = room.state.get().phase
+  return phase === "ready" || phase === "archived" || phase === "failed"
+}
+
+export function waitForRoomReady(room: RoomSession, maxMs = 160): Promise<void> {
+  if (roomReadyForFirstPaint(room)) return Promise.resolve()
+  return new Promise<void>(resolve => {
+    let done = false
+    const finish = () => { if (done) return; done = true; clearTimeout(timer); stop(); resolve() }
+    const stop = room.state.subscribe(() => { if (roomReadyForFirstPaint(room)) finish() })
+    const timer = setTimeout(finish, maxMs)
+  })
+}
 
 /** At most this many speculative hover/pointerdown Room warms stay open simultaneously, each for `warmRoomTtlMs`. */
 const maxWarmedRooms = 2
@@ -22,6 +37,16 @@ export class RoomViewRegistry {
   private readonly holdListeners = new Set<() => void>()
   subscribe(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   subscribeHolds(listener: () => void) { this.holdListeners.add(listener); return () => { this.holdListeners.delete(listener) } }
+  private attach(key: string, navigator: Navigator, kernel: KernelId, roomId: string, agentId?: string): RoomViews {
+    const room = navigator.openRoom(kernel, roomId, agentId)
+    const workflows = deferredWorkflowSession(navigator, kernel, roomId, room)
+    const update = () => { for (const listener of this.listeners) listener() }
+    const stops = [room.state.subscribe(update), workflows.state.subscribe(update)]
+    const entry = { room, workflows, stop: () => { stops.forEach(stop => stop()); void room.close(); void workflows.close() } }
+    this.entries.set(key, entry)
+    update()
+    return entry
+  }
   /** `agentId`: the agent the window shows; the kernel's attach brings that agent's history group (a Room of more than six agents). */
   open(navigator: Navigator, kernel: KernelId, roomId: string, agentId?: string): RoomViews {
     prefetchRoomSurfaces()
@@ -32,14 +57,7 @@ export class RoomViewRegistry {
       this.clearWarmTimer(key)
       return existing
     }
-    const room = navigator.openRoom(kernel, roomId, agentId)
-    const workflows = deferredWorkflowSession(navigator, kernel, roomId, room)
-    const update = () => { for (const listener of this.listeners) listener() }
-    const stops = [room.state.subscribe(update), workflows.state.subscribe(update)]
-    const entry = { room, workflows, stop: () => { stops.forEach(stop => stop()); void room.close(); void workflows.close() } }
-    this.entries.set(key, entry)
-    update()
-    return entry
+    return this.attach(key, navigator, kernel, roomId, agentId)
   }
   syncDeskWanted(needed: ReadonlySet<string>): void {
     this.deskWanted.clear()
@@ -91,15 +109,8 @@ export class RoomViewRegistry {
       if (oldest === undefined) break
       this.evictWarm(oldest)
     }
-    const room = navigator.openRoom(kernel, roomId, agentId)
-    const workflows = deferredWorkflowSession(navigator, kernel, roomId, room)
-    const update = () => { for (const listener of this.listeners) listener() }
-    const stops = [room.state.subscribe(update), workflows.state.subscribe(update)]
-    const entry = { room, workflows, stop: () => { stops.forEach(stop => stop()); void room.close(); void workflows.close() } }
-    this.entries.set(key, entry)
-    const timer = setTimeout(() => this.evictWarm(key), warmRoomTtlMs)
-    this.warmHolds.set(key, timer)
-    update()
+    this.attach(key, navigator, kernel, roomId, agentId)
+    this.warmHolds.set(key, setTimeout(() => this.evictWarm(key), warmRoomTtlMs))
   }
   private clearWarmTimer(key: string): void {
     const timer = this.warmHolds.get(key)
@@ -117,9 +128,9 @@ export class RoomViewRegistry {
     this.deskWanted.clear()
   }
   /** Keeps a Room open for work whose window does not exist yet (a new workflow) or a standalone surface (App Agent Pane), until the returned release is called. */
-  hold(navigator: Navigator, kernel: KernelId, roomId: string, options?: { readonly visible?: boolean }): { readonly views: RoomViews; readonly release: () => void } {
+  hold(navigator: Navigator, kernel: KernelId, roomId: string, options?: { readonly visible?: boolean; readonly agentId?: string }): { readonly views: RoomViews; readonly release: () => void } {
     const key = JSON.stringify([kernel, roomId])
-    const views = this.open(navigator, kernel, roomId)
+    const views = this.open(navigator, kernel, roomId, options?.agentId)
     this.holds.set(key, (this.holds.get(key) ?? 0) + 1)
     const releaseVisible = options?.visible ? this.acquireVisible(kernel, roomId) : null
     let released = false

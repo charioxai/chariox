@@ -14,8 +14,8 @@ use rand::Rng;
 
 use crate::config::{
     load_managed_cloud_relay_profile, load_or_create_managed_runtime_identity,
-    persist_managed_cloud_relay_profile, DaemonConfig, ManagedRuntimeIdentity,
-    PersistedCloudRelayProfile,
+    persist_managed_cloud_relay_profile, read_managed_runtime_identity, DaemonConfig,
+    ManagedRuntimeIdentity, PersistedCloudRelayProfile,
 };
 use crate::error::DaemonError;
 
@@ -295,13 +295,49 @@ pub fn prepare_managed_kernel(
     cloud: &impl BootstrapCloudClient,
     now: DateTime<Utc>,
 ) -> Result<PreparedManagedKernel, DaemonError> {
+    if let Some(refusal) = blank_enrollment_refusal(config) {
+        return Err(refusal);
+    }
     let receipt = BootstrapReceipt::read(&config.receipt_path)?;
-    let envelope = if config.envelope_path.exists() {
+    let envelope = if config.envelope_path.exists() && !enrollment_is_blank(config) {
         Some(ManagedBootstrapEnvelope::read(&config.envelope_path)?)
     } else {
         None
     };
     prepare_managed_kernel_with_documents(config, cloud, now, receipt, envelope)
+}
+
+/// An agent's sandbox covers the path of the enrollment file. After the file was used and removed,
+/// that leaves an empty one in its place. The protected file belongs to root, so no agent leaves it.
+fn enrollment_is_blank(config: &BootstrapConfig) -> bool {
+    config.envelope_path != std::path::Path::new(state::PROTECTED_MANAGED_BOOTSTRAP_PATH)
+        && std::fs::symlink_metadata(&config.envelope_path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+}
+
+/// A blank enrollment file counts as used only on a machine that has its own confirmed sign-up on
+/// disk. Everywhere else nothing can start, and nothing changes that but a new enrollment file.
+pub fn blank_enrollment_refusal(config: &BootstrapConfig) -> Option<DaemonError> {
+    if !enrollment_is_blank(config) {
+        return None;
+    }
+    let damage = match BootstrapReceipt::read(&config.receipt_path) {
+        Ok(Some(receipt)) if is_signed_up(config, &receipt) => return None,
+        Ok(_) => String::new(),
+        Err(error) => format!(" ({error})"),
+    };
+    Some(bootstrap_error(&format!(
+        "this machine is not signed up{damage} and its enrollment file {} is empty; it starts when a new enrollment file is written there",
+        config.envelope_path.display()
+    )))
+}
+
+fn is_signed_up(config: &BootstrapConfig, receipt: &BootstrapReceipt) -> bool {
+    receipt.status == BootstrapReceiptStatus::Confirmed
+        && read_managed_runtime_identity(&config.kernel_host, config.kernel_port)
+            .is_some_and(|identity| validate_receipt_identity(receipt, &identity).is_ok())
+        && load_managed_cloud_relay_profile()
+            .is_some_and(|profile| validate_profile(&profile, receipt).is_ok())
 }
 
 fn prepare_managed_kernel_with_documents(

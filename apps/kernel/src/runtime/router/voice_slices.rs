@@ -48,7 +48,7 @@ impl CommandRouter {
                 target,
                 machine,
             } => (
-                target,
+                target.into(),
                 machine,
                 Some(DictationCommand::SetService { service }),
                 Some(VoiceCommand::SetService {
@@ -56,7 +56,7 @@ impl CommandRouter {
                 }),
             ),
             VoiceCommandArgs::ClearService { target, machine } => (
-                target,
+                target.into(),
                 machine,
                 Some(DictationCommand::ClearService),
                 Some(VoiceCommand::ClearService),

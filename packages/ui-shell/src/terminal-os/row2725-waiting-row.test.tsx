@@ -715,7 +715,6 @@ test("row 2725: AgentPane renders TranscriptWaitRow inside scrolling .agent-term
       agent={agent}
       transcript={undefined}
       session={session}
-      audit={[]}
       active
       focused
       ready
@@ -799,7 +798,7 @@ test("row 2725 after stopping the timer the person can still answer the question
       agent={{ ...agent, waitEvents: cancelledWakes.includes(timer.id) ? [] : [timer] }}
       decisions={[{ id: "card", cardType: "Question", title: "Question", message: "Proceed?", requestedAtMs: now, freshPasskey: false,
         choices: [{ id: "proceed", label: "Proceed", style: "primary", requiresPasskey: false }] }]}
-      transcript={undefined} session={session} audit={[]} active focused ready
+      transcript={undefined} session={session} active focused ready
       windowTab={() => ({ id: "tab-1", kind: "room", kernel: "k1" as KernelId, roomId: "r1", title: "Test Room" }) as unknown as ReturnType<Parameters<typeof AgentPane>[0]["windowTab"]>}
     />,
   ))
@@ -852,7 +851,6 @@ test("row 2725: single Waiting line (no duplicate TurnClock pill when Waiting ro
         agent={nextAgent}
         transcript={openTranscript}
         session={session}
-        audit={[]}
         active
         focused
         ready
@@ -1051,7 +1049,6 @@ test("row 2725: Waiting row lives inside .agent-terminal as the last line before
         agent={currentAgent}
         transcript={makeTranscript(messages)}
         session={session}
-        audit={[]}
         active
         focused
         ready
@@ -1206,4 +1203,299 @@ test("row 2725: non-expandable ordinary WaitLine at 390px phone width keeps its 
   await act(async () => { stop.click() })
   await act(async () => { doc.querySelector<HTMLButtonElement>('[data-wait-removal] [data-action="remove-wait"]')!.click() })
   assert.equal(removed, 1, "inline remove button cancels the wait on phone")
+})
+
+test("row 3046: expanded multi-wait footer offers truthful one-click Stop all / Stop N waits, uses one cancelWait on unshared waits, and never touches sub-agent/card/goal", async t => {
+  const { doc, root } = setupDom(t)
+  const { session, cancelledWaits, cancelledWakes } = makeSession()
+  const agent: AgentRef = { kernelId: "k1" as KernelId, sessionId: "r1", agentId: "agent-main" }
+  const sameStart = now - 10_000
+  const u1: RoomWaitEvent = { ...makeTask(1, "work-shared"), waitStartedAtMs: sameStart }
+  const u2: RoomWaitEvent = { ...makeTask(2, "work-shared"), waitStartedAtMs: sameStart }
+  const u3: RoomWaitEvent = { ...makeTask(3, "work-shared"), waitStartedAtMs: sameStart }
+
+  // 1) Collapsed bar NEVER shows Stop all waits; expanded list with 3 unshared stoppable waits shows "Stop all waits"
+  await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[u1, u2, u3]} liveness={undefined} session={session} />))
+  assert.equal(doc.querySelector('[data-action="cancel-all-waits"]'), null, "collapsed bar must never show Stop all waits")
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-wait-row] button[aria-expanded]")!.click() })
+  const stopAllBtn = doc.querySelector<HTMLButtonElement>('.ap-wait-events [data-action="cancel-all-waits"]')
+  assert.ok(stopAllBtn, "expanded list with 3 stoppable waits must show bulk stop button")
+  assert.equal(stopAllBtn.textContent?.trim(), "Stop all waits")
+
+  // 2) One click acts immediately with NO confirmation dialog, and sends ONE cancelWait for the unshared 3-wait task
+  await act(async () => { stopAllBtn.click() })
+  assert.equal(doc.querySelector(".app-popup"), null, "bulk stop must not open a confirmation dialog")
+  assert.deepEqual(cancelledWaits, [{ taskId: "work-shared", startedAtMs: sameStart }], "unshared 3-wait task cancels atomically with one cancelWait")
+  assert.deepEqual(cancelledWakes, [], "unshared 3-wait task must not fire 3 separate cancelWake calls")
+
+  // 3) Mixed wait with a sub_agent on the same task: label MUST say "Stop 2 waits" (truthful), never "Stop all waits", and uses cancelWake only
+  cancelledWaits.length = 0
+  cancelledWakes.length = 0
+  const subSameTask: RoomWaitEvent = { ...makeSubAgent(1, "work-shared"), waitStartedAtMs: sameStart }
+  await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[u1, u2, subSameTask]} liveness={undefined} session={session} />))
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-wait-row] button[aria-expanded]")!.click() })
+  const stopSubMixedBtn = doc.querySelector<HTMLButtonElement>('.ap-wait-events [data-action="cancel-all-waits"]')
+  assert.ok(stopSubMixedBtn, "expanded list with 2 stoppable waits alongside a sub-agent shows bulk button")
+  assert.equal(stopSubMixedBtn.textContent?.trim(), "Stop 2 waits", "must say Stop 2 waits when a sub-agent wait remains")
+  await act(async () => { stopSubMixedBtn.click() })
+  assert.deepEqual(cancelledWaits, [], "must NEVER call cancelWait when a sub-agent shares the task")
+  assert.deepEqual(cancelledWakes, ["wake-task-1", "wake-task-2"])
+
+  // 4) Mixed wait with a card or goal wait: label MUST say "Stop 2 waits", card/goal stays untouched
+  cancelledWaits.length = 0
+  cancelledWakes.length = 0
+  const cardWait: RoomWaitEvent = { id: "card-1", kind: "card", label: "your answer", taskId: "work-card", waitStartedAtMs: sameStart }
+  const goalWait: RoomWaitEvent = { ...makeTask(4, "goal-task"), waitStartedAtMs: sameStart, cancelWakeId: "wake-goal-4" }
+  await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[u1, u2, cardWait, goalWait]} goalTaskIds={["goal-task"]} liveness={undefined} session={session} />))
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-wait-row] button[aria-expanded]")!.click() })
+  const stopCardGoalBtn = doc.querySelector<HTMLButtonElement>('.ap-wait-events [data-action="cancel-all-waits"]')
+  assert.ok(stopCardGoalBtn)
+  assert.equal(stopCardGoalBtn.textContent?.trim(), "Stop 2 waits", "must say Stop 2 waits when card and goal waits stay visible")
+  await act(async () => { stopCardGoalBtn.click() })
+  assert.deepEqual(cancelledWaits, [{ taskId: "work-shared", startedAtMs: sameStart }])
+  assert.deepEqual(cancelledWakes, [])
+
+  // 5) Only 1 stoppable wait alongside a card -> bulk button hidden
+  await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[u1, cardWait]} liveness={undefined} session={session} />))
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-wait-row] button[aria-expanded]")!.click() })
+  assert.equal(doc.querySelector('[data-action="cancel-all-waits"]'), null, "hide bulk button when fewer than 2 waits are stoppable")
+
+  // 6) Read-only pane hides bulk button
+  await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[u1, u2]} liveness={undefined} session={session} readOnly />))
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-wait-row] button[aria-expanded]")!.click() })
+  assert.equal(doc.querySelector('[data-action="cancel-all-waits"]'), null, "readOnly pane must hide bulk button")
+})
+
+test("row 3046: partial failure leaves failed wait in the list and uses the single-Stop failure path with no extra notice", async t => {
+  const { doc, root } = setupDom(t)
+  const { ActionNoticeProvider } = await import("./data/data-context.js")
+  const notices: string[] = []
+  let stopsState = { waits: [] as string[], wakes: [] as string[] }
+  const listeners = new Set<() => void>()
+  const emitStops = () => { for (const fn of listeners) fn() }
+  const session = {
+    stops: {
+      get: () => stopsState,
+      subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } },
+    },
+    cancelWait: async () => ({ done: true }),
+    cancelWake: async (wakeId: string) => {
+      stopsState = { ...stopsState, wakes: [...stopsState.wakes, wakeId] }
+      emitStops()
+      if (wakeId === "wake-task-2") {
+        stopsState = { ...stopsState, wakes: stopsState.wakes.filter(id => id !== wakeId) }
+        emitStops()
+        return { done: false, reason: "still running on another machine" }
+      }
+      return { done: true }
+    },
+  } as unknown as RoomSession
+  const agent: AgentRef = { kernelId: "k1" as KernelId, sessionId: "r1", agentId: "agent-main" }
+  const d1 = makeTask(1, "task-a")
+  const d2 = makeTask(2, "task-b")
+
+  await act(async () => root.render(
+    <ActionNoticeProvider notify={message => { notices.push(message) }}>
+      <TranscriptWaitRow navigator={navigator} agent={agent} events={[d1, d2]} liveness={undefined} session={session} />
+    </ActionNoticeProvider>,
+  ))
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-wait-row] button[aria-expanded]")!.click() })
+  await act(async () => { doc.querySelector<HTMLButtonElement>('[data-action="cancel-all-waits"]')!.click() })
+
+  assert.equal(doc.querySelector('[data-wait-event="wake-task-1"]'), null, "succeeded wait is removed optimistically")
+  assert.ok(doc.querySelector('[data-wait-row]')?.textContent?.includes("check-2"), "failed wait stays visible")
+  assert.equal(notices.length, 1, "reports failure once via existing single-Stop notice path")
+  assert.match(notices[0]!, /Couldn’t stop wait/i)
+  assert.match(notices[0]!, /still running on another machine/i)
+})
+
+test("row 3046: agent.wait_cancel parity command with all:true stops stoppable waits and returns { stopped, skipped }", async t => {
+  const { doc, root } = setupDom(t)
+  const { session: baseSession, agent: baseAgent, paneNavigator } = waitingPane()
+  const cancelledWaits: Array<{ taskId: string; startedAtMs: number }> = []
+  const cancelledWakes: string[] = []
+  Object.assign(baseSession, {
+    kernelId: "k1",
+    roomId: "r1",
+    cancelWait: async (taskId: string, startedAtMs: number) => {
+      cancelledWaits.push({ taskId, startedAtMs })
+      return { done: true }
+    },
+    cancelWake: async (wakeId: string) => {
+      cancelledWakes.push(wakeId)
+      return { done: true }
+    },
+  })
+  const sameStart = now - 10_000
+  const t1: RoomWaitEvent = { ...makeTask(1, "work-1"), waitStartedAtMs: sameStart }
+  const t2: RoomWaitEvent = { ...makeTask(2, "work-1"), waitStartedAtMs: sameStart }
+  const t3: RoomWaitEvent = { ...makeTask(3, "work-1"), waitStartedAtMs: sameStart }
+  const sub: RoomWaitEvent = { ...makeSubAgent(1, "work-1"), waitStartedAtMs: sameStart }
+  const card: RoomWaitEvent = { id: "c1", kind: "card", label: "your answer", taskId: "work-card", waitStartedAtMs: sameStart }
+  const emptyTranscript: Transcript = {
+    revision: "rev-0",
+    cursor: null,
+    paging: false,
+    turns: [],
+    error: null,
+    blobs: {},
+    blobErrors: {},
+    loadingBlobs: [],
+  } as unknown as Transcript
+  const renderWith = (waitEvents: RoomWaitEvent[]) => act(async () => root.render(
+    <AgentPane
+      navigator={paneNavigator}
+      kernelId={"k1" as KernelId}
+      roomId="r1"
+      agent={{ ...baseAgent, status: "waiting", waitEvents }}
+      transcript={emptyTranscript}
+      session={baseSession}
+      active
+      focused
+      ready
+      windowTab={() => ({ id: "tab-1", kind: "room", kernel: "k1" as KernelId, roomId: "r1", title: "Room 1" }) as unknown as ReturnType<Parameters<typeof AgentPane>[0]["windowTab"]>}
+    />,
+  ))
+
+  // 1) Mixed wait with sub-agent and card -> stops only the 2 task wakes via cancelWake and reports { stopped: 2, skipped: 2 }
+  await renderWith([t1, t2, sub, card])
+  const mixed = await act(async () => sendAgentPaneCommand(doc, { kind: "cancelWait", all: true }))
+  assert.equal(mixed.ok, true)
+  assert.deepEqual(mixed.ok ? mixed.detail : null, { stopped: 2, skipped: 2 })
+  assert.deepEqual(cancelledWaits, [], "mixed wait with sub-agent must use cancelWake only")
+  assert.deepEqual(cancelledWakes, ["wake-task-1", "wake-task-2"])
+
+  // 2) Unshared 3-wait task -> uses one cancelWait and reports { stopped: 3, skipped: 0 }
+  cancelledWaits.length = 0
+  cancelledWakes.length = 0
+  await renderWith([t1, t2, t3])
+  const unshared = await act(async () => sendAgentPaneCommand(doc, { kind: "cancelWait", all: true }))
+  assert.equal(unshared.ok, true)
+  assert.deepEqual(unshared.ok ? unshared.detail : null, { stopped: 3, skipped: 0 })
+  assert.deepEqual(cancelledWaits, [{ taskId: "work-1", startedAtMs: sameStart }])
+  assert.deepEqual(cancelledWakes, [])
+})
+
+test("row 3046: Case 4 race — ended timer counts as done with zero notice and remaining waits still stop, decided by typed code not text", async t => {
+  const { doc, root } = setupDom(t)
+  const { ActionNoticeProvider } = await import("./data/data-context.js")
+  const notices: string[] = []
+  const cancelledWakes: string[] = []
+  let cancelWaitReply: { readonly done: true } | { readonly done: false; readonly reason: string; readonly code?: string } = {
+    done: false,
+    code: "wait_already_ended",
+    reason: "opaque message without English match",
+  }
+  const session = {
+    stops: store({ waits: [] as string[], wakes: [] as string[] }),
+    cancelWait: async () => cancelWaitReply,
+    cancelWake: async (wakeId: string) => {
+      cancelledWakes.push(wakeId)
+      if (wakeId === "wake-task-1") {
+        return { done: false as const, code: "wait_already_ended", reason: "opaque fired message" }
+      }
+      return { done: true as const }
+    },
+  } as unknown as RoomSession
+  const agent: AgentRef = { kernelId: "k1" as KernelId, sessionId: "r1", agentId: "agent-main" }
+  const sameStart = now - 10_000
+  const t1: RoomWaitEvent = { ...makeTask(1, "work-race"), waitStartedAtMs: sameStart }
+  const t2: RoomWaitEvent = { ...makeTask(2, "work-race"), waitStartedAtMs: sameStart }
+  const t3: RoomWaitEvent = { ...makeTask(3, "work-race"), waitStartedAtMs: sameStart }
+
+  // 1) Timer 1 fired right at click: CancelAgentWait returns code=wait_already_ended -> fallback cancels remaining wakes t2 & t3, t1's wait_already_ended counts as done, 0 notices!
+  await act(async () => root.render(
+    <ActionNoticeProvider notify={message => { notices.push(message) }}>
+      <TranscriptWaitRow navigator={navigator} agent={agent} events={[t1, t2, t3]} liveness={undefined} session={session} />
+    </ActionNoticeProvider>,
+  ))
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-wait-row] button[aria-expanded]")!.click() })
+  await act(async () => { doc.querySelector<HTMLButtonElement>('[data-action="cancel-all-waits"]')!.click() })
+  assert.deepEqual(cancelledWakes.sort(), ["wake-task-1", "wake-task-2", "wake-task-3"], "must still stop remaining wakes when wait already ended")
+  assert.equal(notices.length, 0, `already-ended timer must not surface any error notice: ${notices.join("; ")}`)
+
+  // 2) CancelAgentWait returns code=wait_has_other_open_work with opaque non-matching reason text -> decides by code, not text regex!
+  cancelledWakes.length = 0
+  cancelWaitReply = { done: false, code: "wait_has_other_open_work", reason: "localized-opaque-text" }
+  await act(async () => { doc.querySelector<HTMLButtonElement>('[data-action="cancel-all-waits"]')!.click() })
+  assert.deepEqual(cancelledWakes.sort(), ["wake-task-1", "wake-task-2", "wake-task-3"], "must fall back to individual wakes by typed code, never sentence matching")
+  assert.equal(notices.length, 0, `fallback by code must not surface any error notice: ${notices.join("; ")}`)
+
+  // 3) Single-wait Stop X when wake already ended -> 0 notices!
+  cancelledWakes.length = 0
+  await act(async () => root.render(
+    <ActionNoticeProvider notify={message => { notices.push(message) }}>
+      <TranscriptWaitRow navigator={navigator} agent={agent} events={[t1]} liveness={undefined} session={session} />
+    </ActionNoticeProvider>,
+  ))
+  await act(async () => { doc.querySelector<HTMLButtonElement>('[data-action="cancel-wait-event"]')!.click() })
+  assert.deepEqual(cancelledWakes, ["wake-task-1"])
+  assert.equal(notices.length, 0, `single-wait cancel on already-ended wake must not surface any error notice: ${notices.join("; ")}`)
+})
+
+test("row 3046: Case 6a — agent.wait_cancel { all: true } targets the named Room's tab panel in a multi-tab window even while that agent is Working mid-turn", async t => {
+  const { doc, root } = setupDom(t)
+  const { agentPaneCommandIn } = await import("./header-shortcuts.js")
+  const idle = waitingPane()
+  const waiting = waitingPane()
+  const cancelledWaits: Array<{ taskId: string; startedAtMs: number }> = []
+  const cancelledWakes: string[] = []
+  Object.assign(waiting.session, {
+    kernelId: "k1",
+    roomId: "r-target",
+    cancelWait: async (taskId: string, startedAtMs: number) => {
+      cancelledWaits.push({ taskId, startedAtMs })
+      return { done: true }
+    },
+    cancelWake: async (wakeId: string) => {
+      cancelledWakes.push(wakeId)
+      return { done: true }
+    },
+  })
+  const sameStart = now - 10_000
+  const t1: RoomWaitEvent = { ...makeTask(1, "work-c6"), waitStartedAtMs: sameStart }
+  const t2: RoomWaitEvent = { ...makeTask(2, "work-c6"), waitStartedAtMs: sameStart }
+  const t3: RoomWaitEvent = { ...makeTask(3, "work-c6"), waitStartedAtMs: sameStart }
+  const emptyTranscript = {
+    revision: "rev-0", cursor: null, paging: false, turns: [], error: null, blobs: {}, blobErrors: {}, loadingBlobs: [],
+  } as unknown as Transcript
+
+  // Mirror WindowView's stacked multi-tab DOM: Tab 1 (idle Room, hidden) is mounted BEFORE Tab 2 (active Room, agent Working mid-turn with 3 timers).
+  await act(async () => root.render(
+    <section data-window-id="window-4">
+      <div className="window-body" data-tab-panel="tab-idle" hidden>
+        <AgentPane
+          navigator={idle.paneNavigator}
+          kernelId={"k1" as KernelId}
+          roomId="r-idle"
+          agent={{ ...idle.agent, id: "agent-idle", status: "idle", waitEvents: [] }}
+          transcript={emptyTranscript}
+          session={idle.session}
+          active
+          focused={false}
+          ready
+          windowTab={() => ({ id: "tab-idle", kind: "room", kernel: "k1" as KernelId, roomId: "r-idle", title: "Idle Room" }) as unknown as ReturnType<Parameters<typeof AgentPane>[0]["windowTab"]>}
+        />
+      </div>
+      <div className="window-body" data-tab-panel="tab-target">
+        <AgentPane
+          navigator={waiting.paneNavigator}
+          kernelId={"k1" as KernelId}
+          roomId="r-target"
+          agent={{ ...waiting.agent, id: "agent-working", status: "working", waitEvents: [t1, t2, t3] }}
+          transcript={emptyTranscript}
+          session={waiting.session}
+          active
+          focused
+          ready
+          windowTab={() => ({ id: "tab-target", kind: "room", kernel: "k1" as KernelId, roomId: "r-target", title: "Target Room" }) as unknown as ReturnType<Parameters<typeof AgentPane>[0]["windowTab"]>}
+        />
+      </div>
+    </section>,
+  ))
+
+  const result = await act(async () => agentPaneCommandIn({ kind: "cancelWait", all: true }, { windowId: "window-4", tabId: "tab-target" }))
+  assert.deepEqual(result, { ok: true, detail: { stopped: 3, skipped: 0 } })
+  assert.deepEqual(cancelledWaits, [{ taskId: "work-c6", startedAtMs: sameStart }])
+  assert.deepEqual(cancelledWakes, [])
 })

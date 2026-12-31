@@ -8,6 +8,8 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path"
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex")
 const BUILD_TARGET = "x86_64-unknown-linux-gnu"
 const SLICE_RELAY_PATH = "/usr/lib/chariox/slice-build-context/apps/kernel/slice-linux-docker/prebuilt/chariox-relay"
+const WORKFLOW_GATEWAY_PATH = "/usr/local/share/chariox/agent-trigger-gateway/workflow-publication-main.mjs"
+const AGENT_TRIGGER_GATEWAY_PATH = "/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs"
 const BUILTIN_APPS_PATH = "/usr/local/share/chariox/apps"
 function fail(message) {
   throw new Error(message)
@@ -219,8 +221,10 @@ async function verifyBuilderAttestation(
     "builder attestation",
   )
   // A release with the App artifact set attests its three App binaries after the runtime binaries,
+  // a managed release then attests the command-line program it installs,
   // and a release with bundled display codecs attests its pinned FFmpeg libraries and LGPL notices.
   const attestsAppBinaries = verifiedArtifactDigests.has("chariox-app-package")
+  const attestsCli = verifiedArtifactDigests.has("chariox")
   const codecNames = [
     "libavcodec.so.61",
     "libavutil.so.59",
@@ -236,10 +240,19 @@ async function verifyBuilderAttestation(
     fail("release manifest contains an incomplete display codec artifact set")
   }
   const attestsDisplayCodecs = codecCount === codecNames.length
+  const attestsWorkflowGateway = verifiedArtifactDigests.has("workflow-publication-main.mjs")
+  const attestsAgentTriggerGateway = verifiedArtifactDigests.has("agent-trigger-main.mjs")
   if (!verifiedArtifactDigests.has("chariox-builtin-apps")) {
     fail("release manifest is missing required built-in Apps tree chariox-builtin-apps")
   }
-  const expectedCount = 3 + (attestsAppBinaries ? 3 : 0) + (attestsDisplayCodecs ? codecNames.length : 0) + 1
+  const expectedCount =
+    3 +
+    (attestsAppBinaries ? 3 : 0) +
+    (attestsCli ? 1 : 0) +
+    (attestsDisplayCodecs ? codecNames.length : 0) +
+    (attestsWorkflowGateway ? 1 : 0) +
+    (attestsAgentTriggerGateway ? 1 : 0) +
+    1
   if (
     attestation.schemaVersion !== 1 ||
     attestation.sourceCommit !== manifest.sourceCommit ||
@@ -262,7 +275,10 @@ async function verifyBuilderAttestation(
       ["chariox-app-wasm-worker", verifiedArtifactDigests.get("chariox-app-wasm-worker")],
       ["chariox-app-node-worker", verifiedArtifactDigests.get("chariox-app-node-worker")],
     ] : []),
+    ...(attestsCli ? [["chariox", verifiedArtifactDigests.get("chariox")]] : []),
     ...(attestsDisplayCodecs ? codecNames.map((name) => [name, verifiedArtifactDigests.get(name)]) : []),
+    ...(attestsWorkflowGateway ? [["workflow-publication-main.mjs", verifiedArtifactDigests.get("workflow-publication-main.mjs")]] : []),
+    ...(attestsAgentTriggerGateway ? [["agent-trigger-main.mjs", verifiedArtifactDigests.get("agent-trigger-main.mjs")]] : []),
     ["chariox-builtin-apps", verifiedArtifactDigests.get("chariox-builtin-apps")],
   ]
   for (const [index, artifact] of attestation.artifacts.entries()) {
@@ -359,6 +375,16 @@ async function verifyRootfs(rootfs, expectedDigest, trustedKeyPath, trustedBuild
     if (typeof artifact.name !== "string" || !artifact.name || seen.has(artifact.name) || paths.has(artifact.path) || !/^sha256:[a-f0-9]{64}$/.test(artifact.sha256)) fail("release artifact is invalid or duplicated")
     const path = artifactPath(rootfs, artifact.path)
     const metadata = await lstat(path)
+    if (artifact.name === "workflow-publication-main.mjs") {
+      if (artifact.path !== WORKFLOW_GATEWAY_PATH || !metadata.isFile()) {
+        fail(`workflow-publication-main.mjs must be a regular file at ${WORKFLOW_GATEWAY_PATH}`)
+      }
+    }
+    if (artifact.name === "agent-trigger-main.mjs") {
+      if (artifact.path !== AGENT_TRIGGER_GATEWAY_PATH || !metadata.isFile()) {
+        fail(`agent-trigger-main.mjs must be a regular file at ${AGENT_TRIGGER_GATEWAY_PATH}`)
+      }
+    }
     if (artifact.name === "chariox-builtin-apps") {
       if (artifact.path !== BUILTIN_APPS_PATH || !metadata.isDirectory()) {
         fail("chariox-builtin-apps must be a directory at /usr/local/share/chariox/apps")

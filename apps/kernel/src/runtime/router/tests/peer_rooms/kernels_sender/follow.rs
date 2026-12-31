@@ -1274,3 +1274,571 @@ fn v014_last_wait_stop_remote_peer_follow_ends_wait_quietly_and_unsubscribes_pee
         unlink(&[&a, &b]);
     });
 }
+
+#[test]
+fn row_3025_raw_id_subscribe_uses_peer_alias_and_unpaired_wake_records_machine_removed() {
+    run_peer_test("peer-row3025-alias", || async {
+        let (a, b) = two_kernels(
+            "peer-row3025-alias",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        let task = with_task(&a).await;
+        // Subscribe by raw agent_id (not alias): PeerAgentSubscribed must return B's alias ("worker")
+        // so A persists "agent worker" instead of leaking kernel/room/agent IDs.
+        let follow = a
+            .subscribe(
+                &task,
+                serde_json::json!({"source_id": b.agent.id(), "room": b.room, "kernel": b.name}),
+            )
+            .await
+            .expect("A follows B by raw agent_id");
+        let reg_id = follow["registration_id"].as_str().unwrap().to_string();
+        let store = a.app.lock().await.durable_state_store();
+        let stored_labels = store
+            .agent_registration_labels(std::slice::from_ref(&reg_id))
+            .unwrap();
+        assert_eq!(
+            stored_labels.get(&reg_id).map(String::as_str),
+            Some("agent worker"),
+            "PeerAgentSubscribed alias must be stored for wait labels: {stored_labels:?}"
+        );
+
+        // Yield on that registration, settle into Waiting, and confirm liveness projects
+        // "agent worker" (never raw IDs).
+        let now = crate::session::unix_epoch_ms();
+        store
+            .agent_lifecycle(Operation::Yield {
+                task: task.clone(),
+                prompt: a.prompt.clone(),
+                registrations: vec![reg_id.clone()],
+                cursor: 0,
+                deadline: Some(now + 60_000),
+                reason: "Waiting on helper".into(),
+                now,
+            })
+            .unwrap();
+        a.end_turn(false).await;
+        let waiting_task = store.agent_task(&task).unwrap().unwrap();
+        assert_eq!(
+            waiting_task.state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Waiting
+        );
+        a.router
+            .runtime_state
+            .owned
+            .record_wait_started(&waiting_task);
+        let session = a
+            .router
+            .runtime_state
+            .owned
+            .session_snapshot(&a.room)
+            .unwrap();
+        let activity = a.router.runtime_state.agent_activity_for_session(&session);
+        let liveness = &activity[a.agent.id()].liveness;
+        assert_eq!(liveness.waiting_events[0].label, "agent worker");
+        assert_eq!(liveness.waiting_on.as_ref().unwrap().detail, "agent worker");
+
+        // Unpaired/removed machine source_lost closes the wait row with kind="machine_removed"
+        // (never "peer_event" / "woken by another agent").
+        store
+            .agent_lifecycle(Operation::SourceOutcome {
+                public_answer: None,
+                room: a.room.clone(),
+                source: source_of(&b),
+                occurrence: format!(
+                    "{}unpaired-{reg_id}",
+                    crate::durable_state::agent_lifecycle::peer_follows::SOURCE_LOST_OCCURRENCE
+                ),
+                success: false,
+                now: now + 1_000,
+            })
+            .unwrap();
+        let lost_event = a.peer_events().await.remove(0);
+        assert_eq!(lost_event.kind, "peer_event");
+        a.router
+            .runtime_state
+            .owned
+            .record_woken_waits(&[waiting_task], &lost_event);
+        let (_, _, row) = a
+            .router
+            .runtime_state
+            .owned
+            .latest_kernel_tool_row(&a.room, a.agent.id(), &format!("wait:{task}:"))
+            .expect("closed wait row must exist");
+        assert_eq!(row["woken_by"]["kind"], "machine_removed", "{row}");
+
+        unlink(&[&a, &b]);
+    });
+}
+
+#[test]
+fn row_3025_deleted_agent_archived_room_local_room_end_vs_connection_loss() {
+    run_peer_test("peer-row3025-cause-distinction", || async {
+        // 1) Deleted agent on the other machine -> PeerSourceLost -> `source_lost` (NOT `connection_lost`).
+        {
+            let (a, b) = two_kernels(
+                "peer-row3025-deleted-agent",
+                AgentPermissionLevel::Yolo,
+                AgentPermissionLevel::Yolo,
+            );
+            b.end_turn(false).await;
+            let task = with_task(&a).await;
+            let follow = a
+                .subscribe(
+                    &task,
+                    serde_json::json!({"source_id": b.agent.id(), "room": b.room, "kernel": b.name}),
+                )
+                .await
+                .expect("A follows B");
+            let reg_id = follow["registration_id"].as_str().unwrap().to_string();
+            let store = a.app.lock().await.durable_state_store();
+            let now = crate::session::unix_epoch_ms();
+            store
+                .agent_lifecycle(Operation::Yield {
+                    task: task.clone(),
+                    prompt: a.prompt.clone(),
+                    registrations: vec![reg_id],
+                    cursor: 0,
+                    deadline: Some(now + 60_000),
+                    reason: "Waiting on helper".into(),
+                    now,
+                })
+                .unwrap();
+            a.end_turn(false).await;
+            let waiting_task = store.agent_task(&task).unwrap().unwrap();
+            a.router
+                .runtime_state
+                .owned
+                .record_wait_started(&waiting_task);
+
+            let destroy =
+                crate::local::LocalDaemonRequest::DestroyAgent(crate::local::DestroyAgentRequest {
+                    session_id: b.room.clone(),
+                    agent_id: b.agent.id().into(),
+                });
+            b.as_owner("destroy-followed-3025", destroy).await;
+            b.router
+                .runtime_state
+                .sweep_agent_lifecycle_for_test()
+                .await
+                .unwrap();
+            let events = a.peer_events_after_delivery(1).await;
+            assert_eq!(events[0].payload["event"], "source_lost", "{events:?}");
+            a.router
+                .runtime_state
+                .owned
+                .record_woken_waits(&[waiting_task], &events[0]);
+            let (_, _, row) = a
+                .router
+                .runtime_state
+                .owned
+                .latest_kernel_tool_row(&a.room, a.agent.id(), &format!("wait:{task}:"))
+                .expect("closed wait row must exist");
+            assert_eq!(
+                row["woken_by"]["kind"], "source_lost",
+                "deleted remote agent must record source_lost, not connection_lost: {row}"
+            );
+            assert_eq!(row["woken_by"]["label"], "worker", "{row}");
+            unlink(&[&a, &b]);
+        }
+
+        // 2) Archived Room on the other machine -> PeerSourceLost -> `source_lost` (NOT `connection_lost`).
+        {
+            let (a, b) = two_kernels(
+                "peer-row3025-archived-room",
+                AgentPermissionLevel::Yolo,
+                AgentPermissionLevel::Yolo,
+            );
+            b.end_turn(false).await;
+            let task = with_task(&a).await;
+            let follow = a
+                .subscribe(
+                    &task,
+                    serde_json::json!({"source_id": b.agent.id(), "room": b.room, "kernel": b.name}),
+                )
+                .await
+                .expect("A follows B");
+            let reg_id = follow["registration_id"].as_str().unwrap().to_string();
+            let store = a.app.lock().await.durable_state_store();
+            let now = crate::session::unix_epoch_ms();
+            store
+                .agent_lifecycle(Operation::Yield {
+                    task: task.clone(),
+                    prompt: a.prompt.clone(),
+                    registrations: vec![reg_id],
+                    cursor: 0,
+                    deadline: Some(now + 60_000),
+                    reason: "Waiting on helper".into(),
+                    now,
+                })
+                .unwrap();
+            a.end_turn(false).await;
+            let waiting_task = store.agent_task(&task).unwrap().unwrap();
+            a.router
+                .runtime_state
+                .owned
+                .record_wait_started(&waiting_task);
+
+            let archive =
+                crate::local::LocalDaemonRequest::EndSession(crate::local::EndSessionRequest {
+                    session_id: b.room.clone(),
+                });
+            let mut archive_cmd = crate::runtime::command::KernelCommand::from_local_request(
+                "archive-followed-3025",
+                None,
+                None,
+                &archive,
+            );
+            archive_cmd.caller = b
+                .router
+                .local_terminal_caller(
+                    crate::runtime::command::KernelCommandSource::LocalIpc,
+                    "audit",
+                )
+                .await;
+            b.router
+                .dispatch(archive_cmd, archive)
+                .await
+                .expect("archiving B's room should succeed");
+            b.router
+                .runtime_state
+                .sweep_agent_lifecycle_for_test()
+                .await
+                .unwrap();
+            let events = a.peer_events_after_delivery(1).await;
+            assert_eq!(events[0].payload["event"], "source_lost", "{events:?}");
+            a.router
+                .runtime_state
+                .owned
+                .record_woken_waits(&[waiting_task], &events[0]);
+            let (_, _, row) = a
+                .router
+                .runtime_state
+                .owned
+                .latest_kernel_tool_row(&a.room, a.agent.id(), &format!("wait:{task}:"))
+                .expect("closed wait row must exist");
+            assert_eq!(
+                row["woken_by"]["kind"], "source_lost",
+                "archived remote room must record source_lost, not connection_lost: {row}"
+            );
+            assert_eq!(row["woken_by"]["label"], "worker", "{row}");
+            unlink(&[&a, &b]);
+        }
+
+        // 3) Ended Room on the same kernel (`AgentGone::RoomEnded` -> `source-lost-room-ended-*`)
+        //    -> `source_lost` (NOT `connection_lost`), AND real connection loss -> `connection_lost`.
+        {
+            let (a, b) = two_kernels(
+                "peer-row3025-local-end-and-conn-loss",
+                AgentPermissionLevel::Yolo,
+                AgentPermissionLevel::Yolo,
+            );
+            let task = with_task(&a).await;
+            let store = a.app.lock().await.durable_state_store();
+            let now = crate::session::unix_epoch_ms();
+            let local_peer = "local-peer-agent";
+            let local_reg = "reg-local-room-end";
+            store
+                .agent_lifecycle(Operation::Subscribe {
+                    task: task.clone(),
+                    prompt: a.prompt.clone(),
+                    registration: crate::durable_state::agent_lifecycle::Registration {
+                        id: local_reg.into(),
+                        task_id: task.clone(),
+                        source_id: local_peer.into(),
+                        obligation_id: None,
+                        source_cursor: 0,
+                        live: true,
+                        peer: true,
+                    },
+                })
+                .unwrap();
+            store
+                .set_agent_registration_label(local_reg, "agent local-helper")
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Yield {
+                    task: task.clone(),
+                    prompt: a.prompt.clone(),
+                    registrations: vec![local_reg.into()],
+                    cursor: 0,
+                    deadline: Some(now + 60_000),
+                    reason: "Waiting on local peer".into(),
+                    now,
+                })
+                .unwrap();
+            a.end_turn(false).await;
+            let waiting_task = store.agent_task(&task).unwrap().unwrap();
+            a.router
+                .runtime_state
+                .owned
+                .record_wait_started(&waiting_task);
+
+            a.router.runtime_state.owned.announce_agent_gone(
+                &a.room,
+                local_peer,
+                crate::runtime::state::agent_gone_announcement::AgentGone::RoomEnded,
+            );
+            let local_event = a
+                .peer_events()
+                .await
+                .into_iter()
+                .find(|e| e.source_id == local_peer)
+                .expect("local RoomEnded peer_event must be recorded");
+            assert!(
+                local_event
+                    .occurrence_id
+                    .starts_with("source-lost-room-ended-"),
+                "{local_event:?}"
+            );
+            a.router
+                .runtime_state
+                .owned
+                .record_woken_waits(std::slice::from_ref(&waiting_task), &local_event);
+            let (_, _, row) = a
+                .router
+                .runtime_state
+                .owned
+                .latest_kernel_tool_row(&a.room, a.agent.id(), &format!("wait:{task}:"))
+                .expect("closed wait row must exist");
+            assert_eq!(
+                row["woken_by"]["kind"], "source_lost",
+                "same-kernel ended room must record source_lost, not connection_lost: {row}"
+            );
+            assert_eq!(row["woken_by"]["label"], "local-helper", "{row}");
+
+            // Real connection loss (worker kernel offline / host field) -> `connection_lost`.
+            let conn_run = waiting_task
+                .provider_run_id
+                .clone()
+                .expect("waiting task has provider_run_id");
+            let conn_task_id = "task-conn-loss";
+            store
+                .agent_lifecycle(Operation::Begin {
+                    owner: OWNER.into(),
+                    room: a.room.clone(),
+                    agent: a.agent.id().into(),
+                    prompt: conn_task_id.into(),
+                    run: Some(conn_run.clone()),
+                    now: now + 2_000,
+                })
+                .unwrap();
+            let conn_reg = "reg-conn-loss";
+            let conn_source = "remote-leased-source";
+            store
+                .agent_lifecycle(Operation::Subscribe {
+                    task: conn_task_id.into(),
+                    prompt: conn_task_id.into(),
+                    registration: crate::durable_state::agent_lifecycle::Registration {
+                        id: conn_reg.into(),
+                        task_id: conn_task_id.into(),
+                        source_id: conn_source.into(),
+                        obligation_id: None,
+                        source_cursor: 0,
+                        live: true,
+                        peer: false,
+                    },
+                })
+                .unwrap();
+            store
+                .set_agent_registration_label(conn_reg, "agent worker-box")
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Yield {
+                    task: conn_task_id.into(),
+                    prompt: conn_task_id.into(),
+                    registrations: vec![conn_reg.into()],
+                    cursor: 0,
+                    deadline: Some(now + 62_000),
+                    reason: "Waiting on remote worker".into(),
+                    now: now + 2_001,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Settle {
+                    room: a.room.clone(),
+                    agent: a.agent.id().into(),
+                    prompt: conn_task_id.into(),
+                    run: conn_run,
+                    has_answer: true,
+                    cancelled: false,
+                    now: now + 2_002,
+                })
+                .unwrap();
+            let conn_waiting = store.agent_task(conn_task_id).unwrap().unwrap();
+            a.router
+                .runtime_state
+                .owned
+                .record_wait_started(&conn_waiting);
+            store
+                .agent_lifecycle(Operation::SourceOutcome {
+                    public_answer: Some(serde_json::json!({
+                        "host": "worker-box",
+                        "outcome": {"reason": "worker kernel offline"},
+                    })),
+                    room: a.room.clone(),
+                    source: conn_source.into(),
+                    occurrence: "conn-loss-1".into(),
+                    success: false,
+                    now: now + 2_500,
+                })
+                .unwrap();
+            let conn_event = store
+                .agent_inbox(&a.room, a.agent.id(), 0)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.source_id == conn_source && e.kind == "source_lost")
+                .expect("connection-loss source_lost event must be recorded");
+            a.router
+                .runtime_state
+                .owned
+                .record_woken_waits(&[conn_waiting], &conn_event);
+            let (_, _, conn_row) = a
+                .router
+                .runtime_state
+                .owned
+                .latest_kernel_tool_row(&a.room, a.agent.id(), &format!("wait:{conn_task_id}:"))
+                .expect("closed connection-loss wait row must exist");
+            assert_eq!(
+                conn_row["woken_by"]["kind"], "connection_lost",
+                "real offline/disconnect loss must record connection_lost: {conn_row}"
+            );
+            assert_eq!(conn_row["woken_by"]["label"], "worker-box", "{conn_row}");
+            unlink(&[&a, &b]);
+        }
+    });
+}
+
+#[test]
+fn row_3025_ending_or_deleting_remote_room_notifies_peer_follower_immediately() {
+    run_peer_test("peer-row3025-immediate-room-end", || async {
+        // 1) Ending (archiving) a Room on another machine notifies cross-kernel followers
+        //    immediately — without waiting for the 30-second periodic lifecycle sweep.
+        {
+            let (a, b) = two_kernels(
+                "peer-row3025-immediate-end-session",
+                AgentPermissionLevel::Yolo,
+                AgentPermissionLevel::Yolo,
+            );
+            b.end_turn(false).await;
+            let task = with_task(&a).await;
+            let follow = a
+                .subscribe(
+                    &task,
+                    serde_json::json!({"source_id": b.agent.id(), "room": b.room, "kernel": b.name}),
+                )
+                .await
+                .expect("A follows B");
+            let reg_id = follow["registration_id"].as_str().unwrap().to_string();
+            let store = a.app.lock().await.durable_state_store();
+            let now = crate::session::unix_epoch_ms();
+            store
+                .agent_lifecycle(Operation::Yield {
+                    task: task.clone(),
+                    prompt: a.prompt.clone(),
+                    registrations: vec![reg_id],
+                    cursor: 0,
+                    deadline: Some(now + 60_000),
+                    reason: "Waiting on helper".into(),
+                    now,
+                })
+                .unwrap();
+            a.end_turn(false).await;
+
+            let end_req =
+                crate::local::LocalDaemonRequest::EndSession(crate::local::EndSessionRequest {
+                    session_id: b.room.clone(),
+                });
+            let mut end_cmd = crate::runtime::command::KernelCommand::from_local_request(
+                "end-followed-room-immediate",
+                None,
+                None,
+                &end_req,
+            );
+            end_cmd.caller = b
+                .router
+                .local_terminal_caller(
+                    crate::runtime::command::KernelCommandSource::LocalIpc,
+                    "audit",
+                )
+                .await;
+            let started = std::time::Instant::now();
+            b.router
+                .dispatch(end_cmd, end_req)
+                .await
+                .expect("ending B's room should succeed");
+            // Deliberately do NOT call `sweep_agent_lifecycle_for_test()`: delivery must happen
+            // directly from `end_session_for`, well below the 30-second periodic sweep interval.
+            let events = a.peer_events_after_delivery(1).await;
+            let elapsed = started.elapsed();
+            assert_eq!(
+                events.len(),
+                1,
+                "ending remote Room must deliver source_lost immediately without periodic sweep (elapsed={elapsed:?}): {events:?}"
+            );
+            assert_eq!(events[0].payload["event"], "source_lost", "{events:?}");
+            println!("row_3025 EndSession peer source_lost delivered in {elapsed:?}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "source_lost after EndSession must arrive immediately, not via 30s sweep: elapsed={elapsed:?}"
+            );
+            unlink(&[&a, &b]);
+        }
+
+        // 2) Deleting a Room on another machine also notifies cross-kernel followers immediately
+        //    through the same shared path.
+        {
+            let (a, b) = two_kernels(
+                "peer-row3025-immediate-delete-session",
+                AgentPermissionLevel::Yolo,
+                AgentPermissionLevel::Yolo,
+            );
+            b.end_turn(false).await;
+            let task = with_task(&a).await;
+            let follow = a
+                .subscribe(
+                    &task,
+                    serde_json::json!({"source_id": b.agent.id(), "room": b.room, "kernel": b.name}),
+                )
+                .await
+                .expect("A follows B");
+            let reg_id = follow["registration_id"].as_str().unwrap().to_string();
+            let store = a.app.lock().await.durable_state_store();
+            let now = crate::session::unix_epoch_ms();
+            store
+                .agent_lifecycle(Operation::Yield {
+                    task: task.clone(),
+                    prompt: a.prompt.clone(),
+                    registrations: vec![reg_id],
+                    cursor: 0,
+                    deadline: Some(now + 60_000),
+                    reason: "Waiting on helper".into(),
+                    now,
+                })
+                .unwrap();
+            a.end_turn(false).await;
+
+            let started = std::time::Instant::now();
+            b.router
+                .runtime_state
+                .delete_session_id(&b.room)
+                .await
+                .expect("deleting B's room should succeed");
+            let events = a.peer_events_after_delivery(1).await;
+            let elapsed = started.elapsed();
+            assert_eq!(
+                events.len(),
+                1,
+                "deleting remote Room must deliver source_lost immediately without periodic sweep (elapsed={elapsed:?}): {events:?}"
+            );
+            assert_eq!(events[0].payload["event"], "source_lost", "{events:?}");
+            println!("row_3025 DeleteSession peer source_lost delivered in {elapsed:?}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "source_lost after delete_session must arrive immediately: elapsed={elapsed:?}"
+            );
+            unlink(&[&a, &b]);
+        }
+    });
+}

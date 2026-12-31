@@ -19,6 +19,8 @@ for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-
 await put(join(inputs, 'COPYING.LGPLv2.1'), 'GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n', 0o644);
 await put(join(inputs, 'COPYING.VAAPI-MIT'), 'VAAPI MIT licence\n', 0o644);
 await put(join(inputs, 'FFMPEG-NOTICE.txt'), 'FFmpeg 7.1.6 notice\n', 0o644);
+await put(join(inputs, 'workflow-publication-main.mjs'), 'export {};\n', 0o644);
+await put(join(inputs, 'agent-trigger-main.mjs'), 'export {};\n', 0o644);
 for (const app of ['calendar', 'mail']) {
   await put(join(inputs, `builtin-apps/com.chariox.${app}.chariox-app`), `${app} app\n`, 0o644);
   await put(join(inputs, `builtin-apps/com.chariox.${app}.publisher.json`), '{}\n', 0o644);
@@ -39,6 +41,8 @@ const packaged = JSON.parse(execFileSync('node', [join(sourceRoot, 'scripts/pack
   '--avcodec', join(inputs, 'libavcodec.so.61'), '--avutil', join(inputs, 'libavutil.so.59'),
   '--libva', join(inputs, 'libva.so.2'), '--libva-drm', join(inputs, 'libva-drm.so.2'), '--libdrm', join(inputs, 'libdrm.so.2'),
   '--ffmpeg-license', join(inputs, 'COPYING.LGPLv2.1'), '--vaapi-license', join(inputs, 'COPYING.VAAPI-MIT'), '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
+  '--workflow-publication-gateway', join(inputs, 'workflow-publication-main.mjs'),
+  '--agent-trigger-gateway', join(inputs, 'agent-trigger-main.mjs'),
   '--builtin-apps-dir', join(inputs, 'builtin-apps'),
   '--signing-key', join(inputs, 'signing-key.pem'), '--source', source, '--output', output], { encoding: 'utf8' }));
 const image = join(root, 'image');

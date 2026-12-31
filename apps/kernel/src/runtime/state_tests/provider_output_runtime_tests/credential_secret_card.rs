@@ -177,6 +177,7 @@ async fn answer_secret_result(
             interaction_id: id.into(),
             choice_id: choice.into(),
             custom_reply: reply.map(str::to_string),
+            username: None,
             passkey: None,
             passkey_remember_minutes: None,
             files: None,
@@ -768,5 +769,517 @@ fn row_539_non_turn_retry_reuses_open_secret_card_without_opening_a_second_card(
         );
         answer_secret(&f, &open_id, "cancel", None).await;
         let _ = first_call.await.unwrap().unwrap();
+    });
+}
+
+async fn answer_secret_with_username_result(
+    f: &Fixture,
+    id: &str,
+    choice: &str,
+    reply: Option<&str>,
+    username: Option<&str>,
+) -> Result<crate::local::LocalDaemonResponse, DaemonError> {
+    use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity(f.app.clone(), 8);
+    let mut caller = KernelCaller::for_source(&KernelCommandSource::LocalCli)
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    caller.caller_id = "owner-web".into();
+    caller.client_id = Some("owner-web".into());
+    caller.user_id = Some("local".into());
+    let request = crate::local::LocalDaemonRequest::RespondToInteraction(
+        crate::local::RespondToInteractionRequest {
+            session_id: f.room.clone(),
+            interaction_id: id.into(),
+            choice_id: choice.into(),
+            custom_reply: reply.map(str::to_string),
+            username: username.map(str::to_string),
+            passkey: None,
+            passkey_remember_minutes: None,
+            files: None,
+        },
+    );
+    // Debug output must never echo either password or username.
+    let debug = format!("{request:?}");
+    if let Some(secret) = reply {
+        assert!(
+            debug.contains("custom_reply: Some(\"[REDACTED]\")"),
+            "debug must redact password: {debug}"
+        );
+        if secret.len() >= 4 {
+            assert!(!debug.contains(secret), "debug leaked password: {debug}");
+        }
+    }
+    if let Some(user) = username {
+        assert!(
+            debug.contains("username: Some(\"[REDACTED]\")"),
+            "debug must redact username: {debug}"
+        );
+        if user.trim().len() >= 4 {
+            assert!(!debug.contains(user), "debug leaked username: {debug}");
+        }
+    }
+    let command = KernelCommand::from_local_request_with_caller(
+        "secret-signin-answer",
+        KernelCommandSource::LocalCli,
+        caller,
+        None,
+        None,
+        &request,
+    );
+    router.dispatch(command, request).await
+}
+
+fn signin_request(id: &str, origin: &str, overwrite: bool) -> serde_json::Value {
+    serde_json::json!({
+        "credential": {
+            "id": id,
+            "description": "GitHub site login",
+            "allowed_hosts": [origin],
+            "allowed_uses": ["browser"],
+            "injection": {"kind": "browser"},
+            "use_binding": {"target": {"kind": "site", "origin": origin}, "value_kind": "secret"},
+        },
+        "prompt": {
+            "title": "Sign in to misleading.example",
+            "message": "Enter your sign-in details.",
+            "min_length": 12,
+            "username": {
+                "label": "Username",
+                "placeholder": "Username or email",
+            },
+        },
+        "overwrite": overwrite,
+    })
+}
+
+/// Row 2989: sign-in card stores username + password encrypted together, never leaks either to
+/// plaintext metadata or the agent, derives site_origin strictly from use_binding, imposes no
+/// minimum password length barrier, reveals both via OwnerVault Reveal, and refuses non-browser uses.
+#[test]
+fn row_2989_signin_card_stores_encrypted_pair_and_never_leaks_to_metadata_or_agent() {
+    on_kernel_stack(|| async {
+        const USER: &str = "demo-octo-user-2989";
+        const SHORT_PASS: &str = "x";
+        let f = fixture("signin-card-encrypted", true).await;
+        let _home = Home::new(&f, "signin-encrypted");
+        f.begin(&f.prompt_id);
+
+        let asked = ask_secret_with(
+            &f,
+            signin_request("github-login", "https://github.com", false),
+        )
+        .await
+        .unwrap();
+        let id = asked["interaction_id"].as_str().unwrap().to_string();
+
+        // Card must carry site_origin from kernel use_binding (NOT the misleading title) and min_length=1.
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let card = session
+            .active_interactions()
+            .iter()
+            .find(|item| item.id() == id)
+            .expect("sign-in card active");
+        let custom = card.custom_choice().expect("custom choice");
+        assert_eq!(
+            custom.min_length(),
+            1,
+            "no min-length barrier on sign-in card"
+        );
+        let username_field = custom.username().expect("username field on sign-in card");
+        assert_eq!(
+            username_field.site_origin.as_deref(),
+            Some("https://github.com"),
+            "site_origin must come strictly from kernel use_binding"
+        );
+
+        // Present empty/whitespace username is refused and keeps the card open.
+        assert!(
+            answer_secret_with_username_result(&f, &id, "secret", Some(SHORT_PASS), Some(""))
+                .await
+                .is_err()
+        );
+        assert!(answer_secret_with_username_result(
+            &f,
+            &id,
+            "secret",
+            Some(SHORT_PASS),
+            Some("   ")
+        )
+        .await
+        .is_err());
+        assert_eq!(secret_cards(&f).len(), 1);
+
+        // Answering with username + 1-char password stores both encrypted together.
+        answer_secret_with_username_result(&f, &id, "secret", Some(SHORT_PASS), Some(USER))
+            .await
+            .unwrap();
+        assert!(secret_cards(&f).is_empty());
+
+        // Agent wake payload confirms stored + has_username without leaking username or password.
+        let answers: Vec<_> = f
+            .store()
+            .agent_inbox(&f.room, &f.agent, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.source_id == id)
+            .map(|event| event.payload["public_answer"].clone())
+            .collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["stored"], true);
+        assert_eq!(answers[0]["has_username"], true);
+        assert!(answers[0]["reply"].is_null());
+        let all_inbox = inbox_text(&f);
+        assert!(
+            !all_inbox.contains(USER),
+            "username must never reach agent inbox"
+        );
+        assert!(!all_inbox.contains(SHORT_PASS) || !answers[0].to_string().contains(USER));
+
+        // Plaintext YAML credential file must NOT contain the username or password.
+        let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+        let yaml_path = registry.path_for("github-login").unwrap();
+        let yaml_text = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(
+            !yaml_text.contains(USER),
+            "username must not appear in plaintext YAML: {yaml_text}"
+        );
+        assert!(
+            yaml_text.contains("site_login"),
+            "value_kind must be site_login"
+        );
+
+        // Handle list exposes has_username=true, never the username string.
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        let handles = service.list_handles();
+        let handle = handles.iter().find(|h| h.id == "github-login").unwrap();
+        assert!(handle.metadata.as_ref().unwrap().has_username);
+        assert!(!serde_json::to_string(handle).unwrap().contains(USER));
+
+        // Browser resolvers yield password and username separately, strictly for https://github.com.
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url("github-login", "https://github.com/login")
+                .unwrap(),
+            SHORT_PASS
+        );
+        assert_eq!(
+            service
+                .browser_username_input_for_target_url("github-login", "https://github.com/login")
+                .unwrap(),
+            USER
+        );
+        assert!(service
+            .browser_username_input_for_target_url("github-login", "https://evil.example/login")
+            .is_err());
+
+        // Non-browser uses (HTTP) must refuse SiteLogin.
+        assert!(service
+            .prepare_http_request_with_credential(crate::secret::CredentialHttpRequest {
+                credential_id: "github-login".into(),
+                method: "GET".into(),
+                url: "https://github.com/api".into(),
+                headers: Default::default(),
+                body_text: None,
+                body_json: None,
+                timeout_ms: 1000,
+                max_response_bytes: 1024,
+            })
+            .is_err());
+
+        // Owner Vault Reveal returns password and username as two separate values, never raw JSON.
+        let router =
+            crate::runtime::router::CommandRouter::with_interactive_capacity(f.app.clone(), 8);
+        let owner_caller = crate::runtime::command::KernelCaller::for_source(
+            &crate::runtime::command::KernelCommandSource::LocalCli,
+        )
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+        let reveal_req =
+            crate::local::LocalDaemonRequest::OwnerVault(crate::local::OwnerVaultRequest::Reveal {
+                id: "github-login".into(),
+            });
+        let reveal_cmd = crate::runtime::command::KernelCommand::from_local_request_with_caller(
+            "owner-reveal-signin",
+            crate::runtime::command::KernelCommandSource::LocalCli,
+            owner_caller.clone(),
+            None,
+            None,
+            &reveal_req,
+        );
+        let reveal_res = router.dispatch(reveal_cmd, reveal_req).await.unwrap();
+        match reveal_res {
+            crate::local::LocalDaemonResponse::OwnerVault {
+                result:
+                    crate::local::OwnerVaultResult::Revealed {
+                        id: revealed_id,
+                        value,
+                        username,
+                    },
+            } => {
+                assert_eq!(revealed_id, "github-login");
+                assert_eq!(value.expose_secret(), SHORT_PASS);
+                assert_eq!(username.as_ref().map(|u| u.expose_secret()), Some(USER));
+            }
+            other => panic!("unexpected reveal response: {other:?}"),
+        }
+
+        // Owner Vault Replace preserves the saved username and updates only the password.
+        let replace_req = crate::local::LocalDaemonRequest::OwnerVault(
+            crate::local::OwnerVaultRequest::Replace {
+                id: "github-login".into(),
+                value: crate::local::VaultPassphrase::new("rotated-pass-99"),
+            },
+        );
+        let replace_cmd = crate::runtime::command::KernelCommand::from_local_request_with_caller(
+            "owner-replace-signin",
+            crate::runtime::command::KernelCommandSource::LocalCli,
+            owner_caller,
+            None,
+            None,
+            &replace_req,
+        );
+        router.dispatch(replace_cmd, replace_req).await.unwrap();
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .browser_username_input_for_target_url("github-login", "https://github.com/login")
+                .unwrap(),
+            USER,
+            "OwnerVault Replace must preserve saved username"
+        );
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url("github-login", "https://github.com/login")
+                .unwrap(),
+            "rotated-pass-99"
+        );
+    });
+}
+
+/// Row 2989: same-site password-only entry upgrades cleanly to SiteLogin; different-site upgrade
+/// is refused without touching the old entry; password-only overwrite preserves the saved username;
+/// non-site sign-in requests are refused.
+#[test]
+fn row_2989_same_site_upgrade_other_site_refusal_and_password_only_preservation() {
+    on_kernel_stack(|| async {
+        let f = fixture("signin-card-upgrade", true).await;
+        let _home = Home::new(&f, "signin-upgrade");
+        f.begin(&f.prompt_id);
+
+        // 1. Non-site sign-in card (command_environment) is refused before opening any card.
+        let bad_kind = serde_json::json!({
+            "credential": {
+                "id": "bad-env-signin",
+                "allowed_hosts": ["https://github.com"],
+                "allowed_uses": ["env"],
+                "injection": {"kind": "env"},
+                "use_binding": {"target": {"kind": "command_environment", "name": "GH_TOKEN", "origin": "https://github.com"}, "value_kind": "secret"},
+            },
+            "prompt": {
+                "message": "Enter credentials",
+                "username": {"label": "Username"},
+            },
+        });
+        assert!(ask_secret_with(&f, bad_kind).await.is_err());
+
+        // 2. Create password-only site entry for https://github.com.
+        let pw_only = serde_json::json!({
+            "credential": {
+                "id": "gh-account",
+                "description": "GitHub",
+                "allowed_hosts": ["https://github.com"],
+                "allowed_uses": ["browser"],
+                "injection": {"kind": "browser"},
+                "use_binding": {"target": {"kind": "site", "origin": "https://github.com"}, "value_kind": "secret"},
+            },
+            "prompt": {"message": "Enter password"},
+            "overwrite": true,
+        });
+        let asked = ask_secret_with(&f, pw_only.clone()).await.unwrap();
+        let id = asked["interaction_id"].as_str().unwrap().to_string();
+        answer_secret(&f, &id, "secret", Some("initial-pass-1")).await;
+
+        // Password-only entry refuses browser_username_input_for_target_url (never returns password!).
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert!(service
+            .browser_username_input_for_target_url("gh-account", "https://github.com/login")
+            .is_err());
+
+        // 3. Sign-in card for ANOTHER site with same id is refused; original entry stays untouched.
+        let wrong_site = ask_secret_with(
+            &f,
+            signin_request("gh-account", "https://other.example", true),
+        )
+        .await
+        .unwrap();
+        let wrong_id = wrong_site["interaction_id"].as_str().unwrap().to_string();
+        assert!(answer_secret_with_username_result(
+            &f,
+            &wrong_id,
+            "secret",
+            Some("stolen-pass"),
+            Some("attacker")
+        )
+        .await
+        .is_err());
+        answer_secret(&f, &wrong_id, "cancel", None).await;
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url("gh-account", "https://github.com/login")
+                .unwrap(),
+            "initial-pass-1",
+            "refused other-site upgrade must leave existing password untouched"
+        );
+
+        // 4. Sign-in card for the SAME site upgrades Secret -> SiteLogin in place.
+        let upgrade = ask_secret_with(&f, signin_request("gh-account", "https://github.com", true))
+            .await
+            .unwrap();
+        let up_id = upgrade["interaction_id"].as_str().unwrap().to_string();
+        answer_secret_with_username_result(
+            &f,
+            &up_id,
+            "secret",
+            Some("upgraded-pass-2"),
+            Some("octo-2"),
+        )
+        .await
+        .unwrap();
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .browser_username_input_for_target_url("gh-account", "https://github.com/login")
+                .unwrap(),
+            "octo-2"
+        );
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url("gh-account", "https://github.com/login")
+                .unwrap(),
+            "upgraded-pass-2"
+        );
+
+        // 5. Password-only overwrite on existing SiteLogin replaces ONLY password and preserves username.
+        let pw_update = ask_secret_with(&f, pw_only).await.unwrap();
+        let pw_id = pw_update["interaction_id"].as_str().unwrap().to_string();
+        answer_secret(&f, &pw_id, "secret", Some("password-only-3")).await;
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .browser_username_input_for_target_url("gh-account", "https://github.com/login")
+                .unwrap(),
+            "octo-2",
+            "password-only overwrite must preserve saved username"
+        );
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url("gh-account", "https://github.com/login")
+                .unwrap(),
+            "password-only-3"
+        );
+    });
+}
+
+/// Row 2989: an older client omitting `username` (`None`) on a two-field sign-in card (even with
+/// a prefilled username on the card) never stores the unsubmitted prefill: brand-new entries save
+/// as password-only `Secret`, while same-site overwrite of an existing `SiteLogin` preserves the
+/// existing encrypted username.
+#[test]
+fn row_2989_older_client_omitted_username_never_stores_prefill_and_preserves_existing_site_login() {
+    on_kernel_stack(|| async {
+        let f = fixture("signin-older-client", true).await;
+        let _home = Home::new(&f, "signin-older-client");
+        f.begin(&f.prompt_id);
+
+        let mut req_new = signin_request("older-gh-new", "https://github.com", false);
+        req_new["prompt"]["username"]["value"] = serde_json::json!("unsubmitted-prefill");
+        let asked_new = ask_secret_with(&f, req_new).await.unwrap();
+        let id_new = asked_new["interaction_id"].as_str().unwrap().to_string();
+
+        // Older client sends only custom_reply (`username: None`) -> saves password-only Secret,
+        // NOT SiteLogin and NEVER stores "unsubmitted-prefill".
+        answer_secret_with_username_result(&f, &id_new, "secret", Some("pw-only-old-client"), None)
+            .await
+            .unwrap();
+        let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+        let saved_new = registry.get("older-gh-new").unwrap().unwrap();
+        assert!(
+            !crate::config::vault_kind::VaultKind::is_site_login(&saved_new),
+            "omitted username on brand-new entry must save password-only Secret"
+        );
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url("older-gh-new", "https://github.com/login")
+                .unwrap(),
+            "pw-only-old-client"
+        );
+        assert!(
+            service
+                .browser_username_input_for_target_url("older-gh-new", "https://github.com/login")
+                .is_err(),
+            "unsubmitted prefill must never be stored"
+        );
+
+        // Now create a real SiteLogin, then overwrite it via a two-field sign-in card answered by
+        // an older client (`username: None`) with a different prefill on the card.
+        let asked_pair = ask_secret_with(
+            &f,
+            signin_request("older-gh-existing", "https://github.com", false),
+        )
+        .await
+        .unwrap();
+        let id_pair = asked_pair["interaction_id"].as_str().unwrap().to_string();
+        answer_secret_with_username_result(
+            &f,
+            &id_pair,
+            "secret",
+            Some("first-pw"),
+            Some("original-user"),
+        )
+        .await
+        .unwrap();
+
+        let mut req_overwrite = signin_request("older-gh-existing", "https://github.com", true);
+        req_overwrite["prompt"]["username"]["value"] = serde_json::json!("ignored-prefill");
+        let asked_overwrite = ask_secret_with(&f, req_overwrite).await.unwrap();
+        let id_overwrite = asked_overwrite["interaction_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        answer_secret_with_username_result(
+            &f,
+            &id_overwrite,
+            "secret",
+            Some("updated-pw-by-older-client"),
+            None,
+        )
+        .await
+        .unwrap();
+        let saved_existing = registry.get("older-gh-existing").unwrap().unwrap();
+        assert!(
+            crate::config::vault_kind::VaultKind::is_site_login(&saved_existing),
+            "same-site overwrite with omitted username must preserve SiteLogin kind"
+        );
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .browser_username_input_for_target_url(
+                    "older-gh-existing",
+                    "https://github.com/login"
+                )
+                .unwrap(),
+            "original-user",
+            "must preserve existing encrypted username and never overwrite with unsubmitted prefill"
+        );
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url(
+                    "older-gh-existing",
+                    "https://github.com/login"
+                )
+                .unwrap(),
+            "updated-pw-by-older-client"
+        );
     });
 }

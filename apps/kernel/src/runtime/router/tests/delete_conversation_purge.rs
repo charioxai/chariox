@@ -1565,3 +1565,1016 @@ async fn audit_late_task_publication_after_delete_writes_no_words_back() {
         "state.db and state.db-wal must keep 0 raw hits after late ClaimTaskPublication"
     );
 }
+
+#[tokio::test]
+async fn deleting_room_y_with_child_deadline_notice_preserves_parent_in_room_x_across_redelete_and_restart(
+) {
+    let home = crate::test_support::TestTempDir::new("cross-room-deadline-main-purge");
+    let mut config = test_config_in(&home);
+    config.user_config.state.snapshot_interval_events = Some(1);
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
+    let (room_x, agent_p) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-room-x", "wt-room-x"))
+        .unwrap();
+    // Spawn two additional living agents in Room X to cover task-only (`agent_q`) and
+    // both notice+task (`agent_r`) cross-room references alongside `agent_p` (notice-only).
+    let agent_q = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(CreateAgentRequest::new(room_x.id(), "codex").with_alias("room-x-task-only"))
+        .expect("spawning agent Q in Room X must succeed");
+    let agent_r = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(CreateAgentRequest::new(room_x.id(), "codex").with_alias("room-x-both"))
+        .expect("spawning agent R in Room X must succeed");
+    let (room_y, default_y) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-room-y", "wt-room-y"))
+        .unwrap();
+    let child_c = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            CreateAgentRequest::new(room_y.id(), "codex")
+                .with_alias("child-y")
+                .with_parent_agent_id(agent_p.id()),
+        )
+        .expect("spawning cross-room child C in Room Y must succeed");
+    assert_eq!(child_c.session_id(), room_y.id());
+    assert_eq!(child_c.parent_agent_id(), Some(agent_p.id()));
+    let owner_user_id = room_x.owner_user_id().to_string();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+
+    // Write a real owner entity checkpoint before changing P's name, model, and effort so that
+    // the pre-change values sit in `durable_state_owner_checkpoint_entities` while the newest
+    // values live in post-checkpoint `durable_state_events` (`agent.updated`).
+    let ckpt = router
+        .durable_snapshot_scheduler()
+        .expect("durable snapshot scheduler must be active when snapshot_interval_events is set")
+        .tick_once()
+        .expect("writing owner checkpoint must succeed");
+    assert!(ckpt.wrote_snapshot, "owner checkpoint must be written");
+
+    // Give agent P a custom name, custom model, and custom effort after the checkpoint.
+    let custom_name = "parent-custom-name";
+    let custom_model = "custom-model-parent";
+    let custom_effort = "high";
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::AliasAgent(crate::local::AliasAgentRequest {
+            session_id: room_x.id().to_string(),
+            agent_id: agent_p.id().to_string(),
+            alias: custom_name.into(),
+        }),
+    )
+    .await
+    .expect("renaming agent P in Room X must succeed");
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::UpdateAgentProfile(crate::local::UpdateAgentProfileRequest {
+            session_id: room_x.id().to_string(),
+            agent_id: agent_p.id().to_string(),
+            provider: None,
+            account_profile: None,
+            model: Some(custom_model.into()),
+            effort: Some(custom_effort.into()),
+            clear_effort: false,
+            service_tier: None,
+            clear_service_tier: false,
+            reason: None,
+        }),
+    )
+    .await
+    .expect("setting custom model and effort on agent P in Room X must succeed");
+    {
+        let p_before = router
+            .runtime_state
+            .owned
+            .agent_store
+            .get_agent(agent_p.id())
+            .expect("agent P must exist before Room Y deletion");
+        assert_eq!(p_before.alias(), Some(custom_name));
+        assert_eq!(p_before.model(), Some(custom_model));
+        assert_eq!(p_before.effort(), Some(custom_effort));
+    }
+
+    let word_x = "livingroomxparentword91402";
+    let word_x_q = "livingroomxtaskonlyword91405";
+    let word_x_r = "livingroomxbothword91406";
+    let word_x_roomless = "livingroomxroomlessword91403";
+    let word_y = "deletedroomychildword92513";
+    let history = router.runtime_state.owned.operational_history_store.clone();
+    let _ = populate_conversation_words(&router, room_x.id(), agent_p.id(), &owner_user_id, word_x);
+    let _ =
+        populate_conversation_words(&router, room_x.id(), agent_q.id(), &owner_user_id, word_x_q);
+    let _ =
+        populate_conversation_words(&router, room_x.id(), agent_r.id(), &owner_user_id, word_x_r);
+    let _ = populate_conversation_words(&router, room_y.id(), child_c.id(), &owner_user_id, word_y);
+    // Record roomless history rows for living Room X agents: none may go when Room Y is deleted.
+    for (idx, (aid, tag)) in [
+        (agent_p.id(), word_x_roomless),
+        (agent_q.id(), word_x_q),
+        (agent_r.id(), word_x_r),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        history
+            .append(&crate::history::HistoryEvent::operational(
+                1000 + idx as u64,
+                crate::history::HistoryEventKind::Notice,
+                None,
+                Some(format!("roomless notice {tag}")),
+                std::collections::BTreeMap::new(),
+                crate::history::HistoryEventTurnContext {
+                    agent_id: Some(aid.to_string()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+    }
+
+    // Also test unknown=keep for BOTH agent_inbox and agent_tasks: unknown agents seen only
+    // in Room Y's inbox or tasks with NO durable ownership record anywhere must keep their
+    // roomless history rows and durable agent.* events.
+    let unknown_agent_id = "agent-unknown-inbox-only";
+    let unknown_roomless_word = "unknownagentroomlesskeep91404";
+    let unknown_task_agent_id = "agent-unknown-task-only";
+    let unknown_task_word = "unknowntaskagentkeep91407";
+    for (idx, (aid, w)) in [
+        (unknown_agent_id, unknown_roomless_word),
+        (unknown_task_agent_id, unknown_task_word),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        history
+            .append(&crate::history::HistoryEvent::operational(
+                2000 + idx as u64,
+                crate::history::HistoryEventKind::Notice,
+                None,
+                Some(format!("unknown roomless {w}")),
+                std::collections::BTreeMap::new(),
+                crate::history::HistoryEventTurnContext {
+                    agent_id: Some(aid.to_string()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        router
+            .runtime_state
+            .owned
+            .durable_state_store
+            .append_event(
+                "agent.note",
+                Some(aid.to_string()),
+                serde_json::json!({ "note": w }),
+            )
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(config.durable_state_path()).unwrap();
+        conn.execute(
+            "INSERT INTO agent_inbox (
+                 room_id, agent_id, source_id, occurrence_id, payload
+             ) VALUES (?1, ?2, 'deadline:unknown', 'unknown:ended', '{}')",
+            rusqlite::params![room_y.id(), unknown_agent_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_tasks (task_id, room_id, agent_id, prompt_id, payload)
+             VALUES ('task-unknown-y', ?1, ?2, 'prompt-unknown-y', '{}')",
+            rusqlite::params![room_y.id(), unknown_task_agent_id],
+        )
+        .unwrap();
+        // Agent Q (living in Room X): task only under Room Y.
+        conn.execute(
+            "INSERT INTO agent_tasks (task_id, room_id, agent_id, prompt_id, payload)
+             VALUES ('task-q-in-y', ?1, ?2, 'prompt-q-in-y', '{}')",
+            rusqlite::params![room_y.id(), agent_q.id()],
+        )
+        .unwrap();
+        // Agent R (living in Room X): BOTH notice and task under Room Y.
+        conn.execute(
+            "INSERT INTO agent_tasks (task_id, room_id, agent_id, prompt_id, payload)
+             VALUES ('task-r-in-y', ?1, ?2, 'prompt-r-in-y', '{}')",
+            rusqlite::params![room_y.id(), agent_r.id()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_inbox (
+                 room_id, agent_id, source_id, occurrence_id, payload
+             ) VALUES (?1, ?2, 'deadline:r-child', 'r-child:ended', '{}')",
+            rusqlite::params![room_y.id(), agent_r.id()],
+        )
+        .unwrap();
+    }
+
+    let room_x_events_before = history
+        .load_session_events(room_x.id(), None)
+        .unwrap()
+        .len();
+    assert!(room_x_events_before >= 1);
+
+    // Real path: child C's time limit ends in Room Y, storing the notice in agent_inbox under
+    // (room_id = room_y, agent_id = agent_p) before deliver_agent_inbox rejects Room Y for P.
+    let deadline = crate::local::AgentDeadline {
+        session_id: room_y.id().to_string(),
+        agent_id: child_c.id().to_string(),
+        deadline_ms: crate::session::unix_epoch_ms().saturating_sub(1_000),
+        state: crate::local::AgentDeadlineState::Reached,
+        reached_at_ms: Some(crate::session::unix_epoch_ms().saturating_sub(500)),
+        stopped_at_ms: None,
+    };
+    let _ = router
+        .runtime_state()
+        .send_limit_ended_notice(&deadline)
+        .await;
+    {
+        let conn = rusqlite::Connection::open(config.durable_state_path()).unwrap();
+        let inbox_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_inbox WHERE room_id = ?1 AND agent_id = ?2",
+                rusqlite::params![room_y.id(), agent_p.id()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            inbox_count >= 1,
+            "send_limit_ended_notice must record parent P under Room Y in agent_inbox"
+        );
+    }
+
+    let assert_room_x_complete = |label: &str, h: &crate::history::OperationalHistoryStore| {
+        assert_eq!(
+            h.load_session_events(room_x.id(), None).unwrap().len(),
+            room_x_events_before,
+            "{label}: Room X operational history must stay complete"
+        );
+        assert!(
+            !h.query_events(crate::history::HistoryEventQuery {
+                agent_id: Some(agent_p.id().to_string()),
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|ev| ev.session_id.is_none()
+                && ev
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| c.contains(word_x_roomless)))
+            .collect::<Vec<_>>()
+            .is_empty(),
+            "{label}: agent P's roomless history row must survive while P lives in Room X"
+        );
+        assert!(
+            !h.search_public_history_locked(
+                &owner_user_id,
+                room_x.id(),
+                Some(agent_p.id()),
+                word_x,
+                20,
+                None,
+            )
+            .unwrap()
+            .hits
+            .is_empty(),
+            "{label}: Room X public search for agent P must stay complete"
+        );
+        assert!(
+            !h.public_history_turn_locked(&owner_user_id, room_x.id(), agent_p.id(), None, 0, 20)
+                .unwrap()
+                .events
+                .is_empty(),
+            "{label}: Room X public turn for agent P must stay complete"
+        );
+        assert!(
+            h.load_agent_handoff_brief(room_x.id(), agent_p.id())
+                .unwrap()
+                .is_some(),
+            "{label}: Room X handoff brief for agent P must stay complete"
+        );
+        let conn = rusqlite::Connection::open(config.durable_state_path()).unwrap();
+        for (tag, aid, w) in [
+            ("P (notice-only)", agent_p.id(), word_x),
+            ("Q (task-only)", agent_q.id(), word_x_q),
+            ("R (notice+task)", agent_r.id(), word_x_r),
+        ] {
+            assert!(
+                !h.search_public_history_locked(
+                    &owner_user_id,
+                    room_x.id(),
+                    Some(aid),
+                    w,
+                    20,
+                    None
+                )
+                .unwrap()
+                .hits
+                .is_empty(),
+                "{label}: Room X public search for agent {tag} must stay complete"
+            );
+            assert!(
+                !h.public_history_turn_locked(&owner_user_id, room_x.id(), aid, None, 0, 20)
+                    .unwrap()
+                    .events
+                    .is_empty(),
+                "{label}: Room X public turn for agent {tag} must stay complete"
+            );
+            assert!(
+                h.load_agent_handoff_brief(room_x.id(), aid)
+                    .unwrap()
+                    .is_some(),
+                "{label}: Room X handoff brief for agent {tag} must stay complete"
+            );
+            let agent_events: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM durable_state_events WHERE subject_id = ?1 AND kind LIKE 'agent.%'",
+                    [aid],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                agent_events >= 1,
+                "{label}: agent {tag}'s agent.* events in state.db must survive"
+            );
+            let agent_checkpoints: i64 = conn
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM durable_state_owner_checkpoint_entities
+                             WHERE entity_kind = 'agents' AND entity_id = ?1)
+                          + (SELECT COUNT(*) FROM durable_state_checkpoint_entities
+                             WHERE entity_kind = 'agents' AND entity_id = ?1)",
+                    [aid],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                agent_checkpoints >= 1,
+                "{label}: agent {tag}'s checkpoint in state.db must survive"
+            );
+        }
+        // Unknown agents seen only in Room Y's inbox or tasks must keep their roomless rows.
+        for (aid, w) in [
+            (unknown_agent_id, unknown_roomless_word),
+            (unknown_task_agent_id, unknown_task_word),
+        ] {
+            assert!(
+                !h.query_events(crate::history::HistoryEventQuery {
+                    agent_id: Some(aid.to_string()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .into_iter()
+                .filter(|ev| ev.session_id.is_none()
+                    && ev.content.as_deref().is_some_and(|c| c.contains(w)))
+                .collect::<Vec<_>>()
+                .is_empty(),
+                "{label}: unknown agent {aid} must keep its roomless history row"
+            );
+            let unknown_state_events: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM durable_state_events WHERE subject_id = ?1 AND kind LIKE 'agent.%'",
+                    [aid],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                unknown_state_events >= 1,
+                "{label}: unknown agent {aid} must keep its durable agent.* event"
+            );
+        }
+    };
+
+    // Baseline check before deleting Room Y: Room X and all agents/unknown rows exist cleanly.
+    assert_room_x_complete("before deleting Room Y", &history);
+
+    // 1. Delete Room Y.
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: room_y.id().to_string(),
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("first delete of Room Y must succeed");
+
+    assert_eq!(
+        count_db_and_wal_bytes(&config.operational_history_path(), word_y),
+        (0, 0),
+        "Room Y words must be completely gone from operational.db and -wal"
+    );
+    assert_eq!(
+        count_db_and_wal_bytes(&config.durable_state_path(), word_y),
+        (0, 0),
+        "Room Y words must be completely gone from state.db and -wal"
+    );
+    assert_room_x_complete("after first delete of Room Y", &history);
+    {
+        let p_after_first = router
+            .runtime_state
+            .owned
+            .agent_store
+            .get_agent(agent_p.id())
+            .expect("agent P must stay live after first delete of Room Y");
+        assert_eq!(
+            p_after_first.alias(),
+            Some(custom_name),
+            "agent P must keep its custom name after first delete of Room Y"
+        );
+        assert_eq!(
+            p_after_first.model(),
+            Some(custom_model),
+            "agent P must keep its custom model after first delete of Room Y"
+        );
+        assert_eq!(
+            p_after_first.effort(),
+            Some(custom_effort),
+            "agent P must keep its custom effort after first delete of Room Y"
+        );
+    }
+    // Agents that genuinely lived in Room Y must still be completely purged from state.db and operational.db.
+    {
+        let state_conn = rusqlite::Connection::open(config.durable_state_path()).unwrap();
+        let op_conn = rusqlite::Connection::open(config.operational_history_path()).unwrap();
+        for y_agent_id in [child_c.id(), default_y.id()] {
+            let y_events: i64 = state_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM durable_state_events WHERE subject_id = ?1 AND kind LIKE 'agent.%'",
+                    [y_agent_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                y_events, 0,
+                "Room Y agent {y_agent_id} must have 0 durable agent.* events after deleting Room Y"
+            );
+            let y_ckpt: i64 = state_conn
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM durable_state_owner_checkpoint_entities
+                             WHERE entity_kind = 'agents' AND entity_id = ?1)
+                          + (SELECT COUNT(*) FROM durable_state_checkpoint_entities
+                             WHERE entity_kind = 'agents' AND entity_id = ?1)",
+                    [y_agent_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                y_ckpt, 0,
+                "Room Y agent {y_agent_id} must have 0 checkpoint rows after deleting Room Y"
+            );
+            let y_hist: i64 = op_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM history_events WHERE agent_id = ?1",
+                    [y_agent_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                y_hist, 0,
+                "Room Y agent {y_agent_id} must have 0 history_events after deleting Room Y"
+            );
+        }
+    }
+
+    // 2. Delete Room Y AGAIN by exact ID (including when a leftover agent_inbox row for P under
+    //    Room Y still exists from an interrupted first delete), exercising deleted_session_tombstone
+    //    and purge_session_history directly.
+    {
+        let conn = rusqlite::Connection::open(config.durable_state_path()).unwrap();
+        conn.execute(
+            "INSERT INTO agent_inbox (
+                 room_id, agent_id, source_id, occurrence_id, payload
+             ) VALUES (?1, ?2, 'deadline:leftover', 'leftover:ended', '{}')",
+            rusqlite::params![room_y.id(), agent_p.id()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_tasks (task_id, room_id, agent_id, prompt_id, payload)
+             VALUES ('task-q-leftover', ?1, ?2, 'prompt-q-leftover', '{}')",
+            rusqlite::params![room_y.id(), agent_q.id()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_tasks (task_id, room_id, agent_id, prompt_id, payload)
+             VALUES ('task-r-leftover', ?1, ?2, 'prompt-r-leftover', '{}')",
+            rusqlite::params![room_y.id(), agent_r.id()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_inbox (
+                 room_id, agent_id, source_id, occurrence_id, payload
+             ) VALUES (?1, ?2, 'deadline:r-leftover', 'r-leftover:ended', '{}')",
+            rusqlite::params![room_y.id(), agent_r.id()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_inbox (
+                 room_id, agent_id, source_id, occurrence_id, payload
+             ) VALUES (?1, ?2, 'deadline:unknown-leftover', 'unknown-leftover:ended', '{}')",
+            rusqlite::params![room_y.id(), unknown_agent_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_tasks (task_id, room_id, agent_id, prompt_id, payload)
+             VALUES ('task-unknown-leftover', ?1, ?2, 'prompt-unknown-leftover', '{}')",
+            rusqlite::params![room_y.id(), unknown_task_agent_id],
+        )
+        .unwrap();
+    }
+    let (_, tombstone_agents) = router
+        .runtime_state
+        .owned
+        .durable_state_store
+        .deleted_session_tombstone(room_y.id())
+        .unwrap()
+        .expect("Room Y tombstone must exist");
+    for excluded in [
+        agent_p.id(),
+        agent_q.id(),
+        agent_r.id(),
+        unknown_agent_id,
+        unknown_task_agent_id,
+    ] {
+        assert!(
+            !tombstone_agents.iter().any(|id| id == excluded),
+            "deleted_session_tombstone must not include {excluded}: {tombstone_agents:?}"
+        );
+    }
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: room_y.id().to_string(),
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("second delete of Room Y by exact ID must succeed");
+    assert_room_x_complete("after second delete of Room Y", &history);
+    {
+        let p_after_second = router
+            .runtime_state
+            .owned
+            .agent_store
+            .get_agent(agent_p.id())
+            .expect("agent P must stay live after second delete of Room Y");
+        assert_eq!(
+            p_after_second.alias(),
+            Some(custom_name),
+            "agent P must keep its custom name after second delete of Room Y"
+        );
+        assert_eq!(
+            p_after_second.model(),
+            Some(custom_model),
+            "agent P must keep its custom model after second delete of Room Y"
+        );
+        assert_eq!(
+            p_after_second.effort(),
+            Some(custom_effort),
+            "agent P must keep its custom effort after second delete of Room Y"
+        );
+    }
+
+    // 3. Restart kernel and verify Room X and agent P remain live and complete.
+    drop(history);
+    drop(router);
+    let restarted = reboot_after_owner_release(config.clone()).await;
+    let restarted_router =
+        CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(restarted)), 4);
+    assert!(
+        restarted_router
+            .runtime_state
+            .owned
+            .session_store
+            .get_session(room_x.id())
+            .is_ok(),
+        "Room X must remain live after restart"
+    );
+    for aid in [agent_p.id(), agent_q.id(), agent_r.id()] {
+        assert!(
+            restarted_router
+                .runtime_state
+                .owned
+                .agent_store
+                .get_agent(aid)
+                .is_ok(),
+            "agent {aid} must remain live in Room X after restart"
+        );
+    }
+    let p_after_restart = restarted_router
+        .runtime_state
+        .owned
+        .agent_store
+        .get_agent(agent_p.id())
+        .expect("agent P must remain live in Room X after restart");
+    assert_eq!(
+        p_after_restart.alias(),
+        Some(custom_name),
+        "agent P must keep its custom name after restart"
+    );
+    assert_eq!(
+        p_after_restart.model(),
+        Some(custom_model),
+        "agent P must keep its custom model after restart"
+    );
+    assert_eq!(
+        p_after_restart.effort(),
+        Some(custom_effort),
+        "agent P must keep its custom effort after restart"
+    );
+    for y_agent_id in [child_c.id(), default_y.id()] {
+        assert!(
+            restarted_router
+                .runtime_state
+                .owned
+                .agent_store
+                .get_agent(y_agent_id)
+                .is_err(),
+            "Room Y agent {y_agent_id} must remain absent after restart"
+        );
+    }
+    let restarted_history = &restarted_router
+        .runtime_state
+        .owned
+        .operational_history_store;
+    assert_room_x_complete("after restart", restarted_history);
+
+    // 4. Direct defense-in-depth check: even if purge_session_history is called directly with
+    //    agent P's ID against Room Y, Room X's Room-scoped rows stay untouched.
+    let _ = restarted_history
+        .purge_session_history(room_y.id(), &[agent_p.id().to_string()])
+        .unwrap();
+    assert_eq!(
+        restarted_history
+            .load_session_events(room_x.id(), None)
+            .unwrap()
+            .len(),
+        room_x_events_before,
+        "Room-bound operational purge must never delete Room X events even if given agent P"
+    );
+}
+
+#[tokio::test]
+async fn foreign_agent_named_in_deleted_room_keeps_roomless_history_rows() {
+    let home = crate::test_support::TestTempDir::new("foreign-agent-roomless-keep");
+    let config = test_config_in(&home);
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
+
+    let (room_x, agent_m) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-foreign-x", "wt-foreign-x"))
+        .unwrap();
+    let (room_y, agent_y) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-foreign-y", "wt-foreign-y"))
+        .unwrap();
+    let owner_user_id = room_x.owner_user_id().to_string();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+
+    // Give agent_m its own durable `agent.updated` event so the test verifies durable agent.*
+    // rows survive alongside its roomless history rows and Room X history.
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::AliasAgent(crate::local::AliasAgentRequest {
+            session_id: room_x.id().to_string(),
+            agent_id: agent_m.id().to_string(),
+            alias: "foreign-live-agent-m".into(),
+        }),
+    )
+    .await
+    .expect("renaming agent_m in Room X must succeed");
+    let m_events_before: i64 = {
+        let state_conn = rusqlite::Connection::open(config.durable_state_path()).unwrap();
+        state_conn
+            .query_row(
+                "SELECT COUNT(*) FROM durable_state_events WHERE subject_id = ?1 AND kind >= 'agent.' AND kind < 'agent/'",
+                [agent_m.id()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert!(
+        m_events_before >= 1,
+        "agent M must have at least one durable agent.* event before deleting Room Y"
+    );
+
+    let word_x = "foreignagentroomxword84101";
+    let word_m_roomless = "foreignagentroomlesskeep84102";
+    let word_y = "deletedroomyforeignword84103";
+    let history = router.runtime_state.owned.operational_history_store.clone();
+    let _ = populate_conversation_words(&router, room_x.id(), agent_m.id(), &owner_user_id, word_x);
+    let _ = populate_conversation_words(&router, room_y.id(), agent_y.id(), &owner_user_id, word_y);
+    history
+        .append(&crate::history::HistoryEvent::operational(
+            3000,
+            crate::history::HistoryEventKind::Notice,
+            None,
+            Some(format!("roomless notice {word_m_roomless}")),
+            std::collections::BTreeMap::new(),
+            crate::history::HistoryEventTurnContext {
+                agent_id: Some(agent_m.id().to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+
+    // Name `agent_m` (which lives in Room X in agent_store) inside Room Y's stored session
+    // agent list so the first deletion receives `agent_m` as a candidate for Room Y.
+    {
+        let mut sessions = router.runtime_state.owned.session_store.write();
+        let mut y_session = sessions.get_session(room_y.id()).unwrap();
+        let mut listed = y_session.agents().to_vec();
+        listed.push(agent_m.clone());
+        y_session.set_agents(listed);
+        sessions.restore_session(y_session);
+    }
+
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: room_y.id().to_string(),
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("deleting Room Y must succeed");
+
+    // Room Y's own words and agent_y must be gone.
+    assert_eq!(
+        count_db_and_wal_bytes(&config.operational_history_path(), word_y),
+        (0, 0),
+        "Room Y words must be completely purged"
+    );
+    assert_eq!(
+        count_db_and_wal_bytes(&config.durable_state_path(), word_y),
+        (0, 0),
+        "Room Y durable words must be completely purged"
+    );
+
+    // Agent M's roomless history row, Room X history, and durable events must ALL survive.
+    let surviving_roomless = history
+        .query_events(crate::history::HistoryEventQuery {
+            agent_id: Some(agent_m.id().to_string()),
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|ev| {
+            ev.session_id.is_none()
+                && ev
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| c.contains(word_m_roomless))
+        })
+        .count();
+    assert_eq!(
+        surviving_roomless, 1,
+        "agent M's roomless history row must survive when M lives in Room X"
+    );
+    assert!(
+        !history
+            .search_public_history_locked(
+                &owner_user_id,
+                room_x.id(),
+                Some(agent_m.id()),
+                word_x,
+                20,
+                None,
+            )
+            .unwrap()
+            .hits
+            .is_empty(),
+        "agent M's Room X history must survive"
+    );
+    let state_conn = rusqlite::Connection::open(config.durable_state_path()).unwrap();
+    let m_events: i64 = state_conn
+        .query_row(
+            "SELECT COUNT(*) FROM durable_state_events WHERE subject_id = ?1 AND kind >= 'agent.' AND kind < 'agent/'",
+            [agent_m.id()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        m_events, m_events_before,
+        "agent M's durable events must survive"
+    );
+}
+
+#[tokio::test]
+async fn restart_between_first_and_second_room_deletion_preserves_other_room_agent() {
+    let home = crate::test_support::TestTempDir::new("restart-between-room-deletes");
+    let mut config = test_config_in(&home);
+    config.user_config.state.snapshot_interval_events = Some(1);
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
+
+    let (room_x, agent_p) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-rbt-x", "wt-rbt-x"))
+        .unwrap();
+    let (room_y, _default_y) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-rbt-y", "wt-rbt-y"))
+        .unwrap();
+    let child_c = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            CreateAgentRequest::new(room_y.id(), "codex")
+                .with_alias("child-rbt-y")
+                .with_parent_agent_id(agent_p.id()),
+        )
+        .unwrap();
+    let owner_user_id = room_x.owner_user_id().to_string();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+
+    let ckpt = router
+        .durable_snapshot_scheduler()
+        .expect("snapshot scheduler should be active")
+        .tick_once()
+        .expect("owner checkpoint should succeed");
+    assert!(ckpt.wrote_snapshot);
+
+    let custom_name = "parent-between-restarts";
+    let custom_model = "custom-model-between";
+    let custom_effort = "high";
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::AliasAgent(crate::local::AliasAgentRequest {
+            session_id: room_x.id().to_string(),
+            agent_id: agent_p.id().to_string(),
+            alias: custom_name.into(),
+        }),
+    )
+    .await
+    .unwrap();
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::UpdateAgentProfile(crate::local::UpdateAgentProfileRequest {
+            session_id: room_x.id().to_string(),
+            agent_id: agent_p.id().to_string(),
+            provider: None,
+            account_profile: None,
+            model: Some(custom_model.into()),
+            effort: Some(custom_effort.into()),
+            clear_effort: false,
+            service_tier: None,
+            clear_service_tier: false,
+            reason: None,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let word_x = "betweenrestartsroomx85201";
+    let word_x_roomless = "betweenrestartsroomless85202";
+    let word_y = "betweenrestartsroomy85203";
+    let word_y_leftover = "betweenrestartsleftover85204";
+    let history = router.runtime_state.owned.operational_history_store.clone();
+    let _ = populate_conversation_words(&router, room_x.id(), agent_p.id(), &owner_user_id, word_x);
+    let _ = populate_conversation_words(&router, room_y.id(), child_c.id(), &owner_user_id, word_y);
+    history
+        .append(&crate::history::HistoryEvent::operational(
+            4000,
+            crate::history::HistoryEventKind::Notice,
+            None,
+            Some(format!("roomless notice {word_x_roomless}")),
+            std::collections::BTreeMap::new(),
+            crate::history::HistoryEventTurnContext {
+                agent_id: Some(agent_p.id().to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let room_x_events_before = history
+        .load_session_events(room_x.id(), None)
+        .unwrap()
+        .len();
+
+    let deadline = crate::local::AgentDeadline {
+        session_id: room_y.id().to_string(),
+        agent_id: child_c.id().to_string(),
+        deadline_ms: crate::session::unix_epoch_ms().saturating_sub(1_000),
+        state: crate::local::AgentDeadlineState::Reached,
+        reached_at_ms: Some(crate::session::unix_epoch_ms().saturating_sub(500)),
+        stopped_at_ms: None,
+    };
+    let _ = router
+        .runtime_state()
+        .send_limit_ended_notice(&deadline)
+        .await;
+
+    // 1. First deletion of Room Y.
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: room_y.id().to_string(),
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("first delete of Room Y must succeed");
+    assert_eq!(
+        count_db_and_wal_bytes(&config.operational_history_path(), word_y),
+        (0, 0)
+    );
+    drop(history);
+    drop(router);
+
+    // 2. Restart kernel BETWEEN the first and second deletions.
+    let mid_app = reboot_after_owner_release(config.clone()).await;
+    let mid_router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(mid_app)), 4);
+    let p_mid = mid_router
+        .runtime_state
+        .owned
+        .agent_store
+        .get_agent(agent_p.id())
+        .expect("agent P must survive restart after first deletion");
+    assert_eq!(p_mid.alias(), Some(custom_name));
+    assert_eq!(p_mid.model(), Some(custom_model));
+    assert_eq!(p_mid.effort(), Some(custom_effort));
+
+    // Inject a leftover Room Y inbox row referencing P and a leftover Room Y history row, then
+    // run the second deletion by exact ID on the restarted kernel.
+    {
+        let conn = rusqlite::Connection::open(config.durable_state_path()).unwrap();
+        conn.execute(
+            "INSERT INTO agent_inbox (
+                 room_id, agent_id, source_id, occurrence_id, payload
+             ) VALUES (?1, ?2, 'deadline:between-restarts', 'between-restarts:ended', '{}')",
+            rusqlite::params![room_y.id(), agent_p.id()],
+        )
+        .unwrap();
+    }
+    mid_router
+        .runtime_state
+        .owned
+        .operational_history_store
+        .append(&crate::history::HistoryEvent::operational(
+            4001,
+            crate::history::HistoryEventKind::Notice,
+            None,
+            Some(format!("leftover {word_y_leftover}")),
+            std::collections::BTreeMap::new(),
+            crate::history::HistoryEventTurnContext {
+                session_id: Some(room_y.id().to_string()),
+                agent_id: Some(child_c.id().to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+
+    dispatch_as_owner(
+        &mid_router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: room_y.id().to_string(),
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("second delete of Room Y after restart must succeed");
+    assert_eq!(
+        count_db_and_wal_bytes(&config.operational_history_path(), word_y_leftover),
+        (0, 0),
+        "second delete after restart must purge leftover Room Y words"
+    );
+    drop(mid_router);
+
+    // 3. Restart again after the second deletion and confirm Room X and P remain intact.
+    let final_app = reboot_after_owner_release(config.clone()).await;
+    let final_router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(final_app)), 4);
+    let p_final = final_router
+        .runtime_state
+        .owned
+        .agent_store
+        .get_agent(agent_p.id())
+        .expect("agent P must survive second restart");
+    assert_eq!(p_final.alias(), Some(custom_name));
+    assert_eq!(p_final.model(), Some(custom_model));
+    assert_eq!(p_final.effort(), Some(custom_effort));
+    let final_history = &final_router.runtime_state.owned.operational_history_store;
+    assert_eq!(
+        final_history
+            .load_session_events(room_x.id(), None)
+            .unwrap()
+            .len(),
+        room_x_events_before
+    );
+    assert!(
+        final_history
+            .query_events(crate::history::HistoryEventQuery {
+                agent_id: Some(agent_p.id().to_string()),
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .any(|ev| ev.session_id.is_none()
+                && ev
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| c.contains(word_x_roomless))),
+        "agent P's roomless history row must survive delete -> restart -> re-delete -> restart"
+    );
+    assert!(
+        !final_history
+            .search_public_history_locked(
+                &owner_user_id,
+                room_x.id(),
+                Some(agent_p.id()),
+                word_x,
+                20,
+                None,
+            )
+            .unwrap()
+            .hits
+            .is_empty(),
+        "Room X public search must survive delete -> restart -> re-delete -> restart"
+    );
+}

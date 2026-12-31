@@ -32,6 +32,10 @@ export const PromptPlusMenu = memo(function PromptPlusMenu({
   onAttachFile,
   onCaptureRegion,
   onOpenUsage,
+  desktopPromptHidden = false,
+  desktopFloating = false,
+  onReadAloud,
+  onLiveTalk,
 }: {
   readonly anchor: HTMLButtonElement
   readonly menuRef: RefObject<HTMLDivElement | null>
@@ -51,16 +55,24 @@ export const PromptPlusMenu = memo(function PromptPlusMenu({
   readonly onAttachFile: () => void
   readonly onCaptureRegion: (event: Event) => void
   readonly onOpenUsage: () => void
+  readonly desktopPromptHidden?: boolean
+  readonly desktopFloating?: boolean
+  readonly onReadAloud?: () => void
+  readonly onLiveTalk?: () => void
 }) {
-  useChoiceMenu(!triggerMenu ? anchor : null, menuRef, onClose, null, "auto", plusOrigin !== "slash", false, plusOrigin === "slash" ? inputRef.current : null)
+  useChoiceMenu(!triggerMenu ? anchor : null, menuRef, onClose, null, "auto", plusOrigin !== "slash", false, plusOrigin === "slash" || Boolean(desktopPromptHidden) ? inputRef.current : null)
   useFastTouchTap(menuRef, phoneActive, 'button[role="menuitem"]:not(:disabled)', ".prompt-plus-menu")
   const shell = anchor.closest(".shell")
   if (!shell) return null
   return (
     <>
-      {createPortal(<div ref={menuRef} className="provider-menu prompt-plus-menu" role="menu" aria-label="Add to the prompt">
+      {createPortal(<div ref={menuRef} className="provider-menu prompt-plus-menu" data-prompt-owned="true" data-desktop-floating-menu={desktopFloating ? "true" : undefined} role="menu" aria-label="Add to the prompt">
         <PhoneSheet opener={anchor} back={onClose} deferFocus={phoneActive} />
         {phoneActive ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="hide-prompt" onClick={onHidePrompt}>Hide prompt</button> : null}
+        {desktopFloating ? <>
+          <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="floating-menu-read-aloud" onClick={onReadAloud}><Icon name="speaker" /><span>Read aloud</span></button>
+          <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="floating-menu-live-talk" onClick={onLiveTalk}><Icon name="voice" /><span>Live talk</span></button>
+        </> : null}
         <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="attach-file" disabled={loading} onClick={onAttachFile}><Icon name="paperclip" /><span>Add files</span></button>
         {hasCapture ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="capture-region" onClick={event => { onCaptureRegion(event.nativeEvent) }}><Icon name="focus" /><span>Capture region</span></button> : null}
         {hasUsage ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="agent-usage" aria-label={context?.label ?? "Agent usage"} title={context?.title ?? "Agent usage"} onClick={onOpenUsage}><span className="prompt-context-ring" aria-hidden="true" style={{ "--context-used": context?.percent ?? "0%" } as CSSProperties} /><span>{context?.label ?? "Agent usage"}</span></button> : null}

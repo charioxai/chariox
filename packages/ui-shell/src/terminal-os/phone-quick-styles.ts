@@ -12,7 +12,7 @@ export const phoneQuickStyles = `
     display: grid; place-items: center; position: fixed; inset: auto 0 0; height: calc(calc(16 * var(--px)) + env(safe-area-inset-bottom)); z-index: var(--z-raised);
   }
   .terminal-os[data-phone-overlay="true"] > .phone-home-edge:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
-    z-index: calc(var(--z-toast) * 7 + var(--z-sidebar) + 20);
+    z-index: var(--z-tooltip);
   }
   .terminal-os :is(.phone-status-bar, .phone-home-edge, .quick-grip) { touch-action: none; user-select: none; }
   /* A slow pull on a sheet's grip or its Back row must not mark the word there. */

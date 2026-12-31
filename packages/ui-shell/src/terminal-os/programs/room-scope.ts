@@ -3,23 +3,19 @@
 // What the Extensions and Skills windows need to know about a Room: the
 // directory its extensions live in and its agents with their grants. Read
 // from the kernel's Room list; the wire is checked once here.
-import {
-  listableSessions,
-  readPublicSnapshotResponse,
-  type AgentExtensionGrant,
-  type RemoteExtensionManifestSyncStatus,
-  grantsForKind,
-  readAgentExtensionGrants,
-} from "@chariox/terminal-domain"
+import { listableSessions, readPublicSnapshotResponse, type AgentExtensionGrant, type PublicSnapshotReading, type RemoteExtensionManifestSyncStatus } from "@chariox/terminal-domain"
+import { grantsForKind, readAgentExtensionGrants } from "@chariox/terminal-domain/extensions"
 
-import type { ExtensionsPanelProjectionAgent } from "../../terminal/extensions-projection.js"
-
-export type ScopeAgent = ExtensionsPanelProjectionAgent & {
+export type ScopeAgent = {
+  readonly id: string
   readonly alias: string | null
   readonly agentRef: string
   /** Where this agent's extensions live: its own workspace when the kernel gave it one, else the Room's. */
   readonly directory: string
+  readonly remoteExecution: Record<string, unknown> | null
   readonly extensionGrants: readonly AgentExtensionGrant[]
+  readonly mcpGrants: readonly string[]
+  readonly remoteExtensionManifestSync: RemoteExtensionManifestSyncStatus | null
 }
 
 export interface RoomScope {
@@ -57,8 +53,7 @@ export function agentFromRecord(record: Record<string, unknown>, roomDirectory: 
   }
 }
 
-export function roomScopesFromResponse(response: unknown): RoomScopesReading {
-  const reading = readPublicSnapshotResponse(response)
+export function roomScopesFromSnapshot(reading: PublicSnapshotReading): RoomScopesReading {
   if (reading.kind === "unsupported") return reading
   const scopes = listableSessions(reading.snapshot.sessions).map((session): RoomScope => {
     const record = session as unknown as Record<string, unknown>
@@ -68,4 +63,8 @@ export function roomScopesFromResponse(response: unknown): RoomScopesReading {
     return { roomId: session.id, label: text(record, "alias") ?? session.id, directory, agents }
   })
   return { kind: "scopes", scopes }
+}
+
+export function roomScopesFromResponse(response: unknown): RoomScopesReading {
+  return roomScopesFromSnapshot(readPublicSnapshotResponse(response))
 }

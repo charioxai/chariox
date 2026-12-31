@@ -12,4 +12,5 @@ import "./index.test/parent_pipe.test.js"
 import "./index.test/publication-run-isolation.test.js"
 
 import "./publication-parser.test.js"
+import "./publication-viewer-theme.test.js"
 import "./server-hardening-w3.test.js"

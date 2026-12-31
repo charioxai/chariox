@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Absolute paths as the kernel prints them. The window never reads the disk, so these are string rules only.
 
-const trimSlash = (path: string): string => path === "/" ? "/" : path.replace(/\/+$/, "") || "/"
+export const trimSlash = (path: string): string => path === "/" ? "/" : path.replace(/\/+$/, "") || "/"
 
 export const parentOf = (path: string): string => {
   const normalized = trimSlash(path)

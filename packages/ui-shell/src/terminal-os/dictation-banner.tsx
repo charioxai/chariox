@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared inline dictation error banner (including one-tap Unmute when muted), lazy-loaded out of the initial bundle.
 // Active listening uses the neutral bottom-row DictationWaveform instead of a top status banner. No font-size declarations (TS1).
-import { memo } from "react"
+import { memo, useLayoutEffect, useRef } from "react"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 
 export const dictationBannerStyles = `
@@ -32,9 +32,27 @@ export const DictationBanner = memo(function DictationBanner({
   readonly onDismiss: () => void
 }) {
   useHeadStyle("dictation-banner", dictationBannerStyles)
+  const ownerDocRef = useRef<Document | null>(null)
+  // Notify the lazy desktop floating prompt when a dictation/voice notice mounts, changes text, or unmounts so it stays attached and counted in card avoidance.
+  useLayoutEffect(() => {
+    const doc = ownerDocRef.current ?? (typeof document !== "undefined" ? document : null)
+    const view = doc?.defaultView
+    if (!doc || !view) return
+    const notify = () => {
+      const EventCtor = view.Event ?? Event
+      doc.dispatchEvent(new EventCtor("chariox:prompt-attachment-layout"))
+    }
+    notify()
+    const raf = typeof view.requestAnimationFrame === "function" ? view.requestAnimationFrame(notify) : 0
+    return () => {
+      if (raf && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(raf)
+      if (typeof view.requestAnimationFrame === "function") view.requestAnimationFrame(notify)
+      else notify()
+    }
+  }, [problem, actionLabel])
   if (!problem) return null
   return (
-    <div className="dictation-error" role="alert" data-dictation-problem>
+    <div ref={el => { if (el) ownerDocRef.current = el.ownerDocument }} className="dictation-error" role="alert" data-dictation-problem>
       <span className="dictation-error-text">{problem}</span>
       {actionLabel && onAction ? (
         <button type="button" className="dictation-action" data-action={actionName} disabled={actionBusy} aria-busy={actionBusy || undefined} onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onAction}>{actionBusy ? "Unmuting…" : actionLabel}</button>

@@ -1495,9 +1495,10 @@ fn row3003_attach_running_turn(app: &mut DaemonApp, turn: Row3003RunningTurn<'_>
         .to_string()
 }
 
-/// Row 3003 point 1: usage-over owner notices use plain words without any clock/UTC time or raw
-/// provider sentence (both with and without automatic restart, and on delayed parent escalation),
-/// while Room notices, agent failure payloads, and CLI/activity details stay unchanged.
+/// Row 3003 / 2979: when a usage limit resumes by itself (Automatic / Armed), no owner Inbox
+/// notice slides in and nothing is added to the Inbox (not even on blocked turns or parent
+/// escalation); when the person has to choose (Ask / Asking), one plain-word notice is emitted
+/// once without any clock/UTC time or raw provider sentence.
 #[tokio::test]
 async fn row3003_usage_limit_owner_notice_uses_plain_words_without_time_while_agent_and_room_keep_reason(
 ) {
@@ -1506,14 +1507,10 @@ async fn row3003_usage_limit_owner_notice_uses_plain_words_without_time_while_ag
     let owner = crate::session::DEFAULT_LOCAL_USER_ID;
 
     for (resume_policy, expected_body, expect_room_resumes) in [
-        (
-            crate::config::UsageLimitResume::Automatic,
-            "Usage is over on Work. It goes on by itself.",
-            true,
-        ),
+        (crate::config::UsageLimitResume::Automatic, None, true),
         (
             crate::config::UsageLimitResume::Ask,
-            "Usage is over on Work.",
+            Some("Usage is over on Work."),
             false,
         ),
     ] {
@@ -1565,30 +1562,36 @@ async fn row3003_usage_limit_owner_notice_uses_plain_words_without_time_while_ag
         fail_turn(&runtime, session.id(), agent.id(), &prompt_id, outcome).await;
 
         let notices = owner_notices(&runtime, session.id());
-        assert_eq!(notices.len(), 1, "{resume_policy:?}: {notices:?}");
-        assert_eq!(
-            notices[0].title,
-            format!("{} stopped", runtime.agent_notice_name(agent.id()))
-        );
-        let body = notices[0].body.as_deref().unwrap_or_default();
-        assert_eq!(
-            body, expected_body,
-            "{resume_policy:?}: owner notice must use plain words without time or raw provider text"
-        );
-        assert!(
-            !body.contains("UTC")
-                && !body.contains("5:30")
-                && !body.contains("Resumes automatically"),
-            "{resume_policy:?}: owner notice must not carry a clock or raw provider text: {body:?}"
-        );
+        if let Some(expected_body) = expected_body {
+            assert_eq!(notices.len(), 1, "{resume_policy:?}: {notices:?}");
+            assert_eq!(
+                notices[0].title,
+                format!("{} stopped", runtime.agent_notice_name(agent.id()))
+            );
+            let body = notices[0].body.as_deref().unwrap_or_default();
+            assert_eq!(
+                body, expected_body,
+                "{resume_policy:?}: owner notice must use plain words without time or raw provider text"
+            );
+            assert!(
+                !body.contains("UTC")
+                    && !body.contains("5:30")
+                    && !body.contains("Resumes automatically")
+                    && !body.contains("It goes on by itself"),
+                "{resume_policy:?}: owner notice must not carry a clock or raw provider text: {body:?}"
+            );
+        } else {
+            assert!(
+                notices.is_empty(),
+                "{resume_policy:?}: armed usage-limit stop that goes on by itself must emit no owner Inbox notice: {notices:?}"
+            );
+        }
 
         let room_notices = runtime.session_notices_for_test(session.id());
         if expect_room_resumes {
             assert!(
-                room_notices
-                    .iter()
-                    .any(|line| line.contains("Resumes automatically")),
-                "Room notice keeps automatic resume reason: {room_notices:?}"
+                !room_notices.is_empty(),
+                "Room notice recorded for automatic resume: {room_notices:?}"
             );
         } else {
             assert!(
@@ -1691,22 +1694,20 @@ async fn row3003_usage_limit_owner_notice_uses_plain_words_without_time_while_ag
 
     tokio::time::sleep(std::time::Duration::from_millis(160)).await;
     let escalated = owner_notices(&runtime, session.id());
-    assert_eq!(escalated.len(), 1, "{escalated:?}");
-    assert_eq!(
-        escalated[0].body.as_deref(),
-        Some("Usage is over on Work. It goes on by itself.")
+    assert!(
+        escalated.is_empty(),
+        "armed auto-resuming child must not escalate a 'stopped' notice to owner Inbox: {escalated:?}"
     );
 
     // Non-plain tasks (with an open obligation -> `ExecutionState::Blocked` on failure):
-    // a matching usage-limit stop suppresses the blocked-task card, so both immediate and
-    // delayed parent-escalation owner notices must still fire, while an ordinary Blocked
-    // non-usage failure stays excluded (its blocked-task card stands for it).
+    // a matching Asking usage-limit stop suppresses the blocked-task card, so both immediate and
+    // delayed parent-escalation owner notices fire once, while an ordinary Blocked non-usage
+    // failure stays excluded (its blocked-task card stands for it).
     {
         let worktree = crate::test_support::TestWorktree::new("row3003-usage-blocked-immediate");
         let mut config = crate::config::DaemonConfig::for_tests();
         config.room_agent_tools = true;
-        config.user_config.agents.usage_limit_resume =
-            Some(crate::config::UsageLimitResume::Automatic);
+        config.user_config.agents.usage_limit_resume = Some(crate::config::UsageLimitResume::Ask);
         let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
         let profile = app
             .provider_account_profile_registry()
@@ -1797,21 +1798,129 @@ async fn row3003_usage_limit_owner_notice_uses_plain_words_without_time_while_ag
         assert_eq!(
             notices.len(),
             1,
-            "blocked task with matching usage stop must emit owner notice: {notices:?}"
+            "blocked task with matching Asking usage stop must emit owner notice: {notices:?}"
         );
+        assert_eq!(notices[0].body.as_deref(), Some("Usage is over on Work."));
+
+        // Point 4 ("one notice, once"): a second Asking usage-limit hit while the first notice is
+        // still open must not pile on a second Inbox notice, and moving the stop to Armed retracts
+        // the open Asking notice immediately.
+        let second_run_req = crate::provider::LaunchProviderRequest::new(
+            session.id(),
+            "claude",
+            "claude",
+            &profile.profile_id,
+            "claude-haiku-5-5",
+        )
+        .with_agent_id(agent.id());
+        let mut second_run = crate::provider::RuntimeProviderRun::new(
+            "run-row3003-blocked-usage-2",
+            &second_run_req,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::External,
+                process_label: "test-row3003-2".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: Some("test-row3003-run-2".to_string()),
+            },
+        );
+        second_run.mark_running();
+        runtime
+            .owned
+            .provider_store
+            .write()
+            .insert_run_for_test(second_run);
+        let second_prompt = {
+            let live_agent = runtime.owned.agent_store.get_agent(agent.id()).unwrap();
+            let attachment = runtime
+                .ensure_agent_message_attachment(session.id(), &live_agent)
+                .unwrap();
+            let pid = runtime.owned.session_store.reserve_prompt_id();
+            let prompt = crate::session::PromptQueueItem::new(
+                pid.clone(),
+                attachment,
+                agent.id(),
+                "Second asking hit\n",
+                crate::session::PromptStatus::Queued,
+            );
+            let live_session = runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .unwrap();
+            runtime
+                .owned
+                .prompt_state_owner
+                .submit_prepared_prompt(&live_session, prompt, false)
+                .unwrap();
+            pid
+        };
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                owner: owner.into(),
+                room: session.id().into(),
+                agent: agent.id().into(),
+                prompt: second_prompt.clone(),
+                run: Some("run-row3003-blocked-usage-2".into()),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+        let second_outcome = crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::UsageLimit,
+            true,
+            raw_limit,
+        );
+        fail_turn(
+            &runtime,
+            session.id(),
+            agent.id(),
+            &second_prompt,
+            second_outcome,
+        )
+        .await;
+        let notices_after_second = owner_notices(&runtime, session.id());
         assert_eq!(
-            notices[0].body.as_deref(),
-            Some("Usage is over on Work. It goes on by itself.")
+            notices_after_second.len(),
+            1,
+            "a second Asking usage-limit stop while one notice is already open must not add a duplicate notice: {notices_after_second:?}"
+        );
+
+        let held_stop = runtime
+            .owned
+            .agent_store
+            .get_agent(agent.id())
+            .unwrap()
+            .usage_limit_stop()
+            .cloned()
+            .expect("asking stop exists");
+        runtime
+            .decide_usage_limit_stop(
+                agent.id(),
+                &crate::runtime::state::usage_limit_stop_transitions::StopEvent::Arm {
+                    shown: &held_stop,
+                    at_ms: crate::session::unix_epoch_ms() + 60_000,
+                },
+            )
+            .await
+            .expect("person clicking Resume arms the stop");
+        assert!(
+            owner_notices(&runtime, session.id()).is_empty(),
+            "arming an Asking usage-limit stop must retract its open owner Inbox notice"
         );
     }
 
-    // Non-plain child task with matching usage stop: delayed escalation fires when parent ignores.
+    // Non-plain child task with matching Asking usage stop: delayed escalation fires when parent ignores.
     {
         let worktree = crate::test_support::TestWorktree::new("row3003-usage-blocked-escalate");
         let mut config = crate::config::DaemonConfig::for_tests();
         config.room_agent_tools = true;
-        config.user_config.agents.usage_limit_resume =
-            Some(crate::config::UsageLimitResume::Automatic);
+        config.user_config.agents.usage_limit_resume = Some(crate::config::UsageLimitResume::Ask);
         let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
         let profile = app
             .provider_account_profile_registry()
@@ -1909,12 +2018,9 @@ async fn row3003_usage_limit_owner_notice_uses_plain_words_without_time_while_ag
         assert_eq!(
             escalated.len(),
             1,
-            "unhandled blocked child usage stop must escalate to owner Inbox: {escalated:?}"
+            "unhandled blocked child Asking usage stop must escalate to owner Inbox: {escalated:?}"
         );
-        assert_eq!(
-            escalated[0].body.as_deref(),
-            Some("Usage is over on Work. It goes on by itself.")
-        );
+        assert_eq!(escalated[0].body.as_deref(), Some("Usage is over on Work."));
     }
 
     // Control: ordinary non-usage Blocked task still stays excluded (blocked-task card owns it).
@@ -1992,8 +2098,7 @@ async fn row3003_usage_limit_owner_notice_uses_plain_words_without_time_while_ag
         let worktree = crate::test_support::TestWorktree::new("row3003-usage-default-label");
         let mut config = crate::config::DaemonConfig::for_tests();
         config.room_agent_tools = true;
-        config.user_config.agents.usage_limit_resume =
-            Some(crate::config::UsageLimitResume::Automatic);
+        config.user_config.agents.usage_limit_resume = Some(crate::config::UsageLimitResume::Ask);
         let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
         let (session, agent) = crate::app::KernelSessionService::new(&mut app)
             .create_session(worktree.session_request())
@@ -2043,10 +2148,7 @@ async fn row3003_usage_limit_owner_notice_uses_plain_words_without_time_while_ag
         );
         let notices = owner_notices(&runtime, session.id());
         assert_eq!(notices.len(), 1, "{notices:?}");
-        assert_eq!(
-            notices[0].body.as_deref(),
-            Some("Usage is over on Claude. It goes on by itself.")
-        );
+        assert_eq!(notices[0].body.as_deref(), Some("Usage is over on Claude."));
     }
 }
 

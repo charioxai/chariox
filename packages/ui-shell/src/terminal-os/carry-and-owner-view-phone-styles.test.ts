@@ -1,0 +1,280 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
+import test from "node:test"
+import { stylesheet } from "../styles.js"
+import { carryStyles } from "./carry-styles.js"
+import { materialStyles } from "./material-styles.js"
+import { phonePromptStyles } from "./phone-prompt-styles.js"
+import { phoneServiceStyles } from "./phone-service-styles.js"
+import { phoneShellStyles } from "./phone-shell-styles.js"
+import { phoneProgramStyles } from "./programs/phone/phone-styles.js"
+import { prototypeStyles } from "./prototype-styles.js"
+import { terminalOsStyles } from "./styles.js"
+
+const chromePath = [process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"].find(path => path && existsSync(path))
+
+const phoneCss = [
+  stylesheet,
+  prototypeStyles,
+  terminalOsStyles,
+  materialStyles,
+  carryStyles,
+  phoneProgramStyles,
+  phoneShellStyles,
+  phonePromptStyles,
+  phoneServiceStyles,
+].join("\n")
+
+test("phone OwnerViewIndicator follows 120px Prompt bar, keyboard inset, and clears Room/Phone bottom controls in real Chromium at 390x844", { skip: chromePath ? false : "No local browser installed" }, async t => {
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>${phoneCss} body { margin: 0; } .terminal-os .shell > .prompt-bar { transition: none !important; }</style>
+    <div class="terminal-os" data-compact="true">
+      <div class="shell" data-phone-window="true" style="position:relative;width:390px;height:844px;--phone-dock-height:64px;">
+        <div class="desktop" style="--phone-prompt-height:120px;">
+          <div class="window-layer">
+            <div class="phone-window" style="position:fixed;inset:0;">
+              <div class="phone-body"></div>
+              <nav class="phone-bottom-dock" data-test-phone-dock>
+                <div class="phone-bottom-pill"><button type="button" class="phone-pill-tab">Calls</button></div>
+                <button type="button" class="phone-bottom-search" data-test-search>S</button>
+              </nav>
+            </div>
+          </div>
+        </div>
+        <aside class="owner-view-indicator" data-test-indicator aria-label="Owner view">
+          <div>
+            <span role="status">Helper is watching</span>
+            <button type="button" class="button-secondary button-compact" data-test-end-view>End view</button>
+          </div>
+        </aside>
+        <div class="prompt-bar" data-test-prompt style="height:120px;box-sizing:border-box;background:var(--panel);"></div>
+      </div>
+    </div>`)
+
+  // Run the real followPromptBar wiring logic inside the page (matching OwnerViewIndicator's effect).
+  await page.evaluate(() => {
+    const shell = document.querySelector<HTMLElement>(".shell")!
+    const bar = shell.querySelector<HTMLElement>(":scope > .prompt-bar")!
+    const panel = shell.querySelector<HTMLElement>("[data-test-indicator]")!
+    const set = (name: string, value: string) => {
+      if (value) panel.style.setProperty(name, value)
+      else panel.style.removeProperty(name)
+    }
+    const sync = () => {
+      const typing = bar.dataset.phoneTyping !== "true" ? undefined : bar.dataset.inappKeyboard === "true" ? "inapp" : "native"
+      if (typing) panel.dataset.promptTyping = typing
+      else delete panel.dataset.promptTyping
+      set("--phone-keyboard-inset", bar.style.getPropertyValue("--phone-keyboard-inset"))
+      const h = Math.round(bar.getBoundingClientRect().height)
+      if (h) set("--phone-prompt-height", h + "px")
+    }
+    sync()
+    new MutationObserver(sync).observe(bar, { attributes: true, attributeFilter: ["data-phone-typing", "data-inapp-keyboard", "style"] })
+  })
+
+  // Case 1: Window at rest with 120 px tall Prompt bar (attachments / multi-line) + Phone bottom dock / Search button.
+  const restWindow = await page.evaluate(() => {
+    const ind = document.querySelector("[data-test-indicator]")!.getBoundingClientRect()
+    const btn = document.querySelector("[data-test-end-view]")!.getBoundingClientRect()
+    const prompt = document.querySelector("[data-test-prompt]")!.getBoundingClientRect()
+    const search = document.querySelector("[data-test-search]")!.getBoundingClientRect()
+    return { ind, btn, prompt, search }
+  })
+  assert.ok(restWindow.btn.height >= 44, `End view button height >= 44px (got ${restWindow.btn.height})`)
+  assert.ok(restWindow.ind.bottom <= restWindow.prompt.top, `At rest in window, indicator bottom (${restWindow.ind.bottom}) must stay above 120px prompt top (${restWindow.prompt.top})`)
+  assert.ok(restWindow.ind.bottom <= restWindow.prompt.top - 48, `At rest in window, indicator bottom (${restWindow.ind.bottom}) must also clear the 44px Room pane-arrows strip above the prompt (${restWindow.prompt.top - 48})`)
+  assert.ok(restWindow.ind.bottom <= restWindow.search.top, `At rest in window, indicator bottom (${restWindow.ind.bottom}) must stay above Phone search button (${restWindow.search.top})`)
+  assert.ok(restWindow.ind.top >= 0, `Indicator stays inside viewport top (${restWindow.ind.top})`)
+
+  // Case 2: Typing with 260 px native keyboard inset + 120 px Prompt bar.
+  await page.evaluate(() => {
+    const bar = document.querySelector<HTMLElement>("[data-test-prompt]")!
+    bar.dataset.phoneTyping = "true"
+    bar.style.setProperty("--phone-keyboard-inset", "260px")
+  })
+  await page.waitForTimeout(20)
+  const typingNative = await page.evaluate(() => {
+    const ind = document.querySelector("[data-test-indicator]")!.getBoundingClientRect()
+    const prompt = document.querySelector("[data-test-prompt]")!.getBoundingClientRect()
+    return { ind, prompt }
+  })
+  assert.ok(typingNative.ind.bottom <= typingNative.prompt.top, `With 260px keyboard + 120px prompt, indicator bottom (${typingNative.ind.bottom}) must stay above prompt top (${typingNative.prompt.top})`)
+  assert.ok(typingNative.ind.top >= 0, `With 260px keyboard, indicator stays inside viewport (${typingNative.ind.top})`)
+
+  // Case 2b: Typing with in-app keyboard (284 px) + 120 px Prompt bar.
+  await page.evaluate(() => {
+    const bar = document.querySelector<HTMLElement>("[data-test-prompt]")!
+    bar.dataset.inappKeyboard = "true"
+  })
+  await page.waitForTimeout(20)
+  const typingInapp = await page.evaluate(() => {
+    const ind = document.querySelector("[data-test-indicator]")!.getBoundingClientRect()
+    const prompt = document.querySelector("[data-test-prompt]")!.getBoundingClientRect()
+    return { ind, prompt }
+  })
+  assert.ok(typingInapp.ind.bottom <= typingInapp.prompt.top, `With in-app keyboard + 120px prompt, indicator bottom (${typingInapp.ind.bottom}) must stay above prompt top (${typingInapp.prompt.top})`)
+  assert.ok(typingInapp.ind.top >= 0, `With in-app keyboard, indicator stays inside viewport (${typingInapp.ind.top})`)
+
+  // Case 3: Desk at rest with 120 px Prompt bar above 64 px Dock.
+  await page.evaluate(() => {
+    const shell = document.querySelector<HTMLElement>(".shell")!
+    const bar = document.querySelector<HTMLElement>("[data-test-prompt]")!
+    delete shell.dataset.phoneWindow
+    delete bar.dataset.phoneTyping
+    delete bar.dataset.inappKeyboard
+    bar.style.removeProperty("--phone-keyboard-inset")
+  })
+  await page.waitForTimeout(20)
+  const restDesk = await page.evaluate(() => {
+    const ind = document.querySelector("[data-test-indicator]")!.getBoundingClientRect()
+    const prompt = document.querySelector("[data-test-prompt]")!.getBoundingClientRect()
+    return { ind, prompt }
+  })
+  assert.ok(restDesk.ind.bottom <= restDesk.prompt.top, `On Desk with 120px prompt, indicator bottom (${restDesk.ind.bottom}) must stay above prompt top (${restDesk.prompt.top})`)
+
+  await page.close()
+})
+
+test("carried panel header buttons and Software Update phone actions measure >= 44px in real Chromium at 390px", { skip: chromePath ? false : "No local browser installed" }, async t => {
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>${phoneCss} body { margin: 0; } .terminal-os .shell > .prompt-bar { transition: none !important; }</style>
+    <div class="terminal-os" data-compact="true">
+      <div class="shell" style="width:390px;">
+        <div class="carry-panel">
+          <div class="carry-panel-head"><button type="button" data-test-carry-btn>Close</button></div>
+        </div>
+        <div class="settings-shell">
+          <div class="software-update-actions"><button type="button" class="window-action" data-test-update-menu>...</button></div>
+          <a class="software-update-link" href="#whats-new" data-test-update-link>What's new</a>
+        </div>
+      </div>
+    </div>`)
+
+  const rects = await page.evaluate(() => ({
+    carry: document.querySelector("[data-test-carry-btn]")!.getBoundingClientRect(),
+    menu: document.querySelector("[data-test-update-menu]")!.getBoundingClientRect(),
+    link: document.querySelector("[data-test-update-link]")!.getBoundingClientRect(),
+  }))
+  assert.ok(rects.carry.width >= 44 && rects.carry.height >= 44, `carry header button >= 44x44 (got ${rects.carry.width}x${rects.carry.height})`)
+  assert.ok(rects.menu.width >= 44 && rects.menu.height >= 44, `Software Update menu button >= 44x44 (got ${rects.menu.width}x${rects.menu.height})`)
+  assert.ok(rects.link.height >= 44, `Software Update What's new link height >= 44 (got ${rects.link.height})`)
+  await page.close()
+})
+
+test("phone bottom messages (.ds-toast-region, .toast, .undo-toast) sit above OwnerViewIndicator in all four phone places with >=44px pressable buttons, 0px shift without notice, and 1440 untouched", { skip: chromePath ? false : "No local browser installed" }, async t => {
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+
+  const renderHtml = (opts: {
+    readonly width: number
+    readonly height: number
+    readonly withNotice: boolean
+    readonly phoneWindow: boolean
+    readonly typing?: "native" | "inapp"
+    readonly keyboardInsetPx?: number
+    readonly toastKind: "ds-toast-region" | "toast" | "undo-toast"
+  }) => {
+    const promptH = 54
+    const dockH = 64
+    const bottomOffset = opts.typing === "inapp"
+      ? 284 + 6 + promptH
+      : opts.typing === "native"
+        ? (opts.keyboardInsetPx ?? 260) + 6 + promptH
+        : opts.phoneWindow
+          ? 6 + promptH
+          : dockH + 6 + promptH
+    const indicatorHtml = opts.withNotice
+      ? `<aside class="owner-view-indicator" data-test-indicator${opts.typing ? ` data-prompt-typing="${opts.typing}"` : ""} style="--phone-prompt-height:${promptH}px;${opts.keyboardInsetPx ? `--phone-keyboard-inset:${opts.keyboardInsetPx}px;` : ""}" aria-label="Owner view"><div><span role="status">watcher2708 is watching</span><button type="button" class="button-secondary button-compact" data-ui-action="owner_view.end">End view</button></div></aside>`
+      : ""
+    const toastHtml = opts.toastKind === "ds-toast-region"
+      ? `<div class="ds-toast-region" data-test-toast style="bottom: calc(${bottomOffset}px + var(--density-gap));"><div class="ds-toast" role="status" data-undo-delete="agent-1"><span class="ds-toast-message">toast2708 deleted</span><button type="button" class="window-tab-action" data-action="undo-delete">Undo</button></div></div>`
+      : opts.toastKind === "toast"
+        ? `<div class="toast" data-test-toast style="top: 660px; left: 20px; right: auto;" role="status" data-undo-room-delete="room-1"><span>Room deleted</span><button type="button" class="window-tab-action" data-action="undo-room-delete">Undo</button></div>`
+        : `<div class="undo-toast" data-test-toast role="status"><span>Item deleted</span><button type="button" class="window-tab-action" data-action="undo-delete">Undo</button></div>`
+    return `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+      <style>${phoneCss} body { margin: 0; } .ds-toast { animation: none !important; }</style>
+      <div class="terminal-os" data-compact="${opts.width <= 700 ? "true" : "false"}">
+        <div class="shell"${opts.phoneWindow ? ' data-phone-window="true"' : ""} style="position:relative;width:${opts.width}px;height:${opts.height}px;--phone-dock-height:${dockH}px;">
+          ${indicatorHtml}
+          ${toastHtml}
+        </div>
+      </div>`
+  }
+
+  // 1. All 4 phone places x all 3 bottom message kinds at 390x844
+  const places: readonly { readonly name: string; readonly phoneWindow: boolean; readonly typing?: "native" | "inapp"; readonly keyboardInsetPx?: number }[] = [
+    { name: "dock", phoneWindow: false },
+    { name: "open-window", phoneWindow: true },
+    { name: "native-keyboard", phoneWindow: true, typing: "native", keyboardInsetPx: 260 },
+    { name: "inapp-keyboard", phoneWindow: true, typing: "inapp" },
+  ]
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  for (const place of places) {
+    for (const toastKind of ["ds-toast-region", "toast", "undo-toast"] as const) {
+      await page.setContent(renderHtml({ width: 390, height: 844, withNotice: true, toastKind, ...place }))
+      const m = await page.evaluate(() => {
+        const ind = document.querySelector<HTMLElement>("[data-test-indicator]")!
+        const toast = document.querySelector<HTMLElement>("[data-test-toast]")!
+        const endBtn = ind.querySelector<HTMLButtonElement>("button")!
+        const undoBtn = toast.querySelector<HTMLButtonElement>("button")!
+        const indR = ind.getBoundingClientRect()
+        const toastR = toast.getBoundingClientRect()
+        const endR = endBtn.getBoundingClientRect()
+        const undoR = undoBtn.getBoundingClientRect()
+        const undoHit = document.elementFromPoint(undoR.left + undoR.width / 2, undoR.top + undoR.height / 2)
+        const endHit = document.elementFromPoint(endR.left + endR.width / 2, endR.top + endR.height / 2)
+        return {
+          indR: { top: indR.top, bottom: indR.bottom, left: indR.left, right: indR.right },
+          toastR: { top: toastR.top, bottom: toastR.bottom, left: toastR.left, right: toastR.right },
+          endH: endR.height,
+          undoH: undoR.height,
+          undoPressable: Boolean(undoHit && (undoHit === undoBtn || undoBtn.contains(undoHit))),
+          endPressable: Boolean(endHit && (endHit === endBtn || endBtn.contains(endHit))),
+        }
+      })
+      const tag = `${place.name}/${toastKind}`
+      assert.ok(m.toastR.bottom <= m.indR.top - 1, `${tag}: toast bottom (${m.toastR.bottom}) must stand above notice top (${m.indR.top})`)
+      assert.ok(m.toastR.top >= 0, `${tag}: toast stays on screen at top (${m.toastR.top})`)
+      assert.ok(m.indR.top >= 0 && m.indR.bottom <= 844, `${tag}: notice stays on screen (${m.indR.top}..${m.indR.bottom})`)
+      assert.ok(m.endH >= 44, `${tag}: End view button >= 44px (got ${m.endH})`)
+      assert.ok(m.undoH >= 44, `${tag}: Undo button >= 44px (got ${m.undoH})`)
+      assert.equal(m.undoPressable, true, `${tag}: Undo button is directly hit-testable (not covered by notice)`)
+      assert.equal(m.endPressable, true, `${tag}: End view button is directly hit-testable`)
+    }
+  }
+
+  // 2. Without the notice at 390px: ds-toast-region stays at exact inline bottom (0px shift)
+  await page.setContent(renderHtml({ width: 390, height: 844, withNotice: false, phoneWindow: false, toastKind: "ds-toast-region" }))
+  const noNotice = await page.evaluate(() => {
+    const toast = document.querySelector<HTMLElement>("[data-test-toast]")!
+    return { marginBottom: getComputedStyle(toast).marginBottom, bottom: toast.getBoundingClientRect().bottom }
+  })
+  assert.equal(noNotice.marginBottom, "0px", "without OwnerViewIndicator, ds-toast-region gets 0px margin-bottom shift")
+
+  // 3. At 1440x900 desktop: notice stays at top-right, ds-toast-region stays at bottom-right, zero overlap
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.setContent(renderHtml({ width: 1440, height: 900, withNotice: true, phoneWindow: false, toastKind: "ds-toast-region" }))
+  const wide = await page.evaluate(() => {
+    const indR = document.querySelector<HTMLElement>("[data-test-indicator]")!.getBoundingClientRect()
+    const toast = document.querySelector<HTMLElement>("[data-test-toast]")!
+    const toastR = toast.getBoundingClientRect()
+    return { indTop: indR.top, indBottom: indR.bottom, toastTop: toastR.top, toastMarginBottom: getComputedStyle(toast).marginBottom }
+  })
+  assert.ok(wide.indTop < 100, `at 1440, OwnerViewIndicator stays at top (got top=${wide.indTop})`)
+  assert.ok(wide.indBottom < wide.toastTop, `at 1440, notice (${wide.indBottom}) and toast (${wide.toastTop}) do not overlap`)
+  assert.equal(wide.toastMarginBottom, "0px", "at 1440, phone rule does not add margin-bottom to toast")
+  await page.close()
+})

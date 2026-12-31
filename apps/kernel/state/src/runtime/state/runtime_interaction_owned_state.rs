@@ -290,11 +290,43 @@ impl KernelRuntimeOwnedState {
         connection_class: Option<crate::local::KernelConnectionClass>,
         answerer: Option<&crate::runtime::command::KernelCaller>,
     ) -> Result<crate::local::InteractionOutcome, DaemonError> {
+        self.resolve_attributed_terminal_runtime_interaction_with_files_and_username(
+            session_id,
+            interaction_id,
+            choice_id,
+            custom_reply,
+            None,
+            None,
+            delivered_files,
+            caller_user_id,
+            passkey_verified,
+            connection_class,
+            answerer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_attributed_terminal_runtime_interaction_with_files_and_username(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+        choice_id: &str,
+        custom_reply: Option<&str>,
+        username: Option<&str>,
+        stored_has_username: Option<bool>,
+        delivered_files: Vec<crate::local::InteractionDeliveredFile>,
+        caller_user_id: Option<&str>,
+        passkey_verified: bool,
+        connection_class: Option<crate::local::KernelConnectionClass>,
+        answerer: Option<&crate::runtime::command::KernelCaller>,
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         self.resolve_runtime_interaction_routed_with_files(
             session_id,
             interaction_id,
             choice_id,
             custom_reply,
+            username,
+            stored_has_username,
             delivered_files,
             caller_user_id,
             passkey_verified,
@@ -408,6 +440,8 @@ impl KernelRuntimeOwnedState {
             interaction_id,
             choice_id,
             custom_reply,
+            None,
+            None,
             Vec::new(),
             caller_user_id,
             passkey_verified,
@@ -426,6 +460,8 @@ impl KernelRuntimeOwnedState {
         interaction_id: &str,
         choice_id: &str,
         custom_reply: Option<&str>,
+        username: Option<&str>,
+        stored_has_username: Option<bool>,
         delivered_files: Vec<crate::local::InteractionDeliveredFile>,
         caller_user_id: Option<&str>,
         passkey_verified: bool,
@@ -701,6 +737,15 @@ impl KernelRuntimeOwnedState {
                 "Choose at least one file to answer this request.",
             ));
         }
+        if username.is_some()
+            && interaction
+                .custom_choice()
+                .and_then(crate::session::RuntimeInteractionCustomChoice::username)
+                .is_none()
+        {
+            return Err(interaction_error("This card does not ask for a username."));
+        }
+        let mut site_login_submitted = false;
         let (choice_id, resolved_reply) = if take_host {
             (choice_id, "accept_host_action".to_owned())
         } else if choice_id == "files" && !delivered_files.is_empty() {
@@ -803,10 +848,45 @@ impl KernelRuntimeOwnedState {
             }
             let reply = custom_reply.ok_or_else(|| DaemonError::LocalTransport {
                 operation: "resolve runtime interaction",
-                message: "custom_reply is required for the custom choice".to_string(),
+                message: if custom_choice.username().is_some() {
+                    crate::session::runtime_card_copy("credential_secret", "missing_password_error")
+                        .unwrap_or("Enter your password.")
+                } else {
+                    "custom_reply is required for the custom choice"
+                }
+                .to_string(),
             })?;
-            validate_runtime_interaction_custom_reply(custom_choice, reply)?;
-            (choice_id, reply.to_string())
+            if custom_choice.username().is_some() {
+                match username {
+                    Some(typed_username) => {
+                        let login = crate::config::SiteLogin::new(typed_username, reply)?;
+                        site_login_submitted = true;
+                        // Blocking and forwarded sign-in cards carry the canonical SiteLogin pair to
+                        // their Vault store; async secret cards already stored it via `store_card_secret`
+                        // and never deliver `reply` to the agent.
+                        let encoded = if interaction.secret_request().is_some() {
+                            String::new()
+                        } else {
+                            login.canonical().to_string()
+                        };
+                        (choice_id, encoded)
+                    }
+                    None => {
+                        // Older client omitted `username`: accept password-only without storing any
+                        // unsubmitted prefill (`site_login_submitted` remains false).
+                        validate_runtime_interaction_custom_reply(custom_choice, reply)?;
+                        let encoded = if interaction.secret_request().is_some() {
+                            String::new()
+                        } else {
+                            reply.to_string()
+                        };
+                        (choice_id, encoded)
+                    }
+                }
+            } else {
+                validate_runtime_interaction_custom_reply(custom_choice, reply)?;
+                (choice_id, reply.to_string())
+            }
         } else {
             return Err(DaemonError::LocalTransport {
                 operation: "resolve runtime interaction",
@@ -859,6 +939,7 @@ impl KernelRuntimeOwnedState {
                     reply: None,
                     withdrawn: true,
                     files: Vec::new(),
+                    site_login: false,
                 });
             }
             drop(_mutation);
@@ -892,6 +973,7 @@ impl KernelRuntimeOwnedState {
             return Err(interaction_error("Kernel operation decision expired"));
         }
         self.record_task_question_answer(session_id, &interaction, choice_id, &resolved_reply)?;
+        let final_site_login = stored_has_username.unwrap_or(site_login_submitted);
         self.record_async_question_resolution(
             &interaction,
             &super::PendingInteractionResolution {
@@ -900,6 +982,7 @@ impl KernelRuntimeOwnedState {
                 reply: Some(resolved_reply.clone()),
                 files: delivered_files.clone(),
                 withdrawn: false,
+                site_login: final_site_login,
             },
             caller_user_id,
             answerer,
@@ -998,6 +1081,7 @@ impl KernelRuntimeOwnedState {
                 reply: Some(resolved_reply),
                 files: delivered_files,
                 withdrawn: false,
+                site_login: final_site_login,
             });
         }
         // Release the interaction mutation lock before the durable snapshot read so
@@ -1370,6 +1454,7 @@ impl Settlement {
                 reply: None,
                 files: Vec::new(),
                 withdrawn: true,
+                site_login: false,
             },
             Self::VaultUnlocked(surface) => super::PendingInteractionResolution {
                 status: "answered",
@@ -1377,6 +1462,7 @@ impl Settlement {
                 reply: Some(surface.as_str().into()),
                 files: Vec::new(),
                 withdrawn: false,
+                site_login: false,
             },
             Self::ConditionMet(how) => super::PendingInteractionResolution {
                 status: "answered",
@@ -1384,6 +1470,7 @@ impl Settlement {
                 reply: Some(how.clone()),
                 files: Vec::new(),
                 withdrawn: false,
+                site_login: false,
             },
             Self::Unavailable(reason) => super::PendingInteractionResolution {
                 status: "unavailable",
@@ -1391,6 +1478,7 @@ impl Settlement {
                 reply: Some(reason.clone()),
                 files: Vec::new(),
                 withdrawn: false,
+                site_login: false,
             },
         }
     }
@@ -1432,6 +1520,7 @@ pub fn timeout_runtime_interaction_resolution(
             reply: None,
             files: Vec::new(),
             withdrawn: false,
+            site_login: false,
         };
     }
     let Some(default_choice_id) = interaction.default_on_timeout() else {
@@ -1441,6 +1530,7 @@ pub fn timeout_runtime_interaction_resolution(
             reply: None,
             files: Vec::new(),
             withdrawn: false,
+            site_login: false,
         };
     };
     let Some(choice) = interaction.choice(default_choice_id) else {
@@ -1450,6 +1540,7 @@ pub fn timeout_runtime_interaction_resolution(
             reply: None,
             files: Vec::new(),
             withdrawn: false,
+            site_login: false,
         };
     };
     super::PendingInteractionResolution {
@@ -1458,6 +1549,7 @@ pub fn timeout_runtime_interaction_resolution(
         reply: Some(choice.reply().to_string()),
         files: Vec::new(),
         withdrawn: false,
+        site_login: false,
     }
 }
 
@@ -1634,6 +1726,7 @@ pub mod tests {
             reply: Some("deny".to_string()),
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         };
         assert_eq!(answered.explicit_choice(), Some("deny"));
         assert!(!answered.is_timed_out());
@@ -1644,6 +1737,7 @@ pub mod tests {
             reply: Some("deny".to_string()),
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         };
         assert_eq!(timed_out_with_default.explicit_choice(), None);
         assert!(timed_out_with_default.is_timed_out());
@@ -1654,6 +1748,7 @@ pub mod tests {
             reply: Some("replaced".to_string()),
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         };
         assert_eq!(unavailable.explicit_choice(), None);
         assert!(!unavailable.is_timed_out());

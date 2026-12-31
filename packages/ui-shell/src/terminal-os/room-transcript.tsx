@@ -9,10 +9,10 @@ import { reportUiError } from "./ui-error.js"
 import { clockTime, dayAndClockTime, formatLocalClockOrDay, isSubAgentWait, providerRegistryVersion, subscribeProviderRegistry, type AgentRef, type Navigator, type ProviderCatalog, type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, turnRows, type LongMessage, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type RoomUsageLimit, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId, usageLimitAccountLabel, type UsageLimitAction } from "@chariox/terminal-domain"
 import { mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString } from "@chariox/terminal-domain/dist/transcript/tool-call-records.js"
 import { parseToolDisplay } from "@chariox/terminal-domain/dist/transcript/tool-display.js"
-import { agentMessageDisplay, renderFreeformTranscriptEntry, steeredTag } from "../terminal/freeform-transcript-renderer.js"
-import { projectTerminalHistoryEntry } from "../terminal/history-output-records.js"
-import { entryHistorySequences, mergeTerminalOutputEntry } from "../terminal/output-entry-state.js"
-import type { TerminalOutputEntry } from "../terminal/runtime-state.js"
+import { agentMessageDisplay, renderFreeformTranscriptEntry, steeredTag } from "../transcript/freeform-transcript-renderer.js"
+import { projectTerminalHistoryEntry } from "../transcript/history-output-records.js"
+import { entryHistorySequences, mergeTerminalOutputEntry } from "../transcript/output-entry-state.js"
+import type { TerminalOutputEntry } from "../transcript/runtime-state.js"
 import { Markup } from "./markup.js"
 import { Icon } from "./icon.js"
 import { OpenAccountsContext, PaneTurnInfo, TurnClock } from "./pane-turn-info.js"
@@ -40,7 +40,7 @@ const FIRST_PARTS = 12
 /** Each later frame draws as many more parts as fit in about this long, measured from the frame before. */
 const CHUNK_MS = 8
 
-export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript, roomNotices, session, catalog, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, usageLimit, usageLimitControls, readOnly = false, progressive = false, initialParts = FIRST_PARTS, suppressLiveWait = false }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** The agent's active usage-limit stop so the stopped turn's card reflects the newest known reset time or manual-wait state. */ readonly usageLimit?: RoomUsageLimit | null | undefined; /** When set, the stopped turn's usage-limit card carries the Cancel / Resume control on its right end. */ readonly usageLimitControls?: UsageLimitCardControls | undefined; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; /** Row 1256: true inside AgentPane where TranscriptWaitRow owns the active wait at the end of the transcript. */ readonly suppressLiveWait?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly catalog?: ProviderCatalog | null | undefined; readonly mentions?: readonly Mentioned[]; readonly onMention?: (id: string) => void }) {
+export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript, roomNotices, session, catalog, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, usageLimit, usageLimitControls, agentWorking = false, readOnly = false, progressive = false, initialParts = FIRST_PARTS, suppressLiveWait = false }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** The agent's active usage-limit stop so the stopped turn's card reflects the newest known reset time or manual-wait state. */ readonly usageLimit?: RoomUsageLimit | null | undefined; /** When set, the stopped turn's usage-limit card carries the Cancel / Resume control on its right end. */ readonly usageLimitControls?: UsageLimitCardControls | undefined; /** True while the agent is actively working on a turn (including a usage-limit retry before its outline turn arrives). */ readonly agentWorking?: boolean; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; /** Row 1256: true inside AgentPane where TranscriptWaitRow owns the active wait at the end of the transcript. */ readonly suppressLiveWait?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly catalog?: ProviderCatalog | null | undefined; readonly mentions?: readonly Mentioned[]; readonly onMention?: (id: string) => void }) {
   // Stable per agent, so a re-render does not read the same image again.
   const readImage = useCallback((path: string) => session.readImage(agentId, path), [session, agentId])
   const readVisual = useCallback((path: string) => session.readVisual(agentId, path), [session, agentId])
@@ -69,15 +69,16 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
   const mark = useRef<HTMLSpanElement | null>(null)
   renderedAt.current = performance.now()
   // The turns drawn now, newest first; a turn the budget covers whole gets no limit, so its props are those of a whole transcript and a
-  // later chunk does not draw it again (RoomTurn is memoized).
+  // later chunk does not draw it again (RoomTurn is memoized). On frame 1 before RoomTurn reports measured part counts, estimate from the
+  // turn outline so short multi-turn conversations paint whole on frame 1 without a 2-frame vertical shift.
   const limits = new Map<string, number | undefined>()
   if (!whole) {
     let left = budget
     for (const turn of [...transcript.turns].reverse()) {
       if (left <= 0) break
-      const parts = counts.current.get(turn.turn_id)
-      limits.set(turn.turn_id, parts !== undefined && left >= parts ? undefined : left)
-      if (parts === undefined) break
+      const measured = counts.current.get(turn.turn_id)
+      const parts = measured ?? Math.max(1, (turn.user_prompt ? 1 : 0) + turnRows(turn).length + (turn.blobs?.length ?? 0))
+      limits.set(turn.turn_id, left >= parts ? undefined : left)
       left -= parts
     }
   }
@@ -124,8 +125,8 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
   // and hide transient error cards/notices when Chariox itself retried/resumed without a new person message
   // and a later auto-continuation turn produced a real answer. Stored history is never mutated.
   const { supersededOutcomes, recoveredErrorTurns } = useMemo(
-    () => supersededTurnOutcomes(transcript.turns),
-    [transcript.turns],
+    () => supersededTurnOutcomes(transcript.turns, agentWorking),
+    [transcript.turns, agentWorking],
   )
   const activeUsageTurnId = useMemo(() => {
     if (!usageLimit) return undefined
@@ -153,7 +154,7 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
       const isUsageTurn = turn.turn_id === activeUsageTurnId
       return <RoomTurn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} hideOutcome={supersededOutcomes.has(turn.turn_id)} hideErrorNotices={recoveredErrorTurns.has(turn.turn_id)} usageLimit={isUsageTurn ? usageLimit : undefined} usageLimitControls={isUsageTurn ? ownUsageControls : undefined} turn={turn} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} suppressLiveWait={suppressLiveWait} />
     })}
-    {usageLimit && !activeUsageTurnId && !usageLimitSuperseded ? <TurnFailure outcome={{ kind: "usage_limit", retryable: true, reason: "" }} kernelId={session.kernelId} agentId={agentId} session={session} usageLimit={usageLimit} usageLimitControls={ownUsageControls} /> : null}
+    {!agentWorking && usageLimit && !activeUsageTurnId && !usageLimitSuperseded ? <TurnFailure outcome={{ kind: "usage_limit", retryable: true, reason: "" }} kernelId={session.kernelId} agentId={agentId} session={session} usageLimit={usageLimit} usageLimitControls={ownUsageControls} /> : null}
   </PaneOpenRowsContext.Provider></PaneMentionContext.Provider>
 })
 
@@ -232,8 +233,9 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   // Every Room update renders every turn; a turn whose rows and loaded blobs are unchanged keeps its projection.
   const { absorbed, entries, content } = useUnchanged([turn, agentId, catalog, ...(turn.blobs ?? []).map(blob => transcript.blobs[blob.blob_id])], () => turnContent(turn, transcript, agentId, catalog))
   const prompt = entries.find(entry => entry.role === "user")
-  const usageResumePrompt = prompt !== undefined && isUsageResumePrompt(turn, prompt.sourceText ?? prompt.text)
-  const hideSystemPrompt = prompt !== undefined && !usageResumePrompt && isHiddenKernelWakePrompt(turn, prompt.sourceText ?? prompt.text)
+  const usageResumePrompt = isUsageResumePrompt(turn, prompt?.sourceText ?? prompt?.text ?? "")
+  const wakePrompt = prompt !== undefined && !usageResumePrompt ? visibleKernelWakePrompt(turn, prompt.sourceText ?? prompt.text) : undefined
+  const hideSystemPrompt = wakePrompt === null
   const interruptedDraftReason = latest && !readOnly && prompt && turn.system_prompt !== true && !usageResumePrompt && !hideSystemPrompt && outcome?.kind === "interrupted_by_restart" && !outcome.retryable
     ? (outcome.reason.trim() || turnOutcomeExplanation(outcome).headline)
     : null
@@ -275,18 +277,33 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   // A settled turn runs nothing: a call it left running was stopped with it, except one the agent left running in the background
   // and a job, whose row the kernel ends when the job ends.
   const ended = (source: ActivitySource | null) => source && turn.lifecycle !== "open" && source.member.status === "running" && source.background === undefined && source.job === undefined ? { ...source, member: { ...source.member, status: "stopped" as const } } : source
+  const isSuppressedWait = (item: FlowItem) => {
+    if (item.kind === "entry") {
+      if (item.entry.role !== "tool" || !(item.entry.sourceText ?? item.entry.text).includes("chariox.wait")) return false
+    } else if (item.kind === "blob") {
+      if (item.blob.kind !== "provider_tool" || (transcript.blobs[item.blob.blob_id] === undefined && !(item.blob.preview ?? "").includes("chariox.wait"))) return false
+    } else {
+      return false
+    }
+    const source = ended(activitySource(item, transcript, agentId, turn.turn_id))
+    return source?.background?.wait === true && source.member.status === "running"
+  }
+  const indexedFlow = flow.map((item, index) => ({ item, index }))
+  const visibleFlow = suppressLiveWait ? indexedFlow.filter(({ item }) => !isSuppressedWait(item)) : indexedFlow
   // Paint the newest output first. Add older rows across frames while retaining their keys from the complete turn.
   const rowsPerFrame = 32
   const [visibleRows, showVisibleRows] = useState(4)
-  const largeReadOnlyTurn = readOnly && flow.length > rowsPerFrame
+  const largeReadOnlyTurn = readOnly && visibleFlow.length > rowsPerFrame
   useEffect(() => {
     const view = article.current?.ownerDocument.defaultView
-    if (!largeReadOnlyTurn || !view || visibleRows >= flow.length) return
+    if (!largeReadOnlyTurn || !view || visibleRows >= visibleFlow.length) return
     const frame = view.requestAnimationFrame(() => startTransition(() => showVisibleRows(visibleRows + rowsPerFrame)))
     return () => view.cancelAnimationFrame(frame)
-  }, [largeReadOnlyTurn, visibleRows, flow.length])
-  const firstVisible = largeReadOnlyTurn ? Math.max(0, flow.length - visibleRows) : 0
-  const parts = partitionActivity(flow.slice(firstVisible).map((item, index) => ({ item, index: firstVisible + index, source: ended(activitySource(item, transcript, agentId, turn.turn_id)) })), ({ source }) => source !== null)
+  }, [largeReadOnlyTurn, visibleRows, visibleFlow.length])
+  const firstVisible = largeReadOnlyTurn ? Math.max(0, visibleFlow.length - visibleRows) : 0
+  const flowItems = visibleFlow.slice(firstVisible)
+    .map(({ item, index }) => ({ item, index, source: ended(activitySource(item, transcript, agentId, turn.turn_id)) }))
+  const parts = partitionActivity(flowItems, ({ source }) => source !== null)
   const partIndex = (part: (typeof parts)[number]) => part.kind === "single" ? part.item.index : part.items[0]!.index
   // What the running turn does now: its running call, its reply being written, or the work between them.
   const running = turn.lifecycle === "open" ? parts.flatMap(part => part.kind === "run" ? part.items.map(({ source }) => source!) : []).filter(source => source.member.status === "running") : []
@@ -295,7 +312,6 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   const lastPart = parts.at(-1)
   // A call that was stopped is not going on: a resumed turn that has made no new call yet shows its clock below it.
   const lastCallStopped = lastPart?.kind === "run" && lastPart.items.at(-1)!.source!.member.status === "stopped"
-  onParts?.(turn.turn_id, parts.length + 1)
   // The first unit drawn (0 is the prompt, i is parts[i - 1]). While the transcript draws progressively it never moves down: output that
   // arrives mid-draw adds parts below without taking any drawn part away (review c#754).
   const shownFrom = useRef<number | null>(null)
@@ -323,11 +339,23 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
     }
   }
   const promptUnconfirmed = prompt?.promptRole === "steering" && followedByUnconfirmedSteer(flow, -1, transcript, agentId, turn.turn_id)
-  return <article ref={article} className={`terminal-os-turn ap-turn${latest ? " latest" : ""}${turn.lifecycle === "open" ? " live" : ""}`} data-turn-id={turn.turn_id} data-turn-outcome={outcome?.kind} aria-busy={turn.lifecycle === "open"} onKeyDown={event => { if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); event.stopPropagation(); navigate(event.key === "ArrowUp" ? -1 : 1) } }}>
-    {head && prompt && !usageResumePrompt && !hideSystemPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} unconfirmed={promptUnconfirmed} entry={{ ...prompt, attachments: prompt.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
+  const hiddenHead = usageResumePrompt || hideSystemPrompt
+  const turnHasPrompt = prompt !== undefined && !hiddenHead
+  const turnHasPromptImages = Boolean(!hiddenHead && prompt?.attachments?.some(attachment => attachment.kind === "image"))
+  const showsPrompt = head && turnHasPrompt
+  const showsPromptImages = head && turnHasPromptImages
+  const showsTurnInfo = head && !hiddenHead
+  const showsClock = turn.lifecycle === "open" && !compacting && !hideClock && (status !== undefined || !lastPart || lastCallStopped || lastPart.kind === "single" && lastPart.item.source === null)
+  const showsFailure = Boolean(outcome && failed && !hideOutcome)
+  const showsContinue = Boolean(showsFailure && outcome!.retryable && !(outcome!.kind === "usage_limit" && usageLimit) && onContinue)
+  const turnEmpty = !turnHasPrompt && !turnHasPromptImages && parts.length === 0 && !showsClock && !showsFailure && !showsContinue
+  onParts?.(turn.turn_id, turnEmpty ? 0 : parts.length + 1)
+  if (turnEmpty || (!showsPrompt && !showsPromptImages && !showsTurnInfo && drawnParts.length === 0 && !showsClock && !showsFailure && !showsContinue)) return null
+  return <article ref={article} className={`terminal-os-turn ap-turn${latest ? " latest" : ""}${turn.lifecycle === "open" ? " live" : ""}`} data-turn-id={turn.turn_id} data-turn-outcome={outcome?.kind} data-usage-continuation={usageResumePrompt ? "true" : undefined} aria-busy={turn.lifecycle === "open"} onKeyDown={event => { if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); event.stopPropagation(); navigate(event.key === "ArrowUp" ? -1 : 1) } }}>
+    {showsPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} unconfirmed={promptUnconfirmed} entry={{ ...prompt!, ...(wakePrompt !== undefined ? { text: wakePrompt, sourceText: wakePrompt } : {}), attachments: prompt!.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
     {/* The person's pictures sit under their own prompt, each in its final box from the first frame: loading, then the picture. */}
-    {head && !usageResumePrompt && !hideSystemPrompt && prompt?.attachments?.some(attachment => attachment.kind === "image") ? <div className="ap-prompt-images">{prompt.attachments.filter(attachment => attachment.kind === "image").map(attachment => <PaneImage key={attachment.id} src={attachment.previewUrl ?? undefined} caption={attachment.filename} showCaption={false} />)}</div> : null}
-    {head && !usageResumePrompt && !hideSystemPrompt ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering" && !promptUnconfirmed} unconfirmedSteer={promptUnconfirmed} hideFailure={hideOutcome} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
+    {showsPromptImages ? <div className="ap-prompt-images">{prompt!.attachments!.filter(attachment => attachment.kind === "image").map(attachment => <PaneImage key={attachment.id} src={attachment.previewUrl ?? undefined} caption={attachment.filename} showCaption={false} />)}</div> : null}
+    {showsTurnInfo ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering" && !promptUnconfirmed} unconfirmedSteer={promptUnconfirmed} hideFailure={hideOutcome} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
     <PaneStreamingContext.Provider value={turn.lifecycle === "open"}>{drawnParts.map(part => {
       const first = partIndex(part)
       const final = part.kind === "single" && part.item.item.kind === "entry" && part.item.item.entry.key === finalKey
@@ -388,7 +416,7 @@ function sameFailureSentence(detail: string, fragment: string, fromStoppedPrefix
 }
 
 /** Failed turns whose failure card is hidden because a later turn moved on or recovered the same request. */
-export function supersededTurnOutcomes(turns: readonly SessionHistoryOutlineTurn[]): {
+export function supersededTurnOutcomes(turns: readonly SessionHistoryOutlineTurn[], agentWorking = false): {
   readonly supersededOutcomes: ReadonlySet<string>
   readonly recoveredErrorTurns: ReadonlySet<string>
 } {
@@ -399,13 +427,9 @@ export function supersededTurnOutcomes(turns: readonly SessionHistoryOutlineTurn
     const outcome = current.outcome
     if (!outcome || !turnOutcomeFailed(outcome) || current.lifecycle === "open") continue
     if (outcome.kind === "usage_limit") {
-      for (let j = i + 1; j < turns.length; j++) {
-        const later = turns[j]!
-        if (later.outcome?.kind === "usage_limit" || turnHasRealAnswer(later) || later.lifecycle !== "open") {
-          outcomes.add(current.turn_id)
-          errors.add(current.turn_id)
-          break
-        }
+      if (agentWorking || i + 1 < turns.length) {
+        outcomes.add(current.turn_id)
+        errors.add(current.turn_id)
       }
       continue
     }
@@ -457,7 +481,7 @@ const UsageLimitCardActions = memo(function UsageLimitCardActions({ controls, se
       <PaneButton className={primary ? "primary" : undefined} data-usage-limit-action={action.action} data-usage-limit-account={action.action === "continue_on" ? action.account_profile : undefined} disabled={decision.busy} onClick={() => { void decision.run(action) }}>{label}</PaneButton>
     </ActionControl>
   )
-  return <div className="ap-usage-actions">
+  return <div className="ap-usage-actions" data-usage-choices={limit.decision.state !== "armed" && alternatives.length > 0 ? "multi" : undefined}>
     {limit.decision.state === "armed"
       ? button({ action: "cancel" }, "Cancel")
       : <>
@@ -572,7 +596,7 @@ const ToolRun = memo(function ToolRun({ id, calls, working, agentId, session, tr
   // Row 2725: exclude suppressed running chariox.wait calls before grouping or deriving running status,
   // so a suppressed wait never leaves a phantom shimmering "Waiting" CallRun group in the transcript.
   const visibleCalls = suppressLiveWait
-    ? calls.filter(({ source }, index) => !(source.background?.wait && callStatus(source, working && index === calls.length - 1) === "running"))
+    ? calls.filter(({ source }) => !(source.background?.wait && source.member.status === "running"))
     : calls
   if (visibleCalls.length === 0) return null
   const members = visibleCalls.map(({ source }) => source.member)
@@ -649,14 +673,15 @@ const ToolCall = memo(function ToolCall({ id, item, source, time, working, agent
   // A thought still being written reads "Thinking …", and "Thought …" once the model has moved on.
   const finished = source.background?.finishedAt !== undefined && !source.background.wait
   const title = source.thought !== undefined ? `${status === "running" ? "Thinking" : "Thought"}${source.title ? ` ${source.title}` : ""}` : finished ? `Background command completed ${source.title}` : source.title
+  if (source.background?.wait) {
+    if (source.member.status !== "running") return <ActivityRow title={title} hint={source.hint} status={source.member.status} />
+    if (suppressLiveWait) return null
+    return <StoppableWait title={title} hint={source.hint} status="running" background={source.background} session={session} />
+  }
   // A loaded thought with nothing under its heading is that title alone: no chevron, nothing that opens to the same words.
   if (source.thought !== undefined && source.thoughtBody === "" && (!blob || loaded)) return <ActivityRow title={title} hint={source.hint} status={status} />
   // A loaded call that holds nothing to show is its title alone: no chevron that opens to nothing.
   if (source.thought === undefined && source.toolText !== undefined && (!blob || loaded) && !toolHasContent(source.toolText)) return <ActivityRow title={title} hint={source.hint} status={status} time={time} />
-  if (source.background?.wait) {
-    if (suppressLiveWait && status === "running") return null
-    return <StoppableWait title={title} hint={source.hint} status={status} background={source.background} session={session} />
-  }
   return <CallRow id={id} title={title} note={source.background && !finished ? "View live output" : undefined} hint={source.hint} status={status} time={time} onOpen={load}>
     {blob && !loaded ? <BlobPending blob={blob} transcript={transcript} agentId={agentId} session={session} /> : source.thought !== undefined ? <PaneMarkdown text={source.thoughtBody ?? source.thought} /> : <ToolBody text={source.toolText ?? ""} />}
   </CallRow>
@@ -712,7 +737,7 @@ const BlobPending = memo(function BlobPending({ blob, transcript, agentId, sessi
     const timer = setTimeout(() => { void session.loadBlob(agentId, blob.blob_id); setAttempt(count => count + 1) }, Math.min(2000 * 2 ** attempt, 30000))
     return () => clearTimeout(timer)
   }, [session, agentId, blob.blob_id, failed, attempt])
-  return <p role="status">Loading output…</p>
+  return <p role="status" data-deferred-loading="true">Loading output…</p>
 })
 
 /** Read-only stripes fetch the contents of stored rows as they approach the person’s viewport. */
@@ -815,26 +840,36 @@ function followedByUnconfirmedSteer(items: readonly FlowItem[], index: number, t
 }
 
 const INLINE_KERNEL_WAKE = /^Inbox:\s+\d+\s+new\s+events?;\s+lines starting with > are quoted from (?:it|them)\./
-const KERNEL_POINTER_WAKE = /^Inbox:\s+at least \d+\s+new\s+events?\s*\(([^)]+)\)\.\s*Read\s+(?:it|them)\s+with\s+chariox\.events\.inbox\b/
-const PEER_MESSAGE_EVENT = /^Event\s+\d+\s+\(message\b/m
-const NON_MESSAGE_EVENT = /^Event\s+\d+\s+\((?!message\b)[^)]+\)/m
+const KERNEL_POINTER_WAKE = /^Inbox:\s+at least \d+\s+new\s+events?\s*\(([^)]+)\)\.\s*Read\s+(?:it|them)\s+with\s+chariox\.events\.inbox\b/m
+const INLINE_EVENT_HEADER = /^Event\s+\d+\s+\(([^)]+)\)/gm
+/** Kernel wake event kinds shown in conversation; every other kind (including unknown future kinds) stays hidden. */
+const SHOWN_KERNEL_WAKE_KINDS: ReadonlySet<string> = new Set(["message"])
+
+const inlineEventLabel = (parens: string): string => parens.replace(/,\s*arrived\s+.*$/i, "").trim().toLowerCase()
+const pointerHasShownKind = (summary: string): boolean => summary.split(/,\s*(?=\d+\s)/).some(part => SHOWN_KERNEL_WAKE_KINDS.has(part.replace(/^\s*\d+\s+/, "").trim().toLowerCase()))
 
 /**
- * Internal kernel event wakes (e.g. popup/interaction resolution JSON or chariox.events.inbox pointers)
- * resume the agent after a wait; never display them as a user bubble with raw JSON or "sent at".
- * Person-sent prompts, scheduled/workflow prompts, and peer agent messages stay visible.
+ * Per-event visibility for internal kernel event wakes (display only; stored history is untouched).
+ * Returns `undefined` for non-wakes or all-visible wakes, `null` when nothing is visible, or the
+ * visible pieces alone when a wake mixes a shown kind (`message`) with hidden internal events.
  */
-function isHiddenKernelWakePrompt(turn: SessionHistoryOutlineTurn, rawText: string): boolean {
+function visibleKernelWakePrompt(turn: SessionHistoryOutlineTurn, rawText: string): string | null | undefined {
   const isEventWake = turn.prompt_id?.startsWith("agent-event-") === true
-  if (turn.system_prompt !== true && !isEventWake) return false
+  if (turn.system_prompt !== true && !isEventWake) return undefined
   const text = rawText.trim()
-  if (!text) return false
+  if (!text) return undefined
   if (INLINE_KERNEL_WAKE.test(text)) {
-    return !PEER_MESSAGE_EVENT.test(text) && (NON_MESSAGE_EVENT.test(text) || /^>\s*\{/m.test(text))
+    const trailing = text.match(KERNEL_POINTER_WAKE)
+    const bodyText = trailing?.index !== undefined ? text.slice(0, trailing.index) : text
+    const headers = [...bodyText.matchAll(INLINE_EVENT_HEADER)]
+    const kept = headers.flatMap((header, index) => SHOWN_KERNEL_WAKE_KINDS.has(inlineEventLabel(header[1] ?? "")) ? [bodyText.slice(header.index!, index + 1 < headers.length ? headers[index + 1]!.index! : bodyText.length).trim()] : [])
+    const tail = trailing?.index !== undefined && pointerHasShownKind(trailing[1] ?? "") ? text.slice(trailing.index).trim() : ""
+    if (kept.length === 0 && !tail) return null
+    return kept.length === headers.length && (!trailing || Boolean(tail)) ? undefined : [...kept, ...(tail ? [tail] : [])].join("\n\n")
   }
   const pointer = text.match(KERNEL_POINTER_WAKE)
-  if (pointer) return !/\bmessages?\b/i.test(pointer[1] ?? "")
-  return isEventWake && text.startsWith("{") && text.endsWith("}")
+  if (pointer && pointer.index === 0) return pointerHasShownKind(pointer[1] ?? "") ? undefined : null
+  return isEventWake && text.startsWith("{") && text.endsWith("}") ? null : undefined
 }
 
 /** A person's prompt, the same bubble wherever it sits: a turn's first prompt, or one confirmed steered into the running turn (which adds the "Steered" tag). */

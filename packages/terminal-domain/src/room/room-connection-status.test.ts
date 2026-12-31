@@ -3,6 +3,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { clearKernelTargetAway, isKernelTargetAway, markKernelTargetAway } from "@chariox/kernel-transport/kernel-target-away"
+import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { startNavigator } from "../navigator/navigator.js"
 import { entry, FakeDirectory, FakeLink, kernelId, virtualClock } from "../navigator/test-support.js"
 import { startRoomSession } from "./room-session.js"
@@ -11,7 +12,7 @@ const settle = () => new Promise<void>(resolve => setImmediate(resolve))
 const connection = (room: ReturnType<typeof startRoomSession>) => room.state.get() as unknown as { readonly connectionLost?: boolean; readonly manualRetry?: boolean }
 function fixture() {
   const first = new FakeLink(kernelId("connection-status")), second = new FakeLink(first.kernelId)
-  const state = { SessionState: { session: { id: "room", agents: [], active_interactions: [] }, agent_activity: {} } }
+  const state = recordedSessionStateReply({ session: { id: "room", agents: [], active_interactions: [] }, agent_activity: {} })
   for (const link of [first, second]) {
     link.statusValue = { state: "ready", protocol: 1017 }
     link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "room" }, state, history: { SessionHistoryOutline: { agents: [] } } } } : "GetSessionState" in request ? state : "ListKernelAccessGrants" in request ? link.accessReply : { SessionHistoryOutline: { agents: [] } }
@@ -57,7 +58,7 @@ function navigatorRoomFixture(options: { readonly presenceAfterDrop?: "online" |
   const directory = new FakeDirectory()
   const initialSeen = clock.now()
   directory.entries = [entry(id, { displayName: "Drill", presence: "online", lastSeenAt: initialSeen })]
-  const state = { SessionState: { session: { id: "room", agents: [], active_interactions: [] }, agent_activity: {} } }
+  const state = recordedSessionStateReply({ session: { id: "room", agents: [], active_interactions: [] }, agent_activity: {} })
   const roomList = { RoomListSnapshot: { schema_version: 14, inventory_version: "1", structural_version: "1", activity_revision: "1", projects: [], sessions: [{ id: "room", alias: "Room", status: "Active", agents: [] }] } }
   let reachable = true
   const links: FakeLink[] = []

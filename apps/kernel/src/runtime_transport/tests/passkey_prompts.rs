@@ -126,6 +126,7 @@ impl Terminal {
                     interaction_id: kernel.interaction_id.clone(),
                     choice_id: choice.into(),
                     custom_reply: None,
+                    username: None,
                     passkey: passkey.map(crate::local::ApprovalPasskey::new),
                     passkey_remember_minutes: None,
                     files: None,

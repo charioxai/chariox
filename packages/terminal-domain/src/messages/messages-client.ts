@@ -3,6 +3,8 @@
 // The Messages window's side of cellular SMS (row 1039), loaded with the window: typed thread and message requests with strict reply
 // reading, thread and message actions, and incoming-SMS rules. What the shell reads from its first frame (the types and the `messages` feed's status) is in `kernel-messages.ts`.
 // No SMS text, phone number, or contact name is ever written to browser storage.
+import { mergeValue } from "../data/merge.js"
+import { defineResource, noParams } from "../data/resource.js"
 import { flag, given, isRecord, listOf, nullable, oneOf, whole, words, type Read } from "../data/sanitize.js"
 import { deviceLockRefusal } from "../device/kernel-lock.js"
 import { plainFailureText } from "../failure/plain-kernel-failure.js"
@@ -63,6 +65,49 @@ export const smsThreadOf: Read<SmsThreadSummary> = value => {
     ...given("text_locked", callTextLockOf(value.text_locked)),
   }
 }
+
+export const smsThreadDetailOf: Read<MessagesThreadDetail> = value => {
+  if (!isRecord(value)) return undefined
+  const thread = smsThreadOf(value.thread)
+  const messages = listOf(value.messages, smsMessageOf)
+  if (!thread || !messages) return undefined
+  return { thread, messages }
+}
+
+/** In-memory Messages thread list per kernel so reopening Messages draws immediately without a loading flash. */
+export const messagesThreadsResource = defineResource<readonly SmsThreadSummary[], undefined>({
+  name: "messages.threads",
+  scope: "kernel",
+  params: noParams,
+  // Never persist SMS previews, phone numbers or contact names to browser storage.
+  cache: "memory",
+  maxBytes: 256 * 1024,
+  schema: 1,
+  revision: "kernel-request",
+  feed: null,
+  owners: ["messages"],
+  sanitize: value => listOf(value, smsThreadOf),
+  merge: mergeValue,
+})
+
+const messagesThreadParams = { encode: (params: { readonly threadId: string }) => JSON.stringify([params.threadId]) }
+
+/** In-memory Messages thread detail per (kernel, threadId) so switching back to a visited conversation draws immediately. */
+export const messagesThreadDetailResource = defineResource<MessagesThreadDetail, { readonly threadId: string }>({
+  name: "messages.thread",
+  scope: "kernel",
+  params: messagesThreadParams,
+  // Never persist SMS bodies, phone numbers or contact names to browser storage.
+  cache: "memory",
+  maxBytes: 512 * 1024,
+  limit: 24,
+  schema: 1,
+  revision: "kernel-request",
+  feed: null,
+  owners: ["messages"],
+  sanitize: smsThreadDetailOf,
+  merge: mergeValue,
+})
 
 function messagesResult(response: unknown): Record<string, unknown> {
   if (!isRecord(response) || !isRecord(response.Messages) || !isRecord(response.Messages.result)) {

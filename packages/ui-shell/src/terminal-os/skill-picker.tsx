@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The `$` picker of the Prompt bar: typing `$` at a word's start lists the skills the focused agent can use, and choosing one binds that exact skill to the
 // `$name` in the text (a chip), so the kernel resolves the chosen skill and not a same-named one. Chips live with the draft in memory; a reload keeps the text only.
-import { memo, useMemo, useRef, useState } from "react"
-import { providerLabel, reconcileSkillChips, shiftSkillChips, skillFocusOf, insertSkillChip, skillPickerRows, skillTokenAtCursor, type AgentRef, type Navigator, type SkillChip, type SkillPickerRow, type SkillSelection } from "@chariox/terminal-domain"
-
-import { useSkillsCatalog } from "./data/use-skills.js"
+import { memo, useEffect, useRef, useState } from "react"
+import { insertSkillChip, providerLabel, shiftSkillChips, skillTokenAtCursor, type AgentRef, type Navigator, type SkillCatalogView, type SkillChip, type SkillPickerRow, type SkillSelection } from "@chariox/terminal-domain"
+import { useDataStore } from "./data/data-context.js"
+import type { SkillsRuntime } from "./data/use-skills.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { SkillPickerMenu as LoadedSkillPickerMenu } from "./lazy-surfaces.js"
+
+type SkillPickerRuntimeModule = typeof import("./data/skills-catalog-watch.js")
+
+let loadedSkillRuntime: SkillPickerRuntimeModule | null = null
 
 const EMPTY_CHIPS: readonly SkillChip[] = []
 const EMPTY_ROWS: readonly SkillPickerRow[] = []
@@ -26,27 +30,63 @@ export interface SkillPickerInput {
 
 export function useSkillPicker({ navigator, agent, listed, projectId, draftId, text, cursor, write }: SkillPickerInput) {
   useProviderRegistry()
+  const store = useDataStore()
   const chipsByDraft = useRef(new Map<string, readonly SkillChip[]>())
   const [dismissed, setDismissed] = useState<{ readonly draftId: string; readonly start: number } | null>(null)
   const [index, setIndex] = useState(0)
-  const token = agent && listed ? skillTokenAtCursor(text, cursor) : null
+  const [runtimeModule, setRuntimeModule] = useState<SkillPickerRuntimeModule | null>(() => loadedSkillRuntime)
+  const [catalog, setCatalog] = useState<SkillCatalogView | null>(null)
+  const [runtime, setRuntime] = useState<SkillsRuntime>("checking")
+  const token = agent && listed && text.includes("$") ? skillTokenAtCursor(text, cursor) : null
   const open = token !== null && !(dismissed?.draftId === draftId && dismissed.start === token.start)
-  const hasAgent = agent !== null
-  const kernelId = agent?.kernelId ?? ""
-  const sessionId = agent?.sessionId ?? ""
+  const kernelId = agent?.kernelId ?? null
   const listedId = listed?.id ?? null
-  const skillsTarget = useMemo(
-    () => (hasAgent ? { kernelId: kernelId as AgentRef["kernelId"], projectId, agentId: listedId, sessionId } : null),
-    [hasAgent, kernelId, projectId, listedId, sessionId],
-  )
-  const { catalog, runtime } = useSkillsCatalog(navigator, skillsTarget, open)
-  const focus = catalog ? skillFocusOf(catalog.native, listed?.provider ?? null) : null
-  const matches = (query: string): readonly SkillPickerRow[] => open && catalog ? skillPickerRows(catalog.skills, catalog.native, catalog.revision, focus, query) : EMPTY_ROWS
+
+  useEffect(() => {
+    setCatalog(null)
+    setRuntime("checking")
+  }, [kernelId, projectId, listedId])
+
+  useEffect(() => {
+    if (!open || !kernelId) return
+    let active = true
+    let stop: (() => void) | null = null
+    const start = (mod: SkillPickerRuntimeModule) => {
+      if (!active) return
+      stop = mod.watchSkillPickerCatalog({
+        navigator,
+        store,
+        kernelId,
+        projectId,
+        agentId: listedId,
+        onCatalog: next => { if (active) setCatalog(next) },
+        onRuntime: next => { if (active) setRuntime(next) },
+      })
+    }
+    if (loadedSkillRuntime) {
+      start(loadedSkillRuntime)
+    } else {
+      void import("./data/skills-catalog-watch.js").then(mod => {
+        loadedSkillRuntime = mod
+        if (!active) return
+        setRuntimeModule(() => mod)
+        start(mod)
+      }).catch(() => {})
+    }
+    return () => {
+      active = false
+      stop?.()
+    }
+  }, [open, navigator, store, kernelId, projectId, listedId])
+
+  const focus = catalog && runtimeModule ? runtimeModule.skillFocusOf(catalog.native, listed?.provider ?? null) : null
+  const matches = (query: string): readonly SkillPickerRow[] =>
+    open && catalog && runtimeModule ? runtimeModule.skillPickerRows(catalog.skills, catalog.native, catalog.revision, focus, query) : EMPTY_ROWS
   const rows = matches(token?.query ?? "")
   const dismiss = () => { if (token) setDismissed({ draftId, start: token.start }) }
   const at = Math.min(index, Math.max(rows.length - 1, 0))
   const chips = chipsByDraft.current.get(draftId) ?? EMPTY_CHIPS
-  const reconciled = catalog && chips.length > 0 ? reconcileSkillChips(chips, text, catalog.native, focus) : chips
+  const reconciled = catalog && runtimeModule && chips.length > 0 ? runtimeModule.reconcileSkillChips(chips, text, catalog.native, focus) : chips
 
   const choose = (row: SkillPickerRow) => {
     if (!token) return
@@ -88,9 +128,9 @@ export function useSkillPicker({ navigator, agent, listed, projectId, draftId, t
     take: (id: string): readonly SkillChip[] => { const taken = chipsByDraft.current.get(id) ?? EMPTY_CHIPS; chipsByDraft.current.delete(id); return taken },
     restore: (id: string, taken: readonly SkillChip[]) => { if (taken.length) chipsByDraft.current.set(id, taken) },
     /** Returns true when the key belonged to the open picker. */
-    key: (event: { readonly key: string; readonly shiftKey: boolean; preventDefault(): void }): boolean => {
+    key: (event: { readonly key: string; readonly shiftKey: boolean; preventDefault(): void; stopPropagation?(): void }): boolean => {
       if (!open || !token) return false
-      if (event.key === "Escape") { event.preventDefault(); dismiss(); return true }
+      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation?.(); dismiss(); return true }
       if (rows.length === 0) return false
       if (event.key === "ArrowDown") { event.preventDefault(); setIndex((at + 1) % rows.length); return true }
       if (event.key === "ArrowUp") { event.preventDefault(); setIndex((at - 1 + rows.length) % rows.length); return true }

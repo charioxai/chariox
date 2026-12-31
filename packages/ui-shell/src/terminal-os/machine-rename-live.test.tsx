@@ -662,3 +662,133 @@ test("row 2346: narrow machine names keep bracketed short endings intact and tru
   )
   assert.match(badgeHtml, /class="center-origin-head"[^>]*>.*class="center-origin-label">External process \(PID 58316\)<\/span><\/span>/)
 })
+
+test("row 2346: two same-named machines on one computer keep the same ending across every surface, omit duplicate menu subtitles, and preserve phone bracket spacing", async t => {
+  animationFrames(t)
+  const { phoneWorkSheetStyles } = await import("./phone-work-sheet-styles.js")
+  const { phoneServiceStyles } = await import("./phone-service-styles.js")
+  assert.match(phoneWorkSheetStyles, /\.agent-option-choice span:not\(\.machine-name-suffix\)\s*\{\s*white-space:\s*normal/)
+  assert.match(phoneServiceStyles, /\.nav-row span:not\(\.machine-name-suffix\)/)
+
+  const entries: KernelEntry[] = [
+    { kernelId: "kernel-55667788" as KernelId, displayName: "round-m3", machineId: "m-workbox", machineName: "round-m3", issuer: "cloud", presence: "online" },
+    { kernelId: "kernel-11223344" as KernelId, displayName: "round-m3", machineId: "m-workbox", machineName: "round-m3", issuer: "cloud", presence: "online" },
+    { kernelId: "kernel-aaaa1111" as KernelId, displayName: "workbox", machineId: "m-workbox", machineName: "workbox", issuer: "cloud", presence: "online" },
+    { kernelId: "kernel-bbbb2222" as KernelId, displayName: "workbox-2", machineId: "m-workbox", machineName: "workbox-2", issuer: "cloud", presence: "online" },
+  ]
+  const directory: KernelDirectory = {
+    list: async () => entries,
+    onChanged: () => () => {},
+  }
+  const links = new Map<string, FakeLink>()
+  const data = createDataStore({ principal: "owner", persistence: null })
+  const navigator = startNavigator({
+    directory,
+    data,
+    openKernelLink(id) {
+      const link = new FakeLink(id)
+      links.set(id, link)
+      return link
+    },
+  })
+  const hostEl = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(hostEl)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    hostEl.remove()
+    await navigator.close()
+  })
+
+  await settle()
+  links.get("kernel-55667788")!.setStatus({ state: "ready", protocol: 1100, machineName: "round-m3" } as KernelLinkStatus)
+  links.get("kernel-11223344")!.setStatus({ state: "ready", protocol: 1100, machineName: "round-m3" } as KernelLinkStatus)
+  links.get("kernel-aaaa1111")!.setStatus({ state: "ready", protocol: 1100, machineName: "workbox" } as KernelLinkStatus)
+  links.get("kernel-bbbb2222")!.setStatus({ state: "ready", protocol: 1100, machineName: "workbox" } as KernelLinkStatus)
+  await settle()
+
+  const SameComputerHarness = () => {
+    const kernels = useStore(navigator.kernels)
+    const rooms = useStore(navigator.rooms)
+    const agents = useStore(navigator.agents)
+    const outline = useMemo(() => navigatorOutline(kernels, rooms, agents), [kernels, rooms, agents])
+    const tree = useMemo(() => machineTree(outline, kernels, {}, new Map(), {}, new TreeOrder()), [outline, kernels])
+    return (
+      <>
+        <SelectedMachineContext.Provider value={{ kernel: outline[0] ?? null, select: () => {} }}>
+          <div data-surface="top-bar">
+            <MachineChip navigator={navigator} kernels={outline} />
+          </div>
+        </SelectedMachineContext.Provider>
+        <DisambiguatedMachinesHarness navigator={navigator} prompts />
+        <div data-surface="machines-window">
+          {tree.map(machine => (
+            <div key={machine.id} data-computer-label={machine.label}>
+              {machine.children.map(child => (
+                <div key={child.id} data-instance-label={child.label} data-instance-detail={child.detail ?? ""} />
+              ))}
+            </div>
+          ))}
+        </div>
+      </>
+    )
+  }
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <SameComputerHarness />
+      </DataProvider>,
+    )
+  })
+  await settle()
+
+  // Top bar
+  const topBar = hostEl.querySelector('[data-surface="top-bar"]')!.textContent ?? ""
+  assert.ok(topBar.includes("round-m3 (3344)"), `top bar expected round-m3 (3344), got "${topBar}"`)
+
+  // Machine menu: every row is already distinct by its name, so no redundant second-line short ID is shown.
+  const menuRows = [...hostEl.querySelectorAll('[data-surface="machine-menu"] [data-settings-kernel]')].map(row => ({
+    id: row.getAttribute("data-settings-kernel"),
+    name: row.querySelector("[data-owner-view-row]")?.textContent ?? "",
+    detail: row.querySelector(".kernel-choice-name small")?.textContent ?? "",
+  }))
+  assert.deepEqual(menuRows, [
+    { id: "kernel-11223344", name: "round-m3 (3344)", detail: "" },
+    { id: "kernel-55667788", name: "round-m3 (7788)", detail: "" },
+    { id: "kernel-aaaa1111", name: "workbox", detail: "" },
+    { id: "kernel-bbbb2222", name: "workbox-2", detail: "" },
+  ])
+  const assistantsText = hostEl.querySelector('[data-surface="assistants"]')!.textContent ?? ""
+  const filterButton = hostEl.querySelector<HTMLButtonElement>('[data-surface="assistants"] [data-assistants-window-machine-filter]')
+  assert.ok(filterButton, "Assistants machine filter button must be rendered")
+  await act(async () => { filterButton.click() })
+  await settle()
+  const filterMenuText = document.body.querySelector('[role="menu"][aria-label="Assistant machine"]')?.textContent ?? ""
+  assert.ok(filterMenuText.includes("round-m3 (3344)"), `assistants filter expected round-m3 (3344), got "${filterMenuText}"`)
+  assert.ok(filterMenuText.includes("round-m3 (7788)"), `assistants filter expected round-m3 (7788), got "${filterMenuText}"`)
+  for (const [id, expected] of [
+    ["kernel-55667788", "round-m3 (7788)"],
+    ["kernel-11223344", "round-m3 (3344)"],
+    ["kernel-aaaa1111", "workbox"],
+    ["kernel-bbbb2222", "workbox-2"],
+  ] as const) {
+    assert.equal(hostEl.querySelector(`[data-surface="agents-list"] [data-agent-machine="${id}"]`)?.textContent, expected)
+    assert.ok(assistantsText.includes(expected), `assistants expected ${expected}, got "${assistantsText}"`)
+    assert.ok((hostEl.querySelector(`[data-prompt-for="${id}"]`)?.textContent ?? "").includes(expected), `prompt bar expected ${expected}`)
+    assert.ok((hostEl.querySelector(`[data-notice-machine="${id}"]`)?.textContent ?? "").includes(expected), `notices expected ${expected}`)
+  }
+
+  // Machines window: computer row keeps "round-m3" unchanged, while each instance carries the same machine name as every other surface plus its short kernel ID.
+  const computer = hostEl.querySelector('[data-surface="machines-window"] [data-computer-label]')
+  assert.equal(computer?.getAttribute("data-computer-label"), "round-m3")
+  const instances = [...hostEl.querySelectorAll('[data-surface="machines-window"] [data-instance-label]')].map(el => ({
+    label: el.getAttribute("data-instance-label"),
+    detail: el.getAttribute("data-instance-detail"),
+  }))
+  assert.deepEqual(instances, [
+    { label: "round-m3 (3344)", detail: "11223344" },
+    { label: "round-m3 (7788)", detail: "55667788" },
+    { label: "workbox", detail: "aaaa1111" },
+    { label: "workbox-2", detail: "bbbb2222" },
+  ])
+})

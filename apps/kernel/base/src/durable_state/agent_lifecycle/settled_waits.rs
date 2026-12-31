@@ -199,6 +199,12 @@ pub fn close(
             },
         )?;
     }
+    for obligation in &mut task.obligations {
+        if obligation.requires_resolution() && !obligation.outlives_turn() {
+            obligation.status = "cancelled".into();
+            obligation.dispatch_state = "cancelled".into();
+        }
+    }
     task.state = ExecutionState::Done;
     task.wait = None;
     task.reason = reason;
@@ -601,8 +607,6 @@ pub fn finish_expired_or_watch_gone(
     } else {
         return Ok(false);
     };
-    let mut wait_sources = Vec::new();
-    let mut wait_obligations = Vec::new();
     for reg in regs.iter_mut() {
         if !wait.registration_ids.contains(&reg.id) {
             continue;
@@ -615,29 +619,154 @@ pub fn finish_expired_or_watch_gone(
             )
             .map_err(sql)?;
         }
-        if let Some(oid) = &reg.obligation_id {
-            wait_obligations.push(oid.clone());
-        }
-        wait_sources.push(reg.source_id.clone());
     }
     for o in &mut task.obligations {
         if !o.requires_resolution() {
             continue;
         }
-        let in_wait = wait_obligations.iter().any(|id| id == &o.id)
-            || wait
-                .registration_ids
-                .iter()
-                .any(|id| id == &format!("completion-{}", o.id))
-            || o.completion_source()
-                .is_some_and(|s| wait_sources.iter().any(|x| x == s));
         let stale_source = o.status != "open"
             || (o.reports_after_turn() && !super::wakes::wake_is_live(tx, &o.id)?);
-        if stale_source || (in_wait && !o.outlives_turn()) {
+        if stale_source {
             o.status = "cancelled".into();
             o.dispatch_state = "cancelled".into();
         }
     }
     close(tx, task, reason.into())?;
     Ok(true)
+}
+
+fn is_expired_or_adopted_wait_close_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        EXPIRED_WAIT_DEADLINE_AND_WATCH_GONE_REASON
+            | EXPIRED_WAIT_WATCH_GONE_REASON
+            | EXPIRED_WAIT_DEADLINE_REASON
+    ) || reason.starts_with("adopted by work ")
+}
+
+fn repair_done_wait_obligations(
+    id: &str,
+    room: &str,
+    agent: &str,
+    prompt: &str,
+    raw: &str,
+) -> Option<AgentTaskExecution> {
+    let mut original = decode::<AgentTaskExecution>(raw).ok()?;
+    if original.task_id != id
+        || original.room_id != room
+        || original.agent_id != agent
+        || original.prompt_id != prompt
+        || original.state != ExecutionState::Done
+        || original.wait.is_some()
+        || !is_expired_or_adopted_wait_close_reason(&original.reason)
+        || !original
+            .obligations
+            .iter()
+            .any(|o| o.requires_resolution() && !o.outlives_turn())
+    {
+        return None;
+    }
+    for obligation in &mut original.obligations {
+        if obligation.requires_resolution() && !obligation.outlives_turn() {
+            obligation.status = "cancelled".into();
+            obligation.dispatch_state = "cancelled".into();
+        }
+    }
+    let encoded = encode(&original).ok()?;
+    decode_task(id, room, agent, prompt, &encoded).ok()
+}
+
+/// Row 2986: on kernel start, recover any task row that an earlier release closed as an expired
+/// or adopted wait while leaving a non-outliving obligation (such as `reply-*`) open, causing
+/// `decode_task` to quarantine the row and leave its agent Blocked. Genuinely corrupt rows are
+/// left quarantined untouched.
+pub fn repair_quarantined_expired_waits(db: &mut Connection) -> Result<(), DaemonError> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    let quarantined: Vec<(String, String, String, String, String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT q.id, t.room_id, t.agent_id, t.prompt_id, q.payload, t.payload
+                 FROM agent_lifecycle_quarantine q
+                 JOIN agent_tasks t ON t.task_id = q.id
+                 WHERE q.kind = 'task'",
+            )
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .map_err(sql)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql)?;
+        rows
+    };
+    for (id, room, agent, prompt, quarantined_payload, current_payload) in quarantined {
+        let Ok(current) = decode::<AgentTaskExecution>(&current_payload) else {
+            continue;
+        };
+        if current.state != ExecutionState::Blocked
+            || !current.reason.contains("agent_lifecycle_quarantine")
+        {
+            continue;
+        }
+        let Some(mut repaired) =
+            repair_done_wait_obligations(&id, &room, &agent, &prompt, &quarantined_payload)
+        else {
+            continue;
+        };
+        repaired.revision = repaired.revision.max(current.revision) + 1;
+        write_task(&tx, &repaired, Some(&current))?;
+        tx.execute(
+            "DELETE FROM agent_lifecycle_quarantine WHERE kind='task' AND id=?1",
+            [&id],
+        )
+        .map_err(sql)?;
+    }
+
+    let unswept: Vec<(String, String, String, String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT task_id, room_id, agent_id, prompt_id, payload
+                 FROM agent_tasks
+                 WHERE json_valid(payload) AND json_extract(payload, '$.state') = 'done'",
+            )
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .map_err(sql)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql)?;
+        rows
+    };
+    for (id, room, agent, prompt, payload) in unswept {
+        if decode_task(&id, &room, &agent, &prompt, &payload).is_ok() {
+            continue;
+        }
+        let Some(mut repaired) =
+            repair_done_wait_obligations(&id, &room, &agent, &prompt, &payload)
+        else {
+            continue;
+        };
+        repaired.revision += 1;
+        write_task(&tx, &repaired, None)?;
+    }
+
+    tx.commit().map_err(sql)
 }

@@ -31,6 +31,39 @@ export function publicationRuntimeError(publication: WorkflowPublicationAccessSo
   return ""
 }
 
+/** One plain sentence explaining why a workflow trigger failed to start, with no file path, command, or env var. */
+export function plainPublicationRuntimeError(raw: unknown): string {
+  const text = (raw instanceof Error ? raw.message : typeof raw === "string" ? raw : "").trim()
+  if (!text) return ""
+  const lower = text.toLowerCase()
+  if (
+    lower.includes("chariox-cli")
+    || lower.includes("missing the workflow trigger server")
+    || lower.includes("chariox is incomplete")
+  ) {
+    return "This machine's Chariox is incomplete. Update it."
+  }
+  if (lower.includes("node.js 22")) {
+    return "Node.js 22 or newer is needed on this machine."
+  }
+  if (lower.includes("address already in use") || lower.includes("eaddrinuse") || lower.includes("is already in use")) {
+    return "That port is already in use on this machine."
+  }
+  if (lower.includes("no free") && lower.includes("port")) {
+    return "No free port on this machine."
+  }
+  if (lower.includes("did not become ready") || lower.includes("did not listen") || lower.includes("did not start in time")) {
+    return "The trigger did not start in time."
+  }
+  if (
+    /[`\\]|\/(?:usr|opt|home|root|tmp|var|etc|bin|lib|share|apps|Users)\b|\b(?:CHARIOX_[A-Z0-9_]+|pnpm|node|chariox-cli)\b/.test(text)
+    || text.includes("\n")
+  ) {
+    return "The trigger could not start on this machine."
+  }
+  return text.endsWith(".") ? text : `${text}.`
+}
+
 export function publicationStatus(publication: WorkflowPublicationAccessSource): { readonly label: string; readonly tone: WorkflowPublicationStatusTone } {
   if (publication.enabled === false) return { label: "disabled", tone: "warning" }
   const status = publication.status?.trim().toLowerCase()

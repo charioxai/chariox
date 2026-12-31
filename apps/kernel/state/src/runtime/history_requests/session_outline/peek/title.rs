@@ -139,8 +139,25 @@ fn wait_title(snapshot: &Map<String, Value>) -> String {
         .and_then(Value::as_u64)
         .map(|started| format!(" {}", minutes_and_seconds(finished.saturating_sub(started))))
         .unwrap_or_default();
+    let label = snapshot
+        .get("woken_by")
+        .and_then(|woken| woken.get("label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|label| !label.is_empty());
     match woken_by(snapshot) {
         Some("deadline_reached") => format!("Timed out after{waited}"),
+        Some("cancelled") => format!("Waited{waited} · cancelled"),
+        Some("machine_removed") => format!("Waited{waited} · machine removed"),
+        Some("connection_lost") => match label {
+            Some(who) => format!("Waited{waited} · connection to {who} lost"),
+            None => format!("Waited{waited} · connection lost"),
+        },
+        Some("source_lost") => match label {
+            Some(who) => format!("Waited{waited} · {who} ended"),
+            None => format!("Waited{waited} · wait ended"),
+        },
+        Some("peer_event") => format!("Waited{waited} · woken by another agent"),
         Some(kind) => format!("Waited{waited} · woken by {}", kind.replace('_', " ")),
         None => format!("Waited{waited}"),
     }
@@ -432,6 +449,33 @@ mod tests {
         assert_eq!(tool(timed_out, false), "Timed out after 30 min 0 s");
         let woken = serde_json::json!({"tool":"chariox.wait","started_at_ms":0,"finished_at_ms":5_000,"woken_by":{"kind":"source_completed"}});
         assert_eq!(tool(woken, false), "Waited 5 s · woken by source completed");
+    }
+
+    #[test]
+    fn row_3025_wait_titles_name_machine_removed_and_connection_lost_plainly() {
+        let removed = serde_json::json!({"tool":"chariox.wait","started_at_ms":0,"finished_at_ms":201_000,"woken_by":{"kind":"machine_removed","source_id":"k/r/a"}});
+        assert_eq!(tool(removed, false), "Waited 3 min 21 s · machine removed");
+
+        let conn_agent = serde_json::json!({"tool":"chariox.wait","started_at_ms":0,"finished_at_ms":46_000,"woken_by":{"kind":"connection_lost","source_id":"agent-1","label":"helper-b"}});
+        assert_eq!(
+            tool(conn_agent, false),
+            "Waited 46 s · connection to helper-b lost"
+        );
+
+        let conn_machine = serde_json::json!({"tool":"chariox.wait","started_at_ms":0,"finished_at_ms":46_000,"woken_by":{"kind":"connection_lost","source_id":"k/r/a","label":"worker-box"}});
+        assert_eq!(
+            tool(conn_machine, false),
+            "Waited 46 s · connection to worker-box lost"
+        );
+
+        let conn_plain = serde_json::json!({"tool":"chariox.wait","started_at_ms":0,"finished_at_ms":46_000,"woken_by":{"kind":"connection_lost","source_id":"k/r/a"}});
+        assert_eq!(tool(conn_plain, false), "Waited 46 s · connection lost");
+
+        let lost = serde_json::json!({"tool":"chariox.wait","started_at_ms":0,"finished_at_ms":15_000,"woken_by":{"kind":"source_lost","source_id":"w1"}});
+        assert_eq!(tool(lost, false), "Waited 15 s · wait ended");
+
+        let peer = serde_json::json!({"tool":"chariox.wait","started_at_ms":0,"finished_at_ms":5_000,"woken_by":{"kind":"peer_event","source_id":"k/r/a"}});
+        assert_eq!(tool(peer, false), "Waited 5 s · woken by another agent");
     }
 
     #[test]

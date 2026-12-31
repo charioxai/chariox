@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { createMinimalLinuxElfFixture } from './lib/linux-elf-fixture.mjs';
-import { AGENT_TRIGGER_GATEWAY, AGENT_TRIGGER_GATEWAY_ENTRY, SLICE_CONTEXT, SLICE_PROVISIONER, assemble, exportSliceBuildContext, parseArgs, signBundle, verifyBundle } from './release-bundle.mjs';
+import { AGENT_TRIGGER_GATEWAY, AGENT_TRIGGER_GATEWAY_ENTRY, SLICE_CONTEXT, SLICE_PROVISIONER, WORKFLOW_PUBLICATION_GATEWAY_ENTRY, assemble, exportSliceBuildContext, parseArgs, signBundle, verifyBundle } from './release-bundle.mjs';
 import { assertRoomInKernelUpdate, kernelUpdateLimits } from './release-limits.mjs';
 import { writeSliceImageFixture } from './lib/slice-image-fixture.mjs';
 import { SLICE_DOCKERFILE, sliceContextRevision } from './slice-build-context.mjs';
@@ -50,6 +50,7 @@ async function bundleInputs(root, target) {
   await put(join(sliceBuildContext, 'deploy/runtime-release/provider-versions.env'), '# public version pins\n');
   const agentTriggerGateway = join(root, 'agent-trigger-gateway');
   await put(join(agentTriggerGateway, AGENT_TRIGGER_GATEWAY_ENTRY), 'export {};\n');
+  await put(join(agentTriggerGateway, WORKFLOW_PUBLICATION_GATEWAY_ENTRY), 'export {};\n');
   await put(join(agentTriggerGateway, 'agent-trigger-assets/viewer.js'), 'export {};\n');
   const releaseKey = generateKeyPairSync('ed25519').privateKey;
   const releaseKeyPath = join(root, 'bundle-release.pem');
@@ -102,6 +103,7 @@ test('a Linux bundle is assembled, signed and verified, and any change is refuse
   assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-wasm-worker'));
   assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-node-worker'));
   assert.ok(manifest.files.some(file => file.path === `${AGENT_TRIGGER_GATEWAY}/${AGENT_TRIGGER_GATEWAY_ENTRY}`));
+  assert.ok(manifest.files.some(file => file.path === `${AGENT_TRIGGER_GATEWAY}/${WORKFLOW_PUBLICATION_GATEWAY_ENTRY}`));
   assert.ok(manifest.files.some(file => file.path === `${AGENT_TRIGGER_GATEWAY}/agent-trigger-assets/viewer.js`));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavcodec.so.61'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavutil.so.59'));

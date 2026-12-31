@@ -27,7 +27,7 @@ import { browserWindowIdOf, setBrowserChromeSnapshot, useBrowserCommands, type B
 // Stable, so the view reports a failure once, not on every render.
 const logFailure = (message: string) => reportUiError("room-browser", message)
 
-type Browser = { readonly controller: KernelBrowserController; readonly scope: string }
+type Browser = { readonly controller: KernelBrowserController; readonly scope: string; client: RoomBrowserClient | null; readonly fromPark: boolean; disposed?: boolean }
 
 function browserSnapshot(controller: KernelBrowserController | null, element: Element | null, kernelId: KernelId, roomId: string | null, hasCardPage: boolean): BrowserChromeSnapshot {
   const visible = controller ? controller.tabs.filter(tab => !controller.closing.has(tab.tab_id)) : []
@@ -306,95 +306,120 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
   }, [selectedTab?.tabId, selectedTab?.interactionId])
   const parkKey = roomId ?? (ownerScope ? PERSON_BROWSER_KEY : "default")
   const scope = `${kernelId}\0${parkKey}`
-  const [browser, setBrowser] = useState<Browser | null>(() => {
+  const makeFreshBrowser = (): Browser => {
+    const entry: Browser = {
+      scope,
+      client: null,
+      fromPark: false,
+      controller: new KernelBrowserController({
+        client: () => entry.client,
+        bindingKey: () => JSON.stringify([kernelId]),
+        withoutBand: true,
+        ...(roomId ? { roomId } : {}),
+        ...(ownerScope ? { ownerScope } : {}),
+        focused,
+        coordinateHomeOpen: run => coordinateRoomBrowserHomeOpen(host, kernelId, parkKey, run),
+      }),
+    }
+    return entry
+  }
+  const [browser, setBrowser] = useState<Browser>(() => {
     const parked = peekParkedRoomBrowser<KernelBrowserController>(host, kernelId, parkKey)
-    return parked ? { controller: parked.controller, scope } : null
+    return parked ? { controller: parked.controller, scope, client: parked.client, fromPark: true } : makeFreshBrowser()
   })
-  const activeBrowser = browser?.scope === scope ? browser : null
+  const [connected, setConnected] = useState<boolean>(() => browser.client !== null)
+  const retryLinkRef = useRef<(() => void) | null>(null)
+  const activeBrowser = browser.scope === scope ? browser : null
+  const activeController = connected && activeBrowser ? activeBrowser.controller : null
   const chromeToken = useRef(Symbol("room-browser")).current
   useEffect(() => {
-    const publish = () => setBrowserChromeSnapshot(chromeToken, browserSnapshot(browser?.controller ?? null, section.current, kernelId, roomId, hasCardPage))
+    const publish = () => setBrowserChromeSnapshot(chromeToken, browserSnapshot(activeController, section.current, kernelId, roomId, hasCardPage))
     publish()
-    const stop = browser?.controller.subscribe(publish)
+    const stop = activeController?.subscribe(publish)
     return () => { stop?.(); setBrowserChromeSnapshot(chromeToken, null) }
-  }, [chromeToken, browser, kernelId, roomId, hasCardPage])
-  useBrowserCommands(section, envelope => handleBrowserCommand(browser?.controller ?? null, envelope, hasCardPage, onSwitchView))
+  }, [chromeToken, activeController, kernelId, roomId, hasCardPage])
+  useBrowserCommands(section, envelope => handleBrowserCommand(activeController, envelope, hasCardPage, onSwitchView))
   const [failures, setFailures] = useState(0)
   const onShownRef = useRef(onShown)
   onShownRef.current = onShown
   // "Show tab" from a person card or a kiosk web link (row 1374): show the listed tab or open the URL in a new foreground tab.
   useEffect(() => {
-    if (!showTab || !browser) return
+    if (!showTab || !activeController) return
     let live = true
     // A request that was handled is consumed, so a Browser mounted later never replays it over the person's own choice.
     const work = "url" in showTab
-      ? browser.controller.openUrl(showTab.url, () => live)
-      : showListedTab(browser.controller, showTab.tabId, () => live)
+      ? activeController.openUrl(showTab.url, () => live)
+      : showListedTab(activeController, showTab.tabId, () => live)
     void work.then(() => { if (live) onShownRef.current?.(showTab.nonce) })
     return () => { live = false }
-  }, [showTab, browser])
+  }, [showTab, activeController])
+  const browserRef = useRef(browser)
+  browserRef.current = browser
   useEffect(() => {
     const parked = takeParkedRoomBrowser<KernelBrowserController>(host, kernelId, parkKey)
-    let client: RoomBrowserClient | null = parked?.client ?? null
-    let controller: KernelBrowserController | null = parked?.controller ?? null
-    const bindingKey = () => JSON.stringify([kernelId])
-    let held: { close(): void; setOnChange?(onChange: (state: { readonly client: RoomBrowserClient | null; readonly failures: number }) => void): void }
+    let entry: Browser
+    let held: { close(): void; retryNow?(): void; setOnChange?(onChange: (state: { readonly client: RoomBrowserClient | null; readonly failures: number }) => void): void }
+    const disposeBrowser = (target: Browser) => { target.disposed = true; target.controller.dispose() }
     if (parked) {
+      entry = browserRef.current.scope === scope && browserRef.current.controller === parked.controller && !browserRef.current.disposed
+        ? browserRef.current
+        : { controller: parked.controller, scope, client: parked.client, fromPark: true }
+      entry.client = parked.client
+      if (browserRef.current !== entry && browserRef.current.scope === scope && !browserRef.current.fromPark && !browserRef.current.disposed) {
+        disposeBrowser(browserRef.current)
+      }
       held = parked.held
       if (held.setOnChange) {
         held.setOnChange(state => {
-          if (state.client) client = state.client
+          if (state.client) entry.client = state.client
           setFailures(state.failures)
         })
       } else {
         setFailures(0)
       }
-      setBrowser(previous => previous?.controller === controller && previous.scope === scope ? previous : { controller: controller!, scope })
+      setBrowser(entry)
+      setConnected(true)
     } else {
-      setBrowser(null)
-      // An editable address before the link is ready would lose the submitted navigation.
+      entry = browserRef.current.scope === scope && !browserRef.current.fromPark && !browserRef.current.disposed ? browserRef.current : makeFreshBrowser()
+      entry.client = null
+      setBrowser(entry)
+      setConnected(false)
       held = holdRoomBrowserLink(host, kernelId, state => {
-        client = state.client
+        entry.client = state.client
         setFailures(state.failures)
-        if (!client || controller) return
-        controller = new KernelBrowserController({
-          client: () => client,
-          bindingKey,
-          withoutBand: true,
-          ...(roomId ? { roomId } : {}),
-          ...(ownerScope ? { ownerScope } : {}),
-          focused,
-          coordinateHomeOpen: run => coordinateRoomBrowserHomeOpen(host, kernelId, parkKey, run),
-        })
-        setBrowser({ controller, scope })
+        if (!state.client) return
+        setConnected(true)
+        void entry.controller.refreshWindowAccess(true)
       })
     }
+    retryLinkRef.current = () => held.retryNow?.()
     // A reload or closed tab ends the pages' streams in the kernel too, best effort: the kernel's idle wait is the safety net.
     // A BFCache pagehide (persisted=true) keeps parking enabled on return.
-    const release = (event: PageTransitionEvent) => { if (!event.persisted) { controller?.dispose(); evictRoomBrowser(host, kernelId, parkKey) } void controller?.closePages() }
+    const release = (event: PageTransitionEvent) => { if (!event.persisted) { disposeBrowser(entry); evictRoomBrowser(host, kernelId, parkKey) } void entry.controller.closePages() }
     window.addEventListener("pagehide", release)
     return () => {
+      retryLinkRef.current = null
       window.removeEventListener("pagehide", release)
-      if (controller && client) parkRoomBrowser(host, kernelId, parkKey, { held, controller, client })
-      else held.close()
+      if (entry.client) parkRoomBrowser(host, kernelId, parkKey, { held, controller: entry.controller, client: entry.client })
+      else { disposeBrowser(entry); held.close() }
     }
   }, [host, kernelId, roomId, ownerScope])
-  useEffect(() => { browser?.controller.setFocused(effectiveFocused) }, [browser, effectiveFocused])
+  useEffect(() => { browser.controller.setFocused(effectiveFocused) }, [browser, effectiveFocused])
   // Row 1264: declared after the parking lifecycle effect so unmount parks (and retains audio ref) BEFORE this cleanup releases its mounted ref.
   useEffect(() => {
-    if (!browser || (roomId === null && !ownerScope)) return
-    return registerRoomBrowserAudio(kernelId, parkKey, browser.controller)
-  }, [browser, kernelId, parkKey, roomId, ownerScope])
+    if (!activeController || (roomId === null && !ownerScope)) return
+    return registerRoomBrowserAudio(kernelId, parkKey, activeController)
+  }, [activeController, kernelId, parkKey, roomId, ownerScope])
   // Row 1347: stream remote browser tab audio over `browser_audio` when viewing a remote machine.
   const audioAttachment = useRef<RemoteBrowserAudioAttachment | null>(null)
   const audioFocused = useRef(effectiveFocused)
   audioFocused.current = effectiveFocused
   useEffect(() => {
-    if (!browser || !navigator || suspended) return
+    if (!activeController || !navigator || suspended) return
     const attachment = attachRemoteBrowserAudio({
       watchKernelFeed: (id, feed, params, watcher) => navigator.watchKernelFeed(id, feed, params, watcher),
       kernelId,
-      controller: browser.controller,
+      controller: activeController,
       focused: audioFocused.current,
     })
     audioAttachment.current = attachment
@@ -405,7 +430,7 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
       if (audioAttachment.current === attachment) audioAttachment.current = null
       attachment.stop()
     }
-  }, [browser, navigator, kernelId, suspended])
+  }, [activeController, navigator, kernelId, suspended])
   useEffect(() => {
     audioAttachment.current?.setFocused(effectiveFocused)
   }, [effectiveFocused])
@@ -417,15 +442,15 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
     ? { ...selectedTab, generation: interaction.generation } : selectedTab, [selectedTab, interaction?.tab_id, interaction?.generation])
   // The card's consent belongs to the card's own tab, whichever tab the full view shows: a popup the card followed returns to it.
   useEffect(() => {
-    browser?.controller.setInteractionInput(interaction && interaction.generation === shownTab?.generation
+    activeController?.setInteractionInput(interaction && interaction.generation === shownTab?.generation
       ? { tabId: interaction.tab_id, generation: interaction.generation, documentId: interaction.document_id } : null)
-  }, [browser, shownTab?.generation, interaction?.tab_id, interaction?.generation, interaction?.document_id])
+  }, [activeController, shownTab?.generation, interaction?.tab_id, interaction?.generation, interaction?.document_id])
   // Only an explicit request to show the card's page selects it: the card's new binding after a reload updates its consent above
   // and leaves a Tab the person selected themselves shown. The request runs with the latest binding generation, also when the card
   // was bound again before the link was ready or the view is opened again after a reload.
   const bindingGeneration = useRef(shownTab?.generation)
   bindingGeneration.current = shownTab?.generation
-  useEffect(() => { if (browser && selectedTab) void browser.controller.show(selectedTab.tabId, bindingGeneration.current ?? selectedTab.generation) }, [browser, selectedTab])
+  useEffect(() => { if (activeController && selectedTab) void activeController.show(selectedTab.tabId, bindingGeneration.current ?? selectedTab.generation) }, [activeController, selectedTab])
   const unreachable = failures >= roomBrowserGiveUpAfter
   // The link retries in the background; an established view keeps what it last showed.
   useEffect(() => { if (unreachable) reportUiError("room-browser.link", "The browser did not answer") }, [unreachable])
@@ -437,8 +462,9 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
   // A press or choice the page never got is gone for good, so the person is told (lost typing is drawn on the page); an interruption the view gets over by itself stays in the log.
   const notifyInputLost = useCallback((message: string) => notifyFailure?.(message), [notifyFailure])
   const agentLine = useMemo(() => roomAgentLine(agents), [agents])
+  const onRetryConnection = useCallback(() => { retryLinkRef.current?.() }, [])
   return <section tabIndex={-1} data-room-browser className="room-browser" aria-label="Room browser" ref={section}>
-    {/* Until the kernel's browser link is up the window shows the loading mark, never a blank body (docs/CLIENT_DATA_PLANE.md 11.4, W9). */}
-    {activeBrowser ? <KernelBrowserModal key={scope} chooseRoom={chooseRoom} embedded open suspendSurfaces={suspended} controller={activeBrowser.controller} agentLine={agentLine} onFailure={logFailure} onActionFailure={notifyActionFailure} onInputLost={notifyInputLost} /> : <LoadingMark />}
+    {/* Mount the final Browser chrome from frame 1 (wide and phone) with a single quiet loading sign while the link connects. */}
+    {activeBrowser ? <KernelBrowserModal key={scope} kernelId={kernelId} roomId={roomId} chooseRoom={chooseRoom} embedded open connecting={!connected} onRetryConnection={onRetryConnection} suspendSurfaces={suspended} controller={activeBrowser.controller} agentLine={agentLine} onFailure={logFailure} onActionFailure={notifyActionFailure} onInputLost={notifyInputLost} /> : <LoadingMark />}
   </section>
 })

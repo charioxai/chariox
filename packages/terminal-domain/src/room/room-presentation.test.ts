@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
+import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { FakeLink, kernelId } from "../navigator/test-support.js"
 import { startRoomSession } from "./room-session.js"
 
 for (const initiallyUnread of [true, false]) for (const acknowledged of [true, false]) test(`R10 initially unread ${initiallyUnread}: presentation receipt hides no kernel state and rolls back when acknowledgement is ${acknowledged}`, async () => {
   const link = new FakeLink(kernelId("k1"))
   link.statusValue = { state: "ready", protocol: 572 }
-  const state = { SessionState: { session: { id: "r1", agents: [{ id: "a1", provider: "codex" }] }, agent_activity: { a1: { unread_idle_output: initiallyUnread } } } }
+  const state = recordedSessionStateReply({ session: { id: "r1", agents: [{ id: "a1", provider: "codex" }] }, agent_activity: { a1: { unread_idle_output: initiallyUnread } } })
   const history = { SessionHistoryOutline: { agents: [{ agent_id: "a1", turns: [{ turn_id: "t1", lifecycle: "completed", started_at_ms: 1, summary: { entry_index: 1, entry: { kind: "provider_output", text: "visible output" } } }] }] } }
   link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state, history } } : "GetSessionState" in request ? state : "GetSessionHistoryOutline" in request ? history : {}
   let release = () => {}

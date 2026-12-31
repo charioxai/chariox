@@ -622,9 +622,10 @@ async fn a_finished_task_is_told_at_its_end_and_publishes_when_its_last_wait_end
     );
 }
 
-/// Row 816 review: the owner ends a finished task's last timer while a newer turn of its agent
-/// runs, and that turn ends needing a correction that cannot start. The agent is idle then: the
-/// older task is published, though the publisher read it while the newer turn ran.
+/// Row 816 / Row 777: the owner ends a finished task's last timer while an unrelated newer turn of
+/// its agent runs (with a goal whose correction later cannot start). Under row 777 the unrelated
+/// newer turn must not hold the finished older task back, while the newer task whose own
+/// correction is still to come must not be published early.
 #[tokio::test]
 async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_still_publishes() {
     let f = child_fixture("watch-open-failed-correction").await;
@@ -655,7 +656,7 @@ async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_stil
     let wake = timer["wake_id"].as_str().unwrap().to_owned();
     assert_eq!(f.end_turn(&f.prompt_id).await.state, ExecutionState::Done);
 
-    // A newer turn with a goal runs.
+    // An unrelated newer turn with a goal runs.
     let newer_prompt = {
         let mut app = f.app.lock().await;
         crate::test_support::admit_room_test_turn(&mut app, &f.room, &f.agent);
@@ -677,7 +678,7 @@ async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_stil
             now: crate::session::unix_epoch_ms(),
         })
         .unwrap();
-    // The owner ends the older task's timer while the newer turn runs.
+    // The owner ends the older task's timer while the unrelated newer turn runs.
     f.store()
         .agent_lifecycle(Operation::CancelOwnerWake {
             id: wake,
@@ -685,11 +686,13 @@ async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_stil
             owner: f.task(&task.task_id).owner_user_id,
         })
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        f.publishes(&task).await,
+        "an unrelated newer turn must not hold a finished task back once its last timer ends"
+    );
     f.assert_told_once(&task, &["check in"]);
-    assert!(!f.published(&task), "the agent is in a turn");
 
-    // The newer turn ends needing a correction, which cannot start.
+    // The newer turn ends needing a correction that cannot start: it must not publish early.
     let Outcome::Settled {
         task: mut settled,
         correction,
@@ -709,6 +712,10 @@ async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_stil
         panic!("settled")
     };
     assert!(correction, "the goal asks for a completion check");
+    assert!(
+        !f.published(&newer),
+        "a task whose own correction is still to come must not be published early"
+    );
     f.runtime
         .owned
         .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
@@ -726,13 +733,12 @@ async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_stil
         .await
         .unwrap();
     assert_eq!(f.task(&newer.task_id).state, ExecutionState::Blocked);
-
-    let published = f.publishes(&task).await;
-    publisher.abort();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(
-        published,
-        "the older task is published once its agent is idle"
+        !f.published(&newer),
+        "a blocked task whose correction failed to start must stay unpublished"
     );
+    publisher.abort();
     f.assert_told_once(&task, &["check in"]);
 }
 

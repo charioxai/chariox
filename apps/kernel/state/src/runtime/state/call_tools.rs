@@ -1012,7 +1012,7 @@ impl KernelRuntimeState {
         Ok(answer)
     }
 
-    fn is_call_agent(&self, session_id: &str, agent_id: &str) -> bool {
+    pub(crate) fn is_call_agent(&self, session_id: &str, agent_id: &str) -> bool {
         self.owned.calls.policy().call_agent.is_some()
             && self
                 .phone_room_binding(&self.owned.config_projection.local_owner_user_id())

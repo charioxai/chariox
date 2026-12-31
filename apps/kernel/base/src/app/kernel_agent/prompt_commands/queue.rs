@@ -237,6 +237,8 @@ impl<'a> KernelAgentService<'a> {
                     next.attachments(),
                 )
             {
+                let _ = crate::app::RemoteLeaseRuntime::new(self.app)
+                    .settle_queued_leased_prompt_steers(peeked.id(), false);
                 self.app.record_error_notice(
                     session_id,
                     Some(&provider_run_id),
@@ -261,6 +263,8 @@ impl<'a> KernelAgentService<'a> {
                 continue;
             }
 
+            let _ = crate::app::RemoteLeaseRuntime::new(self.app)
+                .settle_queued_leased_prompt_steers(peeked.id(), true);
             let active = self.finish_promoted_queued_prompt_start(
                 session_id,
                 &provider_run_id,

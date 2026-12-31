@@ -9,6 +9,7 @@ import { build, transform } from "esbuild"
 import { renderHostDocument, TRUSTED_HOST_CSP } from "@chariox/app-view-host/document.mjs"
 import { visualHostDocument } from "./dist/terminal-os/visual-host.js"
 import { terminalOsStylesBeforeWorkflows, terminalOsStylesAfterWorkflows } from "./dist/terminal-os/styles.js"
+import { splitPressRules } from "./dist/terminal-os/press-rules.js"
 import { stylesheet } from "./dist/styles.js"
 
 const root = dirname(fileURLToPath(import.meta.url))
@@ -102,21 +103,45 @@ export async function buildShellAssets(dir, { standalone = false } = {}) {
 }
 
 export const stylesPlugin = shellStylesPlugin(false)
+/** The same for a split build whose late files import its start (Cloud's), so that the bundler keeps the start in one file. */
+export const stylesPluginAfterStart = start => shellStylesPlugin(false, start)
 export const standaloneStylesPlugin = shellStylesPlugin(true)
 
-function shellStylesPlugin(standalone) {
+function shellStylesPlugin(standalone, start) {
   const inline = css => minifyCss(standalone ? css.replaceAll("url(/assets/", "url(./assets/").replaceAll('url("/assets/', 'url("./assets/') : css)
+  // The two base sheets without the rules of the press-opened surfaces, and those rules (press-rules.ts).
+  let split
+  const base = () => split ??= Promise.all([terminalOsStylesBeforeWorkflows, terminalOsStylesAfterWorkflows].map(async css => splitPressRules(await inline(css))))
   return {
     name: "minify-shell-styles",
     setup(builder) {
       builder.onLoad({ filter: /\/terminal-os\/styles\.js$/ }, async args => {
         if (args.path !== join(root, "dist/terminal-os/styles.js")) return
+        const [before, after] = await base()
+        // No export of the whole sheet: it is whole only once the press-opened surfaces' rules are in (shell-sheets.js puts them in).
         return { contents: [
-          "export const terminalOsStylesBeforeWorkflows = " + JSON.stringify(await inline(terminalOsStylesBeforeWorkflows)),
-          "export const terminalOsStylesAfterWorkflows = " + JSON.stringify(await inline(terminalOsStylesAfterWorkflows)),
-          "export const terminalOsStyles = terminalOsStylesBeforeWorkflows + terminalOsStylesAfterWorkflows",
+          "export const terminalOsStylesBeforeWorkflows = " + JSON.stringify(before.kept),
+          "export const terminalOsStylesAfterWorkflows = " + JSON.stringify(after.kept),
         ].join("\n") }
       })
+      // The rules of the press-opened surfaces are written here, under a name of their own: a caller's build steps that read a module's
+      // file (Cloud's does, for each one loaded later) would otherwise put the unbuilt file, with no rules, in their place.
+      const rules = "chariox-press-rules", ours = name => join(root, "dist/terminal-os", name)
+      builder.onResolve({ filter: /(^|\/)press-style(s|-pieces)(\.js)?$/ }, async args => {
+        if (args.pluginData === rules) return
+        const found = await builder.resolve(args.path, { resolveDir: args.resolveDir, kind: args.kind, importer: args.importer, pluginData: rules })
+        if (found.errors.length) return { errors: found.errors }
+        if (found.path === ours("press-style-pieces.js")) return { path: "press-style-pieces", namespace: rules }
+        // Split chunks are fetched one by one, and a failed static import stays failed. So there press-ready.js fetches the rules, and
+        // a surface's import of press-styles.js brings nothing new: it leads to shell-sheets.js, which the shell has.
+        if (found.path === ours("press-styles.js") && builder.initialOptions.splitting) return { path: ours("shell-sheets.js") }
+      })
+      // This file is loaded late too, and the caller cannot put its import of the start in front: a single late file without it, and the
+      // bundler cuts what that file shares with the start (its own helpers, the defines) into a second file of the first package.
+      builder.onLoad({ filter: /.*/, namespace: rules }, async () => ({
+        contents: (start ? "import " + JSON.stringify(start) + "\n" : "") + "export const pressStylePieces = " + JSON.stringify((await base()).map(sheet => sheet.pieces)),
+        resolveDir: root,
+      }))
     },
   }
 }

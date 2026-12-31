@@ -327,6 +327,12 @@ impl KernelRuntimeState {
             drop(promotion);
             // A Stop during the start ends this prompt's turn; the prompts behind it still run.
             if let Some((queue_id, stopped_by)) = stopped_head {
+                let _ = self
+                    .with_app_side_effect(|app| {
+                        crate::app::RemoteLeaseRuntime::new(app)
+                            .settle_queued_leased_prompt_steers(&queue_id, false)
+                    })
+                    .await;
                 match self.settle_queued_prompt_of_stopped_start(
                     session_id, agent_id, &queue_id, stopped_by,
                 ) {
@@ -376,6 +382,12 @@ impl KernelRuntimeState {
                 continue;
             }
             if let Some((prompt_id, refusal)) = vault_refused_head {
+                let _ = self
+                    .with_app_side_effect(|app| {
+                        crate::app::RemoteLeaseRuntime::new(app)
+                            .settle_queued_leased_prompt_steers(&prompt_id, false)
+                    })
+                    .await;
                 match self
                     .owned
                     .end_queued_prompt_without_vault(session_id, agent_id, &prompt_id, &refusal)
@@ -411,7 +423,10 @@ impl KernelRuntimeState {
                             self.owned
                                 .attachment_store
                                 .list_session_attachment_ids(session_id),
-                            format!("Your message is still waiting after Vault unlock was refused: {error}"),
+                            format!(
+                                "Your message is still waiting after Vault unlock was refused: {}",
+                                crate::error::person_error_message(&error)
+                            ),
                         );
                         return None;
                     }
@@ -428,7 +443,8 @@ impl KernelRuntimeState {
                             .attachment_store
                             .list_session_attachment_ids(session_id),
                         format!(
-                            "Your message is still waiting while preparing Project files: {error}"
+                            "Your message is still waiting while preparing Project files: {}",
+                            crate::error::person_error_message(&error)
                         ),
                     );
                     None

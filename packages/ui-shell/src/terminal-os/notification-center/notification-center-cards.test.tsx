@@ -9,7 +9,7 @@ import type { OutlineKernel, RoomInteraction } from "@chariox/terminal-domain"
 import { paneStyles } from "../pane-styles.js"
 import { prototypeStyles } from "../prototype-styles.js"
 import { renderCenterInteractionCard } from "./center-interaction-card.js"
-import { parseCommandApproval } from "./command-approval.js"
+import { parseCommandApproval } from "@chariox/kernel-client/command-approval"
 import { NoticeRow } from "./notice-row.js"
 import { notificationCenterStyles } from "./notification-center-styles.js"
 import { OriginBadge } from "./origin-badge.js"
@@ -594,7 +594,7 @@ test("command approval card renders full multi-line command, folder, and reason 
   )
   assert.match(
     paneStyles,
-    /\.shell :is\(\.ap-code, \.ap-code \*\)[^{]*\{ font-family: "Bitstream Vera Sans Mono", monospace !important; \}/,
+    /\.shell :is\(\.ap-code, \.ap-code \*\)[^{]*\{ font-family: (?:"Bitstream Vera Sans Mono", monospace|var\(--ap-mono\)) !important; \}/,
     "PaneCode keeps the conversation monospace font outside the agent pane",
   )
   assert.match(

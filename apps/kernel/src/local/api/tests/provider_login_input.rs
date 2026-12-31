@@ -419,6 +419,7 @@ while IFS= read -r line; do :; done
                     interaction_id: interaction.id().into(),
                     choice_id: interaction.custom_choice().unwrap().id().into(),
                     custom_reply: Some(value.into()),
+                    username: None,
                     passkey: None,
                     passkey_remember_minutes: None,
                     files: None,

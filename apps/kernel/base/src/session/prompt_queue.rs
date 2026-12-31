@@ -683,6 +683,26 @@ impl PromptQueueItem {
         self
     }
 
+    /// Appends a steer onto a queued prompt that has not reached its provider yet,
+    /// so both are delivered together when the provider run becomes ready.
+    pub fn append_steer(
+        &mut self,
+        prompt: &str,
+        hidden_system_context: &str,
+        attachments: Vec<PromptAttachment>,
+    ) {
+        self.prompt = format!("{}\n\n{prompt}", self.prompt.trim_end());
+        let merged_context =
+            crate::agent::join_steered_context(self.hidden_system_context(), hidden_system_context);
+        if !merged_context.is_empty() {
+            self.private_metadata
+                .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
+                .hidden_system_context = merged_context;
+        }
+        self.attachments.extend(attachments);
+        self.updated_at_ms = crate::session::unix_epoch_ms();
+    }
+
     pub fn with_skill_turn_authority(
         mut self,
         authority: crate::skill::turn_authority::SkillTurnAuthority,

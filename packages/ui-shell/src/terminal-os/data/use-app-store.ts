@@ -6,9 +6,8 @@
 // cross-App responses, runs installs through `useAction`, and follows the machine's running installs as the kernel
 // measures them (`readStoreInstalls`), whichever page started them: a reload finds its install again.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import {
-  desktopAppsResource, deviceLockRefusal, deviceLockResource, storeAppDetailResource, storeCatalogResource, uninstallInstalledApp, type DesktopApp, type KernelId, type Navigator, type StoreAppDetail, type StoreAppSummary, type StoreCatalogListing,
-} from "@chariox/terminal-domain"
+import { desktopAppsResource, deviceLockRefusal, deviceLockResource, storeAppDetailResource, storeCatalogResource, type DesktopApp, type KernelId, type Navigator, type StoreAppDetail, type StoreAppSummary, type StoreCatalogListing } from "@chariox/terminal-domain"
+import { uninstallInstalledApp } from "@chariox/terminal-domain/app-actions"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import {
   getStoreApp, installStoreApp, listStoreApps, readStoreInstalls, storeInstallFraction, type StoreInstallProgress, type StoreInstallStep,

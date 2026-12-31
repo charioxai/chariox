@@ -12,6 +12,7 @@ import { useCompact } from "../use-compact.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { Icon } from "../icon.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
+import { vaultUseDisplay } from "./vault-use-display.js"
 
 export type VaultEntryAction = "details" | "activity" | "replace" | "delete"
 const date = (value: number | null) => value === null ? "—" : dateAndClockTime(value)
@@ -114,11 +115,10 @@ export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel
     return [creator, entry.provider].filter(Boolean).join(" · ")
   }
   const kindOf = (entry: VaultEntry) => entry.kind === "Generated password" ? "Password" : entry.kind
-  const useOf = (entry: VaultEntry) => entry.usage ?? (entry.hosts.join(", ") || "—")
   const columns = useMemo<readonly DataTableColumn<VaultEntry>[]>(() => [
     { key: "name", label: "Name", width: "21%", sort: { value: entry => entry.name } },
     { key: "kind", label: "Kind", width: "12%", sort: { value: kindOf } },
-    { key: "use", label: "Use", width: "18%", sort: { value: entry => entry.usage ?? (entry.hosts.join(", ") || null) } },
+    { key: "use", label: "Use", width: "18%", sort: { value: entry => vaultUseDisplay(entry).title ?? null } },
     { key: "creator", label: "Created by", width: "14%", sort: { value: creatorOf } },
     { key: "created", label: "Created", width: "19%", numeric: true, sort: { value: entry => entry.createdAt, defaultDirection: "descending" } },
     { key: "lastUsed", label: "Last used", width: "11%", numeric: true },
@@ -141,8 +141,10 @@ export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel
     }}
     renderRow={entry => {
       const open = expanded === entry.id
+      const use = vaultUseDisplay(entry)
+      const phoneMeta = `${kindOf(entry)}${use.title ? ` · ${use.text}` : ""}`
       return <Fragment key={entry.id}>
-        <tr aria-selected={open}><th scope="row"><button type="button" className="vault-entry" data-vault-entry={entry.id} aria-expanded={open} onClick={() => pick(entry.id, "details")}><span>{entry.name}</span><span className="vault-phone-meta">{kindOf(entry)}{entry.usage || entry.hosts.length ? ` · ${entry.usage ?? entry.hosts.join(", ")}` : ""}</span></button></th><td>{kindOf(entry)}</td><td>{useOf(entry)}</td><td>{creatorOf(entry)}</td><td data-numeric="true">{date(entry.createdAt)}</td><td data-numeric="true">—</td><td><RowActions entry={entry} choose={action => pick(entry.id, action)} /></td></tr>
+        <tr aria-selected={open}><th scope="row"><button type="button" className="vault-entry" data-vault-entry={entry.id} aria-expanded={open} onClick={() => pick(entry.id, "details")}><span>{entry.name}</span><span className="vault-phone-meta" title={use.title}>{phoneMeta}</span></button></th><td>{kindOf(entry)}</td><td className="vault-use-cell" title={use.title}>{use.text}</td><td>{creatorOf(entry)}</td><td data-numeric="true">{date(entry.createdAt)}</td><td data-numeric="true">—</td><td><RowActions entry={entry} choose={action => pick(entry.id, action)} /></td></tr>
         {!phone && (open || closing === entry.id) ? <DetailRow open={open} onGone={() => setClosing(current => current === entry.id ? null : current)}>{detail(entry)}</DetailRow> : null}
       </Fragment>
     }}

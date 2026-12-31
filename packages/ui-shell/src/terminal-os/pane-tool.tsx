@@ -70,7 +70,9 @@ export type BackgroundCall = ToolTiming & { readonly wait?: true; /** The task t
 
 const instant = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined
 function backgroundCall(raw: Record<string, unknown>): BackgroundCall | undefined {
-  return raw.background === true ? { startedAt: instant(raw.started_at_ms), finishedAt: instant(raw.finished_at_ms), ...raw.tool === "chariox.wait" ? { wait: true as const, ...typeof raw.work_id === "string" ? { taskId: raw.work_id } : {} } : {} } : undefined
+  const wait = raw.tool === "chariox.wait"
+  if (!wait && raw.background !== true) return undefined
+  return { startedAt: instant(raw.started_at_ms), finishedAt: instant(raw.finished_at_ms), ...wait ? { wait: true as const, ...typeof raw.work_id === "string" ? { taskId: raw.work_id } : {} } : {} }
 }
 
 /** The call of the kernel's row about the text of a phone call. */
@@ -118,8 +120,14 @@ function parseToolSnapshotUncached(text: string): ParsedToolSnapshot {
   }
   const raw = JSON.parse(text) as Record<string, unknown>
   const background = backgroundCall(raw)
+  const rawStatus = activityStatus(display.status)
+  // A finished kernel wait (woken, timed out, cancelled, source lost, connection lost, machine removed)
+  // folds into "Called N tools" like event-bus housekeeping and never marks its group failed.
+  const waitFinished = background?.wait === true && (background.finishedAt !== undefined || raw.woken_by !== undefined || rawStatus !== "running")
   // A background call runs from its own start to its own end, whatever its launch call returned.
-  const status = background?.startedAt !== undefined && background.finishedAt === undefined ? "running" : activityStatus(display.status)
+  const status: ActivityStatus = waitFinished
+    ? "done"
+    : background?.startedAt !== undefined && background.finishedAt === undefined ? "running" : rawStatus
   const title = toolCallTitle(display, raw)
   let images: ToolDisplayBlock[] | null = null
   let details: ToolDisplayBlock[] | null = null
@@ -130,7 +138,7 @@ function parseToolSnapshotUncached(text: string): ParsedToolSnapshot {
   const imageBlocks = images ?? EMPTY_BLOCKS
   const detailBlocks = details ?? EMPTY_BLOCKS
   const screenshot = isToolScreenshot(raw)
-  const housekeeping = isHousekeepingTool(raw)
+  const housekeeping = waitFinished || isHousekeepingTool(raw)
   const pictured = !screenshot && (returnsPicture(raw) || imageBlocks.length > 0)
   const words = toolCallWords(raw)
   const startedAt = instant(raw.started_at_ms), finishedAt = instant(raw.finished_at_ms)

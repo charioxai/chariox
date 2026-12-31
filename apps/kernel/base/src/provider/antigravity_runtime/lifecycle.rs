@@ -304,10 +304,12 @@ pub fn submit_antigravity_prompt(
             operation: "antigravity_session_missing",
             message: "Antigravity ACP session was not initialized".to_string(),
         })?;
+    let attachment_root = crate::provider::prompt_attachments::agent_attachment_root_for_run(run);
     let prompt_blocks = build_prompt_blocks(
         &envelope.visible_user_prompt,
         inline_hidden_context,
         &envelope.attachments,
+        attachment_root.as_deref(),
     );
 
     if let Some(channel) = state.steer_channel.as_mut() {
@@ -1362,7 +1364,8 @@ fn submit_antigravity_steer(
         .steer_not_submitted(true));
     };
 
-    channel.enqueue_steer(run.id(), envelope)
+    let attachment_root = crate::provider::prompt_attachments::agent_attachment_root_for_run(run);
+    channel.enqueue_steer(run.id(), envelope, attachment_root.as_deref())
 }
 
 fn restart_antigravity_child(

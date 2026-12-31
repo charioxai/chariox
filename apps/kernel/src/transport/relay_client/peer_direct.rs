@@ -349,6 +349,21 @@ impl PeerDirectManager {
         }
     }
 
+    /// A machine paired directly whose link is up.
+    #[cfg(test)]
+    pub(super) fn test_install_worker(&self, worker: chariox_relay::protocol::RelayKernelPresence) {
+        let (sender, _) = RtcDialSender::test_channel();
+        self.install_link(
+            &worker.kernel_id.clone(),
+            PeerDirectLink {
+                peer_public_key: worker.public_key.clone(),
+                worker: Some(worker),
+                sender,
+                in_flight_requests: Arc::new(Mutex::new(Vec::new())),
+            },
+        );
+    }
+
     #[cfg(test)]
     pub(super) fn test_install_link(
         &self,

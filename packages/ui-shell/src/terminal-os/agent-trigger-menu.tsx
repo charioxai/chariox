@@ -3,7 +3,8 @@
 import { PhoneSheet } from "./phone-sheet.js"
 import { Fragment, memo, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
-import { createAgentHttpTriggerRequest, createAgentScheduleTriggerRequest, plainFailureText, readAgentVisitorAccessRequest, visitorPermissions, type AgentRef, type VisitorPermission, type VisitorPermissions } from "@chariox/terminal-domain"
+import { plainFailureText, type AgentRef, type VisitorPermission, type VisitorPermissions } from "@chariox/terminal-domain"
+import { createAgentHttpTriggerRequest, createAgentScheduleTriggerRequest, previewWorkflowScheduleRequest, readAgentVisitorAccessRequest, visitorPermissions } from "@chariox/terminal-domain/workflows"
 import { ActionControl } from "./action-control.js"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
@@ -118,7 +119,7 @@ export const AgentTriggerMenu = memo(function AgentTriggerMenu({ kind, anchor, a
     <PhoneSheet back={close} opener={anchor} deferFocus={compact} />
     {kind === "http"
       ? <HttpTriggerFields run={run} records={<VisitorAccess agent={agent} ask={ask} />} add={choice => add(createAgentHttpTriggerRequest(agent.sessionId, agent.agentId, choice))} />
-      : <ScheduleTriggerFields label="Agent schedule" preview={ask} run={run} add={(trigger, prompt, overlap, maxRuns) => add(createAgentScheduleTriggerRequest(agent.sessionId, agent.agentId, trigger, prompt, overlap, maxRuns))} />}
+      : <ScheduleTriggerFields label="Agent schedule" preview={trigger => ask(previewWorkflowScheduleRequest(trigger, null, 3))} run={run} add={(trigger, prompt, overlap, maxRuns) => add(createAgentScheduleTriggerRequest(agent.sessionId, agent.agentId, trigger, prompt, overlap, maxRuns))} />}
     {error ? <p className="agent-trigger-error" role="alert" data-agent-trigger-error>{error}</p> : null}
   </div>, anchor.closest(".shell") ?? anchor.ownerDocument.body)
 })

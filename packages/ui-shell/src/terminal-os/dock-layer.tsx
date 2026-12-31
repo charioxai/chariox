@@ -6,7 +6,8 @@ import type { PersonAgentTotals } from "@chariox/terminal-domain"
 
 import type { MachineAppEntry } from "./machine-apps.js"
 import { removableFromDock, settingsApp, type DockApp } from "./dock-apps.js"
-import { Dock, DragGhost, TileMenu, dockMenuId } from "./dock.js"
+import { Dock, DragGhost, dockMenuId } from "./dock.js"
+import { TileMenu } from "./lazy-surfaces.js"
 import type { DockState } from "./use-dock.js"
 
 export const DockLayer = memo(function DockLayer({ dock, host, open, badges, audioApps, totals, panelOpen, installedApps = [], openApp, openInstalledApp, deleteInstalledApp, openSettings, toggleAgentsPanel }: {

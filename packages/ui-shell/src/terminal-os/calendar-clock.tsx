@@ -3,14 +3,14 @@
 import { memo, useCallback, useMemo, useState, type ComponentProps } from "react"
 import type { Navigator } from "@chariox/terminal-domain"
 import type { MachineAppEntry } from "./machine-apps.js"
-import { useCalendarEvents } from "./data/use-calendar-events.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { DismissWhileLoading, openedSurface } from "./lazy-surfaces.js"
 import { useMinuteNow } from "./minute-tick.js"
-import { Overlay } from "./overlay.js"
+import { DeferredOverlay as Overlay } from "./deferred-overlay.js"
+import { withPressStyles } from "./press-ready.js"
 
-type CalendarPopoverProps = ComponentProps<typeof import("./calendar-popover.js")["CalendarPopover"]>
-const calendarPopover = openedSurface("calendar-popover.load", () => import("./calendar-popover.js"), (module, { anchor: _anchor, ...props }: CalendarPopoverProps & { readonly anchor: HTMLElement | null }) => <module.CalendarPopover {...props} />,
+type ConnectedCalendarPopoverProps = ComponentProps<typeof import("./calendar-popover.js")["ConnectedCalendarPopover"]>
+const calendarPopover = openedSurface("calendar-popover.load", withPressStyles(() => import("./calendar-popover.js")), (module, { anchor: _anchor, ...props }: ConnectedCalendarPopoverProps & { readonly anchor: HTMLElement | null }) => <module.ConnectedCalendarPopover {...props} />,
   props => <Overlay label="Calendar" className="overview-sheet" onClose={props.onDismiss}><ChunkLoadFailed message="Calendar did not load." autoFocus /></Overlay>,
   props => <DismissWhileLoading anchor={props.anchor} onClose={props.onDismiss} />)
 /** The month loads when the pointer reaches the clock, so the click usually finds it ready. */
@@ -30,12 +30,11 @@ const CalendarClock = memo(function CalendarClock({ navigator, app, openCalendar
   const [open, setOpen] = useState(false)
   const [button, setButton] = useState<HTMLElement | null>(null)
   const dismiss = useCallback(() => setOpen(false), [])
-  const loadEvents = useCalendarEvents(navigator, app)
   return <>
     <button ref={setButton} className="calendar-clock" type="button" aria-label={time + ", " + compactDate(now) + ", Calendar"} aria-haspopup="dialog" aria-expanded={open} onPointerEnter={loadCalendar} onClick={() => setOpen(value => !value)}>
       <StatusTime now={now} time={time} />
     </button>
-    {open && <calendarPopover.Surface anchor={button} now={now} loadEvents={loadEvents} openCalendar={openCalendar} onDismiss={dismiss} />}
+    {open && <calendarPopover.Surface anchor={button} navigator={navigator} app={app} now={now} openCalendar={openCalendar} onDismiss={dismiss} />}
   </>
 })
 

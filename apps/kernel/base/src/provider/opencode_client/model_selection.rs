@@ -199,6 +199,7 @@ mod tests {
                     None,
                     AgentExecutionMode::Build,
                     false,
+                    None,
                 )
                 .unwrap();
         }
@@ -214,6 +215,7 @@ mod tests {
                 None,
                 AgentExecutionMode::Build,
                 false,
+                None,
             )
             .unwrap();
         let requests = captured.join().unwrap();
@@ -235,6 +237,7 @@ mod tests {
                 None,
                 AgentExecutionMode::Build,
                 false,
+                None,
             )
     }
 

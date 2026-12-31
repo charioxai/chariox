@@ -1,0 +1,274 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Mirror2 } from './kernel-browser-mirror2.mjs';
+
+const pageSize = () => ({ width: 1280, height: 800 });
+
+function makeFixture({ batches }) {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
+  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
+  const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
+  const stream = {
+    tab_id: 't', wire: 2, world, issued: 1, acked: 1, resetAt: 1, document_id: 'D1', policy, fallback: null,
+    resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(),
+    frameSlot: 0, tileKeys: '', hurry: 0, chain: Promise.resolve(),
+    header: {
+      snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null',
+      focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false',
+    },
+  };
+  const host = {
+    protection: policy, generation: 1, pageSize, scales: new Map(), tabs: new Map([['t', tab]]),
+    displayTarget: async () => tab, mirrorTarget: async () => tab,
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) },
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.world = async () => world;
+  mirror.frames = { attach: async () => ({ records: [], ops: [], resources: [], opaque: new Set() }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+  mirror.encode = async (_s, packet) => packet;
+
+  const quiet = {
+    snapshot_complete: true, ops: [], changed: [], resources: [], sheets: [],
+    scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0,
+  };
+  let woken = null;
+  let pendingDomOps = null;
+  mirror.evaluate = async (_w, expression) => {
+    if (expression.endsWith('.wake()')) { woken?.(); return null; }
+    if (expression.includes('drain(') && pendingDomOps) {
+      const ops = pendingDomOps;
+      pendingDomOps = null;
+      return { ...quiet, ops };
+    }
+    if (expression.includes('waitDrain')) {
+      if (pendingDomOps) {
+        const ops = pendingDomOps;
+        pendingDomOps = null;
+        return { ...quiet, ops };
+      }
+      await new Promise(resolve => { woken = resolve; setTimeout(resolve, 400); });
+      woken = null;
+      if (pendingDomOps) {
+        const ops = pendingDomOps;
+        pendingDomOps = null;
+        return { ...quiet, ops };
+      }
+      return quiet;
+    }
+    return quiet;
+  };
+  let idx = 0;
+  mirror.materialize = async () => {
+    if (idx >= batches.length) return [];
+    const bytes = batches[idx++];
+    return [{ key: `r${idx}`, resource_id: String(idx).padStart(64, 'a'), mime_type: 'image/jpeg', data_base64: 'A'.repeat(bytes) }];
+  };
+  return {
+    mirror, stream,
+    pushDomOp(op) { pendingDomOps = [op]; woken?.(); },
+  };
+}
+
+test('resource batches pipeline up to RESOURCE_PIPELINE_BYTES without waiting per packet, then cap and wake on ack', async () => {
+  // Three 200 KB resource batches: batch 1 (200 KB) + batch 2 (200 KB) pipeline immediately (400 KB unacked >= 320 KB cap),
+  // batch 3 waits until batch 1 is acknowledged and then wakes immediately.
+  const { mirror, stream } = makeFixture({ batches: [200 * 1024, 200 * 1024, 200 * 1024] });
+
+  const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  assert.equal(p1.sequence, 2);
+  assert.equal(p1.resources[0].key, 'r1');
+
+  // Batch 2 arrives BEFORE seq 2 is acked: must ship immediately (pipelined, no RTT stall!).
+  const t0 = Date.now();
+  const p2 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  const dt2 = Date.now() - t0;
+  assert.equal(p2.sequence, 3);
+  assert.equal(p2.resources[0].key, 'r2');
+  assert.ok(dt2 < 120, `expected batch 2 to pipeline immediately without waiting for seq 2 ack, got ${dt2} ms`);
+
+  // Now ~400 KB is unacked (>= 320 KB pipeline budget): batch 3 MUST wait until seq 2 is acked.
+  let p3Done = false;
+  const p3Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope')
+    .then(p => { p3Done = true; return p; });
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(p3Done, false, 'batch 3 must pause once unacked bulk bytes exceed pipeline cap');
+
+  // Acking seq 2 drops unacked bytes to ~200 KB (< 320 KB) and wakes batch 3 immediately!
+  const tWake = Date.now();
+  const p4Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+  const p3 = await p3Promise;
+  const dtWake = Date.now() - tWake;
+  assert.equal(p3.sequence, 4);
+  assert.equal(p3.resources[0].key, 'r3');
+  assert.ok(dtWake < 120, `expected ack of seq 2 to wake batch 3 immediately, got ${dtWake} ms`);
+  await p4Promise;
+});
+
+test('page DOM ops ship immediately even when resource pipeline window is full, and recentInput drops back to single-bulk pacing', async () => {
+  const { mirror, stream, pushDomOp } = makeFixture({ batches: [200 * 1024, 200 * 1024, 200 * 1024] });
+
+  // Fill resource pipeline with 2 unacked 200 KB packets (400 KB >= 320 KB).
+  const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  const p2 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  assert.equal(p1.sequence, 2);
+  assert.equal(p2.sequence, 3);
+
+  // Page DOM change arrives while resource pipeline is full: must ship IMMEDIATELY without waiting for image acks!
+  const pDomPromise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  await new Promise(resolve => setTimeout(resolve, 25));
+  const tDom = Date.now();
+  pushDomOp({ op: 'text', id: 7, text: 'live-dom-update' });
+  const pDom = await pDomPromise;
+  const dtDom = Date.now() - tDom;
+  assert.equal(pDom.sequence, 4);
+  assert.ok(pDom.ops.some(op => op.op === 'text' && op.text === 'live-dom-update'), 'DOM op must not wait behind unacked pictures');
+  assert.ok(!pDom.resources?.length, 'full pipeline must not attach more resources while capped');
+  assert.ok(dtDom < 120, `DOM op should ship immediately, took ${dtDom} ms`);
+
+  // With recentInput active (>250ms past burst, <QUIET_MS), even a single unacked bulk packet blocks pipelining batch 3.
+  stream.acked = 2; // leaves seq 3 (~200 KB) unacked
+  stream.inputAt = Date.now() - 300; // past 250 ms inputBurst, inside QUIET_MS recentInput
+  let pInputWaitDone = false;
+  const pInputWait = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 500 }, 'scope')
+    .then(p => { pInputWaitDone = true; return p; });
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(pInputWaitDone, false, 'recentInput must fall back to strict 1-bulk pacing');
+
+  // Acking seq 3 lets batch 3 proceed.
+  const pAck = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 3, wait_ms: 50 }, 'scope');
+  const p3 = await pInputWait;
+  assert.equal(p3.resources[0].key, 'r3');
+  await pAck;
+});
+
+test('high-RTT slow link halves packetBytes (128 KB) and pipeline window (160 KB -> <=260 KB unacked) to protect click echoes', async () => {
+  const { mirror, stream } = makeFixture({ batches: [120 * 1024, 120 * 1024, 120 * 1024] });
+  // Simulate slow link ack RTT (e.g. 150 ms / 5 Mbps -> 240 ms ack).
+  stream.ackRttMs = 240;
+  assert.equal(mirror.isSlowLink(stream), true);
+  assert.equal(mirror.packetBytes(stream), 128 * 1024);
+  assert.equal(mirror.resourcePipelineBytes(stream), 160 * 1024);
+
+  // Batch 1 (120 KB) + Batch 2 (120 KB) pipeline immediately (total ~240 KB unacked >= 160 KB slow cap).
+  const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  const p2 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  assert.equal(p1.sequence, 2);
+  assert.equal(p2.sequence, 3);
+
+  // Batch 3 must pause at ~240 KB unacked (never piling 512 KB onto a 5 Mbps pipe).
+  let p3Done = false;
+  const p3Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope')
+    .then(p => { p3Done = true; return p; });
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(p3Done, false, 'slow link must cap unacked bulk bytes at ~240 KB (2 x 128 KB)');
+
+  // Acking seq 2 wakes batch 3 immediately.
+  const p4Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+  const p3 = await p3Promise;
+  assert.equal(p3.sequence, 4);
+  assert.equal(p3.resources[0].key, 'r3');
+  await p4Promise;
+});
+
+test('fast-to-slow link transition adapts on first slow ack and dispose() clears inflightBulk/ackTimed', async () => {
+  const { mirror, stream } = makeFixture({ batches: [120 * 1024, 120 * 1024] });
+  // Start fast (~60 ms acks).
+  stream.ackRttMs = 60;
+  assert.equal(mirror.isSlowLink(stream), false);
+  assert.equal(mirror.packetBytes(stream), 256 * 1024);
+
+  // Send seq 2, backdate its sentAt by 450 ms to simulate sudden link slowdown, then ack it.
+  const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  assert.equal(p1.sequence, 2);
+  stream.inflightBulk.get(2).sentAt = Date.now() - 450;
+  stream.acked = 2;
+  mirror.pruneInflightBulk(stream);
+  assert.equal(mirror.isSlowLink(stream), true, 'first 450 ms ack must switch stream to slow-link pacing');
+  assert.equal(mirror.packetBytes(stream), 128 * 1024);
+  assert.equal(mirror.resourcePipelineBytes(stream), 160 * 1024);
+
+  // Subsequent fast acks (~50 ms) recover smoothly back to fast mode.
+  for (let i = 0; i < 4; i++) mirror.recordAckRtt(stream, Date.now() - 50);
+  assert.equal(mirror.isSlowLink(stream), false, 'sustained fast acks must restore normal WAN pacing');
+
+  // dispose() clears tracking maps cleanly.
+  stream.inflightBulk.set(99, { bytes: 64 * 1024, sentAt: Date.now() });
+  (stream.ackTimed ??= new Map()).set(99, Date.now());
+  mirror.dispose(stream);
+  assert.equal(stream.inflightBulk.size, 0);
+  assert.equal(stream.ackTimed.size, 0);
+});
+
+test('coalesced ack detects slow link, large reset samples once, hidden-tab ack skips RTT, and invalidate clears maps', async () => {
+  const { mirror, stream, pushDomOp } = makeFixture({ batches: [120 * 1024] });
+  stream.ackRttMs = 60;
+
+  // 1) Coalesced ack: bulk seq=2 followed by small DOM seq=3; viewer jumps straight to after_sequence=3.
+  const pBulk = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  assert.equal(pBulk.sequence, 2);
+  pushDomOp({ op: 'text', id: 7, text: 'small-dom-after-bulk' });
+  const pDom = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  assert.equal(pDom.sequence, 3);
+  assert.equal(stream.inflightBulk.has(3), false, 'small DOM packet must not enter inflightBulk');
+  stream.inflightBulk.get(2).sentAt = Date.now() - 450;
+
+  // Viewer acks seq=3 (jumping past bulk seq=2): must still sample seq=2 and trigger slow-link mode.
+  const pAfter = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 3, wait_ms: 20 }, 'scope');
+  await pAfter;
+  assert.equal(stream.inflightBulk.size, 0);
+  assert.equal(mirror.isSlowLink(stream), true, 'coalesced ack jumping past bulk seq=2 must still trigger slow-link adaptation');
+
+  // 2) Real large reset (>= 32 KB) only records in inflightBulk (never ackTimed) and samples EWMA exactly once.
+  const origEval = mirror.evaluate;
+  const origProtect = mirror.protectTargets;
+  const origPrefetch = mirror.prefetchSheets;
+  mirror.protectTargets = async () => {};
+  mirror.prefetchSheets = () => {};
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('.snapshot(')) {
+      return {
+        snapshot_complete: true, root: 'n1',
+        nodes: [{ id: 'n1', parent: null, kind: 'document' }, { id: 'n2', parent: 'n1', kind: 'text', text: 'X'.repeat(40 * 1024) }],
+        sheets: [], resources: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0,
+      };
+    }
+    return origEval(w, expr);
+  };
+  const origRecord = mirror.recordAckRtt.bind(mirror);
+  let samples = 0;
+  mirror.recordAckRtt = (s, sentAt) => { samples++; return origRecord(s, sentAt); };
+  const pReset = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 0, wait_ms: 500 }, 'scope');
+  assert.equal(pReset.reset, true);
+  assert.equal(pReset.fallback, undefined, 'large reset fixture must produce a real snapshot, not a fallback');
+  assert.equal(stream.inflightBulk.has(pReset.sequence), true, 'large reset must be tracked in inflightBulk');
+  assert.equal(stream.ackTimed?.has(pReset.sequence) ?? false, false, 'large reset must NOT also enter ackTimed');
+  stream.acked = pReset.sequence;
+  mirror.pruneInflightBulk(stream);
+  assert.equal(samples, 1, 'large reset ack must sample EWMA exactly once');
+  mirror.evaluate = origEval;
+  mirror.protectTargets = origProtect;
+  mirror.prefetchSheets = origPrefetch;
+
+  // 3) Hidden-tab return: bulk packet sent 2.5 s before returning must NOT poison ackRttMs.
+  stream.ackRttMs = 50;
+  stream.hiddenAt = 1;
+  stream.inflightBulk.set(12, { bytes: 80 * 1024, sentAt: Date.now() - 2500 });
+  (stream.ackTimed ??= new Map()).set(11, Date.now() - 2500);
+  stream.acked = 12;
+  mirror.pruneInflightBulk(stream);
+  assert.equal(stream.inflightBulk.size, 0, 'hidden-tab prune must still clear inflightBulk');
+  assert.equal(stream.ackTimed.size, 0, 'hidden-tab prune must still clear ackTimed');
+  assert.equal(stream.ackRttMs, 50, 'hidden-tab ack must not poison ackRttMs');
+  assert.equal(mirror.isSlowLink(stream), false);
+
+  // 4) invalidate(stream) clears inflightBulk and ackTimed.
+  stream.hiddenAt = undefined;
+  stream.inflightBulk.set(13, { bytes: 80 * 1024, sentAt: Date.now() });
+  stream.ackTimed.set(14, Date.now());
+  mirror.invalidate(stream);
+  assert.equal(stream.inflightBulk.size, 0, 'invalidate() must clear inflightBulk');
+  assert.equal(stream.ackTimed.size, 0, 'invalidate() must clear ackTimed');
+});

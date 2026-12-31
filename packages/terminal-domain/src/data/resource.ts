@@ -75,8 +75,7 @@ export interface Resource<T, P> extends ResourceDefinition<T, P> {
 
 export interface WindowResource<T, P> extends Resource<T, P> { readonly windowDecoder: WindowDecoder }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type AnyResource = Resource<any, any>
+export type AnyResource = Resource<unknown, never>
 
 function checked<D extends ResourceRegistration<unknown>>(definition: D): D {
   if (!/^[a-z]+(\.[a-z_]+|_[a-z]+)*$/.test(definition.name)) throw new Error(`Resource name ${definition.name} is not a stable lower-case name`)

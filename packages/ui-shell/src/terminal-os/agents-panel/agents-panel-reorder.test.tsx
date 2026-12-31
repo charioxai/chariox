@@ -106,6 +106,7 @@ async function runScenario(
     readonly next: PersonAgents
     readonly search?: string
     readonly searchHits?: readonly AgentSearchHit[]
+    readonly collapsed?: readonly PersonAgentStatus[]
   },
 ) {
   const dom = new JSDOM("<!doctype html><body></body>")
@@ -224,6 +225,7 @@ async function runScenario(
     place: { width: "compact" as const, pinned: true, phone: opts.phone ? {} : undefined, setWidth() {}, setPinned() {}, close() {} },
     choices,
     change() {},
+    collapsedStatuses: opts.collapsed ?? [],
     search: searchQuery,
     onSearch() {},
     selected: null,
@@ -265,16 +267,30 @@ async function runScenario(
   return { capturedAtFlush, itemsAfter, show }
 }
 
-/** The agent's row in every frame of the move that follows a list change: what the flush inverted, played to rest over 220 ms. */
-function rowFrames(shown: { readonly capturedAtFlush: readonly CapturedItem[]; readonly itemsAfter: readonly HTMLElement[]; readonly layoutRect: (el: HTMLElement) => { top: number } }, agentId: string) {
-  const element = shown.itemsAfter.find(el => el.classList.contains("agents-item") && el.querySelector<HTMLElement>("[data-agent]")?.dataset.agent?.includes(agentId))
-  if (!element) return []
+type Shown = { readonly capturedAtFlush: readonly CapturedItem[]; readonly itemsAfter: readonly HTMLElement[]; readonly layoutRect: (el: HTMLElement) => { top: number } }
+
+/** A row or group title in every frame of the move that follows a list change: what the flush inverted, played to rest over 220 ms. */
+function itemFrames(shown: Shown, element: HTMLElement) {
   const start = shown.capturedAtFlush.find(item => item.element === element)
   const startOpacity = start && start.opacity !== "" ? Number(start.opacity) : 1
   const rest = shown.layoutRect(element).top
   return Array.from({ length: 15 }, (_, index) => {
     const progress = index / 14
     return { ms: Math.round(progress * 220), opacity: startOpacity + (1 - startOpacity) * progress, top: rest + (1 - progress) * (start?.dy ?? 0), x: (1 - progress) * (start?.dx ?? 0) }
+  })
+}
+
+function itemName(element: HTMLElement): string {
+  if (element.classList.contains("agents-section-header")) return `title ${element.closest<HTMLElement>("[data-section]")?.dataset.section}`
+  const agent = element.classList.contains("agents-row-match") ? element.dataset.agentMatch : element.querySelector<HTMLElement>("[data-agent]")?.dataset.agent
+  return `${element.classList.contains("agents-row-match") ? "match line" : "row"} ${agent?.split("/").at(-1)}`
+}
+
+/** The rows and group titles that are faint or stand to the side in any frame, each with its first such frame. */
+function disturbed(shown: Shown): string[] {
+  return shown.itemsAfter.flatMap(element => {
+    const bad = itemFrames(shown, element).find(frame => frame.opacity < 1 || frame.x !== 0)
+    return bad ? [`${itemName(element)} at ${bad.ms}ms: opacity ${bad.opacity.toFixed(2)}, ${bad.x.toFixed(1)}px aside`] : []
   })
 }
 
@@ -295,26 +311,13 @@ test("Row 1717: moving an agent across status groups animates without ever overl
   const desktopDown = await runScenario(t, { phone: false, reducedMotion: false, initial: initialDown, next: movedDown })
   const phoneDown = await runScenario(t, { phone: true, reducedMotion: false, initial: initialDown, next: movedDown })
 
+  // Worker2 has no room above the row that arrived below it, and the Blocked title belongs to an agent the list
+  // held: everything stands in its place at once, at desktop 1440 and phone 390 alike.
   for (const [label, run] of [["desktop-down", desktopDown], ["phone-down", phoneDown]] as const) {
-    assert.ok(run.capturedAtFlush.length > 0, `${label}: FLIP layout flush must run so motion is present`)
-    assertZeroOverlapEveryFrame(run.capturedAtFlush, label)
-
-    const movingRows = run.capturedAtFlush.filter(item => !item.isHeader && item.moving && !item.entering && item.dx === 0 && Math.abs(item.dy) >= 1)
-    const changedRows = run.capturedAtFlush.filter(item => !item.isHeader && item.moving && item.dx !== 0)
-    assert.equal(changedRows[0]?.dy, 0, `${label}: changed-group row (Worker1) stands at its final place from the first frame (row 2993)`)
-    // Worker2 has no room above the row that arrived below it: it stands at once instead of pushing that row down.
-    assert.equal(movingRows.length, 0, `${label}: a staying row without room must not slide`)
-    assert.equal(run.capturedAtFlush.filter(item => !item.isHeader && item.entering).length, 0, `${label}: no row only fades`)
-    assert.equal(changedRows.length, 1, `${label}: changed-group row (Worker1) must settle at its new group`)
-    assert.ok(!changedRows[0]!.entering && changedRows[0]!.opacity === "", `${label}: Worker1 is fully drawn from the first frame (row 2993)`)
-    assert.match(changedRows[0]!.element.style.transition, /transform 220ms cubic-bezier\(0\.2, 0, 0, 1\)/)
+    assert.equal(run.capturedAtFlush.length, 0, `${label}: nothing slides, settles or fades`)
+    assert.ok(run.itemsAfter.some(element => itemName(element) === "title blocked"), `${label}: the new group's title is there`)
+    assert.deepEqual(run.itemsAfter.filter(element => element.style.opacity !== "" || element.style.transform !== ""), [], `${label}: every row and title is drawn in its place`)
   }
-
-  // Same animated agent-row count at desktop 1440 and phone 390.
-  assert.equal(
-    desktopDown.capturedAtFlush.filter(i => !i.isHeader && (i.moving || i.entering)).length,
-    phoneDown.capturedAtFlush.filter(i => !i.isHeader && (i.moving || i.entering)).length,
-  )
 
   // Moving UP across groups (Idle -> Working above Idle): headings are never covered and staying rows still slide.
   const movedUp = makeAgents([
@@ -327,7 +330,7 @@ test("Row 1717: moving an agent across status groups animates without ever overl
   assert.ok(desktopUp.capturedAtFlush.length > 0, "desktop-up: FLIP layout flush must run")
   assertZeroOverlapEveryFrame(desktopUp.capturedAtFlush, "desktop-up")
   const upChanged = desktopUp.capturedAtFlush.find(i => !i.isHeader && i.label.includes("a-w1"))
-  assert.ok(upChanged?.moving && upChanged.opacity === "" && upChanged.dx !== 0 && upChanged.dy === 0, "desktop-up: moved row is drawn at its new place without crossing rows")
+  assert.ok(upChanged && !upChanged.moving && upChanged.opacity === "" && upChanged.dx === 0 && upChanged.dy === 0, "desktop-up: moved row is drawn at its new place without crossing rows")
   const upSliding = desktopUp.capturedAtFlush.find(i => !i.isHeader && i.label.includes("a-w2"))
   assert.ok(upSliding?.moving && !upSliding.entering && upSliding.dy > 0, "desktop-up: staying row below vacated slot slides up smoothly")
   assert.match(upSliding.element.style.transition, /transform 220ms cubic-bezier\(0\.2, 0, 0, 1\)/)
@@ -393,16 +396,12 @@ test("Row 1717: with conversation search active, each agent moves or fades toget
 
     const w1Row = run.capturedAtFlush.find(i => i.kind === "row" && i.label.includes("a-w1"))!
     const w1Match = run.capturedAtFlush.find(i => i.kind === "match" && i.label.includes("a-w1"))!
-    assert.ok(w1Row.moving && w1Row.opacity === "" && w1Row.dx !== 0, `${label}: moved row Worker1 must be drawn and settle`)
-    assert.ok(w1Match.moving && w1Match.opacity === "", `${label}: Worker1 search-match line must be drawn with Worker1`)
-    assert.equal(w1Match.dx, w1Row.dx, `${label}: Worker1 search-match line must settle with Worker1`)
-    assert.equal(w1Match.dy, w1Row.dy, `${label}: Worker1 search-match line must share Worker1's vertical offset`)
-    assert.equal(w1Row.dy, 0, `${label}: Worker1 and its line stand at their final place from the first frame (row 2993)`)
+    for (const item of [w1Row, w1Match]) assert.ok(!item.moving && item.opacity === "" && item.dx === 0 && item.dy === 0, `${label}: ${item.label} stands at its final place, fully drawn, from the first frame (row 2993)`)
   }
 })
 
-test("row 2993: an agent's row is drawn in every frame while it goes Waiting, Working and Waiting again (desktop and phone)", async t => {
-  // The Working heading comes with the agent and goes with it, as for a single agent at work.
+test("row 2993: a change of state never fades a row or a group title, nor moves it sideways (desktop and phone)", async t => {
+  // The Working title comes with the agent and goes with it, as for a single agent at work.
   const waiting = makeAgents([
     makeRow("a-boss", "Boss", "waiting"),
     makeRow("a-w1", "Worker1", "waiting"),
@@ -413,21 +412,52 @@ test("row 2993: an agent's row is drawn in every frame while it goes Waiting, Wo
     makeRow("a-w1", "Worker1", "waiting"),
     makeRow("a-idle", "agent-1", "idle"),
   ])
+  // One agent to a group: the Waiting title itself comes and goes.
+  const alone = (status: PersonAgentStatus) => makeAgents([
+    makeRow("a-boss", "Boss", status),
+    makeRow("a-done", "Worker1", "done"),
+    makeRow("a-idle", "agent-1", "idle"),
+  ])
   for (const phone of [false, true]) {
-    const label = phone ? "phone" : "desktop"
-    const run = await runScenario(t, { phone, reducedMotion: false, initial: waiting, next: waiting })
-    // The third and fourth change arrive while the one before still moves (no transition has ended).
-    for (const [step, agents] of [["to Working", working], ["to Waiting", waiting], ["to Working again", working], ["to Waiting again", waiting]] as const) {
-      const shown = await run.show(agents)
-      const frames = rowFrames(shown, "a-boss")
-      assert.equal(frames.length, 15, `${label} ${step}: the row is in the list`)
-      const faint = frames.filter(frame => frame.opacity < 1)
-      assert.deepEqual(faint, [], `${label} ${step}: frames in which the row is not fully drawn: ${faint.map(f => `${f.ms}ms opacity ${f.opacity.toFixed(2)}`).join(", ")}`)
-      assert.deepEqual(frames.filter(frame => frame.top !== frames.at(-1)!.top), [], `${label} ${step}: the row stands at its final place in every frame`)
-      assert.ok(shown.capturedAtFlush.some(item => item.moving), `${label} ${step}: the change still moves softly (row 1073)`)
-      assertZeroOverlapEveryFrame(shown.capturedAtFlush, `${label} ${step}`)
+    for (const [name, first, second] of [["shared", waiting, working], ["alone", alone("waiting"), alone("working")]] as const) {
+      const label = `${phone ? "phone" : "desktop"} ${name}`
+      const run = await runScenario(t, { phone, reducedMotion: false, initial: first, next: first })
+      // The third and fourth change arrive while the one before still moves (no transition has ended).
+      for (const [step, agents] of [["to Working", second], ["to Waiting", first], ["to Working again", second], ["to Waiting again", first]] as const) {
+        const shown = await run.show(agents)
+        assert.ok(shown.itemsAfter.some(element => itemName(element) === "row a-boss"), `${label} ${step}: the row is in the list`)
+        assert.deepEqual(disturbed(shown), [], `${label} ${step}: faint or sideways`)
+        const boss = shown.itemsAfter.find(element => itemName(element) === "row a-boss")!
+        const frames = itemFrames(shown, boss)
+        assert.deepEqual(frames.filter(frame => frame.top !== frames.at(-1)!.top), [], `${label} ${step}: the row stands at its final place in every frame`)
+        assertZeroOverlapEveryFrame(shown.capturedAtFlush, `${label} ${step}`)
+      }
     }
   }
+})
+
+test("row 2993: an agent that leaves a folded group is not new, and what is really new still fades in", async t => {
+  // Two changes at once: one agent comes out of the folded Idle group, another goes to Waiting.
+  const before = makeAgents([
+    makeRow("a-idle", "agent-1", "idle"),
+    makeRow("a-boss", "Boss", "working"),
+    makeRow("a-done", "Worker1", "done"),
+  ])
+  const after = makeAgents([
+    makeRow("a-idle", "agent-1", "working"),
+    makeRow("a-boss", "Boss", "waiting"),
+    makeRow("a-done", "Worker1", "done"),
+  ])
+  for (const phone of [false, true]) {
+    const run = await runScenario(t, { phone, reducedMotion: false, initial: before, next: before, collapsed: ["idle"] })
+    assert.deepEqual(disturbed(await run.show(after)), [], `${phone ? "phone" : "desktop"}: faint or sideways`)
+  }
+
+  // An agent that was not in the list, in a group of its own: its row and title keep their entrance.
+  const joined = makeAgents([...after.rows, makeRow("a-new", "Worker2", "blocked")].map(row => row.agent_id === "a-boss" ? { ...row, status: "working" as const } : row))
+  const run = await runScenario(t, { phone: false, reducedMotion: false, initial: after, next: after })
+  const shown = await run.show(joined)
+  assert.deepEqual(shown.capturedAtFlush.filter(item => item.entering).map(item => itemName(item.element)).sort(), ["row a-new", "title blocked"])
 })
 
 test("row 2476: useScrollIndicator coalesces within one animation frame without stepping, skips redundant writes, and promotes thumb + off-screen rows", async t => {

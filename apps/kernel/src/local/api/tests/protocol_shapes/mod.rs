@@ -37,6 +37,7 @@ mod assistants;
 mod browser_artifact;
 mod browser_import;
 mod browser_mirror;
+mod browser_prefetch;
 mod calls;
 mod client_catalog_revisions;
 mod cloud_relay;

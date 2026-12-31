@@ -1287,6 +1287,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .leased_agent_cleanup_phases
                 .insert(leased_agent_id.to_string(), phase);
         }
+        let _ = self.reject_queued_leased_prompt_steers_for_agent(leased_agent_id);
         self.app.leased_agent_cleanup_phases.remove(leased_agent_id);
         self.app.leased_agents.remove(leased_agent_id);
         self.app

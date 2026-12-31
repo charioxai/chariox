@@ -116,8 +116,23 @@ impl BackgroundTurn {
     }
 
     async fn start_with(provider: &str, submitter: Submitter, path: OutputPath) -> Self {
+        Self::start_with_config(
+            crate::config::DaemonConfig::for_tests(),
+            provider,
+            submitter,
+            path,
+        )
+        .await
+    }
+
+    async fn start_with_config(
+        config: crate::config::DaemonConfig,
+        provider: &str,
+        submitter: Submitter,
+        path: OutputPath,
+    ) -> Self {
         let worktree = crate::test_support::TestWorktree::new("background-tool-settlement");
-        let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+        let mut app = DaemonApp::bootstrap(config).unwrap();
         let (session, agent) = crate::app::KernelSessionService::new(&mut app)
             .create_session(worktree.session_request())
             .unwrap();
@@ -742,4 +757,567 @@ async fn a_late_finish_keeps_the_provenance_of_its_launch_cases() {
         )
         .await;
     }
+}
+
+impl BackgroundTurn {
+    async fn all_history_sequences(&self) -> Vec<u64> {
+        self.runtime
+            .flush_provider_history(&self.run)
+            .await
+            .unwrap();
+        let mut sequences = self
+            .runtime
+            .owned
+            .operational_history_store
+            .query_events(crate::history::HistoryEventQuery::default())
+            .unwrap()
+            .into_iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>();
+        sequences.sort_unstable();
+        sequences
+    }
+
+    async fn assert_contiguous_sequences(&self, context: &str) -> u64 {
+        let sequences = self.all_history_sequences().await;
+        let max = *sequences.last().expect("history must not be empty");
+        let expected: Vec<u64> = (1..=max).collect();
+        assert_eq!(
+            sequences, expected,
+            "{context}: stored history sequences must have no gaps"
+        );
+        max
+    }
+
+    async fn finish_turn_and_start_next(&self, prompt: &str) {
+        self.runtime
+            .owned
+            .complete_local_prompt_without_advance(&self.session, &self.agent, Some(&self.run))
+            .unwrap();
+        self.runtime
+            .app
+            .lock()
+            .await
+            .submit_prompt(
+                &self.session,
+                &self.attachment,
+                Some(&self.agent),
+                prompt,
+                Vec::new(),
+            )
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn row2735_background_command_ending_after_its_turn_does_not_skip_a_history_sequence() {
+    let turn = BackgroundTurn::start().await;
+    let launch_row = turn.stored_events_of("toolu_bg").await.pop().unwrap();
+    turn.finish_turn_and_start_next("next turn after launch")
+        .await;
+    let max_before_bg_finish = turn.assert_contiguous_sequences("before late finish").await;
+
+    // The background command ends after its turn: rewritten in place, must not burn a sequence.
+    turn.apply(vec![tool_chunk(&lifecycle("claude_background_finished"))])
+        .await;
+    let updated_row = turn.stored_events_of("toolu_bg").await.pop().unwrap();
+    assert_eq!(updated_row.sequence, launch_row.sequence);
+    assert!(updated_row
+        .content
+        .as_deref()
+        .is_some_and(|content| content.contains("\"finished_at_ms\":1")));
+
+    // The very next appended entry must take `max_before_bg_finish + 1` with zero gap.
+    let mut newer = lifecycle("claude_foreground_completed");
+    newer["id"] = serde_json::json!("toolu_after_bg_finish");
+    turn.apply(vec![tool_chunk(&newer)]).await;
+    let newer_row = turn
+        .stored_events_of("toolu_after_bg_finish")
+        .await
+        .pop()
+        .unwrap();
+    assert_eq!(
+        newer_row.sequence,
+        max_before_bg_finish + 1,
+        "next new entry after an in-place background rewrite must get the very next sequence"
+    );
+    turn.assert_contiguous_sequences("after late finish and next append")
+        .await;
+}
+
+#[tokio::test]
+async fn row2735_two_background_commands_ending_at_once_do_not_skip_history_sequences() {
+    // Part 1: two background commands finish in the same batch alongside a new entry.
+    let turn = BackgroundTurn::start().await;
+    let bg1_seq = turn
+        .stored_events_of("toolu_bg")
+        .await
+        .pop()
+        .unwrap()
+        .sequence;
+    let bg2_seq = turn
+        .stored_events_of("call_sleep")
+        .await
+        .pop()
+        .unwrap()
+        .sequence;
+    turn.finish_turn_and_start_next("turn with batched finishes")
+        .await;
+    let max_before = turn
+        .assert_contiguous_sequences("before batched finishes")
+        .await;
+
+    let mut newer = lifecycle("claude_foreground_completed");
+    newer["id"] = serde_json::json!("toolu_between_two_bg");
+    turn.apply(vec![
+        tool_chunk(&lifecycle("claude_background_finished")),
+        tool_chunk(&newer),
+        tool_chunk(&lifecycle("codex_background_finished")),
+    ])
+    .await;
+
+    assert_eq!(
+        turn.stored_events_of("toolu_bg")
+            .await
+            .pop()
+            .unwrap()
+            .sequence,
+        bg1_seq
+    );
+    assert_eq!(
+        turn.stored_events_of("call_sleep")
+            .await
+            .pop()
+            .unwrap()
+            .sequence,
+        bg2_seq
+    );
+    let newer_row = turn
+        .stored_events_of("toolu_between_two_bg")
+        .await
+        .pop()
+        .unwrap();
+    assert_eq!(newer_row.sequence, max_before + 1);
+    let max_after_batch = turn
+        .assert_contiguous_sequences("after two batched background finishes")
+        .await;
+
+    // Part 2: two background commands end concurrently via separate apply calls (`tokio::join!`).
+    let mut bg3_launch = lifecycle("claude_background_launched");
+    bg3_launch["id"] = serde_json::json!("toolu_bg_c1");
+    let mut bg4_launch = lifecycle("codex_background_running");
+    bg4_launch["id"] = serde_json::json!("call_sleep_c2");
+    turn.apply(vec![tool_chunk(&bg3_launch), tool_chunk(&bg4_launch)])
+        .await;
+    turn.finish_turn_and_start_next("turn for concurrent finishes")
+        .await;
+    let max_before_concurrent = turn
+        .assert_contiguous_sequences("before concurrent finishes")
+        .await;
+    assert!(max_before_concurrent > max_after_batch);
+
+    let mut bg3_done = lifecycle("claude_background_finished");
+    bg3_done["id"] = serde_json::json!("toolu_bg_c1");
+    let mut bg4_done = lifecycle("codex_background_finished");
+    bg4_done["id"] = serde_json::json!("call_sleep_c2");
+    tokio::join!(
+        turn.apply(vec![tool_chunk(&bg3_done)]),
+        turn.apply(vec![tool_chunk(&bg4_done)]),
+    );
+
+    let mut after_concurrent = lifecycle("claude_foreground_completed");
+    after_concurrent["id"] = serde_json::json!("toolu_after_concurrent");
+    turn.apply(vec![tool_chunk(&after_concurrent)]).await;
+    let after_row = turn
+        .stored_events_of("toolu_after_concurrent")
+        .await
+        .pop()
+        .unwrap();
+    assert_eq!(after_row.sequence, max_before_concurrent + 1);
+    turn.assert_contiguous_sequences("after two concurrent background finishes")
+        .await;
+}
+
+#[tokio::test]
+async fn row2735_refused_history_write_does_not_skip_the_next_history_sequence() {
+    let turn = BackgroundTurn::start().await;
+    let launch_rows_before = turn.stored_events_of("toolu_bg").await.len();
+    turn.finish_turn_and_start_next("turn under refused writes")
+        .await;
+    let max_before = turn
+        .assert_contiguous_sequences("before refused writes")
+        .await;
+
+    let db_path = turn
+        .runtime
+        .owned
+        .operational_history_store
+        .path()
+        .to_path_buf();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+
+    // Case A: refused in-place UPDATE on a late background finish must NOT drop the completion;
+    // it logs a warning and falls back to appending as a new row with the next contiguous sequence.
+    db.execute_batch(
+        "CREATE TRIGGER row2735_refuse_update BEFORE UPDATE ON history_events \
+         BEGIN SELECT RAISE(ABORT, 'simulated refused update'); END;",
+    )
+    .unwrap();
+    turn.apply(vec![tool_chunk(&lifecycle("claude_background_finished"))])
+        .await;
+    db.execute_batch("DROP TRIGGER row2735_refuse_update;")
+        .unwrap();
+    let bg_after_refused_update = turn.stored_events_of("toolu_bg").await;
+    assert_eq!(
+        bg_after_refused_update.len(),
+        launch_rows_before + 1,
+        "a refused in-place update must fall back to appending the completion row instead of dropping it"
+    );
+    assert_eq!(
+        bg_after_refused_update.last().unwrap().sequence,
+        max_before + 1,
+        "fallback append after refused in-place update must take the next contiguous sequence"
+    );
+    assert!(
+        bg_after_refused_update
+            .last()
+            .unwrap()
+            .content
+            .as_deref()
+            .is_some_and(|content| content.contains("\"finished_at_ms\":1793700040000")),
+        "fallback appended row must hold the background completion payload"
+    );
+    let max_after_refused_update = turn
+        .assert_contiguous_sequences("after fallback append for refused in-place update")
+        .await;
+    assert_eq!(max_after_refused_update, max_before + 1);
+
+    // Case B: disabled capture must neither reserve a sequence nor stamp a phantom sequence.
+    turn.runtime
+        .owned
+        .operational_history_store
+        .set_capture_enabled(false);
+    let mut skipped_tool = lifecycle("claude_foreground_completed");
+    skipped_tool["id"] = serde_json::json!("toolu_capture_disabled");
+    let prepared_disabled = turn.runtime.owned.prepare_history_entries(
+        &turn.session,
+        vec![crate::history::SessionHistoryEntry::provider_output(
+            &turn.session,
+            &turn.run,
+            Some(&turn.agent),
+            TerminalOutputKind::ProviderTool,
+            Some("toolu_capture_disabled".into()),
+            skipped_tool.to_string(),
+        )],
+    );
+    assert_eq!(prepared_disabled.len(), 1);
+    assert_eq!(
+        prepared_disabled[0].sequence, None,
+        "prepare_history_entries must not reserve or emit a sequence when capture is disabled"
+    );
+    turn.runtime
+        .owned
+        .operational_history_store
+        .set_capture_enabled(true);
+
+    // The very next accepted write after disabled capture must take
+    // `max_after_refused_update + 1` with zero gap.
+    let mut after_update_refusal = lifecycle("claude_foreground_completed");
+    after_update_refusal["id"] = serde_json::json!("toolu_after_update_refusal");
+    turn.apply(vec![tool_chunk(&after_update_refusal)]).await;
+    let after_update_row = turn
+        .stored_events_of("toolu_after_update_refusal")
+        .await
+        .pop()
+        .unwrap();
+    assert_eq!(
+        after_update_row.sequence,
+        max_after_refused_update + 1,
+        "disabled capture must not skip the next sequence"
+    );
+    let max_after_update_recovery = turn
+        .assert_contiguous_sequences("after recovery from refused update")
+        .await;
+
+    // Case C: a refused INSERT leaves an honest gap and NEVER gives back or doubles a sequence.
+    db.execute_batch(
+        "CREATE TRIGGER row2735_refuse_insert BEFORE INSERT ON history_events \
+         BEGIN SELECT RAISE(ABORT, 'simulated refused insert'); END;",
+    )
+    .unwrap();
+    let mut refused_tool = lifecycle("claude_foreground_completed");
+    refused_tool["id"] = serde_json::json!("toolu_refused_insert");
+    let refused_entries = vec![crate::history::SessionHistoryEntry::provider_output(
+        &turn.session,
+        &turn.run,
+        Some(&turn.agent),
+        TerminalOutputKind::ProviderTool,
+        Some("toolu_refused_insert".into()),
+        refused_tool.to_string(),
+    )];
+    let prepared = turn
+        .runtime
+        .owned
+        .prepare_history_entries(&turn.session, refused_entries);
+    let refused_seq = prepared[0]
+        .sequence
+        .expect("enabled append reserves a sequence");
+    assert_eq!(refused_seq, max_after_update_recovery + 1);
+    let err = turn
+        .runtime
+        .owned
+        .append_prepared_history_entries(prepared)
+        .expect_err("insert trigger must refuse the history append");
+    assert!(
+        err.to_string().contains("simulated refused insert"),
+        "unexpected error: {err}"
+    );
+    db.execute_batch("DROP TRIGGER row2735_refuse_insert;")
+        .unwrap();
+
+    // Subsequent accepted entry gets a strictly higher sequence (never reusing `refused_seq`).
+    let mut accepted_tool = lifecycle("claude_foreground_completed");
+    accepted_tool["id"] = serde_json::json!("toolu_after_refusal");
+    turn.apply(vec![tool_chunk(&accepted_tool)]).await;
+    let accepted_row = turn
+        .stored_events_of("toolu_after_refusal")
+        .await
+        .pop()
+        .unwrap();
+    assert_eq!(
+        accepted_row.sequence,
+        refused_seq + 1,
+        "a failed append leaves an honest gap and never reuses a sequence number"
+    );
+}
+
+#[tokio::test]
+async fn row2735_program_change_after_background_in_place_rewrite_keeps_contiguous_sequences() {
+    let config = crate::config::DaemonConfig::for_tests();
+    let turn = BackgroundTurn::start_with_config(
+        config.clone(),
+        "claude-code",
+        Submitter::Person,
+        OutputPath::Structured,
+    )
+    .await;
+    let session_id = turn.session.clone();
+    let agent_id = turn.agent.clone();
+    let run_id = turn.run.clone();
+    let launch_row = turn.stored_events_of("toolu_bg").await.pop().unwrap();
+    turn.finish_turn_and_start_next("turn before program change")
+        .await;
+    let max_before = turn
+        .assert_contiguous_sequences("before late finish and restart")
+        .await;
+
+    turn.apply(vec![tool_chunk(&lifecycle("claude_background_finished"))])
+        .await;
+    let max_after_rewrite = turn
+        .assert_contiguous_sequences("right after late finish before restart")
+        .await;
+    assert_eq!(max_after_rewrite, max_before);
+
+    // Simulate a program change / restart on the same stored history database.
+    let call_sleep_row = turn.stored_events_of("call_sleep").await.pop().unwrap();
+    drop(turn);
+
+    let app_after_restart = DaemonApp::bootstrap(config.clone()).expect("restart daemon app");
+    let restarted_runtime = owned_runtime_state(&Arc::new(Mutex::new(app_after_restart))).await;
+    // A second background command launched before the program change ends after the restart:
+    // rewritten in place on the reopened store without taking a sequence number.
+    let late_after_restart = crate::history::SessionHistoryEntry::provider_output(
+        &session_id,
+        &run_id,
+        Some(&agent_id),
+        TerminalOutputKind::ProviderTool,
+        Some("call_sleep".into()),
+        lifecycle("codex_background_finished").to_string(),
+    );
+    let mut after_restart_tool = lifecycle("claude_foreground_completed");
+    after_restart_tool["id"] = serde_json::json!("toolu_after_restart");
+    let next_after_restart = crate::history::SessionHistoryEntry::provider_output(
+        &session_id,
+        &run_id,
+        Some(&agent_id),
+        TerminalOutputKind::ProviderTool,
+        Some("toolu_after_restart".into()),
+        after_restart_tool.to_string(),
+    );
+    let appended = restarted_runtime
+        .owned
+        .append_history_entries_in_turns(&session_id, vec![late_after_restart, next_after_restart]);
+    assert_eq!(appended.len(), 2);
+    assert!(
+        matches!(appended[0], Some((None, Some(_)))),
+        "background finish after program change must rewrite in place: {:?}",
+        appended[0]
+    );
+    assert_eq!(
+        appended[1].as_ref().and_then(|(seq, _)| *seq),
+        Some(max_before + 1),
+        "first entry after program change + late background finish must take the very next sequence"
+    );
+
+    let reopened = &restarted_runtime.owned.operational_history_store;
+    let mut sequences = reopened
+        .query_events(crate::history::HistoryEventQuery::default())
+        .unwrap()
+        .into_iter()
+        .map(|event| event.sequence)
+        .collect::<Vec<_>>();
+    sequences.sort_unstable();
+    let expected: Vec<u64> = (1..=max_before + 1).collect();
+    assert_eq!(sequences, expected);
+
+    // Both rewritten background tool rows must keep their original sequences and finished state.
+    for (tool_id, expected_seq) in [
+        ("toolu_bg", launch_row.sequence),
+        ("call_sleep", call_sleep_row.sequence),
+    ] {
+        let bg_rows = reopened
+            .load_session_events_for_agent_sequence_range(
+                &session_id,
+                &agent_id,
+                0,
+                i64::MAX as u64,
+            )
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event
+                    .to_session_history_entry()
+                    .is_some_and(|e| e.merge_key.as_deref() == Some(tool_id))
+            })
+            .collect::<Vec<_>>();
+        let latest_bg = bg_rows.last().unwrap();
+        assert_eq!(latest_bg.sequence, expected_seq, "{tool_id}");
+        assert!(
+            latest_bg
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("\"finished_at_ms\":1")),
+            "{tool_id}: {:?}",
+            latest_bg.content
+        );
+    }
+}
+
+#[tokio::test]
+async fn row2735_disabled_capture_streams_local_output_without_sequence_zero_and_marks_unread() {
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.history.operational.enabled = false;
+    let turn = BackgroundTurn::start_with_config(
+        config,
+        "claude-code",
+        Submitter::Person,
+        OutputPath::Structured,
+    )
+    .await;
+    let owner_user_id = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+    let _ = turn
+        .runtime
+        .owned
+        .terminal_stream
+        .drain_output_records(&turn.session, &turn.attachment);
+    let _ = turn
+        .runtime
+        .acknowledge_agent_output_seen(&turn.session, &turn.agent, &owner_user_id)
+        .await
+        .unwrap();
+    assert!(
+        !turn
+            .runtime
+            .owned
+            .session_store
+            .get_session(&turn.session)
+            .unwrap()
+            .agent_has_unread_output(&owner_user_id, &turn.agent),
+        "agent starts read before streaming unsequenced output"
+    );
+
+    let mut collected_text = String::new();
+    let mut collected_sequences = Vec::new();
+    for piece in ["One ", "two ", "three."] {
+        turn.apply(vec![ProviderPromptChunk {
+            kind: TerminalOutputKind::ProviderOutput,
+            merge_key: Some("local-msg-row2735".into()),
+            bytes: piece.as_bytes().to_vec(),
+        }])
+        .await;
+        let records = turn
+            .runtime
+            .owned
+            .terminal_stream
+            .drain_output_records(&turn.session, &turn.attachment);
+        assert!(!records.is_empty(), "chunk {piece:?} must stream live");
+        for record in records {
+            collected_sequences.push(record.sequence);
+            collected_text.push_str(&String::from_utf8_lossy(&record.bytes));
+        }
+    }
+
+    assert_eq!(collected_text, "One two three.");
+    assert!(
+        collected_sequences.iter().all(Option::is_none),
+        "disabled capture must emit sequence None (never Some(0)); got {collected_sequences:?}"
+    );
+    assert!(
+        turn.runtime
+            .owned
+            .session_store
+            .get_session(&turn.session)
+            .unwrap()
+            .agent_has_unread_output(&owner_user_id, &turn.agent),
+        "local structured output must still set the unread mark when history capture is disabled"
+    );
+
+    let ack = turn
+        .runtime
+        .acknowledge_agent_output_seen(&turn.session, &turn.agent, &owner_user_id)
+        .await
+        .unwrap();
+    assert!(
+        ack.changed,
+        "acknowledging unsequenced unread output must report changed"
+    );
+    assert!(
+        !turn
+            .runtime
+            .owned
+            .session_store
+            .get_session(&turn.session)
+            .unwrap()
+            .agent_has_unread_output(&owner_user_id, &turn.agent),
+        "acknowledging output seen must clear the unsequenced unread mark"
+    );
+
+    turn.apply(vec![ProviderPromptChunk {
+        kind: TerminalOutputKind::ProviderOutput,
+        merge_key: Some("local-msg-row2735-next".into()),
+        bytes: b"four.".to_vec(),
+    }])
+    .await;
+    let next_records = turn
+        .runtime
+        .owned
+        .terminal_stream
+        .drain_output_records(&turn.session, &turn.attachment);
+    assert!(next_records.iter().all(|record| record.sequence.is_none()));
+    assert!(
+        turn.runtime
+            .owned
+            .session_store
+            .get_session(&turn.session)
+            .unwrap()
+            .agent_has_unread_output(&owner_user_id, &turn.agent),
+        "later unsequenced output must set the unread mark again"
+    );
 }

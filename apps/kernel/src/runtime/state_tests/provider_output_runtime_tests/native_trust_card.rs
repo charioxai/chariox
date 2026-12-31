@@ -141,6 +141,7 @@ impl Room {
                 interaction_id: self.card.clone(),
                 choice_id: choice.into(),
                 custom_reply: None,
+                username: None,
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,

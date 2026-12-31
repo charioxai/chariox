@@ -18,6 +18,7 @@ export type WorkflowPublicationConfig = {
   session_id: string
   source_session_id?: string
   workflow_ref: string
+  workflow_name?: string
   endpoint_ref: string
   hook_id?: string
   queue_ref?: string

@@ -572,6 +572,330 @@ test("a schema 13 kernel with more Rooms than one snapshot page is paged with th
   await navigator.close()
 })
 
+test("row 2994: over 100 Rooms page completely and survive chunked deltas without losing older Rooms or their agents", async () => {
+  const { navigator, latest } = setup([entry("k1")])
+  await settle()
+  const link = latest("k1")!
+  const allRooms = Array.from({ length: 120 }, (_, i) => ({
+    id: `r-${String(i).padStart(3, "0")}`,
+    alias: `Room ${i}`,
+    agents: [{ id: `a-${i}`, alias: `agent-${i}` }],
+  }))
+  const full = snapshot(allRooms)
+  link.answer = request => {
+    if ("GetRoomListSnapshot" in request) {
+      return reply({
+        ...full,
+        inventory_version: "v1",
+        sessions: full.sessions.slice(0, 100),
+        sessions_total: 120,
+        sessions_next_cursor: "p2",
+      })
+    }
+    if ("ListRoomListSessions" in request) {
+      return {
+        RoomListSessionsListed: {
+          page: { sessions: full.sessions.slice(100), total: 120, next_cursor: null },
+        },
+      }
+    }
+    return {}
+  }
+  ready(link)
+  await settle()
+  assert.equal(roomsOf(navigator.rooms.get(), kernelId("k1")).rooms.length, 120)
+  assert.equal(navigator.agents.get()[kernelId("k1")]?.["r-115"]?.[0]?.id, "a-115")
+
+  // Two chunked room_list_rows_changed events sharing one inventory_version:
+  // chunk 1 adds r-120 and removes only truly deleted r-119; chunk 2 renames older Room r-115.
+  link.emit(rowsChanged(
+    snapshot([{ id: "r-120", alias: "Room 120", agents: [{ id: "a-120", alias: "agent-120" }] }]).sessions,
+    { sessions_total: 120, sessions_next_cursor: null, removed_session_ids: ["r-119"] },
+  ))
+  link.emit(rowsChanged(
+    snapshot([{ id: "r-115", alias: "Room 115 renamed", agents: [{ id: "a-115", alias: "agent-115" }] }]).sessions,
+    { sessions_total: 120, sessions_next_cursor: null },
+  ))
+  await settle()
+  const after = roomsOf(navigator.rooms.get(), kernelId("k1")).rooms
+  assert.equal(after.length, 120, "all 120 live Rooms stay present")
+  assert.equal(after.some(room => room.id === "r-119"), false, "truly deleted Room is removed")
+  assert.equal(after.find(room => room.id === "r-115")?.title, "Room 115 renamed", "chunk 2 updates older Room")
+  assert.equal(after.some(room => room.id === "r-120"), true, "new Room is added")
+  assert.equal(navigator.agents.get()[kernelId("k1")]?.["r-115"]?.[0]?.id, "a-115")
+  await navigator.close()
+})
+
+test("row 2994: omitting >16 KiB baseline rows still loads all Rooms on fresh connect, reconnect, and mid-paging mutations without older pages reverting newer rows", async () => {
+  const { navigator, latest, later } = setup([entry("k1")])
+  await settle()
+  const link = latest("k1")!
+
+  const makeRooms = (count: number, overrides: Readonly<Record<string, string>> = {}, omit = new Set<string>()) =>
+    Array.from({ length: count }, (_, i) => {
+      const id = `r-${String(i).padStart(3, "0")}`
+      return omit.has(id) ? null : { id, alias: overrides[id] ?? `Room ${i}` }
+    }).filter((row): row is { id: string; alias: string } => row !== null)
+
+  let serverVersion = "v1"
+  let serverRooms = snapshot(makeRooms(120))
+  const gate: { release: (() => void) | null } = { release: null }
+  const releaseGate = () => { const fn = gate.release; gate.release = null; assert.ok(fn, "page 2 should be in flight"); fn() }
+  let blockNextPage2 = false
+  let failPage2Once = false
+
+  link.answer = async request => {
+    if ("GetRoomListSnapshot" in request) {
+      const snap = serverRooms
+      const ver = serverVersion
+      return reply({
+        ...snap,
+        inventory_version: ver,
+        sessions: snap.sessions.slice(0, 100),
+        sessions_total: snap.sessions.length,
+        sessions_next_cursor: "p2",
+      })
+    }
+    if ("ListRoomListSessions" in request) {
+      const req = request.ListRoomListSessions as { inventory_version?: string }
+      const snapAtStart = serverRooms
+      const verAtStart = serverVersion
+      if (blockNextPage2) {
+        blockNextPage2 = false
+        await new Promise<void>(resolve => { gate.release = resolve })
+      }
+      if (failPage2Once) {
+        failPage2Once = false
+        throw new Error("Session activity changed during listing. Read the session list again.")
+      }
+      if (req.inventory_version && req.inventory_version !== verAtStart) {
+        throw new Error("Session activity changed during listing. Read the session list again.")
+      }
+      return {
+        RoomListSessionsListed: {
+          page: { sessions: snapAtStart.sessions.slice(100), total: snapAtStart.sessions.length, next_cursor: null },
+        },
+      }
+    }
+    return {}
+  }
+
+  // 1. Fresh connect: subscription omits >16 KiB baseline RoomListRowsChanged and emits only room_list_changed.
+  ready(link)
+  link.emit({ event: "room_list_changed", inventory_version: "v1" } as unknown as KernelEventRecord)
+  await settle()
+  assert.equal(roomsOf(navigator.rooms.get(), kernelId("k1")).rooms.length, 120, "fresh connect loads all 120 Rooms")
+
+  // 2. Lost line & reconnect: while offline r-118 is deleted, r-115 is renamed, r-120 is added;
+  // reconnect emits transport_resumed + room_list_changed (no baseline rows event).
+  serverVersion = "v2"
+  serverRooms = snapshot([...makeRooms(120, { "r-115": "After Reconnect" }, new Set(["r-118"])), { id: "r-120", alias: "Room 120" }])
+  link.emit({ event: "transport_resumed" } as KernelEventRecord)
+  link.emit({ event: "room_list_changed", inventory_version: "v2" } as unknown as KernelEventRecord)
+  await later()
+  const afterReconnect = roomsOf(navigator.rooms.get(), kernelId("k1")).rooms
+  assert.equal(afterReconnect.length, 120, "reconnect loads all 120 current Rooms")
+  assert.equal(afterReconnect.some(r => r.id === "r-118"), false, "deleted Room stays gone after reconnect")
+  assert.equal(afterReconnect.find(r => r.id === "r-115")?.title, "After Reconnect")
+  assert.equal(afterReconnect.some(r => r.id === "r-120"), true)
+
+  // 3. Ordering race A: page 1 + page 2 answer with v2, while a newer v3 rows event (deleting r-117 and
+  // renaming r-115 -> "Newer v3") arrives before page 2's response lands. The earlier v2 page read must
+  // NOT bring r-117 back or overwrite "Newer v3".
+  blockNextPage2 = true
+  link.emit({ event: "room_list_changed", inventory_version: "v2" } as unknown as KernelEventRecord)
+  await later()
+  assert.ok(gate.release, "page 2 should be in flight")
+  serverVersion = "v3"
+  serverRooms = snapshot([...makeRooms(120, { "r-115": "Newer v3" }, new Set(["r-118", "r-117"])), { id: "r-120", alias: "Room 120" }])
+  link.emit(rowsChanged(
+    snapshot([{ id: "r-115", alias: "Newer v3" }]).sessions,
+    { inventory_version: "v3", sessions_total: 119, removed_session_ids: ["r-117"] },
+  ))
+  releaseGate()
+  await settle()
+  const afterRaceA = roomsOf(navigator.rooms.get(), kernelId("k1")).rooms
+  assert.equal(afterRaceA.length, 119)
+  assert.equal(afterRaceA.some(r => r.id === "r-117"), false, "earlier page read must not resurrect removed r-117")
+  assert.equal(afterRaceA.find(r => r.id === "r-115")?.title, "Newer v3", "earlier page read must not overwrite newer row")
+
+  // 4. Ordering race B: between page 1 (v3) and page 2, v4 arrives (r-115 -> "Mid v4") and then v5 happens
+  // on the kernel (r-115 -> "Latest v5", r-116 deleted). Page 2 rejects with room_list_changed and retries at v5.
+  // The stale v4 event queued during attempt 1 must NOT overwrite attempt 2's newer v5 snapshot.
+  blockNextPage2 = true
+  failPage2Once = true
+  link.emit({ event: "room_list_changed", inventory_version: "v3" } as unknown as KernelEventRecord)
+  await later()
+  assert.ok(gate.release, "attempt 1 page 2 should be in flight")
+  link.emit(rowsChanged(
+    snapshot([{ id: "r-115", alias: "Mid v4" }]).sessions,
+    { inventory_version: "v4", sessions_total: 119, removed_session_ids: [] },
+  ))
+  serverVersion = "v5"
+  serverRooms = snapshot([...makeRooms(120, { "r-115": "Latest v5" }, new Set(["r-118", "r-117", "r-116"])), { id: "r-120", alias: "Room 120" }])
+  releaseGate()
+  await settle()
+  const afterRaceB = roomsOf(navigator.rooms.get(), kernelId("k1")).rooms
+  assert.equal(afterRaceB.length, 118)
+  assert.equal(afterRaceB.some(r => r.id === "r-116"), false, "deleted Room r-116 stays removed after retry")
+  assert.equal(afterRaceB.find(r => r.id === "r-115")?.title, "Latest v5", "stale v4 delta from attempt 1 must not overwrite attempt 2's newer v5 row")
+
+  await navigator.close()
+})
+
+test("row 2994: one inventory_version split into three parts applies all three, replays idempotently, and survives a snapshot read between part one and two", async () => {
+  const { navigator, latest, later } = setup([entry("k1")])
+  await settle()
+  const link = latest("k1")!
+
+  const makeRooms = (overrides: Readonly<Record<string, string>> = {}, omit = new Set<string>(), extra: readonly { id: string; alias: string }[] = []) => [
+    ...Array.from({ length: 120 }, (_, i) => {
+      const id = `r-${String(i).padStart(3, "0")}`
+      return omit.has(id) ? null : { id, alias: overrides[id] ?? `Room ${i}` }
+    }).filter((row): row is { id: string; alias: string } => row !== null),
+    ...extra,
+  ]
+
+  let serverVersion = "v1"
+  let serverGeneratedAt = 100
+  let serverRooms = snapshot(makeRooms())
+  const readGate: { release: (() => void) | null } = { release: null }
+  const releaseReadGate = () => { const fn = readGate.release; readGate.release = null; assert.ok(fn, "snapshot read should be in flight"); fn() }
+  let holdSnapshotRead = false
+
+  link.answer = async request => {
+    if ("GetRoomListSnapshot" in request) {
+      const snap = serverRooms
+      const ver = serverVersion
+      const gen = serverGeneratedAt
+      if (holdSnapshotRead) {
+        holdSnapshotRead = false
+        await new Promise<void>(resolve => { readGate.release = resolve })
+      }
+      return reply({
+        ...snap,
+        inventory_version: ver,
+        generated_at_ms: gen,
+        sessions: snap.sessions.slice(0, 100),
+        sessions_total: snap.sessions.length,
+        sessions_next_cursor: "p2",
+      })
+    }
+    if ("ListRoomListSessions" in request) {
+      return {
+        RoomListSessionsListed: {
+          page: { sessions: serverRooms.sessions.slice(100), total: serverRooms.sessions.length, next_cursor: null },
+        },
+      }
+    }
+    return {}
+  }
+
+  ready(link)
+  await settle()
+  assert.equal(roomsOf(navigator.rooms.get(), kernelId("k1")).rooms.length, 120)
+
+  // 1. One inventory_version ("v2") arrives in three parts:
+  //    part 1 adds r-120; part 2 removes r-119; part 3 renames r-115.
+  const part1 = rowsChanged(
+    snapshot([{ id: "r-120", alias: "Room 120" }]).sessions,
+    { inventory_version: "v2", generated_at_ms: 200, sessions_total: 120, sessions_next_cursor: null },
+  )
+  const part2 = rowsChanged(
+    [],
+    { inventory_version: "v2", generated_at_ms: 200, sessions_total: 120, sessions_next_cursor: null, removed_session_ids: ["r-119"] },
+  )
+  const part3 = rowsChanged(
+    snapshot([{ id: "r-115", alias: "Room 115 v2" }]).sessions,
+    { inventory_version: "v2", generated_at_ms: 200, sessions_total: 120, sessions_next_cursor: null },
+  )
+  link.emit(part1)
+  link.emit(part2)
+  link.emit(part3)
+  await settle()
+  const afterThree = roomsOf(navigator.rooms.get(), kernelId("k1")).rooms
+  assert.equal(afterThree.length, 120, "all three parts of v2 apply without dropping parts 2 or 3")
+  assert.equal(afterThree.some(r => r.id === "r-120"), true, "part 1 applied")
+  assert.equal(afterThree.some(r => r.id === "r-119"), false, "part 2 removal applied")
+  assert.equal(afterThree.find(r => r.id === "r-115")?.title, "Room 115 v2", "part 3 rename applied")
+
+  // 2. Replaying the exact same three parts once more changes nothing.
+  const beforeReplay = afterThree.map(r => `${r.id}:${r.title}`).sort()
+  link.emit(part1)
+  link.emit(part2)
+  link.emit(part3)
+  await settle()
+  const afterReplay = roomsOf(navigator.rooms.get(), kernelId("k1")).rooms.map(r => `${r.id}:${r.title}`).sort()
+  assert.deepEqual(afterReplay, beforeReplay, "replaying the same three parts changes nothing")
+
+  // 3. A page that reads the list between part 1 and part 2 of "v3" still ends with every Room:
+  //    server is at v3 (r-121 added, r-118 removed, r-114 renamed).
+  serverVersion = "v3"
+  serverGeneratedAt = 300
+  serverRooms = snapshot(makeRooms(
+    { "r-115": "Room 115 v2", "r-114": "Room 114 v3" },
+    new Set(["r-119", "r-118"]),
+    [{ id: "r-120", alias: "Room 120" }, { id: "r-121", alias: "Room 121" }],
+  ))
+  const v3Part1 = rowsChanged(
+    snapshot([{ id: "r-121", alias: "Room 121" }]).sessions,
+    { inventory_version: "v3", generated_at_ms: 300, sessions_total: 120, sessions_next_cursor: null },
+  )
+  const v3Part2 = rowsChanged(
+    [],
+    { inventory_version: "v3", generated_at_ms: 300, sessions_total: 120, sessions_next_cursor: null, removed_session_ids: ["r-118"] },
+  )
+  const v3Part3 = rowsChanged(
+    snapshot([{ id: "r-114", alias: "Room 114 v3" }]).sessions,
+    { inventory_version: "v3", generated_at_ms: 300, sessions_total: 120, sessions_next_cursor: null },
+  )
+  // Part 1 arrives; then a full snapshot read starts before part 2 & part 3 arrive.
+  link.emit(v3Part1)
+  holdSnapshotRead = true
+  link.emit({ event: "room_list_changed", inventory_version: "v3" } as unknown as KernelEventRecord)
+  await later()
+  assert.ok(readGate.release, "snapshot read between part 1 and part 2 should be in flight")
+  link.emit(v3Part2)
+  link.emit(v3Part3)
+  releaseReadGate()
+  await settle()
+  const afterMidRead = roomsOf(navigator.rooms.get(), kernelId("k1")).rooms
+  assert.equal(afterMidRead.length, 120, "reading between part 1 and part 2 ends with all 120 Rooms")
+  assert.equal(afterMidRead.some(r => r.id === "r-121"), true, "part 1 Room present")
+  assert.equal(afterMidRead.some(r => r.id === "r-118"), false, "part 2 removed Room stays gone")
+  assert.equal(afterMidRead.find(r => r.id === "r-114")?.title, "Room 114 v3", "part 3 renamed Room present")
+
+  // Also cover the case where the read returns an EARLIER snapshot (v3) while v4 arrives in 3 parts during the read.
+  const v4Part1 = rowsChanged(
+    snapshot([{ id: "r-122", alias: "Room 122" }]).sessions,
+    { inventory_version: "v4", generated_at_ms: 400, sessions_total: 120, sessions_next_cursor: null },
+  )
+  const v4Part2 = rowsChanged(
+    [],
+    { inventory_version: "v4", generated_at_ms: 400, sessions_total: 120, sessions_next_cursor: null, removed_session_ids: ["r-117"] },
+  )
+  const v4Part3 = rowsChanged(
+    snapshot([{ id: "r-113", alias: "Room 113 v4" }]).sessions,
+    { inventory_version: "v4", generated_at_ms: 400, sessions_total: 120, sessions_next_cursor: null },
+  )
+  holdSnapshotRead = true
+  link.emit({ event: "room_list_changed", inventory_version: "v3" } as unknown as KernelEventRecord)
+  await later()
+  assert.ok(readGate.release, "v3 read should be in flight")
+  link.emit(v4Part1)
+  link.emit(v4Part2)
+  link.emit(v4Part3)
+  releaseReadGate()
+  await settle()
+  const afterV4 = roomsOf(navigator.rooms.get(), kernelId("k1")).rooms
+  assert.equal(afterV4.length, 120, "all 3 parts of newer v4 replay cleanly onto earlier v3 read")
+  assert.equal(afterV4.some(r => r.id === "r-122"), true, "v4 part 1 replayed")
+  assert.equal(afterV4.some(r => r.id === "r-117"), false, "v4 part 2 removal replayed")
+  assert.equal(afterV4.find(r => r.id === "r-113")?.title, "Room 113 v4", "v4 part 3 rename replayed")
+
+  await navigator.close()
+})
+
 test("closing the Navigator closes every link and stops watching the directory", async () => {
   const { navigator, directory, links } = setup([entry("k1"), entry("k2")])
   await settle()

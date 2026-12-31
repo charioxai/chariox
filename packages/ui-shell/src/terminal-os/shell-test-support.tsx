@@ -247,6 +247,7 @@ export class FakeKernel implements KernelLink {
     { id: "gemini", display_name: "Gemini", capabilities: ["duplex"], configured: false },
   ]
   interactions: readonly Record<string, unknown>[] = []
+  lastCompletedTurnOutcome: Record<string, unknown> | null = null
   /** What the machine's history search answers (`SearchRecall`), and the texts it was asked for. */
   recall: readonly Record<string, unknown>[] = []
   recallSearches: string[] = []
@@ -310,13 +311,13 @@ export class FakeKernel implements KernelLink {
     const snapshot = reply.ClientCatalogSnapshot.snapshot
     for (const name of Object.keys(snapshot.revisions)) snapshot.revisions[name] = `${name}-${this.catalogRevision}`
     const catalog = snapshot.provider_catalog
-    const codex = catalog.all.find((entry: { id: string }) => entry.id === "codex")
-    const recordedModel = codex.models["demo-model"]
+    const codex = catalog.all.find((entry: { id: string }) => entry.id === "codex")!
+    const recordedModel = codex.models["demo-model"]!
     const model = (id: string, variants: readonly string[]) => [id, { ...recordedModel, id, name: id, variants: Object.fromEntries(variants.map(variant => [variant, {}])) }] as const
     codex.models = Object.fromEntries([model("demo-model", ["low", "medium", "high"]), model("demo-model", ["low", "high"])])
-    const claude = catalog.all.find((entry: { id: string }) => entry.id === "claude-p")
-    const haiku = claude.models["claude-haiku-5-5"]
-    claude.models = { "claude-haiku-5-5": { ...haiku, variants: { low: haiku.variants.low, high: haiku.variants.high } } }
+    const claude = catalog.all.find((entry: { id: string }) => entry.id === "claude-p")!
+    const haiku = claude.models["claude-haiku-5-5"]!
+    claude.models = { "claude-haiku-5-5": { ...haiku, variants: { low: haiku.variants?.low!, high: haiku.variants?.high! } } }
     catalog.default["claude-p"] = "claude-haiku-5-5"
     catalog.connected = ["codex", "claude-p"]
     const account = (recorded: Record<string, unknown>, profile_id: string, label: string, is_default: boolean, auth_state: string) =>
@@ -414,7 +415,7 @@ export class FakeKernel implements KernelLink {
     sessionState.SessionState.room_workflows = roomWorkflows
     sessionState.SessionState.viewer_owns_room = this.viewerOwnsRoom
     sessionState.SessionState.session = { id: roomId, ...(this.roomPinned === null ? {} : { pinned: this.roomPinned }), alias: fresh?.alias ?? this.renamedTo ?? "Release", workflow_runs: this.workflowRuns, active_interactions: this.interactions, ...(this.agentDefaults ? { agent_defaults: this.agentDefaults } : {}), agents: [{ id: agentId, alias: fresh ? "starter" : "reviewer", provider: "codex", model: "demo-model", effort: "medium", ...this.agentSettings, ...(this.worktree ? { directory: this.worktree, worktree_id: this.worktree } : {}), ...(this.agentDefaults ? { effort: this.agentDefaults.effort } : {}), ...(this.usageLimitStop ? { usage_limit_stop: this.usageLimitStop } : {}) }, ...this.moreAgents.map(agent => ({ id: agent, alias: agent, provider: "codex", model: "demo-model", ...(this.otherUsageLimitStops.has(agent) ? { usage_limit_stop: this.otherUsageLimitStops.get(agent) } : {}) }))].filter(agent => !this.removedIds.has(agent.id) && !this.isSubAgent(agent.id)), prompt_states: { [agentId]: { active_prompt: this.activePrompt ? { id: this.activePrompt, status: "Running" } : null, queued_prompts: [{ id: "queued-1", prompt: "Queued prompt" }] } } }
-    sessionState.SessionState.agent_activity = { [agentId]: { unread_idle_output: this.unread, waiting: this.waiting, working: this.working, ...(this.agentLiveness ? { liveness: this.agentLiveness } : {}) } }
+    sessionState.SessionState.agent_activity = { [agentId]: { unread_idle_output: this.unread, waiting: this.waiting, working: this.working, ...(this.agentLiveness ? { liveness: this.agentLiveness } : {}), ...(this.lastCompletedTurnOutcome ? { last_completed_turn: { turn_id: "turn-1", outcome: this.lastCompletedTurnOutcome } } : {}) } }
     for (const agent of sessionState.SessionState.session.agents) if (this.archivedIds.has(agent.id)) (agent as { archived?: boolean }).archived = true
     for (const agent of sessionState.SessionState.session.agents) if (this.hiddenIds.has(agent.id)) (agent as { hidden?: boolean }).hidden = true
     if ("HideAgent" in request) {
@@ -710,6 +711,10 @@ export class FakeKernel implements KernelLink {
       this.archivedRooms = this.archivedRooms.filter(each => each.id !== roomId)
       return { SessionRestored: { session: { id: roomId, status: "Parked", alias: room?.alias ?? roomId } } } as T
     }
+    if ("ListArchivedSessions" in request) {
+      if (request.ListArchivedSessions !== null) throw new Error("invalid type: expected unit struct ListArchivedSessionsRequest (null)")
+      return { ArchivedSessionsListed: { sessions: this.archivedRooms } } as T
+    }
     if ("ListSessions" in request) {
       if (request.ListSessions !== null) throw new Error("invalid type: expected unit struct ListSessionsRequest (null)")
       if (this.listSessionsGate) await this.listSessionsGate
@@ -783,6 +788,17 @@ export class FakeKernel implements KernelLink {
             return updated
           }
           return { ...item, is_default: false }
+        })
+        if (!updated) throw new KernelRefusal("assistant not found")
+        return { Assistants: { result: { kind: "updated", assistant: updated } } }
+      }
+      case "clear_default": {
+        const id = String(command.assistant_id)
+        let updated: AssistantView | null = null
+        this.assistants = this.assistants.map(item => {
+          if (item.assistant_id !== id) return item
+          updated = { ...item, is_default: false, default_since_ms: null }
+          return updated
         })
         if (!updated) throw new KernelRefusal("assistant not found")
         return { Assistants: { result: { kind: "updated", assistant: updated } } }

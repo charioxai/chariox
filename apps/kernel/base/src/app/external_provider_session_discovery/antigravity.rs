@@ -342,6 +342,7 @@ fn antigravity_observed_turns_from_value(
                 text: user_text,
                 provider_turn_id: step_id,
                 observed_at_ms,
+                user_origin: Default::default(),
             }]
         }
         "PLANNER_RESPONSE" => {
@@ -358,6 +359,7 @@ fn antigravity_observed_turns_from_value(
                 text: agent_text,
                 provider_turn_id: step_id.clone(),
                 observed_at_ms,
+                user_origin: Default::default(),
             }];
             let status = value
                 .get("status")
@@ -377,6 +379,7 @@ fn antigravity_observed_turns_from_value(
                     text: format!("antigravity message completed\n{details}"),
                     provider_turn_id: step_id.map(|id| format!("{id}:completed")),
                     observed_at_ms,
+                    user_origin: Default::default(),
                 });
             }
             turns
@@ -515,6 +518,7 @@ fn read_antigravity_sqlite_observed_turns(
                     "antigravity:{provider_session_id}:u:{chunk_index}"
                 )),
                 observed_at_ms,
+                user_origin: Default::default(),
             });
         }
         if let Some(agent_text) = clean_observed_turn_text(Some("assistant"), agent_body) {
@@ -525,6 +529,7 @@ fn read_antigravity_sqlite_observed_turns(
                     "antigravity:{provider_session_id}:a:{chunk_index}"
                 )),
                 observed_at_ms,
+                user_origin: Default::default(),
             });
         }
     }

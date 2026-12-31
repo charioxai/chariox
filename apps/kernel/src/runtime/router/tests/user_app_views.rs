@@ -539,6 +539,7 @@ async fn user_app_view_detached_decision_uses_the_sessionless_reply_contract() {
         interaction_id: "detached-popup".into(),
         choice_id: "deny".into(),
         custom_reply: None,
+        username: None,
         passkey: None,
         passkey_remember_minutes: None,
         files: None,

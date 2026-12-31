@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { decodeMirror2Packet, resolveMirror2Sheets, validateMirror2Css, validateMirror2Packet, validateMirror2Record } from './browser-mirror2-security.js'
+import { JSDOM } from 'jsdom'
+import { decodeMirror2Packet, resolveMirror2Sheets, validMirror2Sprite, validateMirror2Css, validateMirror2Packet, validateMirror2Record } from './browser-mirror2-security.js'
 import type { Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
 
 test('Row 1449: validateMirror2Css rejects every forbidden CSS construct and CSS-escaped call while allowing safe mirror resources and Tailwind escapes', () => {
@@ -99,5 +100,79 @@ test('a malformed packet is refused by name, never with a program error', () => 
   assert.doesNotThrow(() => validateMirror2Record(element as Mirror2Record))
   for (const change of [{ attrs: null }, { attrs: 3 }, { attrs: [] }, { form: null }, { form: 'bad' }]) {
     assert.throws(() => validateMirror2Record({ ...element, ...change } as unknown as Mirror2Record), { message: clear }, JSON.stringify(change))
+  }
+})
+
+test('SVG fragment validator allows colon/dot/Unicode same-document IDs and refuses external, quoted, bracketed, and encoded forms', () => {
+  const allowedIds = ['#ai:x', '#ai:ph:caret-down', '#:r0:', '#:R19uludf6d6:-0', '#clip0_1:2', '#icon.arrow', '#ícono:1']
+  for (const frag of allowedIds) {
+    assert.doesNotThrow(() => validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'element', tag: 'use', ns: 'svg', attrs: { href: frag } }), `use href ${frag}`)
+    for (const attr of ['clip-path', 'mask', 'filter', 'fill']) {
+      assert.doesNotThrow(() => validateMirror2Record({ id: 'n4', parent: 'n2', kind: 'element', tag: 'rect', ns: 'svg', attrs: { [attr]: `url(${frag})` } }), `${attr}=url(${frag})`)
+      assert.doesNotThrow(() => validateMirror2Record({ id: 'n4', parent: 'n2', kind: 'element', tag: 'rect', ns: 'svg', attrs: { [attr]: `url("${frag}")` } }), `${attr}=url("${frag}")`)
+    }
+    assert.doesNotThrow(() => validateMirror2Css(`.x { clip-path: url("${frag}"); mask-image: url("${frag}"); }`), `CSS url("${frag}")`)
+  }
+
+  const refusedHrefs = [
+    'javascript:alert(1)',
+    '#javascript:alert(1)',
+    'data:image/svg+xml,<svg/>#x',
+    'http://evil.test/#x',
+    'https://evil.test/s.svg#x',
+    '//host#x',
+    '#a"b',
+    "#a'b",
+    '#a)b',
+    '#a(b',
+    '#a[b]',
+    '#a<b',
+    '#a\\b',
+    '#a b',
+    '#a\nb',
+    '#a\x00b',
+    '#a%22b',
+    '#a%29b',
+    '#a%3ab',
+    '%23ai:x',
+  ]
+  for (const bad of refusedHrefs) {
+    assert.throws(
+      () => validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'element', tag: 'use', ns: 'svg', attrs: { href: bad } }),
+      /unsafe mirror /,
+      `must refuse SVG href: ${JSON.stringify(bad)}`,
+    )
+    assert.throws(
+      () => validateMirror2Record({ id: 'n4', parent: 'n2', kind: 'element', tag: 'rect', ns: 'svg', attrs: { fill: `url(${bad})` } }),
+      /unsafe mirror /,
+      `must refuse SVG fill url(): ${JSON.stringify(bad)}`,
+    )
+    assert.throws(
+      () => validateMirror2Css(`.x { mask-image: url("${bad}"); }`),
+      /unsafe mirror CSS/,
+      `must refuse CSS url(): ${JSON.stringify(bad)}`,
+    )
+  }
+  assert.throws(
+    () => validateMirror2Record({ id: 'n4', parent: 'n2', kind: 'element', tag: 'rect', ns: 'svg', attrs: { fill: 'url("#ai:x\')' } }),
+    /unsafe mirror /,
+    'must refuse mismatched quotes in SVG url()',
+  )
+
+  const dom = new JSDOM('<!doctype html><body></body>')
+  const view = dom.window as unknown as Window & typeof globalThis
+  assert.equal(
+    validMirror2Sprite('<svg xmlns="http://www.w3.org/2000/svg"><symbol id="ai:x"><path fill="url(#:r0:)" d="M0 0h1"/></symbol><use href="#ai:x"/></svg>', view),
+    true,
+    'validMirror2Sprite allows colon IDs in href and url()',
+  )
+  for (const badSprite of [
+    '<svg xmlns="http://www.w3.org/2000/svg"><use href="https://evil.test/#x"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><use href="//host#x"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><use href="#a%22b"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><use href="#javascript:x"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><path fill="url(#a[b])"/></svg>',
+  ]) {
+    assert.equal(validMirror2Sprite(badSprite, view), false, `validMirror2Sprite must refuse: ${badSprite}`)
   }
 })

@@ -13,6 +13,7 @@ import { overviewStyles } from "./overview-styles.js"
 import { installOverviewStyles } from "./shell-sheets.js"
 import { useKeyPlatform } from "./key-platform.js"
 import type { Rebind, Shortcuts } from "./use-shortcuts.js"
+import "./press-styles.js"
 
 installOverviewStyles(overviewStyles)
 

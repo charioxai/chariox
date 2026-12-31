@@ -178,6 +178,7 @@ impl KernelRuntimeOwnedState {
                 reply: Some(reply),
                 withdrawn: false,
                 files: Vec::new(),
+                site_login: false,
             },
         );
         Ok(())

@@ -600,11 +600,27 @@ impl KernelRuntimeState {
                 .await
             {
                 if crate::error::is_agent_deadline_refusal(&error) {
+                    let target_name = subscription
+                        .agent_id
+                        .as_deref()
+                        .and_then(|agent_id| self.owned.agent_store.get_agent(agent_id).ok())
+                        .map(|agent| {
+                            agent
+                                .alias()
+                                .map(str::trim)
+                                .filter(|alias| !alias.is_empty())
+                                .unwrap_or_else(|| agent.agent_ref())
+                                .to_owned()
+                        });
                     self.park_agent_notification(
                         &subscription.subscription_id,
                         &envelope.occurrence_id,
                         store::subscription_settings::title_of(&envelope),
-                        error.to_string(),
+                        crate::error::agent_deadline_person_notice(
+                            target_name.as_deref(),
+                            None,
+                            &error,
+                        ),
                     );
                     parked.insert(subscription.subscription_id);
                     continue;

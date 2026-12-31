@@ -56,6 +56,7 @@ async function mountSoftwareUpdate(
     ownMachinesCount: 1,
     machineIdForKernel: () => "m1",
     reportedForMachine: () => true,
+    pendingForMachine: () => false,
     countForKernel: () => lines.length,
     outcomes: new Map(),
     check: () => {},

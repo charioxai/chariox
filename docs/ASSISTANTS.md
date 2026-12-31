@@ -23,13 +23,23 @@ already have as external agents. This note fixes the shape the kernel, the deskt
 | `thread` | `{ session_id, agent_id }` of its thread, see Hosting |
 | `created_at_ms` | |
 
-The person's default assistant is the one with the newest `default_since_ms` among the machines a client sees. Making an
-assistant the default stamps it on its own machine and clears the flag of the person's other assistants there; nothing is
-written to other machines, so no machine depends on another (AGENTS.md rule 8). When a machine's account changes, each
-person keeps a default of their own: one whose thread they can prompt. The list names every assistant of the machine and
-marks only the caller's default. Creating an assistant alone never moves that mark. When the marked assistant is deleted,
-the first remaining visible assistant fills in with time zero so an explicit choice on another machine wins.
-Hiding the default preserves its mark so that showing it again restores that choice.
+The person's default assistant is the one with the newest `default_since_ms` among the machines a client sees that is
+strictly newer than the newest `assistant_default_cleared_at_ms` across those machines; while the machine holding the
+newest decision (either a chosen default or a clear) is away for a short time (`DEFAULT_ASSISTANT_AWAY_GRACE_MS`, 5 min),
+the client keeps that decision instead of jumping to an older mark on another machine. Making an assistant the default
+stamps it on its own machine (strictly past any newer clear or default timestamp the client saw, via `after_ms`) and clears
+the flag of the person's other assistants there; clearing the default (`clear_default`) removes the mark without promoting
+another assistant and durably records a per-person `assistant_default_cleared_at_ms` on that machine (independent of any
+assistant Room, so deleting the cleared assistant keeps the clear). When two machines are seen together by a client after a
+clear, the client propagates the clear timestamp (`sync_cleared_at_ms`) to the older machine so it no longer depends on the
+clearing machine staying online. If a cleared machine stays away past the grace window without ever being seen alongside an
+offline machine that still holds an older mark, a client seeing only that older machine sees its older mark until the two
+are seen together; nothing is written to other machines by a kernel, so no machine depends on another (AGENTS.md rule 8).
+When a machine's account changes, each person keeps a default of their own: one whose thread they can prompt. The list
+names every assistant of the machine and marks only the caller's default. Creating an assistant alone never moves that
+mark. When the marked assistant is deleted, the first remaining visible assistant fills in with time zero (or one past an
+earlier local clear) so an explicit choice on another machine wins. Hiding the default preserves its mark so that showing
+it again restores that choice.
 
 ## Hosting: one machine, one hidden thread
 
@@ -116,6 +126,7 @@ One request, `Assistants { action, ... }` (owner clients and the owner's agents,
 | `create` | `name?`, `provider`, `model?`, `account_profile?`, `effort?`, `make_default` | `created { assistant }` |
 | `ensure_default` | `provider`, `model?`, `account_profile?`, `effort?` | `ensured { assistant, created }` |
 | `set_default` | `assistant_id` | `updated { assistant }` |
+| `clear_default` | `assistant_id` | `updated { assistant }` |
 | `rename` | `assistant_id`, `name` | `updated { assistant }` |
 | `delete` | `assistant_id` | `deleted { assistant_id }` (ends its thread and removes its folder) |
 
@@ -128,7 +139,7 @@ Prompting and reading the thread reuse the Room requests on `thread.session_id` 
 Every client learns about assistants like Rooms: `RoomListSnapshot.assistants` and an `assistants` row kind in the room
 list's change events, so desktop, phone and any machine see them appear, change and go.
 
-CLI: `chariox assistant list | new [--machine NAME] [--provider P --model M --account A] [--default] | default ID |
+CLI: `chariox assistant list | new [--machine NAME] [--provider P --model M --account A] [--default] | default [ID | --clear [ID]] |
 rename ID NAME | delete ID | prompt [ID] -- TEXT` (no ID: the default). Agents use the same requests through
 `chariox_kernel_request`.
 

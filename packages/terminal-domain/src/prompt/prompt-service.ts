@@ -20,16 +20,13 @@ import { promptSchedule } from "./prompt-schedule.js"
 import { readRoomSetup, listRoomWorktrees, suggestRoomName, type RoomSetup, type RoomWorktrees } from "./new-room.js"
 import { createStore, type Store } from "../store.js"
 import type { PromptFailure } from "./prompt-failure.js"
-import { createRoom, createWorkspaceDirectory, createWorkspaceWorktree } from "../launch/create-room.js"
-import { readRoomSlices } from "../launch/new-room-slices.js"
 import type { NewRoomSlice } from "../launch/new-room-form.js"
 import { readAgentSettings, readRoomSnapshot, record, records, text } from "../room/room-state.js"
 import { readLiveness, type RoomStopTarget } from "../room/wait-reason.js"
 import type { RoomListing } from "../room/room-session.js"
 import { hasSkillReferences } from "../skills/skills-references.js"
-import { submitWithSkills } from "../skills/skills-service.js"
 import type { SkillSelection } from "../requests/skills-v2-requests.js"
-import { createRoomInviteLink, type RoomLinkRequest } from "../room/room-invite-link.js"
+import type { RoomLinkRequest } from "../room/room-invite-link.js"
 
 export interface PromptAttachment {
   readonly url: string
@@ -44,6 +41,8 @@ export interface PendingUserPrompt {
   readonly agent: AgentRef
   readonly text: string
   readonly attachments: readonly PromptAttachment[]
+  /** Client-only byte sizes for staged attachments whose base64 contents are still being read. */
+  readonly attachmentSizes?: Readonly<Record<string, number>>
   /**
    * `accepted`: the kernel started the prompt; the row stays until the Room's transcript shows the turn (`promptId` is its turn id) or `acceptedRowLifetimeMs` passes.
    * `queued`: the kernel queued it behind the running turn; the row stays until the Room's queue lists it (`promptId` is its queue id) or `acceptedRowLifetimeMs` passes.
@@ -55,6 +54,8 @@ export interface PendingUserPrompt {
   readonly promptId?: string
   /** Room state read order when the kernel accepted/queued this row; fresher state without `promptId` prunes stale queued rows immediately. */
   readonly answeredRoomReadOrder?: number
+  /** Takes back a staged prompt while its files are still uploading, before SubmitPrompt leaves for the kernel. */
+  readonly cancel?: () => void
 }
 /**
  * Whether a prompt of this client is with the kernel and not answered yet. The kernel answers once the agent's program runs, which can take most of a minute, so the
@@ -223,6 +224,12 @@ export interface PromptService {
   removedNow(agent: AgentRef): boolean
   appliesAfterTurn(agent: AgentRef, field: PendingSettingField): boolean
   readonly pending: Store<readonly PendingUserPrompt[]>
+  /**
+   * Places a prompt in `pending` before its attachments finish reading so the person's prompt and
+   * file names stand in the transcript from Enter onward (Row 3026). Hand the returned `id` to
+   * `submit` to transition it in place, or call `release` if reading or sending aborts before `submit`.
+   */
+  stagePending?(agent: AgentRef, prompt: string, attachments: readonly PromptAttachment[], attachmentSizes?: Readonly<Record<string, number>>, cancel?: () => void): { readonly id: string; readonly release: () => void } | null
   /** What the person's last request to each agent ran into; one entry per agent and action, until it is dismissed. */
   readonly failures: Store<readonly PromptFailure[]>
   fail(failure: PromptFailure): void
@@ -230,7 +237,7 @@ export interface PromptService {
   prepare(target: PromptTarget): Promise<{ readonly link: KernelLink; readonly attachmentId: string } | null>
   /** `dispatched` is called as the prompt leaves for the kernel: from then on the kernel may have it. */
   /** `selections` are the skills the person picked for `$name` references; a prompt with a `$name` or a selection goes through the kernel's Skills service. */
-  submit(target: PromptTarget, prompt: string, attachments: readonly PromptAttachment[], dispatched?: () => void, selections?: readonly SkillSelection[]): Promise<void>
+  submit(target: PromptTarget, prompt: string, attachments: readonly PromptAttachment[], dispatched?: () => void, selections?: readonly SkillSelection[], stagedPendingId?: string, attachmentSizes?: Readonly<Record<string, number>>): Promise<void>
   pauseGoal(agent: AgentRef, goal?: { readonly id: string; readonly revision: number }): Promise<void>
   resumeGoal(agent: AgentRef, goal: { readonly id: string; readonly revision: number }): Promise<void>
   editGoal(agent: AgentRef, goal: { readonly id: string; readonly revision: number }, objective: string): Promise<void>
@@ -890,12 +897,12 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
       const state = await session(link, agent.sessionId), value = records(state.agents).find(value => value.id === agent.agentId)
       const workspaceId = text(value?.workspace_id) || text(state.workspace_id)
       if (!value || !workspaceId) throw new Error("The machine did not return this agent’s workspace. Refresh the Room before changing its worktree.")
-      const worktreeId = worktree.kind === "existing" ? worktree.path : await createWorkspaceWorktree(link, workspaceId)
+      const worktreeId = worktree.kind === "existing" ? worktree.path : await (await import("../launch/create-room.js")).createWorkspaceWorktree(link, workspaceId)
       if (worktree.kind === "create") named(agent, { worktree: [newWorktreeLabel, worktreeId] })
       await confirmConfiguration(agent, updateAgentConfigRequest({ sessionId: agent.sessionId, agentId: agent.agentId, workspaceId, worktreeId }), "AgentConfigUpdated")
     })),
     setWorkspace: (agent, workspace, create) => changeSettings(agent, { workspaceId: workspace, worktree: workspace }, () => use(agent.kernelId, async link => {
-      const workspaceId = create ? await createWorkspaceDirectory(link, workspace) : workspace
+      const workspaceId = create ? await (await import("../launch/create-room.js")).createWorkspaceDirectory(link, workspace) : workspace
       if (workspaceId !== workspace) named(agent, { workspaceId: [workspace, workspaceId], worktree: [workspace, workspaceId] })
       await confirmConfiguration(agent, updateAgentConfigRequest({ sessionId: agent.sessionId, agentId: agent.agentId, workspaceId, worktreeId: workspaceId }), "AgentConfigUpdated")
     })),
@@ -1004,6 +1011,16 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
     settingRefusals,
     dismissSettingRefusal: agent => settingRefusals.update(rows => rows.some(row => sameAgent(row.agent, agent)) ? rows.filter(row => !sameAgent(row.agent, agent)) : rows),
     pending,
+    stagePending(agent, prompt, attachments, attachmentSizes, cancel) {
+      if (promptSchedule(prompt)) return null
+      const localId = `prompt-${Date.now()}-${++sequence}`
+      const sentAtMs = Date.now()
+      pending.update(rows => [...rows, { id: localId, agent, text: prompt, attachments, ...(attachmentSizes ? { attachmentSizes } : {}), ...(cancel ? { cancel } : {}), state: "waiting", sentAtMs }])
+      return {
+        id: localId,
+        release: () => { pending.update(rows => rows.some(row => row.id === localId) ? rows.filter(row => row.id !== localId) : rows) },
+      }
+    },
     failures,
     fail: failure => failures.update(rows => {
       const held = rows.find(row => sameFailureSlot(row, failure.agent, failure.action))
@@ -1092,33 +1109,50 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
       const room = target.kind === "workflowNode" ? target.node : target.kind === "agent" || target.kind === "roomDefault" ? target.agent : null
       return room ? use(room.kernelId, link => attached(link, room.sessionId, async attachmentId => ({ link, attachmentId }))) : null
     },
-    async submit(target, prompt, attachments, dispatched, selections = []) {
-      if (target.kind === "none" || target.kind === "newRoom") return Promise.reject(new Error("Choose an agent or create a Room before sending."))
-      if (!prompt.trim() && attachments.length === 0) return Promise.reject(new Error("Write a prompt or attach a file first."))
+    async submit(target, prompt, attachments, dispatched, selections = [], stagedPendingId, attachmentSizes) {
+      const dropStaged = () => {
+        if (stagedPendingId) pending.update(rows => rows.some(row => row.id === stagedPendingId) ? rows.filter(row => row.id !== stagedPendingId) : rows)
+      }
+      if (target.kind === "none" || target.kind === "newRoom") { dropStaged(); return Promise.reject(new Error("Choose an agent or create a Room before sending.")) }
+      if (!prompt.trim() && attachments.length === 0) { dropStaged(); return Promise.reject(new Error("Write a prompt or attach a file first.")) }
       const schedule = promptSchedule(prompt)
       // `$name` is resolved by the kernel's Skills service, never by the plain prompt path.
       const skilled = selections.length > 0 || hasSkillReferences(prompt)
-      if (skilled && schedule) return Promise.reject(new Error("Scheduled prompts cannot use skills. Remove the $skill or send a normal prompt."))
-      if (schedule && attachments.length) return Promise.reject(new Error("Scheduled prompts cannot include attachments. Remove them or send a normal prompt."))
+      if (skilled && schedule) { dropStaged(); return Promise.reject(new Error("Scheduled prompts cannot use skills. Remove the $skill or send a normal prompt.")) }
+      if (schedule && attachments.length) { dropStaged(); return Promise.reject(new Error("Scheduled prompts cannot include attachments. Remove them or send a normal prompt.")) }
       const room = target.kind === "workflowNode" ? target.node : target.agent
       return use(room.kernelId, async (openedLink, openedFeed, opened) => {
         let link = openedLink, feed = openedFeed
         const agentId = target.kind === "workflowNode" ? await (await wf()).nodeAgent(link, target.node, session) : target.agent.agentId
-        if (!agentId) throw new Error("This target has no agent in the Room. Select another target.")
+        if (!agentId) { dropStaged(); throw new Error("This target has no agent in the Room. Select another target.") }
         if (schedule) {
+          dropStaged()
           dispatched?.()
           const reply = await link.send<Record<string, unknown>>({ CreateAgentTrigger: { session_id: room.sessionId, agent_id: agentId, ...schedule } })
           const created = record(reply.AgentTriggerCreated), returned = record(created?.trigger)
           if (record(created?.session)?.id !== room.sessionId || !text(returned?.id) || returned?.agent_id !== agentId) throw new Error("The machine did not confirm this scheduled prompt. Your draft is kept; check the Room before retrying.")
           return
         }
-        const localId = `prompt-${Date.now()}-${++sequence}`
+        const localId = stagedPendingId ?? `prompt-${Date.now()}-${++sequence}`
         let keepAccepted = false
         let currentConnection = opened
         const startedAtMs = Date.now()
         // A link whose last attempt failed is not up either: the prompt waits for a replacement, or for the evidence that ends the wait.
         const down = linkDown(link.status()) || link.status().state === "unreachable"
-        pending.update(rows => [...rows, { id: localId, agent: { ...room, agentId }, text: prompt, attachments, state: down ? "waiting" : "sending", sentAtMs: startedAtMs }])
+        pending.update(rows => {
+          const existing = stagedPendingId ? rows.find(row => row.id === localId) : undefined
+          const sizes = attachmentSizes ?? existing?.attachmentSizes
+          const nextRow: PendingUserPrompt = {
+            id: localId,
+            agent: { ...room, agentId },
+            text: prompt,
+            attachments,
+            ...(sizes ? { attachmentSizes: sizes } : {}),
+            state: down ? "waiting" : "sending",
+            sentAtMs: existing?.sentAtMs ?? startedAtMs,
+          }
+          return existing ? rows.map(row => row.id === localId ? nextRow : row) : [...rows, nextRow]
+        })
         const waitForReadyLink = async () => {
           const ready = await linkReady(room.kernelId, currentConnection)
           currentConnection = ready; link = ready.link; feed = ready.feed
@@ -1129,7 +1163,7 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
             if (/^\/sudo(?:\s|$)/.test(prompt.trim())) await waitFor(feed, passkeyFeedWaitMs)
             onDispatch()
             const reply = await (skilled
-              ? submitWithSkills(link, { action: "submit", session_id: room.sessionId, attachment_id: attachmentId, target_agent_id: agentId, prompt, attachments: [...attachments], selections: [...selections] })
+              ? (await import("../skills/skills-service.js")).submitWithSkills(link, { action: "submit", session_id: room.sessionId, attachment_id: attachmentId, target_agent_id: agentId, prompt, attachments: [...attachments], selections: [...selections] })
               : link.send<Record<string, unknown>>({ SubmitPrompt: { session_id: room.sessionId, attachment_id: attachmentId, target_agent_id: agentId, prompt, attachments } }, { expectedFailure: (_message, code) => code === "attachment_not_found" }))
             const submitted = record(reply.PromptSubmitted), outcome = record(submitted?.outcome)
             const started = record(outcome?.Started), queued = record(outcome?.Queued)
@@ -1188,6 +1222,9 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
           stoppedStarts.get(localId)?.("refused")
           stoppedStarts.delete(localId)
         }
+      }).catch(error => {
+        dropStaged()
+        throw error
       })
     },
     roomSetup: kernelId => use(kernelId, readRoomSetup),
@@ -1203,11 +1240,11 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
     },
     collaborators: () => collaboration?.crossAccountInvites ? collaboration.people() : Promise.resolve([]),
     canInviteByLink: collaboration?.crossAccountInvites === true,
-    inviteLink: (kernelId, request, origin) => use(kernelId, link => createRoomInviteLink(link, collaboration, request, origin)),
-    roomSlices(kernelId) { return use(kernelId, async link => readRoomSlices(await link.send({ ListSlices: null }))) },
+    inviteLink: (kernelId, request, origin) => use(kernelId, async link => (await import("../room/room-invite-link.js")).createRoomInviteLink(link, collaboration, request, origin)),
+    roomSlices(kernelId) { return use(kernelId, async link => (await import("../launch/new-room-slices.js")).readRoomSlices(await link.send({ ListSlices: null }))) },
     createRoom(kernelId, options, progress) {
       return use(kernelId, async link => {
-        const { created, agent, issues, options: prepared } = await createRoom(link, options, progress, collaboration)
+        const { created, agent, issues, options: prepared } = await (await import("../launch/create-room.js")).createRoom(link, options, progress, collaboration)
         if (issues.length > 0) creationIssues.update(current => ({ ...current, [JSON.stringify([kernelId, created.id])]: issues.join("\n") }))
         // The reply names the Room and its first agent, so its window can be drawn before the Room list or an attachment has it.
         const read = readRoomSnapshot({ SessionState: { session: { ...created, agents: [agent] }, agent_activity: {} } }, text(created?.id))

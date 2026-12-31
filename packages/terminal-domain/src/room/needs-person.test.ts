@@ -6,7 +6,7 @@ import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.f
 import { readRoomSnapshot } from "./room-state.js"
 import { isStoppedWork, requestAge } from "./request-words.js"
 
-const agent = (session: Record<string, unknown>) => readRoomSnapshot({ SessionState: { session: { id: "room", agents: [{ id: "a" }], ...session }, agent_activity: {} } }, "room").agents[0]!
+const agent = (session: Record<string, unknown>) => readRoomSnapshot(recordedSessionStateReply({ session: { id: "room", agents: [{ id: "a" }], ...session }, agent_activity: {} }), "room").agents[0]!
 
 // A generic task blocker keeps its recovery binding but is not a Question card.
 const taskRecovery = { surface: "hidden", id: "work-blocked-t0-2", kernel_operation_id: "work-blocked-t0-2", related_agent_id: "a", title: "Question", message: "a: Please resend the notification", choices: [{ id: "dismiss", label: "Dismiss" }, { id: "stop", label: "Stop" }], custom_choice: { id: "reply", label: "", min_length: 1 }, requested_at_ms: 1 }
@@ -18,7 +18,7 @@ test("a generic blocked task creates no automatic row or card and retains its re
   assert.deepEqual(agent({ agent_work: [blocked], active_interactions: [] }).banners, [], "the card not there yet, or answered while the task still reads blocked")
   const session = { id: "room", agents: [{ id: "a" }], agent_work: [blocked], active_interactions: [taskRecovery] }
   const before = structuredClone(session)
-  const projected = readRoomSnapshot({ SessionState: { session, agent_activity: {} } }, "room")
+  const projected = readRoomSnapshot(recordedSessionStateReply({ replaceSession: session, agent_activity: {} }), "room")
   assert.deepEqual(projected.decisions, [])
   assert.deepEqual(projected.operationStatuses, [])
   assert.deepEqual(session, before, "no display change answers, stops or resumes the task")
@@ -59,7 +59,7 @@ test("needsui the kernel's list of what a waiting agent would wake on reaches it
     { id: "wake-1", kind: "timer", label: "timer check", since_ms: 6, work_id: "t1", wait_started_at_ms: 5, cancel_wake_id: "wake-1" },
     { kind: "source", label: "lost its id" },
   ]
-  const shown = readRoomSnapshot({ SessionState: { session: { id: "room", agents: [{ id: "a" }, { id: "b" }] }, agent_activity: { a: { liveness: { waiting_events: events } } } } }, "room").agents
+  const shown = readRoomSnapshot(recordedSessionStateReply({ session: { id: "room", agents: [{ id: "a" }, { id: "b" }] }, agent_activity: { a: { liveness: { waiting_events: events } } } }), "room").agents
   assert.deepEqual(shown[0]!.waitEvents, [
     { id: "reg-1", label: "sub-agent sub-agent-1", taskId: "t1", waitStartedAtMs: 5, kind: "source", sinceMs: 5 },
     { id: "wake-1", label: "timer check", taskId: "t1", waitStartedAtMs: 5, kind: "timer", sinceMs: 6, cancelWakeId: "wake-1" },

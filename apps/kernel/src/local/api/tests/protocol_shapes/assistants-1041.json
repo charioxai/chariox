@@ -1,5 +1,5 @@
 {
-  "local": 1124,
+  "local": 1144,
   "requests": [
     {
       "Assistants": {
@@ -34,7 +34,21 @@
     {
       "Assistants": {
         "action": "set_default",
-        "assistant_id": "assistant-fedcba9876543210fedcba9876543210"
+        "assistant_id": "assistant-fedcba9876543210fedcba9876543210",
+        "after_ms": 1797240000000
+      }
+    },
+    {
+      "Assistants": {
+        "action": "clear_default",
+        "assistant_id": "assistant-fedcba9876543210fedcba9876543210",
+        "after_ms": 1797240000001
+      }
+    },
+    {
+      "Assistants": {
+        "action": "clear_default",
+        "sync_cleared_at_ms": 1797240000002
       }
     },
     {
@@ -91,7 +105,8 @@
               "activity": "working",
               "created_at_ms": 1797239000000
             }
-          ]
+          ],
+          "default_cleared_at_ms": 1797240000002
         }
       }
     },
@@ -165,6 +180,31 @@
             "activity": "working",
             "created_at_ms": 1797239000000
           }
+        }
+      }
+    },
+    {
+      "Assistants": {
+        "result": {
+          "kind": "default_cleared",
+          "assistant": {
+            "assistant_id": "assistant-fedcba9876543210fedcba9876543210",
+            "name": "Research",
+            "provider": "claude",
+            "model": null,
+            "account_profile": null,
+            "effort": "high",
+            "is_default": false,
+            "default_since_ms": null,
+            "thread": {
+              "session_id": "18f0bb",
+              "agent_id": "agent-2"
+            },
+            "machine_alias": "studio",
+            "activity": "working",
+            "created_at_ms": 1797239000000
+          },
+          "default_cleared_at_ms": 1797240000002
         }
       }
     },

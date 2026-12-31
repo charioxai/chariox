@@ -23,6 +23,13 @@ export type ProviderCommandCatalog = {
   display_name: string
   backends: ProviderBackend[]
   hosts_third_party_models: boolean
+  login_methods?: readonly {
+    value: string
+    label: string
+    vault_origin?: string
+    only_when_preferred?: boolean
+  }[]
+  reports_usage_meters?: boolean
   source: "shipped" | "discovered" | "merged"
   discovery: "none" | "provider_api" | "custom_files" | "driver"
   catalog_source?: "daemon" | "local_fallback"

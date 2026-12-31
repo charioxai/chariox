@@ -5,6 +5,8 @@
 // queue only in the change that stores the window the pop-out reports as showing it.
 import { activateWindowTab, isFrameVisibleOnDesk, minimizeWindow, revealWindow, showRoomAgent, switchDesk, type Desk, type ShellState, type WindowFrame } from "@chariox/terminal-os-model"
 import { applyWindowPopoutAction, isWindowPopoutAction, type WindowPopoutAction } from "./window-popout-actions.js"
+import { isPoppedOutFrame } from "./window-popout-target.js"
+export { isPoppedOutFrame } from "./window-popout-target.js"
 
 /**
  * Something the opener asks of a popped-out window: show one of its tabs (on an agent), or carry out an action about its Room (show the
@@ -28,9 +30,6 @@ function markOf(frame: WindowFrame | undefined): PopoutMark | null {
 }
 
 const frameOf = (state: ShellState, deskId: string, frameId: string) => state.desks.find(desk => desk.id === deskId)?.windows.find(frame => frame.id === frameId)
-
-/** Whether the window is open in its own browser tab, as the opener's state has it (also after the opener reloaded). */
-export const isPoppedOutFrame = (frame: WindowFrame | undefined): boolean => Array.isArray((frame?.popout as { requests?: unknown } | undefined)?.requests)
 
 /** The requests a popped-out window has not shown yet. */
 export const queuedRequests = (state: ShellState, deskId: string, frameId: string): readonly PopoutRequest[] => markOf(frameOf(state, deskId, frameId))?.requests ?? []

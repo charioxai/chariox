@@ -14,8 +14,9 @@ export interface RowsChange {
   readonly removedSessionIds: readonly string[]
   readonly assistants: readonly AssistantView[]
   readonly removedAssistantIds: readonly string[]
+  readonly assistantDefaultClearedAtMs?: number | null
   readonly launchTarget: LaunchTarget | null
-  readonly versions: Pick<PublicSnapshot, "inventory_version" | "structural_version" | "activity_revision" | "schema_version">
+  readonly versions: Pick<PublicSnapshot, "inventory_version" | "structural_version" | "activity_revision" | "schema_version" | "generated_at_ms">
 }
 
 const emptyRows: readonly never[] = []
@@ -56,8 +57,15 @@ export function readRowsChanged(event: object): RowsChange | null {
   if (!projects || !sessions || !removedProjectIds || !removedSessionIds || !assistants || !removedAssistantIds || typeof raw.inventory_version !== "string") return null
   return {
     projects, sessions, removedProjectIds, removedSessionIds, assistants, removedAssistantIds,
+    ...(typeof raw.assistant_default_cleared_at_ms === "number" ? { assistantDefaultClearedAtMs: raw.assistant_default_cleared_at_ms } : {}),
     launchTarget: object(raw.launch_target) as LaunchTarget | null,
-    versions: { inventory_version: raw.inventory_version, structural_version: raw.structural_version as string, activity_revision: raw.activity_revision as string, schema_version: raw.schema_version as number },
+    versions: {
+      inventory_version: raw.inventory_version,
+      structural_version: raw.structural_version as string,
+      activity_revision: raw.activity_revision as string,
+      schema_version: raw.schema_version as number,
+      ...(typeof raw.generated_at_ms === "number" ? { generated_at_ms: raw.generated_at_ms } : {}),
+    },
   }
 }
 
@@ -104,6 +112,7 @@ export function applyRowsChanged(held: PublicSnapshot, change: RowsChange): Publ
     ...change.versions,
     projects: replaced(held.projects ?? emptyRows, change.projects, change.removedProjectIds),
     ...(hasAssistantDelta ? { assistants: replacedAssistants(held.assistants ?? [], change.assistants, change.removedAssistantIds) } : {}),
+    ...(change.assistantDefaultClearedAtMs !== undefined ? { assistant_default_cleared_at_ms: change.assistantDefaultClearedAtMs } : {}),
     launch_target: change.launchTarget ?? held.launch_target ?? null,
   }
 }
