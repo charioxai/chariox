@@ -156,8 +156,8 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
   }
   useMachineCommands(table, envelope => {
     if (envelope.command.kind !== "view") return
-    // A phone page would cover the other tab.
-    if (envelope.command.tab === "images") setPhonePath([])
+    // A phone page would cover any other tab. The window decides on the switch during this same event; one it refuses leaves the page open.
+    if (envelope.command.tab !== undefined && envelope.command.tab !== "machines") queueMicrotask(() => { if (envelope.handled && envelope.code === undefined) setPhonePath([]) })
     // A command that names a tab belongs to the window, which passes the rest on once that tab shows.
     if (envelope.command.tab !== undefined || table.current?.closest("[role='tabpanel'][hidden]")) return
     for (const change of ["expand", "collapse", "toggle"] as const) {
