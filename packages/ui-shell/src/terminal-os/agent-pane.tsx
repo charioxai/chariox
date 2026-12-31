@@ -212,10 +212,10 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   const selection = usePaneSelection(scroll, agent.id)
   const find = (event: { target: EventTarget; key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean; preventDefault(): void; stopPropagation(): void }) => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
-    if (hasLongAnswers && event.key.toLowerCase() === "a" && scroll.current?.contains(event.target as Node)
+    if (event.key.toLowerCase() === "a" && scroll.current?.contains(event.target as Node)
         && !(event.target as Element).closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=dialog]")) {
       event.preventDefault(); event.stopPropagation()
-      selection.selectAll()
+      selection.selectAll(hasLongAnswers)
       return
     }
     if (event.key.toLowerCase() !== "f") return
