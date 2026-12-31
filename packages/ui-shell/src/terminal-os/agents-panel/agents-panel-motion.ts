@@ -4,8 +4,8 @@
 // loaded strictly with the lazy agents-panel and phone-start chunks.
 import { useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from "react"
 
-export const STATUS_FLIP_MS = 220
-export const STATUS_FLIP_EASING = "cubic-bezier(0.2, 0, 0, 1)"
+export const STATUS_FLIP_MS = 460
+export const STATUS_FLIP_EASING = "cubic-bezier(0.22, 1, 0.36, 1)"
 
 /** A status group of the list and the agents it holds, shown or not (folded, or past the phone's first rows). */
 export type StatusGroup = readonly [section: string, agents: readonly string[]]
@@ -16,6 +16,13 @@ interface ItemRect {
   readonly bottom: number
   readonly section: string
   readonly agentKey?: string
+}
+
+interface ActiveFlight {
+  readonly startTop: number
+  readonly targetTop: number
+  readonly startTime: number
+  readonly duration: number
 }
 
 interface Snapshot {
@@ -38,16 +45,29 @@ function matchKey(agentKey: string): string {
   return `match:${agentKey}`
 }
 
+/** Evaluates cubic-bezier(0.22, 1, 0.36, 1) at normalized time u in [0, 1] for exact mid-flight retargeting. */
+export function evalStatusFlipEasing(u: number): number {
+  if (u <= 0) return 0
+  if (u >= 1) return 1
+  const x1 = 0.22, y1 = 1, x2 = 0.36, y2 = 1
+  const sampleX = (t: number) => ((1 - 3 * x2 + 3 * x1) * t + (3 * x2 - 6 * x1)) * t * t + 3 * x1 * t
+  const sampleY = (t: number) => ((1 - 3 * y2 + 3 * y1) * t + (3 * y2 - 6 * y1)) * t * t + 3 * y1 * t
+  let lo = 0, hi = 1, t = u
+  for (let i = 0; i < 12; i += 1) {
+    t = 0.5 * (lo + hi)
+    if (sampleX(t) < u) lo = t
+    else hi = t
+  }
+  return sampleY(t)
+}
+
 /**
  * Animates agents-panel rows, search-match lines, and headers when an agent moves between status groups
- * without ever covering another row, match line, or heading. An agent changes group many times an hour, so
- * nothing about that blinks or shakes (Row 2993): a row that changed group (with its match line) stands at its
- * new place, fully drawn, from the first frame, nothing moves sideways, and a group title is there at full
- * strength even when the group was not shown before. The rows and titles that stay give way: they slide up or
- * down into their new slots only as far as there is room, else they stand there at once. Only what is really
- * new (an agent the list did not hold, and the title of a group of such agents) fades in. All over 220 ms with
- * the same easing. Skips all motion under prefers-reduced-motion and resets its baseline on grouping, width,
- * filter, search, or collapse changes.
+ * (Row 3287): the moved row glides slowly past neighbours from its live visual position into its new group
+ * while staying neighbours and group titles give way on the same clock. A second change arriving mid-flight
+ * continues smoothly from where each row stands right now without snapping. Only truly new agents fade in.
+ * Skips all motion under prefers-reduced-motion and resets its baseline on grouping, width, filter, search,
+ * or collapse changes.
  */
 export function useStatusRowFlip(
   listRef: RefObject<HTMLElement | null>,
@@ -65,22 +85,39 @@ export function useStatusRowFlip(
   const prevRef = useRef<Snapshot>({ resetKey: "", positions: new Map(), listed: new Set() })
   const mountedRef = useRef(false)
   const cleanupsRef = useRef<Set<() => void>>(new Set())
+  const flightsRef = useRef<Map<string, ActiveFlight>>(new Map())
 
   useLayoutEffect(() => {
     const list = listRef.current
     if (!list) return
     const view = list.ownerDocument.defaultView
     const combinedSelector = [headerSelector, rowSelector, matchSelector].filter(Boolean).join(", ")
+    const nowMs = performance.now()
+
+    // Capture live visual tops of any items currently in flight before clearing inline transforms,
+    // so a second change arriving mid-flight continues smoothly from where each row stands right now.
+    const liveVisualTops = new Map<string, number>()
+    if (flightsRef.current.size > 0) {
+      for (const [key, flight] of flightsRef.current) {
+        const elapsed = nowMs - flight.startTime
+        if (elapsed < flight.duration) {
+          const progress = evalStatusFlipEasing(elapsed / flight.duration)
+          liveVisualTops.set(key, flight.targetTop + (1 - progress) * (flight.startTop - flight.targetTop))
+        }
+      }
+      flightsRef.current.clear()
+    }
 
     // Cancel any in-flight FLIP timers, listeners, and inline motion styles so final layout measures cleanly.
     if (cleanupsRef.current.size > 0) {
       for (const cleanup of cleanupsRef.current) cleanup()
       cleanupsRef.current.clear()
-      for (const el of list.querySelectorAll<HTMLElement>('[data-moving="true"], [data-entering="true"]')) {
+      for (const el of list.querySelectorAll<HTMLElement>('[data-moving="true"], [data-crossing="true"], [data-entering="true"]')) {
         el.style.transition = "none"
         el.style.transform = ""
         el.style.opacity = ""
         delete el.dataset.moving
+        delete el.dataset.crossing
         delete el.dataset.entering
       }
     }
@@ -170,6 +207,7 @@ export function useStatusRowFlip(
       }
     }
 
+    const savedScrollTop = list.scrollTop
     const { nextPositions, entries } = captureSnapshot()
     prevRef.current = { resetKey, positions: nextPositions, listed }
 
@@ -178,32 +216,27 @@ export function useStatusRowFlip(
       const before = prev.positions.get(entry.key)
       return before !== undefined && before.section !== entry.section
     })
-    if (!movedAcrossSections) return
+    const continuingMidFlight = liveVisualTops.size > 0 && entries.some(entry => {
+      const liveTop = liveVisualTops.get(entry.key)
+      return liveTop !== undefined && Math.abs(liveTop - entry.top) >= 1
+    })
+    if (!movedAcrossSections && !continuingMidFlight) return
 
-    // Compute per-element vertical starting offset dy[i] and fade-in flag entering[i].
-    // Invariant: bottom[i-1] + dy[i-1] <= top[i] + dy[i] for every adjacent pair in DOM order.
-    // Because every animated item uses the same 220 ms easing curve, non-overlap at t=0 and t=1
-    // guarantees non-overlap between every row and heading at every intermediate frame.
     const dy = new Array<number>(entries.length).fill(0)
+    const crossing = new Array<boolean>(entries.length).fill(false)
     const entering = new Array<boolean>(entries.length).fill(false)
-    // A row that changed group or came into view, its match line, and a title not shown before never start away from their place.
-    const changed = new Array<boolean>(entries.length).fill(false)
-    const sectionHeaderDy = new Map<string, number>()
-    const currentHeaderTop = new Map<string, number>()
-    const rowMotion = new Map<string, { readonly dy: number; readonly entering: boolean; readonly changed: boolean }>()
+    const rowMotion = new Map<string, { readonly dy: number; readonly crossing: boolean; readonly entering: boolean }>()
     const groupAgents = new Map(groups)
 
     for (let i = 0; i < entries.length; i += 1) {
       const entry = entries[i]!
       const before = prev.positions.get(entry.key)
+      const beforeTop = liveVisualTops.get(entry.key) ?? before?.top
       let desired = 0
       if (entry.kind === "header") {
-        currentHeaderTop.set(entry.section, entry.top)
-        if (before) {
-          desired = before.top - entry.top
-        } else if (groupAgents.get(entry.section)?.some(agent => prev.listed.has(agent))) {
-          changed[i] = true
-        } else {
+        if (beforeTop !== undefined) {
+          desired = beforeTop - entry.top
+        } else if (!groupAgents.get(entry.section)?.some(agent => prev.listed.has(agent))) {
           entering[i] = true
         }
       } else if (entry.kind === "match") {
@@ -211,81 +244,61 @@ export function useStatusRowFlip(
         const parent = entry.agentKey ? rowMotion.get(entry.agentKey) : undefined
         if (parent) {
           desired = parent.dy
+          crossing[i] = parent.crossing
           entering[i] = parent.entering
-          changed[i] = parent.changed
-        } else if (before && before.section === entry.section) {
-          desired = before.top - entry.top
+        } else if (beforeTop !== undefined) {
+          desired = beforeTop - entry.top
         } else {
           entering[i] = true
-          desired = 0
         }
       } else if (!before && !prev.listed.has(entry.key)) {
         entering[i] = true
-      } else if (!before || before.section !== entry.section) {
-        // Row changed status groups, or came out of a folded one: it cannot travel there without crossing rows or headings, so it is drawn at its new place at once.
-        changed[i] = true
-      } else {
-        // Row stayed in the same status group: preserve its intra-group slide relative to its section header.
-        const beforeHdr = prev.positions.get(headerKey(entry.section))
-        const curHdrTop = currentHeaderTop.get(entry.section)
-        const hdrDy = sectionHeaderDy.get(entry.section)
-        if (beforeHdr !== undefined && curHdrTop !== undefined && hdrDy !== undefined) {
-          const oldOffset = before.top - beforeHdr.top
-          const newOffset = entry.top - curHdrTop
-          desired = hdrDy + (oldOffset - newOffset)
-        } else {
-          desired = before.top - entry.top
-        }
-      }
-
-      if (changed[i]) {
-        desired = 0
-      } else if (i === 0) {
-        desired = Math.max(0, desired)
-      } else {
-        const minTop = entries[i - 1]!.bottom + dy[i - 1]!
-        if (entry.top + desired < minTop) {
-          desired = minTop - entry.top
+      } else if (beforeTop !== undefined) {
+        desired = beforeTop - entry.top
+        if (before && before.section !== entry.section && Math.abs(desired) >= 1) {
+          crossing[i] = true
         }
       }
 
       dy[i] = Math.abs(desired) < 1 ? 0 : desired
-      if (entry.kind === "header") {
-        sectionHeaderDy.set(entry.section, dy[i]!)
-      } else if (entry.kind === "row") {
-        rowMotion.set(entry.key, { dy: dy[i]!, entering: entering[i]!, changed: changed[i]! })
+      if (entry.kind === "row") {
+        rowMotion.set(entry.key, { dy: dy[i]!, crossing: crossing[i]!, entering: entering[i]! })
       }
     }
 
-    // From the bottom up: what stands above a row that may not move lower starts no lower than the room above it.
-    for (let i = entries.length - 2; i >= 0; i -= 1) {
-      if (changed[i]) continue
-      const room = entries[i + 1]!.top + dy[i + 1]! - entries[i]!.bottom
-      if (dy[i]! > room) dy[i] = Math.abs(room) < 1 ? 0 : room
-    }
-
-    const animated: { readonly element: HTMLElement; readonly hasTransform: boolean; readonly hasOpacity: boolean }[] = []
+    const animated: { readonly entry: MeasuredEntry; readonly deltaY: number; readonly hasTransform: boolean; readonly isCrossing: boolean; readonly hasOpacity: boolean }[] = []
     for (let i = 0; i < entries.length; i += 1) {
-      const hasTransform = Math.abs(dy[i]!) >= 1
+      const deltaY = dy[i]!
+      const hasTransform = Math.abs(deltaY) >= 1
+      const isCrossing = hasTransform && crossing[i]!
       const hasOpacity = entering[i]!
       if (!hasTransform && !hasOpacity) continue
-      const element = entries[i]!.element
+      const entry = entries[i]!
+      const element = entry.element
       element.style.transition = "none"
       if (hasTransform) {
-        element.style.transform = `translate3d(0px, ${dy[i]!}px, 0)`
+        element.style.transform = `translate3d(0px, ${deltaY}px, 0)`
         element.dataset.moving = "true"
+        if (isCrossing) element.dataset.crossing = "true"
       }
       if (hasOpacity) {
         element.style.opacity = "0"
         element.dataset.entering = "true"
       }
-      animated.push({ element, hasTransform, hasOpacity })
+      animated.push({ entry, deltaY, hasTransform, isCrossing, hasOpacity })
     }
     if (animated.length === 0) return
 
     // Single layout flush so inverted start states commit before transitioning to identity.
     void list.offsetHeight
-    for (const { element, hasTransform, hasOpacity } of animated) {
+    if (list.scrollTop !== savedScrollTop) list.scrollTop = savedScrollTop
+
+    const startTime = performance.now()
+    for (const { entry, deltaY, hasTransform, hasOpacity } of animated) {
+      const { element, key, top } = entry
+      if (hasTransform) {
+        flightsRef.current.set(key, { startTop: top + deltaY, targetTop: top, startTime, duration: STATUS_FLIP_MS })
+      }
       const transitions: string[] = []
       if (hasTransform) transitions.push(`transform ${STATUS_FLIP_MS}ms ${STATUS_FLIP_EASING}`)
       if (hasOpacity) transitions.push(`opacity ${STATUS_FLIP_MS}ms ${STATUS_FLIP_EASING}`)
@@ -302,18 +315,20 @@ export function useStatusRowFlip(
       }
       const finish = () => {
         cleanup()
-        if (element.dataset.moving !== "true" && element.dataset.entering !== "true") return
+        if (flightsRef.current.get(key)?.startTime === startTime) flightsRef.current.delete(key)
+        if (element.dataset.moving !== "true" && element.dataset.crossing !== "true" && element.dataset.entering !== "true") return
         element.style.transition = ""
         element.style.transform = ""
         element.style.opacity = ""
         delete element.dataset.moving
+        delete element.dataset.crossing
         delete element.dataset.entering
       }
       const onEnd = (event: TransitionEvent) => {
         if (event.target === element && (event.propertyName === "transform" || event.propertyName === "opacity")) finish()
       }
       element.addEventListener("transitionend", onEnd)
-      const timer = setTimeout(finish, STATUS_FLIP_MS + 60)
+      const timer = setTimeout(finish, STATUS_FLIP_MS + 80)
       cleanupsRef.current.add(cleanup)
     }
   }, [listRef, active, rowSelector, headerSelector, matchSelector, sectionAttr, resetKey, signature])
