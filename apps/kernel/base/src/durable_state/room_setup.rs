@@ -26,6 +26,9 @@ impl DurableKernelStateStore {
         session_id: &str,
         setup: Option<(&str, &RoomSetupState)>,
     ) -> Result<(), DaemonError> {
+        if self.is_room_set_aside(session_id) {
+            return Ok(());
+        }
         let setup = setup
             .map(|(agent, state)| {
                 serde_json::to_string(state)
@@ -116,6 +119,9 @@ impl DurableKernelStateStore {
 }
 
 pub fn apply(transaction: &Transaction<'_>, write: &RoomSetupWrite) -> rusqlite::Result<u64> {
+    if super::startup_set_aside::current_writer_room_is_set_aside(&write.session_id) {
+        return Ok(0);
+    }
     if let Some((agent_id, state_json)) = &write.setup {
         transaction.execute(
             "INSERT INTO durable_room_setups (owner_id, session_id, agent_id, state_json) VALUES (?1, ?2, ?3, ?4)

@@ -2104,4 +2104,137 @@ fn damaged_agent_move_journal_file_is_set_aside_and_left_untouched_on_disk() {
         Some(1),
         "{snap:?}"
     );
+    assert!(
+        app.agent_moves.has_startup_set_aside(),
+        "AgentMoveStore must retain startup_set_aside flag for later archive guards"
+    );
+}
+
+#[test]
+fn workflow_transition_and_room_setup_writes_preserve_set_aside_rows_on_disk() {
+    let config = DaemonConfig::for_tests();
+    let room_id = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, _) = svc
+            .create_session(CreateSessionRequest::new("preserve-room", "preserve-room"))
+            .unwrap();
+        room.id().to_string()
+    };
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    conn.execute(
+        "INSERT INTO durable_workflow_hot_entities
+            (owner_id, session_id, entity_kind, entity_id, updated_at_ms, payload_json)
+         VALUES (?1, ?2, 'workflow', 'wf-damaged', 1000, '{corrupt-wf')",
+        rusqlite::params![&config.daemon_id, &room_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO durable_workflow_hot_entities
+            (owner_id, session_id, entity_kind, entity_id, updated_at_ms, payload_json)
+         VALUES (?1, ?2, 'future_kind_v99', 'fk-1', 1000, '{\"future\":true}')",
+        rusqlite::params![&config.daemon_id, &room_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO durable_room_setups (owner_id, session_id, agent_id, state_json)
+         VALUES (?1, ?2, 'agent-1', '{corrupt-setup')",
+        rusqlite::params![&config.daemon_id, &room_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let app = DaemonApp::bootstrap(config.clone()).expect("startup succeeds");
+    let store = app.durable_state_store();
+
+    // 1. Trigger a direct DurableWriteOperation::WorkflowRuntimeTransition (replace_session = true).
+    let room = app.sessions().get_session(&room_id).unwrap();
+    let encoded = crate::durable_state::workflow_runtime::encode_workflow_session(&room).unwrap();
+    store
+        .writer_for_test_execute_workflow_transition(
+            &config.daemon_id,
+            room.owner_user_id(),
+            &room_id,
+            encoded,
+        )
+        .unwrap();
+
+    // 2. Trigger both save_room_setup(Some(...)) and save_room_setup(None) on the set-aside Room.
+    store
+        .save_room_setup(
+            &config.daemon_id,
+            &room_id,
+            Some((
+                "agent-1",
+                &crate::session::RoomSetupState { steps: Vec::new() },
+            )),
+        )
+        .unwrap();
+    store
+        .save_room_setup(&config.daemon_id, &room_id, None)
+        .unwrap();
+
+    // Both damaged & unknown-kind workflow hot entities AND the damaged room_setup must remain untouched.
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let wf_damaged: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_hot_entities
+             WHERE owner_id = ?1 AND session_id = ?2 AND entity_kind = 'workflow' AND entity_id = 'wf-damaged'",
+            rusqlite::params![&config.daemon_id, &room_id],
+            |r| r.get(0),
+        )
+        .expect("damaged workflow hot entity must not be deleted by replace_session");
+    assert_eq!(wf_damaged, "{corrupt-wf");
+
+    let wf_future: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_hot_entities
+             WHERE owner_id = ?1 AND session_id = ?2 AND entity_kind = 'future_kind_v99' AND entity_id = 'fk-1'",
+            rusqlite::params![&config.daemon_id, &room_id],
+            |r| r.get(0),
+        )
+        .expect("unknown-kind workflow hot entity must not be deleted by replace_session");
+    assert_eq!(wf_future, "{\"future\":true}");
+
+    let setup_json: String = conn
+        .query_row(
+            "SELECT state_json FROM durable_room_setups WHERE owner_id = ?1 AND session_id = ?2",
+            rusqlite::params![&config.daemon_id, &room_id],
+            |r| r.get(0),
+        )
+        .expect("damaged room_setup row must not be overwritten or deleted");
+    assert_eq!(setup_json, "{corrupt-setup");
+}
+
+#[test]
+fn damaged_move_journal_with_readable_room_id_attaches_room_notice() {
+    let config = DaemonConfig::for_tests();
+    let room_id = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, _) = svc
+            .create_session(CreateSessionRequest::new("move-notice", "move-notice"))
+            .unwrap();
+        room.id().to_string()
+    };
+
+    let move_dir = config
+        .durable_state_path()
+        .parent()
+        .unwrap()
+        .join("agent-moves");
+    std::fs::create_dir_all(&move_dir).unwrap();
+    let bad_file = move_dir.join("0000badop.home.json");
+    let bad_json = json!({
+        "identity": { "home_session_id": &room_id },
+        "corrupt": true
+    });
+    std::fs::write(&bad_file, bad_json.to_string()).unwrap();
+
+    let app = DaemonApp::bootstrap(config).expect("startup succeeds with partial move journal");
+    assert!(app.agent_moves.has_startup_set_aside());
+    let notices = room_notices(&app, &room_id);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("could not be read"));
 }

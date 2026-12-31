@@ -6,9 +6,10 @@
 //! never gets deleted or overwritten by later checkpoints/tidying, fails
 //! permissions closed, and surfaces one plain sentence on the affected Room.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 /// Per-Room summary of records set aside during startup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -163,6 +164,72 @@ struct StartupSetAsideInner {
     snapshot: StartupSetAsideSnapshot,
     preserved_room_access: BTreeMap<String, PreservedRoomAccess>,
     preserved_agent_permissions: BTreeMap<String, PreservedAgentPermissions>,
+    preserved_workflow_hot_entities: BTreeMap<String, BTreeSet<(String, String)>>,
+    preserved_workflow_runs: BTreeMap<String, BTreeSet<String>>,
+    preserved_delivery_receipts: BTreeMap<String, BTreeSet<String>>,
+}
+
+thread_local! {
+    static WRITER_SET_ASIDE: RefCell<Option<Arc<StartupSetAsideStore>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct WriterSetAsideGuard {
+    previous: Option<Arc<StartupSetAsideStore>>,
+}
+
+impl Drop for WriterSetAsideGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        WRITER_SET_ASIDE.with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
+    }
+}
+
+pub(crate) fn bind_writer_store(store: Arc<StartupSetAsideStore>) -> WriterSetAsideGuard {
+    let previous = WRITER_SET_ASIDE.with(|slot| slot.borrow_mut().replace(store));
+    WriterSetAsideGuard { previous }
+}
+
+pub(crate) fn current_writer_has_any() -> bool {
+    WRITER_SET_ASIDE.with(|slot| slot.borrow().as_ref().is_some_and(|store| store.has_any()))
+}
+
+pub(crate) fn current_writer_room_is_set_aside(session_id: &str) -> bool {
+    WRITER_SET_ASIDE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|store| store.is_room_affected(session_id))
+    })
+}
+
+pub(crate) fn current_writer_preserved_workflow_hot_entities(
+    session_id: &str,
+) -> Vec<(String, String)> {
+    WRITER_SET_ASIDE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|store| store.preserved_workflow_hot_entities(session_id))
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn current_writer_preserved_workflow_runs(session_id: &str) -> Vec<String> {
+    WRITER_SET_ASIDE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|store| store.preserved_workflow_runs(session_id))
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn current_writer_preserved_delivery_receipts(session_id: &str) -> Vec<String> {
+    WRITER_SET_ASIDE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|store| store.preserved_delivery_receipts(session_id))
+            .unwrap_or_default()
+    })
 }
 
 /// Shared, lock-free-checked state held on `DurableKernelStateStore`.
@@ -205,6 +272,93 @@ impl StartupSetAsideStore {
         guard.snapshot = StartupSetAsideSnapshot::default();
         guard.preserved_room_access.clear();
         guard.preserved_agent_permissions.clear();
+        guard.preserved_workflow_hot_entities.clear();
+        guard.preserved_workflow_runs.clear();
+        guard.preserved_delivery_receipts.clear();
+    }
+
+    pub fn record_workflow_hot_entity(&self, session_id: &str, entity_kind: &str, entity_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_workflow_hot_entities
+            .entry(session_id.to_string())
+            .or_default()
+            .insert((entity_kind.to_string(), entity_id.to_string()));
+        self.preserved.store(true, Ordering::Release);
+    }
+
+    pub fn preserved_workflow_hot_entities(&self, session_id: &str) -> Vec<(String, String)> {
+        if !self.has_preserved() {
+            return Vec::new();
+        }
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_workflow_hot_entities
+            .get(session_id)
+            .map(|keys| keys.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn record_workflow_run(&self, session_id: &str, run_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_workflow_runs
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(run_id.to_string());
+        self.preserved.store(true, Ordering::Release);
+    }
+
+    pub fn preserved_workflow_runs(&self, session_id: &str) -> Vec<String> {
+        if !self.has_preserved() {
+            return Vec::new();
+        }
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_workflow_runs
+            .get(session_id)
+            .map(|ids| ids.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn record_delivery_receipt(&self, session_id: &str, delivery_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_delivery_receipts
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(delivery_id.to_string());
+        self.preserved.store(true, Ordering::Release);
+    }
+
+    pub fn preserved_delivery_receipts(&self, session_id: &str) -> Vec<String> {
+        if !self.has_preserved() {
+            return Vec::new();
+        }
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_delivery_receipts
+            .get(session_id)
+            .map(|ids| ids.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Records only the Room members, invites, and workflow publications that the startup guard
