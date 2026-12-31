@@ -141,3 +141,51 @@ verify_simd_symbols /fake/libyuv.a ${machine}`
   assert.equal(armMissing.status, 1)
   assert.match(armMissing.stderr, /missing expected SIMD symbol 'ScaleARGBFilterCols_NEON'/)
 })
+
+test('row 2883: build-ffmpeg configures fixed /usr and /etc paths, stages via DESTDIR, and rejects leaked temp paths', () => {
+  assert.doesNotMatch(script, /--prefix="\$work\/stage"/, 'must not pass temporary staging path as --prefix')
+  assert.doesNotMatch(script, /--extra-cflags=.*\$work|--extra-ldflags=.*\$work/, 'must not record temporary staging path in FFMPEG_CONFIGURATION')
+  assert.match(script, /prefix=\/usr\nlibdir=\\\$\{prefix\}\/lib\nincludedir=\\\$\{prefix\}\/include/, 'libdrm.pc must use fixed /usr prefix')
+  assert.match(script, /\.\/configure --prefix=\/usr \\\n\s+--sysconfdir=\/etc \\/, 'libva must configure with --prefix=/usr --sysconfdir=/etc')
+  assert.match(script, /\.\/configure --prefix=\/usr "\$\{configure_flags\[@\]\}"/, 'ffmpeg must configure with --prefix=/usr')
+  assert.match(script, /make DESTDIR="\$work\/stage" install/, 'staging installs must use DESTDIR')
+  assert.match(script, /PKG_CONFIG_SYSROOT_DIR="\$work\/stage"/, 'pkg-config must resolve staged headers and libs via sysroot')
+  assert.match(script, /CPATH="\$work\/stage\/usr\/include:\$work\/stage\/usr\/include\/libdrm"/, 'staged headers must pass via CPATH')
+  assert.match(script, /LIBRARY_PATH="\$work\/stage\/usr\/lib"/, 'staged libs must pass via LIBRARY_PATH')
+
+  const pathCheck = script.slice(
+    script.indexOf("python3 -c 'import pathlib, sys; sys.exit(0 if b\"\\x00/etc/libva.conf\\x00\""),
+    script.indexOf("grep -aFq 'libavcodec license: LGPL version 2.1 or later'"),
+  )
+  const runPathCheck = ({ libvaContent, avcodecContent }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'chariox-r2883-pathcheck-'))
+    try {
+      const libDir = join(dir, 'out', 'lib')
+      spawnSync('mkdir', ['-p', libDir])
+      for (const soname of Object.values(LIBRARIES)) {
+        const body = soname === 'libva.so.2' ? libvaContent : soname === 'libavcodec.so.61' ? avcodecContent : '\0clean-binary\0'
+        writeFileSync(join(libDir, soname), body)
+      }
+      const bash = `set -euo pipefail
+work=/tmp/chariox-ffmpeg-build.TEST12
+output=${join(dir, 'out')}
+${Object.entries(LIBRARIES).map(([name, library]) => `${name}=${library}`).join('\n')}
+${pathCheck}`
+      return spawnSync('bash', ['-c', bash], { encoding: 'utf8' })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // Pad past 128 KiB to ensure the check never triggers SIGPIPE under pipefail on large ELF files.
+  const clean = runPathCheck({ libvaContent: '\0/etc/libva.conf\0' + 'A'.repeat(150_000), avcodecContent: '\0--prefix=/usr --sysconfdir=/etc\0' })
+  assert.equal(clean.status, 0, clean.stderr)
+
+  const badTmpConf = runPathCheck({ libvaContent: '\0/tmp/chariox-ffmpeg-build.TEST12/stage/etc/libva.conf\0', avcodecContent: '\0--prefix=/usr\0' })
+  assert.equal(badTmpConf.status, 1, 'must reject temp libva.conf path')
+  assert.match(badTmpConf.stderr, /missing exact \/etc\/libva\.conf sysconfdir/)
+
+  const leakedAvcodec = runPathCheck({ libvaContent: '\0/etc/libva.conf\0', avcodecContent: '\0--extra-cflags=-I/tmp/chariox-ffmpeg-build.TEST12/stage/include\0' })
+  assert.equal(leakedAvcodec.status, 1, 'must reject leaked temp build path in libavcodec')
+  assert.match(leakedAvcodec.stderr, /embeds temporary build path/)
+})
