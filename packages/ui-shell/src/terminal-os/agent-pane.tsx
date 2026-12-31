@@ -28,6 +28,7 @@ import { ContinuingClock } from "./pane-turn-info.js"
 
 import { PendingPrompts, placePendingPrompts, type PendingSeen } from "./pending-prompts.js"
 import type { AgentTree } from "./sub-agent-tree.js"
+import { usePaneSelection } from "./use-pane-selection.js"
 import { usePaneScroll } from "./use-pane-scroll.js"
 import { RoomSetupRows } from "./room-setup.js"
 import { usePanePlace } from "./use-pane-place.js"
@@ -207,11 +208,15 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   // What an App's offer left behind when the browser could not carry it out (the kernel closes the card when it hands the offer over).
   const [offerNotices, setOfferNotices] = useState<readonly OfferNotice[]>([])
   const findFrom = useRef<HTMLElement | null>(null)
-  // Selecting everything to copy it needs the older long answers whole, like find.
-  const [selectedAll, setSelectedAll] = useState(false)
+  const selection = usePaneSelection(scroll, agent.id)
   const find = (event: { target: EventTarget; key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean; preventDefault(): void; stopPropagation(): void }) => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
-    if (event.key.toLowerCase() === "a" && !(event.target as Element).closest("input, textarea, [contenteditable]")) setSelectedAll(true)
+    if (event.key.toLowerCase() === "a" && scroll.current?.contains(event.target as Node)
+        && !(event.target as Element).closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=dialog]")) {
+      event.preventDefault(); event.stopPropagation()
+      selection.selectAll()
+      return
+    }
     if (event.key.toLowerCase() !== "f") return
     event.preventDefault(); event.stopPropagation()
     if (!finding) { const active = scroll.current?.ownerDocument.activeElement; findFrom.current = active instanceof scroll.current!.ownerDocument.defaultView!.HTMLElement ? active : null }
@@ -554,7 +559,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
         {creation?.machine ? machines?.renderProgress(creation.machine,
           cancelCreatingMachine ? () => { void cancelCreatingMachine(creation.id) } : undefined) : null}
         {creation?.progress ? <p className="pane-transcript-progress" role="status">{creation.progress}</p> : null}
-        {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} wholeAnswers={restoring || finding > 0 || selectedAll} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={tasksOnlyLiveness} hideClock={agent.status === "unreachable" || (!stopping && (inlineConfirmOnly || (!awaiting && waitShown)))} agentWorking={agent.status === "working"} usageLimit={ownUsageLimit} usageLimitControls={subAgentPane ? undefined : { navigator, model: agent.model }} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.firstAgentId ? room.roomNotices : undefined} session={session} catalog={catalog} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : savingStopped(room.error) ? <div className="ap-error-final" role="alert" data-saving-stopped><p>This machine can no longer save, so this Room cannot be opened.</p><p className="ap-why">{savingStoppedAdvice(savingStoppedForGuest(room.error))}</p></div>
+        {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} wholeAnswers={restoring || finding > 0 || selection.active} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={tasksOnlyLiveness} hideClock={agent.status === "unreachable" || (!stopping && (inlineConfirmOnly || (!awaiting && waitShown)))} agentWorking={agent.status === "working"} usageLimit={ownUsageLimit} usageLimitControls={subAgentPane ? undefined : { navigator, model: agent.model }} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.firstAgentId ? room.roomNotices : undefined} session={session} catalog={catalog} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : savingStopped(room.error) ? <div className="ap-error-final" role="alert" data-saving-stopped><p>This machine can no longer save, so this Room cannot be opened.</p><p className="ap-why">{savingStoppedAdvice(savingStoppedForGuest(room.error))}</p></div>
           : openFailure ? <p className="pane-transcript-progress" role="alert" data-room-open-error>{openFailure}</p>
           : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
         {!transcript && subAgent && ownUsageLimit && !savingStopped(room.error) ? <ReadOnlyUsageLimitCard limit={ownUsageLimit} /> : null}
