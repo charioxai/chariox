@@ -1739,6 +1739,10 @@ async fn row_3134_resave_keeps_binding_label_guard_hostless_refusal_and_calendar
         listed_entries.to_string().contains(person_hostless_id),
         "hostless Vault entry must appear in Mail's Vault picker: {listed_entries}"
     );
+    let hostless_endpoints = json!([
+        { "host": "imap.example.test", "port": 993, "starttls": false },
+        { "host": "smtp.example.test", "port": 465, "starttls": false },
+    ]);
     let person_pick = state
         .mail_save_app_password(
             OWNER.into(),
@@ -1747,7 +1751,7 @@ async fn row_3134_resave_keeps_binding_label_guard_hostless_refusal_and_calendar
                 "account": "hostless-person",
                 "vaultCredentialId": person_hostless_id,
                 "expectedBindingId": "",
-                "endpoints": endpoints,
+                "endpoints": hostless_endpoints,
             }),
         )
         .await
@@ -1797,7 +1801,7 @@ async fn row_3134_resave_keeps_binding_label_guard_hostless_refusal_and_calendar
                 "account": "hostless-agent",
                 "credential": agent_hostless_id,
                 "expectedBindingId": "",
-                "endpoints": endpoints,
+                "endpoints": hostless_endpoints,
             }),
         )
         .await
