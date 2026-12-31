@@ -286,7 +286,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   const root = document.createElement("div")
   root.setAttribute("data-terminal-os", "")
   root.className = "terminal-os"
-  const landscape = createLandscape(root, { backgroundBlob: options.look.backgroundBlob })
+  const landscape = createLandscape(root, { backgroundBlob: options.look.backgroundBlob, deferPostPaint: true })
   // Attach at its final size so panes can measure before the existing startup surface is replaced.
   root.style.visibility = "hidden"
   app.append(root)
@@ -323,6 +323,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
     document.querySelector("[data-terminal-boot-placeholder]")?.remove()
     document.querySelector("[data-terminal-loading-delay]")?.remove()
     revealNotify?.()
+    landscape.onRevealed()
   }
   const onLayoutPrepared = () => {
     layoutPrepared = true

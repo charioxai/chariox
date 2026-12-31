@@ -77,6 +77,8 @@ export interface LandscapeController {
   prepare(look: Pick<PersonLook, "theme" | "background">, signal: AbortSignal): Promise<PreparedLandscape>
   /** Commits a prepared background onto `host` synchronously (atomic with `paintLook`), revoking any prior object URL. */
   commit(prepared: PreparedLandscape, look: Pick<PersonLook, "theme" | "background">): void
+  /** Starts deferred post-paint frost and offline cache work after the shell's first revealed frame has painted. */
+  onRevealed(): void
   /** Disposes a prepared background that was aborted/superseded before commit. */
   discard(prepared: PreparedLandscape): void
   dispose(): void
@@ -101,7 +103,11 @@ async function blurred(view: Window, image: HTMLImageElement, radius: number): P
 
 export function createLandscape(
   host: HTMLElement,
-  options: { readonly backgroundBlob?: (reference: PersonLookBackground) => Promise<Blob | null> } = {},
+  options: {
+    readonly backgroundBlob?: (reference: PersonLookBackground) => Promise<Blob | null>
+    /** Hold offscreen frost canvas blur and offline cache warming until after `onRevealed()` paints the first visible frame. */
+    readonly deferPostPaint?: boolean
+  } = {},
 ): LandscapeController {
   const view = host.ownerDocument.defaultView
   const supported = Boolean(view?.matchMedia && view.Image?.prototype?.decode)
@@ -111,6 +117,7 @@ export function createLandscape(
       takePreparedSync: () => ({ kind: "none" }),
       prepare: () => Promise.resolve({ kind: "none" }),
       commit: () => {},
+      onRevealed: () => {},
       discard: () => {},
       dispose: () => {},
     }
@@ -130,6 +137,12 @@ export function createLandscape(
   }
   let frostOf = ""
   let resized: number | undefined
+  let disposed = false
+  let postPaintReady = !options.deferPostPaint
+  let pendingFrost = false
+  let pendingCachePath: string | undefined
+  let postPaintRaf: number | undefined
+  let postPaintTimer: number | undefined
 
   function clearFrost() {
     frostOf = ""
@@ -168,12 +181,42 @@ export function createLandscape(
     if (!picture) return
     // The copy fits one window size. Until the size stands still, the glass is live.
     clearFrost()
+    if (!postPaintReady) {
+      pendingFrost = true
+      return
+    }
     view!.clearTimeout(resized)
     resized = view!.setTimeout(() => void frost(), 200)
+  }
+  function flushPostPaint() {
+    postPaintRaf = undefined
+    postPaintTimer = undefined
+    if (disposed || postPaintReady) return
+    postPaintReady = true
+    const cachePath = pendingCachePath
+    const runFrost = pendingFrost
+    pendingCachePath = undefined
+    pendingFrost = false
+    if (cachePath) void warmCropCache(cachePath)
+    if (runFrost && picture) void frost()
+  }
+  function onRevealed() {
+    if (disposed || postPaintReady || postPaintRaf !== undefined || postPaintTimer !== undefined) return
+    if (typeof view!.requestAnimationFrame === "function") {
+      postPaintRaf = view!.requestAnimationFrame(() => {
+        postPaintRaf = undefined
+        if (disposed || postPaintReady) return
+        postPaintTimer = view!.setTimeout(flushPostPaint, 0)
+      })
+    } else {
+      postPaintTimer = view!.setTimeout(flushPostPaint, 0)
+    }
   }
   let currentRevokable = false
   function clearDisplayed() {
     picture = undefined
+    pendingFrost = false
+    pendingCachePath = undefined
     clearFrost()
     host.style.removeProperty("--landscape")
     shown = undefined
@@ -286,8 +329,13 @@ export function createLandscape(
     currentRevokable = prepared.revokeUrl
     picture = prepared.image
     if (previous && previousRevokable && previous !== prepared.url) URL.revokeObjectURL(previous)
-    if (prepared.cachePath) void warmCropCache(prepared.cachePath)
-    void frost()
+    if (postPaintReady) {
+      if (prepared.cachePath) void warmCropCache(prepared.cachePath)
+      void frost()
+    } else {
+      pendingCachePath = prepared.cachePath
+      pendingFrost = true
+    }
   }
   function reload() {
     if (!committedLook) return
@@ -309,8 +357,11 @@ export function createLandscape(
   let customFrost = ""
   const observer = new view.MutationObserver(() => {
     const custom = host.style.getPropertyValue("--glass-frost") + host.style.getPropertyValue("--frost")
-    if (custom !== customFrost) void frost()
-    customFrost = custom
+    if (custom !== customFrost) {
+      customFrost = custom
+      if (postPaintReady) void frost()
+      else if (picture) pendingFrost = true
+    }
   })
   observer.observe(host, { attributes: true, attributeFilter: ["style"] })
   view.addEventListener("resize", resize)
@@ -323,11 +374,17 @@ export function createLandscape(
     takePreparedSync,
     prepare,
     commit,
+    onRevealed,
     discard,
     dispose() {
+      disposed = true
       mediaEpoch += 1
       mediaAbort.abort()
       mediaPending?.abort()
+      if (postPaintRaf !== undefined) view.cancelAnimationFrame?.(postPaintRaf)
+      if (postPaintTimer !== undefined) view.clearTimeout(postPaintTimer)
+      postPaintRaf = undefined
+      postPaintTimer = undefined
       observer.disconnect()
       view.removeEventListener("resize", resize)
       view.clearTimeout(resized)

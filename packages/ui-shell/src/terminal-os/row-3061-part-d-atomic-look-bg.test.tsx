@@ -1196,3 +1196,100 @@ test("Row 3061 (D23): turning on reduced transparency while a wallpaper decode i
   await flush(30)
   assert.equal(page.wall(), "", "late desktop decode must not repaint after reduced transparency turns on")
 })
+
+test("Row 3061 (D24): preloaded wallpaper sets --landscape before reveal, but holds frost blur and offline cache warm until after reveal paints", async t => {
+  setupAppContainer(t)
+  const harness = installLandscapeHarness(t, { compact: false })
+  const view = document.defaultView!
+  const originalCreateElement = document.createElement.bind(document)
+  const originalGetComputedStyle = view.getComputedStyle.bind(view)
+  let canvasCalls = 0
+  let cacheOpenCalls = 0
+
+  Object.defineProperty(view, "caches", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: async () => {
+        cacheOpenCalls += 1
+        return { match: async () => ({ ok: true }), put: async () => {} }
+      },
+    },
+  })
+  const origCreate = document.createElement
+  document.createElement = ((tag: string, options?: ElementCreationOptions) => {
+    const el = originalCreateElement(tag, options)
+    if (tag.toLowerCase() === "canvas") {
+      canvasCalls += 1
+      Object.defineProperty(el, "getContext", {
+        configurable: true,
+        value: () => ({ filter: "none", drawImage() {} }),
+      })
+      Object.defineProperty(el, "toBlob", {
+        configurable: true,
+        value: (cb: (blob: Blob | null) => void) => cb(new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" })),
+      })
+    }
+    return el
+  }) as typeof document.createElement
+  view.getComputedStyle = ((el: Element, pseudo?: string | null) => {
+    const base = originalGetComputedStyle(el, pseudo)
+    if ((el as HTMLElement).classList?.contains("terminal-os")) {
+      return new Proxy(base, {
+        get(target, prop, receiver) {
+          if (prop === "getPropertyValue") {
+            return (name: string) => name === "--frost" ? "blur(12px)" : target.getPropertyValue(name)
+          }
+          return Reflect.get(target, prop, receiver)
+        },
+      })
+    }
+    return base
+  }) as typeof view.getComputedStyle
+  t.after(() => {
+    document.createElement = origCreate
+    view.getComputedStyle = originalGetComputedStyle
+  })
+
+  preloadLandscape(view, "catppuccin-mocha", false)
+  await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop/.test(d.src)), "preloaded desktop decode started")
+  await act(async () => { harness.resolveAllDecodes() })
+  await flush(15)
+
+  const principalGate = deferred<string>()
+  const storage = memoryStorage()
+  const data = createDataStore({ principal: "person-d24", persistence: null })
+  const nav = makeNav("k-d24" as KernelId, data)
+  const look: TerminalOsOptions["look"] = {
+    current: () => builtInLook("catppuccin-mocha"),
+    subscribe: () => () => {},
+    changeLayout: () => {},
+    reset: () => {},
+    document: () => new Promise(() => {}),
+    known: true,
+    settled: () => Promise.resolve(),
+  }
+  const dispose = startTerminalOs(document, {
+    identity: { principal: () => principalGate.promise, lastPrincipal: () => "person-d24", userId: () => "person-d24" },
+    storage: storage as unknown as ClientStorage,
+    navigator: nav.navigator,
+    data,
+    look,
+    ...outOfReach,
+  })
+  t.after(async () => { await act(async () => dispose()); await nav.navigator.close() })
+
+  await flush(30)
+  const root = document.querySelector<HTMLElement>(".terminal-os")!
+  assert.notEqual(document.documentElement.dataset.terminalBoot, "ready", "still hidden while identity is pending")
+  assert.equal(root.dataset.look, "catppuccin-mocha", "confirmed dark look painted before reveal")
+  assert.match(root.style.getPropertyValue("--landscape"), /catppuccin-mocha-desktop/, "preloaded wallpaper already set before reveal")
+  assert.equal(canvasCalls, 0, "frost blur canvas must NOT run before first reveal")
+  assert.equal(cacheOpenCalls, 0, "offline cache warm must NOT run before first reveal")
+
+  await act(async () => { principalGate.resolve("person-d24") })
+  await until(() => document.documentElement.dataset.terminalBoot === "ready", "shell revealed")
+  await until(() => canvasCalls >= 1 && cacheOpenCalls >= 1, "post-paint frost and cache warm run once after reveal")
+  assert.equal(canvasCalls, 1, "frost blur canvas ran once after reveal")
+  assert.equal(cacheOpenCalls, 1, "offline cache warm ran once after reveal")
+})
