@@ -2389,3 +2389,54 @@ test("PhoneWindow Recents on rejected history() shows one plain retryable error 
   assert.ok(host.querySelector("[data-call-log-entry='h-1']") !== null, "stale slower read #1 must not wipe newer read #2")
   assert.ok(host.querySelector("[data-phone-recents-empty]") === null, "stale empty reply must not show 'No recent calls.'")
 })
+
+test("PhoneWindow Recents keeps an older list when refresh() history fails and shows plain 'Couldn’t load recent calls.' with Try again above it", async t => {
+  const client = new FakePhoneClient()
+  let mode: "initial" | "fail" | "recover" = "initial"
+  let historyCallsCount = 0
+  client.history = () => {
+    historyCallsCount += 1
+    if (mode === "initial") return Promise.resolve([sampleHistory[0]!])
+    if (mode === "fail") return Promise.reject(new Error("Request timed out (CallHistory)."))
+    return Promise.resolve([sampleHistory[0]!, sampleHistory[1]!])
+  }
+  const store = createDataStore({ principal: "person", persistence: null })
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  await click("[data-phone-tab='recents']")
+  await settle()
+
+  assert.ok(host.querySelector("[data-call-log-entry='h-1']") !== null, "initial list renders Anna Becker")
+  assert.equal(host.querySelector("[data-phone-recents-error]"), null, "healthy initial list has no failure notice")
+
+  // Subsequent refresh fails to read call history while the older list is showing.
+  mode = "fail"
+  await act(async () => {
+    client.emit({ kind: "resync" })
+    await new Promise(resolve => setTimeout(resolve, 25))
+  })
+  await settle()
+
+  const list = host.querySelector(".phone-list")
+  const errorBox = host.querySelector("[data-phone-recents-error]")
+  const retryBtn = host.querySelector<HTMLButtonElement>("[data-action='phone-recents-retry']")
+  assert.ok(host.querySelector("[data-call-log-entry='h-1']") !== null, "older call list stays visible when refresh history fails")
+  assert.ok(errorBox !== null, "plain failure notice shows when refresh history fails over an older list")
+  assert.equal(errorBox.getAttribute("role"), "alert")
+  assert.match(errorBox.textContent ?? "", /Couldn’t load recent calls\./)
+  assert.ok(retryBtn !== null && retryBtn.textContent?.trim() === "Try again", "inline failure offers Try again")
+  const recentsChildren = [...(host.querySelector("[data-phone-recents]")?.children ?? [])]
+  assert.ok(list !== null && recentsChildren.indexOf(errorBox) >= 0 && recentsChildren.indexOf(errorBox) < recentsChildren.indexOf(list), "failure notice renders above the kept call list")
+  assert.equal(host.querySelector("[data-phone-error]"), null, "must not stack a duplicate top red banner")
+  assert.doesNotMatch(host.textContent ?? "", /CallHistory/)
+
+  // Clicking Try again really requests history again, keeps the list, and clears the notice on recovery.
+  const callsBeforeRetry = historyCallsCount
+  mode = "recover"
+  await click("[data-action='phone-recents-retry']")
+  await settle()
+
+  assert.ok(historyCallsCount > callsBeforeRetry, "Try again invokes refresh/history()")
+  assert.equal(host.querySelector("[data-phone-recents-error]"), null, "successful Try again clears the inline failure notice")
+  assert.ok(host.querySelector("[data-call-log-entry='h-1']") !== null, "existing call stays present after recovery")
+  assert.ok(host.querySelector("[data-call-log-entry='h-2']") !== null, "new call appears after recovery")
+})

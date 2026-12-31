@@ -507,7 +507,7 @@ export const PhoneWindow = memo(function PhoneWindow({
   }
 
   const isContactsTab = !activeCall && (tab === "contacts" || showRecentContact)
-  const recentsFailureShown = !activeCall && tab === "recents" && !showRecentContact && !recentEntry && history.length === 0 && !historyLoaded && historyFailed
+  const recentsFailureShown = !activeCall && tab === "recents" && !showRecentContact && !recentEntry && historyFailed
   const bannerError = actionError?.message ?? failure ?? (recentsFailureShown ? null : readError)
 
   return (

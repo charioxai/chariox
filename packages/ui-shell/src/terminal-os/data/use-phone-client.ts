@@ -162,12 +162,10 @@ export function usePhoneData(
   const status = statusView.state === "data" ? statusView.data : localStatus
   const history = historyView.state === "data" ? historyView.data : localHistory
   const historyLoaded = historyView.state === "data" || (kernelId !== null && historyLoadedFor === kernelId)
-  const historyFailed = !historyLoaded && kernelId !== null && historyFailedFor === kernelId
+  const historyFailed = kernelId !== null && historyFailedFor === kernelId
   const activeClientRef = useRef<KernelPhoneClient | null>(client)
   activeClientRef.current = client
   const refreshSeqRef = useRef(0)
-  const historyLoadedRef = useRef(historyLoaded)
-  historyLoadedRef.current = historyLoaded
   // The kernel's status is the authority for the open call: the shell's calls feed keeps it live in the store (the kernel
   // announces call changes there, not as events), so an answer from the ringing card or an end shows here without a request.
   const activeCall = liveCallId
@@ -230,9 +228,8 @@ export function usePhoneData(
           if (!newerHistory) publishHistory(calls)
         } catch (err) {
           if (activeClientRef.current !== targetClient || refreshSeqRef.current !== seq) return
-          const hasHistory = store?.view(phoneHistoryResource, targetClient.kernelId, undefined).state === "data" || historyLoadedRef.current
-          if (!hasHistory) setHistoryFailedFor(targetClient.kernelId)
-          else reportBackgroundReadError("phone.history", err)
+          setHistoryFailedFor(targetClient.kernelId)
+          reportBackgroundReadError("phone.history", err)
         }
       } else {
         setHistoryLoadedFor(targetClient.kernelId)
@@ -243,8 +240,7 @@ export function usePhoneData(
     } catch (err) {
       if (activeClientRef.current !== targetClient || refreshSeqRef.current !== seq) return
       setStatusLoaded(true)
-      const hasHistory = store?.view(phoneHistoryResource, targetClient.kernelId, undefined).state === "data" || historyLoadedRef.current
-      if (!hasHistory) setHistoryFailedFor(targetClient.kernelId)
+      setHistoryFailedFor(targetClient.kernelId)
       setReadError(isBrowserFetchError(err) ? "Couldn’t load Phone right now. Try again." : errorMessage(err))
     }
   }, [client, store, publishStatus, publishHistory])
@@ -266,7 +262,11 @@ export function usePhoneData(
     const previous = shownCallRef.current
     shownCallRef.current = activeCallId
     if (!client || !previous || previous === activeCallId) return
-    void client.history().then(publishHistory, err => reportBackgroundReadError("phone.history", err))
+    const revision = historyRevisionRef.current
+    void client.history().then(publishHistory, err => {
+      if (activeClientRef.current === client && historyRevisionRef.current === revision) setHistoryFailedFor(client.kernelId)
+      reportBackgroundReadError("phone.history", err)
+    })
   }, [client, activeCallId, publishHistory])
 
   // A call was deleted, here or on another machine: it leaves an open list too.
@@ -276,7 +276,11 @@ export function usePhoneData(
     const previous = deletedCallsRef.current
     deletedCallsRef.current = { client, count: deletedCalls }
     if (!client || previous.client !== client || previous.count === null || deletedCalls === null || previous.count === deletedCalls) return
-    void client.history().then(publishHistory, err => reportBackgroundReadError("phone.history", err))
+    const revision = historyRevisionRef.current
+    void client.history().then(publishHistory, err => {
+      if (activeClientRef.current === client && historyRevisionRef.current === revision) setHistoryFailedFor(client.kernelId)
+      reportBackgroundReadError("phone.history", err)
+    })
   }, [client, deletedCalls, publishHistory])
 
   const forgetCall = useCallback((callId: string) => {

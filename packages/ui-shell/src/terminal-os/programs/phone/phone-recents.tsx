@@ -6,6 +6,7 @@ import { memo, useState } from "react"
 import { describeCallEndCause, type CallSnapshot, type CallTranscriptLine, type PhoneContact } from "@chariox/terminal-domain"
 import { formatCallDuration, formatDialNumber, matchContactForNumber } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
+import { ListLoadFailed, resolveListLoadState } from "../../list-load-state.js"
 import { LoadingMark } from "../../loading-mark.js"
 import { formatRecentTimestamp } from "../../recent-timestamp.js"
 import { CallTranscript } from "./call-transcript.js"
@@ -58,6 +59,11 @@ export const PhoneRecents = memo(function PhoneRecents({
 }) {
   const shown = filter === "missed" ? history.filter(call => call.missed) : history
   const referenceNowMs = nowMs ?? Date.now()
+  const listState = resolveListLoadState({
+    hasItems: history.length > 0,
+    loading: !loaded && !failed,
+    failed,
+  })
 
   return (
     <div className="phone-surface" data-phone-recents>
@@ -86,54 +92,72 @@ export const PhoneRecents = memo(function PhoneRecents({
         </div>
       </div>
 
-      {shown.length === 0 ? (
-        loaded ? (
-          <p className="phone-empty" data-phone-recents-empty>
-            {filter === "missed" ? "No missed calls." : "No recent calls."}
-          </p>
-        ) : failed ? (
-          <div className="phone-empty" role="alert" data-phone-recents-error>
-            <p>Couldn’t load recent calls.</p>
-            <ActionButton kind="secondary" data-action="phone-recents-retry" onClick={onRetry}>Try again</ActionButton>
-          </div>
-        ) : (
-          <LoadingMark />
-        )
+      {listState === "loading" ? (
+        <LoadingMark />
+      ) : listState === "failed" ? (
+        <ListLoadFailed
+          message="Couldn’t load recent calls."
+          onRetry={onRetry}
+          className="phone-empty"
+          retryAction="phone-recents-retry"
+          wrapperProps={{ "data-phone-recents-error": "" }}
+        />
+      ) : listState === "empty" ? (
+        <p className="phone-empty" data-phone-recents-empty>
+          {filter === "missed" ? "No missed calls." : "No recent calls."}
+        </p>
       ) : (
-        <div className="phone-list" role="list" aria-label="Recent calls">
-          {shown.map(call => {
-            const name = matchContactForNumber(call.number, contacts)?.name || call.contact_name
-            const number = formatDialNumber(call.number)
-            const title = name || number || "Unknown caller"
-            const timestamp = formatRecentCallTimestamp(call.started_at_ms, referenceNowMs)
-            return (
-              <div key={call.call_id} className="phone-row" role="listitem" data-call-log-entry={call.call_id} data-missed={call.missed ? "true" : "false"}>
-                <button
-                  type="button"
-                  className="phone-redial"
-                  data-action="phone-call-back"
-                  disabled={busy || !call.number}
-                  aria-label={`Call ${title}, ${callLabel(call)}, ${timestamp}`}
-                  onClick={() => onCall(call.number)}
-                >
-                  <span className="phone-row-main">
-                    <span className="phone-row-title" data-missed={call.missed ? "true" : "false"}>{title}</span>
-                    <small className="phone-row-sub">{callLabel(call)}{name && number ? ` · ${number}` : ""}</small>
-                  </span>
-                  <small className="phone-row-meta" data-call-log-time>{timestamp}</small>
-                </button>
-                <ToolbarButton
-                  className="phone-recent-info"
-                  data-action="phone-recent-info"
-                  label={`Information about ${title}`}
-                  onClick={() => onInfo(call)}
-                >
-                  <Icon name="info" />
-                </ToolbarButton>
-              </div>
-            )
-          })}
-        </div>
+        <>
+          {failed ? (
+            <ListLoadFailed
+              layout="inline"
+              message="Couldn’t load recent calls."
+              onRetry={onRetry}
+              retryAction="phone-recents-retry"
+              wrapperProps={{ "data-phone-recents-error": "" }}
+            />
+          ) : null}
+          {shown.length === 0 ? (
+            <p className="phone-empty" data-phone-recents-empty>
+              {filter === "missed" ? "No missed calls." : "No recent calls."}
+            </p>
+          ) : (
+            <div className="phone-list" role="list" aria-label="Recent calls">
+              {shown.map(call => {
+                const name = matchContactForNumber(call.number, contacts)?.name || call.contact_name
+                const number = formatDialNumber(call.number)
+                const title = name || number || "Unknown caller"
+                const timestamp = formatRecentCallTimestamp(call.started_at_ms, referenceNowMs)
+                return (
+                  <div key={call.call_id} className="phone-row" role="listitem" data-call-log-entry={call.call_id} data-missed={call.missed ? "true" : "false"}>
+                    <button
+                      type="button"
+                      className="phone-redial"
+                      data-action="phone-call-back"
+                      disabled={busy || !call.number}
+                      aria-label={`Call ${title}, ${callLabel(call)}, ${timestamp}`}
+                      onClick={() => onCall(call.number)}
+                    >
+                      <span className="phone-row-main">
+                        <span className="phone-row-title" data-missed={call.missed ? "true" : "false"}>{title}</span>
+                        <small className="phone-row-sub">{callLabel(call)}{name && number ? ` · ${number}` : ""}</small>
+                      </span>
+                      <small className="phone-row-meta" data-call-log-time>{timestamp}</small>
+                    </button>
+                    <ToolbarButton
+                      className="phone-recent-info"
+                      data-action="phone-recent-info"
+                      label={`Information about ${title}`}
+                      onClick={() => onInfo(call)}
+                    >
+                      <Icon name="info" />
+                    </ToolbarButton>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </>
       )}
     </div>
   )
