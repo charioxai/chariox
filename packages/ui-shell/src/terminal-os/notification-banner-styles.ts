@@ -22,12 +22,14 @@ export const notificationBannerStyles = `
 }
 .terminal-os .shell > .notification-banner-layer {
   position: absolute;
+  width: min(calc(var(--px) * 392), calc(100% - var(--density-gap) * 3));
 }
 .terminal-os .notification-banner-layer[data-compact="true"] {
   top: calc(max(var(--phone-status-height, 0px), env(safe-area-inset-top, 0px)) + var(--system-row-h, 0px) + var(--density-gap));
   left: var(--density-gap);
   right: var(--density-gap);
   width: min(calc(var(--px) * 392), calc(100% - var(--density-gap) * 2));
+  margin-inline: auto;
   animation: notification-banner-slide-in var(--move-duration, calc(var(--ms) * 180)) cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 .terminal-os .notification-banner {
@@ -199,7 +201,11 @@ export const notificationBannerStyles = `
   outline: 0;
 }
 .terminal-os .notification-banner-layer[data-leaving] {
+  pointer-events: none;
   animation: notification-banner-slide-out var(--move-duration, calc(var(--ms) * 180)) cubic-bezier(0.3, 0.2, 0.6, 0.9) both;
+}
+.terminal-os .notification-banner-layer[data-leaving] .notification-banner {
+  pointer-events: none;
 }
 @media (prefers-reduced-motion: reduce) {
   .terminal-os .notification-banner-layer,

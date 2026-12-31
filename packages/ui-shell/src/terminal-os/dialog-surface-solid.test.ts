@@ -6,6 +6,7 @@ import test from "node:test"
 import { JSDOM } from "jsdom"
 import { themes } from "@chariox/terminal-os-model"
 import { materialStyles } from "./material-styles.js"
+import { notificationBannerStyles } from "./notification-banner-styles.js"
 import { phoneMaterial } from "./phone-material.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { prototypeStyles } from "./prototype-styles.js"
@@ -101,14 +102,17 @@ test("row 2989: shared dialog surface has 100% opaque theme background and opaci
             </div>
             <section id="inline-dialog" class="workspace-file-viewer" role="dialog" aria-modal="true">Viewer</section>
             <dialog id="shell-modal" class="ds-modal" open${phone ? ' data-has-phone-sheet="true"' : ""}>Modal</dialog>
+            <div class="notification-banner-layer"${phone ? ' data-compact="true"' : ""}>
+              <div id="notif-banner" class="notification-banner" role="region" data-notification-banner>Notice</div>
+            </div>
           </div>
           <dialog id="root-modal" class="ds-modal" open${phone ? ' data-has-phone-sheet="true"' : ""}>Root Modal</dialog>
         </div>
       </body></html>`).window
 
       const cssChunks = phone
-        ? [prototypeStyles, materialStyles, phoneMaterial, phoneWorkSheetStyles]
-        : [prototypeStyles, materialStyles]
+        ? [prototypeStyles, notificationBannerStyles, materialStyles, phoneMaterial, phoneWorkSheetStyles]
+        : [prototypeStyles, notificationBannerStyles, materialStyles]
       const rules = cssChunks.flatMap(chunk => activeRulesForWidth(chunk, document, width))
 
       // Collect theme CSS custom properties declared on .terminal-os[data-look]
@@ -131,7 +135,7 @@ test("row 2989: shared dialog surface has 100% opaque theme background and opaci
         }
       }
 
-      for (const id of ["signin-dialog", "inline-dialog", "shell-modal", "root-modal"] as const) {
+      for (const id of ["signin-dialog", "inline-dialog", "shell-modal", "root-modal", "notif-banner"] as const) {
         const el = document.getElementById(id)!
         let bg = ""
         let opacity = "1"

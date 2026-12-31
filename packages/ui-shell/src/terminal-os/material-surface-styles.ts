@@ -18,7 +18,6 @@ const filmBelow = `
 
 export const materialSurfaces = filmBelow + `
 ${shell} ${overlays},
-${shell} .notification-banner,
 ${shell} .center-view.incoming-call-banners > :is(.live-call-panel,.person-call-banner),
 ${host} .center-view.incoming-call-banners > :is(.live-call-panel,.person-call-banner),
 ${host} .center-view.incoming-call-banners > .incoming-call-banner-wrap > .center-card,
@@ -32,8 +31,9 @@ ${shell} :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
   box-shadow: var(--lift) !important;
   backdrop-filter: var(--frost);
 }
-/* Row 2989: dialogs stay 100% opaque at rest in every theme and viewport so underlying text never shines through. */
+/* Row 2989 / 3295: dialogs and notifications stay 100% opaque at rest in every theme and viewport so underlying text never shines through. */
 ${shell} ${dialogs},
+${shell} .notification-banner,
 ${host} dialog.ds-modal {
   border-radius: var(--pane-curve);
   corner-shape: var(--cut, round);
