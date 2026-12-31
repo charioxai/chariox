@@ -176,6 +176,7 @@ pub fn load(
                 u64::try_from(generation).map_err(|_| InstallOperationError::Storage)?;
             let input = match (session, upload) {
                 (Some(session_id), Some(upload_handle)) => Some(InstallInput {
+                    asks_owner: false,
                     source: Default::default(),
                     expected_upload_digest: None,
                     session_id,
@@ -183,7 +184,6 @@ pub fn load(
                     update: (base_generation > 0).then(|| UpdateTarget {
                         installation_id: installation.clone(),
                         expected_generation: base_generation,
-                        begun_by_kernel: false,
                     }),
                     deployment: deployment_consent.zip(deployment_id).map(
                         |(consent, deployment_id)| DeploymentInstall {
@@ -287,9 +287,9 @@ pub fn approval(
 pub const UNFINISHED_INSTALLS: i64 = 32;
 /// Questions about updates nobody asked for that may wait at a time.
 pub const OPEN_UPDATE_QUESTIONS: i64 = 16;
-/// An update the kernel began and the owner has not answered yet: it may wait for days.
-const OPEN_UPDATE_QUESTION: &str = "phase='approval' AND interaction_id IS NOT NULL AND coalesce(json_extract(input_json,'$.update.begun_by_kernel'),0)=1";
-pub fn admit(tx: &Transaction<'_>, owner: &str, begun_by_kernel: bool) -> Result<()> {
+/// An update question the owner has not answered yet: it may wait for days.
+const OPEN_UPDATE_QUESTION: &str = "phase='approval' AND interaction_id IS NOT NULL AND coalesce(json_extract(input_json,'$.asks_owner'),0)=1 AND json_extract(input_json,'$.update') IS NOT NULL";
+pub fn admit(tx: &Transaction<'_>, owner: &str, may_ask: bool) -> Result<()> {
     // Without timestamp-bound request IDs, deleting receipts could resurrect a
     // cancelled install on delayed replay. Retain identities and backpressure.
     // An open question holds a place of its own, so unanswered ones never
@@ -310,7 +310,7 @@ pub fn admit(tx: &Transaction<'_>, owner: &str, begun_by_kernel: bool) -> Result
         || owned >= OWNER_RECEIPTS
         || pending >= UNFINISHED_INSTALLS
         || owned_pending >= 8
-        || (begun_by_kernel && questions >= OPEN_UPDATE_QUESTIONS)
+        || (may_ask && questions >= OPEN_UPDATE_QUESTIONS)
     {
         return Err(InstallOperationError::Limit);
     }

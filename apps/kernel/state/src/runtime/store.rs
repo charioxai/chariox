@@ -48,10 +48,10 @@ use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 
 pub mod auto_update;
 pub mod progress;
-pub(crate) use auto_update::is_auto_update_request_id;
 pub use auto_update::{
     apply_deferred_store_updates, auto_update_store_apps, trigger_deferred_store_updates,
 };
+pub(crate) use auto_update::{is_auto_update_request_id, is_newer_semver};
 use progress::StoreInstallRun;
 
 const STORE_CATALOG_SCHEMA: &str = "chariox.store.catalog.v1";
@@ -1154,12 +1154,13 @@ async fn load_installed_map(
 fn matches_store_install_replay(
     prior: &InstallOperation,
     expected_package_digest: &str,
-    target_session: &str,
+    asking_session: &str,
 ) -> bool {
     prior.package_digest == expected_package_digest
         && prior.input.as_ref().is_some_and(|input| {
             input.source == AcquisitionSource::Library
-                && input.session_id == target_session
+                // What waits for the owner is kept without the Room it was asked in.
+                && (input.asks_owner || input.session_id == asking_session)
                 && input.deployment.is_none()
         })
 }
@@ -1314,7 +1315,7 @@ pub async fn auto_update_incompatible_apps(
             existing: Some(info),
             request_id: request_id.clone(),
             target_session: String::new(),
-            consent: InstallConsent::BegunByKernel,
+            consent: InstallConsent::AskOwner,
             enroll_publisher: true,
             auto_update_gate: Some(gate),
         };
@@ -1473,8 +1474,7 @@ pub async fn execute(
     command: &KernelCommand,
     request: &StoreRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let consent = runtime.owner_agent_install_consent(command);
-    execute_with_consent(config, runtime, command, request, consent).await
+    execute_with_consent(config, runtime, command, request, None).await
 }
 
 async fn execute_with_consent(
@@ -1482,7 +1482,8 @@ async fn execute_with_consent(
     runtime: &KernelRuntimeState,
     command: &KernelCommand,
     request: &StoreRequest,
-    owner_turn_consent: Option<crate::durable_state::app_installation_operations::OwnerTurnConsent>,
+    // An agent's tool knows its own turn; for any other request the command says who asks.
+    known_consent: Option<InstallConsent>,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let owner = crate::runtime::app_control::owner(command).map_err(|code| {
         store_error(
@@ -1597,7 +1598,15 @@ async fn execute_with_consent(
                 return Err(store_error("invalid_request", "invalid request_id"));
             }
 
-            let target_session = session_id.clone().unwrap_or_default();
+            // "Try again" in Settings names no new rights: it is a retry of the kernel's own update.
+            let consent = if auto_update::is_auto_update_request_id(request_id) {
+                InstallConsent::AskOwner
+            } else {
+                known_consent.unwrap_or_else(|| {
+                    runtime.app_install_consent(command, installed.contains_key(app_id))
+                })
+            };
+            let asking_session = session_id.clone().unwrap_or_default();
 
             // Preserve idempotency before creating another upload: if this request_id
             // already reserved a matching Store install operation, replay it directly
@@ -1611,8 +1620,14 @@ async fn execute_with_consent(
             .await
             .map_err(|_| store_error("storage_unavailable", "install lookup task failed"))?;
             match existing_op {
+                // Asked again by the owner while it waits for them: that is their answer, below.
+                Ok(prior)
+                    if consent != InstallConsent::AskOwner
+                        && prior.package_digest == entry.package_sha256
+                        && installed.contains_key(app_id)
+                        && auto_update::waits_for_answer(&prior) => {}
                 Ok(prior) => {
-                    if !matches_store_install_replay(&prior, &entry.package_sha256, &target_session)
+                    if !matches_store_install_replay(&prior, &entry.package_sha256, &asking_session)
                     {
                         return Err(store_error(
                             "store_install_conflict",
@@ -1670,16 +1685,33 @@ async fn execute_with_consent(
                     .deferred_store_updates()
                     .clear_app(&owner, &existing.installation_id);
                 // The owner already has a question about exactly this version: asking for the update
-                // is their yes to it, and the question closes everywhere.
-                if let Some(operation) = approve_open_question(
-                    runtime,
-                    command,
-                    &owner,
-                    &existing.installation_id,
-                    &entry.package_sha256,
-                )
-                .await
-                {
+                // is their yes to it, and the question closes everywhere. From anyone else the
+                // question stays, and so does its "Not now".
+                let question = auto_update::load_update_questions(runtime, &owner)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .rev()
+                    .find(|question| {
+                        question.installation_id == existing.installation_id
+                            && question.package_digest == entry.package_sha256
+                    });
+                let asked = match question {
+                    Some(question) if consent == InstallConsent::AskOwner => {
+                        if !question.open {
+                            return Err(store_error(
+                                "store_update_declined",
+                                "The owner answered Not now to the new rights of this version. They can update the App themselves.",
+                            ));
+                        }
+                        question_operation(runtime, &owner, question.request_id).await
+                    }
+                    Some(question) if question.open => {
+                        approve_open_question(runtime, command, &owner, question).await
+                    }
+                    _ => None,
+                };
+                if let Some(operation) = asked {
                     return Ok(LocalDaemonResponse::Store {
                         result: StoreResponse::InstallStarted {
                             operation: Box::new(operation),
@@ -1698,8 +1730,13 @@ async fn execute_with_consent(
                 verified_key,
                 existing: installed.get(app_id).cloned(),
                 request_id: request_id.clone(),
-                target_session,
-                consent: owner_turn_consent.into(),
+                // What waits for the owner is asked in their Inbox, not in the Room somebody wrote in.
+                target_session: if consent == InstallConsent::AskOwner {
+                    String::new()
+                } else {
+                    asking_session
+                },
+                consent,
                 enroll_publisher: true,
                 auto_update_gate: None,
             };
@@ -1751,23 +1788,14 @@ async fn execute_with_consent(
     }
 }
 
-/// Answers the owner's open question about this very version with yes. `None` when there is none,
-/// or it was answered elsewhere meanwhile: the request then goes its ordinary way.
+/// Answers the owner's open question with yes. `None` when it was answered elsewhere meanwhile: the
+/// request then goes its ordinary way.
 async fn approve_open_question(
     runtime: &KernelRuntimeState,
     command: &KernelCommand,
     owner: &str,
-    installation_id: &str,
-    package_digest: &str,
+    question: crate::durable_state::app_installation_operations::AppUpdateQuestion,
 ) -> Option<AppInstallOperationSummary> {
-    let question = auto_update::load_update_questions(runtime, owner)
-        .await?
-        .into_iter()
-        .find(|question| {
-            question.open
-                && question.installation_id == installation_id
-                && question.package_digest == package_digest
-        })?;
     runtime
         .with_interaction_answerer(&command.caller)
         .answer_terminal_runtime_interaction(
@@ -1782,14 +1810,22 @@ async fn approve_open_question(
         )
         .await
         .ok()?;
+    question_operation(runtime, owner, question.request_id).await
+}
+
+/// How the update stands that a question of the owner is about.
+async fn question_operation(
+    runtime: &KernelRuntimeState,
+    owner: &str,
+    request_id: String,
+) -> Option<AppInstallOperationSummary> {
     let store = runtime.durable_state_store().clone();
     let owner = owner.to_owned();
-    let operation = tokio::task::spawn_blocking(move || {
-        store.first_app_install_status(&owner, &question.request_id)
-    })
-    .await
-    .ok()?
-    .ok()?;
+    let operation =
+        tokio::task::spawn_blocking(move || store.first_app_install_status(&owner, &request_id))
+            .await
+            .ok()?
+            .ok()?;
     match crate::runtime::app_install_control::requests::projection(operation) {
         LocalDaemonResponse::AppInstallOperationStatus { operation } => Some(operation),
         _ => None,
@@ -2586,9 +2622,7 @@ pub async fn dispatch_store_tool(
                 request_id,
                 session_id: Some(session_id.clone()),
             });
-            let owner_turn_consent = agent_id
-                .as_deref()
-                .and_then(|agent| runtime.owner_agent_install_consent_for_run(&session_id, agent));
+            let consent = runtime.app_install_consent_for_run(&session_id, agent_id.as_deref());
             let mut cmd = KernelCommand::from_local_request(
                 "mcp-store-install",
                 Some(session_id),
@@ -2605,7 +2639,7 @@ pub async fn dispatch_store_tool(
                     LocalDaemonRequest::Store(inner) => inner,
                     _ => unreachable!(),
                 },
-                owner_turn_consent,
+                Some(consent),
             )
             .await
             .map_err(plain_store_install_error)?;
@@ -3248,6 +3282,7 @@ pub mod tests {
              source: AcquisitionSource,
              deployment: Option<DeploymentInstall>| InstallOperation {
                 input: Some(InstallInput {
+                    asks_owner: false,
                     source,
                     expected_upload_digest: None,
                     session_id: session_id.into(),
@@ -4839,6 +4874,7 @@ pub mod tests {
             let conn = rusqlite::Connection::open(store.path()).unwrap();
             let input_json = serde_json::to_string(
                 &crate::durable_state::app_installation_operations::InstallInput {
+                    asks_owner: false,
                     source: AcquisitionSource::Library,
                     expected_upload_digest: None,
                     session_id: "store-session".into(),
@@ -5077,6 +5113,7 @@ pub mod tests {
         if let Some(src) = source {
             let input_json = serde_json::to_string(
                 &crate::durable_state::app_installation_operations::InstallInput {
+                    asks_owner: false,
                     source: src,
                     expected_upload_digest: None,
                     session_id: "test-session".into(),
@@ -6336,6 +6373,7 @@ pub mod tests {
             let conn = rusqlite::Connection::open(store.path()).unwrap();
             let input_json = serde_json::to_string(
                 &crate::durable_state::app_installation_operations::InstallInput {
+                    asks_owner: false,
                     source: AcquisitionSource::LocalFile,
                     expected_upload_digest: None,
                     session_id: "test-session".into(),

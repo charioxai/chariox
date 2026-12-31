@@ -453,3 +453,50 @@ test("row 3229: an App that needs its update shows the new rights beside Update 
   assert.equal(update?.textContent, "Update")
   assert.equal(update?.disabled, false, "Update is the yes to the open question")
 })
+
+test("row 3229: Try again names the new rights in the row, and Update there is the one yes", async t => {
+  const asked = { app_id: "com.chariox.todo", version: "1.2.0", request_id: "store-auto-update-retry-asked", received_bytes: 0, new_rights: ["Write to your clipboard"] }
+  let installs: Record<string, unknown>[] = [
+    { app_id: "com.chariox.todo", version: "1.1.0", request_id: "store-auto-update-1", step: "failed", received_bytes: 0, failure: "app_start_failed" },
+  ]
+  const sent: { version?: string; request_id: string }[] = []
+  const { container } = await mountAppsSettings(t, [sampleApp()], async request => {
+    const store = request.Store as { action?: string; version?: string; request_id: string } | undefined
+    if (store?.action === "progress") return { Store: { result: { kind: "progress", installs } } }
+    if (store?.action !== "install") return {}
+    sent.push({ ...(store.version ? { version: store.version } : {}), request_id: store.request_id })
+    installs = [{ ...asked, step: sent.length === 1 ? "awaiting_approval" : "installed" }]
+    return { Store: { result: { kind: "install_started", operation: {
+      request_id: asked.request_id, phase: sent.length === 1 ? "awaiting_approval" : "queued", package_digest: "sha256:new",
+      ...(sent.length === 1 ? { interaction_id: "ask-1" } : {}),
+    } } } }
+  })
+  const press = async (action: string) => {
+    await act(async () => { container.querySelector<HTMLButtonElement>(`[data-action='${action}']`)!.click() })
+    await settle(900)
+  }
+  assert.ok(!container.querySelector("[data-settings-app-update-asks]"), "nothing asks before the press")
+  await press("retry-app-auto-update")
+  assert.match(sent[0]!.request_id, /^store-auto-update-retry-/)
+  assert.equal(container.querySelector("[data-new-rights='inst-todo']")?.textContent, "New rights: Write to your clipboard.")
+  assert.ok(!container.querySelector("[data-settings-app-auto-update-failure]"), "one line, not two")
+  const update = container.querySelector<HTMLButtonElement>("[data-action='approve-app-auto-update']")!
+  assert.equal(update.textContent, "Update")
+  assert.equal(update.disabled, false)
+  await press("approve-app-auto-update")
+  assert.equal(sent.length, 2)
+  assert.equal(sent[1]!.version, "1.2.0", "the yes is for the version whose rights were shown")
+  assert.doesNotMatch(sent[1]!.request_id, /^store-auto-update-/)
+  assert.ok(!container.querySelector("[data-settings-app-update-asks]"), "done: nothing is left to ask")
+})
+
+test("row 3229: a built-in App whose own update failed says so like every App", async t => {
+  const { container } = await mountAppsSettings(t, [sampleApp()], async request => {
+    if ((request.Store as { action?: string } | undefined)?.action !== "progress") return {}
+    return { Store: { result: { kind: "progress", installs: [
+      { app_id: "com.chariox.todo", version: "2.0.0", request_id: "builtin-com-chariox-todo-0a1b2c3d", step: "failed", received_bytes: 0, failure: "app_start_failed" },
+    ] } } }
+  })
+  await settle(60)
+  assert.match(container.querySelector("[data-settings-app-auto-update-failure]")?.textContent ?? "", /Could not update\. v1\.0\.0 keeps working\./)
+})

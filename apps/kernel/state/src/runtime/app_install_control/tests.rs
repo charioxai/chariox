@@ -1302,7 +1302,14 @@ async fn row_2571_owner_agent_turn_consent_skips_prompt_and_posts_conversation_n
     };
     let ack = status(
         f.control()
-            .execute_with_consent(&f.state, &command, &begin, Some(consent).into())
+            .execute_with_consent(
+                &f.state,
+                &command,
+                &begin,
+                crate::durable_state::app_installation_operations::InstallConsent::OwnerTurn(
+                    consent,
+                ),
+            )
             .await
             .expect("install accepted"),
     );

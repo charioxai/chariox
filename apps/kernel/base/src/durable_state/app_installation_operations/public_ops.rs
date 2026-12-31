@@ -68,7 +68,8 @@ pub fn new_rights_of(review: &serde_json::Value) -> Vec<String> {
         .filter_map(|line| line.as_str().map(str::to_owned))
         .collect()
 }
-/// An update the kernel began by itself and asked the owner about, because it adds rights.
+/// An update the owner is asked about because it adds rights and nobody who may say yes to them
+/// began it: the kernel itself, or an agent in a turn a guest wrote in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppUpdateQuestion {
     pub installation_id: String,
@@ -255,7 +256,7 @@ impl DurableKernelStateStore {
         sql(rows.collect())
     }
 
-    /// The owner's questions about updates the kernel began by itself: the open ones, and those
+    /// The owner's questions about updates that add rights: the open ones, and those
     /// answered "Not now", oldest first. A question withdrawn for a newer version is neither.
     pub fn app_update_questions(&self, owner: &str) -> Result<Vec<AppUpdateQuestion>> {
         let connection = self
@@ -266,7 +267,7 @@ impl DurableKernelStateStore {
              FROM app_installation_operations
              WHERE owner_id=?1 AND review_json IS NOT NULL
              AND ((phase='approval' AND interaction_id IS NOT NULL) OR (phase='cancelled' AND failure IS NULL))
-             AND json_extract(input_json,'$.update.begun_by_kernel')=1
+             AND json_extract(input_json,'$.asks_owner')=1 AND json_extract(input_json,'$.update') IS NOT NULL
              ORDER BY created_ms,request_id",
         ))?;
         let rows = sql(statement.query_map([owner], |r| {
@@ -504,11 +505,7 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                 sql(tx.execute("UPDATE app_installation_operations SET updated_ms=?1 WHERE owner_id=?2 AND request_id=?3",params![now()?,owner,request_id]))?;
                 return commit(tx, &budget, old);
             }
-            let asks_later = input
-                .update
-                .as_ref()
-                .is_some_and(|update| update.begun_by_kernel);
-            admit(&tx, &owner, asks_later)?;
+            admit(&tx, &owner, input.asks_owner && input.update.is_some())?;
             let (id, base, generation) = match &input.update {
                 None => (format!("app_{:032x}", rand::random::<u128>()), 0, 1),
                 Some(target) => {
@@ -709,6 +706,7 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                 .as_ref()
                 .and_then(|input| input.owner_turn_consent.as_ref())
             {
+                keep_owners_yes(&tx, &owner, &current)?;
                 binding
                     .decide_in(
                         &tx,
@@ -770,17 +768,15 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
             // chariox.store.install) is already consent for a signed Store App
             // whose capabilities are shown on its Store page, so install
             // directly without a second approval prompt. Deployment copies keep
-            // Protocol 367's consent rules above. An update the kernel began by
-            // itself was pressed by nobody: the one approval rule below decides.
+            // Protocol 367's consent rules above. What nobody who may say yes has
+            // pressed (`asks_owner`) is decided by the one approval rule below.
             if current.input.as_ref().is_some_and(|input| {
                 input.source
                     == chariox_app_runtime::installation::channel::AcquisitionSource::Library
                     && input.deployment.is_none()
-                    && !input
-                        .update
-                        .as_ref()
-                        .is_some_and(|update| update.begun_by_kernel)
+                    && !input.asks_owner
             }) {
+                keep_owners_yes(&tx, &owner, &current)?;
                 binding
                     .decide_in(
                         &tx,
@@ -820,8 +816,12 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                     requirement = super::authority::unrecorded_requirement_in(&tx, &current.token)?;
                 }
             }
+            let new_rights = added_lines(requirement.as_ref());
             let normalized_reuse = requirement == Some(ApprovalRequirement::Reuse);
-            if normalized_reuse || unchanged {
+            let said_yes = !normalized_reuse
+                && !unchanged
+                && owner_said_yes(&tx, &owner, &current, &new_rights)?;
+            if normalized_reuse || unchanged || said_yes {
                 binding
                     .decide_in(
                         &tx,
@@ -834,6 +834,8 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                                 decision_id: request_id.clone(),
                                 authority_ref: if normalized_reuse {
                                     "kernel_approved_authority"
+                                } else if said_yes {
+                                    "kernel_operation_human"
                                 } else {
                                     "kernel_unchanged_capabilities"
                                 }
@@ -863,9 +865,8 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                 .optional())?;
             // An update's question names what is new, in the words its owner reads. They are kept with
             // the review, so the same question returns after a restart and a "Not now" stays explained.
-            if let Some(ApprovalRequirement::Prompt { added }) = &requirement {
-                review[NEW_RIGHTS] =
-                    chariox_app_runtime::installation::new_rights::lines(added).into();
+            if !new_rights.is_empty() {
+                review[NEW_RIGHTS] = new_rights.into();
             }
             let review_json =
                 serde_json::to_string(&review).map_err(|_| InstallOperationError::Storage)?;
@@ -933,6 +934,9 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                 .map_err(|_| InstallOperationError::Stale)?;
             sql(tx.execute("UPDATE app_installation_operations SET phase=?1,interaction_id=NULL,cleanup_pending=?2,updated_ms=?3 WHERE owner_id=?4 AND request_id=?5",
                 params![if accepted {"approval"} else {"cancelled"},!accepted,now()?,challenge.owner,challenge.request_id]))?;
+            if accepted {
+                mark_owners_yes(&tx, &challenge.owner, &challenge.request_id, None)?;
+            }
             let result = load(&tx, &challenge.owner, &challenge.request_id)?
                 .ok_or(InstallOperationError::Storage)?;
             commit(tx, &budget, result)
@@ -968,6 +972,91 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
             commit(tx, &budget, result)
         }
     }
+}
+
+/// The new rights of an update, one plain line each, as its question names them.
+fn added_lines(requirement: Option<&ApprovalRequirement>) -> Vec<String> {
+    match requirement {
+        Some(ApprovalRequirement::Prompt { added }) => {
+            chariox_app_runtime::installation::new_rights::lines(added)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Keeps the owner's yes with the update it was given to. Should its installation fail, the kernel
+/// tries exactly this package with exactly these rights again without asking a second time.
+fn mark_owners_yes(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    request_id: &str,
+    new_rights: Option<&[String]>,
+) -> Result<()> {
+    if let Some(lines) = new_rights {
+        let lines = serde_json::to_string(lines).map_err(|_| InstallOperationError::Storage)?;
+        sql(tx.execute("UPDATE app_installation_operations SET review_json=json_set(review_json,'$.newRights',json(?1)) WHERE owner_id=?2 AND request_id=?3 AND review_json IS NOT NULL",params![lines,owner,request_id]))?;
+    }
+    sql(tx.execute("UPDATE app_installation_operations SET review_json=json_set(review_json,'$.ownerSaidYes',1) WHERE owner_id=?1 AND request_id=?2 AND review_json IS NOT NULL",params![owner,request_id]))?;
+    Ok(())
+}
+
+/// The owner, or their agent for them, pressed Update where the release's rights are shown.
+fn keep_owners_yes(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    current: &InstallOperation,
+) -> Result<()> {
+    if current.token.base_generation == 0
+        || active_capabilities(tx, &current.token.installation_id)?.is_none()
+    {
+        return Ok(());
+    }
+    // The press counts either way: a release whose rights cannot be compared only is not remembered.
+    let requirement = match super::authority::requirement_in(tx, &current.token) {
+        Ok(None) => super::authority::unrecorded_requirement_in(tx, &current.token),
+        known => known,
+    }
+    .unwrap_or_default();
+    let lines = added_lines(requirement.as_ref());
+    if lines.is_empty() {
+        return Ok(());
+    }
+    mark_owners_yes(tx, owner, &current.request_id, Some(&lines))
+}
+
+/// Whether the owner said yes to exactly this package with exactly these new rights before, and its
+/// installation then failed. A later "Not now" or another set of new rights is not covered.
+fn owner_said_yes(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    current: &InstallOperation,
+    new_rights: &[String],
+) -> Result<bool> {
+    if new_rights.is_empty() {
+        return Ok(false);
+    }
+    let review: Option<String> = sql(tx
+        .query_row(
+            "SELECT review_json FROM app_installation_operations
+             WHERE owner_id=?1 AND installation_id=?2 AND package_digest=?3 AND request_id<>?4
+             AND (phase='failed' OR (phase='cancelled' AND failure IS NOT NULL))
+             AND json_extract(review_json,'$.ownerSaidYes')=1
+             ORDER BY updated_ms DESC,request_id LIMIT 1",
+            params![
+                owner,
+                current.token.installation_id,
+                current.package_digest,
+                current.request_id
+            ],
+            |row| row.get(0),
+        )
+        .optional())?;
+    let Some(review) = review else {
+        return Ok(false);
+    };
+    let review: serde_json::Value =
+        serde_json::from_str(&review).map_err(|_| InstallOperationError::Storage)?;
+    Ok(new_rights_of(&review) == new_rights)
 }
 
 fn sanitize_authority_part(value: &str, max_bytes: usize) -> String {

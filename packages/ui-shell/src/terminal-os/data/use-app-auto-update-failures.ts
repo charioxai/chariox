@@ -4,7 +4,7 @@
 // retry an update with one button while the previous version stays running.
 import { useCallback, useEffect, useRef, useState } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
-import { installStoreApp, readStoreInstalls, type StoreInstallProgress } from "@chariox/terminal-domain/app-store"
+import { installStoreApp, isKernelBegunUpdate, readStoreInstalls, waitsForOwner, type StoreInstallProgress } from "@chariox/terminal-domain/app-store"
 import { reportBackgroundReadError } from "../ui-error.js"
 import { pollWhileVisible } from "../visible-poll.js"
 
@@ -48,9 +48,8 @@ function collectStoreProgress(installs: readonly StoreInstallProgress[]): {
     if (!isTerminalStep(item.step)) {
       inFlight.set(item.appId, item)
     } else if (
-      // "Not now" to new rights is an answer, not a failed update.
-      (item.step === "failed" || (item.step === "cancelled" && item.newRights.length === 0)) &&
-      item.requestId.startsWith(AUTO_UPDATE_REQUEST_PREFIX)
+      (item.step === "failed" || (item.step === "cancelled" && !isDeclined(item))) &&
+      isKernelBegunUpdate(item.requestId)
     ) {
       failed.set(item.appId, {
         appId: item.appId,
@@ -61,6 +60,9 @@ function collectStoreProgress(installs: readonly StoreInstallProgress[]): {
   }
   return { failures: failed, inFlight }
 }
+
+/** "Not now" to new rights is an answer, not a failed update. */
+const isDeclined = (item: StoreInstallProgress): boolean => item.step === "cancelled" && item.newRights.length > 0
 
 const isTerminalStep = (step: StoreInstallProgress["step"]): boolean =>
   step === "installed" || step === "cancelled" || step === "failed"
@@ -75,10 +77,15 @@ export function useAppAutoUpdateFailures(
   readonly inFlight: ReadonlyMap<string, StoreInstallProgress>
   readonly retrying: ReadonlySet<string>
   readonly retry: (appId: string) => void
+  /** Apps whose "Try again" was pressed here: new rights such an update asks for are named in its row. */
+  readonly retried: ReadonlySet<string>
+  /** The owner's yes to exactly this update, whose new rights stand beside the button. */
+  readonly approve: (update: StoreInstallProgress) => void
 } {
   const [failures, setFailures] = useState<ReadonlyMap<string, AppAutoUpdateFailure>>(() => new Map())
   const [inFlight, setInFlight] = useState<ReadonlyMap<string, StoreInstallProgress>>(() => new Map())
   const [retrying, setRetrying] = useState<ReadonlySet<string>>(() => new Set())
+  const [retried, setRetried] = useState<ReadonlySet<string>>(() => new Set())
   const mountedRef = useRef(true)
   const kernelEpochRef = useRef(0)
   const retryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
@@ -100,6 +107,7 @@ export function useAppAutoUpdateFailures(
     setFailures(new Map())
     setInFlight(new Map())
     setRetrying(new Set())
+    setRetried(new Set())
     for (const timer of retryTimersRef.current.values()) clearTimeout(timer)
     retryTimersRef.current.clear()
   }, [kernelId])
@@ -150,7 +158,7 @@ export function useAppAutoUpdateFailures(
     })
   }, [])
 
-  const retry = useCallback((appId: string) => {
+  const start = useCallback((appId: string, approved: StoreInstallProgress | null) => {
     if (!navigator) return
     const attemptEpoch = kernelEpochRef.current
     const existing = retryTimersRef.current.get(appId)
@@ -178,8 +186,25 @@ export function useAppAutoUpdateFailures(
             const match = [...installs].reverse().find(
               item => item.requestId === requestIdToFollow,
             )
+            if (match && waitsForOwner(match) && !approved) {
+              setFailures(prev => {
+                if (!prev.has(appId)) return prev
+                const next = new Map(prev)
+                next.delete(appId)
+                return next
+              })
+              setInFlight(prev => new Map(prev).set(appId, match))
+              clearRetrying(appId, attemptEpoch)
+              return
+            }
             if (match && isTerminalStep(match.step)) {
-              if (match.step === "installed") {
+              setInFlight(prev => {
+                if (!prev.has(appId)) return prev
+                const next = new Map(prev)
+                next.delete(appId)
+                return next
+              })
+              if (match.step === "installed" || isDeclined(match)) {
                 setFailures(prev => {
                   if (!prev.has(appId)) return prev
                   const next = new Map(prev)
@@ -216,13 +241,15 @@ export function useAppAutoUpdateFailures(
     }
 
     const active = inFlightRef.current.get(appId)
-    if (active && !isTerminalStep(active.step)) {
+    if (!approved && active && !isTerminalStep(active.step)) {
       followRequest(active.requestId)
       return
     }
 
-    const requestId = `${AUTO_UPDATE_REQUEST_PREFIX}retry-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
-    void installStoreApp(requester, { appId, requestId })
+    const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`
+    void installStoreApp(requester, approved
+      ? { appId, ...(approved.version ? { version: approved.version } : {}), requestId: `store-settings-${id}` }
+      : { appId, requestId: `${AUTO_UPDATE_REQUEST_PREFIX}retry-${id}` })
       .then(operation => {
         if (!mountedRef.current || kernelEpochRef.current !== attemptEpoch) return
         if (operation.phase === "committed") {
@@ -257,5 +284,11 @@ export function useAppAutoUpdateFailures(
       })
   }, [navigator, kernelId, clearRetrying])
 
-  return { failures, inFlight, retrying, retry }
+  const retry = useCallback((appId: string) => {
+    setRetried(prev => prev.has(appId) ? prev : new Set(prev).add(appId))
+    start(appId, null)
+  }, [start])
+  const approve = useCallback((update: StoreInstallProgress) => start(update.appId, update), [start])
+
+  return { failures, inFlight, retrying, retry, retried, approve }
 }

@@ -106,6 +106,12 @@ pub struct InstallInput {
     /// or autonomous timer/schedule/event turns).
     #[serde(default)]
     pub owner_turn_consent: Option<OwnerTurnConsent>,
+    /// Whoever began this cannot say yes for the owner, or was not shown the new rights: the
+    /// kernel's own update check, "Try again" after a failed update, a new release of a built-in
+    /// App, or a turn a guest wrote in. Its Store source is then no consent: the approval rule
+    /// decides, and rights the owner has not approved are asked about.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asks_owner: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OwnerTurnConsent {
@@ -124,10 +130,6 @@ pub struct DeploymentInstall {
 pub struct UpdateTarget {
     pub installation_id: String,
     pub expected_generation: u64,
-    /// The kernel began this update by itself. Nobody pressed Get, so its Store source is no
-    /// consent: the owner is asked when it adds rights.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub begun_by_kernel: bool,
 }
 /// What an install or update stands on when the kernel begins it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,15 +138,9 @@ pub enum InstallConsent {
     Request,
     /// Row 2571: the owner's own agent, in a turn the person started.
     OwnerTurn(OwnerTurnConsent),
-    /// Nobody asked for it: the kernel's own update check began it.
-    BegunByKernel,
+    /// Nobody who may say yes has seen its new rights: see [`InstallInput::asks_owner`].
+    AskOwner,
 }
-impl From<Option<OwnerTurnConsent>> for InstallConsent {
-    fn from(consent: Option<OwnerTurnConsent>) -> Self {
-        consent.map_or(Self::Request, Self::OwnerTurn)
-    }
-}
-
 /// Minted only after reading the existing exact staged capability approval and
 /// current enrolled signer on the writer. Not serializable or caller-created.
 pub struct ApprovedFirstInstall {
@@ -218,6 +214,8 @@ pub enum Command {
     Cancel {
         owner: String,
         request_id: String,
+        /// Somebody asked for it, and it was not the kernel giving up: a yes given before goes too.
+        as_asked: bool,
         budget: AppOperationBudget,
     },
 }

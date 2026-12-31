@@ -336,15 +336,16 @@ impl AuthoritySet {
             .collect()
     }
 
-    /// Safeguards of the approved set the App no longer has while it keeps what they guarded:
+    fn connects_unencrypted(&self) -> bool {
+        !self.0.contains(TCP_REQUIRE_TLS) && self.0.iter().any(|atom| atom.starts_with("tcp-"))
+    }
+
+    /// Safeguards the App does not have where the approved set had them or had nothing to guard:
     /// encryption of its connections, the fixed list of addresses it may call on a site, and the
     /// person's confirmation before a route is used.
     fn safeguards_lost(&self, approved: &Self) -> Vec<String> {
         let mut lost = Vec::new();
-        if approved.0.contains(TCP_REQUIRE_TLS)
-            && !self.0.contains(TCP_REQUIRE_TLS)
-            && self.0.iter().any(|atom| atom.starts_with("tcp-"))
-        {
+        if self.connects_unencrypted() && !approved.connects_unencrypted() {
             lost.push(TCP_WITHOUT_TLS.into());
         }
         for origin in approved.listed_origins() {
@@ -778,6 +779,11 @@ mod one_rule_for_every_update_tests {
             added(&tcp(true, false), &[], &tcp(false, false), &[]),
             Some(vec!["tcp-without-tls".into()])
         );
+        // The first connection of an App says it too.
+        let first = added(&Capabilities::default(), &[], &tcp(false, false), &[]).unwrap();
+        assert!(first.contains(&"tcp-without-tls".to_owned()), "{first:?}");
+        let first = added(&Capabilities::default(), &[], &tcp(true, false), &[]).unwrap();
+        assert!(!first.contains(&"tcp-without-tls".to_owned()), "{first:?}");
         assert_eq!(
             added(&tcp(true, false), &[], &tcp(true, true), &[]),
             Some(vec!["tcp-dynamic-hosts".into()])

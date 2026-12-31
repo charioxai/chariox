@@ -4,7 +4,9 @@
 //! Row 3229: an App never gets more rights without its owner's yes, whichever way its update starts.
 use super::*;
 use crate::durable_state::app_installation_operations::InstallPhase;
-use crate::local::{PasskeyPrompt, RespondToInteractionRequest, UninstallAppRequest};
+use crate::local::{
+    PasskeyPrompt, RespondToInteractionRequest, StoreInstallStep, UninstallAppRequest,
+};
 use chariox_app_runtime::installation::CapabilityDecision;
 use serde_json::json;
 
@@ -178,7 +180,15 @@ impl Shop {
     async fn check(&self) {
         Self::forget_catalog();
         auto_update_store_apps(&self.config, &self.runtime, &self.owner, true).await;
-        for _ in 0..20 {
+        self.settle().await;
+    }
+
+    /// Lets the installs that have begun move on as far as they can without an answer.
+    async fn settle(&self) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut rounds = 0;
+        while rounds < 20 || (self.is_undecided() && Instant::now() < deadline) {
+            rounds += 1;
             self.runtime
                 .app_control()
                 .installs()
@@ -186,6 +196,130 @@ impl Shop {
                 .await;
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// An install has begun and is not decided yet, or its question is not on the owner's screen yet.
+    fn is_undecided(&self) -> bool {
+        let cards = self.cards();
+        self.runtime
+            .app_control()
+            .store_installs()
+            .read(self.runtime.durable_state_store(), &self.owner)
+            .iter()
+            .any(|install| match install.step {
+                StoreInstallStep::Downloading
+                | StoreInstallStep::Checking
+                | StoreInstallStep::Preparing => true,
+                StoreInstallStep::AwaitingApproval => !cards.iter().any(|card| {
+                    card.app_install
+                        .as_ref()
+                        .is_some_and(|asked| asked.request_id == install.request_id)
+                }),
+                _ => false,
+            })
+    }
+
+    /// The kernel starts and finds this release of the App shipped with it.
+    async fn start_with_built_in(&self, version: &str, rights: serde_json::Value) {
+        let shipped = crate::test_support::TestTempDir::new("question-built-in");
+        let archive = shipped.path().join("app.chariox-app");
+        std::fs::write(&archive, self.package(APP, version, rights)).unwrap();
+        let pin = json!({
+            "publisher_id": self.publisher.publisher_id,
+            "key_id": self.publisher.key_id,
+            "public_key_base64": base64::engine::general_purpose::STANDARD
+                .encode(self.publisher.public_key.to_bytes()),
+        });
+        std::fs::write(archive.with_extension("publisher.json"), pin.to_string()).unwrap();
+        crate::runtime::builtin_apps::install_builtin_apps_in(
+            shipped.path(),
+            self.runtime.durable_state_store().clone(),
+            self.runtime.app_control().clone(),
+            self.owner.clone(),
+            tokio::runtime::Handle::current(),
+        )
+        .await;
+        self.settle().await;
+    }
+
+    /// The installation of this approved update fails, as with a full disk.
+    fn fails(&self, request: &str) {
+        let store = self.runtime.durable_state_store();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.operation(request).phase != InstallPhase::Failed {
+            assert!(Instant::now() < deadline, "{:?}", self.operation(request));
+            let _ = store.fail_app_install(
+                &self.owner,
+                request,
+                "app_start_failed",
+                crate::runtime::app_operation_budget::AppOperationBudget::from_supervisor(|| false),
+            );
+        }
+    }
+
+    /// Whatever this kernel began last for the App fails.
+    fn fail_newest(&self) {
+        let newest = self
+            .runtime
+            .app_control()
+            .store_installs()
+            .read(self.runtime.durable_state_store(), &self.owner)
+            .into_iter()
+            .rfind(|install| install.app_id == APP)
+            .expect("an update that began");
+        self.fails(&newest.request_id);
+    }
+
+    /// An agent of the owner in a Room, in a turn the owner began and, for `guest`, a guest wrote in too.
+    async fn agent_in_a_turn(&self, guest: bool) -> StoreAgent {
+        let name = format!("question-{guest}");
+        let mut app = self.runtime.app.lock().await;
+        let workspace = crate::test_support::test_workspace_root()
+            .display()
+            .to_string();
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(crate::session::CreateSessionRequest::new(
+                &workspace, &workspace,
+            ))
+            .unwrap();
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                &name,
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            format!("run-{name}"),
+            session.id().to_owned(),
+            Some(agent.id().to_owned()),
+            "opencode".to_string(),
+        );
+        run.set_runtime_mcp_auth_token(Some(name.clone()));
+        app.providers_mut().insert_run_for_test(run);
+        app.prompt_owner_submit_prepared_prompt(
+            session.id(),
+            crate::session::PromptQueueItem::new(
+                format!("prompt-{name}"),
+                attachment.id(),
+                agent.id(),
+                "Update that App",
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+        )
+        .unwrap();
+        drop(app);
+        if guest {
+            self.runtime
+                .note_someone_writes(
+                    session.id(),
+                    agent.id(),
+                    Ok((crate::session::PromptWriter::Guest, None)),
+                )
+                .unwrap();
+        }
+        StoreAgent { token: name }
     }
 
     fn cards(&self) -> Vec<PasskeyPrompt> {
@@ -292,6 +426,34 @@ impl Shop {
             } => *operation,
             other => panic!("{other:?}"),
         }
+    }
+}
+
+/// An agent with the Store tools of its Room.
+struct StoreAgent {
+    token: String,
+}
+
+impl StoreAgent {
+    async fn try_install(
+        &self,
+        shop: &Shop,
+        app: &str,
+        request_id: &str,
+    ) -> Result<serde_json::Value, DaemonError> {
+        Shop::forget_catalog();
+        dispatch_store_tool(
+            &shop.runtime,
+            &self.token,
+            "chariox.store.install",
+            json!({"app_id": app, "request_id": request_id}),
+        )
+        .await
+        .map(|result| result.payload["Store"]["result"]["operation"].clone())
+    }
+
+    async fn install(&self, shop: &Shop, app: &str, request_id: &str) -> serde_json::Value {
+        self.try_install(shop, app, request_id).await.unwrap()
     }
 }
 
@@ -596,4 +758,260 @@ async fn a_removed_app_takes_its_question_with_it() {
     );
     shop.check().await;
     assert!(shop.cards().is_empty());
+}
+
+/// "Try again" in Settings, after an update of the kernel failed: the press is no yes to rights it
+/// does not name. The question comes, and the owner's Update there is the one answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn try_again_asks_about_new_rights_and_update_there_is_the_one_answer() {
+    let shop = Shop::new();
+    shop.install(APP, reads());
+    shop.publish(APP, "1.1.0", reads_and_writes());
+    let retried = shop
+        .press_update("1.1.0", "store-auto-update-retry-1")
+        .await;
+    shop.settle().await;
+    assert_eq!(
+        shop.approved_by(APP),
+        None,
+        "nobody said yes to more rights"
+    );
+    let cards = shop.cards();
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(Shop::new_rights(&cards[0]), ["Write to your clipboard"]);
+    assert_eq!(shop.installed_version(APP), "1.0.0");
+
+    // Pressed again it stays the same question, unanswered.
+    let again = shop
+        .press_update("1.1.0", "store-auto-update-retry-2")
+        .await;
+    assert_eq!(again.request_id, retried.request_id);
+    shop.settle().await;
+    assert_eq!(shop.approved_by(APP), None);
+    assert_eq!(shop.cards().len(), 1);
+
+    // Update, beside the named rights.
+    shop.press_update("1.1.0", "pressed-in-settings").await;
+    shop.check().await;
+    assert!(shop.cards().is_empty(), "no second question");
+    assert_eq!(
+        shop.approved_by(APP).as_deref(),
+        Some("kernel_operation_human")
+    );
+}
+
+/// The Store has a newer version by the time "Try again" is pressed, and it wants more.
+#[tokio::test(flavor = "multi_thread")]
+async fn try_again_with_the_same_rights_goes_on_without_a_question() {
+    let shop = Shop::new();
+    shop.install(APP, reads());
+    shop.publish(APP, "1.1.0", reads());
+    shop.press_update("1.1.0", "store-auto-update-retry-1")
+        .await;
+    shop.settle().await;
+    assert!(shop.cards().is_empty());
+    assert_eq!(
+        shop.approved_by(APP).as_deref(),
+        Some("kernel_approved_authority")
+    );
+}
+
+/// The owner said yes and the installation failed: the kernel tries again without asking.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_whose_installation_fails_stays_for_this_version_and_these_rights() {
+    for in_the_inbox in [true, false] {
+        let shop = Shop::new();
+        shop.install(APP, reads());
+        shop.publish(APP, "1.1.0", reads_and_writes());
+        let request = if in_the_inbox {
+            shop.check().await;
+            let card = shop.cards().remove(0);
+            shop.answer(&card, "approve").await;
+            card.app_install.as_ref().unwrap().request_id.clone()
+        } else {
+            shop.press_update("1.1.0", "pressed-in-the-store").await;
+            shop.settle().await;
+            "pressed-in-the-store".into()
+        };
+        shop.fails(&request);
+        for _ in 0..2 {
+            shop.check().await;
+            assert!(shop.cards().is_empty(), "not asked again: {in_the_inbox}");
+        }
+        assert_eq!(
+            shop.approved_by(APP).as_deref(),
+            Some("kernel_operation_human"),
+            "the second try began by itself: {in_the_inbox}"
+        );
+        shop.fail_newest();
+        // Another version with other rights is another question.
+        shop.publish(
+            APP,
+            "1.2.0",
+            json!({"clipboard": ["read", "write"], "externalFiles": ["user_folder"]}),
+        );
+        shop.check().await;
+        let cards = shop.cards();
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        assert!(Shop::new_rights(&cards[0]).contains(&"Open a folder you choose".to_owned()));
+    }
+}
+
+/// A built-in App whose newer release came from the Store: the older one this kernel ships does not
+/// take its place at the next start, and the owner's yes to its rights stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_built_in_app_newer_than_the_shipped_one_is_left_alone() {
+    let shop = Shop::new();
+    shop.install(APP, reads_and_writes());
+    for _ in 0..2 {
+        shop.start_with_built_in("0.9.0", reads()).await;
+        assert!(shop.cards().is_empty());
+        assert_eq!(shop.approved_by(APP), None, "nothing was installed over it");
+        assert_eq!(shop.installed_version(APP), "1.0.0");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_built_in_app_that_wants_more_rights_asks_once_and_the_answer_stays() {
+    let shop = Shop::new();
+    shop.install(APP, reads());
+    shop.start_with_built_in("1.1.0", reads_and_writes()).await;
+    let cards = shop.cards();
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(Shop::new_rights(&cards[0]), ["Write to your clipboard"]);
+    assert_eq!(shop.approved_by(APP), None);
+    assert_eq!(shop.installed_version(APP), "1.0.0");
+    // Another start, or an older kernel, asks nothing more.
+    for version in ["1.1.0", "1.0.5"] {
+        shop.start_with_built_in(version, reads_and_writes()).await;
+        let again = shop.cards();
+        assert_eq!(again.len(), 1, "{version}");
+        assert_eq!(again[0].interaction_id, cards[0].interaction_id);
+    }
+    shop.answer(&cards[0], "decline").await;
+    for _ in 0..2 {
+        shop.start_with_built_in("1.1.0", reads_and_writes()).await;
+        assert!(shop.cards().is_empty(), "the answer stands");
+    }
+    assert_eq!(shop.approved_by(APP), None);
+    // The next release asks for its own, and the yes to it survives a failed installation.
+    let more = json!({"clipboard": ["read"], "externalFiles": ["user_folder"]});
+    shop.start_with_built_in("1.2.0", more.clone()).await;
+    let card = shop.cards().remove(0);
+    assert_eq!(Shop::new_rights(&card), ["Open a folder you choose"]);
+    shop.answer(&card, "approve").await;
+    shop.fails(&card.app_install.as_ref().unwrap().request_id);
+    shop.start_with_built_in("1.2.0", more).await;
+    assert!(shop.cards().is_empty(), "not asked again");
+    assert_eq!(
+        shop.approved_by(APP).as_deref(),
+        Some("kernel_operation_human")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_shipped_release_takes_the_place_of_an_unanswered_question() {
+    let shop = Shop::new();
+    shop.install(APP, reads());
+    shop.start_with_built_in("1.1.0", reads_and_writes()).await;
+    let first = shop.cards().remove(0);
+    let more = json!({"clipboard": ["read"], "externalFiles": ["user_folder"]});
+    shop.start_with_built_in("1.2.0", more).await;
+    let cards = shop.cards();
+    assert_eq!(cards.len(), 1, "one question per App: {cards:?}");
+    assert_ne!(cards[0].interaction_id, first.interaction_id);
+    // The next one needs nothing more: it installs by itself.
+    shop.start_with_built_in("1.3.0", reads()).await;
+    assert!(shop.cards().is_empty());
+    assert_eq!(
+        shop.approved_by(APP).as_deref(),
+        Some("kernel_approved_authority")
+    );
+}
+
+/// The installed built-in App cannot run on this kernel: the page has what its place needs to ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_built_in_app_that_cannot_run_is_asked_about_in_its_place() {
+    let shop = Shop::new();
+    shop.install_too_old_to_run(APP, reads());
+    shop.start_with_built_in("1.1.0", reads_and_writes()).await;
+    assert_eq!(shop.cards().len(), 1);
+    let progress: Vec<_> = shop
+        .runtime
+        .app_control()
+        .store_installs()
+        .read(shop.runtime.durable_state_store(), &shop.owner)
+        .into_iter()
+        .map(|install| (install.app_id, install.step, install.new_rights))
+        .collect();
+    assert_eq!(
+        progress,
+        [(
+            APP.to_owned(),
+            crate::local::StoreInstallStep::AwaitingApproval,
+            vec!["Write to your clipboard".to_owned()]
+        )]
+    );
+}
+
+/// An agent of the owner installs from the Store in a turn a guest wrote in: the owner is asked, and an
+/// open question of theirs stays open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_a_guest_wrote_in_never_says_yes_for_the_owner() {
+    let shop = Shop::new();
+    shop.install(APP, reads());
+    shop.publish(APP, "1.1.0", reads_and_writes());
+    shop.publish(OTHER, "1.0.0", reads());
+    shop.check().await;
+    let open = shop.cards().remove(0);
+    let agent = shop.agent_in_a_turn(true).await;
+    let answered = agent.install(&shop, APP, "guest-1").await;
+    assert_eq!(answered["phase"], "awaiting_approval", "{answered}");
+    shop.settle().await;
+    assert_eq!(shop.approved_by(APP), None, "the guest's word is no yes");
+    let cards = shop.cards();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].interaction_id, open.interaction_id);
+    assert_eq!(shop.installed_version(APP), "1.0.0");
+
+    // An App that is not there yet asks as well.
+    let first = agent.install(&shop, OTHER, "guest-2").await;
+    assert_eq!(first["phase"], "awaiting_approval", "{first}");
+    shop.settle().await;
+    assert_eq!(shop.cards().len(), 2);
+
+    // After "Not now" the guest cannot bring the question back.
+    shop.answer(&open, "decline").await;
+    let refused = agent.try_install(&shop, APP, "guest-3").await.unwrap_err();
+    assert!(refused.to_string().contains("Not now"), "{refused}");
+    shop.settle().await;
+    assert_eq!(shop.approved_by(APP), None);
+
+    // In a turn of the owner's own the same request is their yes.
+    let own = shop.agent_in_a_turn(false).await;
+    own.install(&shop, APP, "own-1").await;
+    shop.settle().await;
+    assert!(shop.approved_by(APP).is_some());
+}
+
+/// Nobody asked before the guest did: the update itself asks, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_begun_in_a_guests_turn_asks_the_owner_first() {
+    let shop = Shop::new();
+    shop.install(APP, reads());
+    shop.publish(APP, "1.1.0", reads_and_writes());
+    let agent = shop.agent_in_a_turn(true).await;
+    agent.install(&shop, APP, "guest-1").await;
+    shop.settle().await;
+    assert_eq!(shop.approved_by(APP), None);
+    let cards = shop.cards();
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0].session_id, "", "the owner's Inbox, not the Room");
+    shop.check().await;
+    assert_eq!(shop.cards().len(), 1, "the hourly check asks nothing more");
+    shop.answer(&cards[0], "approve").await;
+    assert_eq!(
+        shop.approved_by(APP).as_deref(),
+        Some("kernel_operation_human")
+    );
 }

@@ -62,6 +62,7 @@ fn budget() -> AppOperationBudget {
 }
 fn input() -> InstallInput {
     InstallInput {
+        asks_owner: false,
         source: Default::default(),
         expected_upload_digest: None,
         session_id: "session".into(),
@@ -261,10 +262,10 @@ fn release(
 }
 fn update_input(expected_generation: u64) -> InstallInput {
     InstallInput {
+        asks_owner: false,
         update: Some(UpdateTarget {
             installation_id: "installed".into(),
             expected_generation,
-            begun_by_kernel: false,
         }),
         ..input()
     }
@@ -733,6 +734,7 @@ mod deployment_consent {
                 "alice",
                 request,
                 InstallInput {
+                    asks_owner: false,
                     source: Default::default(),
                     expected_upload_digest: None,
                     session_id: "session".into(),
@@ -928,6 +930,7 @@ mod deployment_consent {
                 "alice",
                 request,
                 InstallInput {
+                    asks_owner: false,
                     source: Default::default(),
                     expected_upload_digest: None,
                     session_id: "session".into(),
@@ -935,7 +938,6 @@ mod deployment_consent {
                     update: Some(UpdateTarget {
                         installation_id: "installed".into(),
                         expected_generation: 1,
-                        begun_by_kernel: false,
                     }),
                     deployment: Some(DeploymentInstall {
                         consent: "app_deploy_1".into(),
@@ -1236,6 +1238,7 @@ fn row_2425_signed_store_install_approves_directly_without_prompt_while_local_an
     let copy_candidate = f.candidate();
     let copy_digest = copy_candidate.release_metadata().package_digest.clone();
     let copy_input = InstallInput {
+        asks_owner: false,
         source: AcquisitionSource::Library,
         expected_upload_digest: None,
         owner_turn_consent: None,
@@ -1285,7 +1288,7 @@ fn an_update_nobody_asked_for_that_adds_rights_asks_the_owner_even_from_the_stor
     let mut input = update_input(1);
     input.source = AcquisitionSource::Library;
     input.session_id = String::new();
-    input.update.as_mut().unwrap().begun_by_kernel = true;
+    input.asks_owner = true;
     // The mark is stored with the operation, so a kernel restart still asks.
     let stored = serde_json::to_string(&input).unwrap();
     assert_eq!(
@@ -1295,7 +1298,7 @@ fn an_update_nobody_asked_for_that_adds_rights_asks_the_owner_even_from_the_stor
     assert!(
         !serde_json::to_string(&update_input(1))
             .unwrap()
-            .contains("begun_by_kernel"),
+            .contains("asks_owner"),
         "ordinary updates keep their stored form"
     );
     f.store
@@ -1361,7 +1364,7 @@ fn unanswered_update_questions_do_not_block_an_install_and_are_limited_themselve
     let f = Fixture::new();
     let question = |number: usize| {
         let mut input = update_input(1);
-        input.update.as_mut().unwrap().begun_by_kernel = true;
+        input.asks_owner = true;
         Connection::open(f.store.path())
             .unwrap()
             .execute(
@@ -1380,7 +1383,7 @@ fn unanswered_update_questions_do_not_block_an_install_and_are_limited_themselve
     }
     assert_eq!(f.reserve("install").phase, InstallPhase::Preparing);
     let mut one_more = update_input(1);
-    one_more.update.as_mut().unwrap().begun_by_kernel = true;
+    one_more.asks_owner = true;
     assert_eq!(
         f.store
             .reserve_app_install(
@@ -1393,4 +1396,72 @@ fn unanswered_update_questions_do_not_block_an_install_and_are_limited_themselve
             .unwrap_err(),
         InstallOperationError::Limit
     );
+}
+
+/// The owner's yes stays with exactly the package and the new rights it was given to while its
+/// installation fails, and goes when somebody stops that update or the owner said "Not now".
+#[test]
+fn a_yes_is_kept_after_a_failed_installation_and_only_then() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        Fails,
+        TheKernelGivesUp,
+        IsStopped,
+        IsDeclined,
+    }
+    for (end, asked_again) in [
+        (End::Fails, false),
+        (End::TheKernelGivesUp, false),
+        (End::IsStopped, true),
+        (End::IsDeclined, true),
+    ] {
+        let f = Fixture::new();
+        let begin = |request: &str| {
+            let next = release("1.1.0", 0, true, &f.store);
+            let digest = next.release_metadata().package_digest.clone();
+            let mut input = update_input(1);
+            input.source = chariox_app_runtime::installation::channel::AcquisitionSource::Library;
+            input.asks_owner = true;
+            f.store
+                .reserve_app_install("alice", request, input, &digest, budget())
+                .unwrap();
+            f.store
+                .complete_app_install_preparation("alice", request, next, budget())
+                .unwrap();
+            f.store
+                .arm_app_install_review("alice", request, &format!("{request}-card"), budget())
+                .unwrap()
+        };
+        let InstallReviewDisposition::Prompt(challenge) = begin("first") else {
+            panic!("{end:?}: more rights ask");
+        };
+        let accepted = end != End::IsDeclined;
+        f.store
+            .decide_app_install(Arc::new(challenge), accepted, budget())
+            .unwrap();
+        match end {
+            End::Fails => {
+                f.store
+                    .fail_app_install("alice", "first", "app_start_failed", budget())
+                    .unwrap();
+            }
+            End::TheKernelGivesUp => {
+                f.store
+                    .cancel_first_app_install("alice", "first", budget())
+                    .unwrap();
+            }
+            End::IsStopped => {
+                f.store
+                    .cancel_app_install_as_asked("alice", "first", budget())
+                    .unwrap();
+            }
+            End::IsDeclined => {}
+        }
+        let again = begin("second");
+        assert_eq!(
+            matches!(again, InstallReviewDisposition::Prompt(_)),
+            asked_again,
+            "{end:?}"
+        );
+    }
 }

@@ -8,6 +8,7 @@ const multidomainMinimumProtocol = 443
 const alreadyAnswered = "PASSKEY_ALREADY_ANSWERED"
 import type { KernelEventRecord, KernelSendOptions } from "../platform/kernel-link.js"
 import { respondToInteractionRequest, type InteractionPasskeyProof, type InteractionSecretAnswer } from "@chariox/kernel-transport/interaction"
+import { isKernelBegunUpdate } from "./app-install-wire.js"
 import { isPaymentCardInteraction, passkeyClosuresFromEvent, passkeyLifecycleMinimumProtocolVersion, passkeyPromptsFromEvent, type PasskeyPrompt } from "./passkey-prompts.js"
 import { createKernelClock, kernelTimeFromHealth, approvalExpiredMessage, type KernelClock } from "./kernel-clock.js"
 
@@ -27,6 +28,8 @@ export type PasskeyPopupEntry = {
   readonly confirmed: boolean
   /** Names the kernel link that sent the prompt, as given to `bind`. */
   readonly origin?: string
+  /** An App update the kernel began by itself: it waits in the Inbox, and no window opens for it until the person opens it there. */
+  readonly inInbox?: "waiting" | "opened"
   /** Answers through the kernel connection that sent the prompt. */
   /** A method, so a client that only ever answers with a passkey still fits. */
   answer(choiceId: string, proof?: InteractionPasskeyProof | InteractionSecretAnswer): Promise<void>
@@ -51,6 +54,8 @@ export class PasskeyPromptRegistry {
   // Answered here; hidden until the kernel's set drops them too.
   private readonly answered = new Set<string>()
   private readonly expired = new Set<string>()
+  // Shown on request (`show`); everything else opens by itself.
+  private readonly opened = new Set<string>()
   private focus: PasskeyPopupState["focus"] = null
   private readonly listed = new Set<PasskeyPromptClient>()
   private nonce = 0
@@ -177,6 +182,7 @@ export class PasskeyPromptRegistry {
     const k = passkeyPromptKey({ sessionId, interactionId }, origin)
     const target = this.entries().find(e => origin ? e.key === k : e.prompt.sessionId === sessionId && e.prompt.interactionId === interactionId)
     if (!target) return false
+    this.opened.add(target.key)
     this.focus = { key: target.key, nonce: ++this.nonce }
     this.emit()
     return true
@@ -200,13 +206,14 @@ export class PasskeyPromptRegistry {
       }) : prompts)
     }
     else this.prompts.delete(client)
-    if (this.answered.size > 0 || this.expired.size > 0) {
+    if (this.answered.size > 0 || this.expired.size > 0 || this.opened.size > 0) {
       const listed = new Set<string>()
       for (const [owner, items] of this.prompts) {
         for (const item of items) listed.add(this.keyFor(owner, item))
       }
       for (const key of this.answered) if (!listed.has(key)) this.answered.delete(key)
       for (const key of this.expired) if (!listed.has(key)) this.expired.delete(key)
+      for (const key of this.opened) if (!listed.has(key)) this.opened.delete(key)
     }
     this.emit()
   }
@@ -218,7 +225,7 @@ export class PasskeyPromptRegistry {
       for (const prompt of prompts) {
         const key = this.keyFor(client, prompt)
         if ((now !== null && prompt.expiresAtMs <= now && !this.pending.has(key)) || this.answered.has(key) || entries.has(key)) continue
-        entries.set(key, { key, prompt, confirmed: !this.unconfirmed.has(client), origin: this.origins.get(client), remainingMs: now === null ? null : Math.max(0, prompt.expiresAtMs - now), loadContext: () => this.loadContext(client, prompt), answer: (choiceId, proof) => this.answer(client, key, prompt, choiceId, proof) })
+        entries.set(key, { key, prompt, confirmed: !this.unconfirmed.has(client), origin: this.origins.get(client), ...(prompt.appInstall && isKernelBegunUpdate(prompt.appInstall.requestId) ? { inInbox: this.opened.has(key) ? "opened" as const : "waiting" as const } : {}), remainingMs: now === null ? null : Math.max(0, prompt.expiresAtMs - now), loadContext: () => this.loadContext(client, prompt), answer: (choiceId, proof) => this.answer(client, key, prompt, choiceId, proof) })
       }
     }
     return [...entries.values()]

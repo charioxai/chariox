@@ -84,7 +84,6 @@ impl AppInstallControl {
                         target = Some(UpdateTarget {
                             installation_id: installation.installation_id,
                             expected_generation: installation.generation,
-                            begun_by_kernel: false,
                         });
                     }
                 }
@@ -101,6 +100,7 @@ impl AppInstallControl {
                 update: target,
                 deployment: None,
                 owner_turn_consent: None,
+                asks_owner: false,
             };
             store
                 .reserve_app_install(&owner, &id, input, &digest, budget)

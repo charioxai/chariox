@@ -959,6 +959,7 @@ async fn recovery_and_direct_start_cannot_bypass_prequiescence_barrier() {
             "alice",
             "req-recovery-update",
             InstallInput {
+                asks_owner: false,
                 source: Default::default(),
                 expected_upload_digest: None,
                 session_id: "session".into(),
@@ -966,7 +967,6 @@ async fn recovery_and_direct_start_cannot_bypass_prequiescence_barrier() {
                 update: Some(UpdateTarget {
                     installation_id: "installed".into(),
                     expected_generation: 1,
-                    begun_by_kernel: false,
                 }),
                 deployment: None,
                 owner_turn_consent: None,

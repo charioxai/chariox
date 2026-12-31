@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chariox Store protocol helpers (LocalDaemonRequest::Store) and existing UninstallApp helper.
 // Uninstall stays outside the Store: Desktop right-click Delete, Phone long-press Delete, Settings > Apps.
+export { isKernelBegunUpdate } from "./passkeys/app-install-wire.js"
 import { mergeById, mergeValue } from "./data/merge.js"
 import type { ResourceDecoder } from "./data/resource.js"
 import type { KernelRequest } from "./platform/kernel-link.js"

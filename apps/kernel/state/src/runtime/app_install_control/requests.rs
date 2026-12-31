@@ -59,8 +59,18 @@ impl AppInstallControl {
         command: &KernelCommand,
         request: &LocalDaemonRequest,
     ) -> Option<LocalDaemonResponse> {
-        let consent = runtime.owner_agent_install_consent(command);
-        self.execute_with_consent(runtime, command, request, consent.into())
+        let update = matches!(request, LocalDaemonRequest::BeginAppUpdate(_));
+        let consent = runtime.app_install_consent(command, update);
+        // The kernel's own updates have these ids, and the owner's agent may answer their question:
+        // nobody begins one under such an id and answers it then.
+        if let LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest { request_id, .. })
+        | LocalDaemonRequest::BeginAppUpdate(BeginAppUpdateRequest { request_id, .. }) = request
+        {
+            if crate::runtime::store::is_auto_update_request_id(request_id) {
+                return Some(failed(AppRequestErrorCode::InvalidRequest));
+            }
+        }
+        self.execute_with_consent(runtime, command, request, consent)
             .await
     }
 
@@ -112,7 +122,6 @@ impl AppInstallControl {
                     Some(UpdateTarget {
                         installation_id: value.installation_id.clone(),
                         expected_generation: expected,
-                        begun_by_kernel: consent == InstallConsent::BegunByKernel,
                     }),
                 ))
             }
@@ -145,9 +154,13 @@ impl AppInstallControl {
                         upload_handle: upload.clone(),
                         update,
                         deployment: None,
+                        // A file or a dev push is always decided by the approval rule.
+                        asks_owner: consent == InstallConsent::AskOwner
+                            && source
+                                == chariox_app_runtime::installation::channel::AcquisitionSource::Library,
                         owner_turn_consent: match consent {
                             InstallConsent::OwnerTurn(consent) => Some(consent),
-                            InstallConsent::Request | InstallConsent::BegunByKernel => None,
+                            InstallConsent::Request | InstallConsent::AskOwner => None,
                         },
                     },
                     digest.clone(),
@@ -214,7 +227,7 @@ impl AppInstallControl {
                             .zip(current.interaction_id.as_ref())
                             .map(|(input, id)| (input.session_id.clone(), id.clone()));
                         store
-                            .cancel_first_app_install(&owner, &request_id, budget)
+                            .cancel_app_install_as_asked(&owner, &request_id, budget)
                             .map(|value| (value, close))
                     }
                     _ => Err(InstallOperationError::Invalid),
@@ -243,6 +256,25 @@ impl AppInstallControl {
             Ok(Err(error)) => failed(code(error)),
             Err(_) => failed(AppRequestErrorCode::StorageUnavailable),
         })
+    }
+
+    /// Takes back a question nobody has answered, because a newer release of the App takes its place.
+    /// The next pass closes its card.
+    pub(crate) async fn withdraw_question(
+        &self,
+        owner: &str,
+        request_id: &str,
+    ) -> Result<(), InstallOperationError> {
+        self.cancel_admission(&(owner.to_owned(), request_id.to_owned()));
+        let store = self.0.shared.store.clone();
+        let (owner, request_id) = (owner.to_owned(), request_id.to_owned());
+        let budget = AppOperationBudget::from_supervisor(|| false);
+        tokio::task::spawn_blocking(move || {
+            store.cancel_first_app_install(&owner, &request_id, budget)
+        })
+        .await
+        .map_err(|_| InstallOperationError::Storage)??;
+        Ok(())
     }
 
     /// Cancels an in-flight install or update through the same durable-cancel,
@@ -306,6 +338,7 @@ impl AppInstallControl {
             update,
             deployment: Some(deployment),
             owner_turn_consent: None,
+            asks_owner: false,
         };
         let (reserve_owner, reserve_request, digest) = (
             owner.to_owned(),

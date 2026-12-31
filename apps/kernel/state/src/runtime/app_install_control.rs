@@ -217,7 +217,7 @@ impl AppInstallControl {
         }
     }
 
-    fn notify(&self, key: Key) {
+    pub(crate) fn notify(&self, key: Key) {
         if self.0.stopped.load(Ordering::Acquire) {
             return;
         }

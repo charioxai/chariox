@@ -101,7 +101,7 @@ function AppAgentPermissions({ navigator, kernel, installationId, name }: {
 
 const appRowName = (app: AppInstallationRecord) => app.name ?? appDisplayName(null, app.appId)
 
-const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, openApp, onUninstallApp, autoUpdateFailure, inFlightInstall, retryingAutoUpdate, onRetryAutoUpdate }: {
+const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, openApp, onUninstallApp, autoUpdateFailure, inFlightInstall, retryingAutoUpdate, onRetryAutoUpdate, onApproveAutoUpdate }: {
   readonly kernel: OutlineKernel
   readonly app: AppInstallationRecord
   readonly navigator?: Navigator
@@ -111,6 +111,7 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
   readonly inFlightInstall?: StoreInstallProgress
   readonly retryingAutoUpdate?: boolean
   readonly onRetryAutoUpdate?: () => void
+  readonly onApproveAutoUpdate?: () => void
 }) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [rulesOpen, setRulesOpen] = useState(false)
@@ -154,6 +155,10 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
   const showAutoUpdateFailure = Boolean(
     !needsUpdate && app.hasActiveRelease && app.channel !== "dev" && autoUpdateFailure && onRetryAutoUpdate,
   )
+  // "Try again" led to an update with new rights: they are named here, and Update here is the yes.
+  const retryAsks = !needsUpdate && !showAutoUpdateFailure && app.hasActiveRelease && inFlightInstall && onApproveAutoUpdate
+    && inFlightInstall.newRights.length > 0 && (waitsForOwner(inFlightInstall) || retryingAutoUpdate) ? inFlightInstall : null
+  const hasUpdateNote = showAutoUpdateFailure || Boolean(retryAsks)
   const hasMoreMenu = Boolean((canOpen || canUpdate) && canUninstall)
   const mainContent = (<>
     <InstalledAppIcon icon={app.icon ?? null} compact />
@@ -177,7 +182,7 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
   </>)
   return (<>
     <div
-      className={`status-row settings-kernel settings-kernel-management-row settings-app-row${showAutoUpdateFailure ? " settings-app-row-with-failure" : ""}`}
+      className={`status-row settings-kernel settings-kernel-management-row settings-app-row${hasUpdateNote ? " settings-app-row-with-failure" : ""}`}
       data-settings-installed-app={app.installationId}
       data-settings-app-id={app.appId}
       data-settings-kernel={kernel.id}
@@ -198,6 +203,23 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
               onClick={onRetryAutoUpdate}
             >
               {retryingAutoUpdate ? "Updating…" : "Try again"}
+            </button>
+          </div>
+        </>
+      ) : retryAsks ? (
+        <>
+          <div className="settings-app-row-main">{mainContent}</div>
+          <div className={`settings-app-auto-update-failure${hasMoreMenu ? " has-more-menu" : ""}`} data-settings-app-update-asks={app.installationId}>
+            <small className="settings-app-auto-update-note" data-new-rights={app.installationId}>{newRightsSentence(retryAsks.newRights)}</small>
+            <button
+              type="button"
+              className="button-secondary settings-app-action"
+              data-action="approve-app-auto-update"
+              disabled={Boolean(retryingAutoUpdate)}
+              aria-label={`Update ${name}`}
+              onClick={onApproveAutoUpdate}
+            >
+              {retryingAutoUpdate ? "Updating…" : "Update"}
             </button>
           </div>
         </>
@@ -242,6 +264,7 @@ const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigato
     <>
       {visible.map(app => {
         const failure = autoUpdate.failures.get(app.appId)
+        const inFlight = autoUpdate.inFlight.get(app.appId)
         return (
           <InstalledAppRow
             key={`${kernel.id}:${app.installationId}`}
@@ -251,9 +274,10 @@ const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigato
             openApp={openApp}
             onUninstallApp={onUninstallApp}
             autoUpdateFailure={failure}
-            inFlightInstall={autoUpdate.inFlight.get(app.appId)}
+            inFlightInstall={inFlight}
             retryingAutoUpdate={autoUpdate.retrying.has(app.appId)}
             onRetryAutoUpdate={failure ? () => autoUpdate.retry(app.appId) : undefined}
+            onApproveAutoUpdate={inFlight && autoUpdate.retried.has(app.appId) ? () => autoUpdate.approve(inFlight) : undefined}
           />
         )
       })}

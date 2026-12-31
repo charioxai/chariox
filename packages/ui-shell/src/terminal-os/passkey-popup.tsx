@@ -266,7 +266,7 @@ const PasskeyPopupActive = memo(function PasskeyPopupActive({
     ? fillCardCopy(runtimeCardCopy.app_install.machine_subtitle, { machine: installMachineName })
     : null
   return (
-    <Overlay key={entry.key} label={title} className={install ? "app-popup passkey-popup short-sheet" : "app-popup passkey-popup"} layer="app-popup-layer passkey-popup-layer" dismissible={!install && !secret} onClose={install ? () => undefined : secret ? cancelSecret : hide}>
+    <Overlay key={entry.key} label={title} className={install ? "app-popup passkey-popup short-sheet" : "app-popup passkey-popup"} layer="app-popup-layer passkey-popup-layer" dismissible={entry.inInbox !== undefined || (!install && !secret)} onClose={install && !entry.inInbox ? () => undefined : secret ? cancelSecret : hide}>
       <div data-passkey-prompt={prompt.interactionId}>
         <div className="app-popup-body">
           {install ? <>

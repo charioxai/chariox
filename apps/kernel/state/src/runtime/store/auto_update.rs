@@ -59,9 +59,12 @@ const CONTRACT_UPDATE_REQUEST_PREFIX: &str = "store-contract-update-";
 const AUTO_UPDATE_DEFERRED_CODE: &str = "auto_update_deferred";
 const AUTO_UPDATE_STALE_CODE: &str = "auto_update_stale";
 
+/// Whether the kernel itself began the update with this id: a Store check, a retry after one failed,
+/// or a new release of a built-in App.
 pub(crate) fn is_auto_update_request_id(request_id: &str) -> bool {
     request_id.starts_with(AUTO_UPDATE_REQUEST_PREFIX)
         || request_id.starts_with(CONTRACT_UPDATE_REQUEST_PREFIX)
+        || request_id.starts_with(crate::runtime::builtin_apps::BUILTIN_REQUEST_PREFIX)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1421,7 +1424,7 @@ async fn apply_single_store_update(
         existing: Some(current),
         request_id: request_id.clone(),
         target_session: String::new(),
-        consent: InstallConsent::BegunByKernel,
+        consent: InstallConsent::AskOwner,
         enroll_publisher: false,
         auto_update_gate: Some(AutoUpdateBeginGate::Store {
             owner: owner.to_owned(),
@@ -1519,7 +1522,7 @@ async fn apply_single_store_update(
 }
 
 /// Whether the owner has been asked about this operation and has not answered.
-fn waits_for_answer(operation: &InstallOperation) -> bool {
+pub(super) fn waits_for_answer(operation: &InstallOperation) -> bool {
     operation.phase == InstallPhase::AwaitingApproval && operation.interaction_id.is_some()
 }
 
