@@ -658,7 +658,7 @@ const MAX_MIRROR2_URL_LENGTH = 8192;
 const mirrorPacketUrl = url => typeof url === 'string' && url.length > 0 && url.length <= MAX_MIRROR2_URL_LENGTH ? url : undefined;
 
 export class Mirror2 {
-  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.sanitizedSheets = new Map(); this.sanitizedChars = 0; this.fontSubsets = new FontSubsets(); this.pushConnections = new WeakSet(); this.pushSessions = new WeakMap(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
+  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.sanitizedSheets = new Map(); this.sanitizedChars = 0; this.fontSubsets = new FontSubsets(); this.pushConnections = new WeakSet(); this.pushSessions = new WeakMap(); this.tabScrollActive = new Map(); this.tabScrollSeq = 0; this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
   ensurePushBinding(connection, sessionId) {
     if (!connection || !sessionId) return;
     if (!this.pushConnections.has(connection) && typeof connection.subscribe === 'function') {
@@ -1186,6 +1186,7 @@ export class Mirror2 {
     if (stream.askedFonts) this.host.browser?.responseBodies?.forgetFonts(stream.world);
     this.regions.retireStream(stream);
     stream.deflate?.close(); stream.deflate = null; this.css.release(stream.id);
+    if (![...(this.service?.streams?.values?.() ?? [])].some(s => s !== stream && !s.disposed && s.tab_id === stream.tab_id)) this.tabScrollActive.delete(stream.tab_id);
     const drop = `globalThis.__charioxMirror2?.drop(${JSON.stringify(String(stream.id))})`;
     for (const world of [stream.world, ...[...stream.frames.values()].map(entry => entry.child)]) if (world) world.connection.send('Runtime.evaluate', { expression: drop, ...worldContext(world), returnByValue: true }, world.sessionId).catch(() => {});
   }
@@ -1651,12 +1652,15 @@ export class Mirror2 {
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
       stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null;
+      this.tabScrollActive.delete(tab.tab_id);
     }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
     // Frame slots restart with a snapshot, so rebased child keys are re-learned.
     // A slice in flight may be lost with the base: a partial resource restarts.
     let source, fallback = null;
+    const scrollEpochAtStart = this.tabScrollActive.get(tab.tab_id);
+    const anyTabScrollInFlight = () => [...(this.service.streams?.values?.() ?? [])].some(s => s.tab_id === tab.tab_id && (s.scrollToInFlight ?? 0) > 0);
     // Row 426: an ordinary credit (not the viewer's reset, resend or flush) can step aside for a waiting region operation.
     const yieldable = command.after_sequence > 0 && command.resend !== true && !command.flush; let yielded = false;
     const moved = () => { const live = this.host.browser.documentIdsByTarget?.get(tab.target_id); return !!live && live !== tab.document_id; };
@@ -1961,6 +1965,7 @@ export class Mirror2 {
         if (more.resync) { reset = true; source = await read(moveWatch); this.register(stream, source); break; }
         this.register(stream, more); source = this.merge(source, more);
         if (this.empty(stream, source)) {
+          if (!anyTabScrollInFlight() && this.tabScrollActive.get(tab.tab_id) === scrollEpochAtStart) this.tabScrollActive.delete(tab.tab_id);
           await this.refreshFonts(stream, world);
           assertLiveStream();
           resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : [];
@@ -2160,8 +2165,16 @@ export class Mirror2 {
     if (packet.nodes) packet.nodes = encodeMirrorRecords(packet.nodes, null);
     if (reset) stream.childLists?.clear();
     if (packet.ops) packet.ops = packet.ops.map(op => op.op === 'children' ? { ...(stream.childSplice === true ? shortenChildList(stream.childLists ??= new Map(), op) : op), nodes: encodeMirrorRecords(op.nodes, op.id) } : op);
-    // Row 1448: what changed here is missing in the viewer's parked video copy too.
-    if (packetChangesPage(packet)) for (const display of this.host.displays?.values?.() ?? []) if (display.tab_id === tab.tab_id) display.requestStandby?.();
+    // Row 1448 / 3238: what changed here is missing in the viewer's parked video copy too,
+    // except while active mirror scrolling is driving those deltas (across all subsequent
+    // scroll/sticky/lazy-content drains until scrolling settles to quiet, a non-scroll input
+    // arrives, or the document resets).
+    if (reset) this.tabScrollActive.delete(tab.tab_id);
+    const scrollInFlight = anyTabScrollInFlight();
+    const changesPage = packetChangesPage(packet);
+    if (!changesPage && !scrollInFlight && this.tabScrollActive.get(tab.tab_id) === scrollEpochAtStart) this.tabScrollActive.delete(tab.tab_id);
+    const scrollDriven = !reset && (this.tabScrollActive.has(tab.tab_id) || scrollInFlight);
+    if (!scrollDriven && changesPage) for (const display of this.host.displays?.values?.() ?? []) if (display.tab_id === tab.tab_id) display.requestStandby?.();
     // The sequence is spent from here on: until the encoded packet is kept for a resend, a failure leaves the viewer a gap.
     stream.handed = true;
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
@@ -3230,8 +3243,14 @@ export class Mirror2 {
     const inputNow = Date.now();
     // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
     // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
-    if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = inputNow;
-    else if (action.kind === 'scroll' || action.kind === 'scroll_to') stream.scrollInputAt = inputNow;
+    if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) {
+      stream.inputAt = inputNow;
+      this.tabScrollActive.delete(tab.tab_id);
+    } else if (action.kind === 'scroll' || action.kind === 'scroll_to') {
+      stream.scrollInputAt = inputNow;
+      this.tabScrollActive.set(tab.tab_id, ++this.tabScrollSeq);
+      for (const display of this.host.displays?.values?.() ?? []) if (display.tab_id === tab.tab_id) display.deferStandby?.();
+    }
     // Scroll inputs use scrollTilesPending (SETTLE_MS) instead of 24 ms inputTilesDue so wheel
     // glides over pages with unbacked <video>/<canvas> tiles do not flood PNG stills mid-scroll;
     // wheel events aimed directly at an opaque tile (e.g. map/chart zoom) still repaint promptly.

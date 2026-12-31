@@ -639,6 +639,14 @@ export class DisplayStream {
     this.standbyLeft = Math.max(this.standbyDueAt === undefined ? 0 : this.standbyLeft, pictures);
     this.standbyDueAt ??= Math.max(now + delay, (this.standbyEndedAt ?? -Infinity) + STANDBY_INTERVAL_MS);
   }
+  // Row 3238: drop queued or trailing non-armed standby upkeep while Mirror2 is actively scrolling the page copy.
+  // Unparked streams (video viewers, newcomers, mid-scroll switches to video) and click-armed standby are untouched.
+  deferStandby() {
+    if (!this.viewParked || this.standbyArmed()) return;
+    this.standbyDueAt = undefined;
+    this.standbyLeft = 0;
+    if (this.standbyOpen && !this.producer?.holdsVideo) this.endStandby();
+  }
   // Row 1448: a click may turn this page into one that needs video. The kernel learns that only after the page has
   // changed and was read; waking, capturing and encoding came on top of it. So capture and encode from the click on, but
   // send nothing: the page copy has the line until the switch, or until this short time is over.
