@@ -2109,3 +2109,169 @@ test('row 1447: English interface with Spain region renders English month/weekda
   assert.deepEqual(errors, []);
   await context.close();
 });
+
+test('row 1447: editor small month picker works on Starts, Ends, and End repeat by mouse, keyboard, and phone, supports digit-only typing, and preserves main validation', async (t) => {
+  const fixedNow = '2026-12-31T19:04:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  const uiDir = new URL('../ui/', import.meta.url);
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  t.after(() => browser.close());
+
+  const openEditorPage = async ({ locale, timezoneId, width, height, mobile = false }) => {
+    const context = await browser.newContext({
+      timezoneId,
+      locale,
+      viewport: { width, height },
+      ...(mobile ? { isMobile: true, hasTouch: true } : {}),
+    });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(3000);
+    const errors = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    await page.exposeFunction('invoke', async (name, input) => app.tools[name](input));
+    await page.route('https://calendar.test/**', (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      const file = pathname === '/' ? 'index.html' : pathname.slice(1);
+      const contentType = file.endsWith('.css')
+        ? 'text/css; charset=utf-8'
+        : file.endsWith('.mjs')
+          ? 'text/javascript; charset=utf-8'
+          : 'text/html; charset=utf-8';
+      return route.fulfill({ contentType, body: readFileSync(new URL(file, uiDir), 'utf8') });
+    });
+    await page.addInitScript(() => {
+      window.chariox = {
+        call: (...args) => window.invoke(...args),
+        onNavigate: (fn) => {
+          fn({ route: '/calendar/new', params: { startMs: '2026-12-15T00:00:00', create: '1' } });
+        },
+      };
+    });
+    await page.goto('https://calendar.test/');
+    await page.locator('#editor[open]').waitFor();
+    return { context, page, errors };
+  };
+
+  // 1) Spain (es-ES) desktop: all 3 pickers, keyboard nav + Escape, digit-only typing, and main validation parity.
+  {
+    const { context, page, errors } = await openEditorPage({ locale: 'es-ES', timezoneId: 'Europe/Madrid', width: 1060, height: 660 });
+    await page.click('[data-date-pick="startDate"]');
+    await page.locator('#datePicker:not([hidden])').waitFor();
+    assert.equal(await page.locator('#datePicker .dp-title').textContent(), 'December 2026');
+    assert.deepEqual(await page.locator('#datePicker .dp-weekday').allTextContents(), ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']);
+    assert.equal(await page.locator('#datePicker [aria-current="date"]').textContent(), '31');
+    assert.equal(await page.locator('#datePicker [aria-pressed="true"]').textContent(), '15');
+
+    // Pick day 20 in Starts: shifts Ends to 20/12/2026 and closes picker.
+    await page.locator('#datePicker .dp-day', { hasText: /^20$/ }).click();
+    await page.locator('#datePicker[hidden]').waitFor({ state: 'attached' });
+    assert.equal(await page.inputValue('#startDate'), '20/12/2026');
+    assert.equal(await page.inputValue('#endDate'), '20/12/2026');
+
+    // Pick day 21 in Ends.
+    await page.click('[data-date-pick="endDate"]');
+    await page.locator('#datePicker:not([hidden])').waitFor();
+    await page.locator('#datePicker .dp-day', { hasText: /^21$/ }).click();
+    assert.equal(await page.inputValue('#endDate'), '21/12/2026');
+
+    // Enable Repeat -> End repeat picker works and empty End repeat blocks submit.
+    await page.selectOption('#repeat', 'WEEKLY');
+    await page.fill('#title', 'Validation check');
+    await page.click('#save');
+    assert.equal(await page.locator('#editor[open]').count(), 1, 'empty required End repeat must block submit');
+    assert.equal(await page.evaluate(() => document.getElementById('until').checkValidity()), false);
+    await page.click('[data-date-pick="until"]');
+    await page.locator('#datePicker:not([hidden])').waitFor();
+    await page.locator('#datePicker .dp-day', { hasText: /^29$/ }).click();
+    assert.equal(await page.inputValue('#until'), '29/12/2026');
+    await page.selectOption('#repeat', '');
+
+    // Keyboard: ArrowDown on #startDate opens picker; ArrowRight moves focus to 21; Enter picks it; Escape closes only picker.
+    await page.focus('#startDate');
+    await page.keyboard.press('ArrowDown');
+    await page.locator('#datePicker:not([hidden])').waitFor();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Enter');
+    await page.locator('#datePicker[hidden]').waitFor({ state: 'attached' });
+    assert.equal(await page.inputValue('#startDate'), '21/12/2026');
+
+    await page.click('[data-date-pick="startDate"]');
+    await page.locator('#datePicker:not([hidden])').waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('#datePicker[hidden]').waitFor({ state: 'attached' });
+    assert.equal(await page.locator('#editor[open]').count(), 1, 'Escape closes only the date picker, not the editor');
+
+    // Digit-only typing (iPhone numeric keyboard): 15122026 -> 15/12/2026.
+    await page.fill('#startDate', '15122026');
+    await page.locator('#startDate').dispatchEvent('change');
+    assert.equal(await page.inputValue('#startDate'), '15/12/2026');
+    assert.equal(await page.inputValue('#start'), '2026-12-15T09:00');
+
+    // Invalid date 31/02/2026 blocks submit like main.
+    await page.fill('#startDate', '31/02/2026');
+    await page.locator('#startDate').dispatchEvent('change');
+    assert.equal(await page.evaluate(() => document.getElementById('startDate').checkValidity()), false);
+    await page.click('#save');
+    assert.equal(await page.locator('#editor[open]').count(), 1, '31/02/2026 must block submit');
+
+    // Start after End shows main's alert and stays open.
+    await page.fill('#startDate', '15/12/2026');
+    await page.locator('#startDate').dispatchEvent('change');
+    await page.fill('#startTime', '11:00');
+    await page.locator('#startTime').dispatchEvent('change');
+    await page.fill('#endDate', '15/12/2026');
+    await page.locator('#endDate').dispatchEvent('change');
+    await page.fill('#endTime', '09:00');
+    await page.locator('#endTime').dispatchEvent('change');
+    await page.click('#save');
+    await page.waitForFunction(() => document.querySelector('#editor [role=alert]')?.textContent?.includes('End must be after start'));
+    assert.equal(await page.locator('#editor[open]').count(), 1);
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+
+  // 2) US (en-US) desktop: Sunday-first week in picker and 12152026 -> 12/15/2026.
+  {
+    const { context, page, errors } = await openEditorPage({ locale: 'en-US', timezoneId: 'America/New_York', width: 1060, height: 660 });
+    await page.click('[data-date-pick="startDate"]');
+    await page.locator('#datePicker:not([hidden])').waitFor();
+    assert.equal(await page.locator('#datePicker .dp-title').textContent(), 'December 2026');
+    assert.deepEqual(await page.locator('#datePicker .dp-weekday').allTextContents(), ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']);
+    await page.locator('#datePicker .dp-day', { hasText: /^18$/ }).click();
+    assert.equal(await page.inputValue('#startDate'), '12/18/2026');
+    await page.fill('#startDate', '12152026');
+    await page.locator('#startDate').dispatchEvent('change');
+    assert.equal(await page.inputValue('#startDate'), '12/15/2026');
+    assert.equal(await page.inputValue('#start'), '2026-12-15T09:00');
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+
+  // 3) Phone 390x844 (es-ES): picker fits inside viewport with zero horizontal overflow and picks a day cleanly.
+  {
+    const { context, page, errors } = await openEditorPage({ locale: 'es-ES', timezoneId: 'Europe/Madrid', width: 390, height: 844, mobile: true });
+    await page.click('[data-date-pick="startDate"]');
+    await page.locator('#datePicker:not([hidden])').waitFor();
+    const fit = await page.evaluate(() => {
+      const box = document.getElementById('datePicker').getBoundingClientRect();
+      return { left: box.left, right: box.right, width: box.width, innerWidth: window.innerWidth, overflowX: document.documentElement.scrollWidth - window.innerWidth };
+    });
+    assert.ok(fit.left >= 0 && fit.right <= fit.innerWidth + 1, `picker must fit within 390px viewport: ${JSON.stringify(fit)}`);
+    assert.equal(fit.overflowX, 0);
+    await page.locator('#datePicker .dp-day', { hasText: /^22$/ }).click();
+    assert.equal(await page.inputValue('#startDate'), '22/12/2026');
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+});

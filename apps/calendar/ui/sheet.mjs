@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { createDatePicker } from './date-picker.mjs';
 import { formatInputDate, inputDatePlaceholder, instant, moment, parseInputDate, systemZone, wall } from './time.mjs';
 const el = (id) => document.getElementById(id);
 const dialog = el('editor');
@@ -165,11 +166,47 @@ export function eventSheet(invoke, refresh) {
       original.end = endMs;
     }
   }
+  const pickerEl = el('datePicker');
+  const datePicker = pickerEl
+    ? createDatePicker(pickerEl, {
+        onSelect(fieldId, iso) {
+          writeDateField(fieldId, iso);
+          if (fieldId === 'startDate') {
+            syncWhen('start', true);
+            shiftEnd();
+          } else if (fieldId === 'endDate') {
+            syncWhen('end', true);
+            trackDuration();
+          } else if (fieldId === 'until') {
+            readDateField('until', true);
+          }
+          clearRepeatScope();
+        },
+      })
+    : null;
+  for (const btn of document.querySelectorAll('[data-date-pick]')) {
+    btn.addEventListener('click', () => datePicker?.open(btn.dataset.datePick, btn, { focusGrid: true }));
+  }
+  for (const id of ['startDate', 'endDate', 'until']) {
+    el(id)?.addEventListener('keydown', (event) => {
+      if (event.key !== 'ArrowDown' && event.key !== 'F4') return;
+      event.preventDefault();
+      const trigger = document.querySelector(`[data-date-pick="${id}"]`);
+      datePicker?.open(id, trigger, { focusGrid: true });
+    });
+  }
+  el('repeat').addEventListener('change', () => {
+    if (!el('repeat').value && datePicker?.activeField() === 'until') datePicker.close();
+  });
   el('startDate').addEventListener('change', () => {
     syncWhen('start', true);
+    datePicker?.sync('startDate', el('startDate').dataset.iso);
     shiftEnd();
   });
-  el('startDate').addEventListener('input', shiftEnd);
+  el('startDate').addEventListener('input', () => {
+    shiftEnd();
+    datePicker?.sync('startDate', el('startDate').dataset.iso);
+  });
   el('startTime').addEventListener('input', shiftEnd);
   el('startTime').addEventListener('change', () => {
     syncWhen('start', true);
@@ -177,16 +214,26 @@ export function eventSheet(invoke, refresh) {
   });
   el('endDate').addEventListener('change', () => {
     syncWhen('end', true);
+    datePicker?.sync('endDate', el('endDate').dataset.iso);
     trackDuration();
   });
-  el('endDate').addEventListener('input', trackDuration);
+  el('endDate').addEventListener('input', () => {
+    trackDuration();
+    datePicker?.sync('endDate', el('endDate').dataset.iso);
+  });
   el('endTime').addEventListener('input', trackDuration);
   el('endTime').addEventListener('change', () => {
     syncWhen('end', true);
     trackDuration();
   });
-  el('until').addEventListener('input', () => readDateField('until'));
-  el('until').addEventListener('change', () => readDateField('until', true));
+  el('until').addEventListener('input', () => {
+    const iso = readDateField('until');
+    datePicker?.sync('until', iso);
+  });
+  el('until').addEventListener('change', () => {
+    const iso = readDateField('until', true);
+    datePicker?.sync('until', iso);
+  });
   const guestSuggestions = el('guest-suggestions');
   let guestSuggestTimer = null;
   let guestSuggestedFor = 0;
@@ -285,6 +332,7 @@ export function eventSheet(invoke, refresh) {
     el('save').textContent = locked ? 'Done' : 'Add';
     el('remove').hidden = !locked;
     el('remove').textContent = 'Delete Event';
+    datePicker?.close();
     clearRepeatScope();
     dialog.querySelector('[role=alert]').textContent = '';
     options();
@@ -344,7 +392,10 @@ export function eventSheet(invoke, refresh) {
     el('save').click();
   };
   el('form').addEventListener('input', clearRepeatScope);
-  dialog.addEventListener('close', clearRepeatScope);
+  dialog.addEventListener('close', () => {
+    datePicker?.close();
+    clearRepeatScope();
+  });
   el('save').onclick = () => {
     syncWhen('start', true);
     syncWhen('end', true);

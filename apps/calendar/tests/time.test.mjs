@@ -35,6 +35,10 @@ test('row 1447: English interface with Spain region keeps English names with DMY
   assert.equal(formatInputDate('2026-12-15', 'en-US'), '12/15/2026');
   assert.equal(parseInputDate('15/12/2026', 'es-ES'), '2026-12-15');
   assert.equal(parseInputDate('12/15/2026', 'en-US'), '2026-12-15');
+  assert.equal(parseInputDate('15122026', 'es-ES'), '2026-12-15');
+  assert.equal(parseInputDate('12152026', 'en-US'), '2026-12-15');
   assert.equal(parseInputDate('2026-12-15', 'es-ES'), '2026-12-15');
   assert.equal(parseInputDate('31/02/2026', 'es-ES'), '');
+  assert.equal(parseInputDate('31022026', 'es-ES'), '');
+  assert.equal(parseInputDate('02312026', 'en-US'), '');
 });

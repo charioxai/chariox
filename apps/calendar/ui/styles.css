@@ -490,10 +490,124 @@ form label > * {
   gap: 6px;
   flex: 0 1 73%;
 }
-.when-inputs input.date-input {
+.date-field {
+  display: flex;
+  align-items: center;
   flex: 1 1 auto;
   min-width: 0;
+  border-radius: var(--chariox-button-curve);
+  background: var(--chariox-panel);
+  overflow: hidden;
+}
+.date-field-single {
+  flex: 0 1 73%;
+}
+.date-field input.date-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: transparent;
+  border-radius: 0;
   font-variant-numeric: tabular-nums;
+}
+.date-pick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 36px;
+  min-width: 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--chariox-muted);
+}
+.date-pick-btn:hover,
+.date-pick-btn[aria-expanded='true'] {
+  color: var(--chariox-ink);
+  background: var(--chariox-surface-selected);
+}
+.date-picker {
+  padding: 10px;
+  border: 1px solid var(--chariox-line);
+  border-radius: var(--chariox-button-curve);
+  background: var(--chariox-panel);
+  display: grid;
+  gap: 8px;
+}
+.date-picker[hidden] {
+  display: none;
+}
+.dp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.dp-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--chariox-ink);
+}
+.dp-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.dp-today,
+.dp-step {
+  min-height: 32px;
+  padding: 4px 8px;
+  font-size: 13px;
+  color: var(--chariox-ink);
+  background: var(--chariox-paper);
+  border: 1px solid var(--chariox-line);
+}
+.dp-step {
+  min-width: 32px;
+  padding: 4px;
+  font-size: 16px;
+  line-height: 1;
+}
+.dp-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 2px;
+  text-align: center;
+}
+.dp-weekday {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--chariox-muted);
+  padding: 2px 0;
+}
+.dp-day {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  margin: 0 auto;
+  padding: 0;
+  border-radius: 999px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--chariox-ink);
+  background: transparent;
+}
+.dp-day:hover {
+  background: var(--chariox-surface-selected);
+}
+.dp-day[aria-current='date'] {
+  border: 1px solid var(--chariox-ink);
+  font-weight: 700;
+}
+.dp-day[aria-pressed='true'] {
+  background: var(--cal-selected);
+  color: var(--cal-on-selected);
+  border-color: transparent;
+  font-weight: 600;
 }
 .when-inputs input[list='clock-times'] {
   width: 5.5em;

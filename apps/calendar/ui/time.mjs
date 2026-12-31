@@ -95,12 +95,30 @@ export function parseInputDate(raw, regionLocale) {
   if (iso) {
     [, y, m, d] = iso;
   } else {
-    const regional = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/.exec(trimmed);
-    if (!regional) return '';
-    if (inputDateOrder(regionLocale) === 'mdy') {
-      [, m, d, y] = regional;
+    const regional = /^(\d{1,2})[/.\-\s](\d{1,2})[/.\-\s](\d{4})$/.exec(trimmed);
+    if (regional) {
+      if (inputDateOrder(regionLocale) === 'mdy') {
+        [, m, d, y] = regional;
+      } else {
+        [, d, m, y] = regional;
+      }
+    } else if (/^\d{8}$/.test(trimmed)) {
+      const order = inputDateOrder(regionLocale);
+      if (order === 'mdy') {
+        m = trimmed.slice(0, 2);
+        d = trimmed.slice(2, 4);
+        y = trimmed.slice(4, 8);
+      } else if (order === 'ymd') {
+        y = trimmed.slice(0, 4);
+        m = trimmed.slice(4, 6);
+        d = trimmed.slice(6, 8);
+      } else {
+        d = trimmed.slice(0, 2);
+        m = trimmed.slice(2, 4);
+        y = trimmed.slice(4, 8);
+      }
     } else {
-      [, d, m, y] = regional;
+      return '';
     }
   }
   const year = Number(y), month = Number(m), day = Number(d);
