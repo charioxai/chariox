@@ -55,12 +55,18 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   onPhoneSheetChangeRef.current = onPhoneSheetChange
   const setSheetOpen = (next: boolean) => { setPhoneSheetOpen(next); onPhoneSheetChangeRef.current?.(next) }
   useEffect(() => () => onPhoneSheetChangeRef.current?.(false), [])
+  const catalogFailed = Boolean(kernel && launch.catalog === null && launch.catalogProblem && !launch.refreshing)
   useEffect(() => {
-    if (!phone && phoneSheetOpen) setSheetOpen(false)
-  }, [phone, phoneSheetOpen])
+    if ((!phone || catalogFailed) && phoneSheetOpen) setSheetOpen(false)
+  }, [phone, catalogFailed, phoneSheetOpen])
   const workspace = footer.workspaceChanged && footer.workspaceId ? footer.workspaceId : undefined
   useEffect(() => { if (kernel) navigator.warmLaunch(kernel, undefined, workspace) }, [navigator, kernel, workspace])
   useEffect(() => { if (directoryReady && selection.kernel !== kernel) change({ kernel, picks: selection.kernel !== null && !selectionKernelExists ? {} : selection.picks }) }, [selection, directoryReady, kernel, selectionKernelExists, change])
+  const retryCatalog = () => {
+    if (!kernel) return
+    navigator.reconnectKernel(kernel)
+    navigator.warmLaunch(kernel, undefined, workspace, { force: true })
+  }
   // A control that waits longer than the patience settles into its own name, and fills in when the kernel answers.
   // Only a real connected/listed kernel waits for launch data; no-machine, loading-directory, and offline kernels never say Loading…
   const visibleValueKeys: readonly NewRoomRowKey[] = phone
@@ -70,7 +76,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       : ["workspace", "worktree", "model", "account", "variant"]
   const anyVisiblePending = visibleValueKeys.some(key => form.rows.find(row => row.key === key)?.display === null)
   const anyVisibleKnown = visibleValueKeys.some(key => form.rows.find(row => row.key === key)?.display !== null)
-  const loading = useStillLoading(directoryReady && kernel !== null && anyVisiblePending, kernel ?? "")
+  const loading = useStillLoading(!catalogFailed && directoryReady && kernel !== null && anyVisiblePending, kernel ?? "")
   const settledKernelRef = useRef<KernelId | null>(null)
   if (kernel === null) settledKernelRef.current = null
   else if (!anyVisiblePending) settledKernelRef.current = kernel
@@ -153,15 +159,27 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   if (holdingInitialLoad) {
     if (phone) {
       return <span className="prompt-settings prompt-settings-new-room prompt-settings-phone" aria-label="New Room prompt configuration">
-        <button type="button" className="prompt-setting prompt-setting-model phone-model-trigger" data-phone-model-trigger="true" disabled aria-busy="true">
+        <button type="button" className="prompt-setting prompt-setting-model phone-model-trigger" data-phone-model-trigger="true" data-pending="true" disabled aria-busy="true">
           <span className="phone-model-trigger-name">Loading…</span>
         </button>
       </span>
     }
     return <span className="prompt-settings prompt-settings-new-room" aria-label={stripLabel}>
       <span className="prompt-settings-full">
-        <span className="prompt-setting prompt-setting-pending" role="status" aria-busy="true">Loading…</span>
+        <span className="prompt-setting prompt-setting-pending" data-pending="true" role="status" aria-busy="true">Loading…</span>
       </span>
+    </span>
+  }
+
+  if (catalogFailed) {
+    return <span
+      className={`prompt-settings prompt-settings-new-room${phone ? " prompt-settings-phone" : ""} prompt-settings-failed`}
+      role="status"
+      data-launch-catalog-failed="true"
+      aria-label={phone ? "New Room prompt configuration" : assistantMode ? "Assistant prompt configuration" : "New Room prompt configuration"}
+    >
+      <span className="prompt-settings-failed-text">Could not load models.</span>
+      <button type="button" className="prompt-setting-retry" data-new-room-retry onClick={retryCatalog}>Try again</button>
     </span>
   }
 
@@ -169,6 +187,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
     if (offlineWithValues && modelRow.display === null) {
       return <span className="prompt-settings prompt-settings-new-room prompt-settings-phone" aria-label="New Room prompt configuration" data-prompt-settings-state="offline" />
     }
+    const modelPending = modelRow.display === null && loading
     const modelLabel = modelRow.display === null ? (loading ? "Loading…" : modelRow.label) : (modelRow.value ? catalogModelDisplayName(launch.catalog?.catalog, modelRow.value, provider) : modelRow.display)
     const effortSummary = variantRow.value || (variantOptions.length ? variantRow.display : null) || (activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null)
     const summary = assistantMode ? "" : [accessModeLabel(access), effortSummary].filter(Boolean).join(" / ")
@@ -181,6 +200,8 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
         ref={phoneTrigger}
         className="prompt-setting prompt-setting-model phone-model-trigger"
         data-phone-model-trigger="true"
+        data-pending={modelPending ? "true" : undefined}
+        aria-busy={modelPending || undefined}
         aria-haspopup="dialog"
         aria-expanded={phoneSheetOpen}
         aria-label={`Select model: ${modelLabel}${ariaDetails ? ` (${ariaDetails})` : ""}`}
@@ -232,8 +253,9 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
         : key === "model" ? !provider && !launch.catalog?.catalog.connected.length
         : key === "variant" ? variantOptions.length === 0 && !activeServiceTier && !modelRow.value
         : !row.options.length
+      const pending = row.display === null && loading
       const tipDisplay = key === "model" && modeLabel ? `${display} (${modeLabel})` : (key === "workspace" ? row.display : display)
-      return <button key={key} type="button" className={`prompt-setting prompt-setting-${key}`} data-new-room-config-field={key} aria-label={`${row.label}: ${key === "model" && modeLabel ? `${display} (${modeLabel})` : display}`} aria-busy={row.display === null && loading || undefined} aria-haspopup="menu" aria-expanded={open?.key === key} disabled={disabled} data-tooltip={`${row.label}: ${tipDisplay}`} onClick={event => { if (key === "workspace") openNewRoom(); else setOpen(open?.key === key ? null : { key, anchor: event.currentTarget }) }}>
+      return <button key={key} type="button" className={`prompt-setting prompt-setting-${key}`} data-new-room-config-field={key} data-pending={pending ? "true" : undefined} aria-label={`${row.label}: ${key === "model" && modeLabel ? `${display} (${modeLabel})` : display}`} aria-busy={pending || undefined} aria-haspopup="menu" aria-expanded={open?.key === key} disabled={disabled} data-tooltip={`${row.label}: ${tipDisplay}`} onClick={event => { if (key === "workspace") openNewRoom(); else setOpen(open?.key === key ? null : { key, anchor: event.currentTarget }) }}>
         {key === "workspace" ? <Icon name="folder" /> : key === "worktree" ? <Icon name="branch" /> : key === "model" && provider ? <ProviderIcon provider={provider} /> : key === "account" ? <Icon name="agent" /> : key === "variant" ? <Icon name="sliders" /> : null}
         {key === "variant" && speedLabel ? (
           <>

@@ -148,7 +148,7 @@ export const ModelChooser = memo(function ModelChooser({
       {/* Region capture needs the shell's default scroll padding after the menu closes. */}
       <div className="agent-option-choices model-chooser-list" data-has-sections={showGroups && groups.length > 0 ? "true" : undefined} style={showGroups ? { scrollPaddingTop: "calc(var(--density-row-compact) + var(--density-pad-block))" } : undefined}>
         {groups.length === 0
-          ? <span className="model-chooser-empty">{choices.length === 0 ? "No models available" : "No matching models"}</span>
+          ? <span className="model-chooser-empty" data-pending={choices.length === 0 && launch.catalog === null && !(launch.catalogProblem && !launch.refreshing) ? "true" : undefined}>{choices.length === 0 ? (launch.catalog === null ? (launch.catalogProblem && !launch.refreshing ? "Could not load models." : "Loading models…") : "No models available") : "No matching models"}</span>
           : groups.map(group => (
             <div key={group.key} className="model-chooser-section" role="group" aria-label={group.label}>
               {showGroups ? <div className="choice-section-label">{group.label}</div> : null}

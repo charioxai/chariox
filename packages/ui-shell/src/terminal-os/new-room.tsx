@@ -180,7 +180,8 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
     void providerRegistry
     return resolveNewRoom({ kernelId: kernel as KernelId, kernelName, launch: { ...launch, worktrees: trees }, alias: currentAlias, agentName: currentAgentName, autoAlias, picks, slices: slices?.kernel === kernel ? slices.rows : [], supportsServiceTier: kernelEntrySupportsServiceTier(present), now: Date.now() })
   }, [launch, kernel, kernelName, present, remembered, currentAlias, currentAgentName, autoAlias, picks, workspace, trees, differentWorkspace, slices, providerRegistry])
-  const loading = useStillLoading(directory.state === "ready" && kernel !== "" && form.rows.some(row => row.display === null && row.key !== "alias" && row.key !== "agentName"), `${kernel}:${retrySeq}`)
+  const catalogFailed = Boolean(!pendingMachine && directory.state === "ready" && kernel !== "" && launch.catalog === null && launch.catalogProblem && !launch.refreshing)
+  const loading = useStillLoading(!catalogFailed && directory.state === "ready" && kernel !== "" && form.rows.some(row => row.display === null && row.key !== "alias" && row.key !== "agentName"), `${kernel}:${retrySeq}`)
   const retryCatalog = () => {
     if (!kernel) return
     navigator.reconnectKernel(kernel as KernelId)
@@ -411,7 +412,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
         <div className="new-room-actions">
         {setupActions?.refusal ? <p className="machine-setup-error" role="alert">{setupActions.refusal.message}</p> : pendingMachine && setupActions?.busy ? <p className="machine-setup-error" role="alert">Another new machine is already starting. Wait for it or cancel it first.</p> : null}
         {!pendingMachine && launch.catalog !== null && launch.refreshing ? <p className="new-room-status" data-new-room-status="refreshing">Refreshing…</p> : null}
-        {!pendingMachine && launch.catalog === null && !loading && kernel !== "" && !needsProvider ? <p className="new-room-status" data-new-room-status="cold-retry"><span>Providers not ready yet.</span><button type="button" className="new-room-retry" data-new-room-retry onClick={retryCatalog}>Retry</button></p> : null}
+        {!pendingMachine && launch.catalog === null && (catalogFailed || !loading) && kernel !== "" && !needsProvider ? <p className="new-room-status" role="status" data-new-room-status="cold-retry"><span>{catalogFailed ? "Could not load providers and models." : "Providers not ready yet."}</span><button type="button" className="new-room-retry" data-new-room-retry onClick={retryCatalog}>Try again</button></p> : null}
         {unreadyReason ? <p id={unreadyId} className="new-room-status" role="status" data-new-room-status="unready"><span>{unreadyReason}</span>{form.createAction === "accounts" ? <ActionControl action="settings.open"><button type="button" className="new-room-retry" data-new-room-accounts onClick={setupAccounts}>Accounts</button></ActionControl> : null}</p> : null}
         <button type="submit" className="create-room-button" disabled={waiting} aria-describedby={unreadyReason ? unreadyId : undefined}><Icon name="plus" /><span>Create Room</span></button>
         </div>

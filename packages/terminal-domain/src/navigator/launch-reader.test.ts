@@ -659,3 +659,46 @@ test("row 2368: unlock overtaking in-flight defaults/catalog device_locked refus
   assert.equal(catalogReads, 2, "in-flight catalog re-reads after unlock overtakes device_locked")
   assert.ok(current.catalog !== null)
 })
+
+test("row 3194: catalog read failure records catalogProblem and clears it on forced retry and success", async () => {
+  let mode: "fail" | "locked" | "ok" = "locked"
+  const link = {
+    status: () => ({ state: "ready", protocol: 1041 }),
+    send: async (request: Record<string, unknown>) => {
+      if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
+      if ("GetClientCatalogSnapshot" in request) {
+        if (mode === "locked") throw Object.assign(new Error("This device is locked."), { code: "device_locked", kernelRefused: true })
+        if (mode === "fail") throw new Error("catalog timed out")
+        return catalogSnapshotReply("r1")
+      }
+      return {}
+    },
+  } as unknown as KernelLink
+  let current: KernelLaunch = { target: null, defaults: null, catalog: null, projects: null, worktrees: null }
+  const reader = startLaunchReader({
+    link,
+    now: () => 100,
+    schedule: () => () => {},
+    random: () => 0,
+    freshMs: 30_000,
+    current: () => current,
+    update: patch => { current = { ...current, ...patch } },
+    live: () => true,
+  })
+  reader.warm()
+  await settle()
+  assert.equal(current.catalogProblem ?? null, null, "device_locked does not record catalogProblem")
+
+  mode = "fail"
+  reader.warm(undefined, undefined, { force: true })
+  await settle()
+  assert.equal(current.catalog, null)
+  assert.equal(current.catalogProblem, "catalog timed out", "failed catalog read records catalogProblem")
+
+  mode = "ok"
+  reader.warm(undefined, undefined, { force: true })
+  assert.equal(current.catalogProblem, null, "forced retry clears catalogProblem immediately while reading")
+  await settle()
+  assert.ok(current.catalog !== null, "catalog populates after retry")
+  assert.equal(current.catalogProblem, null, "successful catalog read keeps catalogProblem cleared")
+})
