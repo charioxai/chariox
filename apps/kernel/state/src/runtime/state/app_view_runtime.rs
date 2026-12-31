@@ -25,6 +25,28 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 impl KernelRuntimeState {
+    /// Determine the owner scope at dispatch, independently of any approval for a particular action.
+    pub(crate) fn app_agent_actor(&self, id: &str) -> Actor {
+        let for_owner = if let Some(kernel) = id.strip_prefix("assistant@") {
+            self.kernel_checks_for_guests(kernel)
+        } else {
+            self.owned.agent_store.get_agent(id).is_ok_and(|agent| {
+                !agent.archived()
+                    && !agent.works_for_a_guest()
+                    && self
+                        .owned
+                        .session_store
+                        .get_session(agent.session_id())
+                        .is_ok_and(|session| !self.sends_for_a_guest(&session, &agent))
+            })
+        };
+        if for_owner {
+            Actor::AgentForOwner(id.into())
+        } else {
+            Actor::Agent(id.into())
+        }
+    }
+
     pub async fn execute_app_view_request(
         &self,
         command: &KernelCommand,
@@ -258,7 +280,10 @@ impl KernelRuntimeState {
             caller,
             ViewCaller::ApprovedAgent(_) | ViewCaller::RemoteAssistant { approved: true, .. }
         );
-        let caller = view_caller(binding, caller, turn);
+        let mut caller = view_caller(binding, caller, turn);
+        if let Actor::Agent(id) = &caller.actor {
+            caller.actor = self.app_agent_actor(id);
+        }
         // Held until the call is answered or dropped: the approval is for this call alone.
         let _approval = approved.then(|| {
             self.app_control()

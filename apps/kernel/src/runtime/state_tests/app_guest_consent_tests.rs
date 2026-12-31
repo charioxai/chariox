@@ -449,3 +449,59 @@ async fn named_notifications_filter_edit_checks_the_guest_even_without_a_new_bin
         .unwrap()
         .is_some());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_worker_sees_owner_scope_only_before_the_guest_writes() {
+    crate::test_support::isolated_env_test!();
+    let ViewFixture {
+        state,
+        agent,
+        binding,
+        view,
+        observations,
+        _cleanup,
+    } = prepare_with_turn(Mode::ToolEcho, true);
+    owned_by_alice(&state);
+    state
+        .app_control()
+        .lifecycle()
+        .start_active_blocking("alice", "installed", tokio::runtime::Handle::current())
+        .unwrap();
+    wait_worker(&state).await;
+    for guest in [false, true] {
+        if guest {
+            a_guest_writes(&state, &agent);
+        }
+        let mut tracked = state.app_control().views().track_call(&view, &view, None);
+        state
+            .invoke_user_app_view_call(
+                "alice",
+                &view,
+                &binding,
+                &tool_method(&state),
+                json!({"text":"test"}),
+                &mut tracked,
+                ViewCaller::Agent(&agent),
+            )
+            .await
+            .unwrap();
+    }
+    let requests: Vec<_> = observations
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|o| o.tool_requests().unwrap())
+        .collect();
+    cleanup_worker(&state).await;
+    assert_eq!(requests.len(), 2);
+    for (request, for_owner) in requests.iter().zip([true, false]) {
+        let context = &request["context"];
+        assert_eq!(context["agent_id"], agent.id());
+        assert_eq!(context["actor"], json!({"kind":"agent","id":agent.id()}));
+        assert_eq!(context["room_id"], agent.session_id());
+        assert_eq!(
+            context.get("for_owner").and_then(Value::as_bool),
+            for_owner.then_some(true)
+        );
+    }
+}

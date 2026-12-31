@@ -2241,6 +2241,7 @@ function buildInvocationContext(deadlineMs, rawContext, signal) {
     taskId: typeof ctx.task_id === 'string' ? ctx.task_id : null,
     turnId: typeof ctx.turn_id === 'string' ? ctx.turn_id : null,
     actor,
+    forOwner: actor?.kind === 'agent' && ctx.for_owner === true,
     signal,
     fetch: brokeredFetch,
     subscribe: (name) => events.subscribe(name),
