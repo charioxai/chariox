@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useState } from "react"
 import { assistantToolLoadingResource, kernelCanReadToolLoading, roomAgentToolLoadingResource, type KernelId, type KernelToolLoading, type OutlineKernel, type ToolLoadingMode, type ToolLoadingSettings, type ToolLoadingTarget } from "@chariox/terminal-domain"
+import { usePanelVisibility } from "../panel-visibility.js"
 import { pollWhileVisible } from "../visible-poll.js"
 import { useDataStore } from "./data-context.js"
 import { useResource } from "./use-resource.js"
@@ -15,6 +16,7 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
   const kernelId = kernel.id
   const connected = kernelCanReadToolLoading(kernel)
   const store = useDataStore()
+  const visibility = usePanelVisibility()
   const assistantView = useResource(assistantToolLoadingResource, kernelId, undefined)
   const roomAgentView = useResource(roomAgentToolLoadingResource, kernelId, undefined)
   const [support, setSupport] = useState<{ readonly kernelId: KernelId; readonly state: SupportState }>({ kernelId, state: "unknown" })
@@ -45,7 +47,6 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
       if (!live) return
       setSupport({ kernelId, state: ok ? "supported" : "unsupported" })
       if (!ok) return
-      // A setting changes only when a person sets it: a minute keeps another viewer's change in reach without a request every five seconds.
       stop = pollWhileVisible(async () => {
         const assistantFence = assistantAction.fence()
         const roomAgentFence = roomAgentAction.fence()
@@ -53,12 +54,12 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
         if (!live) return
         if (assistantFence()) store.put(assistantToolLoadingResource, kernelId, undefined, value.assistant)
         if (roomAgentFence()) store.put(roomAgentToolLoadingResource, kernelId, undefined, value.roomAgent)
-      }, { intervalMs: 60_000, retryFloorMs: 5_000 })
+      }, { intervalMs: 5000, visibility })
     }).catch(() => {
       // Transient schema read failure keeps any remembered rows visible until the next check succeeds.
     })
     return () => { live = false; stop?.() }
-  }, [service, kernelId, connected, store])
+  }, [service, kernelId, connected, store, visibility])
   const writeOn = async (id: KernelId, target: ToolLoadingTarget, mode: ToolLoadingMode): Promise<void> => {
     if (await service.supports(id)) await service.write(id, target, mode)
   }

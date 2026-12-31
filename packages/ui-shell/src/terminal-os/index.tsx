@@ -11,6 +11,7 @@ import { MachineContributionsContext, type MachineContributions } from "./machin
 import { bindPressFeedback } from "./press-feedback.js"
 import { useWindowPopouts, windowPopoutTarget } from "./use-window-popouts.js"
 import { WindowAppIcons, windowAppIcons } from "./window-icon.js"
+import { PanelVisibilityProvider } from "./panel-visibility.js"
 import { roomContextLabel } from "./window-title.js"
 import { lookKit, filesLocationOf, filesSplitOf, setFilesLocation, setFilesSplit, swapWindows, toggleWindowMaximized } from "@chariox/terminal-os-model"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
@@ -1969,7 +1970,10 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
   return <OpenAppContext.Provider value={openAppForNotification}><PaneAppLinkContext.Provider value={appLinkContext}>
     {prepared.desks.map(desk => {
       const deskActive = desk.id === state.activeDeskId
-      return <Desktop favorites={favorites} favoriteActions={favoriteActions} builtins={builtins} apps={desktopApps} openApp={openDesktopApp} key={desk.id} desk={desk} active={deskActive} compact={compact} actions={actions} tabLabel={desktopTabLabel} tabStatus={desktopTabStatus} tabAudio={tabAudio} renderTab={(tab, windowId, focused, tabActive = true) => renderTab(tab, windowId, focused, deskActive && tabActive && !isTabPutAway(tab, desk.activeMachineId) && (!compact || desk.focusedWindowId === windowId))} />
+      return <Desktop favorites={favorites} favoriteActions={favoriteActions} builtins={builtins} apps={desktopApps} openApp={openDesktopApp} key={desk.id} desk={desk} active={deskActive} compact={compact} actions={actions} tabLabel={desktopTabLabel} tabStatus={desktopTabStatus} tabAudio={tabAudio} renderTab={(tab, windowId, focused, tabActive = true) => {
+        const tabVisible = deskActive && tabActive && !isTabPutAway(tab, desk.activeMachineId) && (!compact || desk.focusedWindowId === windowId)
+        return <PanelVisibilityProvider visible={tabVisible}>{renderTab(tab, windowId, focused, tabVisible)}</PanelVisibilityProvider>
+      }} />
     })}
   </PaneAppLinkContext.Provider></OpenAppContext.Provider>
 })

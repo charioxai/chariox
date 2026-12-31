@@ -24,8 +24,6 @@ export const documentVisibility = (doc: Document = document): PageVisibility => 
 export interface VisiblePollOptions {
   /** The pause after a read that worked; also the shortest pause between two reads. */
   readonly intervalMs: number
-  /** Shortest pause before retrying a failed read when `intervalMs` is long (defaults to `intervalMs`). */
-  readonly retryFloorMs?: number
   /** False waits one interval before the first read, for a poll that starts right after a read that just failed. */
   readonly immediate?: boolean
   readonly visibility?: PageVisibility
@@ -60,15 +58,13 @@ export function pollWhileVisible(read: () => Promise<unknown>, options: VisibleP
     try { finished = (await read()) === pollDone; failures = 0 } catch { failures++ }
     reading = false
     if (finished) { end(); return }
-    const retryFloorMs = options.retryFloorMs ?? options.intervalMs
-    const wait = failures === 0 ? options.intervalMs : withRetryJitter(Math.max(retryFloorMs, retryDelayAfter(failures)), options.random)
+    const wait = failures === 0 ? options.intervalMs : withRetryJitter(Math.max(options.intervalMs, retryDelayAfter(failures)), options.random)
     schedule(wait)
   }
   const end = () => { stopped = true; off(); if (timer) clearTimeout(timer); timer = null }
   const changed = () => {
     if (!visibility.visible()) { if (timer) clearTimeout(timer); timer = null; return }
-    const pause = failures === 0 ? options.intervalMs : Math.max(options.retryFloorMs ?? options.intervalMs, retryDelayAfter(failures))
-    schedule(Math.max(0, startedAt + pause - now()))
+    schedule(Math.max(0, startedAt + options.intervalMs - now()))
   }
   const off = visibility.onChange(changed)
   if (options.immediate === false) schedule(options.intervalMs)
