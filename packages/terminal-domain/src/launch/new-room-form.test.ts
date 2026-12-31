@@ -366,3 +366,81 @@ test("Row 2580: with no signed-in provider, free OpenCode models are chosen over
   assert.equal(row(form, "account").display, "Free model · no sign-in needed")
   assert.equal(form.create.ready, true)
 })
+
+test("Row 2977: without a slice choice, slicesUnavailableReason hides slice options and keeps plain Room creation ready", () => {
+  const reason = "This machine cannot run slices: its Chariox release has no slice service."
+  const baseLaunch = {
+    target: { workspace_id: "/w1", worktree_id: "/w1", directory: "/w1", repository_state: "ready" as const },
+    defaults: { provider: "claude-p", model: null, effort: null },
+    catalog: {
+      catalog: {
+        all: [{ id: "claude-p", name: "Claude", models: Object.fromEntries([model("claude-haiku-5-5", ["low"])]) }],
+        default: { "claude-p": "claude-haiku-5-5" },
+        connected: ["claude-p"],
+      },
+      accounts: [account("claude", "claude-1", "claude-1", true, "authenticated")],
+      revisions: null,
+    },
+    projects: [{ id: "p1", name: "Main", kind: "default" as const, workspace_id: "/w1", status: "active" as const }],
+    worktrees: { workspaceId: "/w1", list: [{ path: "/w1", branch: "main", label: null, current: true }], empty: false },
+  }
+  for (const picks of [{}, { slice: "off" }]) {
+    const form = resolveNewRoom({
+      kernelId: "k1" as KernelId,
+      kernelName: "boat-s",
+      launch: baseLaunch,
+      alias: "",
+      picks,
+      slices: [],
+      slicesUnavailableReason: reason,
+      now: 1,
+    })
+    const sliceRow = row(form, "slice")
+    assert.equal(sliceRow.display, "Unavailable")
+    assert.deepEqual(sliceRow.options, [])
+    assert.equal(sliceRow.detail, reason)
+    assert.equal(form.create.ready, true)
+    if (form.create.ready) assert.equal(form.create.options.slice, undefined)
+  }
+})
+
+test("Row 2977: when a slice was explicitly chosen, a late slicesUnavailableReason keeps that choice and blocks Create until the person picks Off", () => {
+  const reason = "This machine cannot run slices: its Chariox release has no slice service."
+  const baseLaunch = {
+    target: { workspace_id: "/w1", worktree_id: "/w1", directory: "/w1", repository_state: "ready" as const },
+    defaults: { provider: "claude-p", model: null, effort: null },
+    catalog: {
+      catalog: {
+        all: [{ id: "claude-p", name: "Claude", models: Object.fromEntries([model("claude-haiku-5-5", ["low"])]) }],
+        default: { "claude-p": "claude-haiku-5-5" },
+        connected: ["claude-p"],
+      },
+      accounts: [account("claude", "claude-1", "claude-1", true, "authenticated")],
+      revisions: null,
+    },
+    projects: [{ id: "p1", name: "Main", kind: "default" as const, workspace_id: "/w1", status: "active" as const }],
+    worktrees: { workspaceId: "/w1", list: [{ path: "/w1", branch: "main", label: null, current: true }], empty: false },
+  }
+  for (const [slice, expectedDisplay] of [
+    ["new-headless", "New headless"],
+    ["new-headed", "New headed"],
+    ["existing:s1", "Selected slice"],
+  ] as const) {
+    const form = resolveNewRoom({
+      kernelId: "k1" as KernelId,
+      kernelName: "boat-s",
+      launch: baseLaunch,
+      alias: "",
+      picks: { slice },
+      slices: [],
+      slicesUnavailableReason: reason,
+      now: 1,
+    })
+    const sliceRow = row(form, "slice")
+    assert.equal(sliceRow.value, slice, "explicit slice pick must not be silently turned off")
+    assert.equal(sliceRow.display, expectedDisplay)
+    assert.deepEqual(sliceRow.options, [{ value: "off", label: "Off" }])
+    assert.equal(form.create.ready, false, "Create Room must stay blocked while an unavailable slice is selected")
+    if (!form.create.ready) assert.equal(form.create.reason, reason)
+  }
+})

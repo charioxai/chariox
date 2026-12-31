@@ -13,7 +13,7 @@ import { KernelStatusOf, useKernelRoster } from "./kernel-status.js"
 import { newRoomKernelConnected, newRoomMachineChoices } from "./data/new-room-machines.js"
 import { createPortal } from "react-dom"
 import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, listedKernelIds, readNewRoomPicks, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
+import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, plainFailureText, providerCatalogBackendOptions, listedKernelIds, readNewRoomPicks, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
 
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
@@ -42,6 +42,17 @@ const rowIcons: Readonly<Record<NewRoomRowKey, string>> = {
 export interface NewRoomDraft { readonly kernel: KernelId; readonly picks: NewRoomPicks; readonly alias: string; readonly agentName: string; readonly directory?: string }
 export interface NewRoomRetry extends NewRoomDraft {
   readonly preparation?: { readonly requested: NewRoomOptions; readonly ready: NewRoomOptions }
+  /** Plain-word reason the previous Create Room attempt failed, shown when the dialog reopens. */
+  readonly problem?: string
+}
+
+function sliceUnavailableMessage(error: unknown): string | null {
+  const code = typeof error === "object" && error !== null && "code" in error ? (error as { code?: unknown }).code : null
+  const text = plainFailureText(error, "")
+  if (code === "slice_service_missing" || /slice_service_missing|cannot run slices/i.test(text)) {
+    return text || "This machine cannot run slices: its Chariox release has no slice service."
+  }
+  return null
 }
 
 export const NewRoom = memo(function NewRoom({ navigator, storage, principal, preferred, chooseMachine, initialPicks, restored, begin, close, openAccounts, setupActions, autoCreate = false, landed, initialNames }: {readonly initialNames?: { readonly alias: string; readonly agentName: string };  readonly setupActions?: MachineSetupActions; readonly autoCreate?: boolean; /** The Project a Cloud machine launch carried to its kernel, which that kernel confirmed. */ readonly landed?: PreparedProject; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly preferred: KernelId | null; /** The machine the dialog shows is the prompt bar's too: it follows every change made here. */ readonly chooseMachine?: (kernel: KernelId) => void; readonly initialPicks?: NewRoomPicks; readonly restored: NewRoomRetry | null; readonly begin: (kernel: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft) => void; readonly close: () => void; readonly openAccounts: (kernel: KernelId) => void }) {
@@ -65,6 +76,8 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const [alias, setAlias] = useState(restored?.alias ?? initialNames?.alias ?? "")
   const [agentName, setAgentName] = useState(restored?.agentName ?? initialNames?.agentName ?? "")
   const [savedPicks, setPicks] = useState<NewRoomPicks>(restored && restored.kernel === openedOn ? restored.picks : { ...(openedOn === null || openedOn === remembered.on ? remembered.picks : {}), ...initialPicks })
+  const [createProblem, setCreateProblem] = useState<string | null>(restored?.problem ?? null)
+  useEffect(() => { setCreateProblem(restored?.problem ?? null) }, [restored?.problem])
   const [leavingMachine, setLeavingMachine] = useState<string | null>(null)
   const [confirmSavedRetry, setConfirmSavedRetry] = useState<string | null>(null)
   const [pendingCreate, setPendingCreate] = useState<(() => void) | null>(null)
@@ -91,7 +104,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
     setEditor(null)
     if (dismiss) setChoice(null)
   }
-  const [slices, setSlices] = useState<{ readonly kernel: string; readonly rows: readonly NewRoomSlice[] } | null>(null)
+  const [slices, setSlices] = useState<{ readonly kernel: string; readonly rows: readonly NewRoomSlice[]; readonly unavailableReason: string | null } | null>(null)
   const [choice, setChoice] = useState<{ readonly key: NewRoomRowKey; readonly trigger: HTMLElement } | null>(null)
   const menu = useRef<HTMLDivElement>(null)
   const kernel: string = selection.kernel ?? defaultKernel(kernels) ?? choices[0]?.id ?? ""
@@ -154,7 +167,8 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const trees = differentWorkspace ? checkedWorkspace && !directoryStatus.exists ? { workspaceId: workspace!, list: [], empty: false } : otherTrees?.kernel === kernel && otherTrees.workspace === workspace ? otherTrees.value : null : launch.worktrees
   const form = useMemo(() => {
     void providerRegistry
-    return resolveNewRoom({ kernelId: kernel as KernelId, kernelName, launch: { ...launch, worktrees: trees }, alias: currentAlias, agentName: currentAgentName, autoAlias, picks, slices: slices?.kernel === kernel ? slices.rows : [], supportsServiceTier: kernelEntrySupportsServiceTier(present), now: Date.now() })
+    const kernelSlices = slices?.kernel === kernel ? slices : null
+    return resolveNewRoom({ kernelId: kernel as KernelId, kernelName, launch: { ...launch, worktrees: trees }, alias: currentAlias, agentName: currentAgentName, autoAlias, picks, slices: kernelSlices?.rows ?? [], slicesUnavailableReason: kernelSlices?.unavailableReason ?? null, supportsServiceTier: kernelEntrySupportsServiceTier(present), now: Date.now() })
   }, [launch, kernel, kernelName, present, remembered, currentAlias, currentAgentName, autoAlias, picks, workspace, trees, differentWorkspace, slices, providerRegistry])
   const loading = useStillLoading(form.rows.some(row => row.display === null && row.key !== "alias" && row.key !== "agentName"), `${kernel}:${retrySeq}`)
   const retryCatalog = () => {
@@ -199,6 +213,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
       return
     }
     if (!form.create.ready) return
+    setCreateProblem(null)
     const { options, projectName } = form.create
     const startExisting = () => begin(kernel as KernelId, options, projectName, { kernel: kernel as KernelId, picks, alias: currentAlias, agentName: currentAgentName, directory: workspacePath })
     const ambiguousSaved = setupActions?.ambiguousSavedImages?.find(entry => entry.kernelId === kernel) ?? null
@@ -226,11 +241,19 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const choiceRow = choice ? setupRows.find(row => row.key === choice.key) : null
   const choiceOptions: readonly ChoiceOption[] = choice?.key === "machine" ? machineChoices : choice?.key === "collaborations" && person ? ["Private", "Transparent", "Full"].map(level => ({ value: level.toLowerCase(), label: level })) : choiceRow?.options ?? []
   useEffect(() => {
-    if (choice?.key !== "slice" && !picks.slice?.startsWith("existing:")) return
+    if (!kernel || !kernelConnected) return
     let current = true
-    void navigator.prompts.roomSlices(kernel as KernelId).then(rows => { if (current) setSlices({ kernel, rows }) }, error => { if (current) reportUiError("new-room.slices", error) })
+    void navigator.prompts.roomSlices(kernel as KernelId).then(
+      rows => { if (current) setSlices({ kernel, rows, unavailableReason: null }) },
+      error => {
+        if (!current) return
+        const unavailableReason = sliceUnavailableMessage(error)
+        if (unavailableReason) setSlices({ kernel, rows: [], unavailableReason })
+        else reportUiError("new-room.slices", error)
+      },
+    )
     return () => { current = false }
-  }, [navigator, kernel, choice?.key, picks.slice])
+  }, [navigator, kernel, kernelConnected, choice?.key, picks.slice])
   useEffect(() => {
     if (choice?.key !== "collaborations" || !navigator.prompts.canInviteByLink) return
     let current = true
@@ -243,6 +266,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   useFastTouchTap(menu, compact && choice !== null && !editingWorkspace, 'button[role="menuitemradio"]:not(:disabled), button[role="menuitem"]:not(:disabled)', ".agent-option-submenu, .agent-option-choices")
   const selectChoice = (value: string) => {
     if (!choice) return
+    setCreateProblem(null)
     if (choice.key === "collaborations") {
       if (!person) { setPerson(people.find(person => person.userId === value) ?? null); return }
       const previous = picks.collaborators ?? []
@@ -285,6 +309,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
               }} />{hasChoices ? <Icon name="chevron" /> : null}</div>
             const value = <strong {...(row.display === null && loading ? { "data-pending": "", "aria-busy": true } : {})}>{row.key === "provider" && row.value ? <ProviderIcon provider={row.value} /> : row.key === "permission" && row.value === "yolo" ? <Icon name="unlock" /> : null}{providerSetup ? "Set up a provider" : row.display ?? (loading ? "Loading…" : "—")}</strong>
             if (row.checked !== undefined) return <div key={row.key} className="room-setup-row" data-row={row.key}>{icon}{label}<label className="new-room-check"><input type="checkbox" aria-label={row.label} checked={row.checked} onChange={event => { setPicks({ ...picks, publish: event.target.checked }) }} /></label></div>
+            if (row.key === "slice" && row.detail) return <div key={row.key}><div className="room-setup-row" data-row={row.key}>{icon}{label}{value}</div><p className="new-room-status" data-new-room-slice-unavailable>{row.detail}</p></div>
             if (row.key === "machine" && !hasChoices) return <div key={row.key} className="room-setup-row" data-row={row.key}>{icon}{label}{value}</div>
             if (row.key === "alias" || row.key === "agentName" || row.key === "workspace") return <div key={row.key} role="button" tabIndex={0} className="room-setup-row" data-row={row.key}
               onClick={event => { cancelledEditor.current = false; setEditor({ key: row.key as "alias" | "agentName" | "workspace", value: row.key === "alias" ? alias : row.key === "agentName" ? agentName : workspacePath }); if (row.key === "workspace") setChoice({ key: "workspace", trigger: event.currentTarget }); else setChoice(null) }}
@@ -315,6 +340,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
         {picks.project === "new" ? <label className="work-editor-field"><span>Name</span><input aria-label="Name" value={picks.projectName ?? ""} onChange={event => { setPicks({ ...picks, projectName: event.target.value }) }} onKeyDown={event => { if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur() } }} /></label> : null}
         {choice?.trigger.closest(".shell-overlay") ? createPortal(<div data-new-room-choices ref={menu} className="provider-menu agent-option-submenu" role="menu" aria-label={person ? `Collaboration level for ${person.name}` : `Choose ${choiceRow?.label.toLowerCase()}`}>{!editingWorkspace && <PhoneSheet back={backChoice} opener={choice.trigger} deferFocus={compact} />}<div className="agent-option-choices">{choice.key === "collaborations" && navigator.prompts.canInviteByLink && !person && !people.length && peopleRead ? <button type="button" role="menuitem" className="agent-option-choice" disabled><span>No collaborators</span></button> : null}{choiceOptions.map(option => <button key={option.value} type="button" role="menuitemradio" aria-checked={option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value)} data-value={option.value} data-tooltip={option.label} data-tooltip-overflow="span"
           disabled={option.disabled === true} className={`agent-option-choice${option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value) ? " selected" : ""}`} onClick={() => selectChoice(option.value)}>{choice.key === "provider" ? <ProviderIcon provider={option.value} /> : choice.key === "permission" && option.value === "yolo" ? <Icon name="unlock" /> : "icon" in option && typeof option.icon === "string" ? <Icon name={option.icon} /> : null}{option.detail ? <span className="kernel-choice-name"><span>{option.label}</span><small>{option.detail}</small></span> : <span>{option.label}</span>}</button>)}{choice.key === "account" ? <ActionControl action="settings.open"><button type="button" role="menuitem" className="agent-option-choice" onClick={setupAccounts}><span>Link a new account</span></button></ActionControl> : null}</div></div>, (editingWorkspace && choice.trigger.closest("[data-phone-sheet]")) || choice.trigger.closest(".shell-overlay")!) : null}
+        {createProblem ? <p className="machine-setup-error" role="alert" data-new-room-error>{createProblem}</p> : null}
         {setupActions?.refusal ? <p className="machine-setup-error" role="alert">{setupActions.refusal.message}</p> : pendingMachine && setupActions?.busy ? <p className="machine-setup-error" role="alert">Another new machine is already starting. Wait for it or cancel it first.</p> : null}
         {!pendingMachine && launch.catalog !== null && launch.refreshing ? <p className="new-room-status" data-new-room-status="refreshing">Refreshing…</p> : null}
         {!pendingMachine && launch.catalog === null && !loading && kernel !== "" && !needsProvider ? <p className="new-room-status" data-new-room-status="cold-retry"><span>Providers not ready yet.</span><button type="button" className="new-room-retry" data-new-room-retry onClick={retryCatalog}>Retry</button></p> : null}

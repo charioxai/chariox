@@ -53,7 +53,16 @@ function makeLaunch(overrides: Partial<KernelLaunch> = {}): KernelLaunch {
   }
 }
 
-async function mountNewRoom(t: test.TestContext, launch: KernelLaunch, initialPicks?: NewRoomPicks) {
+async function mountNewRoom(
+  t: test.TestContext,
+  launch: KernelLaunch,
+  initialPicks?: NewRoomPicks,
+  options?: {
+    readonly roomSlices?: () => Promise<readonly import("@chariox/terminal-domain").NewRoomSlice[]>
+    readonly restored?: Parameters<typeof NewRoom>[0]["restored"]
+    readonly begin?: Parameters<typeof NewRoom>[0]["begin"]
+  },
+) {
   const previousRegistry = registeredProviders()
   setProviderRegistry(testRegistry)
   t.after(() => {
@@ -73,7 +82,7 @@ async function mountNewRoom(t: test.TestContext, launch: KernelLaunch, initialPi
       canInviteByLink: false,
       roomName: async () => "w1-1",
       worktrees: async () => ({ list: [], empty: true }),
-      roomSlices: async () => [],
+      roomSlices: options?.roomSlices ?? (async () => []),
       collaborators: async () => [],
       directories: async () => ({ entries: [], exists: true }),
     },
@@ -102,8 +111,8 @@ async function mountNewRoom(t: test.TestContext, launch: KernelLaunch, initialPi
           principal="person-1"
           preferred={"k1" as KernelId}
           initialPicks={initialPicks}
-          restored={null}
-          begin={() => {}}
+          restored={options?.restored ?? null}
+          begin={options?.begin ?? (() => {})}
           close={() => { closed += 1 }}
           openAccounts={kernelId => { openedAccounts.push(kernelId) }}
         />
@@ -197,4 +206,111 @@ test("row 2221: ready New Room hides the unready status and enables Create Room"
   const createBtn = document.querySelector<HTMLButtonElement>(".new-room-popup .create-room-button")!
   assert.equal(createBtn.disabled, false)
   assert.equal(document.querySelector('.new-room-popup [data-new-room-status="unready"]'), null)
+})
+
+test("row 2977: New Room does not offer slices on a machine without a slice service and says why in one sentence", async t => {
+  const readyLaunch = makeLaunch({
+    catalog: {
+      ...makeLaunch().catalog!,
+      accounts: [account("claude", "claude-1", "claude-1", true, "authenticated")],
+    },
+  })
+  const sliceMissing = Object.assign(
+    new Error("This machine cannot run slices: its Chariox release has no slice service. Create the slice on a machine that runs slices."),
+    { code: "slice_service_missing" },
+  )
+  await mountNewRoom(t, readyLaunch, undefined, { roomSlices: async () => { throw sliceMissing } })
+  const sliceRow = document.querySelector<HTMLElement>('.new-room-popup [data-row="slice"]')
+  assert.ok(sliceRow, "Slice row renders")
+  assert.match(sliceRow.textContent ?? "", /Unavailable/, "Slice row marks slices unavailable instead of Off")
+  await act(async () => { sliceRow.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.equal(document.querySelector('[data-new-room-choices] [data-value="new-headless"]'), null, "must not offer New headless when machine has no slice service")
+  assert.equal(document.querySelector('[data-new-room-choices] [data-value="new-headed"]'), null, "must not offer New headed when machine has no slice service")
+  const note = document.querySelector<HTMLElement>(".new-room-popup [data-new-room-slice-unavailable]")
+  assert.ok(note, "one-sentence reason explains why slices are unavailable")
+  assert.match(note.textContent ?? "", /cannot run slices/i)
+  const createBtn = document.querySelector<HTMLButtonElement>(".new-room-popup .create-room-button")!
+  assert.equal(createBtn.disabled, false, "creating a Room without a slice still works on that machine")
+})
+
+test("row 2977: reopened New Room shows the Create Room failure reason instead of saying nothing", async t => {
+  const readyLaunch = makeLaunch({
+    catalog: {
+      ...makeLaunch().catalog!,
+      accounts: [account("claude", "claude-1", "claude-1", true, "authenticated")],
+    },
+  })
+  const reason = "This machine cannot run slices: its Chariox release has no slice service. Create the slice on a machine that runs slices."
+  await mountNewRoom(t, readyLaunch, undefined, {
+    restored: {
+      kernel: "k1" as KernelId,
+      picks: { slice: "new-headless" },
+      alias: "",
+      agentName: "",
+      problem: reason,
+    },
+  })
+  const errorEl = document.querySelector<HTMLElement>(".new-room-popup [data-new-room-error]")
+  assert.ok(errorEl, "Create Room failure reason renders when New Room reopens after a refusal")
+  assert.equal(errorEl.getAttribute("role"), "alert")
+  assert.equal(errorEl.textContent, reason)
+})
+
+test("row 2977: choosing New headless before a late slice_service_missing answer keeps the choice and blocks Create until the person picks Off", async t => {
+  const readyLaunch = makeLaunch({
+    catalog: {
+      ...makeLaunch().catalog!,
+      accounts: [account("claude", "claude-1", "claude-1", true, "authenticated")],
+    },
+  })
+  let rejectSlices!: (error: unknown) => void
+  const slicesDeferred = new Promise<readonly import("@chariox/terminal-domain").NewRoomSlice[]>((_resolve, reject) => {
+    rejectSlices = reject
+  })
+  const begun: unknown[] = []
+  await mountNewRoom(t, readyLaunch, undefined, {
+    roomSlices: () => slicesDeferred,
+    begin: (_kernel, options) => { begun.push(options) },
+  })
+
+  // Before the slice list answers, the person explicitly chooses "New headless".
+  const sliceBtnBefore = document.querySelector<HTMLButtonElement>('.new-room-popup [data-row="slice"]')!
+  await act(async () => { sliceBtnBefore.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  const newHeadless = document.querySelector<HTMLButtonElement>('[data-new-room-choices] [data-value="new-headless"]')
+  assert.ok(newHeadless, "New headless is selectable while slices list is still pending")
+  await act(async () => { newHeadless.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.match(document.querySelector<HTMLElement>('.new-room-popup [data-row="slice"]')?.textContent ?? "", /New headless/)
+
+  // Late answer arrives: this machine has no slice service.
+  const sliceMissing = Object.assign(
+    new Error("This machine cannot run slices: its Chariox release has no slice service."),
+    { code: "slice_service_missing" },
+  )
+  await act(async () => { rejectSlices(sliceMissing); await new Promise(resolve => setTimeout(resolve, 0)) })
+
+  // The person's explicit choice stays, Create Room is blocked, and one plain sentence explains why.
+  const sliceRowAfter = document.querySelector<HTMLButtonElement>('.new-room-popup [data-row="slice"]')!
+  assert.equal(sliceRowAfter.tagName, "BUTTON", "Slice row must stay clickable so the person can pick Off")
+  assert.match(sliceRowAfter.textContent ?? "", /New headless/, "late slice_service_missing must not switch the person's choice off")
+  const createBtn = document.querySelector<HTMLButtonElement>(".new-room-popup .create-room-button")!
+  assert.equal(createBtn.disabled, true, "Create Room must be disabled rather than starting a plain Room against the person's choice")
+  const unready = document.querySelector<HTMLElement>('.new-room-popup [data-new-room-status="unready"]')
+  assert.ok(unready, "one-sentence explanation renders while unavailable slice remains chosen")
+  assert.match(unready.textContent ?? "", /cannot run slices/i)
+  await act(async () => { createBtn.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.equal(begun.length, 0, "clicking disabled Create Room must not create a plain Room")
+
+  // Picking Off explicitly unlocks plain Room creation.
+  await act(async () => { sliceRowAfter.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.equal(document.querySelector('[data-new-room-choices] [data-value="new-headless"]'), null, "menu must not re-offer New headless")
+  const offOption = document.querySelector<HTMLButtonElement>('[data-new-room-choices] [data-value="off"]')
+  assert.ok(offOption, "menu offers Off so the person can clear their slice choice")
+  await act(async () => { offOption.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+
+  const createBtnAfterOff = document.querySelector<HTMLButtonElement>(".new-room-popup .create-room-button")!
+  assert.equal(createBtnAfterOff.disabled, false, "picking Off unlocks Create Room for a plain Room")
+  assert.equal(document.querySelector('.new-room-popup [data-new-room-status="unready"]'), null)
+  await act(async () => { createBtnAfterOff.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.equal(begun.length, 1)
+  assert.equal((begun[0] as { slice?: unknown }).slice, undefined)
 })
