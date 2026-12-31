@@ -74,7 +74,7 @@ them the kernel has no event delivery and the steps below cannot work.
 
 | Setting | Meaning |
 |---|---|
-| `CHARIOX_AEDS_URL`, `CHARIOX_AEDS_TOKEN` | the event delivery endpoint and its token |
+| `CHARIOX_AEDS_URL` | the event delivery endpoint. The kernel signs the connection challenge with its relay identity. |
 | `CHARIOX_EVENT_ENVIRONMENT_ID` | names this kernel's deliveries; use a different value per kernel |
 | `CHARIOX_EVENT_REGISTRY_URL` | the generator registry |
 | `CHARIOX_AEGS_MANAGEMENT_TARGETS_JSON` or `_FILE` | the generator's management endpoint |
