@@ -129,6 +129,10 @@ impl AntigravitySteerChannel {
         &self.root
     }
 
+    pub fn provider_run_id(&self) -> &str {
+        &self.provider_run_id
+    }
+
     #[cfg(unix)]
     pub fn next_sequence(&self) -> u64 {
         self.next_sequence

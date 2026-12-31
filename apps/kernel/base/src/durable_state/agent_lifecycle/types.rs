@@ -681,6 +681,13 @@ pub enum Operation {
         room: String,
         agent: String,
     },
+    ForgetHandedOverScheduleTrigger {
+        trigger_id: String,
+    },
+    ForgetHandedOverScheduleTriggersForAgent {
+        room: String,
+        agent: String,
+    },
     CreateLeasedWake {
         task: String,
         prompt: String,

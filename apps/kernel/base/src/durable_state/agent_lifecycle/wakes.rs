@@ -100,6 +100,31 @@ pub(super) fn take_handed_over_schedule_triggers_tx(
     Ok(Outcome::HandedOverScheduleTriggers(ids))
 }
 
+pub(super) fn forget_handed_over_schedule_trigger_tx(
+    tx: &Transaction<'_>,
+    trigger_id: &str,
+) -> Result<Outcome, DaemonError> {
+    tx.execute(
+        "DELETE FROM agent_handed_over_schedule_triggers WHERE trigger_id=?1",
+        params![trigger_id],
+    )
+    .map_err(sql)?;
+    Ok(Outcome::Saved)
+}
+
+pub(super) fn forget_handed_over_schedule_triggers_for_agent_tx(
+    tx: &Transaction<'_>,
+    room_id: &str,
+    agent_id: &str,
+) -> Result<Outcome, DaemonError> {
+    tx.execute(
+        "DELETE FROM agent_handed_over_schedule_triggers WHERE room_id=?1 AND agent_id=?2",
+        params![room_id, agent_id],
+    )
+    .map_err(sql)?;
+    Ok(Outcome::Saved)
+}
+
 /// Keeps the newest finished wakes of one agent and drops older ones with
 /// their receipts, so wake history cannot grow without bound.
 fn retain_finished(tx: &Transaction<'_>, room: &str, agent: &str) -> Result<(), DaemonError> {
@@ -418,6 +443,25 @@ impl DurableKernelStateStore {
                 "unexpected outcome for TakeHandedOverScheduleTriggers: {other:?}"
             ))),
         }
+    }
+
+    pub fn forget_handed_over_schedule_trigger(&self, trigger_id: &str) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::ForgetHandedOverScheduleTrigger {
+            trigger_id: trigger_id.to_string(),
+        })?;
+        Ok(())
+    }
+
+    pub fn forget_handed_over_schedule_triggers_for_agent(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::ForgetHandedOverScheduleTriggersForAgent {
+            room: room_id.to_string(),
+            agent: agent_id.to_string(),
+        })?;
+        Ok(())
     }
 
     pub fn agent_armed_timers(&self) -> Result<Vec<AgentWake>, DaemonError> {

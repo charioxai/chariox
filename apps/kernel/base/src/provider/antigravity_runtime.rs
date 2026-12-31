@@ -14,8 +14,10 @@ pub use handover::{hand_over_antigravity_runtime, AntigravityHandover};
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle::initialize_antigravity_runtime;
 pub use lifecycle::{
-    abort_antigravity_turn, antigravity_run_exited_while_idle, clear_handed_over_timers,
-    drain_antigravity_events, initialize_antigravity_runtime_with_credentials,
+    abort_antigravity_turn, antigravity_run_exited_while_idle,
+    antigravity_schedule_handover_disabled, clear_antigravity_schedule_handover_flag,
+    clear_handed_over_timers, disable_antigravity_schedule_handover, drain_antigravity_events,
+    enable_antigravity_schedule_handover, initialize_antigravity_runtime_with_credentials,
     run_antigravity_utility_prompt, submit_antigravity_prompt, take_handed_over_timers,
 };
 pub use state::{
@@ -6078,6 +6080,406 @@ for line in sys.stdin:
                 "yield-only bounce must not mention cancelling a native timer with manage_task: {reason}"
             );
             let _ = &mut binding;
+        }
+    }
+
+    /// Review finding 3 (Row 3051): `task_status_output_is_terminal` must read only the structured
+    /// status field or top-level `Status:` header line, never log lines inside `Log output:`.
+    /// Includes real recorded Antigravity `manage_task` status outputs (`RUNNING`, `DONE`, `CANCELED`).
+    #[test]
+    fn row3051_review_point3_manage_task_status_log_words_do_not_drop_live_background_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("mock-antigravity-r3051-p3.py");
+        let real_running_status = concat!(
+            "Task: 749caeb6-9c3a-484d-bfee-cf775e5ecb14/task-5821\n",
+            "Status: RUNNING\n",
+            "Log: file:///tmp/task-5821.log\n",
+            "Log output:\n",
+            "worker exited with code 1, restarting; status: failed; not running\n\n",
+            "Last progress: 7s ago\n"
+        );
+        let real_done_status = concat!(
+            "Task: 749caeb6-9c3a-484d-bfee-cf775e5ecb14/task-5812\n",
+            "Status: DONE\n",
+            "Log: file:///tmp/task-5812.log\n",
+            "Log output:\n",
+            "worker exited with code 1, restarting; status: failed; not running\n",
+            "done\n\n",
+            "Last progress: 2s ago\n"
+        );
+        let real_canceled_status = concat!(
+            "Task: 749caeb6-9c3a-484d-bfee-cf775e5ecb14/task-5821\n",
+            "Status: CANCELED\n",
+            "Log: file:///tmp/task-5821.log\n",
+            "Log output:\n",
+            "worker exited with code 1, restarting; status: failed; not running\n\n",
+            "Last progress: 18s ago\n"
+        );
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, sys, time
+session_id = "ag-p3-session"
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": []}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_cmd_live", "name": "run_command", "status": "in_progress", "args": {{"CommandLine": "cargo test"}}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call_cmd_live", "status": "completed", "rawOutput": "Tool is running as a background task with task id: 749caeb6-9c3a-484d-bfee-cf775e5ecb14/task-5821"}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_sched_p3", "name": "schedule", "status": "in_progress", "args": {{"DurationSeconds": 120, "Prompt": "check live build"}}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call_sched_p3", "status": "completed", "rawOutput": {{"taskId": "sched-p3"}}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_status_live", "name": "manage_task", "status": "in_progress", "args": {{"Action": "status", "TaskId": "749caeb6-9c3a-484d-bfee-cf775e5ecb14/task-5821"}}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call_status_live", "status": "completed", "rawOutput": {running_json}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "STILL_LIVE_CHECK"}}}}}}}})
+        time.sleep(30.0)
+"#,
+            running_json = serde_json::to_string(real_running_status).expect("json"),
+        );
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let request = LaunchProviderRequest::new(
+            "session-r3051-p3",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        )
+        .with_working_directory(dir.path().to_path_buf())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+        let run = RuntimeProviderRun::new("run-r3051-p3", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let turn = PromptEnvelope::new("START", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn).expect("submit");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw = false;
+        while Instant::now() < deadline && !saw {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch.chunks.iter().any(|c| {
+                c.kind == TerminalOutputKind::ProviderOutput
+                    && String::from_utf8_lossy(&c.bytes).contains("STILL_LIVE_CHECK")
+            }) {
+                saw = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw);
+        assert!(
+            super::events::has_active_real_background_work(&binding.state),
+            "Status: RUNNING with log words like 'exited with code 1' / 'status: failed' / 'not running' must keep background work active"
+        );
+        // Pause while live build is running -> must NOT settle or end the process tree.
+        fs::write(hook_root.join("continuation-paused"), b"1").expect("write pause");
+        let drain = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+        assert!(
+            !drain.prompt_completed,
+            "live background command whose log contains failure words must not be killed on pause"
+        );
+        assert!(
+            super::take_handed_over_timers(run.id()).is_empty(),
+            "no timer handover while live build runs"
+        );
+
+        // Now verify real DONE and CANCELED status answers DO drop the background task.
+        let mut batch = crate::provider::ProviderPromptSignalBatch::default();
+        super::events::apply_antigravity_message(
+            &run,
+            &mut binding.state,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ag-p3-session",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call_status_done",
+                        "name": "manage_task",
+                        "status": "in_progress",
+                        "args": {
+                            "Action": "status",
+                            "TaskId": "749caeb6-9c3a-484d-bfee-cf775e5ecb14/task-5821"
+                        }
+                    }
+                }
+            }),
+            None,
+            &mut batch,
+        )
+        .expect("status call");
+        super::events::apply_antigravity_message(
+            &run,
+            &mut binding.state,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ag-p3-session",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call_status_done",
+                        "status": "completed",
+                        "rawOutput": real_done_status
+                    }
+                }
+            }),
+            None,
+            &mut batch,
+        )
+        .expect("status done");
+        assert!(
+            !super::events::has_active_real_background_work(&binding.state),
+            "real Status: DONE answer must clear active background command"
+        );
+        // Also check real Status: CANCELED clears a tracked task.
+        super::events::apply_antigravity_message(
+            &run,
+            &mut binding.state,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ag-p3-session",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call_cmd_canceled",
+                        "name": "run_command",
+                        "status": "in_progress",
+                        "args": {"CommandLine": "sleep 30"}
+                    }
+                }
+            }),
+            None,
+            &mut batch,
+        )
+        .expect("cmd2");
+        super::events::apply_antigravity_message(
+            &run,
+            &mut binding.state,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ag-p3-session",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call_cmd_canceled",
+                        "status": "completed",
+                        "rawOutput": "Tool is running as a background task with task id: 749caeb6-9c3a-484d-bfee-cf775e5ecb14/task-5821"
+                    }
+                }
+            }),
+            None,
+            &mut batch,
+        )
+        .expect("cmd2 update");
+        assert!(super::events::has_active_real_background_work(
+            &binding.state
+        ));
+        super::events::apply_antigravity_message(
+            &run,
+            &mut binding.state,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ag-p3-session",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call_status_canceled",
+                        "name": "manage_task",
+                        "status": "in_progress",
+                        "args": {
+                            "Action": "status",
+                            "TaskId": "749caeb6-9c3a-484d-bfee-cf775e5ecb14/task-5821"
+                        }
+                    }
+                }
+            }),
+            None,
+            &mut batch,
+        )
+        .expect("status cancel call");
+        super::events::apply_antigravity_message(
+            &run,
+            &mut binding.state,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ag-p3-session",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call_status_canceled",
+                        "status": "completed",
+                        "rawOutput": real_canceled_status
+                    }
+                }
+            }),
+            None,
+            &mut batch,
+        )
+        .expect("status cancel");
+        assert!(
+            !super::events::has_active_real_background_work(&binding.state),
+            "real Status: CANCELED answer must clear active background command"
+        );
+    }
+
+    /// Review finding 4 (Row 3051): one-shot timers that already fired while the turn stayed open
+    /// (beside a real background command) must be dropped on handover instead of re-firing in 1s,
+    /// and repeating cron schedules with `MaxIterations` must subtract runs that already elapsed.
+    #[test]
+    fn row3051_review_point4_already_fired_one_shots_and_elapsed_cron_iterations_are_not_rearmed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("mock-antigravity-r3051-p4.py");
+        let body = r#"#!/usr/bin/env python3
+import json, sys, time
+session_id = "ag-p4-session"
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": []}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+    elif method == "session/prompt":
+        # Real build runs while the first 1-second one-shot and a 3-iteration every-second cron run.
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_bg_build", "name": "run_command", "status": "in_progress", "args": {"CommandLine": "make all"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_bg_build", "status": "completed", "rawOutput": "Tool is running as a background task with task id: build-1"}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_old_oneshot", "name": "schedule", "status": "in_progress", "args": {"DurationSeconds": 1, "Prompt": "old check already fired"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_old_oneshot", "status": "completed", "rawOutput": {"taskId": "sched-old-1"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_bounded_cron", "name": "schedule", "status": "in_progress", "args": {"CronExpression": "* * * * * *", "MaxIterations": 3, "Prompt": "bounded heartbeat"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_bounded_cron", "status": "completed", "rawOutput": {"taskId": "sched-cron-1"}}}})
+        # Wait past the 1s one-shot and >=1 tick of the every-second cron while the build holds the turn open.
+        time.sleep(2.2)
+        # Build finishes; agent wakes inside the same turn, schedules a fresh 120s one-shot, then pauses.
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_bg_done", "name": "manage_task", "status": "in_progress", "args": {"Action": "status", "TaskId": "build-1"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_bg_done", "status": "completed", "rawOutput": "Task: build-1\nStatus: DONE\n"}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_fresh_oneshot", "name": "schedule", "status": "in_progress", "args": {"DurationSeconds": 120, "Prompt": "fresh still-pending check"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_fresh_oneshot", "status": "completed", "rawOutput": {"taskId": "sched-fresh-2"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "READY_TO_PAUSE_P4"}}}})
+        time.sleep(30.0)
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let request = LaunchProviderRequest::new(
+            "session-r3051-p4",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        )
+        .with_working_directory(dir.path().to_path_buf())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+        let run = RuntimeProviderRun::new("run-r3051-p4", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let turn = PromptEnvelope::new("START", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn).expect("submit");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut saw = false;
+        while Instant::now() < deadline && !saw {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch.chunks.iter().any(|c| {
+                c.kind == TerminalOutputKind::ProviderOutput
+                    && String::from_utf8_lossy(&c.bytes).contains("READY_TO_PAUSE_P4")
+            }) {
+                saw = true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw);
+        fs::write(hook_root.join("continuation-paused"), b"1").expect("write pause");
+        let settle = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+        assert!(
+            settle.prompt_completed,
+            "pause after build finishes must settle"
+        );
+        let handed = super::take_handed_over_timers(run.id());
+        let oneshots: Vec<_> = handed
+            .iter()
+            .filter(|t| matches!(t.spec, super::AntigravityScheduleSpec::OneShot { .. }))
+            .collect();
+        assert_eq!(
+            oneshots.len(),
+            1,
+            "already-fired one-shot must be dropped; only the fresh one-shot may be handed over: {handed:?}"
+        );
+        assert_eq!(oneshots[0].prompt, "fresh still-pending check");
+        let crons: Vec<_> = handed
+            .iter()
+            .filter_map(|t| match &t.spec {
+                super::AntigravityScheduleSpec::Cron { max_iterations, .. } => {
+                    Some((t.prompt.as_str(), *max_iterations))
+                }
+                _ => None,
+            })
+            .collect();
+        // After ~2.2s on an every-second cron with MaxIterations=3, at least 1 run already elapsed,
+        // so MaxIterations must be strictly less than 3 (or dropped if all 3 elapsed).
+        for (prompt, remaining) in crons {
+            assert_eq!(prompt, "bounded heartbeat");
+            assert!(
+                remaining.is_some_and(|n| n < 3),
+                "MaxIterations must subtract already-elapsed runs instead of restarting from 3: got {remaining:?}"
+            );
         }
     }
 }

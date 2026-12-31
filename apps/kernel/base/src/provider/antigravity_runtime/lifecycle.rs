@@ -84,6 +84,44 @@ pub fn clear_handed_over_timers(provider_run_id: &str) {
         .remove(provider_run_id);
 }
 
+fn schedule_handover_disabled_runs() -> &'static Mutex<BTreeSet<String>> {
+    static REGISTRY: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+/// Disables schedule-only pause handover for `provider_run_id` (used when this kernel cannot arm
+/// durable task wakes for the run, such as a leased worker run or when `room_agent_tools` is off).
+pub fn disable_antigravity_schedule_handover(provider_run_id: &str) {
+    schedule_handover_disabled_runs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(provider_run_id.to_string());
+}
+
+/// Re-enables schedule-only pause handover for `provider_run_id`.
+pub fn enable_antigravity_schedule_handover(provider_run_id: &str) {
+    schedule_handover_disabled_runs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(provider_run_id);
+}
+
+/// Removes any tracked schedule-handover override once `provider_run_id` ends.
+pub fn clear_antigravity_schedule_handover_flag(provider_run_id: &str) {
+    schedule_handover_disabled_runs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(provider_run_id);
+}
+
+/// Whether schedule-only pause handover is disabled for `provider_run_id`.
+pub fn antigravity_schedule_handover_disabled(provider_run_id: &str) -> bool {
+    schedule_handover_disabled_runs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(provider_run_id)
+}
+
 fn antigravity_idle_settle_grace() -> Duration {
     std::env::var("CHARIOX_ANTIGRAVITY_IDLE_SETTLE_GRACE_MS")
         .ok()
@@ -251,6 +289,7 @@ fn initialize_antigravity_runtime_inner(
         continuation_paused_tool_id: None,
         active_real_background_tools: BTreeMap::new(),
         active_schedule_calls: Vec::new(),
+        last_turn_progress_ms: 0,
         yield_requested: false,
         adopted_turn: false,
     };
@@ -386,6 +425,7 @@ pub fn submit_antigravity_prompt(
     state.continuation_paused_tool_id = None;
     state.active_real_background_tools.clear();
     state.active_schedule_calls.clear();
+    state.last_turn_progress_ms = 0;
     state.yield_requested = false;
     Ok(())
 }
@@ -1203,7 +1243,8 @@ pub fn reconcile_antigravity_turn_lifecycle(
                 .steer_channel
                 .as_ref()
                 .is_some_and(AntigravitySteerChannel::yield_requested);
-        if !has_active_real_background_work(state)
+        if !antigravity_schedule_handover_disabled(run.id())
+            && !has_active_real_background_work(state)
             && (!state.active_schedule_calls.is_empty() || yield_requested)
         {
             settle_schedule_paused_antigravity_turn(run, state, batch, yield_requested);
@@ -1241,6 +1282,87 @@ fn buffered_messages_have_schedule_call(buffered: &VecDeque<Value>) -> bool {
     })
 }
 
+fn count_elapsed_cron_runs(
+    expression: &str,
+    timezone: &str,
+    started_at_ms: u64,
+    through_ms: u64,
+    limit: u64,
+) -> u64 {
+    if through_ms <= started_at_ms || limit == 0 {
+        return 0;
+    }
+    let trigger = crate::session::WorkflowScheduleTrigger::cron(expression, timezone);
+    let mut cursor = started_at_ms;
+    let mut fired = 0u64;
+    while fired < limit {
+        let Ok(next) = trigger.next_run_after_ms(cursor) else {
+            break;
+        };
+        if next > through_ms {
+            break;
+        }
+        fired += 1;
+        cursor = next;
+    }
+    fired
+}
+
+fn active_timers_for_handover(
+    active_schedule_calls: &[super::state::AntigravityScheduledTimer],
+    last_turn_progress_ms: u64,
+) -> Vec<AntigravityHandedOverTimer> {
+    let mut timers = Vec::new();
+    for entry in active_schedule_calls {
+        let spec = match &entry.spec {
+            super::state::AntigravityScheduleSpec::OneShot { due_at_ms } => {
+                // Drop one-shot timers whose due time already elapsed before later real model/tool
+                // progress in the same turn (Antigravity already delivered them while held open).
+                if last_turn_progress_ms >= *due_at_ms {
+                    continue;
+                }
+                entry.spec.clone()
+            }
+            super::state::AntigravityScheduleSpec::Cron {
+                expression,
+                timezone,
+                max_iterations,
+                is_daemon,
+            } => {
+                let adjusted_max = match max_iterations {
+                    Some(limit) => {
+                        let elapsed = count_elapsed_cron_runs(
+                            expression,
+                            timezone,
+                            entry.started_at_ms,
+                            last_turn_progress_ms,
+                            *limit,
+                        );
+                        let remaining = limit.saturating_sub(elapsed);
+                        if remaining == 0 {
+                            continue;
+                        }
+                        Some(remaining)
+                    }
+                    None => None,
+                };
+                super::state::AntigravityScheduleSpec::Cron {
+                    expression: expression.clone(),
+                    timezone: timezone.clone(),
+                    max_iterations: adjusted_max,
+                    is_daemon: *is_daemon,
+                }
+            }
+        };
+        timers.push(AntigravityHandedOverTimer {
+            label: schedule_timer_label(&entry.prompt),
+            prompt: entry.prompt.clone(),
+            spec,
+        });
+    }
+    timers
+}
+
 fn settle_schedule_paused_antigravity_turn(
     run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
@@ -1248,15 +1370,8 @@ fn settle_schedule_paused_antigravity_turn(
     yield_requested: bool,
 ) {
     close_continuation_paused_background_tool(state, batch);
-    let timers: Vec<AntigravityHandedOverTimer> = state
-        .active_schedule_calls
-        .iter()
-        .map(|entry| AntigravityHandedOverTimer {
-            label: schedule_timer_label(&entry.prompt),
-            prompt: entry.prompt.clone(),
-            spec: entry.spec.clone(),
-        })
-        .collect();
+    let timers =
+        active_timers_for_handover(&state.active_schedule_calls, state.last_turn_progress_ms);
     let unclaimed = state
         .steer_channel
         .as_ref()
@@ -1479,6 +1594,7 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.continuation_paused_tool_id = None;
     state.active_real_background_tools.clear();
     state.active_schedule_calls.clear();
+    state.last_turn_progress_ms = 0;
     state.yield_requested = false;
 }
 
@@ -1571,7 +1687,8 @@ fn submit_antigravity_steer(
     // enforce the Dekker fence against `continuation-paused` both before and after writing to
     // `pending/` so a concurrent pause either claims the steer or causes `enqueue_steer` to
     // retract it and return `SteeredTurnEnded.steer_not_submitted(true)`.
-    let timer_only_candidate = !has_active_real_background_work(state)
+    let timer_only_candidate = !antigravity_schedule_handover_disabled(run.id())
+        && !has_active_real_background_work(state)
         && (!state.active_schedule_calls.is_empty()
             || buffered_messages_have_schedule_call(&state.buffered_messages)
             || state.yield_requested
@@ -1652,6 +1769,7 @@ fn restart_antigravity_child(
     state.continuation_paused_tool_id = None;
     state.active_real_background_tools.clear();
     state.active_schedule_calls.clear();
+    state.last_turn_progress_ms = 0;
     state.yield_requested = false;
     state.exit_reported = false;
     perform_initialize_handshake(run, state)

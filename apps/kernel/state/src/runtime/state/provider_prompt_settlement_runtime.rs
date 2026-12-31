@@ -702,6 +702,13 @@ impl KernelRuntimeState {
                             &active_prompt,
                             Some(provider_run_id),
                         )?;
+                        owned.arm_handed_over_antigravity_timers(
+                            session_id,
+                            &agent_id,
+                            active_prompt.id(),
+                            provider_run_id,
+                            true,
+                        )?;
                     }
                     let activity = owned.begin_managed_activity_mutation();
                     let follow_up = crate::app::workflow_output_follow_up::prepare_follow_up(

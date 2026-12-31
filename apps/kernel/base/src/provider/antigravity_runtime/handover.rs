@@ -70,6 +70,8 @@ struct AntigravityTurn {
     #[serde(default)]
     active_schedule_calls: Vec<AntigravityScheduledTimer>,
     #[serde(default)]
+    last_turn_progress_ms: u64,
+    #[serde(default)]
     yield_requested: bool,
     turn_emitted_assistant_output: bool,
     #[serde(default)]
@@ -121,6 +123,7 @@ impl AntigravityHandover {
                 last_background_tool_id: None,
                 active_real_background_tools: BTreeMap::new(),
                 active_schedule_calls: Vec::new(),
+                last_turn_progress_ms: 0,
                 yield_requested: false,
                 turn_segments: Default::default(),
                 turn_emitted_assistant_output: false,
@@ -223,6 +226,7 @@ pub fn hand_over_antigravity_runtime(
             last_background_tool_id: state.last_background_tool_id.take(),
             active_real_background_tools: std::mem::take(&mut state.active_real_background_tools),
             active_schedule_calls: std::mem::take(&mut state.active_schedule_calls),
+            last_turn_progress_ms: state.last_turn_progress_ms,
             yield_requested: state.yield_requested,
             turn_emitted_assistant_output: state.turn_emitted_assistant_output,
             turn_segments: state.turn_segments,
@@ -348,6 +352,7 @@ pub unsafe fn adopt(
         continuation_paused_tool_id: None,
         active_real_background_tools: handover.turn.active_real_background_tools,
         active_schedule_calls: handover.turn.active_schedule_calls,
+        last_turn_progress_ms: handover.turn.last_turn_progress_ms,
         yield_requested: handover.turn.yield_requested,
         adopted_turn: true,
     })

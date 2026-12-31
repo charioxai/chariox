@@ -166,6 +166,12 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         Operation::TakeHandedOverScheduleTriggers { room, agent } => {
             super::wakes::take_handed_over_schedule_triggers_tx(tx, &room, &agent)
         }
+        Operation::ForgetHandedOverScheduleTrigger { trigger_id } => {
+            super::wakes::forget_handed_over_schedule_trigger_tx(tx, &trigger_id)
+        }
+        Operation::ForgetHandedOverScheduleTriggersForAgent { room, agent } => {
+            super::wakes::forget_handed_over_schedule_triggers_for_agent_tx(tx, &room, &agent)
+        }
         Operation::CreateLeasedWake {
             task,
             prompt,

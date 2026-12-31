@@ -1964,3 +1964,498 @@ async fn row3051_test11_unclaimed_steer_resume_keeps_one_shot_and_cron_armed_and
         .expect("repeating cron must fire after unclaimed-steer resume");
     assert_eq!(cron_prompt.prompt(), "survive steer cron");
 }
+
+/// Review finding 1 (Row 3051): a leased Antigravity run on a worker kernel must NOT settle and
+/// drop its native schedule timer, because `settle_agent_task_answered_by` skips leased runs and
+/// the worker cannot arm durable wakes on the home kernel.
+#[tokio::test]
+async fn row3051_review_point1_leased_run_does_not_settle_or_lose_schedule_timer() {
+    let worktree = crate::test_support::TestWorktree::new("row3051-review-p1-leased");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let room_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    crate::test_support::admit_room_test_turn(&mut app, &room_id, &agent_id);
+    let run_id = app
+        .providers()
+        .get_run_for_agent(&room_id, &agent_id)
+        .expect("admitted provider run")
+        .id()
+        .to_string();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    // Mark the provider run leased through the real worker projection path.
+    runtime
+        .owned
+        .provider_run_projection
+        .mark_leased_provider_run(&run_id);
+
+    let mut agy = start_mock_antigravity(
+        &run_id,
+        &room_id,
+        "review-p1-leased",
+        r#"        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_sched_leased", "name": "schedule", "status": "in_progress", "args": {"DurationSeconds": 120, "Prompt": "leased timer must not be lost"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_sched_leased", "status": "completed", "rawOutput": {"taskId": "sched-leased-1"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "LEASED_PARKED"}}}})
+        time.sleep(30.0)"#,
+    );
+    drain_until_text(&runtime, &room_id, &run_id, &mut agy, "LEASED_PARKED").await;
+
+    // Pause on the worker -> must NOT settle or discard the leased run's native schedule timer.
+    std::fs::write(agy.hook_root.join("continuation-paused"), b"1").unwrap();
+    let drain =
+        drain_antigravity_events(&agy.run, &mut agy.binding.state, None).expect("drain leased");
+    assert!(
+        !drain.prompt_completed,
+        "leased Antigravity turn must not settle on a schedule pause when the worker cannot arm home timers"
+    );
+    assert!(
+        chariox_kernel_base::provider::antigravity_runtime::take_handed_over_timers(&run_id)
+            .is_empty(),
+        "leased run must not park orphaned handed-over timers in worker memory"
+    );
+}
+
+/// Automated review P2 (Row 3051): when `room_agent_tools = false`, the kernel cannot arm
+/// task-backed durable wakes at turn end, so an Antigravity turn paused on native `schedule`
+/// must NOT settle and destroy its native schedule timer.
+#[tokio::test]
+async fn row3051_review_point1b_room_agent_tools_disabled_does_not_settle_or_lose_schedule_timer() {
+    let worktree = crate::test_support::TestWorktree::new("row3051-review-p1b-no-tools");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = false;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let room_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    crate::test_support::admit_room_test_turn(&mut app, &room_id, &agent_id);
+    let run_id = app
+        .providers()
+        .get_run_for_agent(&room_id, &agent_id)
+        .expect("admitted provider run")
+        .id()
+        .to_string();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    runtime.owned.note_prompt_started(&run_id);
+
+    let mut agy = start_mock_antigravity(
+        &run_id,
+        &room_id,
+        "review-p1b-no-tools",
+        r#"        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_sched_notools", "name": "schedule", "status": "in_progress", "args": {"DurationSeconds": 120, "Prompt": "timer with room_agent_tools disabled"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_sched_notools", "status": "completed", "rawOutput": {"taskId": "sched-notools-1"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "NOTOOLS_PARKED"}}}})
+        time.sleep(30.0)"#,
+    );
+    drain_until_text(&runtime, &room_id, &run_id, &mut agy, "NOTOOLS_PARKED").await;
+
+    std::fs::write(agy.hook_root.join("continuation-paused"), b"1").unwrap();
+    let drain =
+        drain_antigravity_events(&agy.run, &mut agy.binding.state, None).expect("drain no-tools");
+    assert!(
+        !drain.prompt_completed,
+        "Antigravity turn must not settle and destroy its native schedule when room_agent_tools is disabled"
+    );
+    assert!(
+        chariox_kernel_base::provider::antigravity_runtime::take_handed_over_timers(&run_id)
+            .is_empty(),
+        "no orphaned handed-over timers when room_agent_tools is disabled"
+    );
+}
+
+/// Review finding 2 (Row 3051): a workflow step that hands over a native Antigravity schedule
+/// timer (either one-shot OR repeating-only cron) must arm its durable wait BEFORE
+/// `prepare_follow_up` checks for missing output, so the step enters `Waiting` instead of getting
+/// the "Continue the workflow turn." reminder and losing its timer.
+#[tokio::test]
+async fn row3051_review_point2_workflow_step_arms_timer_before_missing_output_follow_up() {
+    for (case_name, schedule_args) in [
+        (
+            "oneshot",
+            r#"{"DurationSeconds": 120, "Prompt": "workflow oneshot wake"}"#,
+        ),
+        (
+            "cron-only",
+            r#"{"CronExpression": "*/5 * * * *", "Prompt": "workflow cron wake"}"#,
+        ),
+    ] {
+        let worktree =
+            crate::test_support::TestWorktree::new(&format!("row3051-review-p2-{case_name}"));
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .unwrap();
+        let room_id = session.id().to_string();
+        let agent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&room_id, "dev-stub")
+                    .with_alias("wf-p2-agent")
+                    .with_model("test-model"),
+            )
+            .unwrap();
+        let agent_id = agent.id().to_string();
+        let run = app
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    &room_id,
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "test-model",
+                )
+                .with_agent_id(&agent_id),
+            )
+            .unwrap();
+        app.update_provider_run_projection(run);
+
+        let workflow = app
+            .sessions_mut()
+            .create_workflow(&room_id, Some(format!("wf-p2-{case_name}")))
+            .unwrap();
+        let node = app
+            .sessions_mut()
+            .add_workflow_node(&room_id, workflow.id(), &agent_id)
+            .unwrap();
+        let _endpoint = app
+            .sessions_mut()
+            .create_workflow_endpoint(&room_id, workflow.id(), node.id(), Some("entry".into()))
+            .unwrap();
+        let (workflow_run, _, _) = app
+            .invoke_workflow_endpoint_and_schedule(
+                &room_id,
+                workflow.id(),
+                "entry",
+                Some("run workflow step".into()),
+            )
+            .unwrap();
+        let workflow_run_id = workflow_run.id().to_string();
+        let active_prompt = app
+            .sessions()
+            .get_session(&room_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .expect("workflow active prompt")
+            .clone();
+        assert_eq!(
+            active_prompt.workflow_run_id(),
+            Some(workflow_run_id.as_str())
+        );
+        let run_id = app
+            .providers()
+            .get_run_for_agent(&room_id, &agent_id)
+            .expect("workflow active provider run")
+            .id()
+            .to_string();
+        app.mark_active_prompt_delivery(
+            &room_id,
+            &agent_id,
+            active_prompt.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(run_id.clone()),
+            None,
+        )
+        .unwrap();
+
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        runtime.owned.note_prompt_started(&run_id);
+
+        let mut agy = start_mock_antigravity(
+            &run_id,
+            &room_id,
+            &format!("review-p2-{case_name}"),
+            &format!(
+                r#"        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_sched_wf", "name": "schedule", "status": "in_progress", "args": {schedule_args}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call_sched_wf", "status": "completed", "rawOutput": {{"taskId": "sched-wf-1"}}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "WF_PARKED"}}}}}}}})
+        time.sleep(30.0)"#
+            ),
+        );
+        drain_until_text(&runtime, &room_id, &run_id, &mut agy, "WF_PARKED").await;
+
+        let _ = run_steer_hook(&agy.hook_root, non_final_stop_payload());
+        let _ = run_steer_hook(&agy.hook_root, non_final_stop_payload());
+        let settle_batch =
+            drain_antigravity_events(&agy.run, &mut agy.binding.state, None).expect("drain settle");
+        assert!(settle_batch.prompt_completed);
+        runtime
+            .apply_owned_structured_output_batch(&room_id, &run_id, Vec::new(), settle_batch)
+            .await
+            .unwrap();
+        // Wait past WORKFLOW_MISSING_OUTPUT_SETTLE_QUIET_FOR (STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 50ms)
+        // so settle_owned_provider_prompt proceeds through the missing-output follow-up check rather than
+        // deferring for quiet.
+        tokio::time::sleep(std::time::Duration::from_millis(
+            crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 75,
+        ))
+        .await;
+
+        // Settle through the REAL `provider_prompt_settlement_runtime.rs` path (which runs
+        // `prepare_follow_up` before `settle_agent_task`).
+        let _summary = runtime
+            .settle_owned_provider_prompt(&room_id, &run_id, true, false, false)
+            .await
+            .unwrap();
+
+        let snap = runtime.owned.session_snapshot(&room_id).unwrap();
+        let remaining_active = runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&snap, &agent_id);
+        assert!(
+            remaining_active.as_ref().is_none_or(|p| !p
+                .id()
+                .starts_with(chariox_kernel_base::app::workflow_output_follow_up::FOLLOW_UP_PREFIX)),
+            "case {case_name}: workflow step must NOT emit a missing-output follow-up reminder before arming its timer: {remaining_active:?}"
+        );
+        let tasks = runtime
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(&room_id), Some(&agent_id))
+            .unwrap();
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.state == ExecutionState::Waiting && t.wait.is_some()),
+            "case {case_name}: workflow task must enter Waiting with a durable wait: {tasks:?}"
+        );
+        let wakes = runtime
+            .owned
+            .durable_state_store
+            .agent_wakes(Some(&room_id), Some(&agent_id))
+            .unwrap();
+        assert!(
+            wakes
+                .iter()
+                .any(|w| w.kind == "timer" && w.state == "scheduled"),
+            "case {case_name}: workflow step must arm a durable timer wake: {wakes:?}"
+        );
+        assert!(
+            snap.agent_triggers().is_empty(),
+            "case {case_name}: workflow step must not leak an orphaned standalone AgentTrigger"
+        );
+    }
+}
+
+/// Review finding 5 (Row 3051): `agent_handed_over_schedule_triggers` must be cleaned up when:
+/// (a) the trigger is deleted, (b) the trigger completes (`max_runs` reached),
+/// (c) the agent is destroyed, and (d) the Room is deleted/purged.
+#[tokio::test]
+async fn row3051_review_point5_handed_over_schedule_trigger_table_cleans_up_on_delete_complete_agent_and_room_purge(
+) {
+    async fn setup_with_handed_over_trigger(
+        name: &str,
+        max_runs: Option<u64>,
+    ) -> (
+        crate::test_support::TestWorktree,
+        KernelRuntimeState,
+        String,
+        String,
+        String,
+        chariox_kernel_base::session::AgentTrigger,
+    ) {
+        let worktree = crate::test_support::TestWorktree::new(name);
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .unwrap();
+        let room_id = session.id().to_string();
+        let agent_id = agent.id().to_string();
+        let owner_user_id = session.owner_user_id().to_string();
+        let run = app
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    &room_id,
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "test-model",
+                )
+                .with_agent_id(&agent_id),
+            )
+            .unwrap();
+        app.update_provider_run_projection(run);
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let (repeat, max_runs) = match max_runs {
+            Some(1) => (chariox_kernel_base::session::AgentTriggerRepeat::Once, None),
+            other => (
+                chariox_kernel_base::session::AgentTriggerRepeat::Every,
+                other,
+            ),
+        };
+        let schedule = chariox_kernel_base::session::AgentSchedule {
+            trigger: chariox_kernel_base::session::WorkflowScheduleTrigger::cron(
+                "0 */5 * * * *",
+                "UTC",
+            ),
+            repeat,
+            overlap_policy: chariox_kernel_base::session::WorkflowScheduleOverlapPolicy::Skip,
+            max_runs,
+        };
+        let trigger = runtime
+            .owned
+            .session_store
+            .write()
+            .create_agent_schedule_trigger(
+                &room_id,
+                &agent_id,
+                &owner_user_id,
+                schedule,
+                chariox_kernel_base::session::AgentTriggerBusyPolicy::Queue,
+                Some("p5 check".into()),
+            )
+            .unwrap();
+        runtime
+            .owned
+            .durable_state_store
+            .record_handed_over_schedule_trigger(&room_id, &agent_id, trigger.id())
+            .unwrap();
+        assert_eq!(
+            runtime
+                .owned
+                .durable_state_store
+                .handed_over_schedule_triggers_for_room(&room_id)
+                .unwrap(),
+            vec![trigger.id().to_string()]
+        );
+        (worktree, runtime, room_id, agent_id, owner_user_id, trigger)
+    }
+
+    // (a) Trigger deletion clears the row.
+    {
+        let (_wt, runtime, room_id, _agent_id, owner_user_id, trigger) =
+            setup_with_handed_over_trigger("row3051-p5-del-trig", None).await;
+        runtime
+            .delete_agent_trigger_by_id(&room_id, trigger.id(), &owner_user_id)
+            .unwrap();
+        assert!(
+            runtime
+                .owned
+                .durable_state_store
+                .handed_over_schedule_triggers_for_room(&room_id)
+                .unwrap()
+                .is_empty(),
+            "deleting a trigger must remove its row from agent_handed_over_schedule_triggers"
+        );
+    }
+
+    // (b1) One-shot trigger completion removes the row.
+    {
+        let (_wt, runtime, room_id, _agent_id, _owner_user_id, trigger) =
+            setup_with_handed_over_trigger("row3051-p5-complete-once", Some(1)).await;
+        runtime
+            .fire_due_agent_triggers(trigger.next_run_at_ms())
+            .await;
+        assert!(
+            runtime
+                .owned
+                .durable_state_store
+                .handed_over_schedule_triggers_for_room(&room_id)
+                .unwrap()
+                .is_empty(),
+            "a one-shot trigger that finished must be removed from agent_handed_over_schedule_triggers"
+        );
+    }
+
+    // (b2) Repeating trigger reaching max_runs (`done() == true`) removes the row.
+    {
+        let (_wt, runtime, room_id, agent_id, _owner_user_id, trigger) =
+            setup_with_handed_over_trigger("row3051-p5-complete-maxruns", Some(2)).await;
+        runtime
+            .fire_due_agent_triggers(trigger.next_run_at_ms())
+            .await;
+        assert_eq!(
+            runtime
+                .owned
+                .durable_state_store
+                .handed_over_schedule_triggers_for_room(&room_id)
+                .unwrap(),
+            vec![trigger.id().to_string()],
+            "repeating trigger with 1 of 2 runs left must stay tracked"
+        );
+        let snap = runtime.owned.session_snapshot(&room_id).unwrap();
+        let after_first = snap
+            .agent_triggers()
+            .iter()
+            .find(|t| t.id() == trigger.id())
+            .expect("trigger still present after run 1 of 2");
+        assert_eq!(after_first.fired(), 1, "run 1 of 2 must have fired");
+        let next_due = after_first.next_run_at_ms();
+        let _ = runtime
+            .owned
+            .prompt_state_owner
+            .complete_active_prompt_only(&snap, &agent_id);
+        runtime.fire_due_agent_triggers(next_due).await;
+        let snap_after_second = runtime.owned.session_snapshot(&room_id).unwrap();
+        let after_second = snap_after_second
+            .agent_triggers()
+            .iter()
+            .find(|t| t.id() == trigger.id())
+            .expect("repeating trigger remains present in done state");
+        assert_eq!(after_second.fired(), 2, "run 2 of 2 must have fired");
+        assert!(
+            after_second.done(),
+            "trigger must be marked done at max_runs"
+        );
+        assert!(
+            runtime
+                .owned
+                .durable_state_store
+                .handed_over_schedule_triggers_for_room(&room_id)
+                .unwrap()
+                .is_empty(),
+            "a repeating trigger that reached max_runs must be removed from agent_handed_over_schedule_triggers"
+        );
+    }
+
+    // (c) Destroying the agent clears its rows.
+    {
+        let (_wt, runtime, room_id, agent_id, owner_user_id, _trigger) =
+            setup_with_handed_over_trigger("row3051-p5-del-agent", None).await;
+        runtime
+            .owned
+            .destroy_agent(&agent_id, &owner_user_id)
+            .unwrap();
+        assert!(
+            runtime
+                .owned
+                .durable_state_store
+                .handed_over_schedule_triggers_for_room(&room_id)
+                .unwrap()
+                .is_empty(),
+            "destroying an agent must remove its rows from agent_handed_over_schedule_triggers"
+        );
+    }
+
+    // (d) Purging a deleted Room clears its rows.
+    {
+        let (_wt, runtime, room_id, agent_id, owner_user_id, _trigger) =
+            setup_with_handed_over_trigger("row3051-p5-purge-room", None).await;
+        runtime
+            .owned
+            .durable_state_store
+            .purge_deleted_session_rows(&owner_user_id, &room_id, &[agent_id])
+            .unwrap();
+        assert!(
+            runtime
+                .owned
+                .durable_state_store
+                .handed_over_schedule_triggers_for_room(&room_id)
+                .unwrap()
+                .is_empty(),
+            "purging a deleted Room must remove its rows from agent_handed_over_schedule_triggers"
+        );
+    }
+}

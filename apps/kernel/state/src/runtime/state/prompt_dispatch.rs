@@ -1409,11 +1409,29 @@ impl KernelRuntimeState {
                 Some(&exact_prompt_id),
             ) {
                 Ok(Some(cancellation)) => {
-                    let _ = owned.cancel_handed_over_schedule_triggers(session_id, target_agent_id);
+                    if let Err(error) =
+                        owned.cancel_handed_over_schedule_triggers(session_id, target_agent_id)
+                    {
+                        tracing::warn!(
+                            %error,
+                            session_id,
+                            agent_id = target_agent_id,
+                            "row 3051: could not cancel handed-over schedule triggers on Stop"
+                        );
+                    }
                     return Ok(cancellation);
                 }
                 Err(DaemonError::NoActiveProviderRun { .. }) => {
-                    let _ = owned.cancel_handed_over_schedule_triggers(session_id, target_agent_id);
+                    if let Err(error) =
+                        owned.cancel_handed_over_schedule_triggers(session_id, target_agent_id)
+                    {
+                        tracing::warn!(
+                            %error,
+                            session_id,
+                            agent_id = target_agent_id,
+                            "row 3051: could not cancel handed-over schedule triggers on Stop"
+                        );
+                    }
                     return self
                         .cancel_local_prompt_without_provider(
                             session_id,

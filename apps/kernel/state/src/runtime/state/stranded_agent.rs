@@ -216,6 +216,7 @@ impl KernelRuntimeOwnedState {
             .get_session(room)
             .map(|session| session.owner_user_id().to_string())
             .unwrap_or_else(|_| task.owner_user_id.clone());
+        let is_workflow_task = store.agent_task_workflow(&task.task_id)?.is_some();
         for timer in handed_over {
             match timer.spec {
                 crate::provider::antigravity_runtime::AntigravityScheduleSpec::OneShot {
@@ -243,6 +244,51 @@ impl KernelRuntimeOwnedState {
                             prompt_id=%prompt,
                             label=%timer.label,
                             "row 3051: handed-over Antigravity one-shot schedule timer could not be armed"
+                        ),
+                    }
+                }
+                crate::provider::antigravity_runtime::AntigravityScheduleSpec::Cron {
+                    expression,
+                    timezone,
+                    max_iterations,
+                    is_daemon,
+                } if is_workflow_task => {
+                    // A workflow step is supervised by its task wait (`task.wait`), not by a
+                    // standalone `AgentTrigger`. Arm the next cron occurrence as a durable task
+                    // wake so the workflow step enters `Waiting` cleanly without emitting a
+                    // missing-output follow-up or leaking an agent-level trigger outside the step.
+                    let due_ms = crate::session::WorkflowScheduleTrigger::cron(
+                        expression.clone(),
+                        timezone.clone(),
+                    )
+                    .next_run_after_ms(now)
+                    .unwrap_or_else(|_| now.saturating_add(60_000))
+                    .max(now.saturating_add(1_000));
+                    max_due_ms = max_due_ms.max(due_ms);
+                    if first_label.is_none() {
+                        first_label = Some(timer.label.clone());
+                    }
+                    let mut wake = kernel_wake(&task, "timer", timer.label.clone(), now);
+                    wake.state = "scheduled".into();
+                    wake.next_due_ms = Some(due_ms);
+                    wake.detail = serde_json::json!({
+                        "kernel_origin": "provider_schedule",
+                        "prompt": timer.prompt,
+                        "cron_expression": expression,
+                        "cron_timezone": timezone,
+                        "max_iterations": max_iterations,
+                        "is_daemon": is_daemon,
+                    });
+                    let registration_id = wake.registration_id.clone();
+                    match self.arm_wake_source(&task, &wake) {
+                        Ok(()) => armed_regs.push(registration_id),
+                        Err(error) => tracing::warn!(
+                            %error,
+                            room_id=%room,
+                            agent_id=%agent,
+                            prompt_id=%prompt,
+                            label=%timer.label,
+                            "row 3051: handed-over Antigravity workflow cron timer could not be armed"
                         ),
                     }
                 }
@@ -327,6 +373,7 @@ impl KernelRuntimeOwnedState {
                 "yield_if_not_yielded": yield_if_not_yielded,
             }),
         );
+        let armed_any = !armed_regs.is_empty() || !armed_triggers.is_empty();
         if yield_if_not_yielded && task.wait.is_none() && !armed_regs.is_empty() {
             let reason = first_label.unwrap_or_else(|| "scheduled timer".to_string());
             let _ = store.agent_lifecycle(Operation::Yield {
@@ -339,7 +386,7 @@ impl KernelRuntimeOwnedState {
                 now,
             })?;
         }
-        Ok(true)
+        Ok(armed_any)
     }
 
     fn try_arm_wakes_at_turn_end(
@@ -359,16 +406,10 @@ impl KernelRuntimeOwnedState {
             crate::provider::antigravity_runtime::clear_handed_over_timers(run);
             return Ok(());
         }
-        // Row 3051: when an Antigravity turn parked only on provider-native `schedule` timer(s),
-        // hand one-shot timers to Chariox's durable wake scheduler and repeating cron schedules to
-        // the agent's own schedule triggers (`AgentSchedule`), silently (log only; no notice or
-        // card for the person).
-        if self.arm_handed_over_antigravity_timers(room, agent, prompt, run, true)? {
-            return Ok(());
-        }
-        // A yield is the agent's own choice of what to wait for: the kernel adds nothing to it.
-        // It says which wakes carry the stated wait, so the agent is never left guessing.
+        // A yield is the agent's own choice of what to wait for: the kernel adds nothing to it,
+        // except arming any provider-native schedules handed over beside that yield.
         if let Some(wait) = task.wait.as_ref() {
+            let _ = self.arm_handed_over_antigravity_timers(room, agent, prompt, run, false)?;
             if let Some(phrase) = phrase.as_deref() {
                 self.record_internal_notice_for_agent(
                     room,
@@ -434,46 +475,56 @@ impl KernelRuntimeOwnedState {
             ));
         }
 
-        if let Some(phrase) = phrase.as_deref() {
-            // Check against the pre-adoption `task` and `wakes` snapshots so an auto-adopted
-            // leftover process from this turn does not suppress a stated-wait backstop.
-            if !self.has_armed_wake_for_stated_wait(room, agent, &task, &wakes)? {
-                // The rescue is once: a turn whose prompt is the delivery of a fired
-                // backstop does not arm another one — a lane that only restates its wait
-                // would burn a turn every interval while nothing is pending (20A7 11-27,
-                // row 554: ~30 lanes looping on exactly that). The binding is the firing's
-                // own delivery of THIS prompt; a backstop steered into a turn that started
-                // on its own did not start it, so that turn keeps its rescue.
-                let rescued = match store.agent_event_for_prompt(room, agent, &task.prompt_id)? {
-                    Some(event) if event.target_prompt_id.is_none() => {
-                        matches!(event.kind.as_str(), "timer_fired" | "source_completed")
-                            && [&event.payload, &event.payload["public_answer"]]
-                                .into_iter()
-                                .any(|payload| {
-                                    payload["kind"] == "timer"
-                                        && payload["kernel_origin"] == "stated_wait_backstop"
-                                })
-                    }
-                    _ => false,
-                };
-                if rescued {
-                    told.push(format!(
+        // Row 3051: hand over provider-native Antigravity `schedule` timers after adopting any
+        // detached programs left running, so neither adopted programs nor kernel safety backstops
+        // (when every handed-over timer fails to arm) are skipped.
+        let handed_over_timers =
+            self.arm_handed_over_antigravity_timers(room, agent, prompt, run, true)?;
+
+        if !handed_over_timers {
+            if let Some(phrase) = phrase.as_deref() {
+                // Check against the pre-adoption `task` and `wakes` snapshots so an auto-adopted
+                // leftover process from this turn does not suppress a stated-wait backstop.
+                if !self.has_armed_wake_for_stated_wait(room, agent, &task, &wakes)? {
+                    // The rescue is once: a turn whose prompt is the delivery of a fired
+                    // backstop does not arm another one — a lane that only restates its wait
+                    // would burn a turn every interval while nothing is pending (20A7 11-27,
+                    // row 554: ~30 lanes looping on exactly that). The binding is the firing's
+                    // own delivery of THIS prompt; a backstop steered into a turn that started
+                    // on its own did not start it, so that turn keeps its rescue.
+                    let rescued =
+                        match store.agent_event_for_prompt(room, agent, &task.prompt_id)? {
+                            Some(event) if event.target_prompt_id.is_none() => {
+                                matches!(event.kind.as_str(), "timer_fired" | "source_completed")
+                                    && [&event.payload, &event.payload["public_answer"]]
+                                        .into_iter()
+                                        .any(|payload| {
+                                            payload["kind"] == "timer"
+                                                && payload["kernel_origin"]
+                                                    == "stated_wait_backstop"
+                                        })
+                            }
+                            _ => false,
+                        };
+                    if rescued {
+                        told.push(format!(
                         "your turn ended saying \"{phrase}\"; this turn was the backstop the kernel armed for it, so the kernel will not arm another; register a wake yourself, or start a turn when it changes"
                     ));
-                } else {
-                    let due = now + DEFAULT_WAIT_TIMEOUT_MS;
-                    let mut wake =
-                        kernel_wake(&task, "timer", format!("{BACKSTOP_LABEL}: {phrase}"), now);
-                    wake.detail = serde_json::json!({"kernel_origin": "stated_wait_backstop"});
-                    wake.state = "scheduled".into();
-                    wake.next_due_ms = Some(due);
-                    match self.arm_wake_source(&task, &wake) {
+                    } else {
+                        let due = now + DEFAULT_WAIT_TIMEOUT_MS;
+                        let mut wake =
+                            kernel_wake(&task, "timer", format!("{BACKSTOP_LABEL}: {phrase}"), now);
+                        wake.detail = serde_json::json!({"kernel_origin": "stated_wait_backstop"});
+                        wake.state = "scheduled".into();
+                        wake.next_due_ms = Some(due);
+                        match self.arm_wake_source(&task, &wake) {
                         Ok(()) => told.push(format!(
                             "your turn ended saying \"{phrase}\" with nothing armed; the kernel armed a backstop timer for {} (in {} minutes) and will wake you then if nothing else does",
                             clock_utc(due),
                             DEFAULT_WAIT_TIMEOUT_MS / 60_000
                         )),
                         Err(error) => tracing::warn!(%error, "row 554: a backstop timer could not be armed"),
+                    }
                     }
                 }
             }

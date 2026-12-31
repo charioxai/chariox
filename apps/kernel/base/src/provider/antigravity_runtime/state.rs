@@ -209,6 +209,10 @@ pub struct AntigravityRuntimeState {
     pub active_real_background_tools: BTreeMap<String, Option<String>>,
     /// Active provider-native `schedule` calls opened during this turn (in call order).
     pub active_schedule_calls: Vec<AntigravityScheduledTimer>,
+    /// Timestamp (Unix ms) of the latest real turn progress (`turn_progress`) observed during this
+    /// turn so schedule handover can drop one-shots and subtract cron runs that already fired while
+    /// the turn stayed open.
+    pub last_turn_progress_ms: u64,
     /// True once `chariox.events.yield` succeeded in this turn.
     pub yield_requested: bool,
     pub adopted_turn: bool,

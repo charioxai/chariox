@@ -1401,6 +1401,19 @@ impl KernelRuntimeOwnedState {
     }
 
     pub fn note_prompt_started(&self, provider_run_id: &str) {
+        if !self.config_projection.snapshot().room_agent_tools
+            || self
+                .provider_run_projection
+                .is_leased_provider_run(provider_run_id)
+        {
+            crate::provider::antigravity_runtime::disable_antigravity_schedule_handover(
+                provider_run_id,
+            );
+        } else {
+            crate::provider::antigravity_runtime::enable_antigravity_schedule_handover(
+                provider_run_id,
+            );
+        }
         let active_turn = self
             .provider_store
             .get_run(provider_run_id)

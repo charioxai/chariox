@@ -65,6 +65,7 @@ pub fn apply_antigravity_message(
             state.last_background_tool_id = None;
             state.active_real_background_tools.clear();
             state.active_schedule_calls.clear();
+            state.last_turn_progress_ms = 0;
             state.yield_requested = false;
             apply_prompt_response(run, state, &message, was_cancelling, batch);
         }
@@ -115,6 +116,7 @@ fn apply_session_update(
     let turn_progress = is_turn_progress_session_update(state, kind, update);
     if turn_progress {
         batch.provider_activity = true;
+        state.last_turn_progress_ms = unix_epoch_ms();
     }
 
     let turn_key = state
@@ -306,6 +308,7 @@ fn apply_prompt_response(
                                 state.continuation_paused_tool_id = None;
                                 state.active_real_background_tools.clear();
                                 state.active_schedule_calls.clear();
+                                state.last_turn_progress_ms = 0;
                                 state.yield_requested = false;
                                 state.turn_emitted_assistant_output = false;
                                 state.turn_segments.reset();
@@ -1126,7 +1129,9 @@ pub fn sync_pause_policy(state: &AntigravityRuntimeState) {
         return;
     };
     let has_real_background = has_active_real_background_work(state);
-    let bounce_mode = if has_real_background {
+    let handover_disabled =
+        super::lifecycle::antigravity_schedule_handover_disabled(channel.provider_run_id());
+    let bounce_mode = if has_real_background || handover_disabled {
         None
     } else if !state.active_schedule_calls.is_empty() {
         Some("schedule")
@@ -1378,40 +1383,77 @@ fn tool_is_background_candidate(name: &str, input: &Value, marked_background: bo
     true
 }
 
+fn is_terminal_task_status_value(status: &str) -> bool {
+    let lower = status.trim().to_ascii_lowercase();
+    is_terminal_tool_status(&lower)
+        || matches!(
+            lower.as_str(),
+            "exited" | "stopped" | "killed" | "not_found" | "canceled" | "cancelled"
+        )
+}
+
+fn task_status_json_is_terminal(obj: &serde_json::Map<String, Value>) -> bool {
+    if let Some(status) = obj.get("status").and_then(Value::as_str) {
+        return is_terminal_task_status_value(status);
+    }
+    if let Some(running) = obj.get("running").and_then(Value::as_bool) {
+        return !running;
+    }
+    if obj.get("exitCode").is_some_and(|v| !v.is_null())
+        || obj.get("exit_code").is_some_and(|v| !v.is_null())
+    {
+        return true;
+    }
+    false
+}
+
+/// Reads only the structured status field or top-level `Status:` header line (before `Log output:`)
+/// of a `manage_task status` response so log lines inside a running build never mark it terminal.
+/// When in doubt, treats the background task as still running.
 fn task_status_output_is_terminal(output: &Value) -> bool {
     if let Some(obj) = output.as_object() {
-        if let Some(status) = obj.get("status").and_then(Value::as_str) {
-            if is_terminal_tool_status(status)
-                || matches!(
-                    status.trim().to_ascii_lowercase().as_str(),
-                    "exited" | "stopped" | "killed" | "not_found"
-                )
-            {
-                return true;
-            }
+        return task_status_json_is_terminal(obj);
+    }
+    let Some(raw_text) = output
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| extract_content_text(Some(output)))
+    else {
+        return false;
+    };
+    let trimmed = raw_text.trim();
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+        return task_status_json_is_terminal(&obj);
+    }
+    let mut saw_log_section = false;
+    for line in trimmed.lines() {
+        let line = line.trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("log output:")
+            || lower.starts_with("output:")
+            || lower.starts_with("logs:")
+        {
+            saw_log_section = true;
+            break;
         }
-        if obj.get("running").and_then(Value::as_bool) == Some(false)
-            || obj.get("exitCode").is_some()
-            || obj.get("exit_code").is_some()
+        if let Some(rest) = line
+            .strip_prefix("Status:")
+            .or_else(|| line.strip_prefix("status:"))
+            .or_else(|| line.strip_prefix("STATUS:"))
+        {
+            return is_terminal_task_status_value(rest);
+        }
+    }
+    if !saw_log_section {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("no such task")
+            || lower.contains("task not found")
+            || lower.contains("unknown task")
         {
             return true;
         }
     }
-    let text = output
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| extract_content_text(Some(output)))
-        .or_else(|| serde_json::to_string(output).ok())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    text.contains("exited with")
-        || text.contains("status: completed")
-        || text.contains("status: exited")
-        || text.contains("status: failed")
-        || text.contains("status: cancelled")
-        || text.contains("status: canceled")
-        || text.contains("not running")
-        || text.contains("no such task")
+    false
 }
 
 fn task_list_output_is_empty(output: &Value) -> bool {

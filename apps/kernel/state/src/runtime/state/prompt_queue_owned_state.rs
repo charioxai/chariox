@@ -1682,6 +1682,22 @@ impl KernelRuntimeOwnedState {
         })();
         if settled.is_err() {
             sessions.restore_session(before);
+        } else if let Some(trigger_id) = trigger_id {
+            let finished = sessions
+                .get_session(session_id)
+                .ok()
+                .is_some_and(|session| {
+                    session
+                        .agent_triggers()
+                        .iter()
+                        .find(|trigger| trigger.id() == trigger_id)
+                        .is_none_or(|trigger| trigger.is_one_shot() || trigger.done())
+                });
+            if finished {
+                let _ = self
+                    .durable_state_store
+                    .forget_handed_over_schedule_trigger(trigger_id);
+            }
         }
         settled
     }

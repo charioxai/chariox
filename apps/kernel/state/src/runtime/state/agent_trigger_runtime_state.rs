@@ -436,6 +436,10 @@ impl KernelRuntimeState {
             .session_store
             .write()
             .delete_agent_trigger(session_id, trigger_id)?;
+        let _ = self
+            .owned
+            .durable_state_store
+            .forget_handed_over_schedule_trigger(trigger_id);
         let session = self
             .owned
             .persist_agent_trigger_session(session_id, "agent_trigger_deleted")?;
@@ -556,6 +560,13 @@ impl KernelRuntimeState {
         result: Result<AgentTriggerFiring, DaemonError>,
         now_ms: u64,
     ) {
+        let agent_gone = matches!(result, Ok(AgentTriggerFiring::AgentGone));
+        let trigger_settled = matches!(
+            result,
+            Ok(AgentTriggerFiring::Fired { .. }
+                | AgentTriggerFiring::Coalesced
+                | AgentTriggerFiring::AgentGone)
+        );
         let update = match result {
             Ok(AgentTriggerFiring::Fired {
                 outcome,
@@ -609,6 +620,19 @@ impl KernelRuntimeState {
                 )
             }
         };
+        let trigger_finished = agent_gone
+            || (trigger_settled
+                && match &update {
+                    Ok(Some(trigger)) => trigger.is_one_shot() || trigger.done(),
+                    Ok(None) => true,
+                    Err(_) => false,
+                });
+        if trigger_finished {
+            let _ = self
+                .owned
+                .durable_state_store
+                .forget_handed_over_schedule_trigger(&dispatch.trigger_id);
+        }
         if let Err(error) = update.and_then(|_| {
             self.owned
                 .persist_agent_trigger_session(&dispatch.session_id, "agent_trigger_fired")
