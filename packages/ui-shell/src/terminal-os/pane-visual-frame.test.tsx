@@ -37,14 +37,15 @@ const flushMicrotasks = async () => {
   for (let i = 0; i < 6; i++) await Promise.resolve()
 }
 
-test("row 2761: already-loaded HtmlVisualFrame and terminal RoomFileTooLarge do not refetch on visibilitychange or screen wake", async t => {
+test("row 2761: loaded HtmlVisualFrame re-reads once on return and updates only when html changed, while terminal RoomFileTooLarge never refetches", async t => {
   const { doc, root, setVisibility } = setupDom(t)
   let okReads = 0
   let largeReads = 0
+  let html = "<h1>Version 1</h1>"
   const readVisual = async (path: string) => {
     if (path === "ok.html") {
       okReads += 1
-      return { path, html: "<h1>Loaded</h1>" }
+      return { path, html }
     }
     largeReads += 1
     throw new RoomFileTooLarge()
@@ -59,17 +60,39 @@ test("row 2761: already-loaded HtmlVisualFrame and terminal RoomFileTooLarge do 
   await act(async () => { await flushMicrotasks() })
   assert.equal(okReads, 1, "loaded visual reads once initially")
   assert.equal(largeReads, 1, "too-large visual reads once initially")
-  assert.equal(doc.querySelector("iframe") !== null, true, "loaded visual renders iframe")
+  const initialIframe = doc.querySelector("iframe")
+  assert.ok(initialIframe, "loaded visual renders iframe")
+  const askPostedHtml = (iframe: HTMLIFrameElement): string => {
+    let delivered = ""
+    const target = { postMessage: (msg: { chariox?: string; html?: string }) => { if (msg?.chariox === "visual-page") delivered = msg.html ?? "" } }
+    Object.defineProperty(iframe, "contentWindow", { configurable: true, value: target })
+    window.dispatchEvent(new window.MessageEvent("message", { source: target as unknown as Window, data: { chariox: "visual-ready" } }))
+    return delivered
+  }
+  assert.match(askPostedHtml(initialIframe), /Version 1/)
 
+  // Returning while html is unchanged performs one check and keeps the exact same iframe (no state change).
   await act(async () => {
     setVisibility("hidden")
     setVisibility("visible")
+    await flushMicrotasks()
+  })
+  assert.equal(okReads, 2, "returning to visible performs one refresh check for a loaded page")
+  assert.equal(largeReads, 1, "terminal RoomFileTooLarge must not refetch when tab returns")
+  assert.equal(doc.querySelector("iframe"), initialIframe, "unchanged html must not replace iframe state")
+
+  // Agent rewrites the HTML page while the screen is blanked -> returning shows the new state.
+  html = "<h1>Version 2</h1>"
+  await act(async () => {
     setPageScreenBlanked(true)
     setPageScreenBlanked(false)
     await flushMicrotasks()
   })
-  assert.equal(okReads, 1, "loaded visual must not refetch when tab returns or screen wakes")
-  assert.equal(largeReads, 1, "terminal RoomFileTooLarge must not refetch when tab returns or screen wakes")
+  assert.equal(okReads, 3, "waking from blanked screen performs one refresh check for a loaded page")
+  assert.equal(largeReads, 1, "terminal RoomFileTooLarge must not refetch on screen wake")
+  const updatedIframe = doc.querySelector("iframe")
+  assert.ok(updatedIframe && updatedIframe !== initialIframe, "rewritten HTML remounts iframe with new content")
+  assert.match(askPostedHtml(updatedIframe), /Version 2/, "rewritten HTML must be delivered on return")
 })
 
 test("row 2761: unavailable HtmlVisualFrame pauses 15s polling while document is hidden and recovers once on visibility return", async t => {
@@ -109,14 +132,18 @@ test("row 2761: unavailable HtmlVisualFrame pauses 15s polling while document is
   assert.equal(reads, readsAtUnavailable + 1, "returning to visible must trigger one immediate recovery read")
   assert.equal(doc.querySelector("iframe") !== null, true, "recovered visual renders iframe")
 
-  // Further timer ticks and visibility flips after recovery must not read again
+  // Further timer ticks after recovery must not poll, while returning to visible re-reads once.
   await act(async () => {
     t.mock.timers.tick(visualPollMs * 3)
+    await flushMicrotasks()
+  })
+  assert.equal(reads, readsAtUnavailable + 1, "loaded visual must stop background timer polling")
+  await act(async () => {
     setVisibility("hidden")
     setVisibility("visible")
     await flushMicrotasks()
   })
-  assert.equal(reads, readsAtUnavailable + 1, "settled visual must stop all polling and visibility refetches")
+  assert.equal(reads, readsAtUnavailable + 2, "returning to visible re-reads loaded visual once")
 })
 
 test("row 2761: unavailable HtmlVisualFrame pauses retries while phone screen is blanked and recovers immediately on wake", async t => {

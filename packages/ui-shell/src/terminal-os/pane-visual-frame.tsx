@@ -60,32 +60,35 @@ export const HtmlVisualFrame = memo(function HtmlVisualFrame({ path, caption, wi
   const box = useRef<HTMLSpanElement>(null), frame = useRef<HTMLIFrameElement>(null)
   useEffect(() => {
     if (!readVisual) { setPage({ failed: "unavailable" }); return }
-    let live = true, settled = false, inFlight = false, nextTries = 0
+    let live = true, loaded = false, tooLarge = false, inFlight = false, nextTries = 0
     let retry: ReturnType<typeof setTimeout> | undefined
     const isPaused = () => (typeof document !== "undefined" && document.visibilityState === "hidden") || pageScreenIsBlanked()
+    let paused = isPaused()
     const clearRetry = () => { if (retry !== undefined) { clearTimeout(retry); retry = undefined } }
     setPage({})
     const attempt = (tries: number) => {
-      if (!live || settled || inFlight || isPaused()) return
+      if (!live || tooLarge || inFlight || isPaused()) return
       clearRetry()
       inFlight = true
       nextTries = tries
       void readVisual(path).then(({ html }) => {
         inFlight = false
         if (!live) return
-        settled = true
+        loaded = true
         clearRetry()
-        setPage({ html })
+        setPage(previous => previous.html === html ? previous : { html })
       }, error => {
         inFlight = false
         if (!live) return
         if (error instanceof RoomFileTooLarge) {
-          settled = true
+          tooLarge = true
           clearRetry()
           reportUiError("visual", error)
           setPage({ failed: "too large" })
           return
         }
+        // A refresh read on return for an already-loaded page leaves the shown page intact on transient failure.
+        if (loaded) return
         nextTries = tries + 1
         // A page the agent is still writing is read again before it counts as unavailable; after that the card says so, and the
         // page is still read on a slow poll while the pane is visible and unblanked, and once when the person comes back.
@@ -99,9 +102,14 @@ export const HtmlVisualFrame = memo(function HtmlVisualFrame({ path, caption, wi
       })
     }
     const syncActivity = () => {
-      if (!live || settled) return
-      if (isPaused()) { clearRetry(); return }
-      if (!inFlight) attempt(nextTries)
+      if (!live || tooLarge) return
+      const nowPaused = isPaused()
+      if (nowPaused) { paused = true; clearRetry(); return }
+      const returned = paused
+      paused = false
+      // A loaded page stops background polling, but reads once on return so a rewritten or half-written file updates.
+      if (loaded && !returned) return
+      if (!inFlight) attempt(loaded ? imageReadRetryMs.length + 1 : nextTries)
     }
     if (!isPaused()) attempt(0)
     document.addEventListener("visibilitychange", syncActivity)
