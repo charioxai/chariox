@@ -1481,8 +1481,19 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     reconnectKernel(kernelId) {
       const item = kernels.get().byId[kernelId]
       if (!item || closed) return
-      const status = connections.get(kernelId)?.link.status().state
-      if (status === "ready") return
+      const connection = connections.get(kernelId)
+      if (connection?.link.status().state === "ready") {
+        if (connection.watchProblem && (connection.cancelWatchRetry || (!connection.watching && !connection.watchPending))) {
+          connection.cancelWatchRetry?.()
+          connection.cancelWatchRetry = null
+          connection.watchPending = false
+          watchRooms(kernelId, connection)
+        }
+        if (roomsOf(rooms.get(), kernelId).phase.state === "failed" || connection.inventory.state().phase === "error") {
+          void connection.inventory.read()
+        }
+        return
+      }
       closeConnection(kernelId)
       openKernelLink.retire(kernelId)
       retries.get(kernelId)?.cancel(); retries.delete(kernelId)

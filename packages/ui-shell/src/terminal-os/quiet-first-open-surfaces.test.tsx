@@ -8,8 +8,11 @@ import { createRoot } from "react-dom/client"
 import {
   createDataStore,
   desktopAppsResource,
+  roomsOf,
+  startNavigator,
   type ClientStorage,
   type KernelId,
+  type KernelLink,
   type KernelsState,
   type Navigator,
   type OutlineKernel,
@@ -419,5 +422,103 @@ test("ExtensionsWindow defers placeholder visibility while Room apps are not yet
       },
     } as unknown as RoomsState)
   })
-  assert.equal(host.querySelector("[data-extensions-window][data-deferred-loading='true']"), null, "clears deferred marker once noRoomConfirmed")
+  assert.equal(host.querySelector("[data-extensions-window][data-deferred-loading='true']") === null, true, "clears deferred marker once noRoomConfirmed")
+})
+
+test("AssistantsWindow Try again retries a failed Room-list read on a real startNavigator whose link is already ready", async t => {
+  const k1 = listedConnectedKernel(kid("k-live"), "Live Machine")
+  type FakeLinkStatus = { readonly state: "connecting" } | { readonly state: "ready"; readonly protocol: number }
+  const statusListeners = new Set<(next: FakeLinkStatus) => void>()
+  let status: FakeLinkStatus = { state: "connecting" }
+  let snapshotReads = 0
+  let failSnapshot = true
+  const link: KernelLink = {
+    status: () => status,
+    onStatus: (fn: (next: FakeLinkStatus) => void) => { statusListeners.add(fn); return () => { statusListeners.delete(fn) } },
+    onEvent: () => () => {},
+    send: async (request: Record<string, unknown>) => {
+      if ("GetRoomListSnapshot" in request) {
+        snapshotReads += 1
+        if (failSnapshot) throw new Error("temporary room list failure")
+        return {
+          RoomListSnapshot: {
+            snapshot: {
+              schema_version: 14,
+              inventory_version: "v2",
+              structural_version: "s1",
+              activity_revision: "a1",
+              sessions_total: 0,
+              projects: [],
+              sessions: [],
+              assistants: [],
+            },
+          },
+        }
+      }
+      return {}
+    },
+    watchRoomList: async () => {},
+    close: async () => {},
+  } as unknown as KernelLink
+
+  const navigator = startNavigator({
+    directory: {
+      list: async () => [{ kernelId: k1.id, displayName: k1.name, machineName: k1.name, issuer: "local" as const, presence: "online" as const }],
+      onChanged: () => () => {},
+    },
+    openKernelLink: () => link,
+    // Keep backoff timers parked so recovery can ONLY happen via clicking Try again.
+    schedule: () => () => {},
+    retryDelaysMs: [60_000],
+    jitter: d => d,
+  })
+  t.after(() => navigator.close())
+
+  // Let directory settle, then bring link ready so initial GetRoomListSnapshot fails while link stays ready.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  await act(async () => {
+    status = { state: "ready", protocol: 1063 }
+    for (const fn of statusListeners) fn(status)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+  assert.equal(snapshotReads, 1)
+  assert.equal(roomsOf(navigator.rooms.get(), k1.id).phase.state, "failed")
+
+  const tab: WindowTab = { id: "win-asst-live", kind: "feature", feature: "assistants", title: "Assistants" } as unknown as WindowTab
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(() => { act(() => { root.unmount() }); host.remove() })
+
+  await act(async () => {
+    root.render(
+      <AssistantsWindow
+        tab={tab}
+        navigator={navigator}
+        kernels={[k1]}
+        assistants={[]}
+        selectedKey={null}
+        focused={true}
+        onSelect={() => {}}
+        onCreate={() => {}}
+        onSetDefault={() => {}}
+        sessionFor={() => null}
+      />,
+    )
+  })
+
+  const retryBtn = host.querySelector<HTMLButtonElement>("[data-action='assistants-retry']")
+  assert.ok(retryBtn !== null && retryBtn.textContent?.trim() === "Try again", "shows Try again when real Navigator rooms read failed on a ready link")
+  assert.doesNotMatch(host.textContent ?? "", /No assistants yet/)
+
+  // Now allow the next GetRoomListSnapshot to succeed and press Try again (with backoff timers parked).
+  failSnapshot = false
+  await act(async () => {
+    retryBtn.click()
+    await new Promise(resolve => setTimeout(resolve, 25))
+  })
+  assert.equal(snapshotReads, 2, "clicking Try again on a ready link immediately sends a new GetRoomListSnapshot")
+  assert.equal(roomsOf(navigator.rooms.get(), k1.id).phase.state, "ready", "real Navigator settles rooms phase to ready after Try again")
+  assert.equal(host.querySelector("[data-assistants-error]") === null, true, "clears Assistants error once real Navigator recovers")
+  assert.match(host.textContent ?? "", /No assistants yet\./, "settled empty state appears only after real recovery")
 })

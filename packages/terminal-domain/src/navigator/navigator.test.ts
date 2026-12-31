@@ -2203,3 +2203,68 @@ test("row 2568: remembered launch seeds missing providers on cold start but neve
 
   await navigator.close()
 })
+
+test("reconnectKernel retries a failed Room-list read and failed watchRoomList immediately on an already-ready link, and is a no-op when healthy", async () => {
+  const { navigator, latest } = setup([entry("k1")])
+  await settle()
+  const link = latest("k1")!
+  let snapshotCalls = 0
+  let failSnapshot = true
+  link.answer = request => {
+    if (!("GetRoomListSnapshot" in request)) return {}
+    snapshotCalls += 1
+    if (failSnapshot) throw new Error("room list temporarily unavailable")
+    return reply(snapshot([{ id: "room-recovered", alias: "Recovered" }]))
+  }
+
+  // Link becomes ready, first GetRoomListSnapshot fails -> rooms phase is "failed" while link stays "ready".
+  ready(link)
+  await settle()
+  assert.equal(snapshotCalls, 1)
+  assert.equal(roomsOf(navigator.rooms.get(), kernelId("k1")).phase.state, "failed")
+
+  // Reconnect on the ready link must retry GetRoomListSnapshot immediately without waiting for backoff timers.
+  failSnapshot = false
+  navigator.reconnectKernel(kernelId("k1"))
+  await settle()
+  assert.equal(snapshotCalls, 2, "reconnectKernel immediately retries failed inventory read on a ready link")
+  assert.equal(roomsOf(navigator.rooms.get(), kernelId("k1")).phase.state, "ready")
+  assert.equal(roomsOf(navigator.rooms.get(), kernelId("k1")).rooms[0]?.id, "room-recovered")
+
+  // Calling reconnectKernel on a healthy ready link must remain a no-op (no extra RPCs).
+  navigator.reconnectKernel(kernelId("k1"))
+  await settle()
+  assert.equal(snapshotCalls, 2, "reconnectKernel on a healthy ready link starts no extra snapshot read")
+
+  await navigator.close()
+})
+
+test("reconnectKernel retries a failed watchRoomList subscription immediately on an already-ready link", async () => {
+  const { navigator, latest } = setup([entry("k1")])
+  await settle()
+  const link = latest("k1")!
+  let failWatch = true
+  const baseWatch = link.watchRoomList.bind(link)
+  link.watchRoomList = async () => {
+    if (failWatch) {
+      link.watched += 1
+      throw new Error("watch rejected")
+    }
+    return baseWatch()
+  }
+  link.answer = request => ("GetRoomListSnapshot" in request ? reply(snapshot([{ id: "r1", alias: "Main" }])) : {})
+
+  ready(link)
+  await settle()
+  assert.equal(link.watched, 1)
+  assert.equal(roomsOf(navigator.rooms.get(), kernelId("k1")).phase.state, "failed")
+
+  // Without firing backoff timers, reconnectKernel retries watchRoomList and clears the failed rooms phase.
+  failWatch = false
+  navigator.reconnectKernel(kernelId("k1"))
+  await settle()
+  assert.equal(link.watched, 2, "reconnectKernel retries failed watchRoomList immediately on ready link")
+  assert.equal(roomsOf(navigator.rooms.get(), kernelId("k1")).phase.state, "ready")
+
+  await navigator.close()
+})
