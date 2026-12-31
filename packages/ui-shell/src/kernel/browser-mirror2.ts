@@ -692,6 +692,10 @@ export class BrowserMirror2Renderer {
   // After an own click or key, forward canvas wheels like main for 1.5 s (past the kernel's 1 s QUIET_MS
   // wheel-listener refresh delay) so click-to-zoom / key-activated maps zoom at once.
   private lastInteractiveInputAt = -Infinity
+  // While locally easing a `chariox-wheel="0"` canvas wheel step, report the glide's target scroll_to to
+  // the kernel immediately so page scroll handlers (e.g. attaching a wheel listener at scrollY >= 80)
+  // fire at the step's destination before the next wheel tick arrives.
+  private localCanvasScrollTarget: Node | null = null
   private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle), doc => this.placeKept && doc === this.doc, el => this.wheelWritten(el))
   private scrollPendingForDoc(): boolean {
     return [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId)
@@ -2759,6 +2763,19 @@ export class BrowserMirror2Renderer {
       if (!forward) {
         const hitTarget = target(event)
         const rootDoc = this.doc, rootView = rootDoc?.defaultView
+        const dx = wheel.shiftKey && !wheel.deltaX ? wheel.deltaY : wheel.deltaX
+        const dy = wheel.shiftKey && !wheel.deltaX ? 0 : wheel.deltaY
+        if (localCanvas) {
+          const preOwner = this.wheelOwner(hitTarget, doc, dx, dy)
+          if (preOwner) {
+            const od = preOwner.ownerDocument
+            this.localCanvasScrollTarget = preOwner === od.scrollingElement || preOwner === od.documentElement || preOwner === od.body ? od : preOwner
+          } else {
+            this.localCanvasScrollTarget = null
+          }
+        } else {
+          this.localCanvasScrollTarget = null
+        }
         const candidates: Array<{ el: Element; left: number; top: number }> = []
         for (let el: Element | null = hitTarget, depth = 0; el && depth < 512; el = this.composedWheelParent(el, rootDoc), depth++) {
           candidates.push({ el, left: el.scrollLeft, top: el.scrollTop })
@@ -2767,6 +2784,7 @@ export class BrowserMirror2Renderer {
         const rx = rootView?.scrollX ?? 0, ry = rootView?.scrollY ?? 0
         const taken = this.wheel.take(wheel, hitTarget, undefined, this.pageWheel ? undefined : (rootDoc ?? undefined))
         if (taken === 'scrolled') event.preventDefault()
+        if (taken === 'page') this.localCanvasScrollTarget = null
         this.localScrollAt = performance.now(); this.scrollCooldownSuppressed = false
         if (rootDoc && (this.wheel.rootTarget(rootDoc) || Boolean(rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry)))) this.localRootScrollAt = this.localScrollAt
         if (taken !== 'page' && !wheel.ctrlKey) {
@@ -2774,8 +2792,6 @@ export class BrowserMirror2Renderer {
           if (!wheel.buttons && !this.pointerReported && this.pendingMove === null) this.queueHoverMove(doc, wheel.clientX, wheel.clientY, null)
           const moved = candidates.find(c => c.el.scrollLeft !== c.left || c.el.scrollTop !== c.top)?.el
           const rootMoved = (doc === this.doc && this.wheel.rootTarget(doc) !== null) || view.scrollX !== x || view.scrollY !== y
-          const dx = wheel.shiftKey && !wheel.deltaX ? wheel.deltaY : wheel.deltaX
-          const dy = wheel.shiftKey && !wheel.deltaX ? 0 : wheel.deltaY
           // A wheel chained from a child frame into the top document leaves the child unmoved: the top document owns it.
           const topMoved = !!rootDoc && rootDoc !== doc && Boolean(this.wheel.rootTarget(rootDoc) || rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry))
           const ownerEl = moved ?? (rootMoved ? doc.scrollingElement ?? doc.documentElement : topMoved ? rootDoc!.scrollingElement ?? rootDoc!.documentElement : this.wheelOwner(hitTarget, doc, dx, dy))
@@ -3135,12 +3151,21 @@ export class BrowserMirror2Renderer {
   }
   private sendScrollPosition(target: Node): void {
     const doc = target.nodeType === 9 ? target as Document : null, id = this.ids.get(target)
+    const isCanvasTarget = this.localCanvasScrollTarget === target
+    const targetGoal = isCanvasTarget ? this.wheel.target(target) : null
+    if (isCanvasTarget && !targetGoal) this.localCanvasScrollTarget = null
     if (doc) {
-      const x = doc.defaultView?.scrollX ?? 0, y = doc.defaultView?.scrollY ?? 0
+      const x = targetGoal ? targetGoal[0] : (doc.defaultView?.scrollX ?? 0)
+      const y = targetGoal ? targetGoal[1] : (doc.defaultView?.scrollY ?? 0)
+      const prev = this.scrollSentByTarget.get(target)
+      if (isCanvasTarget && prev && prev[0] === x && prev[1] === y) return
       this.scrollSentByTarget.set(target, [x, y])
       this.enqueue({ kind: 'scroll_to', node_id: doc === this.doc ? null : id ?? null, x, y })
     } else if (id) {
-      const x = (target as Element).scrollLeft, y = (target as Element).scrollTop
+      const x = targetGoal ? targetGoal[0] : (target as Element).scrollLeft
+      const y = targetGoal ? targetGoal[1] : (target as Element).scrollTop
+      const prev = this.scrollSentByTarget.get(target)
+      if (isCanvasTarget && prev && prev[0] === x && prev[1] === y) return
       this.scrollSentByTarget.set(target, [x, y])
       this.enqueue({ kind: 'scroll_to', node_id: id, x, y })
     }
@@ -4086,6 +4111,7 @@ export class BrowserMirror2Renderer {
       this.pointerReported = false
       this.wheelRest = new WheelScrollAccumulator(); this.wheelRestTarget = null
       this.lastInteractiveInputAt = -Infinity
+      this.localCanvasScrollTarget = null
       this.clearScrollOwnership()
       this.lastKernelRootScroll = null
       this.releasePointer()

@@ -1392,3 +1392,124 @@ test('row 3159: only kernel-verified chariox-wheel="0" canvas scrolls locally; u
     dom.window.close()
   }
 })
+
+test('row 3159 case (c) red: localCanvas sends glide target scroll_to immediately so a listener attached at scrollY>=80 catches tick 2 at 90ms with zero extra page scroll', async () => {
+  const { JSDOM } = await import('jsdom')
+  const dom = new JSDOM('<!doctype html><div id="host"></div>', { url: 'http://localhost/' })
+  const host = dom.window.document.getElementById('host') as HTMLElement
+  const sent: Array<Record<string, unknown>> = []
+  let kernelY = 0
+  let listenerAttachedAt: number | null = null
+  const renderer = new BrowserMirror2Renderer(host, (action, _epoch, onWritten) => {
+    const copy = { ...(action as unknown as Record<string, unknown>) }
+    sent.push(copy)
+    onWritten?.()
+    if (copy.kind === 'scroll_to') {
+      kernelY = Number(copy.y ?? kernelY)
+      if (listenerAttachedAt === null && kernelY >= 80) {
+        listenerAttachedAt = kernelY
+        // Simulate instant kernel delta removing chariox-wheel="0" and setting "1" as soon as Chrome attaches wheel listener
+        dyn.setAttribute('chariox-wheel', '1')
+      }
+    }
+    return Promise.resolve({ accepted: true })
+  })
+  const iframe = renderer.frame
+  const innerDom = new JSDOM(
+    '<!doctype html><html><body style="margin:0"><canvas id="dyn" chariox-wheel="0"></canvas></body></html>',
+    { url: 'http://localhost/', pretendToBeVisual: true },
+  )
+  const innerDoc = innerDom.window.document
+  const innerWin = innerDom.window
+  let scrollY = 0
+  const docScrollHeight = 3600
+  Object.defineProperty(innerWin, 'innerWidth', { value: 1000, configurable: true })
+  Object.defineProperty(innerWin, 'innerHeight', { value: 800, configurable: true })
+  Object.defineProperty(innerWin, 'scrollX', { get: () => 0, configurable: true })
+  Object.defineProperty(innerWin, 'scrollY', { get: () => scrollY, configurable: true })
+  innerWin.scrollTo = ((opts?: ScrollToOptions | number, y?: number) => {
+    const next = typeof opts === 'number' ? (y ?? scrollY) : (opts?.top ?? scrollY)
+    scrollY = Math.max(0, Math.min(docScrollHeight - 800, next))
+  }) as typeof innerWin.scrollTo
+  Object.defineProperty(innerDoc, 'scrollingElement', { value: innerDoc.documentElement, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'scrollHeight', { value: docScrollHeight, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'clientHeight', { value: 800, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'scrollWidth', { value: 1000, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'clientWidth', { value: 1000, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'scrollTop', { get: () => scrollY, set: (v: number) => { scrollY = v }, configurable: true })
+  Object.defineProperty(iframe, 'contentDocument', { value: innerDoc, configurable: true })
+  Object.defineProperty(iframe, 'contentWindow', { value: innerWin, configurable: true })
+  Object.defineProperty(innerWin, 'frameElement', { value: iframe, configurable: true })
+
+  const dyn = innerDoc.getElementById('dyn')!
+  dyn.getBoundingClientRect = () => ({ left: 0, top: 0, right: 680, bottom: 720, width: 680, height: 720, x: 0, y: 0, toJSON() {} })
+
+  const r = renderer as unknown as {
+    doc: Document | null
+    documentId: string
+    sequence: number
+    dom: Map<string, Node>
+    ids: WeakMap<Node, string>
+    records: Map<string, Mirror2Record>
+    navigation: { painted: boolean }
+    wheel: { tick(now?: number): void }
+    bind(doc: Document): void
+  }
+  r.doc = innerDoc
+  r.documentId = 'doc1'
+  r.sequence = 1
+  r.navigation.painted = true
+  r.dom.set('nDyn', dyn); r.ids.set(dyn, 'nDyn'); r.records.set('nDyn', { id: 'nDyn', parent: 'n2', kind: 'tile', tag: 'canvas', size: [680, 720], attrs: { 'chariox-wheel': '0' } })
+  r.bind(innerDoc)
+
+  const dispatchWheel = (deltaY: number) => {
+    const ev = new innerWin.Event('wheel', { bubbles: true, cancelable: true, composed: true }) as WheelEvent
+    Object.defineProperties(ev, {
+      deltaX: { value: 0 }, deltaY: { value: deltaY }, deltaMode: { value: 0 },
+      clientX: { value: 300 }, clientY: { value: 200 },
+      ctrlKey: { value: false }, shiftKey: { value: false }, buttons: { value: 0 },
+    })
+    ev.composedPath = () => [dyn, innerDoc.body, innerDoc.documentElement, innerDoc, innerWin]
+    dyn.dispatchEvent(ev)
+  }
+
+  let fakeNow = 10_000
+  const origPerfNow = performance.now.bind(performance)
+  performance.now = () => fakeNow
+  const rafQueue: Array<FrameRequestCallback> = []
+  const origRaf = globalThis.requestAnimationFrame, origCaf = globalThis.cancelAnimationFrame
+  let rafId = 0
+  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafQueue.push(cb); return ++rafId }) as typeof requestAnimationFrame
+  globalThis.cancelAnimationFrame = (() => {}) as typeof cancelAnimationFrame
+  const stepRaf = async (dtMs: number) => {
+    fakeNow += dtMs
+    const batch = rafQueue.splice(0, rafQueue.length)
+    r.wheel.tick(fakeNow)
+    for (const cb of batch) cb(fakeNow)
+    await new Promise(resolve => setTimeout(resolve, 0))
+  }
+
+  try {
+    // Tick 1 (100px) at t=0
+    dispatchWheel(100)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(listenerAttachedAt, 100, `tick 1 must reach kernel scrollY=100 immediately so listener attaches at 100, got ${listenerAttachedAt} (kernelY=${kernelY})`)
+    // Intermediate ease frames before t=90ms must NEVER yank Chrome backward
+    for (let i = 0; i < 5; i++) await stepRaf(16) // t=80ms
+    assert.equal(kernelY, 100, 'intermediate ease frames must not yank kernel backward below 100')
+    // Tick 2 (100px) at t=90ms MUST go to the drawing, leaving page at scrollY=100!
+    fakeNow += 10
+    dispatchWheel(100)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(sent.filter(a => a.kind === 'scroll').length, 1, 'tick 2 at 90ms must forward to the drawing')
+    assert.equal(kernelY, 100, 'page must stay at scrollY=100 after tick 2')
+    assert.equal(scrollY, 100, 'viewer must settle at scrollY=100 with zero extra scroll')
+  } finally {
+    performance.now = origPerfNow
+    renderer.close()
+    globalThis.requestAnimationFrame = origRaf
+    globalThis.cancelAnimationFrame = origCaf
+    innerDom.window.close()
+    dom.window.close()
+  }
+})

@@ -16,6 +16,73 @@ import { captureRegionMasks } from './kernel-browser-region-protection.mjs';
 import { FOCUS_WORLD, worldContext } from './browser-focus-world.mjs';
 import { scriptFontsLossySlot } from './browser-page-fonts.mjs';
 const MIRROR_PUSH_BINDING = '__charioxMirror2Push';
+const MIRROR_WHEEL_BINDING = '__charioxMirror2Wheel';
+// Row 3159: notify Mirror2 immediately when page script attaches or removes a wheel/mousewheel listener
+// (EventTarget.prototype.addEventListener/removeEventListener or onwheel/onmousewheel property setters).
+// Follows browser-page-font-recorder.mjs: captures and deletes the global binding name, preserves native
+// prototype shapes and Function.prototype.toString, and is self-contained for addScriptToEvaluateOnNewDocument.
+function installWheelListenerWatch(bindingName) {
+  const binding = globalThis[bindingName];
+  if (typeof binding !== 'function') return;
+  delete globalThis[bindingName];
+  const isWheel = type => type === 'wheel' || type === 'mousewheel';
+  const notify = kind => { try { binding(kind); } catch {} };
+  const nativeSource = new WeakMap();
+  const define = (target, key, change) => {
+    const descriptor = target ? Object.getOwnPropertyDescriptor(target, key) : undefined;
+    if (!descriptor || !descriptor.configurable) return;
+    change(descriptor);
+    Object.defineProperty(target, key, descriptor);
+  };
+  const origToString = Function.prototype.toString;
+  const patchedToString = new Proxy(origToString, { apply: (target, self, args) => nativeSource.get(self) ?? Reflect.apply(target, self, args) });
+  nativeSource.set(patchedToString, 'function toString() { [native code] }');
+  define(Function.prototype, 'toString', d => { d.value = patchedToString; });
+  const proto = typeof EventTarget !== 'undefined' ? EventTarget.prototype : null;
+  if (proto && typeof proto.addEventListener === 'function') {
+    const origAdd = proto.addEventListener;
+    const wrappedAdd = new Proxy(origAdd, {
+      apply(target, self, args) {
+        const res = Reflect.apply(target, self, args);
+        if (args.length >= 2 && isWheel(args[0]) && args[1] != null) notify('add');
+        return res;
+      },
+    });
+    nativeSource.set(wrappedAdd, 'function addEventListener() { [native code] }');
+    define(proto, 'addEventListener', d => { d.value = wrappedAdd; });
+  }
+  if (proto && typeof proto.removeEventListener === 'function') {
+    const origRemove = proto.removeEventListener;
+    const wrappedRemove = new Proxy(origRemove, {
+      apply(target, self, args) {
+        const res = Reflect.apply(target, self, args);
+        if (args.length >= 2 && isWheel(args[0]) && args[1] != null) notify('remove');
+        return res;
+      },
+    });
+    nativeSource.set(wrappedRemove, 'function removeEventListener() { [native code] }');
+    define(proto, 'removeEventListener', d => { d.value = wrappedRemove; });
+  }
+  const wrapProp = (obj, prop) => {
+    if (!obj) return;
+    const desc = Object.getOwnPropertyDescriptor(obj, prop);
+    if (!desc || !desc.configurable || typeof desc.set !== 'function') return;
+    const origSet = desc.set;
+    const wrappedSet = new Proxy(origSet, {
+      apply(target, self, args) {
+        const res = Reflect.apply(target, self, args);
+        notify(args[0] ? 'add' : 'remove');
+        return res;
+      },
+    });
+    nativeSource.set(wrappedSet, `function set ${prop}() { [native code] }`);
+    Object.defineProperty(obj, prop, { configurable: true, enumerable: desc.enumerable, get: desc.get, set: wrappedSet });
+  };
+  for (const obj of [globalThis.Window?.prototype, globalThis.Document?.prototype, globalThis.HTMLElement?.prototype, globalThis.Element?.prototype, globalThis]) {
+    wrapProp(obj, 'onwheel');
+    wrapProp(obj, 'onmousewheel');
+  }
+}
 // VAUDIT S3 / AU-03: the owner's own view shows Vault fills and captures as the page does. Only the
 // mask inputs change; staleness still follows the live protection policy's identity.
 const OWNER_VIEW = Object.freeze({ unknown: false, values: Object.freeze([]), targets: Object.freeze([]) });
@@ -712,9 +779,38 @@ export class Mirror2 {
     if (sessions.has(sessionId)) return;
     sessions.add(sessionId);
     connection.send('Runtime.addBinding', { name: MIRROR_PUSH_BINDING, executionContextName: FOCUS_WORLD }, sessionId).catch(() => sessions.delete(sessionId));
+    connection.send('Runtime.addBinding', { name: MIRROR_WHEEL_BINDING }, sessionId)
+      .then(() => connection.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `(${installWheelListenerWatch})(${JSON.stringify(MIRROR_WHEEL_BINDING)})`,
+        runImmediately: true,
+      }, sessionId))
+      .catch(() => {});
+  }
+  onWheelListenerBinding(connection, message) {
+    const kind = message.params?.payload;
+    if (kind !== 'add' && kind !== 'remove') return;
+    for (const stream of this.service.streams.values()) {
+      if (stream.wire !== 2 || stream.disposed || stream.world?.connection !== connection || stream.world?.sessionId !== message.sessionId) continue;
+      stream.wheelBindingGen = (stream.wheelBindingGen ?? 0) + 1;
+      if (kind === 'add') {
+        const hadNoWheel = (stream.noWheelCanvases?.size ?? 0) > 0;
+        stream.noWheelCanvases = new Set();
+        stream.wheelDirty = true;
+        if (hadNoWheel) {
+          this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {});
+          const wake = stream.pushWake; stream.pushWake = null; wake?.();
+        }
+        this.askWheelBackground(stream, stream.world, false, { immediate: true });
+      } else {
+        stream.wheelDirty = true;
+        this.askWheelBackground(stream, stream.world, false, { immediate: true });
+      }
+    }
   }
   onPushBinding(connection, message) {
-    if (message?.method !== 'Runtime.bindingCalled' || message.params?.name !== MIRROR_PUSH_BINDING || typeof message.params.payload !== 'string') return;
+    if (message?.method !== 'Runtime.bindingCalled' || typeof message.params?.payload !== 'string') return;
+    if (message.params?.name === MIRROR_WHEEL_BINDING) { this.onWheelListenerBinding(connection, message); return; }
+    if (message.params?.name !== MIRROR_PUSH_BINDING) return;
     let parsed;
     try { parsed = JSON.parse(message.params.payload); } catch { return; }
     const stream = typeof parsed?.id === 'string' ? this.service.streams.get(parsed.id) : null;
@@ -2304,9 +2400,11 @@ export class Mirror2 {
   async askWheel(stream, world) {
     if (!this.wheelDue(stream)) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
+    const bindingGen = stream.wheelBindingGen ?? 0;
     const inspected = new Set(stream.wheelCanvasTiles ?? []);
     // A busy renderer that does not answer keeps the last answer.
     const next = await pageWheelTargets(world).catch(() => null);
+    if ((stream.wheelBindingGen ?? 0) !== bindingGen) { stream.wheelDirty = true; return; }
     if (next) {
       stream.pageWheel = next.page; stream.wheelNodes = next.nodes; stream.noWheelCanvases = next.noWheelCanvases;
       if (stream.uninspectedCanvases) for (const id of inspected) stream.uninspectedCanvases.delete(id);
@@ -2314,24 +2412,36 @@ export class Mirror2 {
   }
   // Off the critical path, so DOMDebugger.getEventListeners stalls neither clicks and keys nor a first copy.
   // A new copy (`reset`) numbers its nodes again: the last answer's nodes no longer hold.
-  askWheelBackground(stream, world, reset = false) {
-    if (reset) { stream.wheelNodes = new Set(); stream.noWheelCanvases = new Set(); stream.uninspectedCanvases = new Set(); }
-    else if (stream.wheelPending || !this.wheelDue(stream)) return;
-    stream.wheelAt = Date.now(); stream.wheelDirty = false;
+  askWheelBackground(stream, world, reset = false, { immediate = false } = {}) {
+    if (reset) { stream.wheelNodes = new Set(); stream.noWheelCanvases = new Set(); stream.uninspectedCanvases = new Set(); stream.wheelRecheckPending = false; }
+    else if (stream.wheelPending) { if (immediate) stream.wheelRecheckPending = true; return; }
+    else if (!immediate && !this.wheelDue(stream)) return;
+    stream.wheelAt = Date.now(); stream.wheelDirty = false; stream.wheelRecheckPending = false;
+    const bindingGen = stream.wheelBindingGen ?? 0;
     const prevPage = stream.pageWheel === true;
     const prevNodes = stream.wheelNodes ?? new Set();
     const prevNoWheel = stream.noWheelCanvases ?? new Set();
     const inspected = new Set(stream.wheelCanvasTiles ?? []);
     const asked = stream.wheelPending = pageWheelTargets(world).then(next => {
       if (stream.world !== world || stream.wheelPending !== asked) return;
+      if ((stream.wheelBindingGen ?? 0) !== bindingGen) { stream.wheelRecheckPending = true; return; }
       stream.pageWheel = next.page;
       stream.wheelNodes = next.nodes;
       stream.noWheelCanvases = next.noWheelCanvases;
       if (stream.uninspectedCanvases) for (const id of inspected) stream.uninspectedCanvases.delete(id);
       if (next.page !== prevPage || !sameIdSet(next.nodes, prevNodes) || !sameIdSet(next.noWheelCanvases, prevNoWheel)) {
         this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
+        const wake = stream.pushWake; stream.pushWake = null; wake?.();
       }
-    }, () => {}).finally(() => { if (stream.wheelPending === asked) stream.wheelPending = null; });
+    }, () => {}).finally(() => {
+      if (stream.wheelPending === asked) {
+        stream.wheelPending = null;
+        if (stream.wheelRecheckPending && stream.world === world && !stream.disposed) {
+          stream.wheelRecheckPending = false;
+          this.askWheelBackground(stream, world, false, { immediate: true });
+        }
+      }
+    });
   }
   desiredWheelAttrs(stream) {
     const desired = new Map();

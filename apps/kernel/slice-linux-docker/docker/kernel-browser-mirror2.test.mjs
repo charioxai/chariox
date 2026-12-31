@@ -10737,3 +10737,108 @@ test('row 3159: click or key marks wheelDirty when a chariox-wheel="0" canvas is
     clearInterval(service.expiry);
   }
 });
+
+test('row 3159 case (c) red: main-world wheel-listener binding immediately clears chariox-wheel=0 and refreshes without waiting 250ms or QUIET_MS', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const subscribers = [];
+  const addedBindings = [];
+  const addedScripts = [];
+  let wakeCount = 0;
+  let globalCalls = 0;
+  let docListeners = [];
+
+  const connection = {
+    isOpen: () => true,
+    subscribe: fn => { subscribers.push(fn); return () => {}; },
+    send: async (method, params) => {
+      if (method === 'Runtime.addBinding') { addedBindings.push(params); return {}; }
+      if (method === 'Page.addScriptToEvaluateOnNewDocument') { addedScripts.push(params); return { identifier: 's-1' }; }
+      if (method === 'Runtime.evaluate') {
+        const expr = params.expression || '';
+        if (expr === 'globalThis') return { result: { objectId: 'obj-global' } };
+        if (expr === 'document') return { result: { objectId: 'obj-doc' } };
+        if (expr.includes('.wake()')) { wakeCount++; return { result: { value: true } }; }
+        if (expr.includes('.unheardCanvases(')) return { result: { value: [] } };
+        return { result: { value: true } };
+      }
+      if (method === 'DOMDebugger.getEventListeners') {
+        if (params.objectId === 'obj-global') { globalCalls++; return { listeners: [] }; }
+        return { listeners: docListeners };
+      }
+      if (method === 'DOM.resolveNode') return { object: { objectId: 'obj-n5' } };
+      if (method === 'Runtime.callFunctionOn') return { result: { value: 'n5' } };
+      return {};
+    },
+  };
+
+  const policy = { unknown: false, targets: [], values: [] };
+  const service = new MirrorService({
+    generation: 1,
+    protection: policy,
+    pageSize,
+    scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) },
+    tabs: new Map([['t1', { tab_id: 't1', target_id: 'T', document_id: 'D' }]]),
+  });
+  const stream = service.v2.stream({
+    id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  Object.assign(stream, {
+    wire: 2, document_id: 'D', issued: 1, resetAt: 1, world,
+    wheelCanvasTiles: new Set(['n5']),
+    wheelEligible: new Set(['n5']),
+    noWheelCanvases: new Set(['n5']),
+    sentWheelAttrs: new Map([['n5', '0']]),
+    wheelAt: Date.now(),      // just polled 0 ms ago!
+    movedAt: Date.now(),      // actively scrolling!
+    inputAt: Date.now(),      // recent input (inside QUIET_MS)!
+  });
+  service.streams.set('m1', stream);
+  try {
+    service.v2.ensurePushBinding(connection, 's1');
+    await new Promise(r => setTimeout(r, 15));
+    const wheelBinding = addedBindings.find(b => b.name && b.name.includes('Wheel') && !b.executionContextName);
+    assert.ok(wheelBinding, 'ensurePushBinding must register a main-world wheel listener binding');
+    const wheelScript = addedScripts.find(s => s.source && s.source.includes(wheelBinding.name) && s.runImmediately === true);
+    assert.ok(wheelScript, 'ensurePushBinding must install main-world wheel watch script with runImmediately: true');
+
+    // Execute the installed main-world script inside a sandboxed VM and verify addEventListener('wheel') & onwheel fire it, while 'click' does not, and the global binding name is removed!
+    const notifications = [];
+    const Et = function EventTarget() {};
+    Et.prototype.addEventListener = function addEventListener() {};
+    Et.prototype.removeEventListener = function removeEventListener() {};
+    const sandbox = {
+      EventTarget: Et,
+      Object, Reflect, Proxy, WeakMap, Function,
+      [wheelBinding.name]: payload => notifications.push(payload),
+    };
+    sandbox.globalThis = sandbox;
+    runInNewContext(wheelScript.source, sandbox);
+    assert.equal(wheelBinding.name in sandbox, false, 'global binding name must be deleted after capture');
+    const target = new Et();
+    target.addEventListener('click', () => {});
+    assert.deepEqual(notifications, [], 'non-wheel listener must not fire binding');
+    target.addEventListener('wheel', () => {}, { passive: false });
+    assert.deepEqual(notifications, ['add'], 'wheel addEventListener must fire binding immediately');
+    assert.equal(Function.prototype.toString.call(Et.prototype.addEventListener), 'function addEventListener() { [native code] }', 'native toString preserved');
+
+    // Now deliver that binding event to Mirror2 while movedAt/inputAt/wheelAt are ALL fresh (0 ms ago):
+    docListeners = [{ type: 'wheel', passive: false, backendNodeId: 55 }];
+    for (const sub of subscribers) {
+      sub({ method: 'Runtime.bindingCalled', sessionId: 's1', params: { name: wheelBinding.name, payload: 'add', executionContextId: 99 } });
+    }
+    assert.equal(stream.noWheelCanvases.has('n5'), false, 'binding "add" must IMMEDIATELY clear chariox-wheel="0" even before DOMDebugger completes');
+    assert.equal(service.v2.wheelNodeOpsDue(stream), true, 'clearing noWheelCanvases must immediately make wheelNodeOpsDue true');
+    assert.ok(wakeCount >= 1, 'binding "add" must immediately wake observer to push attr removal');
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(globalCalls, 1, 'binding "add" must trigger immediate background DOMDebugger refresh bypassing 250ms/QUIET_MS');
+    assert.equal(stream.wheelNodes.has('n5'), true, 'immediate refresh must mark n5 with chariox-wheel="1"');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
