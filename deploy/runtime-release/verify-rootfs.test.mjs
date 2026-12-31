@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
-import { chmod, lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { changedList, recordedFiles, signedFiles } from './release-files.mjs'
 
 const verifyScript = fileURLToPath(new URL('./verify-rootfs.mjs', import.meta.url))
 const sha = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`
@@ -34,7 +35,7 @@ async function shaTree(dir) {
         await walk(full, rel)
       } else {
         hash.update(`file:${Buffer.byteLength(rel)}:${rel}:${mode}:${stat.size}:`)
-        hash.update(await (await import('node:fs/promises')).readFile(full))
+        hash.update(await readFile(full))
       }
     }
   }
@@ -42,27 +43,22 @@ async function shaTree(dir) {
   return `sha256:${hash.digest('hex')}`
 }
 
+const signed = signedFiles('shared')
+const codecs = [...signed].filter(([, path]) => path.includes('/display-codecs/')).map(([name]) => name)
+const relayPath = '/usr/lib/chariox/slice-build-context/apps/kernel/slice-linux-docker/prebuilt/chariox-relay'
+const appsPath = '/usr/local/share/chariox/apps'
+
+// A shared machine's release with every file of the one list, in the form the packagers give it.
 async function makeRootfsFixture(t, {
-  codecNames = ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt'],
-  attestedCodecNames = codecNames,
-  includeWorkflowGateway = false,
-  includeAgentTriggerGateway = true,
-  attestedAgentTriggerGateway = includeAgentTriggerGateway,
-  agentTriggerGatewayPath = '/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs',
-  tamperAgentTriggerGateway = false,
-  includeBuiltinApps = true,
-  managedBinaries = [],
-  attestedManagedBinaries = managedBinaries,
-  attestedBuiltinApps = includeBuiltinApps,
+  change = {}, // of the signed list, see release-list-cases.json
+  record = entries => entries, // of the builder's record
   builtinAppsFiles = [
-    ['com.chariox.mail.chariox-app', Buffer.from('signed-mail-archive\n')],
-    ['com.chariox.mail.publisher.json', Buffer.from('{"publisher_id":"com.chariox","key_id":"k1","public_key_base64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}\n')],
+    ['com.chariox.mail.chariox-app', 'signed-mail-archive\n'],
+    ['com.chariox.mail.publisher.json', '{"publisher_id":"com.chariox","key_id":"k1"}\n'],
   ],
-  corruptAttestationDigestFor = null,
-  tamperDiskFile = null,
-  tamperBuiltinApps = false,
+  tamper = null, // a path whose content changes after signing
 } = {}) {
-  const base = await mkdtemp(join(tmpdir(), 'chariox-verify-rootfs-codecs-'))
+  const base = await mkdtemp(join(tmpdir(), 'chariox-verify-rootfs-'))
   t.after(() => rm(base, { recursive: true, force: true }))
   const rootfs = join(base, 'rootfs')
   await mkdir(rootfs)
@@ -72,212 +68,97 @@ async function makeRootfsFixture(t, {
   const builderPin = join(base, 'builder.pub')
   await writeFile(releasePin, rawPublicKey(releaseKeys.publicKey))
   await writeFile(builderPin, rawPublicKey(builderKeys.publicKey))
+  const source = { sourceCommit: 'a'.repeat(40), sourceTree: 'b'.repeat(40) }
 
-  const sourceCommit = 'a'.repeat(40)
-  const sourceTree = 'b'.repeat(40)
-  const files = new Map([
-    ['chariox-kernel', Buffer.from('kernel-bytes\n')],
-    ['chariox-managed-bootstrap', Buffer.from('bootstrap-bytes\n')],
-    ['chariox-relay', Buffer.from('relay-bytes\n')],
-    ['libavcodec.so.61', Buffer.from('avcodec-bytes\n')],
-    ['libavutil.so.59', Buffer.from('avutil-bytes\n')],
-    ['libva.so.2', Buffer.from('libva-bytes\n')],
-    ['libva-drm.so.2', Buffer.from('libva-drm-bytes\n')],
-    ['libdrm.so.2', Buffer.from('libdrm-bytes\n')],
-    ['COPYING.LGPLv2.1', Buffer.from('GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n')],
-    ['COPYING.VAAPI-MIT', Buffer.from('Permission is hereby granted, free of charge\n')],
-    ['FFMPEG-NOTICE.txt', Buffer.from('FFmpeg 7.1.6 notice\n')],
-    ['workflow-publication-main.mjs', Buffer.from('export {};\\n')],
-    ['agent-trigger-main.mjs', Buffer.from('export {};\n')],
-  ])
-
-  for (const name of managedBinaries) files.set(name, Buffer.from(`${name}-bytes\n`))
-
-  const relayPath = '/usr/lib/chariox/slice-build-context/apps/kernel/slice-linux-docker/prebuilt/chariox-relay'
-  await put(rootfs, relayPath, files.get('chariox-relay'), 0o755)
-  let builtinAppsDigest = null
-  const builtinAppsPath = '/usr/local/share/chariox/apps'
-  if (includeBuiltinApps) {
-    const appsDir = join(rootfs, builtinAppsPath.slice(1))
-    await mkdir(appsDir, { recursive: true, mode: 0o755 })
-    await chmod(appsDir, 0o755)
-    for (const [name, bytes] of builtinAppsFiles) {
-      await put(rootfs, `${builtinAppsPath}/${name}`, bytes, 0o644)
-    }
-    builtinAppsDigest = await shaTree(appsDir)
+  const has = name => !change.remove?.includes(name)
+  await put(rootfs, relayPath, 'relay-bytes\n', 0o755)
+  await put(rootfs, '/usr/lib/chariox/slice-image/layer.tar', 'layer\n')
+  if (has('chariox-builtin-apps')) for (const [name, text] of builtinAppsFiles) await put(rootfs, `${appsPath}/${name}`, text)
+  const sums = new Map([['chariox-relay', sha('relay-bytes\n')]])
+  const folders = ['chariox-builtin-apps', 'chariox-slice-image', 'chariox-slice-build-context'].filter(has)
+  for (const name of folders) sums.set(name, await shaTree(join(rootfs, signed.get(name))))
+  const own = ['chariox-build-attestation', 'chariox-build-attestation-signature', 'chariox-builder-public-key']
+  const files = [...signed, ...(change.add ?? []).map(({ name, path }) => [name, path])]
+    .filter(([name]) => has(name) && !folders.includes(name) && !own.includes(name))
+  for (const [name, path] of files) {
+    sums.set(name, sha(`test-${name}\n`))
+    // A path that the rule refuses is never read; only a good one needs its file.
+    if (/^\/(usr|etc\/systemd)\/[!-~]+[^/]$/.test(path) && !path.includes('/.') && !path.includes('//')) await put(rootfs, path, `test-${name}\n`).catch(() => {})
   }
-  const attestation = Buffer.from(JSON.stringify({
-    schemaVersion: 1,
-    sourceCommit,
-    sourceTree,
-    target: 'x86_64-unknown-linux-gnu',
-    artifacts: [
-      { name: 'chariox-kernel', sha256: sha(files.get('chariox-kernel')) },
-      { name: 'chariox-managed-bootstrap', sha256: sha(files.get('chariox-managed-bootstrap')) },
-      { name: 'chariox-relay', sha256: sha(files.get('chariox-relay')) },
-      ...attestedManagedBinaries.map(name => ({
-        name,
-        sha256: name === corruptAttestationDigestFor ? `sha256:${'f'.repeat(64)}` : sha(files.get(name)),
-      })),
-      ...attestedCodecNames.map(name => ({
-        name,
-        sha256: name === corruptAttestationDigestFor ? `sha256:${'f'.repeat(64)}` : sha(files.get(name)),
-      })),
-      ...(includeWorkflowGateway ? [{
-        name: 'workflow-publication-main.mjs',
-        sha256: corruptAttestationDigestFor === 'workflow-publication-main.mjs' ? `sha256:${'f'.repeat(64)}` : sha(files.get('workflow-publication-main.mjs')),
-      }] : []),
-      ...(attestedAgentTriggerGateway ? [{
-        name: 'agent-trigger-main.mjs',
-        sha256: corruptAttestationDigestFor === 'agent-trigger-main.mjs' ? `sha256:${'f'.repeat(64)}` : sha(files.get('agent-trigger-main.mjs')),
-      }] : []),
-      ...(attestedBuiltinApps ? [{
-        name: 'chariox-builtin-apps',
-        sha256: corruptAttestationDigestFor === 'chariox-builtin-apps' ? `sha256:${'f'.repeat(64)}` : (builtinAppsDigest ?? `sha256:${'0'.repeat(64)}`),
-      }] : []),
-    ],
-  }))
-  const attestationSig = Buffer.from(sign(null, attestation, builderKeys.privateKey).toString('base64'))
-  const builderPub = Buffer.from(rawPublicKey(builderKeys.publicKey))
-
-  const manifestEntries = [
-    ['chariox-kernel', '/usr/local/bin/chariox-kernel', files.get('chariox-kernel'), 0o755],
-    ['chariox-managed-bootstrap', '/usr/local/bin/chariox-managed-bootstrap', files.get('chariox-managed-bootstrap'), 0o755],
-    ['chariox-relay', relayPath, files.get('chariox-relay'), 0o755],
-    ...managedBinaries.map(name => [name, `/usr/local/bin/${name}`, files.get(name), 0o755]),
-    ...codecNames.map(name => [name, `/usr/local/lib/chariox/display-codecs/${name}`, files.get(name), 0o644]),
-    ...(includeWorkflowGateway ? [['workflow-publication-main.mjs', '/usr/local/share/chariox/agent-trigger-gateway/workflow-publication-main.mjs', files.get('workflow-publication-main.mjs'), 0o644]] : []),
-    ...(includeAgentTriggerGateway ? [['agent-trigger-main.mjs', agentTriggerGatewayPath, files.get('agent-trigger-main.mjs'), 0o644]] : []),
-    ['chariox-build-attestation', '/usr/lib/chariox/build-attestation.json', attestation, 0o644],
-    ['chariox-build-attestation-signature', '/usr/lib/chariox/build-attestation.sig', attestationSig, 0o644],
-    ['chariox-builder-public-key', '/usr/lib/chariox/builder-public-key', builderPub, 0o644],
-  ]
-  const artifacts = []
-  for (const [name, path, bytes, mode] of manifestEntries) {
-    await put(rootfs, path, bytes, mode)
-    artifacts.push({ name, path, sha256: sha(bytes) })
+  const entries = [...recordedFiles('shared').keys()].filter(name => sums.has(name)).map(name => ({ name, sha256: sums.get(name) }))
+  const attestation = Buffer.from(JSON.stringify({ schemaVersion: 1, ...source, target: 'x86_64-unknown-linux-gnu', artifacts: record(entries) }))
+  for (const [i, bytes] of [attestation, sign(null, attestation, builderKeys.privateKey).toString('base64'), rawPublicKey(builderKeys.publicKey)].entries()) {
+    await put(rootfs, signed.get(own[i]), bytes)
+    sums.set(own[i], sha(bytes))
   }
-  if (includeBuiltinApps) {
-    artifacts.push({ name: 'chariox-builtin-apps', path: builtinAppsPath, sha256: builtinAppsDigest })
-  }
-  if (tamperDiskFile) {
-    await put(rootfs, `/usr/local/lib/chariox/display-codecs/${tamperDiskFile}`, Buffer.from('tampered\n'), 0o644)
-  }
-  if (tamperAgentTriggerGateway) {
-    await put(rootfs, agentTriggerGatewayPath, Buffer.from('tampered-gateway\n'), 0o644)
-  }
-  if (tamperBuiltinApps) {
-    await put(rootfs, `${builtinAppsPath}/com.chariox.mail.chariox-app`, Buffer.from('tampered-mail\n'), 0o644)
-  }
-
-  const manifest = Buffer.from(JSON.stringify({ schemaVersion: 2, sourceCommit, sourceTree, artifacts }))
+  if (tamper) await put(rootfs, tamper, 'tampered\n')
+  const manifest = Buffer.from(JSON.stringify({ schemaVersion: 2, ...source, artifacts: changedList('shared', change, name => sums.get(name) ?? sha('')) }))
   await put(rootfs, '/usr/lib/chariox/release-manifest.json', manifest)
-  await put(rootfs, '/usr/lib/chariox/release-manifest.sig', Buffer.from(sign(null, manifest, releaseKeys.privateKey).toString('base64')))
-  await put(rootfs, '/usr/lib/chariox/release-public-key', Buffer.from(rawPublicKey(releaseKeys.publicKey)))
-
+  await put(rootfs, '/usr/lib/chariox/release-manifest.sig', sign(null, manifest, releaseKeys.privateKey).toString('base64'))
+  await put(rootfs, '/usr/lib/chariox/release-public-key', rawPublicKey(releaseKeys.publicKey))
   return () => spawnSync(process.execPath, [verifyScript, rootfs, sha(manifest), releasePin, builderPin], { encoding: 'utf8' })
 }
-
-test('verify-rootfs accepts a complete display codec and LGPL notice set', async t => {
-  const run = await makeRootfsFixture(t)
-  const result = run()
+const recorded = name => entries => [...entries, { name, sha256: sha(`test-${name}\n`) }]
+const unrecorded = name => entries => entries.filter(entry => entry.name !== name)
+const otherSum = name => entries => entries.map(entry => entry.name === name ? { name, sha256: `sha256:${'f'.repeat(64)}` } : entry)
+async function refused(t, options, message) {
+  const result = (await makeRootfsFixture(t, options))()
+  assert.notEqual(result.status, 0, String(message))
+  assert.match(result.stderr, message)
+}
+async function accepted(t, options) {
+  const result = (await makeRootfsFixture(t, options))()
   assert.equal(result.status, 0, result.stderr)
+}
+
+test('verify-rootfs accepts a release with every file of the one list, in any order of the record', async t => {
+  await accepted(t, {})
+  await accepted(t, { record: entries => entries.toReversed() })
 })
 
-test('verify-rootfs refuses incomplete display codec or license sets and digest mismatches', async t => {
-  const incompleteSets = [
-    ['libavcodec.so.61'],
-    ['libavutil.so.59'],
-    ['libavcodec.so.61', 'libavutil.so.59'],
-    ['libavcodec.so.61', 'libavutil.so.59', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt'],
-    ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt'],
-  ]
-  for (const codecNames of incompleteSets) {
-    const run = await makeRootfsFixture(t, { codecNames })
-    const result = run()
-    assert.notEqual(result.status, 0, `expected failure for ${codecNames.join(',')}`)
-    assert.match(result.stderr, /incomplete display codec artifact set/)
+test('verify-rootfs accepts a new file and the absence of a former one', async t => {
+  await accepted(t, { change: { add: [{ name: 'notes.txt', path: '/usr/lib/chariox/notes.txt' }] } })
+  for (const name of [...codecs, 'chariox', 'agent-trigger-main.mjs', 'workflow-publication-main.mjs', 'chariox-builtin-apps', 'chariox-slice-broker.service']) {
+    await accepted(t, { change: { remove: [name] } })
   }
-
-  const wrongDigest = await makeRootfsFixture(t, { corruptAttestationDigestFor: 'COPYING.LGPLv2.1' })
-  const wrongDigestResult = wrongDigest()
-  assert.notEqual(wrongDigestResult.status, 0)
-  assert.match(wrongDigestResult.stderr, /builder attestation artifacts do not match/)
-
-  const tampered = await makeRootfsFixture(t, { tamperDiskFile: 'FFMPEG-NOTICE.txt' })
-  const tamperedResult = tampered()
-  assert.notEqual(tamperedResult.status, 0)
-  assert.match(tamperedResult.stderr, /release artifact FFMPEG-NOTICE\.txt is corrupted/)
+  const program = { add: [{ name: 'chariox-new', path: '/usr/local/bin/chariox-new' }] }
+  await accepted(t, { change: program, record: recorded('chariox-new') })
+  await refused(t, { change: program }, /do not match the signed release: "chariox-new" is missing in it/)
 })
 
-test('verify-rootfs requires attested flat built-in Apps and refuses absence, invalid layout, or tamper', async t => {
-  const absent = (await makeRootfsFixture(t, { includeBuiltinApps: false }))()
-  assert.notEqual(absent.status, 0)
-  assert.match(absent.stderr, /chariox-builtin-apps/)
-
-  const unattested = (await makeRootfsFixture(t, { attestedBuiltinApps: false }))()
-  assert.notEqual(unattested.status, 0)
-  assert.match(unattested.stderr, /builder attestation/)
-
-  const wrongDigest = (await makeRootfsFixture(t, { corruptAttestationDigestFor: 'chariox-builtin-apps' }))()
-  assert.notEqual(wrongDigest.status, 0)
-  assert.match(wrongDigest.stderr, /builder attestation artifacts do not match/)
-
-  const tampered = (await makeRootfsFixture(t, { tamperBuiltinApps: true }))()
-  assert.notEqual(tampered.status, 0)
-  assert.match(tampered.stderr, /release artifact chariox-builtin-apps is corrupted/)
-
-  const stray = (await makeRootfsFixture(t, {
-    builtinAppsFiles: [
-      ['com.chariox.mail.chariox-app', Buffer.from('signed-mail-archive\n')],
-      ['com.chariox.mail.publisher.json', Buffer.from('{}\n')],
-      ['stray.txt', Buffer.from('unexpected\n')],
-    ],
-  }))()
-  assert.notEqual(stray.status, 0)
-  assert.match(stray.stderr, /unsupported file|built-in Apps/)
-
-  const nested = (await makeRootfsFixture(t, {
-    builtinAppsFiles: [
-      ['com.chariox.mail.chariox-app', Buffer.from('signed-mail-archive\n')],
-      ['com.chariox.mail.publisher.json', Buffer.from('{}\n')],
-      ['sub/extra.chariox-app', Buffer.from('nested\n')],
-    ],
-  }))()
-  assert.notEqual(nested.status, 0)
-  assert.match(nested.stderr, /flat|built-in Apps/)
+test("verify-rootfs holds the builder's record against the signed list by name and sum", async t => {
+  for (const name of recordedFiles('shared').keys()) {
+    await refused(t, { record: unrecorded(name) }, new RegExp(`builder attestation artifacts do not match the signed release: "${name.replaceAll('.', '\\.')}" is missing in it`))
+    await refused(t, { record: otherSum(name) }, new RegExp(`builder attestation artifacts do not match the signed release: "${name.replaceAll('.', '\\.')}" has another sha256`))
+  }
+  await refused(t, { change: { remove: ['libva.so.2'] }, record: recorded('libva.so.2') }, /"libva\.so\.2" is not in the signed release/)
+  await refused(t, { record: entries => [...entries, entries[0]] }, /"chariox-kernel" is in it twice/)
 })
 
-test('verify-rootfs validates attested agent-trigger-main.mjs path, digest, and tamper', async t => {
-  const unattested = (await makeRootfsFixture(t, { attestedAgentTriggerGateway: false }))()
-  assert.notEqual(unattested.status, 0)
-  assert.match(unattested.stderr, /builder attestation/)
-
-  const wrongDigest = (await makeRootfsFixture(t, { corruptAttestationDigestFor: 'agent-trigger-main.mjs' }))()
-  assert.notEqual(wrongDigest.status, 0)
-  assert.match(wrongDigest.stderr, /builder attestation artifacts do not match/)
-
-  const tampered = (await makeRootfsFixture(t, { tamperAgentTriggerGateway: true }))()
-  assert.notEqual(tampered.status, 0)
-  assert.match(tampered.stderr, /release artifact agent-trigger-main\.mjs is corrupted/)
-
-  const wrongPath = (await makeRootfsFixture(t, { agentTriggerGatewayPath: '/usr/local/share/chariox/wrong/agent-trigger-main.mjs' }))()
-  assert.notEqual(wrongPath.status, 0)
-  assert.match(wrongPath.stderr, /agent-trigger-main\.mjs must be a regular file/)
+test('verify-rootfs refuses a file that changed after signing or is missing on the disk', async t => {
+  for (const name of ['FFMPEG-NOTICE.txt', 'agent-trigger-main.mjs', 'chariox']) {
+    await refused(t, { tamper: signed.get(name) }, new RegExp(`release artifact ${name.replaceAll('.', '\\.')} is corrupted`))
+  }
+  await refused(t, { tamper: `${appsPath}/com.chariox.mail.chariox-app` }, /release artifact chariox-builtin-apps is corrupted/)
+  await refused(t, { tamper: '/usr/local/share/chariox/undeclared' }, /undeclared entry: usr\/local\/share\/chariox\/undeclared/)
 })
 
-test('verify-rootfs accepts the command-line program of a managed release only as the builder attested it', async t => {
-  const managedBinaries = ['chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'chariox']
-  const attested = (await makeRootfsFixture(t, { managedBinaries }))()
-  assert.equal(attested.status, 0, attested.stderr)
+test('verify-rootfs requires the built-in Apps to be flat pairs', async t => {
+  const mail = [['com.chariox.mail.chariox-app', 'signed-mail-archive\n'], ['com.chariox.mail.publisher.json', '{}\n']]
+  await refused(t, { builtinAppsFiles: [...mail, ['stray.txt', 'unexpected\n']] }, /unsupported file: stray\.txt/)
+  await refused(t, { builtinAppsFiles: [...mail, ['sub/extra.chariox-app', 'nested\n']] }, /flat/)
+  await refused(t, { builtinAppsFiles: mail.slice(0, 1) }, /missing com\.chariox\.mail\.publisher\.json/)
+  await refused(t, { builtinAppsFiles: mail.slice(1) }, /stray com\.chariox\.mail\.publisher\.json/)
+})
 
-  const unattested = (await makeRootfsFixture(t, { managedBinaries, attestedManagedBinaries: managedBinaries.slice(0, -1) }))()
-  assert.notEqual(unattested.status, 0)
-  assert.match(unattested.stderr, /builder attestation/)
-
-  const wrongDigest = (await makeRootfsFixture(t, { managedBinaries, corruptAttestationDigestFor: 'chariox' }))()
-  assert.notEqual(wrongDigest.status, 0)
-  assert.match(wrongDigest.stderr, /builder attestation artifacts do not match/)
+const cases = JSON.parse(await readFile(new URL('./release-list-cases.json', import.meta.url), 'utf8'))
+test('verify-rootfs refuses every list that the rule refuses, with the same sentence', async t => {
+  for (const { title, change, refused: why, machines } of cases) {
+    if (!why || !machines.includes('shared')) continue
+    const result = (await makeRootfsFixture(t, { change }))()
+    assert.notEqual(result.status, 0, title)
+    assert.ok(result.stderr.includes(why), `${title}: ${result.stderr}`)
+  }
 })
 
 test('verify-rootfs checks the full managed order with both gateways and the CLI', async t => {

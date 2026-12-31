@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash, generateKeyPairSync } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { createMinimalLinuxElfFixture } from './lib/linux-elf-fixture.mjs'
@@ -129,6 +129,42 @@ test('a boot release carries exactly Mail and Calendar: a missing, an unpaired a
   }
   const camera = ['com.chariox.camera.chariox-app', 'com.chariox.camera.publisher.json']
   await refused('with-camera', camera, () => Promise.all(camera.map(file => writeFile(join(fx.builtinApps, file), 'camera\n'))))
+})
+
+test('nothing is signed while a file of the release list is missing or a file is not in the list', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'boot-release-list-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const fx = await createFixture(root)
+  const listed = JSON.parse(await readFile(new URL('../deploy/runtime-release/release-files.json', import.meta.url), 'utf8'))
+  // The real packager beside another list.
+  const tools = join(root, 'tools')
+  for (const file of ['scripts/package-runtime-release.mjs', 'scripts/lib/linux-elf-portability.mjs', 'deploy/runtime-release/release-files.mjs']) {
+    await mkdir(join(tools, dirname(file)), { recursive: true })
+    await copyFile(new URL(`../${file}`, import.meta.url), join(tools, file))
+  }
+  const pack = async (name, list, mode) => {
+    await writeFile(join(tools, 'deploy/runtime-release/release-files.json'), JSON.stringify(list))
+    const key = mode ? ['--trusted-release-public-key', fx.trustedPublicKeyPath] : ['--signing-key', fx.signingKeyPath]
+    const result = runNode([join(tools, 'scripts/package-runtime-release.mjs'), ...(mode ? [mode] : []), ...fx.sharedFlags, ...key, '--output', join(root, name)])
+    const signed = await stat(join(root, name, mode ? 'signing-request/request.json' : 'release-manifest.sig')).then(() => true, () => false)
+    return { result, signed }
+  }
+  const unchanged = await pack('unchanged', listed)
+  assert.equal(unchanged.result.status, 0, unchanged.result.stderr)
+  assert.equal(unchanged.signed, true)
+  const added = (fields) => [...listed, { name: 'new-file.txt', path: '/usr/local/share/chariox/new-file.txt', signed: [], recorded: [], ...fields }]
+  for (const [name, list, message] of [
+    ['signed', added({ signed: ['rented'] }), /release file missing: new-file\.txt/],
+    ['recorded', added({ recorded: ['rented'] }), /release file missing: new-file\.txt/],
+    ['dropped', listed.filter((file) => file.name !== 'libva.so.2'), /file is not in the release list: libva\.so\.2/],
+  ]) {
+    for (const mode of [undefined, 'prepare']) {
+      const { result, signed } = await pack(`${name}-${mode}`, list, mode)
+      assert.notEqual(result.status, 0, name)
+      assert.match(result.stderr, message)
+      assert.equal(signed, false)
+    }
+  }
 })
 
 test('row993 split boot release prepare -> offline KB sign -> assemble matches inline output byte-for-byte', async (t) => {

@@ -4,11 +4,12 @@ import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'nod
 import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { bootArtifacts } from '../deploy/runtime-release/boot-release.mjs'
+import { signedFiles } from '../deploy/runtime-release/release-files.mjs'
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const HEX40 = /^[a-f0-9]{40}$/
 const HEX64 = /^[a-f0-9]{64}$/
+const releaseFiles = signedFiles('rented')
 const ATTESTATION_SIG_NAME = 'chariox-build-attestation-signature'
 
 function usage() {
@@ -150,7 +151,7 @@ export async function signRuntimeRelease({
     template.sourceCommit !== request.sourceCommit ||
     template.sourceTree !== request.sourceTree ||
     !Array.isArray(template.artifacts) ||
-    template.artifacts.length !== bootArtifacts.size - 1
+    template.artifacts.length !== releaseFiles.size - 1
   ) {
     throw new Error('release manifest template identity does not match signing request')
   }
@@ -160,7 +161,7 @@ export async function signRuntimeRelease({
     validateObjectKeys(entry, ['name', 'path', 'sha256'], 'template artifact')
     if (
       entry.name === ATTESTATION_SIG_NAME ||
-      bootArtifacts.get(entry.name) !== entry.path ||
+      releaseFiles.get(entry.name) !== entry.path ||
       templateByName.has(entry.name) ||
       !/^sha256:[a-f0-9]{64}$/.test(entry.sha256)
     ) {
@@ -201,9 +202,9 @@ export async function signRuntimeRelease({
   }
   const attestationSigBytes = Buffer.from(`${attestationSigRaw.toString('base64')}\n`)
 
-  // Reconstruct the exact bootArtifacts order with the freshly signed attestation signature inserted.
+  // Reconstruct the exact releaseFiles order with the freshly signed attestation signature inserted.
   const finalArtifacts = []
-  for (const [name, path] of bootArtifacts) {
+  for (const [name, path] of releaseFiles) {
     if (name === ATTESTATION_SIG_NAME) {
       finalArtifacts.push({ name, path, sha256: sha256Prefixed(attestationSigBytes) })
     } else {
