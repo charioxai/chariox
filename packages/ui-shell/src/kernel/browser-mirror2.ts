@@ -241,7 +241,7 @@ const isInputRangeChord = (e: KeyboardEvent): boolean => {
   }
   return false
 }
-type AdoptedSheetSlot = { raw: string; rendered: string; sheet: CSSStyleSheet }
+type AdoptedSheetSlot = { raw: string; rendered: string; sheet: CSSStyleSheet; shared?: boolean }
 type Styled = { kind: 'css' | 'attr'; raw: string; node: Element; keys: string[]; fontStyle?: Mirror2FontStyle } | { kind: 'adopted'; raw: string[]; node: Document | ShadowRoot; keys: string[]; adopted?: AdoptedSheetSlot[] }
 // The kernel's still for a canvas proven clear (kernel-browser-mirror2.mjs CLEAR_STILL: a 1x1 transparent PNG).
 const CLEAR_STILL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII='
@@ -3317,9 +3317,15 @@ export class BrowserMirror2Renderer {
       for (let i = 0; i < raw.length; i++) {
         if (!matched[i] && i < previous.length && !claimed.has(i)) { claimed.add(i); matched[i] = previous[i]! }
       }
+      const shareableRoot = root.nodeType === 11
       const next: AdoptedSheetSlot[] = raw.map((source, i) => {
         const text = this.substitute(source), slot = matched[i]
-        if (slot) {
+        if (shareableRoot && !/@font-face\b/i.test(text)) {
+          if (slot && text === slot.rendered) return { raw: source, rendered: text, sheet: slot.sheet, shared: slot.shared }
+          const shared = this.sharedAdoptedSheet(view, text)
+          if (shared) return { raw: source, rendered: text, sheet: shared, shared: true }
+        }
+        if (slot && !slot.shared) {
           if (text !== slot.rendered) {
             if (!patchMirror2FontSheet(slot.sheet, text, view, source !== slot.raw)) slot.sheet.replaceSync(text)
           }
@@ -3338,8 +3344,20 @@ export class BrowserMirror2Renderer {
   private shadows = new WeakMap<Document, CSSStyleSheet>()
   private shadowKeys = new WeakMap<Document, string>()
   private shadowScrollbars = new WeakMap<Document, CSSStyleSheet>()
+  private sharedAdoptedSheets = new WeakMap<Window, Map<string, CSSStyleSheet>>()
   private fullscreenShownPopovers = new WeakSet<Element>()
   private fullscreenAddedPopoverAttr = new WeakSet<Element>()
+  private sharedAdoptedSheet(view: Window & typeof globalThis, text: string): CSSStyleSheet | null {
+    let cache = this.sharedAdoptedSheets.get(view)
+    if (!cache) { cache = new Map(); this.sharedAdoptedSheets.set(view, cache) }
+    const hit = cache.get(text)
+    if (hit) return hit
+    if (cache.size >= 1024) return null
+    const sheet = new view.CSSStyleSheet()
+    sheet.replaceSync(text)
+    cache.set(text, sheet)
+    return sheet
+  }
   private shadowScrollbarSheet(doc: Document | null | undefined): CSSStyleSheet | undefined {
     if (!doc) return undefined
     let sheet = this.shadowScrollbars.get(doc)
@@ -4339,6 +4357,7 @@ export class BrowserMirror2Renderer {
     this.tileTurns.clear(); this.tileUnder.clear()
     this.tileUrls.clear(); this.tileBoxes.clear(); this.clearTiles.clear(); this.dom.clear(); this.records.clear(); this.styled.clear(); this.kept.clear(); this.frameDocuments.clear(); this.shadowRoots.clear(); this.ids = new WeakMap(); this.counts = { tile: 0, mask: 0 }; this.clocksUnread = 0; this.currentProtected = false
     this.fontRequirements.clear(); this.fontRequirementsVersion++; this.gutters.clear(); this.guttersStale = true
+    this.sharedAdoptedSheets = new WeakMap()
     const records = packet.nodes ?? [], frames: Array<{ frame: HTMLIFrameElement; id: string }> = []
     const root = records[0]!
     const main = this.subtree(records, root.id)
