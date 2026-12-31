@@ -647,10 +647,10 @@ export class KernelBrowserController {
     if (!this.tabs.some(tab => tab.tab_id === tabId)) return
     if (!deliberate) this.noteForegroundInput()
     if (pageInput) this.lastPageActivation = { tabId, at: this.deps.now?.() ?? Date.now() }
-    // A tab already known to be Chrome's active tab never needs a passive wheel show_tab refresh
-    // (nor a single-tab pointerdown refresh) that races ahead of or undoes a newly opened popup.
+    // A tab already known to be Chrome's active tab never needs a passive show_tab refresh
+    // that can arrive after a click-opened popup and yank Chrome back to the opener.
     // Compare against the raw kernel active_tab_id so withoutBand Room views still claim when another Room's tab is in front.
-    if (!deliberate && this.kernelActiveTabId === tabId && (this.tabs.length <= 1 || !pageInput)) return
+    if (!deliberate && this.kernelActiveTabId === tabId) return
     void claimForeground(this.bandClient(), tabId, this.generation, deliberate)
   }
   /** The Tab this Browser shows now, as claimTab. Ignored while an open/close is in flight so the outgoing tab cannot reclaim foreground. */
@@ -1307,9 +1307,11 @@ export class KernelBrowserController {
     if (!this.writable(tabId)) return
     const visible = this.tabs.filter(tab => !this.closing.has(tab.tab_id)), index = visible.findIndex(tab => tab.tab_id === tabId)
     const next = visible[index + 1] ?? visible[index - 1]
+    const now = this.deps.now?.() ?? Date.now()
+    const recentOpenerClick = Boolean(this.lastPageActivation?.tabId === tabId && now - this.lastPageActivation.at <= popupClickWindowMs)
     this.closing.add(tabId); this.publish()
     try {
-      if (this.current?.tab.tab_id === tabId && next) { this.selectTab(next.tab_id); await this.waitPainted(this.current?.attachmentRevision, 2000) }
+      if (this.current?.tab.tab_id === tabId && next && !recentOpenerClick) { this.selectTab(next.tab_id); await this.waitPainted(this.current?.attachmentRevision, 2000) }
       await this.run("close", undefined, tabId)
     } finally { this.closing.delete(tabId); this.publish() }
   }
@@ -1394,8 +1396,10 @@ export class KernelBrowserController {
         const openedDuringClose = result?.active_tab_id && beforeCloseIds && !beforeCloseIds.has(result.active_tab_id)
           ? this.tabs.find(tab => tab.tab_id === result.active_tab_id)
           : undefined
-        if (openedDuringClose && this.current?.tab.tab_id !== openedDuringClose.tab_id) {
-          this.attach(openedDuringClose, this.generation, this.guarded(client, binding))
+        const nextAfterClose = openedDuringClose
+          ?? (!this.current ? (result?.active_tab_id ? this.tabs.find(tab => tab.tab_id === result.active_tab_id) : undefined) ?? this.tabs[0] : undefined)
+        if (nextAfterClose && this.current?.tab.tab_id !== nextAfterClose.tab_id) {
+          this.attach(nextAfterClose, this.generation, this.guarded(client, binding))
         }
       } else {
         const priorActive = this.activeTabId

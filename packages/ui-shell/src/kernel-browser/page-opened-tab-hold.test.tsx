@@ -412,6 +412,8 @@ test("Row 3123 (phone): phone layout shows exactly one loading bar while the cov
   harness.setTabs([{ ...tab1, active: false }, tab2], "ph-2")
   await act(async () => { await controller.refreshWindowAccess(true) })
   assert.equal(dom.window.document.querySelectorAll(".kernel-browser-tab-loading-bar").length, 1, "phone shows exactly one loading bar while cover is active")
+  await waitFor(() => Boolean(dom.window.document.querySelector(".kernel-browser-tab-loading-spinner")), 2200, "phone drops cover to spinner after 1500 ms cap")
+  assert.equal(dom.window.document.querySelectorAll(".kernel-browser-tab-loading-bar").length, 1, "phone keeps exactly one loading bar after 1500 ms cap expires")
 })
 
 test("Row 3123 (l22net Cases 1-4): wheel never sends show_tab, 2nd viewer follows immediately, opener self-close and X-close (after or before poll) land on new tab, never /third", async t => {
@@ -614,5 +616,50 @@ test("Row 3123 (cal1 #1 & #2): Room withoutBand wheel still claims when another 
   )
   await cOrderB.refreshWindowAccess(true)
   assert.equal(cOrderB.current?.tab.tab_id, "cal1-p-src", "other device's return to opener stays in front")
+  void dom
+})
+
+test("Row 3123 (l22net Cases 0/1/3/4): passive claimTab skips redundant show_tab with 2+ tabs when already active; X-close after click skips /third flash; phone cap expiry keeps 1 loading bar", async t => {
+  const { dom, onCleanup } = setupDom(t)
+  resetForegroundClaim()
+
+  const third: Tab = { tab_id: "l22f-third", url: "https://site.example/third", title: "Third", document_id: "doc-t", generation: 1, active: false, ready: true, can_go_back: false, can_go_forward: false }
+  const src: Tab = { tab_id: "l22f-src", url: "https://site.example/src", title: "Src", document_id: "doc-s", generation: 1, active: true, ready: true, can_go_back: false, can_go_forward: false }
+  const dest: Tab = { tab_id: "l22f-dest", url: "https://site.example/dest", title: "Dest", document_id: "doc-d", generation: 1, active: true, ready: true, can_go_back: false, can_go_forward: false, opener_tab_id: "l22f-src" }
+
+  // 1. With 2+ tabs open, passive pointerdown/wheel claimTab on ALREADY-ACTIVE opener sends ZERO show_tab.
+  let now = 120_000
+  const h = createHarness([third, src], "l22f-src")
+  const c = new KernelBrowserController({ client: () => h.client, bindingKey: () => "owner/l22f", focused: true, now: () => now })
+  onCleanup(() => { h.cleanup(); c.dispose() })
+  await c.refreshWindowAccess(true)
+  c.presented(c.current?.attachmentRevision)
+  const beforePassive = h.commands.length
+  c.claimTab("l22f-src", false, true)
+  c.claimTab("l22f-src", false, false)
+  await wait(15)
+  assert.deepEqual(
+    h.commands.slice(beforePassive).filter(cmd => cmd.op === "show_tab"),
+    [],
+    "passive claimTab on already-active opener with 2+ tabs must send zero show_tab",
+  )
+
+  // 2. Case 4 zero-flash: clicking X-close on opener right after clicking a popup link must NOT select /third before close replies.
+  const seenCurrents: string[] = []
+  const unsub = c.subscribe(() => { if (c.current) seenCurrents.push(c.current.tab.tab_id) })
+  onCleanup(unsub)
+  now += 100
+  const origSend = h.client.send.bind(h.client)
+  h.client.send = (async (req: unknown, opts?: unknown) => {
+    const cmd = (req as { KernelBrowser?: { command?: { op?: string; tab_id?: string } } })?.KernelBrowser?.command
+    if (cmd?.op === "close" && cmd.tab_id === "l22f-src") {
+      h.setTabs([third, dest], "l22f-dest")
+      return { KernelBrowser: { result: { generation: 1, revision: "rev-close-zero-flash", active_tab_id: "l22f-dest", tabs: [third, dest] } } }
+    }
+    return await origSend(req as never, opts as never)
+  }) as typeof h.client.send
+  await c.close("l22f-src")
+  assert.equal(c.current?.tab.tab_id, "l22f-dest", "X-close lands directly on newly opened popup")
+  assert.equal(seenCurrents.includes("l22f-third"), false, "X-close after popup click must never flash /third into controller.current")
   void dom
 })
