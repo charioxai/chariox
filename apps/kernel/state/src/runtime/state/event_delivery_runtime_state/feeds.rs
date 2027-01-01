@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod reader;
+
 use super::{refused, EventClaimSet, KernelRuntimeState};
 use crate::durable_state::workflow_notifications::NotificationOperation;
 use crate::session::{unix_epoch_ms, DEFAULT_LOCAL_USER_ID};
@@ -133,7 +135,9 @@ impl KernelRuntimeState {
         }
         if data["kind"] != "advisory"
             || !data["affected"].is_array()
-            || !data["id"].is_string()
+            || !data["id"].as_str().is_some_and(
+                crate::durable_state::workflow_notifications::software_updates::advisory_id,
+            )
             || !data["modified"].is_string()
         {
             return refused(&delivery, "invalid software security warning");
@@ -159,6 +163,9 @@ impl KernelRuntimeState {
             AegsManagementHttpClient,
         };
 
+        if let Some(connection) = self.feed_connection()? {
+            return self.refresh_software_archive(connection).await;
+        }
         let registry = self.event_connection_registry();
         // Never replace a revoked or expired record by silently creating another.
         if !registry

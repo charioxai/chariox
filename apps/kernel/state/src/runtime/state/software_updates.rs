@@ -87,9 +87,14 @@ impl KernelRuntimeOwnedState {
     /// No local lookup result becomes part of a remote subscription or a fetch.
     pub fn apply_software_updates(&self, owner: &str, facts: &[Value]) -> Result<(), DaemonError> {
         let home = self.config_projection.snapshot().daemon_id;
+        let mut first_error = None;
         for project in self.followed_software_projects(owner)? {
-            software_updates::apply_batch(&self.durable_state_store, &home, &project, facts)?;
+            if let Err(error) =
+                software_updates::apply_batch(&self.durable_state_store, &home, &project, facts)
+            {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }

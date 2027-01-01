@@ -181,6 +181,7 @@ pub(crate) async fn run_event_delivery_connector(
     tokio::select! {
         _ = run_event_delivery_connector_with_queue(runtime_state, config, shutdown, delivery_queue) => {}
         _ = async {
+            let mut delay = AEGS_RECONCILIATION_INTERVAL;
             loop {
                 if let Err(error) = feeds.ensure_software_updates_connection().await {
                     crate::logging::warn_with_fields(
@@ -188,11 +189,18 @@ pub(crate) async fn run_event_delivery_connector(
                         "Software updates connection could not be prepared",
                         serde_json::json!({"error": error}),
                     );
+                    delay = software_retry_delay(delay);
+                } else {
+                    delay = AEGS_RECONCILIATION_INTERVAL;
                 }
-                tokio::time::sleep(AEGS_RECONCILIATION_INTERVAL).await;
+                tokio::time::sleep(delay).await;
             }
         }, if enabled => {}
     }
+}
+
+fn software_retry_delay(previous: Duration) -> Duration {
+    (previous * 2).min(Duration::from_secs(5 * 60))
 }
 
 async fn run_event_delivery_connector_with_queue(
@@ -380,6 +388,7 @@ async fn connect_once(
                             "AEDS connection established",
                             serde_json::json!({"url": url}),
                         );
+                        runtime_state.owned.software_archive_refresh.store(true, std::sync::atomic::Ordering::Release);
                         record_connected();
                     }
                     AedsToKernelMessage::RoutesReconciled { conflicts, .. } => {
@@ -750,6 +759,15 @@ fn notify_test_rejected_delivery(delivery_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_updates_backoff_only_delays_feed_discovery() {
+        let mut delay = AEGS_RECONCILIATION_INTERVAL;
+        for seconds in [60, 120, 240, 300, 300] {
+            delay = software_retry_delay(delay);
+            assert_eq!(delay.as_secs(), seconds);
+        }
+    }
 
     /// An AEDS stand-in speaks first: the challenge a kernel must sign.
     async fn send_challenge(
