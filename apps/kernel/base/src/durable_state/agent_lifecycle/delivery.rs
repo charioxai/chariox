@@ -551,8 +551,11 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         } => {
             for sequence in sequences {
                 tx.execute(
-                    "INSERT OR IGNORE INTO agent_inbox_shown(sequence) SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence=?3",
-                    params![room, agent, sql_integer(sequence)?],
+                    "INSERT OR IGNORE INTO agent_inbox_shown(sequence,read_task)
+                     SELECT sequence, CASE WHEN json_extract(payload,'$.kind')='message'
+                       AND json_extract(payload,'$.state')='pending' THEN ?4 END
+                     FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence=?3",
+                    params![room, agent, sql_integer(sequence)?, reader.as_ref().map(|r| &r.task)],
                 )
                 .map_err(sql)?;
                 super::replies::read_in_turn(tx, &room, &agent, sequence, reader.as_ref())?;

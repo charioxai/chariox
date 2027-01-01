@@ -273,6 +273,8 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     outside::initialize(db)?;
     created_peers::initialize(db)?;
     peer_follows::initialize(db)?;
+    peer_follows::add_column(db, "agent_inbox_shown", "read_task", "TEXT")?;
+    db.execute_batch("CREATE INDEX IF NOT EXISTS agent_inbox_read_task ON agent_inbox_shown(read_task) WHERE read_task IS NOT NULL").map_err(sql)?;
     deadlines::initialize(db)?;
     wakes::initialize(db)?;
     backfill_inbox_indexes(db)?;
@@ -3172,7 +3174,8 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
     e.sequence = tx.last_insert_rowid() as u64;
     e.arrived_at_ms = Some(crate::session::unix_epoch_ms());
     save_event(tx, &e)?;
-    if let Some(task) = e.occurrence_id.strip_prefix("child-finished-") {
+    // An explicit wait still needs its own wake when the finish was only filed.
+    if let Some(task) = e.occurrence_id.strip_prefix("child-finished-").filter(|_| !e.quiet_notice()) {
         tx.execute("UPDATE agent_inbox SET payload=json_set(payload,'$.state','handled') WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind') IN ('source_completed','source_lost') AND json_extract(payload,'$.state')='pending'", params![room, agent, format!("task-terminal-{task}")]).map_err(sql)?;
     }
     Ok(e)
@@ -3186,7 +3189,7 @@ fn folded_into_handled_child_end(
     let Some(task) = e.occurrence_id.strip_prefix("task-terminal-") else {
         return Ok(false);
     };
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished' AND json_extract(payload,'$.state')='handled') OR EXISTS(SELECT 1 FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?4 AND occurrence_id=?2)", params![e.room_id, e.agent_id, format!("child-finished-{task}"), format!("worker-result-returned:{task}")], |r| r.get(0)).map_err(sql)
+    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished' AND coalesce(json_extract(payload,'$.payload.quiet'),0)<>1 AND json_extract(payload,'$.state')='handled') OR EXISTS(SELECT 1 FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?4 AND occurrence_id=?2)", params![e.room_id, e.agent_id, format!("child-finished-{task}"), format!("worker-result-returned:{task}")], |r| r.get(0)).map_err(sql)
 }
 /// Prefix of the occurrence id of a workflow run's end: `<prefix><run id>-<completed at ms>`.
 pub const RUN_END_OCCURRENCE: &str = "source-terminal-";
@@ -3220,7 +3223,7 @@ fn receipt_folded(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonEr
         return Ok(false);
     }
     // A blocking call that returned the worker's result told that end too.
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished') OR EXISTS(SELECT 1 FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?4 AND occurrence_id=?2)", params![e.room_id, e.agent_id, format!("child-finished-{task}"), format!("worker-result-returned:{task}")], |r| r.get(0)).map_err(sql)
+    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished' AND coalesce(json_extract(payload,'$.payload.quiet'),0)<>1) OR EXISTS(SELECT 1 FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?4 AND occurrence_id=?2)", params![e.room_id, e.agent_id, format!("child-finished-{task}"), format!("worker-result-returned:{task}")], |r| r.get(0)).map_err(sql)
 }
 // Retain occurrence identity for replay dedup; age the delivered message window.
 // Source outcomes and unresolved reply links keep their handling authority.

@@ -338,6 +338,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             if !task_exists {
                 return Ok(Outcome::Saved);
             }
+            let settling = terminal.is_some();
             if let Some(terminal) = terminal {
                 apply(tx, *terminal)?;
             }
@@ -345,30 +346,43 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             crate::secret_redaction::redact_json_secrets(&mut delivery);
             tx.execute(
                 "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer)
-                 VALUES(?1,?2,'published',0,?3) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
-                params![room, publication_source(&task), encode(&delivery)?],
+                 VALUES(?1,?2,'published',0,?3) ON CONFLICT(room_id,source_id,occurrence_id)
+                 DO UPDATE SET success=0,public_answer=excluded.public_answer
+                 WHERE ?4 AND success=1 AND public_answer='{\"progress\":true}'",
+                params![room, publication_source(&task), encode(&delivery)?, settling],
             )
             .map_err(sql)?;
             Ok(Outcome::Saved)
         }
         Operation::TaskPublished { room, task, event } => {
-            let task_exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE task_id = ?1 AND room_id = ?2 LIMIT 1)",
-                    params![task, room],
-                    |row| row.get(0),
-                )
-                .map_err(sql)?;
-            if !task_exists {
-                return Ok(Outcome::Saved);
-            }
-            if let Some(e) = event {
+            let settled: Option<bool> = tx.query_row(
+                "SELECT terminal_outcome_recorded FROM agent_tasks WHERE task_id=?1 AND room_id=?2",
+                params![task,room], |row| row.get(0)
+            ).optional().map_err(sql)?;
+            let Some(settled) = settled else { return Ok(Outcome::Saved) };
+            // Only a quiet progress report for an assigned result leaves a
+            // second telling due. Record that fact atomically with the event.
+            let mut progress = false;
+            if let Some(mut e) = event {
+                if e.payload["success"] == true && e.payload["deadline_reached"] != true
+                    && e.payload["continues_in_task"].is_null()
+                    && e.payload["background_work_still_running"].as_array().is_some_and(|v| !v.is_empty())
+                    && finish_notice::assignment(tx, &e)? == Some(finish_notice::Notify::Results)
+                {
+                    if settled {
+                        // The terminal claim won the race with this delivery.
+                        e.payload.as_object_mut().unwrap().remove("background_work_still_running");
+                    } else {
+                        progress = true;
+                        e.occurrence_id = format!("child-progress-{task}");
+                    }
+                }
                 super::event(tx, e)?;
             }
             tx.execute(
-                "UPDATE agent_source_occurrences SET success=1,public_answer=NULL
+                "UPDATE agent_source_occurrences SET success=1,public_answer=?3
                  WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published'",
-                params![room, publication_source(&task)],
+                params![room, publication_source(&task), progress.then_some(r#"{"progress":true}"#)],
             )
             .map_err(sql)?;
             Ok(Outcome::Saved)

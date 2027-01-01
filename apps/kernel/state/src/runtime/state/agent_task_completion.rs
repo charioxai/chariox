@@ -244,7 +244,7 @@ impl KernelRuntimeState {
         };
         let failure = failure.or(recovered.as_ref());
         let (success, answer) = self.task_source_answer(task, failure, public_answer.as_ref());
-        self.report_peer_turn_end(task, success, answer)?;
+        self.report_peer_end(task, success, answer, success)?;
         self.publish_to_parent_once(task, failure, public_answer.as_ref(), None)
             .await
     }
@@ -277,9 +277,19 @@ impl KernelRuntimeState {
         success: bool,
         public_answer: Option<serde_json::Value>,
     ) -> Result<(), DaemonError> {
-        // Several yielded turns can share a task. A terminal turn shares its occurrence
-        // with the eventual task publication, even if background work delays that.
-        let occurrence = if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled) {
+        self.report_peer_end(task, success, public_answer, false)
+    }
+
+    fn report_peer_end(
+        &self,
+        task: &AgentTaskExecution,
+        success: bool,
+        public_answer: Option<serde_json::Value>,
+        progress: bool,
+    ) -> Result<(), DaemonError> {
+        // The successful turn that left work running is progress. Its id
+        // must not consume the task's eventual result on either kernel.
+        let occurrence = if !progress && matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled) {
             format!("task-terminal-{}", task.task_id)
         } else {
             format!("task-terminal-turn-{}", task.prompt_id)

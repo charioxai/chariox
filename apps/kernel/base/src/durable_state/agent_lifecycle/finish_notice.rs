@@ -53,6 +53,10 @@ pub(super) fn retain_decision(previous: &InboxEvent, incoming: &mut InboxEvent) 
 }
 
 fn already_sent(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
+    // Only an urgent delivery at the end of this turn can stand in for
+    // its result. Compare arrival and finish on the receiving clock.
+    let now = crate::session::unix_epoch_ms();
+    let since = now.saturating_sub(10_000);
     if e.kind == "peer_event" && e.source_id.contains('/') {
         let mut parts = e.source_id.splitn(3, '/');
         let (Some(kernel), Some(room), Some(agent), Some(prompt)) = (
@@ -70,13 +74,15 @@ fn already_sent(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonErro
             AND json_valid(payload) AND json_extract(payload,'$.kind')='message'
             AND json_extract(payload,'$.payload.sender_room_id')=?4
             AND json_extract(payload,'$.payload.sender_prompt_id')=?5
+            AND json_extract(payload,'$.urgent')=1
+            AND json_extract(payload,'$.arrived_at_ms') BETWEEN ?6 AND ?7
             AND json_extract(payload,'$.state') NOT IN ('failed','expired'))",
                 params![
                     e.room_id,
                     e.agent_id,
                     format!("peer:{kernel}:{agent}"),
                     room,
-                    prompt
+                    prompt, since, now
                 ],
                 |r| r.get(0),
             )
@@ -94,16 +100,42 @@ fn already_sent(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonErro
         JOIN agent_inbox i ON i.sequence=sent.sequence
         WHERE sent.task_id=?1 AND i.room_id=?2 AND i.agent_id=?3 AND i.source_id=?4
         AND json_extract(i.payload,'$.kind')='message'
+        AND json_extract(i.payload,'$.urgent')=1
+        AND json_extract(i.payload,'$.arrived_at_ms') BETWEEN ?5 AND ?6
+        AND json_extract(t.payload,'$.last_progress_at_ms')<=json_extract(i.payload,'$.arrived_at_ms')
         AND json_extract(i.payload,'$.state') NOT IN ('failed','expired'))",
-        params![task, e.room_id, e.agent_id, e.source_id],
+        params![task, e.room_id, e.agent_id, e.source_id, since, now],
         |row| row.get(0),
     )
     .map_err(sql)
 }
 
+/// A turn may have begun with a batch, received a steer, or read a
+/// pending brief from its inbox. Keep the sender of every such brief.
+pub(super) fn briefs(
+    tx: &Transaction<'_>, room: &str, agent: &str, task: &str, kernel: Option<&str>,
+) -> Result<Vec<InboxEvent>, DaemonError> {
+    let mut statement = tx.prepare_cached(
+        "WITH prompts(id) AS (SELECT ?3 UNION SELECT prompt_id FROM agent_tasks
+          WHERE room_id=?1 AND agent_id=?2 AND task_id=?3)
+         SELECT payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence IN (
+           SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
+             AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') END IN (SELECT id FROM prompts)
+           UNION SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
+             AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.target_prompt_id') END IN (SELECT id FROM prompts)
+           UNION SELECT sequence FROM agent_inbox_shown WHERE read_task=?3)
+         AND json_valid(payload) AND json_extract(payload,'$.kind')='message'
+         AND json_extract(payload,'$.payload.sender_kernel_id') IS ?4
+         AND json_extract(payload,'$.state') NOT IN ('failed','expired')
+         ORDER BY sequence"
+    ).map_err(sql)?;
+    let rows = statement.query_map(params![room,agent,task,kernel], |r| r.get::<_,String>(0)).map_err(sql)?;
+    rows.map(|row| decode(&row.map_err(sql)?)).collect()
+}
+
 /// The first prompt identifies the task even after a later wake has
 /// continued it. A message merely delivered to a different task is unrelated.
-fn assignment(tx: &Transaction<'_>, e: &InboxEvent) -> Result<Option<Notify>, DaemonError> {
+pub(super) fn assignment(tx: &Transaction<'_>, e: &InboxEvent) -> Result<Option<Notify>, DaemonError> {
     let p = &e.payload;
     let mode = |v: &Value| serde_json::from_value::<Notify>(v.clone()).unwrap_or_default();
     if p["unrelated_turn"] == true {
@@ -121,23 +153,11 @@ fn assignment(tx: &Transaction<'_>, e: &InboxEvent) -> Result<Option<Notify>, Da
         return Ok(Some(mode(&p["notify"])));
     }
     let room = p["child_room_id"].as_str().unwrap_or(&e.room_id);
-    let brief: Option<String> = tx
-        .query_row(
-            "SELECT payload FROM agent_inbox
-         WHERE room_id=?1 AND agent_id=?2
-           AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') END=?3
-           AND source_id=?4 AND json_extract(payload,'$.kind')='message'
-           AND coalesce(json_extract(payload,'$.payload.sender_room_id'),room_id)=?5
-           AND json_extract(payload,'$.state') NOT IN ('failed','expired')
-         ORDER BY sequence LIMIT 1",
-            params![room, e.source_id, task, e.agent_id, e.room_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sql)?;
-    if let Some(brief) = brief {
-        let brief: InboxEvent = decode(&brief)?;
-        return Ok(Some(mode(&brief.payload["notify"])));
+    for brief in briefs(tx, room, &e.source_id, task, None)? {
+        if brief.source_id == e.agent_id
+            && brief.payload["sender_room_id"].as_str().unwrap_or(room) == e.room_id {
+            return Ok(Some(mode(&brief.payload["notify"])));
+        }
     }
     // A delegate may have started directly at spawn without an inbox message.
     let bound:bool=tx.query_row(
@@ -149,6 +169,22 @@ fn assignment(tx: &Transaction<'_>, e: &InboxEvent) -> Result<Option<Notify>, Da
               AND json_extract(ob.value,'$.completion_task_id')=?4)",
         params![e.room_id,e.agent_id,e.source_id,task],|r|r.get(0)).map_err(sql)?;
     Ok(bound.then_some(Notify::Results))
+}
+
+// A successful turn that left work behind can have two occurrences.
+ // Every-turn followers have already heard that turn at the first one.
+fn already_told_turn(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
+    if e.kind != "peer_event" || e.payload["waiting"] == true {
+        return Ok(false);
+    }
+    let Some(prompt) = e.payload["turn"]["turn_ref"].as_str() else { return Ok(false) };
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
+         AND source_id=?3 AND occurrence_id=?4 AND json_extract(payload,'$.kind')='peer_event'
+         AND json_extract(payload,'$.payload.notify')='every_turn'
+         AND coalesce(json_extract(payload,'$.payload.quiet'),0)<>1)",
+        params![e.room_id,e.agent_id,e.source_id,format!("task-terminal-turn-{prompt}")], |r|r.get(0)
+    ).map_err(sql)
 }
 
 fn outcome_label(p: &Value) -> &'static str {
@@ -189,7 +225,8 @@ pub(super) fn record(tx: &Transaction<'_>, e: &mut InboxEvent) -> Result<(), Dae
             (true, "waiting in a newer task")
         }
         _ if p["success"] == false || p["deadline_reached"] == true => (false, outcome_label(p)),
-        _ if p["worked_since"] == true => (true, "earlier turn ended"),
+        _ if p["worked_since"] == true && assignment(tx,e)?.is_none() => (true, "earlier turn ended"),
+        _ if already_told_turn(tx, e)? => (true, "turn already reported"),
         _ if already_sent(tx, e)? => (true, "result sent by message"),
         _ => {
             let assignment = assignment(tx, e)?;

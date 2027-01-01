@@ -5,6 +5,7 @@
 //! facts even if the agent has since taken up another task.
 use super::{finish_notice::Notify, *};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerNotice {
@@ -12,7 +13,8 @@ pub struct PeerNotice {
     pub continuing: bool,
     pub replaced: bool,
     pub started_by_creator: bool,
-    pub requester: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requesters: BTreeMap<String, Notify>,
     pub notify: Option<Notify>,
 }
 
@@ -53,21 +55,13 @@ pub(super) fn facts(
             |row| row.get(0),
         )
         .map_err(sql)?;
-    let brief:Option<String>=tx.query_row(
-        "SELECT payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
-        AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') END=?3
-        AND json_extract(payload,'$.kind')='message' AND json_extract(payload,'$.payload.sender_kernel_id') IS ?4
-        AND json_extract(payload,'$.state') NOT IN ('failed','expired')
-        ORDER BY sequence LIMIT 1", params![room,agent,task.task_id,kernel],|r|r.get(0)
-    ).optional().map_err(sql)?;
-    let brief = brief.map(|v| decode::<InboxEvent>(&v)).transpose()?;
-    let requester = brief
-        .as_ref()
-        .and_then(|b| b.payload["sender_agent_id"].as_str())
-        .map(str::to_owned);
-    let notify = brief
-        .and_then(|b| serde_json::from_value(b.payload["notify"].clone()).ok())
-        .or(task.notify);
+    let mut requesters = BTreeMap::new();
+    for brief in finish_notice::briefs(tx,room,agent,&task.task_id,kernel)? {
+        if let Some(sender) = brief.payload["sender_agent_id"].as_str() {
+            let mode = serde_json::from_value(brief.payload["notify"].clone()).unwrap_or_default();
+            requesters.entry(sender.to_owned()).or_insert(mode);
+        }
+    }
     let started_by_creator = task.task_id == format!("spawn-prompt-{agent}");
     let continuing = intermediate
         || task
@@ -79,8 +73,8 @@ pub(super) fn facts(
         continuing,
         replaced,
         started_by_creator,
-        requester,
-        notify,
+        requesters,
+        notify: task.notify,
     }))
 }
 
@@ -95,12 +89,10 @@ pub(super) fn attach(
         heard_by,
         EndHeardBy::Creator | EndHeardBy::CreatorAndFollower
     );
-    let assigned =
-        notice.requester.as_deref() == Some(agent) || (creator && notice.started_by_creator);
-    if assigned {
-        if let Some(mode) = notice.notify {
-            payload["notify"] = serde_json::json!(mode);
-        }
+    if let Some(mode) = notice.requesters.get(agent).copied().or_else(|| {
+        (creator && (notice.started_by_creator || notice.notify.is_some())).then(|| notice.notify.unwrap_or_default())
+    }) {
+        payload["notify"] = serde_json::json!(mode);
     } else if heard_by == EndHeardBy::Creator {
         payload["unrelated_turn"] = true.into();
     }
@@ -121,11 +113,8 @@ pub(super) fn waiting_child(
     id: &str,
     facts: &PeerNotice,
 ) -> Result<(), DaemonError> {
-    let assigned = match &facts.requester {
-        Some(requester) => requester == &parent.agent,
-        None => facts.started_by_creator || facts.notify.is_some(),
-    };
-    if !assigned {
+    let mode = facts.requesters.get(&parent.agent).copied().or(facts.notify);
+    if mode.is_none() && !facts.started_by_creator {
         return Ok(());
     }
     let followed: bool = tx
@@ -143,7 +132,7 @@ pub(super) fn waiting_child(
         "child_task_id": parent.task, "child_alias": parent.alias,
         "success": true, "event": "turn_ended", "waiting": true,
         "turn": {"agent_id": source, "turn_ref": facts.prompt},
-        "notify": facts.notify.unwrap_or_default(),
+        "notify": mode.unwrap_or_default(),
     });
     if facts.replaced {
         payload["replaced"] = true.into();
