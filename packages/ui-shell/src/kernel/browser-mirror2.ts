@@ -673,7 +673,7 @@ export class BrowserMirror2Renderer {
   private localScrollByTarget = new WeakMap<Node, number>()
   private scrollAnsweredByTarget = new WeakMap<Node, number>()
   private kernelOwnsByTarget = new WeakMap<Node, boolean>()
-  private rootScrollReplies = new Set<{ epoch: { document_id: string }; resetSerial: number }>()
+  private rootScrollReplies = new Set<{ epoch: { document_id: string }; resetSerial: number; serial: number }>()
   private scrollReplies = new Set<{epoch:{document_id:string}; action: Mirror2Input}>() // scroll_to inputs sent and not yet answered: the kernel's reports may predate them
   private scrollAnsweredAt = -Infinity
   private kernelOwnsScroll = true
@@ -689,6 +689,7 @@ export class BrowserMirror2Renderer {
   private kernelScrollAck: number | null = null
   private rootScrollAckExpected = 0
   private resetScrollAckUncertain = false
+  private resetScrollAckSerial = 0
   private forwardedWheelAt = -Infinity
   private forwardedWheelDir: [number, number] = [0, 0]
   private lastKernelWheelScrollAt = -Infinity
@@ -1191,7 +1192,9 @@ export class BrowserMirror2Renderer {
       for (let i = this.queue.length - 1; i >= 0; i--) {
         const entry = this.queue[i]!
         if (entry.action.kind === 'scroll_to' && entry.action.node_id === action.node_id) {
-          entry.action = action; entry.epoch = epoch; entry.resetSerial = this.resetSerial; return
+          entry.action = action; entry.epoch = epoch; entry.resetSerial = this.resetSerial
+          if (action.node_id === null) this.rootScrollExpected = Math.max(this.rootScrollExpected, entry.serial)
+          return
         }
         if (entry.action.kind !== 'scroll_to' && !pointerOnly(entry.action)) break
       }
@@ -1539,6 +1542,12 @@ export class BrowserMirror2Renderer {
               if (!echoFailed) this.rootScrollIncluded = Math.max(this.rootScrollIncluded, next.serial)
               else {
                 if (next.serial === this.rootScrollExpected) this.rootScrollExpected = 0 // it never arrives: the kernel's position counts
+                if (next.serial === this.resetScrollAckSerial) {
+                  let remaining = this.rootScrollIncluded
+                  for (const q of this.rootScrollReplies) if (q.resetSerial !== this.resetSerial) remaining = Math.max(remaining, q.serial)
+                  for (const q of this.queue) if (q.action.kind === 'scroll_to' && q.action.node_id === null && q.resetSerial !== this.resetSerial) remaining = Math.max(remaining, q.serial)
+                  this.resetScrollAckSerial = remaining
+                }
                 if (countedRootScrollAck && next.resetSerial === this.resetSerial) this.rootScrollAckExpected = Math.max(this.kernelScrollAck ?? 0, this.rootScrollAckExpected - 1)
               }
             }
@@ -2408,8 +2417,13 @@ export class BrowserMirror2Renderer {
     const rx = glide.tx - prevX, ry = glide.ty - prevY
     const alpha = 1 - Math.exp(-dt / glide.tau)
     const done = Math.hypot(rx * (1 - alpha), ry * (1 - alpha)) < 0.75
-    const nextX = done ? glide.tx : prevX + rx * alpha
-    const nextY = done ? glide.ty : prevY + ry * alpha
+    const stepAxis = (prev: number, rem: number, target: number): number => {
+      if (done || Math.abs(rem) <= 1) return target
+      const step = rem * alpha
+      return prev + (Math.abs(step) < 1 ? Math.sign(rem) : step)
+    }
+    const nextX = stepAxis(prevX, rx, glide.tx)
+    const nextY = stepAxis(prevY, ry, glide.ty)
     const prev = this.applying
     this.applying = true
     try {
@@ -2462,7 +2476,8 @@ export class BrowserMirror2Renderer {
         && !this.queue.some(q => q.resetSerial === this.resetSerial && q.action.kind === 'scroll_to' && q.action.node_id === null)
         && this.positionAskedFor !== this.rootScrollAckExpected
     }
-    return this.rootScrollIncluded >= this.rootScrollExpected && this.positionAskedFor !== this.rootScrollExpected
+    const expected = Math.max(this.rootScrollExpected, this.resetScrollAckSerial)
+    return this.rootScrollIncluded >= expected && this.positionAskedFor !== expected
   }
   private flushDeferredScrolls(): void {
     if (this.disposed || this.applying || this.navigation.holding || !this.doc) return
@@ -2480,7 +2495,7 @@ export class BrowserMirror2Renderer {
         this.scrollSentByTarget.delete(this.doc)
       }
       if (this.positionDue() && !this.targetScrolling(this.doc)) {
-        this.positionAskedFor = this.kernelScrollAck !== null && !this.resetScrollAckUncertain ? this.rootScrollAckExpected : this.rootScrollExpected
+        this.positionAskedFor = this.kernelScrollAck !== null && !this.resetScrollAckUncertain ? this.rootScrollAckExpected : Math.max(this.rootScrollExpected, this.resetScrollAckSerial)
         this.onPositionDue?.()
       }
     } finally { this.applying = false }
@@ -2916,6 +2931,7 @@ export class BrowserMirror2Renderer {
         return
       }
       if (!forward) {
+        if (doc === this.doc && this.kernelScrollGlide) this.cancelKernelScrollGlide(true)
         const hitTarget = target(event)
         const rootDoc = this.doc, rootView = rootDoc?.defaultView
         const x = view.scrollX, y = view.scrollY
@@ -4278,7 +4294,20 @@ export class BrowserMirror2Renderer {
       if (packet.reset) {
         this.rootScrollExpected = 0 // a rebuilt page starts at the kernel's position; a scroll still under way is sent again below
         this.positionAskedFor = 0
-        this.resetScrollAckUncertain = packet.document_id === this.documentId && this.rootScrollReplies.size > 0
+        let preResetRootSerial = 0
+        if (packet.document_id === this.documentId) {
+          if (this.resetScrollAckUncertain && includedScroll !== undefined && includedScroll < this.resetScrollAckSerial) {
+            preResetRootSerial = this.resetScrollAckSerial
+          }
+          for (const q of this.rootScrollReplies) preResetRootSerial = Math.max(preResetRootSerial, q.serial)
+          for (const q of this.queue) {
+            if (q.action.kind === 'scroll_to' && q.action.node_id === null && q.resetSerial !== this.resetSerial) {
+              preResetRootSerial = Math.max(preResetRootSerial, q.serial)
+            }
+          }
+        }
+        this.resetScrollAckSerial = preResetRootSerial
+        this.resetScrollAckUncertain = preResetRootSerial > 0
         if (typeof packet.scroll_ack === 'number') {
           this.kernelScrollAck = packet.scroll_ack
           this.rootScrollAckExpected = packet.scroll_ack
@@ -4288,7 +4317,18 @@ export class BrowserMirror2Renderer {
         }
       } else if (typeof packet.scroll_ack === 'number') {
         this.kernelScrollAck = this.kernelScrollAck === null ? packet.scroll_ack : Math.max(this.kernelScrollAck, packet.scroll_ack)
-        if (this.resetScrollAckUncertain && this.rootScrollReplies.size === 0) this.resetScrollAckUncertain = false
+        const hasAnyQueuedRootScrollTo = this.queue.some(q => q.action.kind === 'scroll_to' && q.action.node_id === null)
+        const requiredIncluded = Math.max(this.rootScrollExpected, this.resetScrollAckSerial)
+        if (
+          this.resetScrollAckUncertain
+          && this.rootScrollReplies.size === 0
+          && !hasAnyQueuedRootScrollTo
+          && (includedScroll === undefined || includedScroll >= requiredIncluded)
+        ) {
+          this.resetScrollAckUncertain = false
+          this.resetScrollAckSerial = 0
+          this.rootScrollAckExpected = this.kernelScrollAck
+        }
       }
       const hasQueuedRootScrollTo = this.queue.some(q => q.resetSerial === this.resetSerial && q.action.kind === 'scroll_to' && q.action.node_id === null)
       const useScrollAck = this.kernelScrollAck !== null && !this.resetScrollAckUncertain

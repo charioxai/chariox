@@ -583,3 +583,256 @@ test('Row 3049: validateMirror2Packet accepts non-negative integer scroll_ack an
     await mirror.close()
   }
 })
+
+test('Row 3049 (P1a): same-document reset with pre-reset scroll_to A in flight never lets stale packet between A and B snap scroll backward', async () => {
+  const env = makeWheelHandoffEnv()
+  try {
+    env.setAutoResolve(null)
+    // Establish document d1 at y = 800 with scroll_ack = 5.
+    await env.applyPacket({ reset: true, sequence: 1, scroll: [0, 800], scroll_ack: 5 } as Partial<Mirror2Packet>, 0)
+    assert.equal(env.view.scrollY, 800)
+
+    // Scroll locally so pre-reset root scroll_to A is dispatched and stays in flight (rootScrollReplies.size === 1).
+    env.dispatchWheel(env.plainEl, { deltaY: 120 })
+    env.stepRaf(16)
+    await pause(5)
+    assert.equal(env.sent.length, 1, 'pre-reset scroll_to A must be in flight')
+    const entryA = env.sent[0]!
+    assert.equal(entryA.action.kind, 'scroll_to')
+    entryA.written?.()
+    // Advance local wheel target further to y = 1200 before same-doc reset arrives (920 + 280 = 1200).
+    env.dispatchWheel(env.plainEl, { deltaY: 280 })
+
+    // Same-document reset arrives while A is still in flight (scroll_ack = 5).
+    // apply() keeps wheel target (1200), sets resetScrollAckUncertain = true, and enqueues post-reset scroll_to B(0, 1200).
+    await env.applyPacket({ reset: true, sequence: 2, scroll: [0, 800], scroll_ack: 5 } as Partial<Mirror2Packet>, 0)
+    assert.equal(env.view.scrollY, 1200, 'same-doc reset keeps viewer scroll target')
+    await pause(5)
+
+    // Both A and B complete their replies (rootScrollReplies.size -> 0), and local scrolling settles (handoff).
+    env.stepRaf(16)
+    for (let round = 0; round < 4; round++) {
+      for (const s of env.sent) { s.written?.(); s.resolve() }
+      await pause(5)
+    }
+    const entryB = env.sent.find((s, idx) => idx > 0 && s.action.kind === 'scroll_to')
+    assert.ok(entryB, 'post-reset scroll_to B must dispatch')
+    // Advance past local scroll cooldown so targetScrolling(doc) is false (same effect as handoff settleLocalScroll).
+    env.advanceTime(2000)
+    const internal = env.renderer as unknown as {
+      rootScrollReplies: Set<unknown>
+      targetScrolling: (target: unknown) => boolean
+    }
+    assert.equal(internal.rootScrollReplies.size, 0, 'all root scroll_to replies must be finished before P_stale')
+    assert.equal(internal.targetScrolling(env.doc), false, 'local scrolling must be settled before P_stale')
+
+    // Stale packet P_stale from a parked credit emitted AFTER A (scroll_ack: 5 -> 6, scroll: [0, 920]) and BEFORE B (6 -> 7):
+    // scroll_ack === 6 equals pre-resync rootScrollAckExpected (6), but includedScroll (0) < rootScrollExpected!
+    await env.applyPacket({ sequence: 3, scroll: [0, 920], scroll_ack: 6 } as Partial<Mirror2Packet>, 0)
+    assert.equal(env.view.scrollY, 1200, 'stale packet between A and B must NOT snap viewport back from 1200 to 920')
+
+    // Once the fresh packet that actually includes B arrives (scroll_ack: 7, includedScroll: 10 >= B.serial),
+    // resetScrollAckUncertain clears and scroll_ack resyncs to 7.
+    await env.applyPacket({ sequence: 4, scroll: [0, 1200], scroll_ack: 7 } as Partial<Mirror2Packet>, 10)
+    assert.equal(env.view.scrollY, 1200)
+    // Subsequent kernel-driven scroll (e.g. forwarded wheel at scroll_ack: 7) applies immediately!
+    await env.applyPacket({ sequence: 5, scroll: [0, 1260], scroll_ack: 7 } as Partial<Mirror2Packet>, 10)
+    assert.equal(env.view.scrollY, 1260, 'after clearing resetScrollAckUncertain, scroll_ack must resync so subsequent packets apply')
+  } finally {
+    env.renderer.close()
+  }
+})
+
+test('Row 3049 (P1b): queued root scroll_to coalescing after same-doc reset restores rootScrollExpected so stale packets cannot snap back', async () => {
+  const env = makeWheelHandoffEnv()
+  try {
+    env.setAutoResolve(null)
+    await env.applyPacket({ reset: true, sequence: 1, scroll: [0, 800], scroll_ack: 5 } as Partial<Mirror2Packet>, 0)
+
+    // Periodic scroll_to A is in flight (cap 1); a second local scroll queues Q1 in this.queue.
+    env.dispatchWheel(env.plainEl, { deltaY: 120 })
+    env.stepRaf(16)
+    await pause(5)
+    assert.equal(env.sent.length, 1, 'scroll_to A in flight')
+    env.sent[0]!.written?.()
+
+    env.dispatchWheel(env.plainEl, { deltaY: 120 })
+    env.stepRaf(16)
+    await pause(5)
+    assert.equal(env.sent.length, 1, 'Q1 must remain queued behind A')
+
+    // Same-doc reset arrives while A is in flight and Q1 is queued:
+    // reset zeroes rootScrollExpected and sets resetScrollAckUncertain = true,
+    // keeps wheel target (1040), and post-reset rootScroll coalesces into Q1.
+    await env.applyPacket({ reset: true, sequence: 2, scroll: [0, 800], scroll_ack: 5 } as Partial<Mirror2Packet>, 0)
+    assert.equal(env.view.scrollY, 1040)
+    await pause(5)
+
+    // Handoff to chariox-wheel="1" clears local scroll settle state while A and Q1 are still in flight.
+    env.dispatchWheel(env.carouselEl, { deltaY: 24 })
+    await pause(5)
+    const settledY = env.view.scrollY
+
+    // Stale packet with includedScroll = 0 arrives while A and Q1 are still in flight: must NOT snap back to 800!
+    await env.applyPacket({ sequence: 3, scroll: [0, 800], scroll_ack: 5 } as Partial<Mirror2Packet>, 0)
+    assert.equal(env.view.scrollY, settledY, 'coalesced post-reset scroll_to must keep rootScrollExpected > 0 so stale packet cannot snap back')
+  } finally {
+    env.renderer.close()
+  }
+})
+
+test('Row 3049 (same-doc reset): parked delta before pre-reset scroll_to observation cannot clear resetScrollAckUncertain early', async () => {
+  const env = makeWheelHandoffEnv()
+  try {
+    env.setAutoResolve(null)
+    await env.applyPacket({ reset: true, sequence: 1, scroll: [0, 800], scroll_ack: 5 } as Partial<Mirror2Packet>, 0)
+
+    // Scroll locally -> pre-reset scroll_to #1 is in flight (serial 1).
+    env.dispatchWheel(env.plainEl, { deltaY: 120 })
+    env.stepRaf(16)
+    await pause(5)
+    assert.equal(env.sent.length, 1)
+    const entry1 = env.sent[0]!
+    entry1.written?.()
+    // Advance past local scroll cooldown so same-doc reset sees packet.scroll === view.scroll (no immediate #2 yet).
+    const pos1 = env.view.scrollY
+    env.advanceTime(2000)
+
+    // Same-doc reset arrives while #1 is in flight; kernel already at pos1 with scroll_ack = 5.
+    await env.applyPacket({ reset: true, sequence: 2, scroll: [0, pos1], scroll_ack: 5 } as Partial<Mirror2Packet>, 0)
+    // #1's RPC reply finishes (rootScrollReplies.size -> 0), BEFORE any packet includes #1!
+    entry1.resolve()
+    await pause(5)
+
+    // Parked earlier delta arrives with scroll_ack = 5, includedScroll = 0 (predating #1).
+    // Must NOT clear resetScrollAckUncertain yet because #1's scroll_ack increment (5 -> 6) has NOT been observed!
+    await env.applyPacket({ sequence: 3, scroll: [0, pos1], scroll_ack: 5 } as Partial<Mirror2Packet>, 0)
+
+    // Now user scrolls further to trigger post-reset scroll_to #2 and settles (handoff).
+    env.dispatchWheel(env.plainEl, { deltaY: 200 })
+    for (let i = 0; i < 20; i++) env.stepRaf(16)
+    await pause(5)
+    const entry2 = env.sent.find((s, i) => i > 0 && s.action.kind === 'scroll_to')
+    assert.ok(entry2, 'post-reset scroll_to #2 must dispatch')
+    entry2!.written?.()
+    entry2!.resolve()
+    await pause(5)
+    const pos2 = env.view.scrollY
+    assert.ok(pos2 > pos1)
+    env.advanceTime(2000)
+
+    // Stale delta emitted AFTER #1 (scroll_ack = 6, scroll = [0, 900], includedScroll = 1 < #2.serial) arrives:
+    // If resetScrollAckUncertain had been prematurely cleared at seq 3, rootScrollAckExpected would be 5+1=6
+    // and this stale delta would snap the viewport backward from pos2 to 900!
+    await env.applyPacket({ sequence: 4, scroll: [0, 900], scroll_ack: 6 } as Partial<Mirror2Packet>, 1)
+    assert.equal(env.view.scrollY, pos2, 'stale delta carrying #1 scroll_ack must NOT snap viewport back to 900')
+  } finally {
+    env.renderer.close()
+  }
+})
+
+test('Row 3049 (same-doc reset): queued pre-reset root scroll_to (not yet in flight at reset) keeps resetScrollAckUncertain until observed', async () => {
+  const env = makeWheelHandoffEnv()
+  try {
+    env.setAutoResolve(null)
+    await env.applyPacket({ reset: true, sequence: 1, scroll: [0, 800], scroll_ack: 5 } as Partial<Mirror2Packet>, 0)
+
+    // Hold a non-root scroll_to in scrollToReplies (blocking periodic root scroll_to Q1 in this.queue while rootScrollReplies.size === 0).
+    const internal = env.renderer as unknown as {
+      enqueue: (action: Record<string, unknown>) => void
+      rootScrollReplies: Set<unknown>
+    }
+    internal.enqueue({ kind: 'scroll_to', node_id: 'n3', x: 0, y: 50 })
+    await pause(5)
+    assert.equal(env.sent.length, 1, 'child scroll_to occupies the single periodic slot')
+    const childEntry = env.sent[0]!
+    childEntry.written?.()
+    assert.equal(internal.rootScrollReplies.size, 0, 'rootScrollReplies must be empty')
+
+    // Queue pre-reset root scroll_to Q1 (stays in this.queue because childEntry holds the periodic scroll_to slot).
+    internal.enqueue({ kind: 'scroll_to', node_id: null, x: 0, y: 900 })
+    await pause(5)
+    assert.equal(env.sent.length, 1, 'pre-reset root scroll_to Q1 must still be in queue, not in rootScrollReplies')
+
+    // Same-doc reset arrives at scroll [0, 800] (no post-reset scroll_to enqueued yet): must set resetScrollAckUncertain = true!
+    await env.applyPacket({ reset: true, sequence: 2, scroll: [0, 800], scroll_ack: 5 } as Partial<Mirror2Packet>, 0)
+
+    // Now childEntry finishes and Q1 pops & executes on the kernel (advancing kernel scroll_ack 5 -> 6).
+    childEntry.resolve()
+    await pause(5)
+    const entryQ1 = env.sent.find((s, idx) => idx > 0 && s.action.kind === 'scroll_to' && s.action.node_id === null)
+    assert.ok(entryQ1, 'pre-reset queued root scroll_to Q1 dispatches after child completes')
+    entryQ1!.written?.()
+    entryQ1!.resolve()
+    await pause(5)
+
+    // Post-reset user scroll dispatches #2 (advancing kernel scroll_ack 6 -> 7) and settles.
+    env.dispatchWheel(env.plainEl, { deltaY: 300 })
+    for (let i = 0; i < 20; i++) env.stepRaf(16)
+    await pause(5)
+    const entry2 = env.sent.at(-1)!
+    assert.equal(entry2.action.kind, 'scroll_to')
+    entry2.written?.()
+    entry2.resolve()
+    await pause(5)
+    const settledY = env.view.scrollY
+    assert.equal(Math.round(settledY), 1100)
+    env.advanceTime(2000)
+
+    // Stale delta after Q1 (scroll_ack: 6, scroll: [0, 900], includedScroll: 2 < #2.serial) MUST be rejected!
+    await env.applyPacket({ sequence: 3, scroll: [0, 900], scroll_ack: 6 } as Partial<Mirror2Packet>, 2)
+    assert.equal(env.view.scrollY, settledY, 'queued pre-reset root scroll_to must not let stale scroll_ack=6 snap viewport back')
+  } finally {
+    env.renderer.close()
+  }
+})
+
+test('Row 3049 (P2): forwarded-to-local wheel transition snaps remaining kernelScrollGlide tail before starting local wheel', async () => {
+  const env = makeWheelHandoffEnv()
+  try {
+    await env.applyPacket({ reset: true, sequence: 1, scroll: [0, 1000], scroll_ack: 0 } as Partial<Mirror2Packet>, 0)
+
+    // Forward a wheel step on chariox-wheel="1" and receive a kernel-driven scroll delta of -60 px (1000 -> 940).
+    env.dispatchWheel(env.carouselEl, { deltaY: -60 })
+    await pause(5)
+    await env.applyPacket({ sequence: 2, scroll: [0, 940], scroll_ack: 0 } as Partial<Mirror2Packet>, 0)
+    // Step only one frame so kernelScrollGlide is mid-ease (between 1000 and 940).
+    env.stepRaf(16)
+    assert.ok(env.view.scrollY > 940 && env.view.scrollY < 1000, `expected mid-ease scrollY in (940, 1000), got ${env.view.scrollY}`)
+
+    // Pointer leaves chariox-wheel="1" and wheels locally by -40 px: should start from settled 940 (not mid-ease ~970),
+    // reaching 900 without dropping the remaining 30px tail!
+    env.dispatchWheel(env.plainEl, { deltaY: -40 })
+    for (let i = 0; i < 20; i++) env.stepRaf(16)
+    assert.equal(env.view.scrollY, 900, 'forwarded-to-local transition must preserve remaining kernelScrollGlide tail')
+  } finally {
+    env.renderer.close()
+  }
+})
+
+test('Row 3049 (1x DPR small delta): stepKernelScrollGlide reaches 1-2px targets even when scrollTo truncates to integer pixels', async () => {
+  const env = makeWheelHandoffEnv()
+  try {
+    // Simulate 1x DPR Chromium where window.scrollTo truncates fractional coordinates to integer pixels.
+    const origScrollTo = env.view.scrollTo.bind(env.view)
+    env.view.scrollTo = (xOrOpts: number | { left?: number; top?: number }, y?: number) => {
+      if (typeof xOrOpts === 'number') {
+        origScrollTo(Math.trunc(xOrOpts), Math.trunc(y ?? 0))
+      } else {
+        origScrollTo({
+          ...(xOrOpts.left !== undefined ? { left: Math.trunc(xOrOpts.left) } : {}),
+          ...(xOrOpts.top !== undefined ? { top: Math.trunc(xOrOpts.top) } : {}),
+        })
+      }
+    }
+    await env.applyPacket({ reset: true, sequence: 1, scroll: [0, 1000], scroll_ack: 0 } as Partial<Mirror2Packet>, 0)
+    env.dispatchWheel(env.carouselEl, { deltaY: 2 })
+    await pause(5)
+    // Kernel moves by +2px (1000 -> 1002): on 1x DPR, prevY + 2 * alpha (< 1) truncates to 1000 unless stepped by >= 1px!
+    await env.applyPacket({ sequence: 2, scroll: [0, 1002], scroll_ack: 0 } as Partial<Mirror2Packet>, 0)
+    for (let i = 0; i < 10; i++) env.stepRaf(16)
+    assert.equal(env.view.scrollY, 1002, '1x DPR integer scrollTo must still reach +2px target without hitting stuck')
+  } finally {
+    env.renderer.close()
+  }
+})
