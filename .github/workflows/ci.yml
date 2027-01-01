@@ -88,7 +88,11 @@ jobs:
         run: pnpm build
 
       - name: Test
-        run: node scripts/run-node-tests.mjs --no-bail
+        run: |
+          CHARIOX_TEST_CHROME="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+          test -x "$CHARIOX_TEST_CHROME"
+          export CHARIOX_TEST_CHROME
+          node scripts/run-node-tests.mjs --no-bail
 
       - name: Test the boot release packager and installer as root
         # The installer accepts only root-owned files, so these tests are skipped for another user.
