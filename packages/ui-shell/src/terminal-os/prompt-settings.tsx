@@ -10,7 +10,7 @@ import { ActionControl } from "./action-control.js"
 import { FitName } from "./fit-name.js"
 import { Icon } from "./icon.js"
 import { OptionChooser, PromptOptionsMenu, SubstitutesDialog } from "./lazy-surfaces.js"
-import { PhoneModelDetails } from "./phone-model-details.js"
+import { PhoneModelDetails, PhoneModelName } from "./phone-model-details.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { ProviderIcon } from "./provider-icon.js"
@@ -75,7 +75,7 @@ const PhonePromptSettings = memo(function PhonePromptSettings({ navigator, agent
       onClick={() => { if (config) setSheetOpen(true) }}
     >
       {config && hasNamedProvider(config.provider) ? <ProviderIcon provider={config.provider} /> : null}
-      <span className="phone-model-trigger-name">{modelLabel}</span>
+      <PhoneModelName name={modelLabel} />
       <PhoneModelDetails modeLabel={modeLabel} access={assistantMode ? null : accessLabel} variant={effortSummary} fast={fast} />
     </button>
     {phoneSheetOpen && config ? (

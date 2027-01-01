@@ -469,11 +469,13 @@ test("row 2992: the unfolded and folded lines work out the variant and fast mode
   }
 })
 
-test("row 2992: the narrowest phone trigger keeps the provider icon on row 2 beside variant/lightning and centers single-line models without clip-path", () => {
+test("row 2992: phone trigger keeps main left-icon order at 360-390 without clip-path and centers single-line models", () => {
   assert.doesNotMatch(promptBarStyles, /clip-path:/)
+  const stacked = containerBlocks("220px")
+  assert.match(stacked, /\.phone-model-trigger:has\(> \.phone-model-details\) > \.provider-icon \{ grid-column: 1; grid-row: 1 \/ -1; \}/)
   const narrow = containerBlocks("160px")
-  assert.match(narrow, /\.phone-model-trigger:has\(> \.phone-model-details :is\(\.phone-model-variant, \.prompt-speed-bolt\)\) > \.provider-icon \{ grid-column: 2; grid-row: 2;/)
-  assert.match(narrow, /\.phone-model-trigger:not\(:has\(> \.phone-model-details :is\(\.phone-model-variant, \.prompt-speed-bolt\)\)\) \{[^}]*align-items: center; justify-content: center;/)
+  assert.doesNotMatch(narrow, /> \.provider-icon \{ grid-column: 2; grid-row: 2;/)
+  assert.match(narrow, /\.phone-model-trigger:not\(:has\(> \.phone-model-details :is\(\.phone-model-variant, \.prompt-speed-bolt\)\)\) \{[^}]*align-items: center;/)
 })
 
 test("row 2997: prompt bar recipient has no fixed max-width cap and exposes full name via overflow tooltip when shortened", async () => {

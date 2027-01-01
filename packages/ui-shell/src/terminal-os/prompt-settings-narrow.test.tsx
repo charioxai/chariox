@@ -86,7 +86,7 @@ test("row 2992: from 320 to 390 px the phone button always shows provider icon, 
           variant: onScreen(".phone-model-variant"), variantNeeds: at(".phone-model-variant").scrollWidth, below: variant.top >= name.bottom - 2,
           bolt: onScreen(".phone-model-trigger .prompt-speed-bolt"), boltAfter: rect(".phone-model-trigger .prompt-speed-bolt").left - variant.right,
           icon: icon.top >= button.top - 1 && icon.bottom <= button.bottom + 1 && icon.width > 0,
-          iconBesideName: Math.abs((icon.top + icon.bottom) / 2 - (name.top + name.bottom) / 2) < 4,
+          iconLeftOfName: icon.right <= name.left + 1 && Math.abs((icon.top + icon.bottom) / 2 - (button.top + button.bottom) / 2) <= 4,
           iconBesideVariant: Math.abs((icon.top + icon.bottom) / 2 - (variant.top + variant.bottom) / 2) < 4 && icon.right <= variant.left + 1,
           height: button.height, targets: others.map(other => other.width),
           // The row's buttons from left to right.
@@ -99,9 +99,8 @@ test("row 2992: from 320 to 390 px the phone button always shows provider icon, 
       assert.ok(seen.variant >= seen.variantNeeds - 1 && seen.below, `the variant is whole, under the name, ${where}`)
       assert.ok(seen.bolt > 0 && seen.boltAfter >= -0.5, `the lightning stands after the variant, not on it, ${where}`)
       assert.ok(seen.icon, `the provider icon stays visible on every phone width, ${where}`)
-      assert.ok(seen.iconBesideName || seen.iconBesideVariant, `the icon aligns with either the name or the variant row, ${where}`)
+      assert.ok(width >= 350 ? seen.iconLeftOfName : (seen.iconLeftOfName || seen.iconBesideVariant), `the icon stands at the left on 350-390px and stays visible on 320px, ${where}`)
       if (model === "Opus 5.5") assert.ok(seen.name >= seen.natural - 1, `"Opus 5.5" is whole, ${where}`)
-      if (model === "Sonnet 5.5 Extended" && width >= 375) assert.ok(seen.name >= seen.natural - 1, `"Sonnet 5.5 Extended" is whole at ${width}px, ${where}`)
       assert.ok(seen.height >= 44 && seen.targets.every(size => size >= 44), `every button keeps its touch size, ${where}`)
       assert.ok(seen.row.length >= 6 && seen.row.every(item => item.width >= 44), `the six buttons of the row are each 44 px wide, ${where}`)
       // A tap on a button's edge starts that button, never its neighbour.
@@ -490,4 +489,193 @@ test("row 2992: mounted folded Room bar yields account (word then sign), branch,
     assert.ok(sawAccountYield, `${modelId}: sweep observed account yielding first`)
     assert.ok(sawZeroGap, `${modelId}: sweep observed zero empty gap on hidden word`)
   }
+})
+
+test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter size and left margins, and shrinks only names that do not fit", async t => {
+  const browser = await chrome(t)
+  if (!browser) return
+  const { build } = await import("esbuild")
+  const { fileURLToPath } = await import("node:url")
+  const { phoneShellStyles } = await import("./phone-shell-styles.js")
+  const distDir = fileURLToPath(new URL(".", import.meta.url))
+  const liveSrc = `
+    import { createElement } from "react"
+    import { createRoot } from "react-dom/client"
+    import { flushSync } from "react-dom"
+    import { createStore, setProviderRegistry } from "@chariox/terminal-domain"
+    import { builtInLook } from "@chariox/terminal-os-model"
+    import { paintLook } from "./theme-paint.js"
+    import { PromptSettings } from "./prompt-settings.js"
+    import { NewRoomPromptSettings } from "./new-room-prompt-settings.js"
+    setProviderRegistry([{ id: "claude", display_name: "Claude", hosts_third_party_models: false, backends: [{ id: "claude-p", label: "Claude" }] }])
+    const catalog = {
+      connected: ["claude-p"],
+      default: { "claude-p": "opus" },
+      all: [{
+        id: "claude-p",
+        name: "Claude",
+        models: {
+          "opus": { id: "opus", name: "Opus 5.5", status: "active", variants: { high: {} }, service_tiers: [{ id: "fast", name: "Fast" }] },
+          "sonnet": { id: "sonnet", name: "Sonnet 5.5", status: "active", variants: { high: {} } },
+          "haiku": { id: "haiku", name: "Haiku 5.5", status: "active", variants: { high: {} } },
+          "sonnet-ext": { id: "sonnet-ext", name: "Sonnet 5.5 Extended", status: "active", variants: { high: {} }, service_tiers: [{ id: "fast", name: "Fast" }] },
+          "longest": { id: "longest", name: "DeepSeek V4.1 Flash 1214 Free", status: "active", variants: { high: {} } },
+        },
+      }],
+    }
+    const account = { owner_user_id: "u", provider: "claude", profile_id: "drill", label: "drill", origin: "default", is_default: true, auth_state: "authenticated" }
+    const empty = createStore(new Map())
+    let root = null
+    export function mount(surface, modelId, fastOn) {
+      const serviceTier = fastOn ? "fast" : "standard"
+      const config = { provider: "claude-p", accountProfile: "drill", model: modelId, effort: "high", serviceTier, mode: "build", permission: "yolo", worktree: "/tmp/work", workspaceId: "/tmp/work" }
+      const launch = {
+        target: { workspace_id: "/tmp/work", worktree_id: "/tmp/work", directory: "/tmp/work", repository_state: "ready" },
+        defaults: { provider: "claude-p", model: modelId, effort: "high" },
+        catalog: { catalog, accounts: [account], revisions: null },
+        projects: [{ id: "p1", name: "work", kind: "default", workspace_id: "/tmp/work", status: "active" }],
+        worktrees: { workspaceId: "/tmp/work", list: [{ path: "/tmp/work", branch: "main", label: null, current: true }], empty: false },
+      }
+      const navigator = {
+        launch: createStore({ byKernel: { k1: launch } }),
+        kernels: createStore({ byId: { k1: { id: "k1", name: "studio-worker-eu-west (20A7)", link: { state: "ready", protocol: 9999 }, connectivity: { state: "connected", protocol: 9999 } } }, order: ["k1"] }),
+        directoryPhase: createStore({ state: "ready" }),
+        warmLaunch: () => {},
+        rememberAgentConfiguration: () => {},
+        prompts: {
+          configurationSnapshot: () => config,
+          configuration: async () => config,
+          withPendingSettings: (_agent, value) => value,
+          pendingSettings: empty,
+          afterTurn: empty,
+          configurationChanges: createStore(null),
+          appliesAfterTurn: () => false,
+        },
+      }
+      const agent = { kernelId: "k1", sessionId: "r1", agentId: "a1" }
+      const settingsEl = surface === "newRoom"
+        ? createElement(NewRoomPromptSettings, { navigator, preferred: "k1", selection: { kernel: "k1", picks: { provider: "claude-p", model: modelId, variant: "high", serviceTier: fastOn ? "fast" : "standard" } }, change: () => {}, picked: () => {}, openNewRoom: () => {}, phone: true, assistantMode: true })
+        : createElement(PromptSettings, { navigator, agent, kernelName: "studio-worker-eu-west (20A7)", working: false, phone: true, assistantMode: surface === "assistant" })
+      root ??= createRoot(document.querySelector("#mount"))
+      flushSync(() => {
+        root.render(createElement("div", { className: "terminal-os", "data-density": "comfortable" },
+          createElement("div", { className: "shell variant-a" },
+            createElement("div", { className: "prompt-bar", "data-phone-expanded": "true" },
+              createElement("div", { className: "prompt-box" },
+                createElement("textarea", { className: "prompt-composer", placeholder: "Message agent..." }),
+                createElement("div", { className: "prompt-controls" },
+                  createElement("button", { type: "button", className: "prompt-icon-button prompt-plus", "aria-label": "Add" }, "+"),
+                  createElement("div", { className: "prompt-controls-settings" }, settingsEl),
+                  createElement("div", { className: "prompt-toolbar" },
+                    createElement("button", { type: "button", className: "prompt-icon-button", "aria-label": "Mute" }, "m"),
+                    createElement("button", { type: "button", className: "prompt-icon-button", "aria-label": "Talk" }, "t"),
+                    createElement("button", { type: "button", className: "prompt-icon-button", "aria-label": "Mic" }, "i"),
+                    createElement("button", { type: "button", className: "send-button", "aria-label": "Send" }, "s"),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ))
+      })
+      paintLook(document.querySelector(".terminal-os"), builtInLook("original"))
+    }
+  `
+  const built = await build({
+    stdin: { contents: liveSrc, resolveDir: distDir, loader: "js" },
+    bundle: true,
+    format: "iife",
+    globalName: "Row2992PhoneLive",
+    write: false,
+    platform: "browser",
+  })
+  const script = built.outputFiles[0]!.text
+  const pageHtml = `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>${terminalOsStyles}\n${phoneShellStyles}</style></head><body style="margin:0"><div id="mount"></div><script>${script}</script></body></html>`
+
+  const tab = await browser.newPage({ viewport: { width: 390, height: 700 }, isMobile: true, hasTouch: true })
+  await tab.setContent(pageHtml)
+
+  for (const width of [390, 360]) {
+    await tab.setViewportSize({ width, height: 700 })
+    for (const surface of ["agent", "assistant", "newRoom"] as const) {
+      for (const [modelId, fastOn, expectsMainSize] of [
+        ["opus", true, true],
+        ["opus", false, true],
+        ["sonnet", false, true],
+        ["haiku", false, true],
+        ["sonnet-ext", true, false],
+        ["longest", false, false],
+      ] as const) {
+        await tab.evaluate(([s, m, f]) => {
+          (window as unknown as { Row2992PhoneLive: { mount: (s: string, m: string, f: boolean) => void } }).Row2992PhoneLive.mount(s, m, f)
+        }, [surface, modelId, fastOn] as const)
+        await tab.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+        const r = await tab.evaluate(() => {
+          const box = document.querySelector<HTMLElement>(".prompt-box")!
+          const comp = document.querySelector<HTMLElement>(".prompt-composer")!
+          const plus = document.querySelector<HTMLElement>(".prompt-plus")!
+          const slot = document.querySelector<HTMLElement>(".prompt-controls-settings")!
+          const btn = document.querySelector<HTMLElement>(".phone-model-trigger")!
+          const icon = btn.querySelector<HTMLElement>(".provider-icon")!
+          const name = btn.querySelector<HTMLElement>(".phone-model-trigger-name")!
+          const vari = btn.querySelector<HTMLElement>(".phone-model-variant")!
+          const bolt = btn.querySelector<HTMLElement>(".prompt-speed-bolt")
+          const br = btn.getBoundingClientRect()
+          const ir = icon.getBoundingClientRect()
+          const nr = name.getBoundingClientRect()
+          const vr = vari.getBoundingClientRect()
+          const bcs = getComputedStyle(box)
+          const ccs = getComputedStyle(comp)
+          const ncs = getComputedStyle(name)
+          const row = [...document.querySelectorAll<HTMLElement>(".prompt-controls button")]
+            .map(el => ({ label: el.getAttribute("aria-label"), l: el.getBoundingClientRect().left, r: el.getBoundingClientRect().right, w: el.getBoundingClientRect().width }))
+            .filter(item => item.w > 0).sort((a, b) => a.l - b.l)
+          return {
+            boxPL: parseFloat(bcs.paddingLeft),
+            compPL: parseFloat(ccs.paddingLeft),
+            plusL: plus.getBoundingClientRect().left,
+            slotW: slot.getBoundingClientRect().width,
+            btnH: br.height,
+            nameFS: parseFloat(ncs.fontSize),
+            nameFW: ncs.fontWeight,
+            nameClientW: name.clientWidth,
+            nameScrollW: name.scrollWidth,
+            iconR: ir.right,
+            iconMidY: (ir.top + ir.bottom) / 2,
+            btnMidY: (br.top + br.bottom) / 2,
+            nameL: nr.left,
+            nameBottom: nr.bottom,
+            variL: vr.left,
+            variTop: vr.top,
+            hasBolt: bolt !== null && bolt.getBoundingClientRect().width > 0,
+            boltAfter: bolt ? bolt.getBoundingClientRect().left - vr.right : null,
+            row,
+          }
+        })
+        const ctx = `${width}px ${surface} ${modelId} fast=${fastOn}: ${JSON.stringify(r)}`
+        // 1. Main's left margins for "Message ..." and "+" are restored (not shifted 4px left).
+        assert.equal(r.boxPL, 12, `prompt-box left padding matches main (12px), ${ctx}`)
+        assert.equal(r.compPL, 0, `prompt-composer left padding matches main (0px), ${ctx}`)
+        // 2. Main's order: provider sign at the left (vertically spanning), model name beside it, effort + lightning below the name.
+        assert.ok(r.iconR <= r.nameL + 1, `provider icon stands at the left of model name, ${ctx}`)
+        assert.ok(Math.abs(r.iconMidY - r.btnMidY) <= 3, `provider icon is vertically centered on the left, ${ctx}`)
+        assert.ok(r.variTop >= r.nameBottom - 2, `effort stands below model name, ${ctx}`)
+        assert.ok(Math.abs(r.variL - r.nameL) <= 2, `effort aligns under the start of model name, ${ctx}`)
+        assert.equal(r.hasBolt, fastOn, `lightning matches fast mode, ${ctx}`)
+        if (fastOn) assert.ok(r.boltAfter !== null && r.boltAfter >= -0.5, `lightning stands after effort, ${ctx}`)
+        // 3. Main's letter size when the name fits; shrinks ONLY when it does not fit, and NEVER cuts any letter.
+        assert.equal(r.nameFW, "400", `model name weight matches main (400), ${ctx}`)
+        if (expectsMainSize) {
+          assert.equal(r.nameFS, 16, `short model name keeps main phone text size (16px), ${ctx}`)
+        } else {
+          assert.ok(r.nameFS < 16, `long model name shrinks below 16px only because it did not fit, ${ctx}`)
+        }
+        assert.ok(r.nameScrollW <= r.nameClientW + 1, `model name is never cut (scrollWidth <= clientWidth), ${ctx}`)
+        // 4. Touch targets & zero overlap.
+        assert.ok(r.btnH >= 44 && r.row.every(item => item.w >= 44), `every control keeps 44px touch size, ${ctx}`)
+        r.row.slice(1).forEach((next, i) => assert.ok(r.row[i]!.r <= next.l + 0.5, `no overlap between ${r.row[i]!.label} and ${next.label}, ${ctx}`))
+      }
+    }
+  }
+  await tab.close()
 })

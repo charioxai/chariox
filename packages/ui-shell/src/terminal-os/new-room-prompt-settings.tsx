@@ -6,7 +6,7 @@ import { accessModeIcon, isFastTier, namedTier, renderAccessChoice } from "./age
 import { FitName } from "./fit-name.js"
 import { Icon } from "./icon.js"
 import { ModelChooser, OptionChooser, VariantChooser } from "./lazy-surfaces.js"
-import { PhoneModelDetails } from "./phone-model-details.js"
+import { PhoneModelDetails, PhoneModelName } from "./phone-model-details.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { pickNewRoomOption, resolveFooterNewRoom } from "./new-room-selection.js"
 import { ProviderIcon } from "./provider-icon.js"
@@ -195,7 +195,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
         onClick={() => setSheetOpen(true)}
       >
         {provider ? <ProviderIcon provider={provider} /> : null}
-        <span className="phone-model-trigger-name">{modelLabel}</span>
+        <PhoneModelName name={modelLabel} />
         <PhoneModelDetails modeLabel={modeLabel} access={assistantMode ? null : accessModeLabel(access)} variant={effortSummary} fast={fast} />
       </button>
       {phoneSheetOpen ? (

@@ -32,6 +32,7 @@ export const phoneTypeStyles = `
   .terminal-os .shell h2:not(.incoming-call-screen-caller, :is(.agent-pane, .carry-panel, .center-talk) *) { font-size: ${s.titleLarge} !important; line-height: 1.2; }
   .terminal-os .shell .prompt-bar :is(.prompt-box, .prompt-settings) button,
   .terminal-os .shell .dock :is(button, a) { min-width: ${s.target}; min-height: ${s.target}; }
+  .terminal-os .shell .prompt-bar .phone-model-trigger-name[data-fit-scale] { font-size: calc(var(--ui-text) * var(--phone-model-name-scale, 1)) !important; }
 }
 `
 
