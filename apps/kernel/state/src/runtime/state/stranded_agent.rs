@@ -63,97 +63,22 @@ fn kernel_wake(task: &AgentTaskExecution, kind: &str, label: String, now: u64) -
 }
 
 impl KernelRuntimeOwnedState {
-    /// Nothing will start a turn of `agent`: it runs no turn and has none queued, none of its tasks
-    /// works, waits or is blocked, the owner did not stop it, and no wake of it is live.
-    pub fn agent_has_nothing_armed(&self, room: &str, agent: &str) -> Result<bool, DaemonError> {
-        Ok(self.what_arms_agent(room, agent)?.is_none())
-    }
-
     /// Whether a provider usage limit or reached agent deadline is holding new turns back.
-    fn agent_holds_for_limit(
-        &self,
-        room: &str,
-        agent: &str,
-    ) -> Result<Option<String>, DaemonError> {
+    fn agent_holds_for_limit(&self, room: &str, agent: &str) -> Result<bool, DaemonError> {
         if self
             .agent_store
             .get_agent(agent)
             .ok()
             .is_some_and(|instance| instance.usage_limit_wait().is_some())
         {
-            return Ok(Some("waiting for a provider usage limit".into()));
+            return Ok(true);
         }
-        if self
+        Ok(self
             .durable_state_store
             .agent_deadline(room, agent)?
             .is_some_and(|deadline| {
                 deadline.state == crate::local::AgentDeadlineState::Reached
                     || deadline.deadline_ms <= crate::session::unix_epoch_ms()
-            })
-        {
-            return Ok(Some("the agent limit was reached".into()));
-        }
-        Ok(None)
-    }
-
-    /// What would start a turn of `agent` by itself, named; `None` when nothing would.
-    pub fn what_arms_agent(&self, room: &str, agent: &str) -> Result<Option<String>, DaemonError> {
-        let session = self.session_store.get_session(room)?;
-        if self
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, agent)
-            .is_some()
-        {
-            return Ok(Some("a turn is running".into()));
-        }
-        if session
-            .queued_prompts_for_agent(agent)
-            .is_some_and(|queued| !queued.is_empty())
-        {
-            return Ok(Some("a prompt is queued".into()));
-        }
-        if let Some(reason) = self.agent_holds_for_limit(room, agent)? {
-            return Ok(Some(reason));
-        }
-        let store = &self.durable_state_store;
-        let tasks = store.agent_tasks(Some(room), Some(agent))?;
-        if let Some(task) = tasks.iter().find(|task| {
-            matches!(
-                task.state,
-                ExecutionState::Working | ExecutionState::Waiting
-            ) || (task.state == ExecutionState::Blocked
-                && (task.owner_action
-                    == Some(crate::durable_state::agent_lifecycle::TaskOwnerAction::Question)
-                    || self.task_usage_wait(task).is_some()))
-        }) {
-            return Ok(Some(format!(
-                "its work (work_id {}) is {:?}",
-                task.task_id, task.state
-            )));
-        }
-        if tasks.last().is_some_and(|task| task.stopped_by_owner()) {
-            return Ok(Some("the owner stopped it".into()));
-        }
-        // A backstop of an earlier task covered an idle interval a later turn ended: it holds nobody.
-        let latest = tasks.last().map(|task| task.task_id.as_str());
-        Ok(store
-            .agent_wakes(Some(room), Some(agent))?
-            .iter()
-            .find(|wake| {
-                matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
-                    // An adopted command may never end (a server the agent left up): the agent is
-                    // idle all the same, and a message must not wait for that command.
-                    && wake.kind != adopted::KIND
-                    // A declared wait ends at the agent's next turn, which a message starts.
-                    && !super::turn_start_waits::is_declared(wake)
-                    && !(is_kernel_backstop(wake)
-                        && Some(wake.task_id.as_str()) != latest)
-            })
-            .map(|wake| {
-                format!(
-                    "wake `{}` ({}) of work_id {} is {}",
-                    wake.label, wake.kind, wake.task_id, wake.state
-                )
             }))
     }
 
@@ -182,7 +107,7 @@ impl KernelRuntimeOwnedState {
         {
             return Ok(false);
         }
-        if self.agent_holds_for_limit(room, agent)?.is_some() {
+        if self.agent_holds_for_limit(room, agent)? {
             return Ok(false);
         }
         let store = &self.durable_state_store;

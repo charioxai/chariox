@@ -16,9 +16,9 @@ pub fn queued_note(agent: &str) -> String {
     format!("queued for {agent}'s next turn; send with urgent: true to start or steer now")
 }
 
-/// What the sender is told when the recipient was idle with nothing armed and the message started its turn.
+/// What the sender is told when the recipient was resting and the message started its turn.
 pub fn started_note(agent: &str) -> String {
-    format!("{agent} was idle with nothing armed, so this message starts its turn now; no urgent flag needed")
+    format!("{agent} was resting, so this message starts its turn now; no urgent flag needed")
 }
 
 impl KernelRuntimeOwnedState {

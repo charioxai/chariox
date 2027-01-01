@@ -146,7 +146,7 @@ fn a_message_to_an_idle_agent_with_nothing_armed_starts_its_turn() {
         assert_eq!(sent["status"], "starting");
         assert_eq!(
             sent["note"],
-            "idle was idle with nothing armed, so this message starts its turn now; no urgent flag needed"
+            "idle was resting, so this message starts its turn now; no urgent flag needed"
         );
         assert!(
             rooms
@@ -1892,15 +1892,14 @@ fn row_3234_old_blocked_task_starts_on_quiet_message_while_question_limit_and_st
                 .unwrap();
             agent
         };
-        assert_eq!(
+        assert!(
             rooms
                 .router
                 .runtime_state
                 .owned
-                .what_arms_agent(&rooms.peer_room, stale_blocked.id())
+                .agent_is_resting_for_message(&rooms.peer_room, stale_blocked.id())
                 .unwrap(),
-            None,
-            "an old stale Blocked task with no owner question or active limit must not arm the agent"
+            "an old stale Blocked task with no owner question or active limit must not hold the agent"
         );
         let sent_stale = send_to(
             &rooms,
@@ -1950,14 +1949,13 @@ fn row_3234_old_blocked_task_starts_on_quiet_message_while_question_limit_and_st
             agent
         };
         assert!(
-            rooms
+            !rooms
                 .router
                 .runtime_state
                 .owned
-                .what_arms_agent(&rooms.peer_room, with_question.id())
-                .unwrap()
-                .is_some(),
-            "a present question to the owner must keep arming/holding the agent"
+                .agent_is_resting_for_message(&rooms.peer_room, with_question.id())
+                .unwrap(),
+            "a present question to the owner must keep holding the agent"
         );
         let sent_q = send_to(
             &rooms,
@@ -2009,13 +2007,12 @@ fn row_3234_old_blocked_task_starts_on_quiet_message_while_question_limit_and_st
             agent
         };
         assert!(
-            rooms
+            !rooms
                 .router
                 .runtime_state
                 .owned
-                .what_arms_agent(&rooms.peer_room, with_limit.id())
-                .unwrap()
-                .is_some(),
+                .agent_is_resting_for_message(&rooms.peer_room, with_limit.id())
+                .unwrap(),
             "an active usage limit must hold quiet messages"
         );
         let sent_limit = send_to(
