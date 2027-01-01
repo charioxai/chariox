@@ -89,7 +89,10 @@ impl super::super::KernelRuntimeOwnedState {
         else {
             return existing();
         };
-        if let Some(boundary) = self.agent_clear_boundary(agent.session_id(), agent.id()) {
+        let Ok(clear_boundary) = self.agent_clear_boundary(agent.session_id(), agent.id()) else {
+            return existing();
+        };
+        if let Some(boundary) = clear_boundary {
             events.retain(|event| {
                 event.sequence > boundary.sequence
                     && boundary

@@ -457,7 +457,7 @@ impl super::KernelRuntimeOwnedState {
         &self,
         session_id: &str,
         agent_id: &str,
-    ) -> Option<crate::history::AgentClearBoundary> {
+    ) -> Result<Option<crate::history::AgentClearBoundary>, DaemonError> {
         self.operational_history_store
             .load_agent_clear_boundary(session_id, agent_id)
             .inspect_err(|error| {
@@ -471,13 +471,14 @@ impl super::KernelRuntimeOwnedState {
                     }),
                 );
             })
-            .ok()
-            .flatten()
     }
 
     /// Commits the explicit `/clear` boundary once a non-steering `/clear` prompt
     /// settles cleanly: wipes cached handoffs, remembered native sessions, and any
-    /// unrotated pre-`/clear` native session ID while leaving stored history intact.
+    /// unrotated pre-`/clear` native session ID, and marks any unrotated live run
+    /// stale so non-rotating providers (Codex, OpenCode, Antigravity) retire once
+    /// idle and start a fresh run/thread/session on the next turn. Stored history
+    /// stays intact.
     pub fn apply_completed_explicit_clear(
         &self,
         session_id: &str,
@@ -512,11 +513,30 @@ impl super::KernelRuntimeOwnedState {
         }
         self.pending_agent_context_handoffs
             .clear(session_id, agent_id);
+        let live_run_id = provider_run_id.map(str::to_string).or_else(|| {
+            self.provider_store
+                .get_run_for_agent(session_id, agent_id)
+                .map(|run| run.id().to_string())
+        });
+        let live_run_session = live_run_id
+            .as_deref()
+            .and_then(|run_id| self.provider_store.get_run(run_id).ok())
+            .and_then(|run| run.provider_session_id().map(str::to_string));
+        let rotated_native_session = live_run_session.as_deref().is_some_and(|current| {
+            pre_clear_session
+                .as_deref()
+                .is_some_and(|pre| pre != current)
+        });
         let agent_provider =
             self.agent_store.get_agent(agent_id).ok().map(|agent| {
                 crate::provider::adapter_key_for_provider(agent.provider()).to_string()
             });
-        let stale_provider_session = agent_provider.as_deref().zip(pre_clear_session.as_deref());
+        let stale_session = if rotated_native_session {
+            None
+        } else {
+            pre_clear_session.as_deref().or(live_run_session.as_deref())
+        };
+        let stale_provider_session = agent_provider.as_deref().zip(stale_session);
         if let Err(error) = self
             .agent_store
             .clear_provider_resume_after_explicit_clear_durably(
@@ -537,28 +557,32 @@ impl super::KernelRuntimeOwnedState {
                 }),
             );
         }
-        let live_run_id = provider_run_id.map(str::to_string).or_else(|| {
-            self.provider_store
-                .get_run_for_agent(session_id, agent_id)
-                .map(|run| run.id().to_string())
-        });
         if let Some(run_id) = live_run_id.as_deref() {
-            let mut providers = self.provider_store.write();
-            if let Ok(run) = providers.get_run_mut(run_id) {
-                let mut next_resume = run.resume_state().for_launch();
-                if let Some(stale) = pre_clear_session.as_deref() {
-                    if next_resume.required_native_session().is_none() {
-                        if next_resume.provider_session_id(run.adapter_key()) == Some(stale) {
+            let mut updated_projection = None;
+            {
+                let mut providers = self.provider_store.write();
+                if let Ok(run) = providers.get_run_mut(run_id) {
+                    let mut next_resume = run.resume_state().for_launch();
+                    if !rotated_native_session {
+                        if next_resume.required_native_session().is_none() {
                             next_resume =
                                 next_resume.without_provider_session_id(run.adapter_key());
-                        }
-                        if run.provider_session_id() == Some(stale) {
                             run.set_provider_session_id(None);
                         }
+                        // Providers that do not rotate their native session on /clear (Codex,
+                        // OpenCode, Antigravity, or an unrotated Claude run) still hold pre-clear
+                        // conversation state in their live process. Mark ONLY this run stale so
+                        // turn-end settlement retires it once idle (without interrupting active,
+                        // queued, or background work) and starts a clean process for the next turn.
+                        run.mark_settings_stale();
                     }
+                    run.set_resume_state(next_resume);
+                    run.set_usage(crate::provider::ProviderRunTokenUsage::default());
+                    updated_projection = Some(run.clone());
                 }
-                run.set_resume_state(next_resume);
-                run.set_usage(crate::provider::ProviderRunTokenUsage::default());
+            }
+            if let Some(updated) = updated_projection {
+                self.provider_run_projection.update(updated);
             }
         }
     }
@@ -569,7 +593,10 @@ impl super::KernelRuntimeOwnedState {
         agent_id: &str,
         dispatching_prompt_id: Option<&str>,
     ) -> Option<AgentConversation> {
-        let loaded = match self.agent_clear_boundary(session_id, agent_id) {
+        // Propagate read errors conservatively: never fall back to "no clear boundary"
+        // and leak pre-clear conversation history into a handoff.
+        let clear = self.agent_clear_boundary(session_id, agent_id).ok()?;
+        let loaded = match clear {
             Some(clear) => load_agent_conversation_after_clear(
                 &self.operational_history_store,
                 session_id,
@@ -610,7 +637,8 @@ impl super::KernelRuntimeOwnedState {
         after_sequence: u64,
         dispatching_prompt_id: Option<&str>,
     ) -> Option<AgentConversation> {
-        let loaded = match self.agent_clear_boundary(session_id, agent_id) {
+        let clear = self.agent_clear_boundary(session_id, agent_id).ok()?;
+        let loaded = match clear {
             Some(clear) if clear.sequence >= after_sequence => load_agent_conversation_after_clear(
                 &self.operational_history_store,
                 session_id,
@@ -768,7 +796,7 @@ impl super::KernelRuntimeOwnedState {
             .peek_matching(session_id, agent_id, target_run)
         {
             let cleared_after_handoff = self
-                .agent_clear_boundary(session_id, agent_id)
+                .agent_clear_boundary(session_id, agent_id)?
                 .is_some_and(|clear| {
                     clear.sequence >= handoff.conversation.history_through_sequence()
                 });
@@ -983,7 +1011,7 @@ impl super::KernelRuntimeOwnedState {
             .and_then(|event| event.content.as_deref())
             .unwrap_or_default()
             .to_string();
-        let prior_events = match self.agent_clear_boundary(&task.room_id, &task.agent_id) {
+        let prior_events = match self.agent_clear_boundary(&task.room_id, &task.agent_id)? {
             Some(boundary) => events
                 .into_iter()
                 .filter(|event| {
@@ -2277,6 +2305,203 @@ mod tests {
         assert!(
             handoff.contains("active conversation fact 9931"),
             "{handoff}"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_3349_non_rotating_providers_mark_live_run_stale_and_retire_for_clean_restart() {
+        for (provider, old_session) in [
+            ("codex", "thread-old"),
+            ("opencode", "ses-old"),
+            ("antigravity", "conv-old"),
+        ] {
+            let fixture = DerivedHandoffFixture::new().await;
+            fixture
+                .runtime
+                .owned
+                .agent_store
+                .write()
+                .set_agent_runtime_profile_with_account_profile(
+                    &fixture.agent_id,
+                    provider,
+                    None,
+                    None,
+                    None,
+                    crate::provider::ProviderResumeState::default(),
+                )
+                .unwrap();
+            fixture.user(1, "pre-clear secret 4791");
+            fixture.output(2, "run-live", provider, Some(old_session), "noted 4791");
+            let live_run = fixture
+                .run("run-live", provider, Some(old_session))
+                .projected_for_home_agent(fixture.session_id.clone(), fixture.agent_id.clone());
+            fixture
+                .runtime
+                .owned
+                .provider_store
+                .write()
+                .insert_run_for_test(live_run);
+            assert!(
+                !fixture
+                    .runtime
+                    .owned
+                    .local_run_settings_stale_for_next_turn(&fixture.session_id, &fixture.agent_id)
+                    .unwrap(),
+                "{provider}: live run must not be stale before /clear"
+            );
+
+            fixture.user(3, "/clear");
+            fixture.answer_of(4, "prompt-3", "cleared");
+            fixture.runtime.owned.apply_completed_explicit_clear(
+                &fixture.session_id,
+                &fixture.agent_id,
+                "prompt-3",
+                "/clear",
+                Some("run-live"),
+            );
+
+            let after_clear = fixture
+                .runtime
+                .owned
+                .provider_store
+                .get_run("run-live")
+                .unwrap();
+            assert!(
+                after_clear.settings_stale(),
+                "{provider}: unrotated live run must be marked settings_stale after /clear"
+            );
+            assert_eq!(
+                after_clear.provider_session_id(),
+                None,
+                "{provider}: unrotated provider_session_id must be cleared"
+            );
+            assert!(
+                fixture
+                    .runtime
+                    .owned
+                    .local_run_settings_stale_for_next_turn(&fixture.session_id, &fixture.agent_id)
+                    .unwrap(),
+                "{provider}: next turn must treat unrotated post-/clear run as stale"
+            );
+
+            // Turn-end retirement terminates the unrotated run once idle so the next turn launches
+            // a brand-new process/thread/session with zero pre-clear in-process memory.
+            fixture
+                .runtime
+                .retire_stale_local_run_after_turn_end(&fixture.session_id, &fixture.agent_id)
+                .await;
+            let retired = fixture
+                .runtime
+                .owned
+                .provider_store
+                .get_run("run-live")
+                .unwrap();
+            assert_eq!(
+                retired.state(),
+                crate::provider::ProviderRunState::Ended,
+                "{provider}: unrotated run must be retired at turn end after /clear"
+            );
+        }
+
+        // Control: a Claude run that DID natively rotate its session ID during /clear stays warm.
+        let claude = DerivedHandoffFixture::new().await;
+        claude
+            .runtime
+            .owned
+            .agent_store
+            .write()
+            .set_agent_runtime_profile_with_account_profile(
+                &claude.agent_id,
+                "claude",
+                None,
+                None,
+                None,
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+        claude.user(1, "pre-clear secret 4791");
+        claude.output(2, "run-claude", "claude", Some("session-old"), "noted");
+        let rotated_run = claude
+            .run("run-claude", "claude", Some("session-new"))
+            .projected_for_home_agent(claude.session_id.clone(), claude.agent_id.clone());
+        claude
+            .runtime
+            .owned
+            .provider_store
+            .write()
+            .insert_run_for_test(rotated_run);
+        claude.user(3, "/clear");
+        claude.answer_of(4, "prompt-3", "cleared");
+        claude.runtime.owned.apply_completed_explicit_clear(
+            &claude.session_id,
+            &claude.agent_id,
+            "prompt-3",
+            "/clear",
+            Some("run-claude"),
+        );
+        let kept = claude
+            .runtime
+            .owned
+            .provider_store
+            .get_run("run-claude")
+            .unwrap();
+        assert!(
+            !kept.settings_stale(),
+            "Claude run that rotated its native session on /clear should stay warm"
+        );
+        assert!(
+            !claude
+                .runtime
+                .owned
+                .local_run_settings_stale_for_next_turn(&claude.session_id, &claude.agent_id)
+                .unwrap(),
+            "Claude run that rotated its native session on /clear must not be retired"
+        );
+        assert_eq!(kept.provider_session_id(), Some("session-new"));
+    }
+
+    #[tokio::test]
+    async fn row_3349_clear_boundary_read_error_never_leaks_pre_clear_history() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "pre-clear secret 4791");
+        fixture.output(2, "run-native", "claude", Some("session-old"), "old reply");
+        fixture.user(3, "/clear");
+        fixture.answer_of(4, "prompt-3", "cleared");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "/clear",
+            None,
+        );
+
+        // Simulate a storage read failure on the clear-boundary table.
+        let db_path = fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .path()
+            .to_path_buf();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE history_agent_clear_boundaries;")
+            .unwrap();
+        drop(conn);
+
+        assert!(
+            fixture
+                .runtime
+                .owned
+                .agent_clear_boundary(&fixture.session_id, &fixture.agent_id)
+                .is_err(),
+            "clear boundary read error must propagate instead of falling back to None"
+        );
+        assert!(
+            fixture
+                .runtime
+                .owned
+                .agent_conversation(&fixture.session_id, &fixture.agent_id, Some("prompt-5"))
+                .is_none(),
+            "clear boundary read error must not leak pre-clear conversation history"
         );
     }
 
