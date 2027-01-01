@@ -38,6 +38,17 @@ export const assistantsStyles = `
 .terminal-os .assistants-footer-default-badge { padding: 0 var(--density-pad-block); border: var(--rule); border-radius: var(--density-radius); color: var(--ink); font-weight: 500; }
 .terminal-os .assistants-footer-icon-button { display: inline-flex; align-items: center; justify-content: center; width: var(--density-row-compact); height: var(--density-row-compact); padding: 0; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--muted); cursor: var(--cursor-pointer); }
 .terminal-os .assistants-footer-icon-button:hover { background: var(--surface-hover); color: var(--ink); }
+.terminal-os .assistants-default-action > .icon-star { display: none; }
+@media (max-width: 700px) {
+  .terminal-os .assistants-footer-identity { grid-template-columns: minmax(0, max-content) minmax(min(45%, 7em), 1fr); }
+  .terminal-os .assistants-footer-meta:has(.assistants-default-action) .assistants-footer-default-badge,
+  .terminal-os .assistants-default-action > span { display: none; }
+  .terminal-os .assistants-default-action > .icon-star { display: block; }
+  .terminal-os [data-action="clear-default-assistant"] > .icon-star { fill: currentColor; }
+  .terminal-os [data-assistants-footer] :is(.assistants-footer-icon-button, .assistants-default-action.button-compact) {
+    flex: none; width: var(--touch-target); height: var(--touch-target); padding: 0;
+  }
+}
 .terminal-os .assistants-rename-form { display: inline-flex; min-width: 0; }
 .terminal-os .assistants-rename-input { width: calc(var(--density-row) * 5); max-width: 100%; min-width: 0; padding: 0 var(--density-pad-block); border: var(--rule); border-color: var(--accent); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); font: inherit; }
 @media (max-width: 700px) { .terminal-os .shell .window-frame .assistants-window { padding-bottom: var(--phone-prompt-reserve, 4rem); } }

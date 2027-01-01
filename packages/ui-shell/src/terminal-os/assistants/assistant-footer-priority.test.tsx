@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import "../test-dom.js"
 import assert from "node:assert/strict"
-import test from "node:test"
+import test, { type TestContext } from "node:test"
+import { existsSync } from "node:fs"
+import { stylesheet } from "../../styles.js"
+import { terminalOsStyles } from "../styles.js"
+import { phoneShellStyles } from "../phone-shell-styles.js"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import {
@@ -68,7 +72,7 @@ const tab: WindowTab = {
   title: "Assistants",
 }
 
-test("row 3055: Assistants footer prioritizes assistant name over machine name so machine shrinks first and assistant name shrinks last", async t => {
+async function mountAssistant(t: TestContext, name: string) {
   const prevRaf = window.requestAnimationFrame
   const prevCaf = window.cancelAnimationFrame
   window.requestAnimationFrame = cb => Number(setTimeout(() => cb(Date.now()), 0))
@@ -89,17 +93,61 @@ test("row 3055: Assistants footer prioritizes assistant name over machine name s
         tab={tab}
         navigator={stubNavigator}
         kernels={kernels}
-        assistants={[assistant]}
+        assistants={[{ ...assistant, name }]}
         selectedKey={assistantKey(assistant)}
         focused
         onSelect={() => {}}
         onCreate={() => {}}
         onSetDefault={() => {}}
+        onClearDefault={() => {}}
+        onRename={() => {}}
+        onDelete={() => {}}
         sessionFor={() => null}
       />,
     )
   })
 
+  return host
+}
+
+const chromePath = [process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"].find(path => path && existsSync(path))
+
+test("3055: the default assistant and machine remain readable beside the phone footer actions", { skip: chromePath ? false : "No local browser installed" }, async t => {
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ executablePath: chromePath, args: ["--no-sandbox"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+  const styles = [stylesheet, terminalOsStyles, phoneShellStyles, assistantsStyles].join("\n")
+  for (const name of ["abcd", "Principal Architecture Reviewer"]) {
+    const host = await mountAssistant(t, name)
+    await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+      <style>${styles} body { margin: 0; }</style>
+      <div class="terminal-os" data-compact="true"><div class="shell variant-a" data-phone-window="true">
+        <div class="desktop"><div class="window-frame" style="width:100vw;height:100dvh">${host.innerHTML}</div></div>
+      </div></div>`)
+    const footer = page.locator("[data-assistants-footer]")
+    const identity = await footer.evaluate(el => {
+      const field = (selector: string) => {
+        const value = el.querySelector<HTMLElement>(selector + " .room-footer-value")!
+        return { width: value.clientWidth, full: value.scrollWidth, text: value.textContent }
+      }
+      return { width: el.clientWidth, assistant: field("[data-assistant-footer-name]"), machine: field("[data-assistant-footer-machine]"), overflow: el.scrollWidth - el.clientWidth }
+    })
+    assert.equal(identity.width, 390, "footer spans the phone window")
+    assert.equal(identity.assistant.text, name)
+    if (name === "abcd") assert.ok(identity.assistant.width > 0 && identity.assistant.width >= identity.assistant.full, "abcd must fit in full")
+    else assert.ok(identity.assistant.width > 0)
+    assert.ok(identity.machine.width >= 48, "the beginning of the machine name must be visible")
+    assert.equal(identity.overflow, 0)
+    for (const action of ["clear-default-assistant", "rename-assistant", "delete-assistant"]) {
+      const box = await footer.locator(`[data-action="${action}"]`).boundingBox()
+      assert.ok(box && box.width >= 44 && box.height >= 44 && box.x >= 0 && box.x + box.width <= 390, action)
+    }
+  }
+})
+
+test("row 3055: Assistants footer prioritizes assistant name over machine name so machine shrinks first and assistant name shrinks last", async t => {
+  const host = await mountAssistant(t, "Sage")
   const footer = host.querySelector<HTMLElement>("[data-assistants-footer]")
   assert.ok(footer, "renders assistants footer")
   const identity = footer.querySelector<HTMLElement>(".assistants-footer-identity")
