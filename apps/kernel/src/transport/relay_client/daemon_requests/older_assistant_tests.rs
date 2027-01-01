@@ -408,9 +408,7 @@ async fn a_card_on_another_machine_is_not_answered_while_a_guests_turn_runs() {
         .await
         .expect_err("target kernel must refuse RespondToInteraction with owners_consent=false");
     assert!(
-        guest_target.1.contains("A guest asked for this")
-            || guest_target.1.contains("person")
-            || guest_target.1.contains("owner"),
+        guest_target.1.contains("A guest asked for this"),
         "{guest_target:?}"
     );
     assert!(

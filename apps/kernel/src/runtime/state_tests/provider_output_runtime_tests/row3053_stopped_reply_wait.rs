@@ -1455,24 +1455,26 @@ async fn row3053_guest_marked_recipient_failure_marks_message_turn_failed_for_a_
         .provider_store
         .get_run_for_agent(&f.room, &f.recipient)
         .expect("recipient run");
+    let reason = "Usage limit reached";
     let failure = crate::provider::TurnOutcome::new(
-        crate::provider::TurnOutcomeKind::ProviderError,
+        crate::provider::TurnOutcomeKind::UsageLimit,
         true,
-        "Provider stopped responding",
+        reason,
     );
     let ended = f
         .runtime
         .fail_owned_provider_prompt_with_termination_if_matches(
             &f.room,
-            &f.recipient,
             run.id(),
-            &prompt_id,
-            &failure,
-            true,
+            reason,
+            false,
+            Some(&prompt_id),
+            None,
+            Some(failure),
         )
         .await
         .unwrap();
-    assert!(ended.is_some(), "recipient turn must fail cleanly");
+    assert!(ended, "recipient turn must fail cleanly");
 
     let asker_events = inbox_of(&f.runtime, &f.room, &f.asker);
     let failed = asker_events
