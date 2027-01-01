@@ -68,6 +68,12 @@ function isStoreNotFoundError(err: unknown): boolean {
   return raw.includes("store_app_not_found") || raw.includes("was not found in the store catalog")
 }
 
+function isStoreUpdateDeclinedError(err: unknown): boolean {
+  if (err && typeof err === "object" && "code" in err && err.code === "store_update_declined") return true
+  const raw = (err instanceof Error ? err.message : String(err ?? "")).toLowerCase()
+  return raw.includes("store_update_declined")
+}
+
 function isIncompatibleFailure(code: string | null): boolean {
   return code !== null && incompatibleFailureCodes.has(code)
 }
@@ -423,14 +429,14 @@ export function useAppContractUpdate({
     const offer = state.kind === "update-available" || state.kind === "failed" ? state : null
     const targetAppId = offer?.appId ?? (windowOpen ? undefined : appId)
     if (!targetAppId) return
-    const openQuestion = !windowOpen && knownInFlight && knownInFlight.appId === targetAppId && waitsForOwner(knownInFlight)
+    const shownOffer = state.kind === "update-available" && Boolean(state.newRights?.length) ? state : null
+    const openQuestion = !windowOpen && !shownOffer && knownInFlight && knownInFlight.appId === targetAppId && waitsForOwner(knownInFlight)
       ? knownInFlight
       : null
-    const targetVersion = offer?.version ?? openQuestion?.version ?? null
+    const targetVersion = shownOffer?.version ?? openQuestion?.version ?? offer?.version ?? null
     // When this version's new rights are already listed beside the button, Update answers for
     // that version; otherwise let the kernel check whether the request list changed.
-    const rightsShown = Boolean(targetVersion)
-      && ((state.kind === "update-available" && Boolean(state.newRights?.length)) || Boolean(openQuestion))
+    const rightsShown = Boolean(targetVersion) && (Boolean(shownOffer) || Boolean(openQuestion))
     clearPoll()
     const epoch = ++runEpochRef.current
     setState({ kind: "updating", message: "Starting update…", step: "starting" })
@@ -441,8 +447,10 @@ export function useAppContractUpdate({
       followUpdate(epoch, targetAppId, knownInFlight.requestId, targetVersion, knownInFlight.step)
       return
     }
+    let knownInstalls: readonly StoreInstallProgress[] = []
     try {
       const running = await readStoreInstalls(req => navigator.requestKernel(kernelId, req))
+      knownInstalls = running
       if (runEpochRef.current !== epoch) return
       if (!rightsShown) {
         const question = running.find(entry => entry.appId === targetAppId && waitsForOwner(entry))
@@ -524,9 +532,9 @@ export function useAppContractUpdate({
         setState({ kind: "no-fitting-version", message: noCompatibleStoreVersionMessage(title) })
         return
       }
-      const raw = (isRecord(err) && optStr(err.code)) || (err instanceof Error ? err.message : String(err ?? ""))
-      if (!rightsShown && raw === "store_update_declined") {
-        const declined = runningAfterError.filter(entry => entry.appId === targetAppId && entry.version && entry.newRights.length > 0).at(-1)
+      if (!rightsShown && isStoreUpdateDeclinedError(err)) {
+        const installs = runningAfterError.length > 0 ? runningAfterError : knownInstalls
+        const declined = installs.filter(entry => entry.appId === targetAppId && entry.version && entry.newRights.length > 0).at(-1)
         if (declined?.version) {
           setState({
             kind: "update-available",
@@ -538,6 +546,7 @@ export function useAppContractUpdate({
           return
         }
       }
+      const raw = (isRecord(err) && optStr(err.code)) || (err instanceof Error ? err.message : String(err ?? ""))
       const contract = raw.match(/\bapp_install_package_incompatible_contract(?:_app_older|_app_newer)?\b/)?.[0]
       if (contract && isIncompatibleFailure(contract)) {
         setState({ kind: "no-fitting-version", message: noCompatibleStoreVersionMessage(title) })
