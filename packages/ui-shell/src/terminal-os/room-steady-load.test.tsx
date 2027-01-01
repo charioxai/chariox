@@ -166,7 +166,7 @@ test("unknown folder keeps the grey place without guessing and never shifts Room
     </CarryProvider>,
   )
 
-  // Unknown folder has creating.project = null: footer shows the grey placeholder after Room and Machine, never a guessed name.
+  // Unknown folder has creating.project = null: footer keeps Project first, shows the grey placeholder, and holds a fixed width for this opening.
   await act(async () => renderTab({
     id: "tab-unknown-1", kind: "room", title: "New Room", kernel: "k1", roomId: "creating-u1",
     creating: { id: "cu1", provider: "codex", model: "gpt-5", effort: "medium", mode: "build", permission: "required", project: null },
@@ -174,22 +174,31 @@ test("unknown folder keeps the grey place without guessing and never shifts Room
   const fieldOrder = () => [...host.querySelectorAll<HTMLElement>(".room-footer-context > .room-footer-field")].map(el => (
     el.hasAttribute("data-room-name") ? "name" : el.hasAttribute("data-room-kernel") ? "kernel" : el.hasAttribute("data-room-project") ? "project" : "other"
   ))
+  const projectField = () => host.querySelector<HTMLElement>("[data-room-project]")
   const projectValue = () => host.querySelector<HTMLElement>("[data-room-project] .room-footer-value")
-  assert.deepEqual(fieldOrder(), ["name", "kernel", "project"], "pending project field stands last so Room and Machine never shift horizontally")
+  assert.deepEqual(fieldOrder(), ["project", "name", "kernel"], "Room footer keeps Project, Room, machine order")
+  assert.equal(projectField()?.dataset.heldSlot, "true", "unknown folder holds the Project slot width from the first picture")
   assert.equal(projectValue()?.classList.contains("agent-inline-pending"), true, "unknown folder shows the grey place while creating")
   assert.equal(projectValue()?.getAttribute("aria-hidden"), "true")
-  assert.match(prototypeStyles, /\.terminal-os \.room-footer-field\[data-room-project\]\s*\{\s*flex:\s*1 1 0;\s*\}/, "project footer field reserves the trailing flex slot so neither height nor start shifts when the real name arrives")
+  assert.match(prototypeStyles, /\.terminal-os \.room-footer-field\[data-room-project\]\[data-held-slot="true"\]\s*\{\s*flex:\s*0 1 14ch;\s*width:\s*14ch;\s*\}/, "held Project slot reserves a fixed 14ch width so Room and Machine never shift when a shorter or longer project name arrives")
 
-  // Once the kernel answers via list_rooms, the real project name replaces the grey place in the exact same slot.
+  // Once the kernel answers via list_rooms, the real project name fills the same held slot without shifting neighbours.
   await act(async () => renderTab({ id: "tab-unknown-1", kind: "room", title: "user-1", kernel: "k1", roomId: "r-live-unknown" }))
   assert.equal(projectValue()?.classList.contains("agent-inline-pending"), true, "still grey place until list_rooms carries the kernel project")
+  assert.equal(projectField()?.dataset.heldSlot, "true")
   await act(async () => rooms.update(current => ({
     ...current,
     k1: { ...current.k1!, rooms: [{ id: "r-live-unknown", title: "user-1", projectId: "p-chariox", workflows: [] }] },
   })))
-  assert.deepEqual(fieldOrder(), ["name", "kernel", "project"])
+  assert.deepEqual(fieldOrder(), ["project", "name", "kernel"])
   assert.equal(projectValue()?.textContent, "chariox")
   assert.equal(projectValue()?.classList.contains("agent-inline-pending"), false)
+  assert.equal(projectField()?.dataset.heldSlot, "true", "held slot stays fixed for this opening until the next opening")
+
+  // A new opening whose project is already in list_rooms shows the name at once without holding the fixed placeholder slot.
+  await act(async () => renderTab({ id: "tab-known-next", kind: "room", title: "user-1", kernel: "k1", roomId: "r-live-unknown" }))
+  assert.equal(projectValue()?.textContent, "chariox")
+  assert.equal(projectField()?.dataset.heldSlot, undefined, "already-known project uses natural width on the next opening")
 })
 
 test("creatingProjectName returns only already-known projects and never guesses a folder basename", () => {
