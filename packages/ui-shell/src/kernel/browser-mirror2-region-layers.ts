@@ -95,30 +95,49 @@ export function hasOverlayOver(video: Element): boolean {
     }
     return false
   }
-  const coverKind = (at: Element): boolean => {
+  const coverKind = (at: Element, shadow: boolean): boolean => {
     if (at === video || isOwnPatch(at) || at.contains(video) || video.contains(at)) return false
     const style = styleOf(at)
     if (style.visibility !== 'visible') return false
     let opacity = 1
-    for (let up: Element | null = at; up && !up.contains(video); up = up.parentElement) {
+    for (let up: Element | null = at; up && !up.contains(video); up = up.assignedSlot ?? up.parentElement ?? (up.getRootNode() as ShadowRoot).host) {
       const raw = styleOf(up).opacity
       opacity *= raw === '' || raw === undefined ? 1 : Number(raw)
     }
     if (opacity <= 0.01) return false
-    if ((at as Element & { shadowRoot?: ShadowRoot | null }).shadowRoot != null) return true
     const isMedia = at.localName === 'img' || at.localName === 'video' || at.localName === 'canvas' || at.localName === 'iframe' || at.localName === 'svg'
     const hasBgImage = Boolean(style.backgroundImage && style.backgroundImage !== 'none')
     const plain = COLOUR.exec(style.backgroundColor), wide = plain ? null : WIDE.exec(style.backgroundColor)
     const alpha = plain || wide ? Number((plain ?? wide)![4] ?? 1) * opacity : 0
     if (opacity >= 0.9 && (isMedia || hasBgImage || alpha >= 0.9)) return true
-    if (fixedOrSticky(at) && (isMedia || hasBgImage || alpha > 0.01 || Boolean(style.backdropFilter && style.backdropFilter !== 'none'))) return true
+    if ((shadow || fixedOrSticky(at)) && (isMedia || hasBgImage || alpha > 0.01 || Boolean(style.backdropFilter && style.backdropFilter !== 'none'))) return true
+    return false
+  }
+  const checked = new Set<Element>()
+  const covers = (at: Element): boolean => {
+    if (checked.has(at)) return false
+    checked.add(at)
+    if (at === video || isOwnPatch(at) || at.contains(video) || video.contains(at)) return false
+    if (coverKind(at, Boolean(at.shadowRoot))) return true
+    if (!at.shadowRoot) return false
+    // A shadow host can be just a transparent click target. Match the kernel's
+    // bounded inspection of the painted controls over the visible video.
+    let count = 0
+    const roots = [at.shadowRoot]
+    for (const root of roots) for (const inner of root.querySelectorAll('*')) {
+      if (++count > 64) return true
+      if (inner.shadowRoot) roots.push(inner.shadowRoot)
+      if (!coverKind(inner, true)) continue
+      const r = inner.getBoundingClientRect()
+      if (r.width > 0 && r.height > 0 && r.left < right && r.right > left && r.top < bottom && r.bottom > top) return true
+    }
     return false
   }
   const points: ReadonlyArray<readonly [number, number]> = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95], [0.5, 0.05], [0.5, 0.95], [0.05, 0.5], [0.95, 0.5]]
   for (const [fx, fy] of points) {
     const hits = root.elementsFromPoint(left + (right - left) * fx, top + (bottom - top) * fy), idx = hits.indexOf(video)
     if (idx < 0) continue
-    if (hits.slice(0, idx).some(coverKind)) return true
+    if (hits.slice(0, idx).some(covers)) return true
   }
   return false
 }

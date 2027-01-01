@@ -878,6 +878,35 @@ test('drop-shadow paired with clip-path or border-radius stays distorted as filt
   }
 });
 
+test('a transparent shadow player keeps the still and only its painted controls mask the video', () => {
+  const rect = { x: 100, y: 120, width: 640, height: 360 };
+  const { obs, snap, doc, body, makeNode, videoNodes } = makeObserverHarness([
+    { id: 'film', rect, readyState: 4, videoWidth: 640, videoHeight: 360 },
+  ], 1280, 720);
+  const video = videoNodes.get('film');
+  const id = snap.nodes.find(n => n.attrs?.id === 'film').id;
+  const host = makeNode('media-controller', body, rect);
+  const panel = makeNode('div', null, { ...rect });
+  host.shadowRoot = { mode: 'open', querySelectorAll: () => [panel] };
+  panel.getRootNode = () => host.shadowRoot;
+  host.shadowRoot.host = host;
+  doc.elementsFromPoint = () => [host, video, body, doc.documentElement];
+  try {
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'transparent click surface');
+    panel._style.backgroundColor = 'rgb(20, 20, 20)';
+    assert.equal(obs.videoLayers(id), null, 'opaque panel');
+    host._style.opacity = '0';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'invisible player controls');
+    host._style.opacity = '1';
+    panel.getBoundingClientRect = () => ({ x: 100, left: 100, y: 440, top: 440, width: 640, height: 40, right: 740, bottom: 480 });
+    const mask = obs.videoLayers(id)?.mask;
+    assert.equal(mask?.length, 1);
+    assert.deepEqual(Array.from(mask[0]), [0, 316, 640, 44]);
+  } finally {
+    obs.dispose();
+  }
+});
+
 test('partial fixed cookie notice or sticky header over a video (with or without drop-shadow) blocks viewport-crop stills until scrolled clear', () => {
   const shadowRect = { x: 200, y: 220, width: 640, height: 350 };
   const plainRect = { x: 200, y: 220, width: 640, height: 350 };
@@ -908,7 +937,9 @@ test('partial fixed cookie notice or sticky header over a video (with or without
   Object.assign(centerNotice._style, { position: 'fixed', backgroundColor: 'rgba(255, 255, 255, 0.85)' });
   // Shadow DOM cookie banner host: position:static, transparent background on host (real opaque white card lives inside shadowRoot)
   const openShadowBanner = makeNode('div', body, { x: 0, y: 480, width: 520, height: 240 }, {});
-  openShadowBanner.shadowRoot = { mode: 'open' };
+  const card = makeNode('div', null, { x: 0, y: 480, width: 520, height: 240 });
+  card._style.backgroundColor = 'rgb(255, 255, 255)';
+  openShadowBanner.shadowRoot = { mode: 'open', host: openShadowBanner, querySelectorAll: () => [card] };
   // Closed Shadow DOM cookie banner host (shadowRoot === null, registered via markClosedHost)
   const closedShadowBanner = makeNode('div', body, { x: 0, y: 480, width: 520, height: 240 }, {});
   obs.markClosedHost.call(closedShadowBanner, false, { querySelectorAll: () => [] });

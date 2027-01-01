@@ -277,8 +277,24 @@ test('layered video retiring while partially covered by a fixed cookie notice sk
   surfacePlain.close()
   assert.equal(video.style.getPropertyValue('background-image'), '', 'covered non-layered video must not freeze a cookie notice into its in-place hold')
 
-  // Once unobstructed (cookie notice gone / scrolled clear), layered video still captures its JPEG in-place hold cleanly.
   cookieNotice.remove()
+  const controller = makeEl('media-controller', body, rect(40, 200, 500, 500))
+  const panel = makeEl('div', null, rect(40, 200, 500, 500), { backgroundColor: 'rgb(30, 30, 30)' })
+  controller.shadowRoot = { host: controller, querySelectorAll: () => [panel] }
+  panel.getRootNode = () => controller.shadowRoot
+  doc.elementsFromPoint = () => [controller, video, body, doc.documentElement]
+  const covered = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
+  covered.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
+  covered.close()
+  assert.equal(video.style.getPropertyValue('background-image'), '', 'opaque shadow panel prevents a hold')
+
+  panel._computed.backgroundColor = 'rgba(0, 0, 0, 0)'
+  const transparent = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
+  transparent.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
+  transparent.close()
+  assert.match(video.style.getPropertyValue('background-image'), /^url\("data:image\/jpeg/, 'transparent shadow controls keep the hold')
+
+  doc.elementsFromPoint = () => [video, body, doc.documentElement]
   const surface2 = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
   surface2.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
   surface2.close()

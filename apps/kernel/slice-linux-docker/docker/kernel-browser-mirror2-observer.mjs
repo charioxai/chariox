@@ -4109,7 +4109,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const style = styleAt(at);
         if (style.visibility !== 'visible') return false;
         let opacity = 1;
-        for (let up = at; up?.nodeType === 1 && !up.contains(node); up = up.parentElement) {
+        for (let up = at; up?.nodeType === 1 && !up.contains(node); up = flatAncestor(up)) {
           const raw = styleAt(up).opacity;
           opacity *= raw === '' || raw === undefined ? 1 : Number(raw);
         }
@@ -4162,29 +4162,25 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           const cb = closedInk(at, topBox(at)) ?? topBox(at);
           if (pushCoverRect(list, cb[0], cb[1], cb[2], cb[3])) added = true;
         }
-        if (at.shadowRoot && typeof at.shadowRoot.querySelectorAll === 'function') {
-          let count = 0;
-          for (const inner of at.shadowRoot.querySelectorAll('*')) {
-            if (++count > 64) break;
-            if (!inner || inner.nodeType !== 1) continue;
-            const istyle = styleAt(inner);
-            if (istyle.visibility !== 'visible' || Number(istyle.opacity) <= 0.01) continue;
-            const [ix, iy, iw, ih] = box(inner);
-            if (iw > 0 && ih > 0 && ix < right && ix + iw > left && iy < bottom && iy + ih > top) {
-              if (pushCoverRect(list, ix, iy, iw, ih)) added = true;
-            }
-          }
-        }
         return added;
       };
       if (!layers.length) {
         const covers = new Set();
         for (const list of opaquePerPoint) for (const at of list) covers.add(at);
-        for (const hits of over) {
-          for (const at of hits) {
-            if (at && !at.contains(node) && !node.contains(at) && (at.shadowRoot != null || closedHosts.has(at) || (fixedOrSticky(at) && visibleCover(at)))) {
-              covers.add(at);
-            }
+        // Hit testing returns the host for custom player controls. A transparent
+        // host can span the whole movie while only a small panel paints over it.
+        for (const at of new Set(over.flat())) {
+          if (!at || at.contains(node) || node.contains(at)) continue;
+          if (closedHosts.has(at) || ((at.shadowRoot || fixedOrSticky(at)) && visibleCover(at))) covers.add(at);
+          if (!at.shadowRoot) continue;
+          let count = 0;
+          const roots = [at.shadowRoot];
+          for (const root of roots) for (const inner of root.querySelectorAll('*')) {
+            if (++count > 64) return null;
+            if (inner.shadowRoot) roots.push(inner.shadowRoot);
+            if (!visibleCover(inner)) continue;
+            const [x, y, w, h] = box(inner);
+            if (w > 0 && h > 0 && x < right && x + w > left && y < bottom && y + h > top) covers.add(inner);
           }
         }
         for (const otherId of opaque) {
