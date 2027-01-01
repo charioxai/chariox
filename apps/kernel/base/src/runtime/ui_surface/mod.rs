@@ -45,6 +45,8 @@ const NAME_LIMIT: usize = 200;
 const ORIGIN_LIMIT: usize = 4096;
 /// Turns of the Assistant whose Browser outcome is remembered; the oldest go first.
 const BROWSER_SHOWN_LIMIT: usize = 256;
+/// Clients whose last `RegisterUiSurface` was refused; bounded so long-lived kernels stay small.
+const REFUSED_CLIENT_LIMIT: usize = 512;
 
 /// Rule of 12-22 (row #456): only payments, accepting external agents/approvals, and
 /// unlocking/reading the Vault stay person-only (plus raw prompt input and embedded App views,
@@ -110,7 +112,7 @@ fn cancelled() -> UiSurfaceError {
 
 /// A person's client: its authenticated identity, and the person (user id) it is signed in as. Agents see and drive
 /// only the clients of the person their turn acts for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UiClient {
     pub id: String,
     pub person: String,
@@ -148,6 +150,10 @@ struct Registry {
     /// Whether the Assistant's first page of a turn brought the Browser on screen, by prompt id.
     browser_shown: BTreeMap<String, bool>,
     browser_shown_order: VecDeque<String>,
+    /// Last `RegisterUiSurface` refusal remembered per client so reopened streams or prompts from a
+    /// still-open older page keep reporting the mismatch instead of `UI_CLIENT_NOT_OPEN`.
+    refused_clients: BTreeMap<UiClient, RememberedMismatch>,
+    refused_client_order: VecDeque<UiClient>,
 }
 
 struct DetachedSurface {
@@ -209,12 +215,20 @@ impl VersionAdvice {
     }
 }
 
+#[derive(Clone)]
 struct RegistrationMismatch {
     advice: VersionAdvice,
     name: Option<String>,
     kind: Option<UiSurfaceKind>,
     decode_failed: bool,
     reason: String,
+}
+
+struct RememberedMismatch {
+    mismatch: RegistrationMismatch,
+    /// True once the refused client submits a prompt while it has no open `ui_surface` stream,
+    /// proving the older page is still open.
+    prompted_without_stream: bool,
 }
 
 struct Stream {
@@ -270,6 +284,11 @@ impl Drop for UiSurfaceStream {
             .is_some_and(|stream| stream.generation == self.generation)
         {
             if let Some(stream) = registry.streams.remove(&self.subscription_id) {
+                if stream.mismatch.is_some() {
+                    if let Some(remembered) = registry.refused_clients.get_mut(&stream.owner) {
+                        remembered.prompted_without_stream = false;
+                    }
+                }
                 if let Some(surface) = stream.surface {
                     let grace = self.surfaces.detach_grace;
                     if grace.is_zero() {
@@ -363,6 +382,33 @@ impl Registry {
             .filter_map(|stream| stream.surface.as_ref())
             .chain(self.detached.values().map(|entry| &entry.surface))
     }
+
+    fn remember_mismatch(&mut self, client: &UiClient, mismatch: RegistrationMismatch) {
+        let inserted = self
+            .refused_clients
+            .insert(
+                client.clone(),
+                RememberedMismatch {
+                    mismatch,
+                    prompted_without_stream: false,
+                },
+            )
+            .is_none();
+        if inserted {
+            self.refused_client_order.push_back(client.clone());
+            while self.refused_client_order.len() > REFUSED_CLIENT_LIMIT {
+                if let Some(oldest) = self.refused_client_order.pop_front() {
+                    self.refused_clients.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn clear_mismatch(&mut self, client: &UiClient) {
+        if self.refused_clients.remove(client).is_some() {
+            self.refused_client_order.retain(|seen| seen != client);
+        }
+    }
 }
 
 fn not_yours() -> UiSurfaceError {
@@ -443,6 +489,11 @@ impl UiSurfaces {
     pub fn end_subscription(&self, subscription_id: &str) {
         let mut registry = self.lock();
         if let Some(stream) = registry.streams.remove(subscription_id) {
+            if stream.mismatch.is_some() {
+                if let Some(remembered) = registry.refused_clients.get_mut(&stream.owner) {
+                    remembered.prompted_without_stream = false;
+                }
+            }
             registry.end_surface(stream.surface);
         }
     }
@@ -480,9 +531,22 @@ impl UiSurfaces {
         {
             return Err(not_yours());
         }
+        let previous = registry.streams.remove(subscription_id);
+        if let Some(previous) = previous {
+            registry.end_surface(previous.surface);
+        }
+        let has_live_surface = registry.live().any(|surface| surface.client == *owner);
+        let restored_mismatch = if has_live_surface {
+            None
+        } else {
+            registry.refused_clients.get_mut(owner).map(|remembered| {
+                remembered.prompted_without_stream = false;
+                remembered.mismatch.clone()
+            })
+        };
         registry.next_generation += 1;
         let generation = registry.next_generation;
-        let previous = registry.streams.insert(
+        registry.streams.insert(
             subscription_id.to_owned(),
             Stream {
                 generation,
@@ -490,12 +554,9 @@ impl UiSurfaces {
                 key: key.to_owned(),
                 push,
                 surface: None,
-                mismatch: None,
+                mismatch: restored_mismatch,
             },
         );
-        if let Some(previous) = previous {
-            registry.end_surface(previous.surface);
-        }
         Ok(UiSurfaceStream {
             surfaces: self.clone(),
             subscription_id: subscription_id.to_owned(),
@@ -525,20 +586,22 @@ impl UiSurfaces {
         if let Err(mismatch) = checked_registrations(&request.registrations) {
             let reason = mismatch.to_string();
             let advice = VersionAdvice::from_state(Some(&request.state));
+            let record = RegistrationMismatch {
+                name: Some(name.to_owned()),
+                kind: Some(request.kind),
+                decode_failed: false,
+                advice,
+                reason: reason.clone(),
+            };
             let mut registry = self.lock();
             if let Some(stream) = registry
                 .streams
                 .get_mut(&request.subscription_request_id)
                 .filter(|stream| stream.owner == *client)
             {
-                stream.mismatch = Some(RegistrationMismatch {
-                    name: Some(name.to_owned()),
-                    kind: Some(request.kind),
-                    decode_failed: false,
-                    advice,
-                    reason: reason.clone(),
-                });
+                stream.mismatch = Some(record.clone());
             }
+            registry.remember_mismatch(client, record);
             return Err(refusal(
                 "ui_action_mismatch",
                 format!("{} ({reason})", advice.reason()),
@@ -635,6 +698,7 @@ impl UiSurfaces {
                 if previous.as_ref().is_some_and(|old| old.id != resumed_id) {
                     registry.end_surface(previous);
                 }
+                registry.clear_mismatch(client);
                 if let Some(notify) = reattached {
                     let _ = notify.send(ReattachState::Attached);
                 }
@@ -663,6 +727,7 @@ impl UiSurfaces {
             changed: watch::Sender::new(()),
         });
         registry.end_surface(previous);
+        registry.clear_mismatch(client);
         drop(registry);
         self.registered
             .send_modify(|seq| *seq = seq.wrapping_add(1));
@@ -680,34 +745,33 @@ impl UiSurfaces {
         state: Option<&Value>,
     ) {
         let advice = VersionAdvice::from_state(state);
+        let record = RegistrationMismatch {
+            decode_failed: true,
+            advice,
+            name,
+            kind,
+            reason,
+        };
         let mut registry = self.lock();
+        let mut attached = false;
         if let Some(sub_id) = subscription_id {
             if let Some(stream) = registry
                 .streams
                 .get_mut(sub_id)
                 .filter(|stream| stream.owner == *client && stream.surface.is_none())
             {
-                stream.mismatch = Some(RegistrationMismatch {
-                    decode_failed: true,
-                    advice,
-                    name,
-                    kind,
-                    reason,
-                });
-                return;
+                stream.mismatch = Some(record.clone());
+                attached = true;
             }
         }
-        for stream in registry.streams.values_mut() {
-            if stream.owner == *client && stream.surface.is_none() {
-                stream.mismatch = Some(RegistrationMismatch {
-                    decode_failed: true,
-                    advice,
-                    name: name.clone(),
-                    kind,
-                    reason: reason.clone(),
-                });
+        if !attached {
+            for stream in registry.streams.values_mut() {
+                if stream.owner == *client && stream.surface.is_none() {
+                    stream.mismatch = Some(record.clone());
+                }
             }
         }
+        registry.remember_mismatch(client, record);
     }
 
     /// Keeps the newer state; answers the revision the kernel now holds.
@@ -812,6 +876,16 @@ impl UiSurfaces {
                 if let Some(oldest) = registry.origin_order.pop_front() {
                     registry.origins.remove(&oldest);
                 }
+            }
+        }
+        let has_open_surface_or_mismatch = registry.live().any(|surface| surface.client == *client)
+            || registry
+                .streams
+                .values()
+                .any(|stream| stream.owner == *client && stream.mismatch.is_some());
+        if !has_open_surface_or_mismatch {
+            if let Some(remembered) = registry.refused_clients.get_mut(client) {
+                remembered.prompted_without_stream = true;
             }
         }
     }

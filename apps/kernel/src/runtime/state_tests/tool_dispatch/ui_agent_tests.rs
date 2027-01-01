@@ -2788,6 +2788,90 @@ fn row_2572_stale_page_mismatch_tells_agent_to_reload_instead_of_no_screen_open(
 }
 
 #[test]
+fn row_2572_stale_page_survives_stream_reopen_and_unsubscribed_prompt_with_other_screens_open() {
+    run_in_large_stack(async {
+        let world = world();
+        let (_other_stream, _) = world.surface("sub-other", "relay-client-healthy", "Mac · Safari");
+        let stale_client = UiClient {
+            id: "relay-client-stale".into(),
+            person: OWNER.into(),
+        };
+        let surfaces = world.router.runtime_state().ui_surfaces().clone();
+        let stale_stream = surfaces
+            .open_stream("sub-stale-1", &stale_client, "key-sub-stale-1")
+            .unwrap();
+        let mut stale_app_open = catalogue()
+            .iter()
+            .find(|action| action.name == "app.open")
+            .unwrap()
+            .clone();
+        stale_app_open.input_schema = json!({"type": "object"});
+        let reg_err = surfaces
+            .register(
+                &stale_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-stale-1".into(),
+                    name: "Linux · Chrome".into(),
+                    kind: UiSurfaceKind::Desktop,
+                    registrations: vec![stale_app_open],
+                    state: json!({
+                        "focused_at_ms": 1,
+                        "page_protocol": crate::local::LOCAL_DAEMON_PROTOCOL_VERSION - 1
+                    }),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(reg_err.code, "ui_action_mismatch");
+
+        // 1. Stream drops and reopens without a second RegisterUiSurface (old page remembers refusal).
+        drop(stale_stream);
+        let reopened_stream = surfaces
+            .open_stream("sub-stale-2", &stale_client, "key-sub-stale-2")
+            .unwrap();
+
+        world.person_prompts("relay-client-stale").await;
+        let (ok, refused) = world
+            .tool(
+                "chariox.ui_invoke",
+                json!({"action": "app.open", "input": {"app": "store"}}),
+            )
+            .await;
+        assert!(!ok);
+        assert_eq!(refused["code"], "UI_CLIENT_VERSION_MISMATCH", "{refused}");
+        let msg = refused["message"].as_str().unwrap();
+        assert!(
+            msg.contains("Linux · Chrome")
+                && msg.contains("older web version")
+                && msg.to_ascii_lowercase().contains("reload")
+                && msg.contains("Do not open it on another screen unless the person asks."),
+            "{refused}"
+        );
+
+        // 2. Stream ends completely without reopening, then a new prompt arrives from the old page.
+        surfaces.end_subscription("sub-stale-2");
+        drop(reopened_stream);
+        world.person_prompts("relay-client-stale").await;
+        let (ok, refused2) = world
+            .tool(
+                "chariox.ui_invoke",
+                json!({"action": "app.open", "input": {"app": "calendar"}}),
+            )
+            .await;
+        assert!(!ok);
+        assert_eq!(refused2["code"], "UI_CLIENT_VERSION_MISMATCH", "{refused2}");
+        let msg2 = refused2["message"].as_str().unwrap();
+        assert!(
+            msg2.contains("Linux · Chrome")
+                && msg2.contains("older web version")
+                && msg2.to_ascii_lowercase().contains("reload")
+                && msg2.contains("Do not open it on another screen unless the person asks."),
+            "{refused2}"
+        );
+    });
+}
+
+#[test]
 fn row_2493_locked_phone_shows_page_opened_for_person_once_and_keeps_own_work_in_background() {
     run_in_large_stack(async {
         let world = world_of(true);

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    refusal, RegistrationMismatch, Stream, Surface, UiClient, UiSurfaceError, UiSurfaces,
+    refusal, RegistrationMismatch, Registry, Surface, UiClient, UiSurfaceError, UiSurfaces,
     VersionAdvice,
 };
 use crate::local::UiSurfaceKind;
@@ -158,12 +158,12 @@ impl MismatchedClient<'_> {
 }
 
 fn mismatched_clients<'a>(
-    streams: impl Iterator<Item = &'a Stream>,
+    registry: &'a Registry,
     live: &[OpenClient<'_>],
     audience: &UiAudience<'_>,
 ) -> Vec<MismatchedClient<'a>> {
     let mut by_client: BTreeMap<&str, MismatchedClient<'_>> = BTreeMap::new();
-    for stream in streams {
+    for stream in registry.streams.values() {
         if stream.surface.is_some()
             || !(audience.person)(&stream.owner.person)
             || live.iter().any(|client| client.id == stream.owner.id)
@@ -179,6 +179,28 @@ fn mismatched_clients<'a>(
             });
             if client.advice != mismatch.advice {
                 client.advice = VersionAdvice::Unknown;
+            }
+        }
+    }
+    if let Some(origin) = audience.origin {
+        if (audience.person)(&origin.person)
+            && !by_client.contains_key(origin.id.as_str())
+            && !live.iter().any(|client| client.id == origin.id)
+        {
+            if let Some((stored_client, remembered)) = registry
+                .refused_clients
+                .get_key_value(origin)
+                .filter(|(_, remembered)| remembered.prompted_without_stream)
+            {
+                let id = stored_client.id.as_str();
+                by_client.insert(
+                    id,
+                    MismatchedClient {
+                        id,
+                        mismatch: &remembered.mismatch,
+                        advice: remembered.mismatch.advice,
+                    },
+                );
             }
         }
     }
@@ -206,7 +228,10 @@ fn version_mismatch(
     let others = if open.is_empty() {
         String::new()
     } else {
-        format!(" Other open screens: {}.", listed(open))
+        format!(
+            " Do not open it on another screen unless the person asks. Other open screens: {}.",
+            listed(open)
+        )
     };
     refusal(
         if mismatched.iter().all(|c| c.mismatch.decode_failed) {
@@ -238,7 +263,7 @@ impl UiSurfaces {
         let origin = audience.origin_id();
         let registry = self.lock();
         let clients = open_clients(registry.live(), audience);
-        let mismatched = mismatched_clients(registry.streams.values(), &clients, audience);
+        let mismatched = mismatched_clients(&registry, &clients, audience);
         let focused = clients
             .iter()
             .max_by_key(|client| client.front.focused_at_ms)
@@ -288,7 +313,7 @@ impl UiSurfaces {
         let origin = audience.origin_id();
         let registry = self.lock();
         let clients = open_clients(registry.live(), audience);
-        let mismatched = mismatched_clients(registry.streams.values(), &clients, audience);
+        let mismatched = mismatched_clients(&registry, &clients, audience);
         let all: Vec<&OpenClient<'_>> = clients.iter().collect();
         let open_summary = if all.is_empty() && !mismatched.is_empty() {
             let labels = mismatched
