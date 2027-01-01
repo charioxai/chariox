@@ -61,6 +61,7 @@ CODEC_DIR=$LIB_DIR/display-codecs
 CODEC_FILES=(libavcodec.so.61 libavutil.so.59 libva.so.2 libva-drm.so.2 libdrm.so.2 COPYING.LGPLv2.1 COPYING.VAAPI-MIT FFMPEG-NOTICE.txt)
 NODE_WORKER=$BIN_DIR/chariox-app-node-worker
 CLAUDE_HOOK=$BIN_DIR/chariox-claude-hook
+CLAUDE_HOOK_TARGET=../lib/chariox/current/bin/chariox-claude-hook
 START=$LIB_DIR/start-kernel.sh
 UNIT=$HOME/.config/systemd/user/chariox-kernel.service
 NODE_ENV_FILE=$HOME/.config/chariox/node-runtime.env
@@ -1120,7 +1121,7 @@ case "$command" in
     done
     installed_facade_matches "$node_worker" "$NODE_WORKER" "../lib/chariox/current/bin/chariox-app-node-worker" 0555 && node_worker_unchanged=1
     if [[ -n "$claude_hook" ]]; then
-      installed_facade_matches "$claude_hook" "$CLAUDE_HOOK" "../lib/chariox/current/bin/chariox-claude-hook" 0755 && claude_hook_unchanged=1
+      installed_facade_matches "$claude_hook" "$CLAUDE_HOOK" "$CLAUDE_HOOK_TARGET" 0755 && claude_hook_unchanged=1
     fi
     installed_facade_matches "$kernel" "$KERNEL" "../lib/chariox/current/bin/chariox-kernel" 0755 && kernel_unchanged=1
 
@@ -1159,12 +1160,17 @@ case "$command" in
       say "unchanged $NODE_WORKER"
     fi
     if [[ -n "$claude_hook" ]]; then
-      if put_symlink "../lib/chariox/current/bin/chariox-claude-hook" "$CLAUDE_HOOK" || (( ! claude_hook_unchanged )); then
+      if put_symlink "$CLAUDE_HOOK_TARGET" "$CLAUDE_HOOK" || (( ! claude_hook_unchanged )); then
         say "install $CLAUDE_HOOK"
         reload_only=1
       else
         say "unchanged $CLAUDE_HOOK"
       fi
+    elif [[ -L "$CLAUDE_HOOK" && "$(readlink -- "$CLAUDE_HOOK")" == "$CLAUDE_HOOK_TARGET" ]]; then
+      backup_target "$CLAUDE_HOOK"
+      rm -- "$CLAUDE_HOOK" || die "failed to remove $CLAUDE_HOOK"
+      say "remove $CLAUDE_HOOK"
+      reload_only=1
     fi
     if put_symlink "../lib/chariox/current/bin/chariox-kernel" "$KERNEL" || (( ! kernel_unchanged )); then
       say "install $KERNEL"
