@@ -299,48 +299,62 @@ pub fn execute_utility_command(
         });
     }
     if run.adapter_key() == "antigravity" {
-        let (slot, mut state) = runtime_registry.take_antigravity_runtime(&run_id)?;
         if policy.is_metadata_only() {
+            if cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return Err(cancelled_metadata_utility(&run));
+            }
             // MP-08: a fresh utility child through the run's spawn gate, without the
-            // run's Project Environment or Vault values.
-            let result = state.start_metadata_utility(&run).and_then(|binding| {
-                let mut utility = binding.state;
-                run_antigravity_utility_prompt(&run, &mut utility, &envelope, timeout)
-            });
-            runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
+            // run's Project Environment or Vault values, and without taking the live
+            // Antigravity runtime slot during startup or execution.
+            let spawn_gate = runtime_registry.antigravity_metadata_spawn_gate(&run_id)?;
+            let mut utility =
+                crate::provider::antigravity_runtime::start_antigravity_metadata_utility(
+                    &run,
+                    &spawn_gate,
+                )?
+                .state;
+            let result =
+                crate::provider::antigravity_runtime::run_antigravity_utility_prompt_with_cancellation(
+                    &run,
+                    &mut utility,
+                    &envelope,
+                    timeout,
+                    || cancellation.as_ref().is_some_and(|c| c.is_cancelled()),
+                );
+            drop(utility);
             return result;
         }
+        let (slot, mut state) = runtime_registry.take_antigravity_runtime(&run_id)?;
         let result = run_antigravity_utility_prompt(&run, &mut state, &envelope, timeout);
         runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
         return result;
     }
-    let (slot, mut state) = runtime_registry.take_claude_runtime(&run_id)?;
     if policy.is_metadata_only() {
         // MP-08: Fresh official Claude child: no prior conversation or project bindings.
-        let credentials = state.metadata_discovery_credentials();
-        let result = (|| {
-            let mut utility =
-                crate::provider::claude_runtime::initialize_claude_runtime_with_credentials(
-                    &run,
-                    &credentials,
-                    state.spawn_gate(),
-                )?
-                .state;
-            let result = run_claude_utility_prompt_on_runtime(
+        // Reading credentials and spawn gate without taking the live runtime slot keeps
+        // live prompts and polls unblocked while background handoff folds run.
+        let (credentials, spawn_gate) =
+            runtime_registry.claude_metadata_discovery_context(&run_id)?;
+        let mut utility =
+            crate::provider::claude_runtime::initialize_claude_runtime_with_credentials(
                 &run,
-                &mut utility,
-                &envelope,
-                timeout,
-                policy,
-                cancellation.as_ref(),
-                admission.as_ref(),
-            );
-            drop(utility);
-            result
-        })();
-        runtime_registry.restore_claude_runtime_if_live(&run_id, &slot, state);
+                &credentials,
+                &spawn_gate,
+            )?
+            .state;
+        let result = run_claude_utility_prompt_on_runtime(
+            &run,
+            &mut utility,
+            &envelope,
+            timeout,
+            policy,
+            cancellation.as_ref(),
+            admission.as_ref(),
+        );
+        drop(utility);
         return result;
     }
+    let (slot, mut state) = runtime_registry.take_claude_runtime(&run_id)?;
     let result = run_claude_utility_prompt_on_runtime(
         &run,
         &mut state,

@@ -75,6 +75,10 @@ pub fn initialize_antigravity_runtime_with_credentials(
 }
 
 impl AntigravityRuntimeState {
+    pub fn spawn_gate(&self) -> &ProviderSpawnGate {
+        &self.spawn_gate
+    }
+
     /// A fresh utility child for a metadata-only prompt, started through this run's
     /// spawn gate. MP-08 MetadataOnlyDiscovery: it gets none of the run's Project
     /// Environment or Vault values; agy signs in through its profile, which
@@ -83,13 +87,22 @@ impl AntigravityRuntimeState {
         &self,
         run: &RuntimeProviderRun,
     ) -> Result<AntigravityRuntimeBinding, DaemonError> {
-        initialize_antigravity_runtime_inner(
-            run,
-            &ProviderCredentialEnvironment::default(),
-            &self.spawn_gate,
-            false,
-        )
+        start_antigravity_metadata_utility(run, &self.spawn_gate)
     }
+}
+
+/// Starts a fresh Antigravity metadata-only utility child using a cloned spawn gate,
+/// without leasing or taking the live run's runtime state.
+pub fn start_antigravity_metadata_utility(
+    run: &RuntimeProviderRun,
+    spawn_gate: &ProviderSpawnGate,
+) -> Result<AntigravityRuntimeBinding, DaemonError> {
+    initialize_antigravity_runtime_inner(
+        run,
+        &ProviderCredentialEnvironment::default(),
+        spawn_gate,
+        false,
+    )
 }
 
 fn initialize_antigravity_runtime_inner(
@@ -599,11 +612,33 @@ pub fn run_antigravity_utility_prompt(
     envelope: &PromptEnvelope,
     timeout: Duration,
 ) -> Result<String, DaemonError> {
+    run_antigravity_utility_prompt_with_cancellation(run, state, envelope, timeout, || false)
+}
+
+pub fn run_antigravity_utility_prompt_with_cancellation(
+    run: &RuntimeProviderRun,
+    state: &mut AntigravityRuntimeState,
+    envelope: &PromptEnvelope,
+    timeout: Duration,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<String, DaemonError> {
+    if is_cancelled() {
+        return Err(DaemonError::LocalTransport {
+            operation: "antigravity_utility_cancelled",
+            message: "Antigravity metadata utility was cancelled".to_string(),
+        });
+    }
     submit_antigravity_prompt(run, state, envelope)?;
     let deadline = Instant::now() + timeout;
     let mut output = String::new();
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
+        if is_cancelled() {
+            return Err(DaemonError::LocalTransport {
+                operation: "antigravity_utility_cancelled",
+                message: "Antigravity metadata utility was cancelled".to_string(),
+            });
+        }
         let batch = drain_antigravity_events(run, state, None)?;
         for chunk in batch.chunks {
             if chunk.kind == TerminalOutputKind::ProviderOutput {

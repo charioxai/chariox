@@ -140,6 +140,9 @@ impl KernelRuntimeState {
                             message: "the native session changed during compaction; select the model again".into(),
                         });
                     }
+                    self.owned
+                        .pending_agent_context_handoffs
+                        .clear(session_id, agent.id());
                 }
                 self.owned.record_internal_notice(
                     session_id,

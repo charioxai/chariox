@@ -79,11 +79,90 @@ impl KernelRuntimeState {
             )
             .await;
         match result {
-            Ok(_) => tracing::info!(run = run.id(), "compacted idle Claude session"),
+            Ok(_) => {
+                tracing::info!(run = run.id(), "compacted idle Claude session");
+                if self.can_compact_at_rest(&run) {
+                    self.prepare_post_compaction_in_pause(&run).await;
+                }
+            }
             Err(error) => {
                 tracing::warn!(run = run.id(), %error, "idle Claude compaction stopped")
             }
         }
+    }
+
+    async fn prepare_post_compaction_in_pause(&self, run: &RuntimeProviderRun) {
+        let Some(agent_id) = run.agent_instance_id() else {
+            return;
+        };
+        if !self.can_compact_at_rest(run) {
+            return;
+        }
+        let session_id = run.session_id().to_string();
+        let agent_id = agent_id.to_string();
+        let runtime_check = self.clone();
+        let run_for_prepare = run.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            if !runtime_check.can_compact_at_rest(&run_for_prepare) {
+                return Ok(None);
+            }
+            runtime_check
+                .owned
+                .prepare_post_compaction_handoff(&run_for_prepare)
+        })
+        .await;
+        let Ok(Ok(Some(handoff))) = prepared else {
+            return;
+        };
+        if !handoff.needs_brief()
+            || !super::super::context_handoff::brief_refresh::writes_handoff_briefs(run)
+            || !self.can_compact_at_rest(run)
+        {
+            return;
+        }
+        if !self
+            .owned
+            .pending_agent_context_handoffs
+            .begin_brief_fold(&session_id, &agent_id)
+        {
+            return;
+        }
+        let stop = crate::provider::UtilityStop::default();
+        let watcher_stop = stop.clone();
+        let watcher_runtime = self.clone();
+        let watcher_run = run.clone();
+        let watcher = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if !watcher_runtime.can_compact_at_rest(&watcher_run) {
+                    watcher_stop.stop();
+                    break;
+                }
+            }
+        });
+        let runtime = self.clone();
+        let candidate = run.clone();
+        let updated = self
+            .with_current_handoff_brief_until_stopped(
+                &self.owned,
+                handoff,
+                &session_id,
+                &agent_id,
+                "",
+                run,
+                move || runtime.can_compact_at_rest(&candidate),
+                Some(stop),
+            )
+            .await;
+        watcher.abort();
+        if self.can_compact_at_rest(run) {
+            self.owned
+                .pending_agent_context_handoffs
+                .set(&session_id, &agent_id, updated);
+        }
+        self.owned
+            .pending_agent_context_handoffs
+            .end_brief_fold(&session_id, &agent_id);
     }
 
     fn can_compact_at_rest(&self, run: &RuntimeProviderRun) -> bool {
