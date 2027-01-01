@@ -11,9 +11,10 @@ import { ProviderIcon } from "./provider-icon.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useProviderUsage } from "./use-usage-reference.js"
 
-// Keep the pending container empty instead of guessing a provider count; SystemBar holds the controls left of
-// ProviderUsage until the first visit's reading settles, while return visits paint the cached providers immediately.
-const PendingSlots = () => <div className="system-providers pending" aria-hidden="true" />
+// The prototype's System bar has three provider buttons; until the kernel or an earlier visit says which ones, their room is kept.
+const placeholders = ["first", "second", "third"]
+
+const PendingSlots = () => <div className="system-providers pending" aria-hidden="true">{placeholders.map(slot => <span className="provider-slot" key={slot}><span className="bar-button provider-button" /></span>)}</div>
 
 /** The principal names whose last values are shown; until it is known the slots only keep their room. */
 export const ProviderUsage = memo(function ProviderUsage({ principal, ...rest }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string | null; readonly onOpenChange?: (open: boolean) => void }) {

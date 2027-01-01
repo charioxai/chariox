@@ -1452,10 +1452,11 @@ test("Row 3061 (D26): stored look is scoped to its owner principal (never leaks 
   assert.deepEqual(lookA.current().background, personALook.background)
 })
 
-test("Row 3061 (D27): desktop top bar keeps usage signs right of Desks (steady when Machine chip or status changes) and avoids any first-visit or return-visit jump", async t => {
-  // 1. First visit (no cached provider usage): pending renders 0 placeholder slots (no guess),
-  //    marks the bar data-providers-pending="true" until usage settles so Machine chip/Desks paint once at their final x,
-  //    and keeps ProviderUsage right of Desks so daily Machine chip / status changes never shift usage signs.
+test("Row 3061 (D27): desktop top bar keeps usage signs right of Desks, defers fresh-visit paint until usage settles, and reserves main's 3-slot room if usage exceeds 800 ms fail-open", async t => {
+  // 1. First visit (no cached provider usage): marks the bar data-providers-pending="true" until usage settles
+  //    so Machine chip/Desks/pending slots stay hidden until final x is known, and keeps ProviderUsage right of Desks.
+  //    If usage still has not arrived after the 800 ms fail-open cap, the bar reveals main's 3-slot placeholder room
+  //    so 3 arriving providers cause 0 px shift (never worse than main).
   setupAppContainer(t)
   installLandscapeHarness(t, { compact: false })
   const freshStorage = memoryStorage()
@@ -1483,11 +1484,6 @@ test("Row 3061 (D27): desktop top bar keeps usage signs right of Desks (steady w
   t.after(async () => { freshGate.resolve(freshWho); await act(async () => disposeFresh()); await freshNav.navigator.close() })
 
   await until(() => document.querySelector(".system-bar .system-providers.pending") !== null, "first visit pending group")
-  assert.equal(
-    document.querySelectorAll(".system-bar .system-providers.pending .provider-slot").length,
-    0,
-    "first visit makes no placeholder count guess",
-  )
   const freshBar = document.querySelector<HTMLElement>(".system-bar")!
   assert.equal(
     freshBar.dataset.providersPending,
@@ -1499,6 +1495,13 @@ test("Row 3061 (D27): desktop top bar keeps usage signs right of Desks (steady w
   assert.ok(
     Boolean(freshDesks.compareDocumentPosition(freshProviders) & document.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
     "provider usage stays right of Desks so Machine chip and status width changes never move usage signs",
+  )
+  // After the 800 ms fail-open timeout with usage still pending, the bar reveals main's 3-slot room (no worse than main).
+  await until(() => freshBar.dataset.providersPending === undefined, "fail-open clears data-providers-pending after 800 ms")
+  assert.equal(
+    document.querySelectorAll(".system-bar .system-providers.pending .provider-slot").length,
+    3,
+    "after 800 ms fail-open with usage still unknown, pending group keeps main's 3-slot placeholder room",
   )
 
   await act(async () => disposeFresh())
