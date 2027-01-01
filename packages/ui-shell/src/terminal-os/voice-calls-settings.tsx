@@ -21,6 +21,7 @@ import {
 } from "@chariox/terminal-domain/voice/kernel-calls"
 
 import { ChoiceRow, useSlowSetting } from "./choice-row.js"
+import { useSpeechStatus } from "./data/use-speech-status.js"
 import { Icon } from "./icon.js"
 import { reportUiError } from "./ui-error.js"
 import "./press-styles.js"
@@ -54,6 +55,9 @@ function parseTime(value: string): { readonly hour: number; readonly minute: num
   return { hour: Number(match[1]), minute: Number(match[2]) }
 }
 
+const quietHoursKey = (hours: QuietHours | null) =>
+  hours ? `${hours.start_hour}:${hours.start_minute}-${hours.end_hour}:${hours.end_minute}` : null
+
 export const VoiceCallsSettings = memo(function VoiceCallsSettings({ calls, voiceNavigator, kernel }: {
   readonly calls?: KernelCalls | undefined
   readonly voiceNavigator?: Pick<Navigator, "openViewLink"> | undefined
@@ -61,21 +65,24 @@ export const VoiceCallsSettings = memo(function VoiceCallsSettings({ calls, voic
 }) {
   const resolved = useMemo(() => calls ?? (voiceNavigator ? kernelCallsFor(voiceNavigator) : undefined), [calls, voiceNavigator])
   if (!resolved) return null
-  return <VoiceCallsSettingsInner key={kernel.id} calls={resolved} kernel={kernel} />
+  return <VoiceCallsSettingsInner key={kernel.id} calls={resolved} cacheOwner={voiceNavigator ?? resolved} kernel={kernel} />
 })
 
-const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, kernel }: {
+const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, cacheOwner, kernel }: {
   readonly calls: KernelCalls
+  readonly cacheOwner: object
   readonly kernel: OutlineKernel
 }) {
   const kernelId = kernel.id
-  const [status, setStatus] = useState<CallStatus | null>(null)
-  const [unreadable, setUnreadable] = useState(false)
-  const [retryCount, setRetryCount] = useState(0)
+  const { status, unreadable, unsupported, hidden, stale, setStatus, captureEpoch, pause, refresh } =
+    useSpeechStatus<CallStatus & { readonly model?: never }>(calls, kernelId, "calls.status", cacheOwner)
   const [busy, setBusy] = useState(false)
-  const [quietStart, setQuietStart] = useState("22:00")
-  const [quietEnd, setQuietEnd] = useState("07:00")
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const initialQuiet = status?.policy.quiet_hours ?? null
+  const [quietStart, setQuietStart] = useState(() => initialQuiet ? formatTime(initialQuiet.start_hour, initialQuiet.start_minute) : "22:00")
+  const [quietEnd, setQuietEnd] = useState(() => initialQuiet ? formatTime(initialQuiet.end_hour, initialQuiet.end_minute) : "07:00")
   const [quietError, setQuietError] = useState<string | null>(null)
+  const lastQuietKey = useRef<string | null>(quietHoursKey(initialQuiet))
   const alive = useRef(true)
 
   useEffect(() => {
@@ -84,45 +91,32 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
   }, [])
 
   const syncDrafts = (next: CallStatus) => {
-    if (next.policy.quiet_hours) {
-      setQuietStart(formatTime(next.policy.quiet_hours.start_hour, next.policy.quiet_hours.start_minute))
-      setQuietEnd(formatTime(next.policy.quiet_hours.end_hour, next.policy.quiet_hours.end_minute))
+    const hours = next.policy.quiet_hours
+    lastQuietKey.current = quietHoursKey(hours)
+    if (hours) {
+      setQuietStart(formatTime(hours.start_hour, hours.start_minute))
+      setQuietEnd(formatTime(hours.end_hour, hours.end_minute))
     }
     setQuietError(null)
   }
 
   useEffect(() => {
-    let cancelled = false
-    setStatus(null)
-    setUnreadable(false)
-    setSaveError(null)
-    void calls.status(kernelId).then(
-      next => {
-        if (cancelled || !alive.current) return
-        setStatus(next)
-        setUnreadable(false)
-        syncDrafts(next)
-      },
-      error => {
-        if (cancelled || !alive.current) return
-        reportUiError("calls.status", error)
-        setUnreadable(true)
-      },
-    )
-    return () => { cancelled = true }
-  }, [calls, kernelId, retryCount])
+    if (!status) return
+    const key = quietHoursKey(status.policy.quiet_hours)
+    if (key === lastQuietKey.current) return
+    syncDrafts(status)
+  }, [status])
 
-  const [saveError, setSaveError] = useState<string | null>(null)
   const savePolicy = async (nextPolicy: CallPolicy): Promise<boolean> => {
     if (busy) return false
+    const epoch = captureEpoch()
+    pause()
     setBusy(true)
     setSaveError(null)
     try {
       const updated = await calls.setPolicy(kernelId, nextPolicy)
-      if (alive.current) {
-        setStatus(updated)
-        syncDrafts(updated)
-      }
+      setStatus(updated, epoch)
+      if (alive.current) syncDrafts(updated)
       return true
     } catch (error) {
       reportUiError("calls.policy", error)
@@ -131,18 +125,27 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
       }
       return false
     } finally {
-      if (alive.current) setBusy(false)
+      if (alive.current) {
+        setBusy(false)
+        refresh()
+      }
     }
   }
 
-  const pending = !status && !unreadable
+  const pending = !hidden && !status && !unreadable
   const slow = useSlowSetting(pending)
-  if (unreadable) {
+  if (hidden) return null
+  if (!status && unsupported) return null
+  if (!status && unreadable) {
     return (
-      <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-calls-load-error>
-        <span>Could not load phone settings. Check the machine connection and reopen Voice.</span>
-        <ActionButton kind="secondary" data-action="calls-retry" onClick={() => setRetryCount(c => c + 1)}>Try again</ActionButton>
-      </div>
+      <>
+        <hr className="settings-window-rule" />
+        <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-calls-load-error>
+          <span className="settings-kernel-name">Phone calls</span>
+          <small className="nav-row-count">Could not load phone settings.</small>
+          <button type="button" className="button-secondary settings-app-action" data-action="calls-retry" onClick={refresh}>Try again</button>
+        </div>
+      </>
     )
   }
 
@@ -179,6 +182,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
     <div data-voice-calls-settings style={{ display: "grid", gap: "var(--density-gap)" }}>
       <hr className="settings-window-rule" />
       <h3 className="settings-window-section">Phone calls</h3>
+      {stale ? <p className="settings-accounts-note" role="status" data-calls-stale="true">Offline — showing last known phone settings.</p> : null}
 
       {modems === null ? (
         <div className="inner-list-row nav-row nav-row-compact" data-calls-modem-status="loading" aria-hidden={!slow}>
@@ -219,15 +223,25 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
                 disabled={busy}
                 onClick={() => {
                   if (busy) return
+                  const epoch = captureEpoch()
+                  pause()
                   setBusy(true)
                   void calls.hangupCall(kernelId, call.call_id)
                     .then(() => calls.status(kernelId))
-                    .then(next => { if (alive.current) { setStatus(next); syncDrafts(next) } })
+                    .then(next => {
+                      setStatus(next, epoch)
+                      if (alive.current) syncDrafts(next)
+                    })
                     .catch(error => {
                       reportUiError("calls.hangup", error)
                       if (alive.current) setSaveError("Could not confirm the call ended. Check Phone and try again.")
                     })
-                    .finally(() => { if (alive.current) setBusy(false) })
+                    .finally(() => {
+                      if (alive.current) {
+                        setBusy(false)
+                        refresh()
+                      }
+                    })
                 }}
               >
                 <Icon name="close" />

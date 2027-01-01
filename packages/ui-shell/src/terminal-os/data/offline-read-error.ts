@@ -26,6 +26,7 @@ export function isExplicitRefusalError(error: unknown): boolean {
  */
 export function isOfflineReadError(error: unknown): boolean {
   if (isExplicitRefusalError(error)) return false
+  if ((error as { readonly failure?: unknown } | null)?.failure === "kernelUnreachable") return true
   const msg = error instanceof Error ? error.message : String(error)
   return isKernelAwayMessage(msg) || OFFLINE_OR_TRANSIENT_READ_PATTERN.test(msg)
 }

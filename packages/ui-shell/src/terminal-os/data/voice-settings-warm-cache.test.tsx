@@ -224,3 +224,80 @@ test("warm-cache slice 3: CallVoiceRow keeps live voice & last failure warm on r
   await act(async () => { await store.purge() })
   assert.equal(el.textContent ?? "", "", "sign-out/purge clears CallVoiceRow synchronously")
 })
+
+test("row 3236: useSpeechStatus caches an in-flight read that completes after unmount so reopening starts warm", async t => {
+  const store = createDataStore({ principal: "user-early-close", persistence: null })
+  let releaseFirst: ((value: { readonly service: string; readonly model: { readonly state: string } }) => void) | null = null
+  let stallNext = false
+  const source = {
+    status(_id: KernelId) {
+      if (stallNext) return new Promise<{ readonly service: string; readonly model: { readonly state: string } }>(() => {})
+      return new Promise<{ readonly service: string; readonly model: { readonly state: string } }>(resolve => {
+        releaseFirst = resolve
+      })
+    },
+  }
+  let latest: ReturnType<typeof useSpeechStatus<{ readonly service: string; readonly model: { readonly state: string } }>> | null = null
+  const current = () => latest!
+  function Probe() {
+    latest = useSpeechStatus(source, k1, "voice.status")
+    return <div data-service={latest.status?.service ?? ""} />
+  }
+  const el = document.createElement("div")
+  document.body.append(el)
+  const root = createRoot(el)
+  t.after(async () => { store.close(); await act(async () => root.unmount()); el.remove() })
+
+  // Mount, then unmount before first read resolves.
+  await act(async () => root.render(<DataProvider store={store}><Probe /></DataProvider>))
+  assert.equal(current().status, null)
+  assert.ok(releaseFirst, "first read started")
+  await act(async () => root.render(<DataProvider store={store}><div /></DataProvider>))
+
+  // First read resolves after unmount; subsequent open with stalled reads must start warm on Frame 1.
+  stallNext = true
+  await act(async () => {
+    releaseFirst!({ service: "openai", model: { state: "ready" } })
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  await act(async () => root.render(<DataProvider store={store}><Probe /></DataProvider>))
+  assert.equal(current().status?.service, "openai", "in-flight read finished after close must warm the next open")
+
+  // A slower post-unmount read from Mount #1 must NEVER overwrite a newer committed read from Mount #2.
+  const store2 = createDataStore({ principal: "user-read-order", persistence: null })
+  t.after(() => store2.close())
+  let callCount = 0
+  let releaseOld: ((value: { readonly service: string; readonly model: { readonly state: string } }) => void) | null = null
+  const orderedSource = {
+    status(_id: KernelId) {
+      callCount++
+      if (callCount === 1) {
+        return new Promise<{ readonly service: string; readonly model: { readonly state: string } }>(resolve => {
+          releaseOld = resolve
+        })
+      }
+      return Promise.resolve({ service: "elevenlabs", model: { state: "ready" } })
+    },
+  }
+  let latest2: ReturnType<typeof useSpeechStatus<{ readonly service: string; readonly model: { readonly state: string } }>> | null = null
+  const current2 = () => latest2!
+  function Probe2() {
+    latest2 = useSpeechStatus(orderedSource, k1, "voice.status")
+    return <div data-service={latest2.status?.service ?? ""} />
+  }
+  await act(async () => root.render(<DataProvider store={store2}><Probe2 /></DataProvider>))
+  assert.ok(releaseOld, "Mount #1 slow read started")
+  await act(async () => root.render(<DataProvider store={store2}><div /></DataProvider>))
+  // Mount #2 opens and finishes fast read (elevenlabs).
+  await act(async () => root.render(<DataProvider store={store2}><Probe2 /></DataProvider>))
+  await flush()
+  assert.equal(current2().status?.service, "elevenlabs", "Mount #2 fast read committed")
+  // Slow Mount #1 read resolves later with stale value (local) -> must be dropped!
+  await act(async () => {
+    releaseOld!({ service: "local", model: { state: "ready" } })
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  assert.equal(current2().status?.service, "elevenlabs", "stale post-unmount read must never overwrite newer committed read")
+})

@@ -168,3 +168,118 @@ test("warm-cache slice 4: SettingsAgentAccess paints warm grants on frame 1, hol
   await act(async () => { await store.purge() })
   assert.deepEqual(grantIds(), [], "sign-out/purge clears cached grants synchronously")
 })
+
+test("row 3236: SettingsAgentAccess caches an in-flight read that resolves after unmount so reopening starts warm, while fencing sign-out", async t => {
+  const store = createDataStore({ principal: "user-early-access", persistence: null })
+  let releaseFirst: ((grants: readonly ExternalAgentAccessGrantRecord[]) => void) | null = null
+  let stallNext = false
+  const service: KernelAccessGrantsService = {
+    list(_id) {
+      if (stallNext) return new Promise(() => {})
+      return new Promise(resolve => { releaseFirst = resolve })
+    },
+    async revoke() {},
+  }
+  const el = document.createElement("div")
+  document.body.append(el)
+  const root = createRoot(el)
+  t.after(async () => { store.close(); await act(async () => root.unmount()); el.remove() })
+
+  // Mount, then unmount before first list() resolves.
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <SettingsAgentAccess kernels={[kernelOf(k1, "studio")]} access={service} pollMs={0} />
+    </DataProvider>,
+  ))
+  assert.ok(el.querySelector("[data-agent-access-loading]"), "initial cold load shows loading row")
+  assert.ok(releaseFirst, "list() started")
+  await act(async () => root.render(<DataProvider store={store}><div /></DataProvider>))
+
+  // First read resolves after unmount; reopening with stalled reads must start warm on Frame 1 (empty list = loaded!).
+  stallNext = true
+  await act(async () => {
+    releaseFirst!([])
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <SettingsAgentAccess kernels={[kernelOf(k1, "studio")]} access={service} pollMs={0} />
+    </DataProvider>,
+  ))
+  assert.equal(el.querySelector("[data-agent-access-loading]"), null, "reopen must not flash loading after in-flight read finished")
+  assert.ok(el.querySelector("[data-agent-access-empty]"), "reopen paints remembered empty access list on Frame 1")
+
+  // Sign-out/purge fences any in-flight read from leaking into the next principal.
+  const store2 = createDataStore({ principal: "user-retire-access", persistence: null })
+  t.after(() => store2.close())
+  let releaseRetired: ((grants: readonly ExternalAgentAccessGrantRecord[]) => void) | null = null
+  const service2: KernelAccessGrantsService = {
+    list() { return new Promise(resolve => { releaseRetired = resolve }) },
+    async revoke() {},
+  }
+  await act(async () => root.render(
+    <DataProvider store={store2}>
+      <SettingsAgentAccess kernels={[kernelOf(k1, "studio")]} access={service2} pollMs={0} />
+    </DataProvider>,
+  ))
+  assert.ok(releaseRetired)
+  await act(async () => { await store2.purge() })
+  await act(async () => {
+    releaseRetired!([grantOf("leaked", "/usr/bin/codex", 999)])
+    await Promise.resolve()
+  })
+  assert.equal(store2.view(kernelAccessGrantsResource, k1, undefined).state, "never-loaded", "retired store must reject late access read")
+})
+
+test("row 3236: slow SettingsAgentAccess read from an earlier mount cannot overwrite a newer mount's list", async t => {
+  const store = createDataStore({ principal: "user-seq-access", persistence: null })
+  let calls = 0
+  let releaseSlowFirst: ((grants: readonly ExternalAgentAccessGrantRecord[]) => void) | null = null
+  const service: KernelAccessGrantsService = {
+    list() {
+      calls += 1
+      if (calls === 1) return new Promise(resolve => { releaseSlowFirst = resolve })
+      return Promise.resolve([grantOf("g-new", "/usr/bin/codex", 100)])
+    },
+    async revoke() {},
+  }
+  const el = document.createElement("div")
+  document.body.append(el)
+  const root = createRoot(el)
+  t.after(async () => { store.close(); await act(async () => root.unmount()); el.remove() })
+
+  // 1. Open Settings -> slow read #1 starts.
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <SettingsAgentAccess kernels={[kernelOf(k1, "studio")]} access={service} pollMs={0} />
+    </DataProvider>,
+  ))
+  assert.ok(releaseSlowFirst, "slow read #1 started")
+
+  // 2. Close Settings, then reopen -> fast read #2 resolves with newer grant.
+  await act(async () => root.render(<DataProvider store={store}><div /></DataProvider>))
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <SettingsAgentAccess kernels={[kernelOf(k1, "studio")]} access={service} pollMs={0} />
+    </DataProvider>,
+  ))
+  await act(async () => { await Promise.resolve(); await Promise.resolve() })
+  assert.deepEqual(
+    [...el.querySelectorAll("[data-agent-access-grant]")].map(node => node.getAttribute("data-agent-access-grant")),
+    ["g-new"],
+    "second mount shows newer grant",
+  )
+
+  // 3. Slow read #1 from the closed mount resolves late with stale grant -> must be dropped.
+  await act(async () => {
+    releaseSlowFirst!([grantOf("g-old", "/usr/bin/claude", 99)])
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  assert.deepEqual(
+    [...el.querySelectorAll("[data-agent-access-grant]")].map(node => node.getAttribute("data-agent-access-grant")),
+    ["g-new"],
+    "stale read from closed mount must not overwrite newer mount's list",
+  )
+})

@@ -12,6 +12,8 @@ interface SpeechCacheEntry {
   value: unknown
   hasValue: boolean
   generation: number
+  nextReadSeq: number
+  committedSeq: number
   readonly listeners: Set<(value: unknown) => void>
 }
 
@@ -74,7 +76,7 @@ function cacheEntryFor(store: DataStore | null, owner: object, key: string): Spe
   }
   let entry = byKey.get(key)
   if (!entry) {
-    entry = { value: null, hasValue: false, generation: 0, listeners: new Set() }
+    entry = { value: null, hasValue: false, generation: 0, nextReadSeq: 0, committedSeq: 0, listeners: new Set() }
     byKey.set(key, entry)
   }
   return entry
@@ -97,7 +99,7 @@ function resolveStore(contextStore: DataStore | null, owner: object): DataStore 
 export function useSpeechStatus<T extends { readonly model?: { readonly state: string } }>(
   source: { status(kernelId: KernelId): Promise<T> },
   kernelId: KernelId,
-  operation: "dictation.status" | "voice.status",
+  operation: "dictation.status" | "voice.status" | "calls.status",
   cacheOwner?: object,
   cacheKeySuffix?: string,
 ) {
@@ -147,7 +149,10 @@ export function useSpeechStatus<T extends { readonly model?: { readonly state: s
     const resolved = typeof next === "function"
       ? (next as (previous: T | null) => T | null)(current)
       : next
-    if (bumpGeneration) cached.generation += 1
+    if (bumpGeneration) {
+      cached.generation += 1
+      cached.committedSeq = ++cached.nextReadSeq
+    }
     if (resolved === null) {
       cached.value = null
       cached.hasValue = false
@@ -223,10 +228,23 @@ export function useSpeechStatus<T extends { readonly model?: { readonly state: s
     const stop = pollWhileVisible(async () => {
       if (currentLocal !== localGeneration.current || epochFor(store) !== startEpoch || isRetiredStore(store)) return pollDone
       const readGeneration = cached.generation
+      const readSeq = ++cached.nextReadSeq
       try {
         const next = await source.status(kernelId)
-        if (currentLocal !== localGeneration.current || epochFor(store) !== startEpoch || isRetiredStore(store)) return pollDone
-        if (cached.generation !== readGeneration) return
+        if (epochFor(store) !== startEpoch || isRetiredStore(store)) return pollDone
+        if (cached.generation !== readGeneration || readSeq <= cached.committedSeq) return currentLocal !== localGeneration.current ? pollDone : undefined
+        cached.committedSeq = readSeq
+        if (currentLocal !== localGeneration.current) {
+          // Keep a clean read that finished after unmount so reopening starts warm instead of flashing Loading….
+          const current = cached.hasValue ? (cached.value as T) : null
+          const resolved = JSON.stringify(current) === JSON.stringify(next) ? current : next
+          if (resolved !== null) {
+            cached.value = resolved
+            cached.hasValue = true
+            for (const listener of cached.listeners) listener(resolved)
+          }
+          return pollDone
+        }
         intervalMs = next.model?.state === "downloading" ? 500 : 1000
         commitStatus(previous => (JSON.stringify(previous) === JSON.stringify(next) ? previous : next), false, startEpoch)
         setUnreadable(false)
@@ -251,7 +269,9 @@ export function useSpeechStatus<T extends { readonly model?: { readonly state: s
   // Invalidate outstanding reads synchronously, before React paints a choice.
   const pause = useCallback(() => {
     ++localGeneration.current
-    cacheEntryFor(store, owner, cacheKey).generation += 1
+    const cached = cacheEntryFor(store, owner, cacheKey)
+    cached.generation += 1
+    cached.committedSeq = ++cached.nextReadSeq
   }, [store, owner, cacheKey])
   const refresh = useCallback(() => setRevision(value => value + 1), [])
   return { status, unreadable, unsupported, hidden: hideData, stale: Boolean(status && unreadable), setStatus, captureEpoch, pause, refresh }

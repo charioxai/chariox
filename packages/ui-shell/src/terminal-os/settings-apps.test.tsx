@@ -655,3 +655,101 @@ test("row 2586: Settings > Apps shows Start for a Stopped Browser, Starting… w
   assert.equal(st2(), "Stopped", "if Browser is still stopped after Start, row must not stay stuck on Started")
   assert.equal(btn2().textContent, "Start")
 })
+
+test("row 3237: Settings > Apps says the machine cannot be reached while offline, loads automatically on reconnect, and says cannot restart only for a connected unsupported machine", async t => {
+  const kernelId = "k-3237" as KernelId
+  const offlineKernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "offline", protocol: null },
+    availability: { listed: true, machineUp: false },
+    roomList: { state: "idle" },
+    projects: [],
+  } as unknown as OutlineKernel
+  const connectingKernel = {
+    ...offlineKernel,
+    connectivity: { state: "connecting" },
+  } as unknown as OutlineKernel
+  const connectedKernel = {
+    ...offlineKernel,
+    connectivity: { state: "connected", protocol: 1100 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+  } as unknown as OutlineKernel
+  const unsupportedConnectedKernel = {
+    ...connectedKernel,
+    connectivity: { state: "connected", protocol: 1000 },
+  } as unknown as OutlineKernel
+
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  const host = {
+    open: () => ({
+      client: Promise.resolve({
+        send: async () => ({ KernelBrowser: { result: { state: "stopped", sites: [] } } }),
+      }),
+      close: async () => {},
+    }),
+  } as unknown as RoomBrowserHost
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+
+  // 0. Connecting machine: must not flash an unreachable alert or claim it cannot restart its browser.
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel: connectingKernel, select: () => undefined }}>
+          <AppsSettings kernels={[connectingKernel]} host={host} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  assert.equal(container.querySelector("[data-apps-unreachable]"), null, "connecting machine must not flash unreachable alert")
+  assert.equal(container.querySelector("[data-empty-apps]"), null, "connecting machine must not claim it cannot restart its browser")
+
+  // 1. Offline machine: must say machine cannot be reached, NEVER "This machine cannot restart its browser."
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel: offlineKernel, select: () => undefined }}>
+          <AppsSettings kernels={[offlineKernel]} host={host} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  assert.equal(container.querySelector("[data-empty-apps]"), null, "offline machine must not claim it cannot restart its browser")
+  assert.doesNotMatch(container.textContent ?? "", /cannot restart its browser/i)
+  assert.match(container.querySelector("[data-apps-unreachable]")?.textContent ?? "", /cannot be reached/i)
+
+  // 2. Machine reconnects -> Apps loads Browser automatically without any manual retry.
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel: connectedKernel, select: () => undefined }}>
+          <AppsSettings kernels={[connectedKernel]} host={host} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  while (!t.signal.aborted && !container.querySelector("[data-signed-in-sites-stopped]")) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  }
+  assert.equal(container.querySelector("[data-apps-unreachable]"), null)
+  assert.equal(container.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent, "Stopped")
+
+  // 3. Connected machine whose protocol genuinely does not support browser restart still shows the capability notice.
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel: unsupportedConnectedKernel, select: () => undefined }}>
+          <AppsSettings kernels={[unsupportedConnectedKernel]} host={host} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  assert.equal(container.querySelector("[data-apps-unreachable]"), null)
+  assert.equal(container.querySelector("[data-empty-apps]")?.textContent, "This machine cannot restart its browser.")
+})

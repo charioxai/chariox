@@ -3,7 +3,7 @@
 // Kernel phone calls (P4 Calls): the kernel owns ModemManager integration,
 // person-owned CallPolicy enforcement, and PipeWire audio bridging. Clients
 // stay thin policy & status endpoints.
-import type { KernelId, KernelLink, KernelRequest } from "../platform/kernel-link.js"
+import { refusedByKernel, type KernelId, type KernelLink, type KernelRequest } from "../platform/kernel-link.js"
 
 export type InboundRule =
   | "reject_all"
@@ -90,9 +90,11 @@ export type CallServiceFailure =
   | "callFailed"
 
 export class CallServiceError extends Error {
-  constructor(readonly failure: CallServiceFailure, message: string) {
+  readonly kernelRefused?: true
+  constructor(readonly failure: CallServiceFailure, message: string, options?: { readonly kernelRefused?: true }) {
     super(message)
     this.name = "CallServiceError"
+    if (options?.kernelRefused) this.kernelRefused = true
   }
 }
 
@@ -222,6 +224,7 @@ function isUnsupportedKernelMessage(message: string): boolean {
 function failureOf(error: unknown): CallServiceError {
   if (error instanceof CallServiceError) return error
   const message = error instanceof Error ? error.message : String(error)
+  const refused = refusedByKernel(error) ? { kernelRefused: true as const } : undefined
   const code = errorCode(error)
   const mapped: Record<string, CallServiceFailure> = {
     calls_invalid_number: "invalidNumber",
@@ -231,9 +234,10 @@ function failureOf(error: unknown): CallServiceError {
     calls_not_found: "notFound",
     calls_invalid_state: "invalidState",
   }
-  if (code && mapped[code]) return new CallServiceError(mapped[code], message)
-  if (code?.startsWith("calls_")) return new CallServiceError("callFailed", message)
-  if (isUnsupportedKernelMessage(message)) return new CallServiceError("kernelOutdated", message)
+  if (code && mapped[code]) return new CallServiceError(mapped[code], message, refused)
+  if (code?.startsWith("calls_")) return new CallServiceError("callFailed", message, refused)
+  if (isUnsupportedKernelMessage(message)) return new CallServiceError("kernelOutdated", message, refused)
+  if (refused) return new CallServiceError("callFailed", message, refused)
   return new CallServiceError("kernelUnreachable", message)
 }
 
@@ -408,7 +412,8 @@ export function startKernelCalls(open: (kernelId: KernelId) => KernelLink): Kern
   const use = async <T>(kernelId: KernelId, work: (port: CallsPort) => Promise<T>): Promise<T> => {
     if (closed) throw new CallServiceError("kernelUnreachable", "Calls client is closed. Reopen the terminal.")
     let link = links.get(kernelId)
-    if (link && (link.status().state === "unreachable" || link.status().state === "access-expired")) {
+    const linkState = link?.status().state
+    if (link && (linkState === "unreachable" || linkState === "access-expired")) {
       void link.close().catch(() => {})
       links.delete(kernelId)
       link = undefined
@@ -418,7 +423,20 @@ export function startKernelCalls(open: (kernelId: KernelId) => KernelLink): Kern
       links.set(kernelId, link)
     }
     const active = link
-    return work(callsPort((request, options) => active.send(request, options)))
+    try {
+      return await work(callsPort((request, options) => active.send(request, options)))
+    } catch (error) {
+      if (
+        error instanceof CallServiceError
+        && error.failure === "kernelUnreachable"
+        && links.get(kernelId) === active
+        && active.status().state !== "reconnecting"
+      ) {
+        links.delete(kernelId)
+        void active.close().catch(() => {})
+      }
+      throw error
+    }
   }
   return {
     status: kernelId => use(kernelId, port => port.status()),
