@@ -210,16 +210,21 @@ async fn a_followed_turn_ends_before_its_background_timer() {
     assert!(runtime.owned.agent_task_resources_unsettled(&task).unwrap());
 }
 
-async fn finish_followed_turn(runtime: &KernelRuntimeState, coordinator: &Turn, lane: &Turn) {
-    let store = &runtime.owned.durable_state_store;
-    let token = runtime
-        .owned
-        .provider_store
-        .get_run(&coordinator.run)
-        .unwrap()
-        .runtime_mcp_auth_token()
-        .unwrap()
-        .to_owned();
+impl Turn {
+    fn tool_token(&self, runtime: &KernelRuntimeState) -> String {
+        runtime
+            .owned
+            .provider_store
+            .get_run(&self.run)
+            .unwrap()
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+async fn follow_agent(runtime: &KernelRuntimeState, coordinator: &Turn, lane: &Turn) -> String {
+    let token = coordinator.tool_token(runtime);
     let followed = runtime
         .dispatch_authenticated_runtime_tool_call(
             &token,
@@ -234,7 +239,98 @@ async fn finish_followed_turn(runtime: &KernelRuntimeState, coordinator: &Turn, 
         .await
         .expect("a lane agent in another room of the owner can be followed")
         .payload;
-    let registration = followed["registration_id"].as_str().unwrap();
+    followed["registration_id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn following_an_agent_in_another_room_after_provider_failure_reports_it_once() {
+    let (runtime, [coordinator, lane], _worktrees) = two_rooms("late-peer-failure").await;
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(&lane.room, &lane.agent, Some(&lane.run))
+        .unwrap();
+    let settlement = runtime
+        .owned
+        .settle_agent_task(&lane.room, &lane.agent, &lane.prompt, &lane.run, true)
+        .unwrap();
+    let failure = crate::provider::TurnOutcome::provider_failure(
+        crate::provider::TurnOutcomeKind::ProviderCrashed,
+        false,
+    );
+    runtime
+        .finish_failed_agent_task_settlement(settlement, &lane.prompt, Some(&failure))
+        .await
+        .unwrap();
+
+    let id = follow_agent(&runtime, &coordinator, &lane).await;
+    follow_agent(&runtime, &coordinator, &lane).await;
+    let store = &runtime.owned.durable_state_store;
+    let events = store
+        .agent_inbox(&coordinator.room, &coordinator.agent, 0)
+        .unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].kind, "peer_event");
+    assert_eq!(events[0].payload["event"], "turn_failed");
+    assert_eq!(
+        events[0].occurrence_id,
+        format!("task-terminal-{}", lane.prompt.id())
+    );
+    assert!(store.agent_registration(&id).unwrap().unwrap().live);
+
+    runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &coordinator.tool_token(&runtime),
+            "chariox.events.yield",
+            serde_json::json!({
+                "work_id": coordinator.prompt.id(), "origin_prompt_id": coordinator.prompt.id(),
+                "registration_ids": [id], "inbox_cursor": 0, "reason": "the helper's result",
+            }),
+        )
+        .await
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Settle {
+            room: coordinator.room.clone(),
+            agent: coordinator.agent.clone(),
+            prompt: coordinator.prompt.id().into(),
+            run: coordinator.run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(
+            &coordinator.room,
+            &coordinator.agent,
+            Some(&coordinator.run),
+        )
+        .unwrap();
+    runtime
+        .deliver_agent_inbox(&coordinator.room, &coordinator.agent)
+        .await
+        .unwrap();
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&coordinator.room)
+        .unwrap();
+    let wake = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, &coordinator.agent)
+        .expect("the result wakes the waiting agent");
+    let batch = store
+        .agent_events_for_prompt(&coordinator.room, &coordinator.agent, wake.id())
+        .unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].sequence, events[0].sequence);
+}
+
+async fn finish_followed_turn(runtime: &KernelRuntimeState, coordinator: &Turn, lane: &Turn) {
+    let store = &runtime.owned.durable_state_store;
+    let registration = follow_agent(runtime, coordinator, lane).await;
 
     let Outcome::Settled { task, correction } = store
         .agent_lifecycle(Operation::Settle {
@@ -269,7 +365,7 @@ async fn finish_followed_turn(runtime: &KernelRuntimeState, coordinator: &Turn, 
     assert_eq!(events[0].payload["event"], "turn_ended", "{events:?}");
     assert!(
         store
-            .agent_registration(registration)
+            .agent_registration(&registration)
             .unwrap()
             .unwrap()
             .live,
