@@ -18,6 +18,7 @@ const reasons = new Set([
   'software_requested',
   'no_dri3',
   'start_failed',
+  'browser_start_failed',
   'chip_screen_ended',
 ]);
 const software = reason => ({ kind: 'software', reason });
@@ -96,7 +97,7 @@ export const compositorEnvironment = (environment, node, runtime) => {
 };
 
 /// Waits for the private headless compositor to publish its `wayland-N` socket inside `runtime`.
-export async function waitForWaylandSocket(runtime, child, { timeoutMs = 5000, pollMs = 25 } = {}) {
+export async function waitForWaylandSocket(runtime, child, { timeoutMs = 2000, pollMs = 25 } = {}) {
   let exited = child.exitCode !== null || child.signalCode !== null;
   let failed = false;
   const onExit = () => { exited = true; };
@@ -129,7 +130,7 @@ export async function waitForWaylandSocket(runtime, child, { timeoutMs = 5000, p
 const padded = data => Buffer.concat([data, Buffer.alloc((4 - (data.length % 4)) % 4)]);
 
 /// Asks the running X server whether it offers DRI3. Xwayland offers DRI3 only when backed by a real GPU.
-export async function offersDri3({ DISPLAY, XAUTHORITY }, { timeout = 3000, connect = net.connect } = {}) {
+export async function offersDri3({ DISPLAY, XAUTHORITY }, { timeout = 1500, connect = net.connect } = {}) {
   let cookie;
   try {
     cookie = (await readFile(XAUTHORITY)).subarray(-16);

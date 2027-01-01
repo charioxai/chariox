@@ -20,8 +20,8 @@ import {
   offersDri3,
 } from './linux-owned-screen.mjs';
 const readyDesktops = new WeakSet();
-export const ownsDesktopDisplay = desktop => readyDesktops.has(desktop) && Boolean(desktop.binding()) &&
-  Number.isSafeInteger(desktop.child?.pid) && desktop.child.pid > 1 && desktop.child.exitCode === null && desktop.child.signalCode === null;
+export const ownsDesktopDisplay = desktop => desktop?.isLive?.() === true &&
+  Number.isSafeInteger(desktop.child?.pid) && desktop.child.pid > 1;
 
 function isSafeAbsolutePath(value) {
   return typeof value === 'string' && value.startsWith('/') && !/[\s\x00-\x1f\x7f]/.test(value) && !value.split('/').includes('..');
@@ -134,10 +134,16 @@ export class LinuxOwnedDesktop {
       offer: screen.offer ?? screenOffer,
       offersDri3: screen.offersDri3 ?? offersDri3,
       log: screen.log ?? (line => process.stderr.write(`${line}\n`)),
+      onRefuse: screen.onRefuse ?? null,
     };
-    this.refused = null;
+    this.refused = screen.refused ?? null;
+    this.compositorRuntime = null;
     this.children = []; this.known = new Map(); this.browserKnown = new Map(); this.current = null; this.starting = null;
     this.lifecycle = Promise.resolve();
+  }
+  refuseChipScreen(reason = 'browser_start_failed') {
+    this.refused = reason;
+    this.screen.onRefuse?.(reason);
   }
   binding() { return this.current; }
   isLive() { return readyDesktops.has(this) && Boolean(this.current) && !this.children.some(({child,core})=>core&&(child.exitCode!==null||child.signalCode!==null)); }
@@ -261,6 +267,7 @@ export class LinuxOwnedDesktop {
     }
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     this.runtime = await mkdtemp(path.join(this.root, 'desktop-'));
+    let offer = null;
     try {
       if(this.browserUser){
         const directory=await open(this.runtime,'r');
@@ -275,7 +282,7 @@ export class LinuxOwnedDesktop {
       if(this.browserUser)env.CHARIOX_OWNED_DESKTOP_UID=String(this.browserUser.uid);
       const cookie = randomBytes(16);
       let display;
-      let offer = this.refused
+      offer = this.refused
         ? { kind: 'software', reason: this.refused }
         : this.screen.offer(this.source, { otherUser: Boolean(this.browserUser), commands: this.commands });
       const authority=await open(env.XAUTHORITY,'wx',0o600);
@@ -294,26 +301,27 @@ export class LinuxOwnedDesktop {
       if(this.browserUser)await authority.chown(this.browserUser.uid,this.browserUser.gid);
       if (offer.kind === 'chip') {
         const beforeCount = this.children.length;
-        const wlDir = path.join(this.runtime, 'wl');
+        // Keep phoc's Wayland socket and config outside this.runtime so Chromium's /tmp bind never sees them.
+        const wlDir = await mkdtemp(path.join(this.root, 'compositor-'));
+        this.compositorRuntime = wlDir;
         const phocConfig = path.join(wlDir, 'phoc.ini');
         let reason = null;
         try {
-          await mkdir(wlDir, { mode: 0o700 });
           await writeFile(phocConfig, compositorSettings(this.size), { mode: 0o600 });
           const compositor = await this.launch('phoc', ['-C', phocConfig], compositorEnvironment(env, offer.node, wlDir));
           const waylandSocket = await waitForWaylandSocket(wlDir, compositor);
           const x = await this.launch('bwrap', [
-            '--dev-bind', '/', '/', '--bind', this.runtime, '/tmp', '--die-with-parent', '--',
+            '--dev-bind', '/', '/', '--bind', this.runtime, '/tmp', '--bind', wlDir, '/var/tmp', '--die-with-parent', '--',
             this.commands.Xwayland ?? 'Xwayland', '-displayfd', '3', '-geometry', `${this.size.width}x${this.size.height}`,
             '-auth', '/tmp/Xauthority', '-nolisten', 'tcp', '-noreset',
           ], {
             ...env,
             TMPDIR: '/tmp',
             XAUTHORITY: '/tmp/Xauthority',
-            XDG_RUNTIME_DIR: '/tmp/wl',
+            XDG_RUNTIME_DIR: '/var/tmp',
             WAYLAND_DISPLAY: waylandSocket,
           }, ['ignore', 'ignore', 'ignore', 'pipe']);
-          const chipDisplay = await firstLine(x.stdio[3], x);
+          const chipDisplay = await firstLine(x.stdio[3], x, 2500);
           x.stdio[3].destroy();
           if (!/^\d{1,5}$/.test(chipDisplay)) throw new Error('MP-11: invalid owned display');
           await writeReadyCookie(chipDisplay);
@@ -321,8 +329,7 @@ export class LinuxOwnedDesktop {
           if (!await this.screen.offersDri3({ DISPLAY: `:${chipDisplay}`, XAUTHORITY: env.XAUTHORITY })) {
             const crashed = this.children.slice(beforeCount).some(({ name, child }) =>
               (name === 'bwrap' || name === 'phoc') && (child.exitCode !== null || child.signalCode !== null));
-            if (crashed) reason = 'start_failed';
-            else this.refused = reason = 'no_dri3';
+            reason = crashed ? 'start_failed' : 'no_dri3';
           } else {
             display = chipDisplay;
           }
@@ -330,8 +337,11 @@ export class LinuxOwnedDesktop {
           reason = 'start_failed';
         }
         if (reason) {
+          this.refuseChipScreen(reason);
           const added = this.children.splice(beforeCount);
-          await settleOwned(added.filter(({ child, identity }) => child.pid && identity)).catch(() => {});
+          for (const { child } of added) for (const stream of child.stdio ?? []) stream?.destroy?.();
+          await settleOwned(added.filter(({ child }) => child.pid)).catch(() => {});
+          this.compositorRuntime = null;
           await rm(wlDir, { recursive: true, force: true }).catch(() => {});
           await writeWildcardCookie();
           offer = { kind: 'software', reason };
@@ -403,22 +413,29 @@ export class LinuxOwnedDesktop {
       this.current = Object.freeze({ surface_id: `desktop-${randomUUID()}`, generation: randomUUID(), screen: offer.kind, ownedProcesses: () => this.ownedProcesses(), browserProcesses: () => this.browserProcesses(), renderProcesses: () => this.renderProcesses(), browser: () => this.browser?.() ?? null, ...this.size, environment: Object.freeze(env) });
       readyDesktops.add(this);
       return this.current;
-    } catch (error) { await this.stopNow(); throw error; }
+    } catch (error) {
+      const chipFailed = offer?.kind === 'chip';
+      if (chipFailed) this.refuseChipScreen('start_failed');
+      await this.stopNow();
+      if (chipFailed) return this.create();
+      throw error;
+    }
   }
   stop() { return this.serial(() => this.stopNow()); }
   async stopNow() {
     if (this.current?.screen === 'chip' && this.children.some(({ name, child }) => (name === 'phoc' || name === 'bwrap') && (child.exitCode !== null || child.signalCode !== null))) {
-      this.refused = 'chip_screen_ended';
+      this.refuseChipScreen('chip_screen_ended');
     }
     readyDesktops.delete(this);
     this.current = null;
     // This stop owns what exists now: the fields are emptied before the first await.
-    const children = this.children, known = [...this.known.values()], runtime = this.runtime;
-    this.children = []; this.known = new Map(); this.browserKnown = new Map(); this.runtime = null;
+    const children = this.children, known = [...this.known.values()], runtime = this.runtime, compositorRuntime = this.compositorRuntime;
+    this.children = []; this.known = new Map(); this.browserKnown = new Map(); this.runtime = null; this.compositorRuntime = null;
     try {
       await settleOwned(children.filter(({child}) => child.pid), known);
     } finally {
       if (runtime) await rm(runtime, { recursive: true, force: true });
+      if (compositorRuntime) await rm(compositorRuntime, { recursive: true, force: true });
     }
   }
   close() { return this.stop(); }

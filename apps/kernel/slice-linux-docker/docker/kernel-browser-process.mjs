@@ -134,7 +134,7 @@ export function ownedBrowserPid(processInfo, owned) {
 }
 
 export class HostChromium {
-  constructor(root, { environment = process.env, appStorageRoot } = {}) {
+  constructor(root, { environment = process.env, appStorageRoot, desktop, screen } = {}) {
     this.root = root;
     this.appStorageRoot = appStorageRoot;
     this.environment = environment;
@@ -146,8 +146,10 @@ export class HostChromium {
     // A resized browser window must remain inside its owned screen. Its page
     // renders at native density; screenshot DPR does not enlarge this desktop.
     // Headless Linux has no owned X11 desktop and keeps native displayGeometry.dpr (2x).
-    this.desktop = process.platform === "linux" && environment.CHARIOX_KERNEL_BROWSER_HEADLESS !== "1" ? new LinuxOwnedDesktop(root, { environment,
-      size:{width:pageBound.headed.side,height:pageBound.headed.side+chromeBandHeight} }) : null;
+    this.desktop = desktop !== undefined
+      ? desktop
+      : (process.platform === "linux" && environment.CHARIOX_KERNEL_BROWSER_HEADLESS !== "1" ? new LinuxOwnedDesktop(root, { environment,
+        size:{width:pageBound.headed.side,height:pageBound.headed.side+chromeBandHeight}, screen }) : null);
     // MP-08/MP-10: on the shared owned desktop Chromium is one window at the
     // desktop's scale; only a private owned display may rescale it.
     this.scale = this.desktop ? 1 : geometry.dpr;
@@ -240,6 +242,7 @@ export class HostChromium {
       catch(error){await this.display.close();this.display=null;throw error;}
     }
     let child;
+    let chipScreen = false;
     try {
       const temporary = this.desktop?.runtime ?? (this.browserUser ? await this.browserUser.directory('temporary') : this.root);
       if (process.platform === 'linux' && !this.browserUser) {
@@ -249,7 +252,7 @@ export class HostChromium {
       const headless = headlessLaunch(process.platform, environment);
       const identity = headless ? headlessIdentityArguments(process.platform, await readBrowserMajor(binary, environment)) : [];
       const ownedDesktop = Boolean(this.desktop?.binding());
-      const chipScreen = this.desktop?.binding()?.screen === 'chip';
+      chipScreen = this.desktop?.binding()?.screen === 'chip';
       const headed = Boolean(ownedDesktop || this.display);
       const initialWindow = Number.isSafeInteger(windowLayout?.width) && Number.isSafeInteger(windowLayout?.height)
         && windowLayout.width >= 320 && windowLayout.height >= 200
@@ -403,6 +406,11 @@ export class HostChromium {
     }
     catch(startupError){
       launchState.stopping = true;
+      if (chipScreen && this.desktop) {
+        this.desktop.refuseChipScreen?.('browser_start_failed');
+        await this.stop(this.connection, { preserveDesktop: false });
+        return this.start({ preserveDesktop: false, windowLayout });
+      }
       await this.stop(this.connection, { preserveDesktop: keepDesktop });
       const code=browserLaunchFailureReason(startupStderr,spawnCode,startupError?.code);startupStderr='';
       // Once per failed launch, class only: the startup text itself is never logged.

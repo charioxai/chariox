@@ -9,7 +9,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { LinuxOwnedDesktop } from './linux-owned-desktop.mjs';
+import { LinuxOwnedDesktop, ownsDesktopDisplay } from './linux-owned-desktop.mjs';
 import {
   screenOffer,
   screenLogLine,
@@ -151,7 +151,7 @@ test('row 2899: offersDri3 inspects X11 QueryExtension("DRI3") reply and returns
   }
 });
 
-function makeFakeDesktop(root, { offer, dri3, failPhoc = false, failXwayland = false, crashOnDri3 = false } = {}) {
+function makeFakeDesktop(root, { offer, dri3, failPhoc = false, failXwayland = false, crashOnDri3 = false, failAfterDri3 = false, onRefuse = null } = {}) {
   const logs = [];
   const launches = [];
   const servers = [];
@@ -170,6 +170,7 @@ function makeFakeDesktop(root, { offer, dri3, failPhoc = false, failXwayland = f
         return typeof dri3 === 'function' ? dri3(env) : Boolean(dri3);
       },
       log: line => logs.push(line),
+      onRefuse,
     },
   });
   desktop.uid = 1000;
@@ -208,7 +209,8 @@ function makeFakeDesktop(root, { offer, dri3, failPhoc = false, failXwayland = f
       const addr = addrArg ? addrArg.slice('--address='.length) : 'unix:abstract=test';
       setTimeout(() => pipe.end(`${addr},guid=1234\n`), 5);
     } else if (name === 'setxkbmap') {
-      child.exitCode = 0;
+      const onChip = desktop.children.some(c => c.name === 'phoc');
+      child.exitCode = failAfterDri3 && onChip ? 1 : 0;
     }
     return child;
   };
@@ -220,7 +222,7 @@ function makeFakeDesktop(root, { offer, dri3, failPhoc = false, failXwayland = f
   };
 }
 
-test('row 2899: LinuxOwnedDesktop uses private phoc + rootful Xwayland when DRI3 succeeds', async () => {
+test('row 2899: LinuxOwnedDesktop uses private phoc + rootful Xwayland outside Chromium runtime when DRI3 succeeds', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-chip-ok-'));
   const { desktop, logs, launches, closeServers } = makeFakeDesktop(root, { dri3: true });
   try {
@@ -232,13 +234,21 @@ test('row 2899: LinuxOwnedDesktop uses private phoc + rootful Xwayland when DRI3
     assert.ok(phocLaunch, 'phoc was started');
     assert.equal(phocLaunch.env.DBUS_SESSION_BUS_ADDRESS, 'disabled:');
     assert.equal(phocLaunch.env.WLR_RENDER_DRM_DEVICE, '/dev/dri/renderD128');
+    // Compositor runtime must be a sibling outside desktop.runtime so Chromium's /tmp bind never exposes wayland-0 or phoc.ini.
+    assert.ok(desktop.compositorRuntime, 'compositorRuntime is tracked');
+    assert.equal(desktop.compositorRuntime.startsWith(desktop.runtime), false, 'compositorRuntime must live outside Chromium runtime');
+    await assert.rejects(stat(path.join(desktop.runtime, 'wl')), { code: 'ENOENT' }, 'no wl dir inside Chromium /tmp runtime');
     const xwLaunch = launches.find(l => l.name === 'bwrap' && l.args.includes('-geometry'));
     assert.ok(xwLaunch, 'rootful Xwayland -geometry was started inside bwrap');
-    assert.equal(xwLaunch.env.XDG_RUNTIME_DIR, '/tmp/wl');
+    assert.equal(xwLaunch.env.XDG_RUNTIME_DIR, '/var/tmp');
     assert.equal(xwLaunch.env.WAYLAND_DISPLAY, 'wayland-0');
+    assert.ok(xwLaunch.args.includes(desktop.compositorRuntime), 'compositorRuntime bound into Xwayland bwrap');
     assert.equal(launches.some(l => l.name === 'bwrap' && l.args.includes('1280x800x24')), false, 'Xvfb was not started');
     const cfg = await readFile(phocLaunch.args[1], 'utf8');
     assert.match(cfg, /mode = 1280x800@60/);
+    const savedCompositorDir = desktop.compositorRuntime;
+    await desktop.stop();
+    await assert.rejects(stat(savedCompositorDir), { code: 'ENOENT' }, 'compositorRuntime removed on stop');
   } finally {
     closeServers();
     await desktop.stop();
@@ -255,7 +265,7 @@ test('row 2899: missing DRI3 falls back automatically to Xvfb without user switc
     assert.equal(binding.environment.DISPLAY, ':42');
     assert.ok(logs.includes('CHARIOX-LOG browser_screen software reason=no_dri3'));
     assert.ok(launches.some(l => l.name === 'bwrap' && l.args.includes('1280x800x24')), 'fell back to Xvfb');
-    await assert.rejects(stat(path.join(desktop.runtime, 'wl')), { code: 'ENOENT' }, 'cleaned up private wl dir on fallback');
+    assert.equal(desktop.compositorRuntime, null, 'cleaned up compositorRuntime on fallback');
   } finally {
     closeServers();
     await desktop.stop();
@@ -263,14 +273,16 @@ test('row 2899: missing DRI3 falls back automatically to Xvfb without user switc
   }
 });
 
-test('row 2899: compositor crash during DRI3 probe falls back to Xvfb as start_failed without permanently poisoning future chip retries', async () => {
+test('row 2899: compositor crash during DRI3 probe falls back to Xvfb as start_failed and latches refusal', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-chip-crash-'));
-  const { desktop, logs, closeServers } = makeFakeDesktop(root, { crashOnDri3: true });
+  const refused = [];
+  const { desktop, logs, closeServers } = makeFakeDesktop(root, { crashOnDri3: true, onRefuse: r => refused.push(r) });
   try {
     const binding = await desktop.start();
     assert.equal(binding.screen, 'software');
     assert.ok(logs.includes('CHARIOX-LOG browser_screen software reason=start_failed'));
-    assert.equal(desktop.refused, null, 'transient compositor crash must not permanently pin no_dri3');
+    assert.equal(desktop.refused, 'start_failed', 'start_failed latches refusal without relabeling as no_dri3');
+    assert.deepEqual(refused, ['start_failed']);
   } finally {
     closeServers();
     await desktop.stop();
@@ -278,15 +290,38 @@ test('row 2899: compositor crash during DRI3 probe falls back to Xvfb as start_f
   }
 });
 
-test('row 2899: mid-session chip screen crash falls back automatically to Xvfb on recovery without looping', async () => {
+test('row 2899: post-DRI3 startup failure falls back to Xvfb instead of throwing or looping', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-chip-postdri3-'));
+  const refused = [];
+  const { desktop, logs, closeServers } = makeFakeDesktop(root, { dri3: true, failAfterDri3: true, onRefuse: r => refused.push(r) });
+  try {
+    const binding = await desktop.start();
+    assert.equal(binding.screen, 'software');
+    assert.equal(binding.environment.DISPLAY, ':42');
+    assert.equal(desktop.refused, 'start_failed');
+    assert.deepEqual(refused, ['start_failed']);
+    assert.ok(logs.includes('CHARIOX-LOG browser_screen software reason=start_failed'));
+  } finally {
+    closeServers();
+    await desktop.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('row 2899: mid-session phoc exit fails ownsDesktopDisplay and falls back automatically to Xvfb on recovery', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-chip-ended-'));
   const { desktop, logs, closeServers } = makeFakeDesktop(root, { dri3: true });
   try {
     const first = await desktop.start();
     assert.equal(first.screen, 'chip');
+    const bwrapRec = desktop.children.find(c => c.name === 'bwrap');
+    bwrapRec.child.pid = 910001;
+    assert.equal(ownsDesktopDisplay(desktop), true);
     const phocRec = desktop.children.find(c => c.name === 'phoc');
     phocRec.child.exitCode = 1;
     assert.equal(desktop.isLive(), false);
+    assert.equal(ownsDesktopDisplay(desktop), false, 'ownsDesktopDisplay checks phoc as well as bwrap');
+    bwrapRec.child.pid = undefined;
     await desktop.stop();
     const recovered = await desktop.start();
     assert.equal(recovered.screen, 'software');
@@ -295,6 +330,36 @@ test('row 2899: mid-session chip screen crash falls back automatically to Xvfb o
   } finally {
     closeServers();
     await desktop.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('row 2899: KernelBrowserHost.rebuildChromium preserves chip screen refusal across rebuilds', async () => {
+  const { KernelBrowserHost } = await import('./kernel-browser-host.mjs');
+  const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-chip-rebuild-'));
+  const desktops = [];
+  const makeFakeChromium = () => {
+    const desktop = {
+      refused: null,
+      refuseChipScreen(reason) { this.refused = reason; },
+      stop: async () => {},
+      close: async () => {},
+    };
+    desktops.push(desktop);
+    return { desktop, stop: async () => {}, close: async () => {} };
+  };
+  const host = new KernelBrowserHost(root, {
+    chromium: makeFakeChromium(),
+    chromiumFactory: makeFakeChromium,
+  });
+  try {
+    desktops[0].refuseChipScreen('browser_start_failed');
+    await host.rebuildChromium();
+    assert.equal(desktops.length, 2);
+    assert.equal(host.chipScreenRefused, 'browser_start_failed');
+    assert.equal(desktops[1].refused, 'browser_start_failed', 'rebuilt desktop keeps chip refusal');
+  } finally {
+    await host.stop().catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
 });
