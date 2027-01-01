@@ -338,10 +338,10 @@ impl ProviderHistoryAppends {
         if let Some(gate) = gate {
             // A producer cannot overtake this barrier while its tail is awaited.
             let mut tail = gate.tail.lock().await;
-            if tail.is_none() && gate.has_refusal() {
-                let owned = owned
-                    .ok_or(DaemonError::StorageFull { volume: None })?
-                    .clone();
+            // Only the provider pump retries a refused transaction. A reader
+            // fences earlier appends, then reads the committed prefix.
+            if let Some(owned) = owned.filter(|_| tail.is_none() && gate.has_refusal()) {
+                let owned = owned.clone();
                 let run = gate.clone();
                 *tail = Some(tokio::task::spawn_blocking(move || {
                     run.write(&owned, Vec::new())
@@ -352,7 +352,11 @@ impl ProviderHistoryAppends {
                 // flush must not detach the write from its ordered successor.
                 let result = await_history_job(job).await;
                 tail.take();
-                result?;
+                match result {
+                    Err(DaemonError::StorageFull { .. })
+                        if owned.is_none() && gate.has_refusal() => {}
+                    other => other?,
+                }
             }
         }
         Ok(())
@@ -491,8 +495,11 @@ impl KernelRuntimeState {
         session_id: &str,
     ) -> Result<(), DaemonError> {
         let runs = self.owned.provider_store.run_ids_for_session(session_id);
-        futures_util::future::try_join_all(runs.iter().map(|run| self.flush_provider_history(run)))
-            .await?;
+        futures_util::future::try_join_all(
+            runs.iter()
+                .map(|run| self.provider_history_appends.flush_run(run, None)),
+        )
+        .await?;
         Ok(())
     }
     pub async fn flush_provider_history(&self, run_id: &str) -> Result<(), DaemonError> {

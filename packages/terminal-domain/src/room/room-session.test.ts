@@ -1216,6 +1216,33 @@ test("row 2628: new output clears a released disk wait even before the next acti
   await h.room.close()
 })
 
+test("row 2628: repeated output during a disk wait keeps incremental reads", async () => {
+  const h = embedded(596)
+  await settle()
+  const at = { attachmentId: "attachment" }
+  const waiting = h.stateAt(11, "working")
+  const activity = waiting.SessionState.agent_activity as Record<string, object>
+  activity.a1 = { ...activity.a1, liveness: { waiting_on: { kind: "provider", resource: "disk", since_ms: 100 } } }
+  h.answer(waiting)
+  h.link.emit({ event: "agent_activity_changed", session_id: "r1", agent_activity: activity, agent_activity_revision: 11 } as unknown as KernelEventRecord, at)
+  await settle()
+  const before = h.reads("GetSessionState")
+  const start = h.link.requests.length
+  for (let i = 0; i < 3; i++) {
+    h.link.emit({ event: "terminal_output", session_id: "r1", records: [{ agent_id: "a1" }] } as unknown as KernelEventRecord, at)
+    await settle()
+  }
+  assert.equal(h.reads("GetSessionState"), before + 1)
+  const reads = h.link.requests.slice(start).filter(request => "GetSessionHistoryOutline" in request)
+  assert.ok(reads.length > 0)
+  for (const read of reads) {
+    const { GetSessionHistoryOutline: outline } = read as { GetSessionHistoryOutline: { agent_ids: string[], include_prefetched_content?: boolean } }
+    assert.deepEqual(outline.agent_ids, ["a1"])
+    assert.ok(!outline.include_prefetched_content)
+  }
+  await h.room.close()
+})
+
 test("row 2628: recheck once when the first outline after a released disk wait is still open", async () => {
   const timers = new Set<() => void>()
   const h = embedded(596, run => { timers.add(run); return () => { timers.delete(run) } })
