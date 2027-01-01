@@ -140,7 +140,7 @@ impl AppPackagePreparation {
             {
                 return NodeRuntime::open(&worker, &node)
                     .err()
-                    .map(|_| NodeRuntime::unavailable(&worker, true));
+                    .map(|error| NodeRuntime::why_unavailable(&error, &worker, true));
             }
         }
         NodeRuntime::unavailable_beside_kernel()
@@ -358,19 +358,12 @@ impl AppPackagePreparation {
         portable_only: bool,
         mut checkpoint: impl FnMut(PreparationCheckpoint) -> Result<()>,
     ) -> Result<PreparedAppPackage> {
-        let (claimed, contract) = match inspect_manifest(bytes, &Limits::default())
-            .map_err(|e| PreparationError::PackageRejected(e.code))?
-        {
-            ReleaseManifest::Node(m) => (
-                m.publisher,
-                m.app_contract_version
-                    .cmp(&chariox_app_package::APP_CONTRACT_VERSION),
-            ),
-            ReleaseManifest::Wasm(m) => (
-                m.publisher,
-                m.app_contract_version
-                    .cmp(&chariox_app_package::v2::APP_CONTRACT_VERSION_V2),
-            ),
+        let manifest = inspect_manifest(bytes, &Limits::default())
+            .map_err(|e| PreparationError::PackageRejected(e.code))?;
+        let contract = manifest.contract_order();
+        let claimed = match manifest {
+            ReleaseManifest::Node(m) => m.publisher,
+            ReleaseManifest::Wasm(m) => m.publisher,
         };
         let trust = match self
             .store

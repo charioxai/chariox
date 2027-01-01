@@ -113,20 +113,17 @@ impl KernelRuntimeState {
         }
         let store = self.owned.durable_state_store.clone();
         let (owner, app) = (agent.owner_user_id().to_owned(), installation.to_owned());
-        let catalog = match tokio::task::spawn_blocking(move || {
-            store.active_app_event_catalog(&owner, &app)
-        })
-        .await
-        {
-            Ok(Ok(catalog)) => catalog,
-            Ok(Err(
-                crate::durable_state::app_active_release::ActiveReleaseError::IncompatibleContract,
-            )) => {
-                let (code, message) = crate::runtime::app_call_errors::needs_update();
-                return Err(failure(&code, message));
-            }
-            _ => return Ok(None),
-        };
+        let catalog =
+            match tokio::task::spawn_blocking(move || store.active_app_event_catalog(&owner, &app))
+                .await
+            {
+                Ok(Ok(catalog)) => catalog,
+                Ok(Err(error)) => match crate::runtime::app_call_errors::version_refusal(error) {
+                    Some((code, message)) => return Err(failure(&code, message)),
+                    None => return Ok(None),
+                },
+                Err(_) => return Ok(None),
+            };
         // An eligible local assistant without an explicit App grant acts with the person's
         // installed Apps (row 3147), but retains a live guard so waiting view calls (`changes`,
         // `batch`, etc.) cancel immediately if a phone call or collaborator share begins.

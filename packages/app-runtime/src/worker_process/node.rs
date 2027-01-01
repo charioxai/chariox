@@ -208,6 +208,20 @@ pub enum NodeUnavailable {
     Configured,
     /// No Node.js that the App runtime accepts.
     NotFound,
+    /// This machine gave the check no time or memory; nothing is known to be wrong.
+    Busy,
+}
+
+impl NodeUnavailable {
+    /// The failure an App waiting for this machine's Node.js runtime is stored with.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Worker => "app_wasm_runtime",
+            Self::Configured => "app_install_node_configured_unusable",
+            Self::NotFound => "app_install_node_runtime_unavailable",
+            Self::Busy => "app_aot_busy",
+        }
+    }
 }
 
 fn open_worker(program: &Path) -> Result<File, AotError> {
@@ -342,10 +356,25 @@ impl NodeRuntime {
         let verified = copy.path(&executable)?;
 
         let node_arg = canonical_node.to_str().ok_or(AotError::Runtime)?;
-        let output = compile::run(&verified, &["identity", "--node", node_arg], &[], 16 * 1024)?;
         let identity: NodeRuntimeIdentity =
-            serde_json::from_slice(&output).map_err(|_| AotError::Incompatible)?;
-        if identity.worker_build != build || identity.node_sha256 != expected_node_sha {
+            compile::identity(&verified, &["identity", "--node", node_arg]).map_err(|error| {
+                // The worker asks this Node.js for its version and ends too when that fails. Only
+                // then is it asked again: after a wait that ran out, nobody waits a second time.
+                match error {
+                    AotError::BrokenRuntime(_)
+                        if !compile::answers(&canonical_node, &["--version"]) =>
+                    {
+                        AotError::Incompatible
+                    }
+                    other => other,
+                }
+            })?;
+        if identity.worker_build != build {
+            return Err(AotError::BrokenRuntime(
+                "it reports another build than the installed file".into(),
+            ));
+        }
+        if identity.node_sha256 != expected_node_sha {
             return Err(AotError::Integrity);
         }
         if parse_supported_node_major(&identity.node_version).is_none() {
@@ -381,6 +410,8 @@ impl NodeRuntime {
         for candidate in candidates {
             match Self::open(&worker, &candidate) {
                 Ok(runtime) => return Ok(runtime),
+                // Another Node.js cannot repair the worker, and its error would hide this one.
+                Err(error @ AotError::BrokenRuntime(_)) => return Err(error),
                 Err(error) => last_error = error,
             }
         }
@@ -430,14 +461,30 @@ impl NodeRuntime {
 
     /// What to repair on this machine, or `None` when `beside_kernel` opens.
     pub fn unavailable_beside_kernel() -> Option<NodeUnavailable> {
-        Self::beside_kernel().err()?;
+        Some(Self::why_unavailable_beside_kernel(
+            &Self::beside_kernel().err()?,
+        ))
+    }
+
+    /// What to repair on this machine after `beside_kernel` refused with `error`.
+    pub fn why_unavailable_beside_kernel(error: &AotError) -> NodeUnavailable {
         let worker = std::env::current_exe()
             .ok()
             .and_then(|kernel| Some(kernel.parent()?.join("chariox-app-node-worker")));
         let configured = std::env::var_os("CHARIOX_NODE_BIN").is_some_and(|node| !node.is_empty());
-        Some(worker.map_or(NodeUnavailable::Worker, |worker| {
-            Self::unavailable(&worker, configured)
-        }))
+        worker.map_or(NodeUnavailable::Worker, |worker| {
+            Self::why_unavailable(error, &worker, configured)
+        })
+    }
+
+    /// Why this refused open was refused: a worker that is there but does not run is
+    /// Chariox's own fault, whatever Node.js this machine has.
+    pub fn why_unavailable(error: &AotError, worker: &Path, configured: bool) -> NodeUnavailable {
+        match error {
+            AotError::BrokenRuntime(_) => NodeUnavailable::Worker,
+            AotError::Interrupted(_) => NodeUnavailable::Busy,
+            _ => Self::unavailable(worker, configured),
+        }
     }
 
     /// Why a refused runtime is refused; `configured`: one Node.js was named and nothing else tried.

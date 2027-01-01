@@ -389,8 +389,8 @@ impl KernelRuntimeState {
             if self.app_tool_updating(&agent, tool_name).await {
                 return Err(coded(crate::runtime::app_call_errors::updating()));
             }
-            if self.app_tool_needs_update(&agent, tool_name).await {
-                return Err(coded(crate::runtime::app_call_errors::needs_update()));
+            if let Some(refusal) = self.app_tool_version_refusal(&agent, tool_name).await {
+                return Err(coded(refusal));
             }
             // An App tool none of the agent's bound Apps offers: the binding was
             // revoked, or the provider still lists a withdrawn tool (Codex keeps
@@ -432,25 +432,22 @@ impl KernelRuntimeState {
     }
 
     /// Whether `tool_name` names a tool of one of the agent's accessible Apps whose
-    /// active release uses an older App contract that requires an update.
-    pub async fn app_tool_needs_update(
+    /// active release and this Chariox do not fit together, and which of them needs the update.
+    pub async fn app_tool_version_refusal(
         &self,
         agent: &crate::agent::AgentInstance,
         tool_name: &str,
-    ) -> bool {
+    ) -> Option<(String, String)> {
         let include_installed = self.assistant_uses_person_apps(agent);
-        let Ok(apps) = self
+        let installation = self
             .app_control()
             .accessible_installations(agent, include_installed)
-        else {
-            return false;
-        };
-        let Some(installation) = apps.into_iter().find(|installation| {
-            chariox_app_runtime::app_catalog::is_installation_tool_name(tool_name, installation)
-        }) else {
-            return false;
-        };
-        self.app_needs_update(agent.owner_user_id(), &installation)
+            .ok()?
+            .into_iter()
+            .find(|installation| {
+                chariox_app_runtime::app_catalog::is_installation_tool_name(tool_name, installation)
+            })?;
+        self.app_version_refusal(agent.owner_user_id(), &installation)
             .await
     }
 
@@ -518,19 +515,20 @@ impl KernelRuntimeState {
                         .durable_state_store
                         .app_update_underway(agent.owner_user_id(), &hinted.name)
                         .unwrap_or(false);
-                let needs_update = !updating
-                    && agent.has_extension_grant(ExtensionKind::App, &hinted.name)
-                    && state
-                        .owned
-                        .durable_state_store
-                        .active_app_needs_update(agent.owner_user_id(), &hinted.name);
-                return Err(if updating {
-                    coded(crate::runtime::app_call_errors::updating())
-                } else if needs_update {
-                    coded(crate::runtime::app_call_errors::needs_update())
-                } else {
-                    unavailable()
-                });
+                if updating {
+                    return Err(coded(crate::runtime::app_call_errors::updating()));
+                }
+                let refusal = agent
+                    .has_extension_grant(ExtensionKind::App, &hinted.name)
+                    .then(|| {
+                        state
+                            .owned
+                            .durable_state_store
+                            .active_app_version_refusal(agent.owner_user_id(), &hinted.name)
+                    })
+                    .flatten()
+                    .and_then(crate::runtime::app_call_errors::version_refusal);
+                return Err(refusal.map_or_else(unavailable, coded));
             };
             super::home_extension_authorizer::validate_projected_tool_matches_current(
                 &current, &hinted,

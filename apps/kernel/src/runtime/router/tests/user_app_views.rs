@@ -1335,8 +1335,48 @@ fn dropped_in_flight_keyed_view_call_settles_pending_receipt_via_drop_guard() {
         .unwrap();
 }
 
+/// What everybody reads about an App that does not fit this Chariox.
+#[derive(Clone, Copy)]
+struct VersionRefusal {
+    /// The App contract the installed release is signed for.
+    contract: u32,
+    open_code: &'static str,
+    agent_code: &'static str,
+    lease_code: &'static str,
+    /// Which side is behind, and the step that repairs it.
+    says: [&'static str; 2],
+    /// Words that would send the reader to the wrong side.
+    never: &'static str,
+}
+
 #[test]
 fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents() {
+    installed_app_is_refused_everywhere(VersionRefusal {
+        contract: 2,
+        open_code: "app_update_required",
+        agent_code: "APP_UPDATE_REQUIRED",
+        lease_code: "app_update_required",
+        says: ["This App needs an update", "Update it from the Store"],
+        never: "Update Chariox",
+    });
+}
+
+#[test]
+fn row_2978_an_app_newer_than_chariox_asks_for_an_update_of_chariox() {
+    installed_app_is_refused_everywhere(VersionRefusal {
+        contract: chariox_app_package::v2::APP_CONTRACT_VERSION_V2 + 1,
+        open_code: "APP_START_UPDATE_MACHINE",
+        agent_code: "APP_START_UPDATE_MACHINE",
+        lease_code: "app_install_package_incompatible_contract_app_newer",
+        says: [
+            "Chariox on this machine needs an update",
+            "Update Chariox on this machine",
+        ],
+        never: "Store",
+    });
+}
+
+fn installed_app_is_refused_everywhere(expected: VersionRefusal) {
     use futures_util::FutureExt;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -1349,7 +1389,7 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
                 .build()
                 .unwrap();
             let _entered = runtime.enter();
-            let scratch = crate::test_temp_dir::TestTempDir::new("row-2350-old-contract");
+            let scratch = crate::test_temp_dir::TestTempDir::new("app-version-refusal");
             let root = scratch.path().canonicalize().unwrap();
             let mut config =
                 DaemonConfig::for_tests().with_session_history_root(root.join("history"));
@@ -1365,14 +1405,14 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
             let store = app.durable_state_store();
             crate::durable_state::app_state::fixture_staged_inbox_installation(&store, "alice");
 
-            // Swap the staged archive to a signed contract-2 package from the same trusted publisher.
+            // Swap the staged archive to a package signed for the other contract from the same trusted publisher.
             let key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
             let mut manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(serde_json::json!({
                 "schema": chariox_app_package::v2::APP_SCHEMA_V2,
                 "appId": "com.example.docs",
                 "version": "1.0.0",
                 "publisher": { "id": "com.example", "keyId": "state-key", "name": "Example" },
-                "appContractVersion": 2,
+                "appContractVersion": expected.contract,
                 "resourcePolicy": "chariox.app.resources.v1",
                 "brokerContract": "1.0.0",
                 "requiredFeatures": ["node-v8"],
@@ -1473,7 +1513,7 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
 
             let outcome = runtime.block_on(async {
                 let result = std::panic::AssertUnwindSafe(async {
-                    // 1. Opening the App view returns a typed `app_update_required` refusal.
+                    // 1. Opening the App view returns a typed refusal.
                     let open_err = request(
                         &router,
                         "alice",
@@ -1483,13 +1523,14 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
                         }),
                     )
                     .await
-                    .expect_err("contract-2 App view open must fail with app_update_required");
+                    .expect_err("opening the App view must be refused");
                     let mapped_open =
                         crate::transport::kernel_protocol::map_kernel_error(&open_err);
-                    assert_eq!(mapped_open.code, "app_update_required");
+                    assert_eq!(mapped_open.code, expected.open_code);
                     assert!(!mapped_open.retryable);
                     assert!(
-                        mapped_open.message.contains("needs an update"),
+                        mapped_open.message.contains(expected.says[0])
+                            && !mapped_open.message.contains(expected.never),
                         "expected plain update message on local WS wire, got: {}",
                         mapped_open.message
                     );
@@ -1500,17 +1541,17 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
                             retryable,
                             ..
                         } => {
-                            assert_eq!(code, "app_update_required");
+                            assert_eq!(code, expected.open_code);
                             assert!(!retryable);
                             assert!(
-                                message.contains("needs an update"),
+                                message.contains(expected.says[0]),
                                 "expected plain update message, got: {message}"
                             );
                         }
-                        other => panic!("expected RelayTransport app_update_required, got {other:?}"),
+                        other => panic!("expected RelayTransport refusal, got {other:?}"),
                     }
 
-                    // 2. An agent granted this App sees plain "needs an update" messages across
+                    // 2. An agent granted this App sees the same plain reason and next step across
                     //    chariox.app_view_catalog, chariox.app_view_state, direct bound tool call,
                     //    and on-demand lease.
                     let catalog_reply = router
@@ -1524,11 +1565,11 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
                         .as_array()
                         .expect("views array");
                     assert_eq!(views.len(), 1);
-                    assert_eq!(views[0]["unavailable"]["code"], "APP_UPDATE_REQUIRED");
+                    assert_eq!(views[0]["unavailable"]["code"], expected.agent_code);
                     let catalog_msg = views[0]["unavailable"]["message"].as_str().unwrap_or("");
                     assert!(
-                        catalog_msg.contains("needs an update")
-                            && catalog_msg.contains("Update it from the Store")
+                        expected.says.iter().all(|part| catalog_msg.contains(part))
+                            && !catalog_msg.contains(expected.never)
                             && !catalog_msg.contains("Ask the person"),
                         "expected actionable non-barrier update message in catalog, got: {catalog_msg}"
                     );
@@ -1544,11 +1585,11 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
                         .expect("app_view_state must be handled")
                         .expect("app_view_state must return a structured error");
                     assert!(!state_reply.ok);
-                    assert_eq!(state_reply.payload["code"], "APP_UPDATE_REQUIRED");
+                    assert_eq!(state_reply.payload["code"], expected.agent_code);
                     let state_msg = state_reply.payload["message"].as_str().unwrap_or("");
                     assert!(
-                        state_msg.contains("needs an update")
-                            && state_msg.contains("Update it from the Store")
+                        expected.says.iter().all(|part| state_msg.contains(part))
+                            && !state_msg.contains(expected.never)
                             && !state_msg.contains("Ask the person"),
                         "expected actionable non-barrier update message in state, got: {state_msg}"
                     );
@@ -1576,11 +1617,14 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
                             serde_json::json!({}),
                         )
                         .await
-                        .expect_err("direct bound App tool must fail with APP_UPDATE_REQUIRED");
+                        .expect_err("direct bound App tool must be refused");
                     assert!(
-                        direct_err.to_string().contains("APP_UPDATE_REQUIRED")
-                            && direct_err.to_string().contains("needs an update")
-                            && direct_err.to_string().contains("Update it from the Store")
+                        direct_err.to_string().contains(expected.agent_code)
+                            && expected
+                                .says
+                                .iter()
+                                .all(|part| direct_err.to_string().contains(part))
+                            && !direct_err.to_string().contains(expected.never)
                             && !direct_err.to_string().contains("Ask the person"),
                         "unexpected direct App tool error: {direct_err}"
                     );
@@ -1590,18 +1634,18 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
                         .app_lease_on_demand("alice", "installed")
                         .await
                         .err()
-                        .expect("on-demand lease must fail with app_update_required");
+                        .expect("on-demand lease must be refused");
                     match lease_err {
                         DaemonError::RelayTransport { code, message, .. } => {
-                            assert_eq!(code, "app_update_required");
+                            assert_eq!(code, expected.lease_code);
                             assert!(
-                                message.contains("needs an update")
-                                    && message.contains("Update it from the Store")
+                                expected.says.iter().all(|part| message.contains(part))
+                                    && !message.contains(expected.never)
                                     && !message.contains("Ask the person"),
                                 "unexpected lease error message: {message}"
                             );
                         }
-                        other => panic!("expected RelayTransport app_update_required, got {other:?}"),
+                        other => panic!("expected RelayTransport refusal, got {other:?}"),
                     }
                 })
                 .catch_unwind()

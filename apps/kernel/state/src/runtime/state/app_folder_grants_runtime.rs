@@ -197,9 +197,11 @@ impl KernelRuntimeState {
             Err(ActiveReleaseError::IncompatibleContract) => {
                 Err(AppRequestErrorCode::AppUpdateRequired)
             }
-            Err(ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid) => {
-                Err(AppRequestErrorCode::Conflict)
-            }
+            Err(
+                ActiveReleaseError::Untrusted
+                | ActiveReleaseError::NeedsNewerChariox
+                | ActiveReleaseError::Invalid,
+            ) => Err(AppRequestErrorCode::Conflict),
             Err(ActiveReleaseError::Unavailable | ActiveReleaseError::Storage) => {
                 Err(AppRequestErrorCode::StorageUnavailable)
             }

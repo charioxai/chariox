@@ -160,6 +160,11 @@ impl KernelRuntimeState {
             {
                 return Err(not_admitted(view_error("APP_UPDATE_REQUIRED", &message)));
             }
+            Err(DaemonError::RelayTransport { code, .. })
+                if code == crate::runtime::app_on_demand::NEWER_APP_FAILURE =>
+            {
+                return Err(not_admitted(coded(app_call_errors::needs_newer_chariox())));
+            }
             Err(DaemonError::RelayTransport {
                 operation: "app.tools",
                 code,
@@ -174,7 +179,8 @@ impl KernelRuntimeState {
                     reason = %message,
                     "agent app view call unavailable after start failure"
                 );
-                return Err(unavailable(ViewCallErrorDisposition::NotAdmitted));
+                // The agent reads the same reason and next step as the person.
+                return Err(not_admitted(view_error("APP_UNAVAILABLE", &message)));
             }
             Err(DaemonError::LocalTransport {
                 operation: "app.tools",

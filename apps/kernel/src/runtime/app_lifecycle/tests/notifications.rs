@@ -2101,3 +2101,236 @@ fn row_2310_person_open_restarts_dormant_app_whose_background_wake_crashed_durin
     control.lifecycle().shutdown_blocking().unwrap();
     assert!(all_reaped(&observations));
 }
+
+/// Row 2978: Chariox refused the App as too new and was updated since. An agent's next call
+/// starts the App; the old refusal must not keep answering until the person opens it.
+#[test]
+fn row_2978_an_updated_chariox_forgets_that_the_app_was_too_new() {
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    fixture_event_catalog(&store);
+    stage(&store);
+    let control = AppControlService::new(store.clone());
+    let budget = || AppOperationBudget::from_supervisor(|| false);
+    let admission = store
+        .claim_active_app_start("alice", "installed", "too-new", false, budget())
+        .unwrap();
+    let failure = LifecycleError::NeedsNewerChariox.to_string();
+    for _ in 0..4 {
+        store
+            .record_app_worker(
+                &admission,
+                WorkerPhase::Failed,
+                true,
+                Some(&failure),
+                budget(),
+            )
+            .unwrap();
+    }
+    let error = runtime
+        .block_on(crate::runtime::app_on_demand::app_lease_on_demand(
+            &control,
+            &store,
+            "alice",
+            "installed",
+        ))
+        .err()
+        .expect("this fixture has no runner, so the new start ends in its own error");
+    assert!(
+        !error.to_string().contains(&failure),
+        "the release fits now, yet the old refusal answered: {error}"
+    );
+}
+
+/// Row 2978: an older Chariox stored a newer App as "contract does not fit". After its update the
+/// person's press and an agent's call start the App instead of hearing that the App needs an update.
+#[test]
+fn row_2978_an_app_an_older_chariox_refused_by_contract_starts_after_its_update() {
+    for (person, dormant) in [(true, false), (true, true), (false, false)] {
+        let scratch = Scratch::new();
+        let runtime = runtime();
+        let store = scratch.store();
+        fixture_event_catalog(&store);
+        stage(&store);
+        let (control, observations) =
+            make_control(&store, Arc::new(NativeFixture::compile().unwrap()));
+        let budget = || AppOperationBudget::from_supervisor(|| false);
+        let admission = store
+            .claim_active_app_start("alice", "installed", "older-chariox", false, budget())
+            .unwrap();
+        for _ in 0..4 {
+            store
+                .record_app_worker(
+                    &admission,
+                    WorkerPhase::Failed,
+                    true,
+                    Some(&LifecycleError::IncompatibleContract.to_string()),
+                    budget(),
+                )
+                .unwrap();
+        }
+        if dormant {
+            control.seed_dormant("alice", "installed");
+        }
+        let lease = runtime.block_on(async {
+            use crate::runtime::app_on_demand::{
+                app_lease_on_demand, app_lease_on_demand_for_person,
+            };
+            if person {
+                app_lease_on_demand_for_person(&control, &store, "alice", "installed").await
+            } else {
+                app_lease_on_demand(&control, &store, "alice", "installed").await
+            }
+        });
+        assert!(
+            lease.is_ok(),
+            "the App fits this Chariox (person {person}, dormant {dormant}): {}",
+            lease.err().unwrap()
+        );
+        drop(lease);
+        control.lifecycle().shutdown_blocking().unwrap();
+        assert!(all_reaped(&observations));
+    }
+}
+
+/// Row 2978: a dormant App that was too new starts at an agent's call once Chariox was updated.
+#[test]
+fn row_2978_an_updated_chariox_starts_a_dormant_app_it_refused_as_too_new() {
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    fixture_event_catalog(&store);
+    stage(&store);
+    let (control, observations) = make_control(&store, Arc::new(NativeFixture::compile().unwrap()));
+    let budget = || AppOperationBudget::from_supervisor(|| false);
+    let admission = store
+        .claim_active_app_start("alice", "installed", "too-new", false, budget())
+        .unwrap();
+    for _ in 0..4 {
+        store
+            .record_app_worker(
+                &admission,
+                WorkerPhase::Failed,
+                true,
+                Some(&LifecycleError::NeedsNewerChariox.to_string()),
+                budget(),
+            )
+            .unwrap();
+    }
+    control.seed_dormant("alice", "installed");
+    let lease = runtime.block_on(crate::runtime::app_on_demand::app_lease_on_demand(
+        &control,
+        &store,
+        "alice",
+        "installed",
+    ));
+    assert!(lease.is_ok(), "{}", lease.err().unwrap());
+    drop(lease);
+    control.lifecycle().shutdown_blocking().unwrap();
+    assert!(all_reaped(&observations));
+}
+
+/// Row 2978: a start that an update or a stuck notification interrupts is stored as stopped
+/// although the App may run. The call starts it once more instead of waiting three minutes.
+#[test]
+fn row_2978_an_interrupted_start_is_tried_once_more_at_once() {
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    fixture_event_catalog(&store);
+    stage(&store);
+    let (control, _observations) =
+        make_control(&store, Arc::new(NativeFixture::compile().unwrap()));
+    control.seed_dormant("alice", "installed");
+    let inner = control.lifecycle().0.clone();
+    let once = std::sync::Once::new();
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = starts.clone();
+    *control.lifecycle().0.start_checkpoint.lock().unwrap() = Some(Arc::new(move |at| {
+        if at == StartCheckpoint::BeforePublication {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            once.call_once(|| {
+                let key = ("alice".to_owned(), "installed".to_owned());
+                inner.entries.lock().unwrap()[&key].control.cancel(false);
+            });
+        }
+    }));
+    let lease = runtime
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                crate::runtime::app_on_demand::app_lease_on_demand(
+                    &control,
+                    &store,
+                    "alice",
+                    "installed",
+                ),
+            )
+            .await
+        })
+        .expect("the call must not wait for a start that is over");
+    assert!(lease.is_ok(), "{:?}", lease.err());
+    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    drop(lease);
+    control.lifecycle().shutdown_blocking().unwrap();
+}
+
+/// Row 2978: a start that ends before it stored anything still has a reason. The call says it at
+/// once instead of waiting three minutes and blaming a slow machine.
+#[test]
+fn row_2978_a_start_that_ends_before_its_claim_names_the_reason_at_once() {
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    fixture_event_catalog(&store);
+    stage(&store);
+    let (control, _observations) =
+        make_control(&store, Arc::new(NativeFixture::compile().unwrap()));
+    control.seed_dormant("alice", "installed");
+    let trust = store.clone();
+    let once = std::sync::Once::new();
+    *control.lifecycle().0.start_checkpoint.lock().unwrap() = Some(Arc::new(move |at| {
+        if at == StartCheckpoint::BeforeClaim {
+            once.call_once(|| {
+                trust
+                    .mutate_app_publisher(
+                        "alice",
+                        AppPublisherMutation::Revoke {
+                            publisher_id: "com.example".into(),
+                            key_id: "state-key".into(),
+                            expected_revision: 1,
+                            decision: TrustDecision {
+                                decision_id: "revoke-before-claim".into(),
+                                authority_ref: "kernel-test".into(),
+                            },
+                            now_ms: 2,
+                        },
+                    )
+                    .map(|_| ())
+                    .unwrap();
+            });
+        }
+    }));
+    let error = runtime
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                crate::runtime::app_on_demand::app_lease_on_demand(
+                    &control,
+                    &store,
+                    "alice",
+                    "installed",
+                ),
+            )
+            .await
+        })
+        .expect("the call must not wait for a start that is over")
+        .err()
+        .expect("an App of an untrusted publisher does not start");
+    assert!(
+        error.to_string().contains("publisher is not trusted"),
+        "{error}"
+    );
+    control.lifecycle().shutdown_blocking().unwrap();
+}

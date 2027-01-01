@@ -686,6 +686,8 @@ async fn stage_builtin_archive(
             .await
             .map_err(|error| BuiltinFailure {
                 no_node: match error {
+                    // Nobody has to install anything because this start of Chariox was slow.
+                    PreparationError::NodeRuntimeUnavailable(NodeUnavailable::Busy) => None,
                     PreparationError::NodeRuntimeUnavailable(reason) => Some(reason),
                     _ => None,
                 },

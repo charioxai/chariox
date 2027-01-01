@@ -116,6 +116,7 @@ pub fn register(
     budget.check()?;
     let verified = active.verify().map_err(|error| match error {
         ActiveReleaseError::IncompatibleContract => LifecycleError::IncompatibleContract,
+        ActiveReleaseError::NeedsNewerChariox => LifecycleError::NeedsNewerChariox,
         other => {
             preparation_failed(installation, binding.token().generation, "verify_release")(other)
         }
@@ -316,10 +317,10 @@ fn spawn(
                 })?
             }
             chariox_app_package::v2::RuntimeV2::Node { .. } => {
+                let configured: Option<&(std::path::PathBuf, std::path::PathBuf)> = None;
+                #[cfg(any(test, feature = "test-support"))]
+                let configured = configured.or(context.node_runtime.as_ref());
                 let runtime = {
-                    let configured: Option<&(std::path::PathBuf, std::path::PathBuf)> = None;
-                    #[cfg(any(test, feature = "test-support"))]
-                    let configured = configured.or(context.node_runtime.as_ref());
                     match configured {
                         Some((worker, node)) => {
                             chariox_app_runtime::worker_process::node::NodeRuntime::open(
@@ -340,8 +341,9 @@ fn spawn(
                         "node_runtime",
                         &format!("{error:?}"),
                     );
-                    LifecycleError::Wasm(chariox_app_runtime::worker_process::wasm::aot_error_code(
+                    LifecycleError::Wasm(node_runtime_failure(
                         &error,
+                        configured.map(|(worker, _)| worker.as_path()),
                     ))
                 })?;
                 chariox_app_runtime::worker_process::PreparedWorker::prepare_node_update(
@@ -437,6 +439,28 @@ fn spawn(
     Err(LifecycleError::IncompatibleContract)
 }
 
+/// The same reasons an installation is refused with: a runner that is missing or does not
+/// run is Chariox's to repair, a missing or refused Node.js this machine's.
+fn node_runtime_failure(
+    error: &chariox_app_runtime::release_store::aot_cache::AotError,
+    configured_worker: Option<&std::path::Path>,
+) -> &'static str {
+    use chariox_app_runtime::{
+        release_store::aot_cache::AotError,
+        worker_process::{node::NodeRuntime, wasm::aot_error_code},
+    };
+    match error {
+        AotError::Runtime | AotError::BrokenRuntime(_) | AotError::Incompatible => {
+            match configured_worker {
+                Some(worker) => NodeRuntime::why_unavailable(error, worker, true),
+                None => NodeRuntime::why_unavailable_beside_kernel(error),
+            }
+            .code()
+        }
+        other => aot_error_code(other),
+    }
+}
+
 fn log_start_refusal(
     app_id: &str,
     version: &str,
@@ -517,6 +541,48 @@ fn wasm_preparation_error(
 mod registration_failure_tests {
     use super::*;
     use crate::runtime::app_worker::AppWorkerError;
+
+    /// Row 2978: a runner that is there but breaks at once is Chariox's fault on this
+    /// machine; a Node.js that is missing or refused is not.
+    #[test]
+    fn a_broken_runner_and_a_missing_node_are_told_apart() {
+        use chariox_app_runtime::release_store::aot_cache::AotError;
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = crate::test_temp_dir::TestTempDir::new("node-runtime-failure");
+        let bin = scratch.path().canonicalize().unwrap().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let worker = bin.join("chariox-app-node-worker");
+        let missing = || super::node_runtime_failure(&AotError::Runtime, Some(&worker));
+        assert_eq!(missing(), "app_wasm_runtime");
+        std::fs::write(&worker, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(
+            super::node_runtime_failure(&AotError::BrokenRuntime("exit 1".into()), Some(&worker)),
+            "app_wasm_runtime"
+        );
+        // The worker is in place, so what was refused is the Node.js.
+        assert_eq!(missing(), "app_install_node_configured_unusable");
+        assert_eq!(
+            super::node_runtime_failure(&AotError::Busy, Some(&worker)),
+            "app_aot_busy"
+        );
+        // No time to answer is no reason to reinstall anything.
+        let slow = AotError::Interrupted("no answer in time".into());
+        assert_eq!(
+            super::node_runtime_failure(&slow, Some(&worker)),
+            "app_aot_busy"
+        );
+        for configured in [false, true] {
+            assert_eq!(
+                chariox_app_runtime::worker_process::node::NodeRuntime::why_unavailable(
+                    &slow, &worker, configured
+                )
+                .code(),
+                "app_aot_busy"
+            );
+        }
+    }
 
     #[test]
     fn an_uncontained_worker_is_a_typed_refusal() {

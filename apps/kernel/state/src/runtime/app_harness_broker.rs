@@ -142,6 +142,13 @@ impl AppHarnessBroker {
                         false,
                     )
                 }
+                crate::durable_state::app_active_release::ActiveReleaseError::NeedsNewerChariox => {
+                    error(
+                        "APP_START_UPDATE_MACHINE",
+                        "Chariox on this machine needs an update to run this App",
+                        false,
+                    )
+                }
                 crate::durable_state::app_active_release::ActiveReleaseError::Untrusted
                 | crate::durable_state::app_active_release::ActiveReleaseError::Invalid => error(
                     "CAPABILITY_REQUIRED",

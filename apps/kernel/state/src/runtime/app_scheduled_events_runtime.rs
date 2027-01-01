@@ -1411,6 +1411,7 @@ pub fn resolve_dispatch_schedule_grant(
             ActiveReleaseError::NotActive
             | ActiveReleaseError::Untrusted
             | ActiveReleaseError::IncompatibleContract
+            | ActiveReleaseError::NeedsNewerChariox
             | ActiveReleaseError::Invalid
             | ActiveReleaseError::Unavailable
             | ActiveReleaseError::Storage,
@@ -1488,6 +1489,7 @@ pub fn reconcile_installation_schedules_against_release(
         Err(
             ActiveReleaseError::Untrusted
             | ActiveReleaseError::IncompatibleContract
+            | ActiveReleaseError::NeedsNewerChariox
             | ActiveReleaseError::Invalid,
         ) => Ok(false),
         Err(

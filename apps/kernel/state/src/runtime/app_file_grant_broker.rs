@@ -125,6 +125,9 @@ impl AppFolderGrantBroker {
                 crate::durable_state::app_active_release::ActiveReleaseError::IncompatibleContract => {
                     error("APP_UPDATE_REQUIRED", false)
                 }
+                crate::durable_state::app_active_release::ActiveReleaseError::NeedsNewerChariox => {
+                    error("APP_START_UPDATE_MACHINE", false)
+                }
                 crate::durable_state::app_active_release::ActiveReleaseError::Untrusted
                 | crate::durable_state::app_active_release::ActiveReleaseError::Invalid => {
                     error("CAPABILITY_REQUIRED", false)
