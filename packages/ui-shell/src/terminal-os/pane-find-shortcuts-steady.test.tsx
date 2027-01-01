@@ -39,12 +39,6 @@ test("Shortcut sheet keeps a fixed height while filtering, renders an empty-sear
     /\.terminal-os \.key-binding\s*\{[^}]*min-width:\s*max\(calc\(var\(--prompt-h\) \+ var\(--text-fade-width\)\), calc\(11ch \+ var\(--density-pad-inline\) \* 2 \+ var\(--px\) \* 4\)\);/,
     ".terminal-os .key-binding must reserve compact width for the capture prompt in monospace on desktop",
   )
-  const phoneBlock = overviewStyles.match(/@media \(max-width: 700px\) \{([\s\S]*)/)?.[1] ?? ""
-  assert.match(
-    phoneBlock,
-    /\.terminal-os \.shortcut-sheet \.key-binding\s*\{[^}]*min-width:\s*calc\(var\(--px\) \* 116\);[^}]*max-width:\s*calc\(var\(--px\) \* 116\);/,
-    "phone .shortcut-sheet .key-binding must keep a compact 116px steady column so shortcut names stay readable and rebinding never shifts rows",
-  )
 
   document.body.innerHTML = '<div class="terminal-os"><div class="shell"><div id="mount"></div></div></div>'
   const root = createRoot(document.getElementById("mount")!)

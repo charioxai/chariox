@@ -45,6 +45,7 @@ export const ShortcutHelp = memo(function ShortcutHelp({ shortcuts, initialQuery
             <span>{label}</span>
             <ActionControl action="shortcuts.rebind">
               <button type="button" className="key-binding" data-action="change-shortcut" aria-label={`Change ${label}`} data-tooltip="Click, then press a new shortcut"
+                data-binding={capturing === action ? bindingLabel(shortcuts.bindings[action]) : undefined}
                 onClick={() => { setCapturing(action); onCapture(true) }}
                 onKeyDown={event => {
                   if (capturing !== action) return
@@ -55,7 +56,7 @@ export const ShortcutHelp = memo(function ShortcutHelp({ shortcuts, initialQuery
                   if (binding !== null) stop(shortcuts.rebind(action, binding))
                 }}
                 onBlur={() => { if (capturing === action) stop() }}>
-                {capturing === action ? "Press keys…" : bindingLabel(shortcuts.bindings[action])}
+                <span>{capturing === action ? "Press keys…" : bindingLabel(shortcuts.bindings[action])}</span>
               </button>
             </ActionControl>
           </div>
