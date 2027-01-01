@@ -8092,7 +8092,7 @@ test('Row 1449: pruned first-paint full-sheet backfills yield to ready fonts and
     mirror.tiles = async () => [];
     mirror.evaluate = async (_w, expr) => {
       if (expr.includes('.nearImages(0)')) return { near: [['r1', 600, 300]], all: ['r1', 'r2'] };
-      if (expr.includes('.nearImages(800')) return { near: [['r1', 600, 300], ['r2', 300, 200]], all: ['r1', 'r2'] };
+      if (expr.includes('.nearImages(800)')) return { near: [['r1', 600, 300], ['r2', 300, 200]], all: ['r1', 'r2'] };
       if (expr.includes('.fullSheet()')) return { id: 's-inline', css: 'main{display:grid}/*inline-full*/' };
       if (expr.includes('.drain(') || expr.includes('.waitDrain(')) return deltaOverride ? deltaOverride() : baseDelta;
       return [];

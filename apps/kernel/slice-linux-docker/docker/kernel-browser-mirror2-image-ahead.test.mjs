@@ -142,13 +142,14 @@ test('nearImages returns directional scroll-ahead tier ordered by distance, excl
   }
 });
 
-test('materializeWorld prioritizes near > CSS > hidden > directional ahead, skips ahead during viewportOnly/recentInput, and flips direction on scrollDirY', async () => {
+test('materializeWorld prioritizes near > CSS > hidden > idle-only directional ahead, caps ahead pieces/page budget, and flips direction on scrollDirY', async () => {
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=', 'base64');
   const calls = [];
   const world = { frame: { loaderId: 'D1' }, ref: 'm' };
   const stream = {
     tab_id: 't', wire: 2, world, issued: 1, acked: 1, resetAt: 1, document_id: 'D1',
-    pageScroll: '[0,0]', scrollEpoch: 0, scrollDirY: 1, loadedCount: 1, movedAt: 0, inputAt: 0,
+    pageScroll: '[0,0]', scrollEpoch: 0, scrollDirY: 0, loadedCount: 1, movedAt: 0, inputAt: 0,
+    inflightBulk: new Map(),
     resources: new Map([
       ['rNear', { key: 'rNear', url: 'https://x/near.png', kind: 'image', state: 'new', tries: 0 }],
       ['rCss', { key: 'rCss', url: 'https://x/css.png', kind: 'image', state: 'new', tries: 0 }],
@@ -173,35 +174,104 @@ test('materializeWorld prioritizes near > CSS > hidden > directional ahead, skip
     calls.push(expr);
     if (expr === 'm.nearImages(0)') return { near: [['rNear', 200, 200, 40000]], hidden: [], ahead: [], all: ['rNear', 'rHid', 'rAhead1', 'rAheadUnloaded', 'rAhead2', 'rFar', 'rUp'] };
     if (expr === 'm.nearImages(800)') return { near: [['rNear', 200, 200, 40000]], hidden: [['rHid', 100, 100, 0]], ahead: [], all: ['rNear', 'rHid', 'rAhead1', 'rAheadUnloaded', 'rAhead2', 'rFar', 'rUp'] };
-    if (expr === 'm.nearImages(800,2400,0)') return { near: [['rNear', 200, 200, 40000]], hidden: [['rHid', 100, 100, 0]], ahead: [['rAhead1', 200, 200, 0], ['rAheadUnloaded', 200, 200, 0], ['rAhead2', 200, 200, 0]], all: ['rNear', 'rHid', 'rAhead1', 'rAheadUnloaded', 'rAhead2', 'rFar', 'rUp'] };
-    if (expr === 'm.nearImages(800,0,2400)') return { near: [['rNear', 200, 200, 40000]], hidden: [], ahead: [['rUp', 200, 200, 0]], all: ['rNear', 'rHid', 'rAhead1', 'rAheadUnloaded', 'rAhead2', 'rFar', 'rUp'] };
+    if (expr === 'm.nearImages(800,1600,0)') return { near: [['rNear', 200, 200, 40000]], hidden: [['rHid', 100, 100, 0]], ahead: [['rAhead1', 200, 200, 0], ['rAheadUnloaded', 200, 200, 0], ['rAhead2', 200, 200, 0]], all: ['rNear', 'rHid', 'rAhead1', 'rAheadUnloaded', 'rAhead2', 'rFar', 'rUp'] };
+    if (expr === 'm.nearImages(800,0,1600)') return { near: [['rNear', 200, 200, 40000]], hidden: [], ahead: [['rUp', 200, 200, 0]], all: ['rNear', 'rHid', 'rAhead1', 'rAheadUnloaded', 'rAhead2', 'rFar', 'rUp'] };
     return [];
   };
 
   const nearCalls = () => calls.filter(c => c.includes('.nearImages('));
 
-  // 1. During recentInput, ahead is suppressed (passes nearImages(800)) and only near + css + hidden ship.
-  stream.inputAt = Date.now();
-  const due1 = [...stream.resources.values()];
-  const out1 = await mirror.materializeWorld(world, due1, 0, 256 * 1024, stream);
-  assert.deepEqual(out1.map(r => r.key), ['rNear', 'rCss', 'rHid'], 'recentInput must not spend budget on scroll-ahead images');
+  // 1. Before first scroll (scrollDirY === 0, movedAt === 0), ahead is disabled; only near + css + hidden ship.
+  const out0 = await mirror.materializeWorld(world, [...stream.resources.values()], 0, 256 * 1024, stream);
+  assert.deepEqual(out0.map(r => r.key), ['rNear', 'rCss', 'rHid'], 'no scroll-ahead before first scroll');
   assert.equal(nearCalls().at(-1), 'm.nearImages(800)');
 
-  // 2. Once recentInput expires, stamp invalidates automatically and ready ahead images ship in order while unloaded stays waiting (no fetch) and far stays excluded.
+  // 2. Active scroll + recentInput suppresses ahead.
+  stream.scrollDirY = 1;
+  stream.movedAt = Date.now();
+  stream.inputAt = Date.now();
+  const outRecent = await mirror.materializeWorld(world, [...stream.resources.values()].filter(e => !e.sent), 0, 256 * 1024, stream);
+  assert.deepEqual(outRecent.map(r => r.key), [], 'recentInput must not spend budget on scroll-ahead images');
+  assert.equal(nearCalls().at(-1), 'm.nearImages(800)');
+
+  // 3. Active scroll + bulk bytes still in flight on the line suppresses ahead.
   stream.inputAt = 0;
-  const due2 = [...stream.resources.values()].filter(e => !e.sent);
-  const out2 = await mirror.materializeWorld(world, due2, 0, 256 * 1024, stream);
-  assert.deepEqual(out2.map(r => r.key), ['rAhead1', 'rAhead2'], 'ready scroll-ahead images ship in distance order without blocking on unloaded lazy images or shipping far images');
+  stream.inflightBulk.set(2, { bytes: 64 * 1024, sentAt: Date.now() });
+  const outBusy = await mirror.materializeWorld(world, [...stream.resources.values()].filter(e => !e.sent), 0, 256 * 1024, stream);
+  assert.deepEqual(outBusy.map(r => r.key), [], 'inflight bulk bytes must suppress scroll-ahead');
+  stream.inflightBulk.clear();
+
+  // 4. Stale scroll (scrolled > 4s ago) suppresses ahead.
+  stream.movedAt = Date.now() - 5000;
+  const outStale = await mirror.materializeWorld(world, [...stream.resources.values()].filter(e => !e.sent), 0, 256 * 1024, stream);
+  assert.deepEqual(outStale.map(r => r.key), [], 'stale scroll window must stop scroll-ahead');
+
+  // 5. Active recent scroll + idle pipe + all near images sent -> ships ready ahead images in order, skipping unloaded & far.
+  stream.movedAt = Date.now() - 300;
+  const out2 = await mirror.materializeWorld(world, [...stream.resources.values()].filter(e => !e.sent), 0, 256 * 1024, stream);
+  assert.deepEqual(out2.map(r => r.key), ['rAhead1', 'rAhead2'], 'ready scroll-ahead images ship in distance order when pipe is idle');
   assert.equal(stream.resources.get('rAheadUnloaded').state, 'waiting');
   assert.equal(stream.resources.get('rFar').sent, undefined);
-  assert.equal(nearCalls().at(-1), 'm.nearImages(800,2400,0)');
+  assert.equal(nearCalls().at(-1), 'm.nearImages(800,1600,0)');
 
-  // 3. Reversing scrollDirY invalidates nearStamp and pre-warms above-viewport images.
+  // 6. Reversing scrollDirY invalidates nearStamp and pre-warms upward.
   stream.scrollDirY = -1;
-  const due3 = [...stream.resources.values()].filter(e => !e.sent);
-  const out3 = await mirror.materializeWorld(world, due3, 0, 256 * 1024, stream);
+  const out3 = await mirror.materializeWorld(world, [...stream.resources.values()].filter(e => !e.sent), 0, 256 * 1024, stream);
   assert.deepEqual(out3.map(r => r.key), ['rUp'], 'reversing scroll direction invalidates nearStamp and pre-warms upward');
-  assert.equal(nearCalls().at(-1), 'm.nearImages(800,0,2400)');
+  assert.equal(nearCalls().at(-1), 'm.nearImages(800,0,1600)');
+});
+
+test('ahead images yield whenever a visible near image is waiting, ship in <=48KB pieces, and share one fixed page byte cap across viewers', async () => {
+  // Build a ~90KB PNG payload (base64 ~120KB > 48KB AHEAD_PACKET_BYTES)
+  const bigPng = Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    Buffer.alloc(90 * 1024, 0x41),
+  ]);
+  const world = { frame: { loaderId: 'D1' }, ref: 'm' };
+  const makeStream = (id) => ({
+    id, tab_id: 't', wire: 2, world, issued: 1, acked: 1, resetAt: 1, document_id: 'D1',
+    pageScroll: '[0,400]', scrollEpoch: 1, scrollDirY: 1, loadedCount: 1, movedAt: Date.now() - 300, inputAt: 0,
+    inflightBulk: new Map(),
+    resources: new Map([
+      ['rNearWait', { key: 'rNearWait', url: 'https://x/wait.png', kind: 'image', state: 'waiting', tries: 0, triedAt: 1 }],
+      ['rAheadBig', { key: 'rAheadBig', url: 'https://x/big.png', kind: 'image', state: 'new', tries: 0 }],
+    ]),
+    frameSlots: new Map(),
+  });
+  const s1 = makeStream('s1'), s2 = makeStream('s2');
+  const host = {
+    tabs: new Map([['t', { tab_id: 't', target_id: 'T', document_id: 'D1' }]]),
+    browser: { documentIdsByTarget: new Map([['T', 'D1']]) },
+  };
+  const mirror = new Mirror2({ host, require: () => s1, assertWebTab: () => {}, streams: new Map([['s1', s1], ['s2', s2]]) });
+  mirror.readSource = async () => ({ body: bigPng, pendingUntil: 0, provisional: false, provisionalSettled: 0 });
+  mirror.evaluate = async () => ({
+    near: [['rNearWait', 400, 300, 120000]],
+    hidden: [],
+    ahead: [['rAheadBig', 400, 300, 0]],
+    all: ['rNearWait', 'rAheadBig'],
+  });
+
+  // 1. Even when rNearWait is not in `due` (triedAt === loadedCount), it is still waiting in view -> ZERO ahead!
+  const outBlocked = await mirror.materializeWorld(world, [s1.resources.get('rAheadBig')], 0, 256 * 1024, s1);
+  assert.deepEqual(outBlocked, [], 'waiting visible image must block speculative ahead bytes');
+
+  // 2. Once visible image is sent, ahead ships in a small <= 48 KB piece (not a 256 KB packet!).
+  s1.resources.get('rNearWait').state = 'ok';
+  s1.resources.get('rNearWait').sent = true;
+  s1.loadedCount = 2;
+  const outPiece = await mirror.materializeWorld(world, [s1.resources.get('rAheadBig')], 0, 256 * 1024, s1);
+  assert.equal(outPiece.length, 1);
+  assert.equal(outPiece[0].key, 'rAheadBig');
+  assert.ok(outPiece[0].data_base64.length <= 48 * 1024, `expected small <=48KB piece, got ${outPiece[0].data_base64.length}`);
+  assert.equal(s1.resources.get('rAheadBig').sent, false, 'large ahead image must slice rather than fill 256KB packet');
+
+  // 3. Shared per-page cap across viewers: once page budget reaches 2MB, second viewer s2 gets zero ahead!
+  mirror.recordAheadBytes(s1, 2 * 1024 * 1024);
+  s2.resources.get('rNearWait').state = 'ok';
+  s2.resources.get('rNearWait').sent = true;
+  const outViewer2 = await mirror.materializeWorld(world, [s2.resources.get('rAheadBig')], 0, 256 * 1024, s2);
+  assert.deepEqual(outViewer2, [], 'second viewer on same tab/document must respect shared per-page ahead byte cap');
 });
 
 test('lazy <img srcset loading=lazy> with no src and empty currentSrc pre-registers Blink hostDpr candidate for response wakeup and scroll-ahead', () => {
