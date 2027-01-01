@@ -645,3 +645,41 @@ fn row2774_cancelling_a_pending_borrow_releases_its_own_lease() {
         connected.stop().await;
     });
 }
+
+#[test]
+fn row2774_two_distinct_commands_for_one_alias_get_one_agent_and_one_conflict() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("borrow-same-alias", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let connected = connected().await;
+        let home = &connected.home;
+        let one = connected.borrow("shared");
+        let mut other = connected.borrow("shared");
+        let LocalDaemonRequest::SpawnAgent(request) = &mut other else {
+            unreachable!()
+        };
+        request.kernel_ref = Some("lease-lock-machine".to_owned());
+        let sender = home.clone();
+        let (one, other) = home
+            .while_the_worker_is_busy("two requests for one alias", async move {
+                tokio::join!(sender.send("first", one), sender.send("second", other))
+            })
+            .await;
+        let (ok, refusal) = if one.is_ok() {
+            (one, other)
+        } else {
+            (other, one)
+        };
+        assert!(
+            matches!(ok, Ok(LocalDaemonResponse::AgentSpawned { .. })),
+            "{ok:?}"
+        );
+        assert!(
+            matches!(refusal, Err(DaemonError::AgentAliasConflict { .. })),
+            "{refusal:?}"
+        );
+        assert_eq!(home.agents_on_the_worker().await, 1);
+        connected.stop().await;
+    });
+}

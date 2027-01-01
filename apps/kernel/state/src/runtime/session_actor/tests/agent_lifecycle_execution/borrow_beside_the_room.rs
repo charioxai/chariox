@@ -385,3 +385,39 @@ async fn row2774_only_a_message_to_the_pending_alias_waits_for_its_result() {
         .is_err());
     assert!(timeout(AT_ONCE, target).await.unwrap().is_err());
 }
+
+#[tokio::test]
+async fn row2774_outstanding_borrows_share_the_rooms_queue_limit() {
+    let home = home("borrow-queue-bound", Cloud::Silent).await;
+    let first = home.borrow_that_waits().await;
+    let mut pending = Vec::new();
+    for index in 0..4 {
+        let name = format!("worker-{index}");
+        let request = LocalDaemonRequest::SpawnAgent(home.agent(&name, Some(&name)));
+        let command = KernelCommand::from_local_request(name, None, None, &request);
+        let mut future = Box::pin(home.runtime.dispatch_session_command(command, request));
+        assert!(futures_util::poll!(&mut future).is_pending());
+        pending.push(future);
+    }
+    let next = LocalDaemonRequest::SpawnAgent(home.agent("another", Some("elsewhere")));
+    let response = timeout(AT_ONCE, home.send("extra", next))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            response,
+            Err(DaemonError::LocalTransport {
+                operation: "enqueue session kernel command",
+                ..
+            })
+        ),
+        "{response:?}"
+    );
+    at_once("an attachment", home.send("still-free", home.attach())).await;
+    home.cloud.abort();
+    assert!(first.await.unwrap().is_err());
+    for result in pending {
+        assert!(result.await.is_err());
+    }
+}
