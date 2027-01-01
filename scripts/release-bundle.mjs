@@ -35,6 +35,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { relativeFile, sha256, stableJson } from './release-files.mjs';
 import { assertRoomInKernelUpdate } from './release-limits.mjs';
+import { appBuilderFiles } from './lib/app-builder-files.mjs';
 import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs';
 import { SLICE_DOCKERFILE, SLICE_ROOTS, sliceContextRevision, sliceDockerfileInputs, sliceInputRoot, validateSliceBuildContext } from './slice-build-context.mjs';
 import { DESCRIPTOR, releaseArchive, validateSliceImage } from './slice-image-archive.mjs';
@@ -237,7 +238,12 @@ export async function assemble(options) {
   // signing tool keeps, so its receipt names the same paths.
   const executables = resolve(options.executables ?? fail('--executables is required'));
   const setup = await lstat(join(executables, "bin/chariox-setup")).then(() => ["bin/chariox-setup"], error => error.code === "ENOENT" ? [] : Promise.reject(error));
-  const executableInputs = [...platform.bin.map(name => `bin/${name}`), ...setup, ...platform.libexec.map(name => `libexec/${name}`)]
+  // The target runner staged the builder before signing. Keep its native binary
+  // under the same architecture and signing checks as the kernel.
+  const builder = appBuilderFiles(options.platform);
+  const builderRoot = 'share/chariox/app-builder';
+  const builderData = builder.data.map(name => [join(executables, builderRoot, name), `${builderRoot}/${name}`]);
+  const executableInputs = [`${builderRoot}/${builder.executable}`, ...platform.bin.map(name => `bin/${name}`), ...setup, ...platform.libexec.map(name => `libexec/${name}`)]
     .map(path => [join(executables, path), path]);
   const libraryInputs = platform.lib.map(name => `lib/${name}`).map(path => [join(executables, path), path]);
   const inputs = [...executableInputs, ...libraryInputs];
@@ -247,7 +253,8 @@ export async function assemble(options) {
   for (const [source, path] of libraryInputs) {
     await regularFile(source, path);
   }
-  const unexpected = (await files(executables)).filter(path => !inputs.some(([, expected]) => expected === path));
+  const staged = [...inputs, ...builderData];
+  const unexpected = (await files(executables)).filter(path => !staged.some(([, expected]) => expected === path));
   if (unexpected.length) fail(`--executables has files a ${options.platform} bundle does not ship: ${unexpected.join(', ')}`);
   if (options.platform.startsWith('linux-')) {
     for (const [source, path] of executableInputs) {
@@ -311,7 +318,7 @@ export async function assemble(options) {
   await mkdir(dirname(output), { recursive: true });
   await mkdir(output, { mode: 0o755 });
   try {
-    for (const [source, path] of [...inputs, ...installer]) {
+    for (const [source, path] of [...staged, ...installer]) {
       await regularFile(source, path);
       await place(source, output, path);
     }
