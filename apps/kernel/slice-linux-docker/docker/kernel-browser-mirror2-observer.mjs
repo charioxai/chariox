@@ -3577,8 +3577,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const own = topBox(node), ink = closedInk(node, own), [x, y, width, height] = ink ?? own;
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
         if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) {
-          const cause = distorted(node), video = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video';
-          out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true } : {}) });
+          const cause = distorted(node), dropShadowOnly = cause === 'drop_shadow' || cause === 'drop_shadow_ancestor';
+          const video = (!cause || dropShadowOnly) && !posterOnly && node.namespaceURI === HTML && node.localName === 'video';
+          out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true, scroll: [Math.round(scrollX), Math.round(scrollY)] } : {}) });
         } else if (window === window.top && !foreign.has(id) && node.namespaceURI === HTML && node.localName === 'video' && node.readyState >= 2 && node.videoWidth > 0 && node.videoHeight > 0 && !invisible(node) && !(Boolean(posterKey(node)) && node.paused && node.currentTime === 0)) {
           const dist = nearVideoBounds(own);
           if (dist >= 0) {
@@ -3990,16 +3991,43 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return false;
     };
+    // A pure drop-shadow() filter casts an outer shadow around alpha without warping or recoloring interior pixels.
+    const isDropShadowOnly = filter => {
+      if (!filter || filter === 'none') return false;
+      let i = 0, count = 0;
+      while (i < filter.length) {
+        while (i < filter.length && /\s/.test(filter[i])) i++;
+        if (i >= filter.length) break;
+        if (!filter.slice(i).toLowerCase().startsWith('drop-shadow(')) return false;
+        i += 'drop-shadow('.length;
+        let depth = 1;
+        while (i < filter.length && depth > 0) {
+          if (filter[i] === '(') depth++;
+          else if (filter[i] === ')') depth--;
+          i++;
+        }
+        if (depth !== 0) return false;
+        count++;
+      }
+      return count > 0;
+    };
+    const hasBorderRadius = s => [s.borderTopLeftRadius, s.borderTopRightRadius, s.borderBottomRightRadius, s.borderBottomLeftRadius].some(v => parseFloat(v) > 0);
     // The cause (a fixed token, never page text) or false: diagnostics and the service's settle window.
     const distorted = node => {
       const [, , width, height] = box(node), [layoutWidth, layoutHeight] = layoutSize(node);
       if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return 'size';
+      let dropShadow = '', clippedOrRounded = false;
       for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
         const style = (at.ownerDocument?.defaultView ?? window).getComputedStyle(at);
-        const cause = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : effectiveMask(style) ? 'mask' : '';
+        const filter = style.filter && style.filter !== 'none' ? (isDropShadowOnly(style.filter) ? 'drop_shadow' : 'filter') : '';
+        const cause = (filter && filter !== 'drop_shadow') ? filter : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : effectiveMask(style) ? 'mask' : '';
         if (cause) return cause + (at === node ? '' : '_ancestor');
+        if (style.clipPath && style.clipPath !== 'none') clippedOrRounded = true;
+        else if (hasBorderRadius(style) && (at === node || clipsOverflow(style.overflowX) || clipsOverflow(style.overflowY) || filter === 'drop_shadow')) clippedOrRounded = true;
+        if (filter === 'drop_shadow' && !dropShadow) dropShadow = 'drop_shadow' + (at === node ? '' : '_ancestor');
       }
+      if (dropShadow) return clippedOrRounded ? (dropShadow === 'drop_shadow' ? 'filter' : 'filter_ancestor') : dropShadow;
       // A script-disabled mirror cannot reliably paint video inside canvas fallback content.
       // Its region is already composited by Chrome and must use a root video patch.
       return node.namespaceURI === HTML && node.localName === 'canvas' ? 'canvas' : false;
@@ -4041,7 +4069,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           opacity *= raw === '' || raw === undefined ? 1 : Number(raw);
         }
         if (opacity < 0.9) return false;
-        if (at.localName === 'img' || at.localName === 'video' || at.localName === 'canvas' || at.localName === 'iframe') return true;
+        if (at.localName === 'img' || at.localName === 'video' || at.localName === 'canvas' || at.localName === 'iframe' || closedHosts.has(at)) return true;
         const colour = COLOUR.exec(style.backgroundColor), wide = colour ? null : WIDE.exec(style.backgroundColor);
         return Boolean(colour || wide) && Number((colour ?? wide)[4] ?? 1) * opacity >= 0.9;
       };
@@ -4070,15 +4098,58 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (style.position !== 'static' && style.pointerEvents === 'none' && level(style) >= base) found.push(next);
         }
       }
-      // The others stand above the video in the hit tests at its middle and near its corners.
-      const over = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]].map(([x, y]) => {
+      const fixedOrSticky = at => {
+        for (let up = at; up?.nodeType === 1 && !up.contains(node); up = up.parentElement) {
+          const p = styleAt(up).position;
+          if (p === 'fixed' || p === 'sticky') return true;
+        }
+        return false;
+      };
+      const hasDirectText = container => {
+        const list = container?.childNodes;
+        if (!list) return false;
+        for (const child of list) if (child?.nodeType === 3 && /\S/.test(child.nodeValue ?? child.textContent ?? '')) return true;
+        return false;
+      };
+      const hasPaintedText = (el, style, opacity) => {
+        if (!hasDirectText(el)) return false;
+        if (style.fontSize && parseFloat(style.fontSize) === 0) return false;
+        const raw = style.color;
+        if (!raw) return opacity > 0.01;
+        const colour = COLOUR.exec(raw), wide = colour ? null : WIDE.exec(raw);
+        return (colour || wide ? Number((colour ?? wide)[4] ?? 1) : 1) * opacity > 0.01;
+      };
+      const effectiveOpacity = at => {
+        const style = styleAt(at);
+        if (style.visibility !== 'visible') return 0;
+        let opacity = 1;
+        for (let up = at; up?.nodeType === 1 && !up.contains(node); up = flatAncestor(up)) {
+          const raw = styleAt(up).opacity;
+          opacity *= raw === '' || raw === undefined ? 1 : Number(raw);
+        }
+        return opacity;
+      };
+      const visibleCover = (at, allowText = false) => {
+        const opacity = effectiveOpacity(at);
+        if (opacity <= 0.01) return false;
+        const style = styleAt(at);
+        if (at.localName === 'img' || at.localName === 'video' || at.localName === 'canvas' || at.localName === 'iframe' || at.localName === 'svg') return true;
+        if (style.backgroundImage && style.backgroundImage !== 'none') return true;
+        if (style.backdropFilter && style.backdropFilter !== 'none') return true;
+        if (allowText && hasPaintedText(at, style, opacity)) return true;
+        const colour = COLOUR.exec(style.backgroundColor), wide = colour ? null : WIDE.exec(style.backgroundColor);
+        return Boolean(colour || wide) && Number((colour ?? wide)[4] ?? 1) * opacity > 0.01;
+      };
+      // The others stand above the video in the hit tests at its middle, near its corners, and at edge midpoints.
+      const over = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95], [0.5, 0.05], [0.5, 0.95], [0.05, 0.5], [0.95, 0.5]].map(([x, y]) => {
         const hits = node.getRootNode().elementsFromPoint(left + (right - left) * x, top + (bottom - top) * y), at = hits.indexOf(node);
-        return at < 0 ? [] : hits.slice(0, at);
+        if (at >= 0) return hits.slice(0, at);
+        return hits.filter(e => e && e !== node && !e.contains(node) && !node.contains(e) && paintsBehind(node, e));
       });
       // A solid cover (cookie dialog, consent iframe, banner) above a translucent backdrop must never be inverted by the
-      // backdrop's alpha; full 5-point occlusion returns null so Mirror2.tiles skips baking the cover into the video still.
-      // When a solid cover hides only part of the video, return the translucent layers together with the cover rects to
-      // exclude so exposed video strips still count the backdrop once while covered dialog pixels stay un-brightened.
+      // backdrop's alpha; full occlusion returns null so Mirror2.tiles skips baking the cover into the video still.
+      // When no translucent backdrop is present, any opaque or visible fixed/sticky overlay (cookie notice, sticky header,
+      // menu) partially covering the video also returns null so the overlay is never baked into a scrolling video still.
       const opaquePerPoint = over.map(hits => hits.filter(opaqueCover));
       const opaqueCount = opaquePerPoint.filter(list => list.length > 0).length;
       if (opaqueCount === over.length) return null;
@@ -4092,7 +4163,103 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       };
       for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
       const layers = found.map(layer).filter(Boolean);
-      if (!layers.length) return [];
+      const pushCoverRect = (list, rx, ry, rw, rh) => {
+        if (!(rw > 0 && rh > 0)) return false;
+        const pad = 4;
+        const cx = Math.max(left, rx - pad), cy = Math.max(top, ry - pad);
+        const cx2 = Math.min(right, rx + rw + pad), cy2 = Math.min(bottom, ry + rh + pad);
+        if (cx2 > cx && cy2 > cy) {
+          list.push([cx - nbox[0], cy - nbox[1], cx2 - cx, cy2 - cy]);
+          return true;
+        }
+        return false;
+      };
+      const collectCoverRects = (list, at) => {
+        let added = false;
+        const [bx, by, bw, bh] = box(at);
+        if (pushCoverRect(list, bx, by, bw, bh)) added = true;
+        if (closedHosts.has(at)) {
+          const cb = closedInk(at, topBox(at)) ?? topBox(at);
+          if (pushCoverRect(list, cb[0], cb[1], cb[2], cb[3])) added = true;
+        }
+        return added;
+      };
+      if (!layers.length) {
+        const covers = new Set();
+        for (const list of opaquePerPoint) for (const at of list) covers.add(at);
+        const NON_PAINT_TAGS = new Set(['style', 'script', 'template', 'link', 'meta', 'title', 'desc', 'defs', 'metadata']);
+        const samplePts = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95], [0.5, 0.05], [0.5, 0.95], [0.05, 0.5], [0.95, 0.5]];
+        const overlapsVideo = at => {
+          const [x, y, w, h] = box(at);
+          return w > 0 && h > 0 && x < right && x + w > left && y < bottom && y + h > top;
+        };
+        // Hit testing returns the host for custom player controls. A transparent
+        // host can span the whole movie while only a small panel paints over it.
+        for (const at of new Set(over.flat())) {
+          if (!at || at.contains(node) || node.contains(at)) continue;
+          if (closedHosts.has(at) || ((at.shadowRoot || fixedOrSticky(at)) && visibleCover(at, Boolean(at.shadowRoot)))) covers.add(at);
+          if (!at.shadowRoot) continue;
+          let count = 0;
+          const seenRoots = new Set();
+          const roots = [at.shadowRoot];
+          for (const root of roots) {
+            if (seenRoots.has(root)) continue;
+            seenRoots.add(root);
+            const host = root.host ?? at;
+            const hostOp = effectiveOpacity(host);
+            if (hostOp > 0.01 && hasPaintedText(root, styleAt(host), hostOp)) covers.add(host);
+            // Sample points directly inside the shadow root so an opaque/painted cover over the video
+            // is caught in O(1) even inside a very large (>512 element) shadow tree.
+            // Cut at the video (or paintsBehind) so light-DOM posters/backgrounds behind the film are never treated as covers.
+            if (typeof root.elementsFromPoint === 'function') {
+              for (const [fx, fy] of samplePts) {
+                const hits = root.elementsFromPoint(left + (right - left) * fx, top + (bottom - top) * fy);
+                const atVideo = hits.indexOf(node);
+                const above = atVideo >= 0
+                  ? hits.slice(0, atVideo)
+                  : hits.filter(e => e && e.getRootNode?.() === root);
+                for (const hit of above) {
+                  if (!hit || hit === host || hit.contains(node) || node.contains(hit)) continue;
+                  if (hit.shadowRoot && !seenRoots.has(hit.shadowRoot)) roots.push(hit.shadowRoot);
+                  if (visibleCover(hit, true) && overlapsVideo(hit)) covers.add(hit);
+                }
+              }
+            }
+            if (count >= 512) continue;
+            const stack = root.children?.length ? [...root.children] : [...root.querySelectorAll('*')];
+            const walkChildren = Boolean(root.children?.length);
+            while (stack.length && count < 512) {
+              const inner = stack.pop();
+              if (!inner || inner.nodeType !== 1) continue;
+              const tag = inner.localName;
+              if (NON_PAINT_TAGS.has(tag)) continue;
+              count++;
+              if (inner.shadowRoot && !seenRoots.has(inner.shadowRoot)) roots.push(inner.shadowRoot);
+              if (visibleCover(inner, true) && overlapsVideo(inner)) {
+                covers.add(inner);
+                if (tag === 'svg') continue;
+              }
+              if (walkChildren && tag !== 'svg' && inner.children?.length) {
+                for (let i = inner.children.length - 1; i >= 0; i--) stack.push(inner.children[i]);
+              }
+            }
+          }
+        }
+        for (const otherId of opaque) {
+          const other = nodes.get(otherId);
+          if (!other || other === node || !other.isConnected || !closedHosts.has(other) || other.contains(node) || node.contains(other) || invisible(other)) continue;
+          const ob = closedInk(other, topBox(other)) ?? topBox(other);
+          if (ob[2] > 0 && ob[3] > 0 && ob[0] < right && ob[0] + ob[2] > left && ob[1] < bottom && ob[1] + ob[3] > top) covers.add(other);
+        }
+        if (!covers.size) return [];
+        const mask = [];
+        for (const at of covers) {
+          if (!collectCoverRects(mask, at)) return null;
+        }
+        const totalArea = (right - left) * (bottom - top);
+        if (!mask.length || mask.some(([, , mw, mh]) => mw * mh >= totalArea * 0.95)) return null;
+        return { layers: [], exclude: [], mask };
+      }
       if (opaqueCount >= 3 || [...allOpaque].some(coversArea)) {
         const exclude = [];
         for (const at of allOpaque) {

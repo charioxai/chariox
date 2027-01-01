@@ -8728,7 +8728,7 @@ test('Row 2271: opaqueBoxes skips layersOver hit-testing and Mirror2.tiles queri
     assert.equal(boxes[0].video, true, 'opaqueBoxes flags eligible video tiles without running hit tests');
     assert.equal(hitTests, 0, 'opaqueBoxes must not run elementsFromPoint() hit tests');
     assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(boxes[0].id))), [[0, 0, 0, 0.5]], 'videoLayers computes the translucent overlay on demand');
-    assert.equal(hitTests, 5, 'videoLayers runs the 5-point hit test only when requested');
+    assert.equal(hitTests, 9, 'videoLayers runs the 9-point hit test only when requested');
   } finally {
     obs.dispose();
   }

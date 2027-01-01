@@ -12,7 +12,7 @@ import vm from 'node:vm';
 import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
 import * as mirrorMod from './kernel-browser-mirror2.mjs';
 import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
-import { encodePng } from './kernel-browser-pixels.mjs';
+import { decodePng, encodePng } from './kernel-browser-pixels.mjs';
 const { Mirror2, MAX_NEAR_VIDEO_STILLS } = mirrorMod;
 
 async function loadValidateMirror2Packet() {
@@ -53,10 +53,13 @@ function makeObserverHarness(videosSpec, innerWidth = 1338, innerHeight = 575) {
   }
   const defaultStyle = {
     display: 'block', visibility: 'visible', opacity: '1',
-    position: 'static', overflowX: 'visible', overflowY: 'visible',
+    position: 'static', zIndex: 'auto', overflowX: 'visible', overflowY: 'visible',
     transform: 'none', perspective: 'none', filter: 'none', backdropFilter: 'none',
     rotate: 'none', scale: 'none', translate: 'none', contain: 'none', willChange: 'auto',
     contentVisibility: 'visible', mixBlendMode: 'normal', fontFamily: 'sans-serif',
+    clipPath: 'none', maskImage: 'none', webkitMaskImage: 'none',
+    backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none', pointerEvents: 'auto', isolation: 'auto',
+    borderTopLeftRadius: '0px', borderTopRightRadius: '0px', borderBottomRightRadius: '0px', borderBottomLeftRadius: '0px',
     paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
     borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
   };
@@ -95,6 +98,7 @@ function makeObserverHarness(videosSpec, innerWidth = 1338, innerHeight = 575) {
       controls: false,
       getAttribute: (name) => attrs.find(a => a.name === name)?.value ?? null,
       hasAttribute: (name) => attrs.some(a => a.name === name),
+      contains: (other) => { for (let cur = other; cur; cur = cur.parentNode) if (cur === node) return true; return false; },
       getRootNode: () => doc,
       getBoundingClientRect: () => ({ x: rect.x, y: rect.y, left: rect.x, top: rect.y, width: rect.width, height: rect.height, right: rect.x + rect.width, bottom: rect.y + rect.height }),
       matches: () => false,
@@ -119,7 +123,15 @@ function makeObserverHarness(videosSpec, innerWidth = 1338, innerHeight = 575) {
 
   const videoNodes = new Map();
   for (const spec of videosSpec) {
-    videoNodes.set(spec.id, makeNode('video', body, spec.rect, spec));
+    let parent = body;
+    for (const ancStyle of spec.ancestors ?? []) {
+      const wrap = makeNode('div', parent, spec.rect, {});
+      Object.assign(wrap._style, ancStyle);
+      parent = wrap;
+    }
+    const vid = makeNode(spec.tag ?? 'video', parent, spec.rect, spec);
+    if (spec.style) Object.assign(vid._style, spec.style);
+    videoNodes.set(spec.id, vid);
   }
 
   const win = {
@@ -153,7 +165,7 @@ function makeObserverHarness(videosSpec, innerWidth = 1338, innerHeight = 575) {
     obs.dispose();
     throw err;
   }
-  return { obs, snap, doc, videoNodes };
+  return { obs, snap, doc, body, makeNode, videoNodes };
 }
 
 test('Row 2842: observer opaqueBoxes(true) emits bounded near-viewport ready videos, excludes far/unloaded/poster-0, and wakes only on near loadeddata', () => {
@@ -723,4 +735,714 @@ test('PR #4889 P2: video_ready_gen wakes credit build before and inside long-pol
   assert.equal(pktB.tiles?.length, 1);
   assert.equal(pktB.tiles[0].node_id, 'n5');
   assert.equal(pktB.tiles[0].data_base64, 'STILL_n5_GEN_2');
+});
+
+test('drop-shadow-only filter marks video as drop_shadow(_ancestor) with video:true while real filters/opacity/scale keep blocking fallback stills', () => {
+  const { obs, snap } = makeObserverHarness([
+    {
+      id: 'vid-ds-anc',
+      rect: { x: 40, y: 40, width: 711, height: 400 },
+      readyState: 4, videoWidth: 1080, videoHeight: 675,
+      ancestors: [{ filter: 'drop-shadow(rgba(0, 0, 0, 0.1) 0px 16px 32px)' }],
+    },
+    {
+      id: 'vid-ds-self',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      style: { filter: 'drop-shadow(0px 4px 8px rgb(0, 0, 0)) drop-shadow(0px 1px 2px rgba(0, 0, 0, 0.2))' },
+    },
+    {
+      id: 'vid-blur',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ filter: 'blur(4px)' }],
+    },
+    {
+      id: 'vid-mixed-filter',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ filter: 'drop-shadow(0px 4px 8px black) brightness(0.8)' }],
+    },
+    {
+      id: 'vid-url-filter',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ filter: 'url(#shadow)' }],
+    },
+    {
+      id: 'vid-ds-plus-opacity',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ opacity: '0.5' }, { filter: 'drop-shadow(0px 8px 16px rgba(0, 0, 0, 0.2))' }],
+    },
+    {
+      id: 'vid-ds-plus-scale',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ scale: '1.2' }, { filter: 'drop-shadow(0px 8px 16px rgba(0, 0, 0, 0.2))' }],
+    },
+  ]);
+
+  const idOf = domId => snap.nodes.find(n => n.attrs?.id === domId)?.id;
+  try {
+    const boxes = new Map(Array.from(obs.opaqueBoxes()).map(b => [b.id, b]));
+
+    const dsAnc = boxes.get(idOf('vid-ds-anc'));
+    assert.equal(dsAnc?.distorted, 'drop_shadow_ancestor');
+    assert.equal(dsAnc?.video, true, 'pure drop-shadow ancestor video keeps video:true for fallback still');
+    assert.equal(obs.regionShape(idOf('vid-ds-anc')).distorted, 'drop_shadow_ancestor', 'regionShape stays truthy/composited');
+
+    const dsSelf = boxes.get(idOf('vid-ds-self'));
+    assert.equal(dsSelf?.distorted, 'drop_shadow');
+    assert.equal(dsSelf?.video, true);
+
+    const blur = boxes.get(idOf('vid-blur'));
+    assert.equal(blur?.distorted, 'filter_ancestor');
+    assert.equal(blur?.video, undefined);
+
+    const mixed = boxes.get(idOf('vid-mixed-filter'));
+    assert.equal(mixed?.distorted, 'filter_ancestor');
+    assert.equal(mixed?.video, undefined);
+
+    const urlFx = boxes.get(idOf('vid-url-filter'));
+    assert.equal(urlFx?.distorted, 'filter_ancestor');
+    assert.equal(urlFx?.video, undefined);
+
+    const dsOpacity = boxes.get(idOf('vid-ds-plus-opacity'));
+    assert.equal(dsOpacity?.distorted, 'opacity_ancestor', 'outer opacity must override inner drop-shadow');
+    assert.equal(dsOpacity?.video, undefined);
+
+    const dsScale = boxes.get(idOf('vid-ds-plus-scale'));
+    assert.equal(dsScale?.distorted, 'scale_ancestor', 'outer scale must override inner drop-shadow');
+    assert.equal(dsScale?.video, undefined);
+  } finally {
+    obs.dispose();
+  }
+});
+
+test('drop-shadow paired with clip-path or border-radius stays distorted as filter(_ancestor) and disables video fallback stills', () => {
+  const { obs, snap } = makeObserverHarness([
+    {
+      id: 'vid-ds-rounded-self',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ filter: 'drop-shadow(0px 8px 16px rgba(0, 0, 0, 0.2))' }],
+      style: { borderTopLeftRadius: '16px', borderTopRightRadius: '16px', borderBottomRightRadius: '16px', borderBottomLeftRadius: '16px' },
+    },
+    {
+      id: 'vid-ds-rounded-parent',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ filter: 'drop-shadow(0px 8px 16px rgba(0, 0, 0, 0.2))', overflowX: 'hidden', overflowY: 'hidden', borderTopLeftRadius: '12px' }],
+    },
+    {
+      id: 'vid-ds-clip-parent',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ filter: 'drop-shadow(0px 8px 16px rgba(0, 0, 0, 0.2))', clipPath: 'inset(0px round 16px)' }],
+    },
+    {
+      id: 'vid-ds-clip-self',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      style: { filter: 'drop-shadow(0px 8px 16px rgba(0, 0, 0, 0.2))', clipPath: 'circle(50%)' },
+    },
+    {
+      id: 'vid-plain-rounded',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      style: { borderTopLeftRadius: '16px' },
+    },
+  ]);
+
+  const idOf = domId => snap.nodes.find(n => n.attrs?.id === domId)?.id;
+  try {
+    const boxes = new Map(Array.from(obs.opaqueBoxes()).map(b => [b.id, b]));
+
+    assert.equal(boxes.get(idOf('vid-ds-rounded-self'))?.distorted, 'filter_ancestor');
+    assert.equal(boxes.get(idOf('vid-ds-rounded-self'))?.video, undefined);
+
+    assert.equal(boxes.get(idOf('vid-ds-rounded-parent'))?.distorted, 'filter_ancestor');
+    assert.equal(boxes.get(idOf('vid-ds-rounded-parent'))?.video, undefined);
+
+    assert.equal(boxes.get(idOf('vid-ds-clip-parent'))?.distorted, 'filter_ancestor');
+    assert.equal(boxes.get(idOf('vid-ds-clip-parent'))?.video, undefined);
+
+    assert.equal(boxes.get(idOf('vid-ds-clip-self'))?.distorted, 'filter');
+    assert.equal(boxes.get(idOf('vid-ds-clip-self'))?.video, undefined);
+
+    assert.equal(boxes.get(idOf('vid-plain-rounded'))?.distorted, undefined);
+    assert.equal(boxes.get(idOf('vid-plain-rounded'))?.video, true);
+  } finally {
+    obs.dispose();
+  }
+});
+
+test('a transparent shadow player keeps the still and only its painted controls mask the video', () => {
+  const rect = { x: 100, y: 120, width: 640, height: 360 };
+  const { obs, snap, doc, body, makeNode, videoNodes } = makeObserverHarness([
+    { id: 'film', rect, readyState: 4, videoWidth: 640, videoHeight: 360 },
+  ], 1280, 720);
+  const video = videoNodes.get('film');
+  const id = snap.nodes.find(n => n.attrs?.id === 'film').id;
+  const host = makeNode('media-controller', body, rect);
+  const panel = makeNode('div', null, { ...rect });
+  host.shadowRoot = { mode: 'open', querySelectorAll: () => [panel] };
+  panel.getRootNode = () => host.shadowRoot;
+  host.shadowRoot.host = host;
+  doc.elementsFromPoint = () => [host, video, body, doc.documentElement];
+  try {
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'transparent click surface');
+    panel._style.backgroundColor = 'rgb(20, 20, 20)';
+    assert.equal(obs.videoLayers(id), null, 'opaque panel');
+    host._style.opacity = '0';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'invisible player controls');
+    host._style.opacity = '1';
+    panel.getBoundingClientRect = () => ({ x: 100, left: 100, y: 440, top: 440, width: 640, height: 40, right: 740, bottom: 480 });
+    const mask = obs.videoLayers(id)?.mask;
+    assert.equal(mask?.length, 1);
+    assert.deepEqual(Array.from(mask[0]), [0, 316, 640, 44]);
+    // Transparent background with painted text (e.g. white time label "0:12") must still be masked out.
+    panel._style.backgroundColor = 'rgba(0, 0, 0, 0)';
+    panel._style.color = 'rgb(255, 255, 255)';
+    panel.childNodes = [{ nodeType: 3, nodeValue: '0:12' }];
+    const textMask = obs.videoLayers(id)?.mask;
+    assert.equal(textMask?.length, 1, 'transparent shadow control with painted text must mask its bounds');
+    assert.deepEqual(Array.from(textMask[0]), [0, 316, 640, 44]);
+    panel._style.color = 'rgba(255, 255, 255, 0)';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'transparent text color does not mask');
+
+    // Large player shadow tree (~150 elements including <style>, <slot>, <svg>/<path> icons and a painted bottom bar):
+    // must NOT return null (which would block the video still); must mask only the painted control bar at the bottom.
+    const bar = makeNode('div', null, { x: 100, y: 440, width: 640, height: 40 });
+    bar._style.backgroundColor = 'rgb(20, 20, 20)';
+    bar.getRootNode = () => host.shadowRoot;
+    const largeNodes = [makeNode('style', null, { x: 0, y: 0, width: 0, height: 0 }), makeNode('slot', null, { ...rect })];
+    for (let i = 0; i < 148; i++) {
+      const btn = makeNode(i % 2 === 0 ? 'button' : 'span', null, { x: 104 + (i % 16) * 36, y: 446, width: 28, height: 28 });
+      btn.getRootNode = () => host.shadowRoot;
+      largeNodes.push(btn);
+    }
+    largeNodes.push(bar);
+    host.shadowRoot = { mode: 'open', host, querySelectorAll: () => largeNodes };
+    const largeMask = obs.videoLayers(id)?.mask;
+    assert.ok(Array.isArray(largeMask) && largeMask.length >= 1, '150-element shadow control bar must mask only the bar, never return null');
+    assert.deepEqual(Array.from(largeMask[0]), [0, 316, 640, 44]);
+
+    // Huge (>600 elements) transparent shadow tree with NO painted cover over the film must still allow the still (not null).
+    const hugeTransparent = [];
+    for (let i = 0; i < 600; i++) {
+      const n = makeNode('span', null, { x: 100, y: 120, width: 10, height: 10 });
+      n.getRootNode = () => host.shadowRoot;
+      hugeTransparent.push(n);
+    }
+    host.shadowRoot = { mode: 'open', host, querySelectorAll: () => hugeTransparent, elementsFromPoint: () => [] };
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'huge transparent shadow tree must not block video still');
+
+    // Huge (>600 elements) shadow tree containing a full-film opaque cover MUST still block baking the cover in (null).
+    const opaqueCoverEl = makeNode('div', null, { ...rect });
+    opaqueCoverEl._style.backgroundColor = 'rgb(255, 255, 255)';
+    opaqueCoverEl.getRootNode = () => host.shadowRoot;
+    host.shadowRoot = {
+      mode: 'open', host,
+      querySelectorAll: () => [...hugeTransparent, opaqueCoverEl],
+      elementsFromPoint: () => [opaqueCoverEl, video, body, doc.documentElement],
+    };
+    assert.equal(obs.videoLayers(id), null, 'opaque cover inside huge shadow tree must still block fallback still');
+
+    // Light-DOM poster/backdrop painted BEHIND the film also appears in shadowRoot.elementsFromPoint() after video:
+    // it must be ignored so a transparent shadow control layer over a film with a full-size poster behind it keeps a clean still.
+    const behindPoster = makeNode('img', body, { ...rect });
+    host.shadowRoot = {
+      mode: 'open', host,
+      querySelectorAll: () => [makeNode('div', null, { ...rect })],
+      elementsFromPoint: () => [host, video, behindPoster, body, doc.documentElement],
+    };
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'poster/background behind video in shadow elementsFromPoint must not count as a cover');
+
+    // When video is absent from shadowRoot.elementsFromPoint() (idx < 0), light-DOM elements behind the film
+    // are still ignored while a shadow-local opaque cover is still caught.
+    host.shadowRoot = {
+      mode: 'open', host,
+      querySelectorAll: () => [makeNode('div', null, { ...rect })],
+      elementsFromPoint: () => [host, behindPoster, body, doc.documentElement],
+    };
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'missing video in shadow elementsFromPoint still ignores behind-film poster');
+    const localCover = makeNode('div', null, { ...rect });
+    localCover._style.backgroundColor = 'rgb(255, 255, 255)';
+    host.shadowRoot = {
+      mode: 'open', host,
+      querySelectorAll: () => [...hugeTransparent, localCover],
+      elementsFromPoint: () => [localCover, body, doc.documentElement],
+    };
+    localCover.getRootNode = () => host.shadowRoot;
+    assert.equal(obs.videoLayers(id), null, 'missing video in shadow elementsFromPoint still catches shadow-local opaque cover');
+  } finally {
+    obs.dispose();
+  }
+});
+
+test('partial fixed cookie notice or sticky header over a video (with or without drop-shadow) blocks viewport-crop stills until scrolled clear', () => {
+  const shadowRect = { x: 200, y: 220, width: 640, height: 350 };
+  const plainRect = { x: 200, y: 220, width: 640, height: 350 };
+  const { obs, snap, doc, body, makeNode, videoNodes } = makeObserverHarness([
+    {
+      id: 'vid-shadow',
+      rect: shadowRect,
+      readyState: 4, videoWidth: 1080, videoHeight: 675,
+      ancestors: [{ filter: 'drop-shadow(rgba(0, 0, 0, 0.1) 0px 16px 32px)' }],
+    },
+    {
+      id: 'vid-plain',
+      rect: plainRect,
+      readyState: 4, videoWidth: 1080, videoHeight: 675,
+    },
+  ], 1280, 720);
+
+  const shadowVid = videoNodes.get('vid-shadow');
+  const plainVid = videoNodes.get('vid-plain');
+  shadowVid.getBoundingClientRect = () => ({ x: shadowRect.x, y: shadowRect.y, left: shadowRect.x, top: shadowRect.y, width: shadowRect.width, height: shadowRect.height, right: shadowRect.x + shadowRect.width, bottom: shadowRect.y + shadowRect.height });
+  plainVid.getBoundingClientRect = () => ({ x: plainRect.x, y: plainRect.y, left: plainRect.x, top: plainRect.y, width: plainRect.width, height: plainRect.height, right: plainRect.x + plainRect.width, bottom: plainRect.y + plainRect.height });
+
+  // Fixed cookie banner sitting across the bottom-center/bottom-left of the viewport (partially overlapping y=500..570 of video)
+  const cookieNotice = makeNode('div', body, { x: 0, y: 500, width: 520, height: 220 }, {});
+  Object.assign(cookieNotice._style, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
+  // Narrow bottom-center fixed notice (tests midpoint sampling, misses corners)
+  const centerNotice = makeNode('div', body, { x: 420, y: 520, width: 200, height: 180 }, {});
+  Object.assign(centerNotice._style, { position: 'fixed', backgroundColor: 'rgba(255, 255, 255, 0.85)' });
+  // Shadow DOM cookie banner host: position:static, transparent background on host (real opaque white card lives inside shadowRoot)
+  const openShadowBanner = makeNode('div', body, { x: 0, y: 480, width: 520, height: 240 }, {});
+  const card = makeNode('div', null, { x: 0, y: 480, width: 520, height: 240 });
+  card._style.backgroundColor = 'rgb(255, 255, 255)';
+  openShadowBanner.shadowRoot = { mode: 'open', host: openShadowBanner, querySelectorAll: () => [card] };
+  // Closed Shadow DOM cookie banner host (shadowRoot === null, registered via markClosedHost)
+  const closedShadowBanner = makeNode('div', body, { x: 0, y: 480, width: 520, height: 240 }, {});
+  obs.markClosedHost.call(closedShadowBanner, false, { querySelectorAll: () => [] });
+
+  let activeBanner = cookieNotice;
+  const hitIn = (el, x, y) => { const r = el.getBoundingClientRect(); return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; };
+  let activeVid = shadowVid;
+  doc.elementsFromPoint = (x, y) => {
+    const stack = [activeVid, body, doc.documentElement];
+    if (activeBanner && hitIn(activeBanner, x, y)) stack.unshift(activeBanner);
+    return stack;
+  };
+
+  const idOf = domId => snap.nodes.find(n => n.attrs?.id === domId)?.id;
+  try {
+    // 1. Fixed opaque cookie notice partially covering bottom-left of drop-shadow video -> returns mask rect (NOT null!)
+    activeVid = shadowVid;
+    activeBanner = cookieNotice;
+    const mShadow = JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-shadow'))));
+    assert.ok(mShadow && Array.isArray(mShadow.mask) && mShadow.mask.length >= 1, 'partial fixed cookie notice over drop-shadow video must return overlay mask rects');
+    assert.equal(mShadow.mask[0][0], 0);
+    assert.ok(mShadow.mask[0][1] <= 280 && mShadow.mask[0][2] >= 320 && mShadow.mask[0][3] >= 70, 'mask rect covers overlapped cookie region');
+
+    // 2. Same partial fixed cookie notice over plain non-shadow video -> returns mask rect
+    activeVid = plainVid;
+    const mPlain = JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-plain'))));
+    assert.ok(mPlain && Array.isArray(mPlain.mask) && mPlain.mask.length >= 1, 'partial fixed cookie notice over plain video must return overlay mask rects');
+
+    // 3. Narrow bottom-center frosted fixed notice (misses corners, hits bottom-center midpoint) -> returns mask rect
+    activeVid = shadowVid;
+    activeBanner = centerNotice;
+    const mCenter = JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-shadow'))));
+    assert.ok(mCenter && Array.isArray(mCenter.mask) && mCenter.mask.length >= 1, 'narrow bottom-center fixed frosted notice must return overlay mask rects');
+
+    // 4. Open Shadow DOM cookie banner host (position:static, transparent host) over plain or drop-shadow video -> returns mask rect
+    activeVid = plainVid;
+    activeBanner = openShadowBanner;
+    const mOpen = JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-plain'))));
+    assert.ok(mOpen && Array.isArray(mOpen.mask) && mOpen.mask.length >= 1, 'open shadow-host cookie banner over video must return overlay mask rects');
+
+    // 5. Closed Shadow DOM cookie banner host (shadowRoot===null, transparent host) over plain or drop-shadow video -> returns mask rect
+    activeBanner = closedShadowBanner;
+    const mClosed = JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-plain'))));
+    assert.ok(mClosed && Array.isArray(mClosed.mask) && mClosed.mask.length >= 1, 'closed shadow-host cookie banner over video must return overlay mask rects');
+
+    // 6. Full-video modal covering >=95% of video -> null (cannot extract free pixels)
+    const fullModal = makeNode('div', body, { x: 180, y: 200, width: 700, height: 400 }, {});
+    Object.assign(fullModal._style, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
+    activeBanner = fullModal;
+    assert.equal(obs.videoLayers(idOf('vid-plain')), null, 'full-video opaque cover must return null');
+
+    // 7. After page scrolls so video moves clear above the fixed notice (y=80..430, notice at y=500..720) -> unobstructed ([])
+    shadowRect.y = 80;
+    plainRect.y = 80;
+    activeBanner = cookieNotice;
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-shadow')))), [], 'unobstructed drop-shadow video after scroll allows fallback still');
+    activeVid = plainVid;
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-plain')))), [], 'unobstructed plain video after scroll allows fallback still');
+  } finally {
+    obs.dispose();
+  }
+});
+
+test('Mirror2.tiles() falls back to viewport screenshot crop for cross-origin drop-shadow video but never for filter_ancestor/opacity_ancestor', async () => {
+  const pngBytes = (w, h, r, g, b) => {
+    const pixels = Buffer.alloc(w * h * 4);
+    for (let i = 0; i < pixels.length; i += 4) {
+      pixels[i] = r; pixels[i + 1] = g; pixels[i + 2] = b; pixels[i + 3] = 255;
+    }
+    return encodePng(w, h, pixels);
+  };
+
+  let screenshotCalls = 0;
+  let evaluatedBoxes = [];
+  let ownPixelsById = new Map();
+  const host = {
+    h264: true,
+    chromium: { display: ':99' },
+    browser: {},
+    displays: new Map(),
+    scales: new Map([['t1', 1]]),
+    pageSize: () => ({ width: 1280, height: 800 }),
+    screenshot: async (_tab, clip) => {
+      screenshotCalls += 1;
+      return { data_base64: pngBytes(clip.width, clip.height, 24, 96, 180) };
+    },
+  };
+  const mirror = new Mirror2({ host, streams: new Map() });
+  mirror.regions = new Mirror2Regions(mirror);
+  mirror.evaluate = async (_world, expr) => {
+    if (expr.includes('.opaqueBoxes(')) return evaluatedBoxes;
+    const ep = /\.elementPixels\("([^"]+)"/.exec(expr);
+    if (ep) return ownPixelsById.get(ep[1]) ?? null;
+    if (expr.includes('.coveredBy(')) return {};
+    if (expr.includes('.videoLayers(')) return [];
+    return null;
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+
+  const world = { ref: '__obs', connection: null, sessionId: null };
+  const tab = { tab_id: 't1', document_id: 'd1' };
+  const stream = {
+    id: 'm-ds', tilesAt: 0, movedAt: 0, tileKeys: '', tilesPending: false,
+    scrollTilesPending: false, frames: new Map(), frameSlots: new Map(),
+    tileHashes: new Map(), opaqueStills: new Set(), realStills: new Set(),
+    videoStills: new Set(), unreadableStills: new Map(), inkStills: new Set(),
+    dormantInkStills: new Set(),
+    regionRecords: new Map([
+      ['n1', { parent: null, kind: 'document', foreign: false, children: new Set(['n2', 'n3', 'n4', 'n5']) }],
+      ['n2', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() }],
+      ['n3', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() }],
+      ['n4', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() }],
+      ['n5', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() }],
+    ]),
+  };
+
+  // Cross-origin video inside drop-shadow ancestor (n2) MUST receive screenshot fallback;
+  // real filter_ancestor (n3) and opacity_ancestor (n4) MUST NOT receive screenshot fallback.
+  evaluatedBoxes = [
+    { id: 'n2', box: [40, 60, 200, 120], view: [1280, 800], distorted: 'drop_shadow_ancestor', tag: 'video', video: true },
+    { id: 'n3', box: [300, 60, 200, 120], view: [1280, 800], distorted: 'filter_ancestor', tag: 'video' },
+    { id: 'n4', box: [560, 60, 200, 120], view: [1280, 800], distorted: 'opacity_ancestor', tag: 'video' },
+  ];
+  const out1 = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(screenshotCalls, 1, 'cross-origin drop-shadow video must trigger screenshot fallback');
+  assert.deepEqual(out1.map(t => t.node_id), ['n2'], 'only drop-shadow video may receive screenshot fallback');
+  assert.equal(stream.realStills.has('n2'), true);
+  assert.equal(stream.videoStills.has('n2'), true);
+
+  // Same-origin video inside drop-shadow ancestor (n5) MUST use elementPixels directly without screenshot().
+  evaluatedBoxes = [
+    { id: 'n5', box: [40, 240, 200, 120], view: [1280, 800], distorted: 'drop_shadow_ancestor', tag: 'video', video: true },
+  ];
+  ownPixelsById.set('n5', { x: 0, y: 0, width: 200, height: 120, data_base64: 'DIRECT_OWN_FRAME', opaque: true });
+  const out2 = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(screenshotCalls, 1, 'readable drop-shadow video must not call screenshot()');
+  assert.deepEqual(out2.map(t => [t.node_id, t.data_base64]), [['n5', 'DIRECT_OWN_FRAME']]);
+  assert.equal(stream.videoStills.has('n5'), true);
+
+  // If the page scrolls while screenshot() is in flight (stream.movedAt or window.scrollY changes),
+  // Mirror2.tiles() MUST discard the raced crop instead of pasting a wrong-height slice.
+  stream.realStills.delete('n2');
+  stream.tileHashes.delete('n2');
+  evaluatedBoxes = [
+    { id: 'n2', box: [40, 60, 200, 120], view: [1280, 800], distorted: 'drop_shadow_ancestor', tag: 'video', video: true },
+  ];
+  let simScrollY = 1200;
+  mirror.evaluate = async (_world, expr) => {
+    if (expr.includes('.opaqueBoxes(')) return evaluatedBoxes;
+    if (expr.includes('.elementPixels(')) return null;
+    if (expr.includes('.coveredBy(')) return {};
+    if (expr.includes('.videoLayers(')) return [];
+    if (expr.includes('window.scrollX')) return [0, simScrollY];
+    return null;
+  };
+  host.screenshot = async (_tab, clip) => {
+    screenshotCalls += 1;
+    simScrollY = 1440; // page scrolled 240px mid-capture!
+    return { data_base64: pngBytes(clip.width, clip.height, 24, 96, 180) };
+  };
+  const outRaced = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outRaced.length, 0, 'screenshot raced across a scroll must be discarded');
+  assert.equal(stream.tilesPending, true, 'raced scroll must keep tilesPending=true for clean retry');
+  assert.equal(stream.realStills.has('n2'), false, 'raced scroll must not mark video as having a real still');
+
+  // Partial overlay mask erases covered pixels to transparent RGBA(0,0,0,0) while keeping free video pixels,
+  // rejects a masked still whose remaining unmasked pixels are a flat empty panel (e.g. blank white margin),
+  // upgrades a real masked still to a full clean still once scrolled clear, and never downgrades an already-clean still.
+  const patternedPngBytes = (w, h) => {
+    const pixels = Buffer.alloc(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const off = (y * w + x) * 4;
+        const isCard = x >= w * 0.25 && x < w * 0.75 && y >= 10 && y < h * 0.45;
+        pixels[off] = isCard ? 36 : 250;
+        pixels[off + 1] = isCard ? 110 : 250;
+        pixels[off + 2] = isCard ? 190 : 250;
+        pixels[off + 3] = 255;
+      }
+    }
+    return encodePng(w, h, pixels);
+  };
+  let layerReply = { layers: [], exclude: [], mask: [[0, 40, 200, 80]] };
+  mirror.evaluate = async (_world, expr) => {
+    if (expr.includes('.opaqueBoxes(')) return evaluatedBoxes;
+    if (expr.includes('.elementPixels(')) return null;
+    if (expr.includes('.coveredBy(')) return {};
+    if (expr.includes('.videoLayers(')) return layerReply;
+    if (expr.includes('window.scrollX')) return [0, 1200];
+    return null;
+  };
+  // Planted flat-white masked video (overlay covers bottom 67%, top 33% is pure white margin): MUST be rejected
+  // so it never paints a blank panel or marks realStills/maskedVideoStills (which would delay unmasked capture on scroll clear).
+  host.screenshot = async (_tab, clip) => {
+    screenshotCalls += 1;
+    return { data_base64: pngBytes(clip.width, clip.height, 255, 255, 255) };
+  };
+  const outFlatMasked = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outFlatMasked.length, 0, 'flat empty masked video strip must be rejected instead of emitted as a real still');
+  assert.equal(stream.realStills.has('n2'), false, 'rejected flat masked strip must not set realStills');
+  assert.equal(stream.maskedVideoStills.has('n2'), false, 'rejected flat masked strip must not set maskedVideoStills');
+  assert.equal(stream.tilesPending, true, 'rejected flat masked strip stays pending for clean capture once clear');
+
+  // Real picture in unmasked region (top 50% contains distinct card pixels): emitted with covered bottom erased to alpha=0.
+  layerReply = { layers: [], exclude: [], mask: [[0, 60, 200, 60]] };
+  host.screenshot = async (_tab, clip) => {
+    screenshotCalls += 1;
+    return { data_base64: patternedPngBytes(clip.width, clip.height) };
+  };
+  const outMasked = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outMasked.length, 1, 'partial overlay mask emits a still of the free video region');
+  assert.equal(stream.maskedVideoStills.has('n2'), true, 'masked video still is tracked for clean upgrade');
+  assert.equal(stream.tilesPending, false, 'valid masked still must not spin tilesPending while video sits behind a notice');
+  const decMasked = decodePng(outMasked[0].data_base64, 1);
+  // Top free pixel (10, 10) keeps original video pixel alpha=255; bottom covered pixel (10, 90) is transparent alpha=0!
+  assert.equal(decMasked.pixels[(10 * decMasked.width + 10) * 4 + 3], 255, 'free video pixel remains opaque');
+  assert.equal(decMasked.pixels[(90 * decMasked.width + 10) * 4 + 3], 0, 'covered overlay pixel is erased to transparent alpha=0');
+
+  // Once scrolled clear (mask=[]), upgrades cleanly and clears maskedVideoStills.
+  layerReply = [];
+  const outClean = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outClean.length, 1, 'unobstructed video upgrades masked still to full clean still');
+  assert.equal(stream.maskedVideoStills.has('n2'), false, 'full clean still clears maskedVideoStills');
+  const decClean = decodePng(outClean[0].data_base64, 1);
+  assert.equal(decClean.pixels[(90 * decClean.width + 10) * 4 + 3], 255, 'upgraded clean still restores bottom pixels');
+
+  // If an overlay later slides over n2, Mirror2.tiles() keeps the existing clean full still (0 screenshots!).
+  const shotsBefore = screenshotCalls;
+  layerReply = { layers: [], exclude: [], mask: [[0, 60, 200, 60]] };
+  const outKept = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outKept.length, 0, 'already-clean video keeps its unmasked still when overlay later covers part of it');
+  assert.equal(screenshotCalls, shotsBefore, 'keeping existing clean still avoids taking a degraded screenshot');
+});
+
+test('Mirror2.tiles() yields viewport-crop screenshots to queued region operations and starting live video displays', async () => {
+  const pngBytes = (w, h, r, g, b) => {
+    const pixels = Buffer.alloc(w * h * 4);
+    for (let i = 0; i < pixels.length; i += 4) {
+      pixels[i] = r; pixels[i + 1] = g; pixels[i + 2] = b; pixels[i + 3] = 255;
+    }
+    return encodePng(w, h, pixels);
+  };
+
+  let screenshotCalls = 0;
+  const host = {
+    h264: true,
+    chromium: { display: ':99' },
+    browser: {},
+    displays: new Map(),
+    scales: new Map([['t1', 1]]),
+    pageSize: () => ({ width: 1280, height: 800 }),
+    screenshot: async (_tab, clip) => {
+      screenshotCalls += 1;
+      return { data_base64: pngBytes(clip.width, clip.height, 40, 120, 200) };
+    },
+  };
+  const mirror = new Mirror2({ host, streams: new Map() });
+  const active = new Set();
+  const presented = new Set();
+  mirror.regions = {
+    hasActiveDisplay: (_stream, id) => active.has(id),
+    hasPresentedDisplay: (_stream, id) => presented.has(id),
+  };
+  const boxes = [
+    { id: 'n2', box: [40, 60, 200, 120], view: [1280, 800], distorted: 'drop_shadow_ancestor', tag: 'video', video: true },
+  ];
+  mirror.evaluate = async (_world, expr) => {
+    if (expr.includes('.opaqueBoxes(')) return boxes;
+    if (expr.includes('.elementPixels(')) return null;
+    if (expr.includes('.coveredBy(')) return {};
+    if (expr.includes('.videoLayers(')) return [];
+    if (expr.includes('window.scrollX')) return [0, 800];
+    return null;
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+
+  const world = { ref: '__obs', connection: null, sessionId: null };
+  const tab = { tab_id: 't1', document_id: 'd1' };
+  const stream = {
+    id: 'm-yield', tilesAt: 0, movedAt: 0, tileKeys: '', tilesPending: false,
+    scrollTilesPending: false, regionWaiting: 1, frames: new Map(), frameSlots: new Map(),
+    tileHashes: new Map(), opaqueStills: new Set(), realStills: new Set(),
+    videoStills: new Set(), unreadableStills: new Map(), inkStills: new Set(),
+    dormantInkStills: new Set(),
+    regionRecords: new Map([
+      ['n1', { parent: null, kind: 'document', foreign: false, children: new Set(['n2']) }],
+      ['n2', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() }],
+    ]),
+  };
+
+  // 1. Queued region operation (regionWaiting > 0) must preempt slow screenshot capture immediately.
+  const outWaiting = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outWaiting.length, 0, 'queued region operation must defer screenshot crop');
+  assert.equal(screenshotCalls, 0, 'must not call screenshot() while regionWaiting > 0');
+  assert.equal(stream.tilesPending, true, 'deferred screenshot remains pending for next credit');
+  assert.equal(stream.tilesAt, 0, 'regionWaiting yield resets tilesAt for immediate retry once region finishes');
+
+  // 2. Starting live display (active && !presented) defers screenshot without hot-looping (tilesAt kept > 0).
+  stream.regionWaiting = 0;
+  active.add('n2');
+  const outStarting = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outStarting.length, 0, 'starting live video display must not be blocked by screenshot crop');
+  assert.equal(screenshotCalls, 0, 'must not call screenshot() while live video display is starting');
+  assert.equal(stream.tilesPending, true, 'unbacked starting video schedules quiet backup still');
+  assert.ok(stream.tilesAt > 0, 'starting-display defer keeps tilesAt > 0 to avoid hot-looping');
+  assert.equal(stream.deferredVideoShots?.has('n2'), true, 'tracks deferred cross-origin video for one quiet backup still');
+
+  // 3. Once the live display has presented its first moving frame, one quiet backup still is captured and clears deferredVideoShots.
+  presented.add('n2');
+  stream.tilesAt = 0;
+  const outBackup = await mirror.tiles(world, tab, stream, false, true, false, false);
+  assert.equal(outBackup.length, 1, 'presented cross-origin video captures one quiet backup still after startup');
+  assert.equal(screenshotCalls, 1);
+  assert.equal(stream.realStills.has('n2'), true);
+  assert.equal(stream.deferredVideoShots?.has('n2'), false, 'backup still clears deferredVideoShots');
+  assert.equal(stream.tilesPending, false, 'backup still stops further refresh work');
+
+  // 4. Subsequent refresh while already presented + backed takes zero screenshots.
+  stream.tilesAt = 0;
+  const outSteady = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outSteady.length, 0);
+  assert.equal(screenshotCalls, 1, 'already-backed presented video takes no more screenshots');
+
+  // 5. Scrolling to a new stop where n2 already has a real still and a new live display is starting skips screenshot without pending retry.
+  presented.clear();
+  stream.tilesAt = 0;
+  const outReopen = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outReopen.length, 0, 'already-backed video skips screenshot while new live display starts');
+  assert.equal(screenshotCalls, 1, 'must not compete with new live display startup when still is already painted');
+  assert.equal(stream.tilesPending, false, 'already-backed video does not schedule extra retry while display starts');
+
+  // 6. Right after scroll settles (< 1000ms grace window), an ALREADY-BACKED tile defers its screenshot refresh
+  //    so smooth-scroll deceleration + region resolve() arrives first without queuing behind Page.captureScreenshot(),
+  //    while an UNBACKED tile (no still yet) captures immediately so the first picture is never delayed.
+  active.clear();
+  presented.clear();
+  stream.realStills.add('n2');
+  stream.tileHashes.clear();
+  stream.deferredVideoShots.clear();
+  stream.movedAt = Date.now() - 600;
+  stream.tilesAt = 0;
+  const outGrace = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outGrace.length, 0, 'post-scroll grace window must defer screenshot refresh for already-backed tile');
+  assert.equal(screenshotCalls, 1, 'must not call screenshot() during post-scroll grace window for already-backed tile');
+  assert.equal(stream.tilesPending, true, 'grace-deferred screenshot stays pending');
+  assert.equal(mirror.tilesDue(stream), false, 'tilesDue must stay false until grace window expires (no spin)');
+
+  // A tile already backed by a real masked still (maskedVideoStills) ALSO defers its clean-still upgrade during
+  // the 1000ms post-scroll grace window so live video resolve() is not delayed after scroll.
+  stream.realStills.delete('n2');
+  stream.maskedVideoStills.add('n2');
+  stream.movedAt = Date.now() - 600;
+  stream.tilesAt = 0;
+  const outMaskedGrace = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outMaskedGrace.length, 0, 'post-scroll grace window must also defer screenshot upgrade for masked-still-backed tile');
+  assert.equal(screenshotCalls, 1, 'must not call screenshot() during post-scroll grace window for masked-still-backed tile');
+  assert.equal(stream.tilesPending, true, 'masked-still upgrade stays pending until grace expires');
+  assert.equal(mirror.tilesDue(stream), false, 'tilesDue must stay false until grace window expires for masked still');
+
+  // An unbacked video (!realStills.has && !maskedVideoStills.has) gets a short 300ms post-scroll head-start
+  // on headed H.264 hosts so the viewer's SCROLL_SETTLE_MS (120ms) + display_subscribe arrives before
+  // Page.captureScreenshot() can hold stream.chain/compositor, then captures immediately once the window passes.
+  stream.maskedVideoStills.delete('n2');
+  stream.movedAt = Date.now() - 160;
+  stream.tilesAt = 0;
+  const outUnbackedGrace = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outUnbackedGrace.length, 0, 'unbacked video defers screenshot during short 300ms post-scroll video head-start');
+  assert.equal(screenshotCalls, 1, 'must not call screenshot() during 300ms unbacked video head-start');
+  assert.equal(stream.tilesPending, true, 'head-start-deferred unbacked video stays pending');
+  assert.equal(mirror.tilesDue(stream), false, 'tilesDue stays false until 300ms head-start expires');
+
+  // Once the 300ms head-start passes (no live lease starting), the unbacked video captures its fallback still immediately.
+  stream.movedAt = Date.now() - 320;
+  stream.tilesAt = 0;
+  const outUnbacked = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outUnbacked.length, 1, 'unbacked video captures first still immediately after 300ms head-start');
+  assert.equal(screenshotCalls, 2);
+
+  // 7. A pre-attach live lease (hasLiveLease && !hasActiveDisplay && !hasPresentedDisplay — i.e., inside
+  //    openRegionSource / NativeWindowRegionCapture.start before attachDisplay) must ALSO count as starting so
+  //    Page.captureScreenshot() never collides with live video startup; if regionWaiting rises during async
+  //    readVideoLayers() right before screenshot(), tiles() must still yield stream.chain.
+  stream.realStills.delete('n2');
+  stream.tileHashes.clear();
+  stream.deferredVideoShots.clear();
+  stream.movedAt = Date.now() - 500;
+  stream.tilesAt = 0;
+  const liveLease = new Set(['n2']);
+  mirror.regions.hasLiveLease = (_s, id) => liveLease.has(id);
+  const outPreAttach = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outPreAttach.length, 0, 'pre-attach live lease must defer screenshot crop');
+  assert.equal(screenshotCalls, 2, 'must not call screenshot() while pre-attach live lease is starting');
+  assert.equal(stream.deferredVideoShots?.has('n2'), true, 'tracks pre-attach deferred video for backup/fallback');
+
+  // When a lease fails before presenting (failedVideoLeaseAt >= movedAt), the head-start is bypassed immediately.
+  liveLease.clear();
+  stream.movedAt = Date.now() - 160;
+  stream.failedVideoLeaseAt = new Map([['n2', Date.now()]]);
+  stream.tilesAt = 0;
+  const outAfterFail = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outAfterFail.length, 1, 'failed live lease bypasses post-scroll head-start for immediate fallback still');
+  assert.equal(screenshotCalls, 3);
+
+  // 8. Bounded regionWaiting yield: continuous regionWaiting > 0 (e.g. other live videos validating at 4 Hz)
+  //    must not starve an unbacked video's still forever; after MAX_REGION_YIELD_MS (500 ms), tiles() proceeds,
+  //    and the second check (after readVideoLayers) never starts a fresh 500 ms wait when regionYieldSince === 0.
+  stream.realStills.delete('n2');
+  stream.tileHashes.clear();
+  stream.movedAt = Date.now() - 500;
+  stream.regionWaiting = 1;
+  stream.regionYieldSince = Date.now() - 600;
+  stream.tilesAt = 0;
+  const outBounded = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outBounded.length, 1, 'unbacked video must not starve indefinitely under continuous regionWaiting > 0');
+  assert.equal(screenshotCalls, 4);
+
+  stream.realStills.delete('n2');
+  stream.tileHashes.clear();
+  stream.regionWaiting = 0;
+  stream.regionYieldSince = 0;
+  stream.tilesAt = 0;
+  const origEvalForLate = mirror.evaluate;
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('.videoLayers(')) stream.regionWaiting = 1;
+    return origEvalForLate(w, expr);
+  };
+  const outLateWait = await mirror.tiles(world, tab, stream, false, true, false, true);
+  mirror.evaluate = origEvalForLate;
+  assert.equal(outLateWait.length, 1, 'second regionWaiting check must not start a new 500 ms yield when no wait was already running');
+  assert.equal(screenshotCalls, 5);
 });

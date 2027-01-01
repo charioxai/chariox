@@ -75,6 +75,12 @@ function nodeAffectsAncestors(stream, nodeId, ancestorIds) {
 }
 export class Mirror2Regions {
   constructor(mirror) { this.mirror = mirror; this.host = mirror.host; this.leases = new Map(); }
+  hasLiveLease(stream, regionId) {
+    for (const lease of this.leases.values()) {
+      if (lease.mirror_subscription_id === stream.id && lease.region_id === regionId && lease.isAlive()) return true;
+    }
+    return false;
+  }
   hasActiveDisplay(stream, regionId) {
     for (const lease of this.leases.values()) {
       if (lease.mirror_subscription_id === stream.id && lease.region_id === regionId && lease.isAlive() && lease.hasDisplay?.()) return true;
@@ -329,10 +335,19 @@ export class Mirror2Regions {
       let retired=false,display=null;
       const retire=async(reason='close')=>{
         if(retired)return; retired=true;
+        const wasPresented = Boolean(display?.hasShownFrame === true || (display?.hasShownFrame === undefined && Number(display?.sequence) > 0));
         this.host.timing?.(`region_lease_retired ${reason}`, performance.timeOrigin + performance.now());
         if(this.leases.get(binding_id) === lease) this.leases.delete(binding_id);
         if(!display?.regionLease || display.regionLease === lease) display?.endLease?.();
         if(display && (!display.regionLease || display.regionLease === lease) && this.host.displays.get(display.subscription_id) === display) await this.host.removeDisplay(display.subscription_id);
+        if (!wasPresented) {
+          (stream.failedVideoLeaseAt ??= new Map()).set(request.region_id, Date.now());
+          if (stream.deferredVideoShots?.has(request.region_id) || !stream.realStills?.has(request.region_id)) {
+            stream.tilesAt = 0;
+            stream.tilesPending = true;
+            this.mirror.wake?.(stream);
+          }
+        }
       };
       const aliveReason=()=>{
         try {
