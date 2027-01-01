@@ -2533,3 +2533,173 @@ test('row 1447: New entry counts once across reload after save, cancel, open wit
     await context.close();
   }
 });
+
+test('row 1447: slow save (succeed and fail) isolates editor openings, shows Saving…, and New entry keeps an open draft or in-flight save in front', async (t) => {
+  const fixedNow = '2026-12-31T19:04:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  const uiDir = new URL('../ui/', import.meta.url);
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  t.after(() => browser.close());
+
+  const context = await browser.newContext({
+    timezoneId: 'Europe/Madrid',
+    locale: 'es-ES',
+    colorScheme: 'light',
+    viewport: { width: 1060, height: 660 },
+  });
+  t.after(() => context.close());
+
+  const errors = [];
+  const heldCreates = [];
+  let holdNextCreate = false;
+  const createdTitles = [];
+
+  const page = await context.newPage();
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(4000);
+  page.on('pageerror', (err) => errors.push(err.message));
+  await page.exposeFunction('invoke', async (name, input) => {
+    if (name === 'calendar_create' && holdNextCreate) {
+      holdNextCreate = false;
+      return await new Promise((resolve, reject) => {
+        heldCreates.push({
+          input,
+          succeed: async () => {
+            const res = await app.tools[name](input);
+            createdTitles.push(input.title);
+            resolve(res);
+          },
+          fail: (msg) => reject(new Error(msg)),
+        });
+      });
+    }
+    const res = await app.tools[name](input);
+    if (name === 'calendar_create') createdTitles.push(input.title);
+    return res;
+  });
+  await page.route('https://calendar.test/**', (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const file = pathname === '/' ? 'index.html' : pathname.slice(1);
+    const contentType = file.endsWith('.css')
+      ? 'text/css; charset=utf-8'
+      : file.endsWith('.mjs')
+        ? 'text/javascript; charset=utf-8'
+        : 'text/html; charset=utf-8';
+    return route.fulfill({ contentType, body: readFileSync(new URL(file, uiDir), 'utf8') });
+  });
+  await page.addInitScript(() => {
+    let listener = null;
+    window.__dispatchNav = (nav) => listener?.(nav);
+    window.chariox = {
+      call: (...args) => window.invoke(...args),
+      onNavigate: (fn) => { listener = fn; },
+    };
+  });
+  await page.goto('https://calendar.test/');
+  await page.locator('#add').waitFor();
+
+  // 1. Half-typed event: pressing New entry at the clock must NOT throw away the typed draft (no question box).
+  await page.evaluate(() => window.__dispatchNav({ route: '/calendar/new', params: { startMs: '2026-12-15T00:00:00', create: '1' } }));
+  await page.locator('#editor[open]').waitFor();
+  await page.fill('#title', 'Half-typed dentist');
+  await page.fill('#notes', 'Bring X-rays');
+  await page.evaluate(() => window.__dispatchNav({ route: '/calendar/new', params: { startMs: '2026-12-16T00:00:00', create: '1' } }));
+  assert.equal(await page.locator('#editor[open]').count(), 1, 'editor stays open in front');
+  assert.equal(await page.inputValue('#title'), 'Half-typed dentist', 'half-typed title must not be thrown away by New entry');
+  assert.equal(await page.inputValue('#notes'), 'Bring X-rays', 'half-typed notes must not be thrown away by New entry');
+
+  // Untouched blank editor DOES switch cleanly when New entry is pressed for another day.
+  await page.click('#cancel');
+  await page.locator('#editor[open]').waitFor({ state: 'detached' });
+  await page.evaluate(() => window.__dispatchNav({ route: '/calendar/new', params: { startMs: '2026-12-15T00:00:00', create: '1' } }));
+  await page.locator('#editor[open]').waitFor();
+  await page.evaluate(() => window.__dispatchNav({ route: '/calendar/new', params: { startMs: '2026-12-16T00:00:00', create: '1' } }));
+  assert.equal(await page.inputValue('#startDate'), '16/12/2026', 'untouched blank editor switches cleanly to the new day');
+
+  // 2. Slow save that succeeds: Add shows Saving… and disables; New entry keeps it in front;
+  //    if dismissed and a newer editor opens, the older save completing never closes or blocks the newer editor.
+  holdNextCreate = true;
+  await page.fill('#title', 'Slow first event');
+  await page.click('#save');
+  await page.waitForFunction(() => document.getElementById('save')?.textContent === 'Saving…');
+  assert.equal(await page.locator('#save').isDisabled(), true, 'Add disables while saving');
+  assert.equal(heldCreates.length, 1);
+
+  // Pressing New entry while saving keeps the in-flight editor in front with its text.
+  await page.evaluate(() => window.__dispatchNav({ route: '/calendar/new', params: { startMs: '2026-12-17T00:00:00', create: '1' } }));
+  assert.equal(await page.inputValue('#title'), 'Slow first event', 'New entry while saving must not wipe in-flight editor');
+  assert.equal(await page.locator('#save').textContent(), 'Saving…');
+
+  // User dismisses Editor #1 and opens Editor #2 while Save #1 is still in flight.
+  await page.click('#cancel');
+  await page.locator('#editor[open]').waitFor({ state: 'detached' });
+  await page.click('#add');
+  await page.locator('#editor[open]').waitFor();
+  assert.equal(await page.locator('#save').isDisabled(), false, 'new editor Add button must be enabled');
+  assert.equal(await page.locator('#save').textContent(), 'Add', 'new editor button says Add');
+  await page.fill('#title', 'Second event while first saves');
+
+  // Older Save #1 finishes now -> must NOT close Editor #2 or lose its typed text!
+  await heldCreates.shift().succeed();
+  await page.waitForTimeout(80);
+  assert.equal(await page.locator('#editor[open]').count(), 1, 'older save completing must not close newer editor');
+  assert.equal(await page.inputValue('#title'), 'Second event while first saves', 'newer editor text stays intact');
+
+  // Saving Editor #2 succeeds cleanly so both events exist.
+  await page.click('#save');
+  await page.locator('#editor[open]').waitFor({ state: 'detached' });
+  assert.deepEqual(createdTitles, ['Slow first event', 'Second event while first saves']);
+
+  // 3a. Slow save that fails while open (including after New entry at clock): error appears in the same editor,
+  //     typed text is NOT lost, and Add re-enables to retry cleanly.
+  await page.click('#add');
+  await page.locator('#editor[open]').waitFor();
+  holdNextCreate = true;
+  await page.fill('#title', 'Slow failing event');
+  await page.fill('#notes', 'Keep these notes');
+  await page.click('#save');
+  await page.waitForFunction(() => document.getElementById('save')?.textContent === 'Saving…');
+  await page.evaluate(() => window.__dispatchNav({ route: '/calendar/new', params: { startMs: '2026-12-18T00:00:00', create: '1' } }));
+  heldCreates.shift().fail('Remote calendar timed out');
+  await page.waitForFunction(() => document.querySelector('#editor [role=alert]')?.textContent?.includes('Remote calendar timed out'));
+  assert.equal(await page.inputValue('#title'), 'Slow failing event', 'failed slow save must keep title');
+  assert.equal(await page.inputValue('#notes'), 'Keep these notes', 'failed slow save must keep notes');
+  assert.equal(await page.locator('#save').isDisabled(), false, 'Add re-enables after failed save');
+  assert.equal(await page.locator('#save').textContent(), 'Add');
+  await page.click('#save');
+  await page.locator('#editor[open]').waitFor({ state: 'detached' });
+  assert.equal(createdTitles.at(-1), 'Slow failing event');
+
+  // 3b. Slow save that fails AFTER user dismissed Editor #1 and opened Editor #2:
+  //     older error must NEVER appear in Editor #2!
+  await page.click('#add');
+  await page.locator('#editor[open]').waitFor();
+  holdNextCreate = true;
+  await page.fill('#title', 'Dismissed failing event');
+  await page.click('#save');
+  await page.waitForFunction(() => document.getElementById('save')?.textContent === 'Saving…');
+  await page.click('#cancel');
+  await page.locator('#editor[open]').waitFor({ state: 'detached' });
+  await page.click('#add');
+  await page.locator('#editor[open]').waitFor();
+  await page.fill('#title', 'Clean newer event');
+  heldCreates.shift().fail('Stale failure from dismissed editor');
+  await page.waitForTimeout(80);
+  assert.equal(await page.locator('#editor [role=alert]').textContent(), '', 'older failure must never write into newer editor');
+  assert.equal(await page.inputValue('#title'), 'Clean newer event');
+  await page.click('#save');
+  await page.locator('#editor[open]').waitFor({ state: 'detached' });
+  assert.equal(createdTitles.at(-1), 'Clean newer event');
+
+  assert.deepEqual(errors, []);
+});

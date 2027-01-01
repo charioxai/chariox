@@ -130,9 +130,25 @@ el('repeat').onchange = options;
 
 export function eventSheet(invoke, refresh) {
   const original = {};
+  const DRAFT_FIELDS = [
+    'title', 'location', 'notes', 'url', 'guests', 'repeat', 'until',
+    'startDate', 'startTime', 'endDate', 'endTime', 'zone', 'calendar',
+    'travel', 'free', 'reminder', 'second',
+  ];
   let editing,
-    saving = false,
+    opening = 0,
+    initialSnapshot = '',
     pendingScope = null;
+  const savingSessions = new Set();
+  function draftSnapshot() {
+    return JSON.stringify([el('allDay').checked, ...DRAFT_FIELDS.map((id) => el(id)?.value ?? '')]);
+  }
+  function resetSaveButtons(locked = Boolean(editing)) {
+    el('save').disabled = false;
+    el('save').textContent = locked ? 'Done' : 'Add';
+    el('remove').disabled = false;
+    dialog.removeAttribute('aria-busy');
+  }
   function clearRepeatScope() {
     pendingScope = null;
     el('repeatScope').hidden = true;
@@ -274,10 +290,23 @@ export function eventSheet(invoke, refresh) {
     }, 150);
   });
   async function submit(action, fields = {}) {
-    if (saving) return;
-    saving = true;
-    const identity = editing ? { id: editing.id, revision: editing.revision } : {};
     const active = document.querySelector('dialog[open]');
+    if (!active) return;
+    const session = opening;
+    if (savingSessions.has(session)) return;
+    savingSessions.add(session);
+    const identity = editing ? { id: editing.id, revision: editing.revision } : {};
+    const isEditor = active === dialog;
+    const saveLabel = isEditor ? el('save').textContent : '';
+    const removeLabel = isEditor ? el('remove').textContent : '';
+    if (isEditor) {
+      el('save').disabled = true;
+      el('remove').disabled = true;
+      if (action === 'delete') el('remove').textContent = 'Deleting…';
+      else el('save').textContent = 'Saving…';
+      dialog.setAttribute('aria-busy', 'true');
+      dialog.querySelector('[role=alert]').textContent = '';
+    }
     try {
       const meeting = fields.guests?.length || editing?.guests.length;
       const methods = {
@@ -287,15 +316,25 @@ export function eventSheet(invoke, refresh) {
         respond: 'respond',
       };
       const result = await invoke(meeting ? methods[action] : action, { ...identity, ...fields });
-      active.close();
+      if (session === opening && active.open) active.close();
       await refresh(result);
     } catch (error) {
-      active.querySelector('[role=alert]').textContent = error.message;
+      if (session === opening && active.open) {
+        active.querySelector('[role=alert]').textContent = error.message;
+      }
     } finally {
-      saving = false;
+      savingSessions.delete(session);
+      if (isEditor && session === opening) {
+        el('save').disabled = false;
+        el('save').textContent = saveLabel;
+        el('remove').disabled = false;
+        el('remove').textContent = removeLabel;
+        dialog.removeAttribute('aria-busy');
+      }
     }
   }
   function editor(start, calendars, event, defaults) {
+    opening += 1;
     editing = event;
     activeCalendars = calendars;
     const locked = Boolean(event);
@@ -338,18 +377,20 @@ export function eventSheet(invoke, refresh) {
     if (![...el('second').options].some((o) => o.value === second))
       el('second').add(new Option(second + ' minutes before', second));
     el('second').value = second;
-    el('save').textContent = locked ? 'Done' : 'Add';
+    resetSaveButtons(locked);
     el('remove').hidden = !locked;
     el('remove').textContent = 'Delete Event';
     datePicker?.close();
     clearRepeatScope();
     dialog.querySelector('[role=alert]').textContent = '';
     options();
+    initialSnapshot = draftSnapshot();
     if (!dialog.open) dialog.showModal();
     dialog.scrollTop = 0;
     el('title').focus();
   }
   function show(event, calendars) {
+    opening += 1;
     editing = event;
     const summary = el('summary');
     const calendar = calendars.find((c) => c.id === event.calendarId);
@@ -407,8 +448,13 @@ export function eventSheet(invoke, refresh) {
     datePicker.close({ restoreFocus: true });
   });
   dialog.addEventListener('close', () => {
+    opening += 1;
+    resetSaveButtons(Boolean(editing));
     datePicker?.close();
     clearRepeatScope();
+  });
+  detail.addEventListener('close', () => {
+    opening += 1;
   });
   el('save').onclick = () => {
     syncWhen('start', true);
@@ -489,5 +535,7 @@ export function eventSheet(invoke, refresh) {
   el('close').onclick = () => detail.close();
   for (const button of document.querySelectorAll('[data-response]'))
     button.onclick = () => submit('respond', { response: button.dataset.response });
-  return { editor, show };
+  const hasUnsavedDraft = () => dialog.open && draftSnapshot() !== initialSnapshot;
+  const isSaving = () => dialog.open && savingSessions.has(opening);
+  return { editor, show, hasUnsavedDraft, isSaving };
 }

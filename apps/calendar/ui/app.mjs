@@ -726,6 +726,10 @@ window.chariox.onNavigate?.(({ route, params } = {}) => {
   const target = params?.startMs ? displayDay(params) : selected;
   if (wantsCreate) {
     if (loaded) {
+      if (sheet.isSaving() || sheet.hasUnsavedDraft()) {
+        el('title').focus();
+        return;
+      }
       for (const openDialog of document.querySelectorAll('dialog[open]')) openDialog.close();
       openDate(target, 'day');
       add(defaultStart(target));
