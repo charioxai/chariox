@@ -274,77 +274,69 @@ test('ahead images yield whenever a visible near image is waiting, ship in <=48K
   assert.deepEqual(outViewer2, [], 'second viewer on same tab/document must respect shared per-page ahead byte cap');
 });
 
-test('lazy <img srcset loading=lazy> with no src and empty currentSrc pre-registers Blink hostDpr candidate for response wakeup and scroll-ahead', () => {
-  const mkEl = (tag, attrs = {}, rect = { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }) => {
-    const map = new Map(Object.entries(attrs));
-    return {
-      nodeType: 1,
-      localName: tag,
-      namespaceURI: 'http://www.w3.org/1999/xhtml',
-      parentNode: null,
-      childNodes: [],
-      isConnected: true,
-      baseURI: 'https://example.test/',
-      src: '',
-      currentSrc: '',
-      loading: attrs.loading ?? 'auto',
-      complete: false,
-      naturalWidth: 0,
-      naturalHeight: 0,
-      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
-      getAttribute: n => map.get(n) ?? null,
-      hasAttribute: n => map.has(n),
-      matches: () => false,
-      addEventListener() {},
-      removeEventListener() {},
-      getBoundingClientRect: () => rect,
-      getClientRects: () => (rect.width > 0 ? [rect] : []),
-    };
+test('slow links preview >32KB images during scroll up to 700ms, refine exact bytes when settled, and ship ahead images as previews only', async () => {
+  // ~60KB PNG -> ~80KB base64: below 256KB fast-link threshold, above 32KB slow-link threshold.
+  const medPng = Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    Buffer.alloc(60 * 1024, 0x42),
+  ]);
+  const world = { frame: { loaderId: 'D1' }, ref: 'm' };
+  const makeStream = (ackRttMs) => ({
+    tab_id: 't', wire: 2, world, issued: 1, acked: 1, resetAt: 1, document_id: 'D1',
+    ackRttMs,
+    pageScroll: '[0,400]', scrollEpoch: 1, scrollDirY: 1, loadedCount: 1, movedAt: Date.now() - 350, inputAt: 0,
+    inflightBulk: new Map(),
+    resources: new Map([
+      ['rNear', { key: 'rNear', url: 'https://x/near.png', kind: 'image', state: 'new', tries: 0, sent: false }],
+      ['rAhead', { key: 'rAhead', url: 'https://x/ahead.png', kind: 'image', state: 'new', tries: 0, sent: false }],
+    ]),
+    frameSlots: new Map(),
+  });
+  const host = {
+    tabs: new Map([['t', { tab_id: 't', target_id: 'T', document_id: 'D1' }]]),
+    browser: { documentIdsByTarget: new Map([['T', 'D1']]) },
   };
-  const html = mkEl('html');
-  const body = mkEl('body');
-  const lazyShot = mkEl(
-    'img',
-    {
-      loading: 'lazy',
-      srcset: 'https://cdn.example.test/shot-378.jpg 1x, https://cdn.example.test/shot-756.jpg 2x',
-    },
-    { x: 10, y: 1800, width: 378, height: 284, left: 10, top: 1800, right: 388, bottom: 2084 },
-  );
-  html.childNodes.push(body);
-  body.parentNode = html;
-  body.childNodes.push(lazyShot);
-  lazyShot.parentNode = body;
-  const doc = {
-    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'Shots', readyState: 'complete',
-    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
-    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
-    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
-    getSelection: () => null, getElementsByTagName: () => [html, body, lazyShot],
-    addEventListener() {}, removeEventListener() {},
-  };
-  html.parentNode = doc;
-  for (const n of [html, body, lazyShot]) n.ownerDocument = doc;
-  const win = {
-    document: doc,
-    MutationObserver: class { observe() {} disconnect() {} },
-    PerformanceObserver: class { observe() {} disconnect() {} },
-    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
-    devicePixelRatio: 1, innerWidth: 900, innerHeight: 600, scrollX: 0, scrollY: 0,
-    performance: { now: () => 1000, getEntriesByType: () => [] },
-    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
-    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
-  };
-  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
-  vm.runInNewContext(mirror2ObserverExpression(), win);
-  const obs = win.__charioxMirror2.get('s1');
-  try {
-    const snap = obs.snapshot([]);
-    const reg = snap.resources.find(r => r.url === 'https://cdn.example.test/shot-378.jpg');
-    assert.ok(reg, 'lazy srcset-only <img> must pre-register its hostDpr candidate URL even before Blink sets currentSrc');
-    const view = obs.nearImages(800, 2400, 0);
-    assert.deepEqual([...view.ahead].map(([key]) => key), [reg.key], 'pre-registered lazy srcset <img> appears in directional ahead tier');
-  } finally {
-    obs.dispose();
-  }
+
+  // 1. Fast link (ackRttMs=20 < 180) at 350ms after scroll: NOT moving, 80KB < 256KB -> exact PNG ships directly.
+  const fastStream = makeStream(20);
+  const fastMirror = new Mirror2({ host, require: () => fastStream, assertWebTab: () => {}, streams: new Map([['s', fastStream]]) });
+  fastMirror.readSource = async () => ({ body: medPng, pendingUntil: 0, provisional: false, provisionalSettled: 0 });
+  fastMirror.evaluate = async (_w, expr) => expr.includes('nearImages')
+    ? { near: [['rNear', 400, 300, 120000]], hidden: [], ahead: [['rAhead', 400, 300, 0]], all: ['rNear', 'rAhead'] }
+    : '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"/>';
+  const fastOut = await fastMirror.materializeWorld(world, [...fastStream.resources.values()], 0, 256 * 1024, fastStream);
+  assert.equal(fastOut.length, 1);
+  assert.equal(fastOut[0].key, 'rNear');
+  assert.equal(fastOut[0].mime_type, 'image/png', 'fast link ships exact PNG directly for 80KB image');
+
+  // 2. Slow link (ackRttMs=220 >= 180) at 350ms after scroll (< 700ms): near image ships compact SVG preview first!
+  const slowStream = makeStream(220);
+  const slowMirror = new Mirror2({ host, require: () => slowStream, assertWebTab: () => {}, streams: new Map([['s', slowStream]]) });
+  slowMirror.readSource = async () => ({ body: medPng, pendingUntil: 0, provisional: false, provisionalSettled: 0 });
+  slowMirror.evaluate = async (_w, expr) => expr.includes('nearImages')
+    ? { near: [['rNear', 400, 300, 120000]], hidden: [], ahead: [['rAhead', 400, 300, 0]], all: ['rNear', 'rAhead'] }
+    : '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"/>';
+
+  const slowMovingOut = await slowMirror.materializeWorld(world, [...slowStream.resources.values()], 0, 128 * 1024, slowStream);
+  assert.deepEqual(slowMovingOut.map(r => [r.key, r.mime_type]), [['rNear', 'image/svg+xml']], 'slow link sends preview for >32KB near image while scrolling');
+  assert.equal(slowStream.resources.get('rNear').previewed, true);
+  assert.equal(slowStream.resources.get('rNear').sent, false);
+
+  // 3. While still scrolling (< 700ms) and near image is already previewed on idle pipe, ahead ships preview ONLY (never raw >32KB).
+  slowStream.issued++;
+  const slowAheadOut = await slowMirror.materializeWorld(world, [...slowStream.resources.values()].filter(e => !e.sent), 0, 128 * 1024, slowStream);
+  assert.deepEqual(slowAheadOut.map(r => [r.key, r.mime_type]), [['rAhead', 'image/svg+xml']], 'slow link ships ahead image as lightweight preview only');
+  assert.equal(slowStream.resources.get('rAhead').previewed, true);
+  assert.equal(slowStream.resources.get('rAhead').sent, false);
+
+  // 4. Once settled (>= 700ms after scroll), near image refines to exact PNG bytes while offscreen ahead stays preview-only (never clogs slow link).
+  slowStream.movedAt = Date.now() - 800;
+  slowStream.issued++;
+  const slowSettledOut = await slowMirror.materializeWorld(world, [...slowStream.resources.values()].filter(e => !e.sent), 0, 128 * 1024, slowStream);
+  assert.deepEqual(slowSettledOut.map(r => [r.key, r.mime_type]), [['rNear', 'image/png']], 'settled slow link refines near image to exact original bytes');
+  assert.equal(slowStream.resources.get('rNear').sent, true);
+
+  slowStream.issued++;
+  const slowAfterSettled = await slowMirror.materializeWorld(world, [...slowStream.resources.values()].filter(e => !e.sent), 0, 128 * 1024, slowStream);
+  assert.deepEqual(slowAfterSettled, [], 'already-previewed offscreen ahead image does not ship raw bytes on slow link until scrolled near');
 });

@@ -1308,7 +1308,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (flushRequested) return { above: Infinity, below: Infinity };
       const scale = Math.max(0.25, Math.min(1, visualViewport?.scale ?? 1));
       const vh = Math.max((innerHeight || 0) / scale, 320), base = vh * 2;
-      const moving = performance.now() - lastScrollAt < 1000;
+      const moving = performance.now() - lastScrollAt < 400;
       const leadDown = moving && scrollVelY > 60 ? Math.min(vh * 8, scrollVelY * 0.9) : 0;
       const leadUp = moving && scrollVelY < -60 ? Math.min(vh * 8, -scrollVelY * 0.9) : 0;
       const quietExtra = !mediaPlaying() && !document.fullscreenElement ? quietScreens * vh : 0;
@@ -1334,7 +1334,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const noteRootScroll = () => {
       const now = performance.now(), y = scrollY, dt = now - lastScrollAt;
-      if (lastScrollAt > 0 && dt > 0 && dt < 1000) {
+      if (lastScrollAt > 0 && dt > 0 && dt < 400) {
         const inst = ((y - lastScrollY) / dt) * 1000;
         scrollVelY = scrollVelY * 0.4 + inst * 0.6;
       } else {
@@ -1716,13 +1716,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           used = sortedSame.find(entry => entry.density >= hostDpr) ?? sortedSame.at(-1);
           own = resolve(used) ?? own;
         }
-      }
-      // A lazy <img srcset="..." loading="lazy"> with no src attribute has empty currentSrc before Blink loads it;
-      // pre-register Blink's matching hostDpr candidate so onResponseSettled and scroll-ahead ship its bytes as soon as Chrome fetches it.
-      if (!own && hostCandidates?.length) {
-        const sortedHost = [...hostCandidates].sort((a, b) => a.density - b.density);
-        used = sortedHost.find(entry => entry.density >= hostDpr) ?? sortedHost.at(-1);
-        own = resolve(used) ?? '';
       }
       const current = { url: own, density: used?.density ?? 1, intrinsic: ownIntrinsic(own), dims: hostDims, source: hostSource };
       if (target === hostDpr) return current;

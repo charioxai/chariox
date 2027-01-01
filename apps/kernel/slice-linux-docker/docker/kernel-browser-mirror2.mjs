@@ -248,7 +248,7 @@ const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 // A page busy with its own work answers one question per pause: this many sources are asked for at once, not one after another.
 const READS_AT_ONCE = 8;
-const NEAR_PX = 800, AHEAD_PX = 1600, AHEAD_PACKET_BYTES = 48 * 1024, AHEAD_SCROLL_WINDOW_MS = 4000, AHEAD_PAGE_BUDGET_BYTES = 2 * 1024 * 1024, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NEAR_PX = 800, AHEAD_PX = 1600, AHEAD_PACKET_BYTES = 48 * 1024, AHEAD_SCROLL_WINDOW_MS = 4000, AHEAD_PAGE_BUDGET_BYTES = 2 * 1024 * 1024, SETTLE_MS = 150, SLOW_PREVIEW_SETTLE_MS = 700, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, SLOW_PREVIEW_MIN_BASE64 = 32 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 /** Row 1448: false for the packet a quiet page sends about once a second, which carries nothing. */
 export const packetChangesPage = packet => Boolean(packet.ops?.length) || Object.keys(packet).some(name => !['wire', 'sequence', 'ops'].includes(name));
@@ -2158,8 +2158,8 @@ export class Mirror2 {
           if (waited === MOVED) assertDocument();
           continue;
         }
-        const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now;
-        const refine = Math.min(settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
+        const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, previewSettle = stream.movedAt + (this.isSlowLink(stream) ? SLOW_PREVIEW_SETTLE_MS : SETTLE_MS) - now, burst = (stream.inputAt ?? 0) + 250 - now;
+        const refine = Math.min(previewSettle > 0 && this.refinePending(stream) ? previewSettle + 1 : 500, settle > 0 && stream.scrollTilesPending ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
         await this.syncScriptFonts(world, tab);
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
@@ -2963,6 +2963,9 @@ export class Mirror2 {
     due = [...due].sort((a, b) => fontRank(b) - fontRank(a));
     let near = null, moving = false, stamp = null;
     const aheadSet = new Set();
+    const slowLink = Boolean(stream && this.isSlowLink(stream));
+    const previewWindowMs = slowLink ? SLOW_PREVIEW_SETTLE_MS : SETTLE_MS;
+    const previewMinBase64 = slowLink ? SLOW_PREVIEW_MIN_BASE64 : PREVIEW_MIN_BASE64;
     const stampKey = viewportOnly ? 'shownStamp' : 'nearStamp';
     if (!slot && stream && due.some(entry => entry.kind !== 'font')) {
       // The view is re-measured only after a root/container scroll, a packet or a page load:
@@ -2971,6 +2974,7 @@ export class Mirror2 {
       const margin = viewportOnly ? 0 : NEAR_PX;
       const recent = this.recentInput(stream);
       const dirY = stream.scrollDirY ?? 0;
+      moving = (stream.movedAt ?? 0) > 0 && now - stream.movedAt < previewWindowMs;
       const scrollActive = dirY !== 0 && (stream.movedAt ?? 0) > 0 && (now - stream.movedAt) < AHEAD_SCROLL_WINDOW_MS;
       const pipeIdle = this.inflightBulkBytes(stream) === 0;
       const pageAheadRem = Math.max(0, AHEAD_PAGE_BUDGET_BYTES - this.aheadPageBytes(stream));
@@ -2978,7 +2982,7 @@ export class Mirror2 {
       const aheadBelow = allowAhead && dirY > 0 ? AHEAD_PX : 0;
       const aheadAbove = allowAhead && dirY < 0 ? AHEAD_PX : 0;
       const expiredPending = due.some(entry => entry.state === 'waiting' && entry.pendingUntil > 0 && now >= entry.pendingUntil);
-      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${dirY}|${recent}|${allowAhead}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${now - stream.movedAt < SETTLE_MS}|${expiredPending}`;
+      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${dirY}|${recent}|${slowLink}|${allowAhead}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${moving}|${expiredPending}`;
       if (stamp === stream[stampKey]) return [];
       const nearArgs = aheadBelow || aheadAbove ? `${margin},${aheadBelow},${aheadAbove}` : `${margin}`;
       const view = await this.evaluate(world, `${world.ref}.nearImages(${nearArgs})`);
@@ -2988,9 +2992,11 @@ export class Mirror2 {
       const order = [...near.keys()], hidden = viewportOnly ? [] : (view.hidden ?? []).filter(([key]) => !near.has(key));
       const hiddenSet = new Set(hidden.map(([key]) => key));
       const nearWaiting = allowAhead && [...stream.resources.values()].some(e =>
-        (e.slot ?? 0) === 0 && e.kind !== 'font' && !e.sent && (e.state === 'new' || e.state === 'waiting' || e.state === 'ok') && near.has(e.key)
+        (e.slot ?? 0) === 0 && e.kind !== 'font' && !e.sent && !(moving && e.previewed) && (e.state === 'new' || e.state === 'waiting' || e.state === 'ok') && near.has(e.key)
       );
-      const ahead = allowAhead && !nearWaiting ? (view.ahead ?? []).filter(([key]) => !near.has(key) && !hiddenSet.has(key)) : [];
+      const ahead = allowAhead && !nearWaiting
+        ? (view.ahead ?? []).filter(([key]) => !near.has(key) && !hiddenSet.has(key) && !(slowLink && stream.resources.get(key)?.previewed))
+        : [];
       for (const [key] of ahead) aheadSet.add(key);
       // Fonts, then in the observer's order near images that show, CSS images, near images that paint nothing,
       // then already-loaded images further ahead in the scroll direction (idle pipe only); jumbo fonts last.
@@ -2999,7 +3005,6 @@ export class Mirror2 {
       due = due.filter(entry => rankOf(entry) < Infinity).sort((a, b) => rankOf(a) - rankOf(b));
       for (const [key, size] of sized(hidden)) near.set(key, size);
       for (const [key, size] of sized(ahead)) near.set(key, size);
-      moving = now - stream.movedAt < SETTLE_MS;
     }
     if (!due.length) { if (stamp) stream[stampKey] = stamp; return []; }
     const page = this.pageSources(world, slot);
@@ -3127,7 +3132,7 @@ export class Mirror2 {
         entry.state = 'ok'; entry.resource = nextResource;
       }
       const size = near?.get(entry.key);
-      if (size && moving && entry.resource.data_base64.length > PREVIEW_MIN_BASE64 && PREVIEW_TYPES.has(entry.resource.mime_type)) {
+      if (size && (moving || (isAhead && slowLink)) && entry.resource.data_base64.length > previewMinBase64 && PREVIEW_TYPES.has(entry.resource.mime_type)) {
         if (entry.previewed) continue; // exact bytes once the view settles
         // Generated once; admitted only within this packet's remaining budget (else a later packet,
         // or the exact bytes in slices once the view settles).
@@ -3140,6 +3145,7 @@ export class Mirror2 {
           out.push({ key: entry.key, resource_id: createHash('sha256').update(data).digest('hex'), mime_type: 'image/svg+xml', data_base64: data.toString('base64') });
           continue;
         }
+        if (isAhead && slowLink) continue;
       }
       // A font the viewer kept from an earlier document is named by its digest; its bytes stay with the viewer.
       if (entry.kind === 'font' && stream?.knownFonts?.has(entry.resource.resource_id.slice(0, 24))) {
