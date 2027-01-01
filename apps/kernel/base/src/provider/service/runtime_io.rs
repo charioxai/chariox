@@ -308,7 +308,7 @@ impl ProviderProcessService {
         agent_id: String,
         prompt_id: String,
         run: &RuntimeProviderRun,
-        envelope: crate::prompt_assembly::PromptEnvelope,
+        mut envelope: crate::prompt_assembly::PromptEnvelope,
     ) -> Result<
         tokio::sync::oneshot::Receiver<crate::provider::ProviderPromptSubmitReceipt>,
         DaemonError,
@@ -324,6 +324,9 @@ impl ProviderProcessService {
                     "provider run `{provider_run_id}` does not use structured prompt I/O"
                 ),
             });
+        }
+        if envelope.steering && envelope.steer_prompt_id.is_none() {
+            envelope.steer_prompt_id = Some(prompt_id.clone());
         }
         self.run_actor_mailbox.spawn_submit(
             session_id,

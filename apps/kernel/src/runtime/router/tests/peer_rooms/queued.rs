@@ -1817,3 +1817,404 @@ fn row2987_promoted_nonurgent_message_emits_arrival_notice_once_delivered() {
         }
     });
 }
+
+#[test]
+fn row2987_open_yielded_turn_settles_for_own_wake_and_urgent_message() {
+    run_peer_test("row2987-open-yielded-turn", || async {
+        use crate::durable_state::agent_lifecycle::{AgentWake, ExecutionState, Operation};
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let peer_id = rooms.peer.id().to_string();
+        let peer_room = rooms.peer_room.clone();
+
+        // Start a task for peer's currently running turn, arm a real timer wake, and call Yield,
+        // leaving the provider turn open (PromptStatus::Running) as happens when Antigravity does
+        // not return session/prompt after Stop/Yielding.
+        let now = crate::session::unix_epoch_ms();
+        let old_ms = now.saturating_sub(30_000);
+        let (active_prompt_id, task_id) = {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&peer_room).unwrap();
+            let active = app
+                .prompt_state_owner()
+                .active_prompt_for_agent(&session, &peer_id)
+                .expect("peer has an open running turn");
+            let run = app
+                .providers()
+                .get_run_for_agent(&peer_room, &peer_id)
+                .expect("peer run");
+            let quiet_run = run.clone().with_last_output_at_ms_for_test(old_ms);
+            app.providers_mut().insert_run_for_test(quiet_run.clone());
+            app.update_provider_run_projection(quiet_run);
+
+            let store = app.durable_state_store();
+            let crate::durable_state::agent_lifecycle::Outcome::Task(task) = store
+                .agent_lifecycle(Operation::Begin {
+                    owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    room: peer_room.clone(),
+                    agent: peer_id.clone(),
+                    prompt: active.id().into(),
+                    run: Some(run.id().into()),
+                    now: old_ms,
+                })
+                .expect("begin yielded turn task")
+            else {
+                unreachable!()
+            };
+            let wake: AgentWake = serde_json::from_value(serde_json::json!({
+                "id": "timer-yield-open",
+                "task_id": task.task_id,
+                "room_id": peer_room,
+                "agent_id": peer_id,
+                "registration_id": "completion-timer-yield-open",
+                "kind": "timer",
+                "label": "check build",
+                "state": "scheduled",
+                "created_at_ms": old_ms,
+                "verified_at_ms": old_ms,
+                "next_due_ms": old_ms + 1_000,
+                "interval_ms": null,
+                "command": [],
+                "match_text": null,
+                "matched_at_ms": null,
+                "pid": null,
+                "exit_code": null,
+                "fire_count": 0,
+                "missed_fires": 0,
+                "last_fired_at_ms": null,
+                "last_sequence": null,
+                "last_delivery": null,
+                "last_delivered_at_ms": null,
+                "last_acknowledged_at_ms": null,
+                "alerted_sequence": null
+            }))
+            .unwrap();
+            store
+                .agent_lifecycle(Operation::CreateWake {
+                    task: task.task_id.clone(),
+                    prompt: active.id().into(),
+                    wake,
+                })
+                .expect("create wake");
+            store
+                .agent_lifecycle(Operation::Yield {
+                    task: task.task_id.clone(),
+                    prompt: active.id().into(),
+                    registrations: vec!["completion-timer-yield-open".into()],
+                    cursor: 0,
+                    deadline: Some(now + 600_000),
+                    reason: "waiting on build".into(),
+                    now: old_ms,
+                })
+                .expect("yield open turn");
+            // Fire the timer while the yielded turn is still open.
+            store
+                .agent_lifecycle(Operation::FireWakes { now })
+                .expect("fire due wake");
+            (active.id().to_string(), task.task_id)
+        };
+
+        // Delivering the inbox must settle the lingering yielded turn cleanly (NOT cancelled!)
+        // and immediately start a new turn for the agent's own wake.
+        rooms
+            .router
+            .runtime_state
+            .deliver_agent_inbox(&peer_room, &peer_id)
+            .await
+            .expect("deliver own wake past open yielded turn");
+
+        let (current_prompt, task_after, wake_row) = {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&peer_room).unwrap();
+            let current = app
+                .prompt_state_owner()
+                .active_prompt_for_agent(&session, &peer_id)
+                .map(|p| p.id().to_string());
+            let task = app
+                .durable_state_store()
+                .agent_tasks(Some(&peer_room), Some(&peer_id))
+                .unwrap()
+                .into_iter()
+                .find(|t| t.task_id == task_id)
+                .expect("yielded task preserved");
+            let wake = app
+                .durable_state_store()
+                .agent_inbox(&peer_room, &peer_id, 0)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.kind == "source_completed" && e.source_id == "timer-yield-open")
+                .expect("wake event");
+            (current, task, wake)
+        };
+        assert_ne!(
+            current_prompt.as_deref(),
+            Some(active_prompt_id.as_str()),
+            "open yielded turn must settle so the agent's own wake starts the next turn"
+        );
+        assert!(
+            current_prompt.is_some(),
+            "own wake must start a new turn on the agent"
+        );
+        assert_ne!(
+            task_after.state,
+            ExecutionState::Cancelled,
+            "settling an open yielded turn must preserve the task and never cancel it: {task_after:?}"
+        );
+        assert_ne!(
+            wake_row.state, "pending",
+            "own wake must not remain pending behind an open yielded turn: {wake_row:?}"
+        );
+    });
+}
+
+#[test]
+fn row2987_open_yielded_turn_settles_for_urgent_message() {
+    run_peer_test("row2987-open-yielded-turn-urgent", || async {
+        use crate::durable_state::agent_lifecycle::{ExecutionState, Operation, Registration};
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let peer_id = rooms.peer.id().to_string();
+        let peer_room = rooms.peer_room.clone();
+        let now = crate::session::unix_epoch_ms();
+        let old_ms = now.saturating_sub(30_000);
+        let (active_prompt_id, task_id) = {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&peer_room).unwrap();
+            let active = app
+                .prompt_state_owner()
+                .active_prompt_for_agent(&session, &peer_id)
+                .expect("peer has an open running turn");
+            let run = app
+                .providers()
+                .get_run_for_agent(&peer_room, &peer_id)
+                .expect("peer run");
+            let quiet_run = run.clone().with_last_output_at_ms_for_test(old_ms);
+            app.providers_mut().insert_run_for_test(quiet_run.clone());
+            app.update_provider_run_projection(quiet_run);
+
+            let store = app.durable_state_store();
+            let crate::durable_state::agent_lifecycle::Outcome::Task(task) = store
+                .agent_lifecycle(Operation::Begin {
+                    owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    room: peer_room.clone(),
+                    agent: peer_id.clone(),
+                    prompt: active.id().into(),
+                    run: Some(run.id().into()),
+                    now: old_ms,
+                })
+                .expect("begin yielded turn task")
+            else {
+                unreachable!()
+            };
+            store
+                .agent_lifecycle(Operation::Subscribe {
+                    task: task.task_id.clone(),
+                    prompt: active.id().into(),
+                    registration: Registration {
+                        id: "completion-proc-2".into(),
+                        task_id: task.task_id.clone(),
+                        source_id: "proc-2".into(),
+                        obligation_id: None,
+                        source_cursor: 0,
+                        live: true,
+                        peer: false,
+                    },
+                })
+                .expect("subscribe live source");
+            store
+                .agent_lifecycle(Operation::Yield {
+                    task: task.task_id.clone(),
+                    prompt: active.id().into(),
+                    registrations: vec!["completion-proc-2".into()],
+                    cursor: 0,
+                    deadline: Some(now + 600_000),
+                    reason: "waiting on tests".into(),
+                    now: old_ms,
+                })
+                .expect("yield open turn");
+            (active.id().to_string(), task.task_id)
+        };
+
+        // An urgent message to the yielded open turn must settle the yielded turn cleanly (NOT
+        // cancel it, and NOT strand the message as a refused/unread steer) and start the next turn.
+        let sent = send_to(&rooms, "peer", serde_json::json!({"urgent": true})).await;
+        rooms
+            .router
+            .runtime_state
+            .wait_for_inbox_deliveries_for_tests()
+            .await;
+
+        let (current_prompt, task_after, msg_row) = {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&peer_room).unwrap();
+            let current = app
+                .prompt_state_owner()
+                .active_prompt_for_agent(&session, &peer_id)
+                .map(|p| p.id().to_string());
+            let task = app
+                .durable_state_store()
+                .agent_tasks(Some(&peer_room), Some(&peer_id))
+                .unwrap()
+                .into_iter()
+                .find(|t| t.task_id == task_id)
+                .expect("yielded task preserved");
+            let seq = sent["sequence"].as_u64().unwrap();
+            let msg = app
+                .durable_state_store()
+                .agent_inbox_event(seq)
+                .unwrap()
+                .expect("message row")
+                .0;
+            (current, task, msg)
+        };
+        assert_ne!(
+            current_prompt.as_deref(),
+            Some(active_prompt_id.as_str()),
+            "open yielded turn must settle so urgent message starts the next turn: {sent}"
+        );
+        assert!(
+            current_prompt.is_some(),
+            "urgent message must start a new turn after settling open yielded turn: {sent}"
+        );
+        assert_eq!(
+            task_after.state,
+            ExecutionState::Waiting,
+            "settling open yielded turn for an urgent message must commit Waiting (never Cancelled): {task_after:?}"
+        );
+        assert_ne!(
+            msg_row.state,
+            "pending",
+            "urgent message must be delivered, not left pending behind open yielded turn: {msg_row:?}"
+        );
+        assert!(
+            msg_row.target_prompt_id.is_none(),
+            "urgent message must start a fresh turn, not steer a dead yielded turn: {msg_row:?}"
+        );
+    });
+}
+
+#[test]
+fn row3369_in_flight_urgent_message_states_waiting_reason_and_followup_notice() {
+    run_peer_test("row3369-waiting-reason-followup", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let run_id = {
+            let app = rooms.app.lock().await;
+            let old = app
+                .providers()
+                .get_run_for_agent(&rooms.peer_room, rooms.peer.id())
+                .unwrap();
+            // Make the running turn unsteerable (no structured endpoint) so once the lane
+            // releases, the background delivery defers to pending instead of steering.
+            let request = crate::provider::LaunchProviderRequest::new(
+                &rooms.peer_room,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "model",
+            )
+            .with_agent_id(rooms.peer.id());
+            let run = crate::provider::RuntimeProviderRun::new(
+                old.id(),
+                &request,
+                crate::provider::ProviderLaunchResult {
+                    endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                    process_label: "unsteerable-turn".into(),
+                    pty_target: None,
+                    pty_program: None,
+                    pty_args: Vec::new(),
+                    pty_env: std::collections::BTreeMap::new(),
+                    pty_env_remove: Vec::new(),
+                    working_directory: None,
+                    structured_endpoint: None,
+                },
+            );
+            app.providers_mut().insert_run_for_test(run.clone());
+            app.update_provider_run_projection(run);
+            old.id().to_string()
+        };
+
+        // Hold the receiver's provider lane past the 750 ms receipt window so send_agent_message
+        // returns an in-flight queued receipt while the turn is open.
+        let held = rooms.router.provider_runtime_lanes.acquire(&run_id).await;
+        let sent = send_to(&rooms, "peer", serde_json::json!({"urgent": true})).await;
+        assert_eq!(sent["status"], "queued", "{sent}");
+        let note = sent["note"].as_str().unwrap_or("");
+        assert!(
+            note.contains("open since"),
+            "in-flight urgent receipt must tell the sender why it waits (turn open since ...), got: {sent}"
+        );
+        let seq = sent["sequence"].as_u64().unwrap();
+
+        // Release the lane: background delivery tries to steer, gets refused, and defers to
+        // pending. The sender must receive a plain follow-up notice explaining it is still waiting
+        // and why, instead of hearing nothing back.
+        drop(held);
+        rooms
+            .router
+            .runtime_state
+            .wait_for_inbox_deliveries_for_tests()
+            .await;
+
+        let sender_inbox = rooms
+            .app
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_inbox(&rooms.home, rooms.sender.id(), 0)
+            .unwrap();
+        let waiting_notices: Vec<_> = sender_inbox
+            .iter()
+            .filter(|event| {
+                event.kind == crate::durable_state::agent_lifecycle::MESSAGE_DELIVERED
+                    && event.payload["message_sequence"] == seq
+                    && event.payload["delivery"] == "waiting"
+            })
+            .collect();
+        assert_eq!(
+            waiting_notices.len(),
+            1,
+            "sender must receive one plain waiting follow-up when an in-flight urgent message stays pending: {sender_inbox:?}"
+        );
+        assert!(
+            waiting_notices[0].payload["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("still waiting") && s.contains("open since")),
+            "waiting follow-up must state still waiting and why: {:?}",
+            waiting_notices[0].payload
+        );
+
+        // Once the recipient reads the message, the sender still receives the final read notice
+        // with a concrete UTC timestamp.
+        rooms
+            .router
+            .runtime_state
+            .read_agent_inbox(
+                &rooms.peer_room,
+                rooms.peer.id(),
+                None,
+                &serde_json::json!({"sequence": seq}),
+            )
+            .expect("peer reads message");
+        let sender_inbox_after = rooms
+            .app
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_inbox(&rooms.home, rooms.sender.id(), 0)
+            .unwrap();
+        let read_notices: Vec<_> = sender_inbox_after
+            .iter()
+            .filter(|event| {
+                event.kind == crate::durable_state::agent_lifecycle::MESSAGE_DELIVERED
+                    && event.payload["message_sequence"] == seq
+                    && event.payload["delivery"] == "read_in_inbox"
+            })
+            .collect();
+        assert_eq!(read_notices.len(), 1, "{sender_inbox_after:?}");
+        assert!(
+            read_notices[0].payload["delivered_at"]
+                .as_str()
+                .is_some_and(|ts| ts.ends_with('Z')),
+            "final read notice must carry a UTC timestamp: {:?}",
+            read_notices[0].payload
+        );
+    });
+}

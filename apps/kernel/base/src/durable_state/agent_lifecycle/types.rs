@@ -1018,6 +1018,15 @@ pub enum Operation {
         agent: String,
         sequence: u64,
     },
+    /// Reports once to a delayed urgent message's sender that the message is still waiting after
+    /// an in-flight delivery attempt settled without delivering, along with the plain reason why.
+    NotifyMessageWaiting {
+        room: String,
+        agent: String,
+        sequence: u64,
+        reason: String,
+        now: u64,
+    },
     /// The person sends a queued message now: it becomes urgent, so it starts its recipient's
     /// turn or steers the running one.
     ReleaseQueuedMessage {

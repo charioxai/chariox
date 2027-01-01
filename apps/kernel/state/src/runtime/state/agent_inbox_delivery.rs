@@ -150,7 +150,181 @@ fn wake_disposition(
     }
     WakeDisposition::Deliver
 }
+const DEFAULT_YIELD_TURN_SETTLE_GRACE_MS: u64 = 5_000;
+
+pub fn yield_turn_settle_grace_ms() -> u64 {
+    std::env::var("CHARIOX_YIELD_SETTLE_GRACE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_YIELD_TURN_SETTLE_GRACE_MS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YieldedTurnSettle {
+    NotYielded,
+    WaitingForGrace(std::time::Duration),
+    Settled,
+}
+
 impl KernelRuntimeState {
+    pub fn schedule_yielded_turn_settle_check(
+        &self,
+        room: &str,
+        agent: &str,
+        delay: std::time::Duration,
+    ) {
+        let state = self.clone();
+        let (room, agent) = (room.to_owned(), agent.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if state.is_shutting_down() {
+                return;
+            }
+            if matches!(
+                state
+                    .settle_open_yielded_turn_if_ready(
+                        &room,
+                        &agent,
+                        crate::session::unix_epoch_ms()
+                    )
+                    .await,
+                Ok(YieldedTurnSettle::Settled)
+            ) {
+                let _ = Box::pin(state.deliver_agent_inbox(&room, &agent)).await;
+                let _ = state.owned.session_snapshot(&room);
+            }
+        });
+    }
+
+    /// Row 2987 (second half): when an agent has already committed `chariox.events.yield` on its
+    /// running turn (`Working` + `task.wait.is_some()`), a provider that leaves the turn open past
+    /// the quiet grace must not hold back the agent's own wake or urgent messages. Settle the
+    /// yielded turn cleanly (`cancelled: false` -> `Waiting`, preserving all waits and resume
+    /// state) and retire the lingering provider run so the next turn starts cleanly.
+    pub async fn settle_open_yielded_turn_if_ready(
+        &self,
+        room: &str,
+        agent: &str,
+        now: u64,
+    ) -> Result<YieldedTurnSettle, DaemonError> {
+        let target = self.owned.agent_store.get_agent(agent)?;
+        if target.archived() || target.remote_execution().is_some() {
+            return Ok(YieldedTurnSettle::NotYielded);
+        }
+        let session = self.owned.session_store.get_session(room)?;
+        let Some(active) = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .filter(|prompt| {
+                prompt.status() == crate::session::PromptStatus::Running
+                    && !prompt.is_external()
+                    && prompt.prompt_origin() != crate::session::PromptOrigin::CompletionCheck
+                    && !prompt.delivery_pending()
+            })
+        else {
+            return Ok(YieldedTurnSettle::NotYielded);
+        };
+        let tasks = self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))?;
+        let Some(wait_started_ms) = tasks
+            .iter()
+            .find(|task| task.state == ExecutionState::Working && task.prompt_id == active.id())
+            .and_then(|task| task.wait.as_ref().map(|wait| wait.started_at_ms))
+        else {
+            return Ok(YieldedTurnSettle::NotYielded);
+        };
+        let Some(run) = self.owned.provider_store.get_run_for_agent(room, agent) else {
+            return Ok(YieldedTurnSettle::NotYielded);
+        };
+        let grace_ms = yield_turn_settle_grace_ms();
+        if self
+            .owned
+            .prompt_activity
+            .read()
+            .get(run.id())
+            .is_some_and(|state| !state.active_tools.is_empty())
+        {
+            let delay = std::time::Duration::from_millis(grace_ms.max(250));
+            self.schedule_yielded_turn_settle_check(room, agent, delay);
+            return Ok(YieldedTurnSettle::WaitingForGrace(delay));
+        }
+        let last_activity_ms = run.last_output_at_ms().max(wait_started_ms);
+        let elapsed_ms = now.saturating_sub(last_activity_ms);
+        if elapsed_ms < grace_ms {
+            let remaining = std::time::Duration::from_millis(grace_ms - elapsed_ms);
+            self.schedule_yielded_turn_settle_check(room, agent, remaining);
+            return Ok(YieldedTurnSettle::WaitingForGrace(remaining));
+        }
+        let Ok(_lane) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            self.provider_runtime_lanes.acquire(run.id()),
+        )
+        .await
+        else {
+            self.schedule_agent_lifecycle_sweep();
+            return Ok(YieldedTurnSettle::WaitingForGrace(
+                std::time::Duration::from_secs(1),
+            ));
+        };
+        let has_managed_process = self
+            .owned
+            .provider_process_tracking
+            .read()
+            .run_processes
+            .contains_key(run.id());
+        if has_managed_process && run.state() != crate::provider::ProviderRunState::Ended {
+            let recipients = self
+                .owned
+                .attachment_store
+                .list_session_attachment_ids(room);
+            let _ = self
+                .pump_owned_provider_output(room, run.id(), recipients, false)
+                .await;
+        }
+        let session = self.owned.session_store.get_session(room)?;
+        let Some(current) = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+        else {
+            return Ok(YieldedTurnSettle::Settled);
+        };
+        if current.id() != active.id() || current.status() != crate::session::PromptStatus::Running
+        {
+            return Ok(YieldedTurnSettle::NotYielded);
+        }
+        let still_yielded = self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))?
+            .iter()
+            .any(|task| {
+                task.state == ExecutionState::Working
+                    && task.prompt_id == active.id()
+                    && task.wait.is_some()
+            });
+        if !still_yielded {
+            return Ok(YieldedTurnSettle::NotYielded);
+        }
+        crate::logging::warn_with_fields(
+            "runtime.agent_inbox",
+            "settling open yielded turn after quiet grace so wakes and urgent messages can proceed",
+            serde_json::json!({
+                "session_id": room,
+                "agent_id": agent,
+                "provider_run_id": run.id(),
+                "prompt_id": active.id(),
+                "elapsed_ms": elapsed_ms,
+            }),
+        );
+        self.settle_owned_provider_prompt_retiring_run(room, run.id())
+            .await?;
+        Ok(YieldedTurnSettle::Settled)
+    }
+
     /// A delivery waits for the person only while the agent's start waits on the Vault unlock
     /// card. Any open card of the agent held every delivery of it, also one whose attempt was
     /// lost, which then sat `submitting` until a restart (row 746).
@@ -299,6 +473,52 @@ impl KernelRuntimeState {
                     return Ok(InboxDeliveryOutcome::Settled);
                 }
                 self.defer_unrelated_sudo_event(room, agent, work)?;
+            }
+            // Row 2987 (second half): if the active turn already committed `chariox.events.yield`
+            // and the provider left it open, settle it cleanly to Waiting once quiet so the
+            // agent's own wake or an urgent message starts its next turn instead of stalling.
+            if let Some(active_prompt) = active.as_ref().filter(|_| !leased && work.is_none()) {
+                let active_yielded = tasks.iter().any(|task| {
+                    task.state == ExecutionState::Working
+                        && task.prompt_id == active_prompt.id()
+                        && task.wait.is_some()
+                });
+                if active_yielded {
+                    let has_deliverable_work = self
+                        .owned
+                        .durable_state_store
+                        .agent_urgent_delivery_front(room, agent)?
+                        .is_some()
+                        || self
+                            .owned
+                            .durable_state_store
+                            .agent_work_delivery_front(room, agent, None)?
+                            .is_some_and(|front| {
+                                front.state == "pending"
+                                    && ((front.kind == "message" && front.urgent)
+                                        || (front.kind != "message"
+                                            && matches!(
+                                                wake_disposition(&front, &tasks),
+                                                WakeDisposition::Deliver
+                                            )))
+                            });
+                    if has_deliverable_work {
+                        match self
+                            .settle_open_yielded_turn_if_ready(
+                                room,
+                                agent,
+                                crate::session::unix_epoch_ms(),
+                            )
+                            .await?
+                        {
+                            YieldedTurnSettle::Settled => continue,
+                            YieldedTurnSettle::WaitingForGrace(_) => {
+                                return Ok(InboxDeliveryOutcome::HandedOff);
+                            }
+                            YieldedTurnSettle::NotYielded => {}
+                        }
+                    }
+                }
             }
             let event = loop {
                 let front = if active.is_some() {
@@ -751,7 +971,18 @@ impl KernelRuntimeState {
                 }
             };
             self.owned.record_woken_waits(&waiting, &attempt);
-            self.mark_prompt_events_shown(room, agent, &shown)?;
+            // Row 3369: Antigravity stages mid-turn steers as hook files in `pending/` until
+            // PreInvocation/PostInvocation/Stop (or continuation) claims them; defer MarkShown
+            // until the hook actually claims the file so the sender is never told "arrived" early.
+            let defer_shown_until_hook_claim = steer.as_ref().is_some_and(|dispatch| {
+                self.owned
+                    .provider_store
+                    .get_run(&dispatch.provider_run_id)
+                    .is_ok_and(|run| run.provider() == "antigravity")
+            });
+            if !defer_shown_until_hook_claim {
+                self.mark_prompt_events_shown(room, agent, &shown)?;
+            }
             let payment_binding = self.bind_outlived_payment_approvals_for_delivery(
                 room,
                 agent,

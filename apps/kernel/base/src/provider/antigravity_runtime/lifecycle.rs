@@ -586,6 +586,11 @@ pub fn drain_antigravity_events(
                 batch.prompt_completed = true;
             }
         } else if state.active_prompt_request_id.is_some() {
+            if let Some(channel) = state.steer_channel.as_ref() {
+                batch
+                    .claimed_steer_prompt_ids
+                    .extend(channel.drain_claimed_steer_prompt_ids());
+            }
             reconcile_antigravity_turn_lifecycle(run, state, &mut batch);
         }
     }

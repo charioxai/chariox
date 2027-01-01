@@ -55,6 +55,7 @@ impl Drop for AntigravitySteerHookRoot {
 pub struct UnclaimedAntigravitySteer {
     pub user_message: String,
     pub system_message: Option<String>,
+    pub prompt_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -62,6 +63,7 @@ pub struct AntigravitySteerChannel {
     root: PathBuf,
     owned: bool,
     next_sequence: u64,
+    staged_steers: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl AntigravitySteerChannel {
@@ -77,6 +79,7 @@ impl AntigravitySteerChannel {
             root,
             owned,
             next_sequence: 0,
+            staged_steers: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -96,6 +99,7 @@ impl AntigravitySteerChannel {
             root,
             owned,
             next_sequence,
+            staged_steers: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -128,6 +132,30 @@ impl AntigravitySteerChannel {
     pub fn clear_pending(&self) {
         clear_directory_files(&self.pending_dir());
         clear_directory_files(&self.claimed_dir());
+        self.staged_steers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Returns prompt IDs of staged steer files that are no longer in `pending/` because
+    /// Antigravity's hook (`PreInvocation`, `PostInvocation`, or `Stop`) claimed them.
+    pub fn drain_claimed_steer_prompt_ids(&self) -> Vec<String> {
+        let pending_dir = self.pending_dir();
+        let mut staged = self
+            .staged_steers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut claimed = Vec::new();
+        staged.retain(|(file_name, prompt_id)| {
+            if pending_dir.join(file_name).exists() {
+                true
+            } else {
+                claimed.push(prompt_id.clone());
+                false
+            }
+        });
+        claimed
     }
 
     pub fn take_unclaimed_steers(&self) -> Vec<UnclaimedAntigravitySteer> {
@@ -144,6 +172,7 @@ impl AntigravitySteerChannel {
 
         let claimed_dir = self.claimed_dir();
         let mut unclaimed = Vec::new();
+        let mut taken_names = Vec::new();
         for name in names {
             let src = pending_dir.join(&name);
             let claimed = claimed_dir.join(format!(
@@ -154,6 +183,7 @@ impl AntigravitySteerChannel {
             if fs::rename(&src, &claimed).is_err() {
                 continue;
             }
+            taken_names.push(name);
             if let Ok(raw) = fs::read(&claimed) {
                 if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) {
                     let user_message = parsed
@@ -167,13 +197,26 @@ impl AntigravitySteerChannel {
                         .map(str::trim)
                         .filter(|value| !value.is_empty())
                         .map(str::to_string);
+                    let prompt_id = parsed
+                        .get("promptId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string);
                     unclaimed.push(UnclaimedAntigravitySteer {
                         user_message,
                         system_message,
+                        prompt_id,
                     });
                 }
             }
             let _ = fs::remove_file(&claimed);
+        }
+        if !taken_names.is_empty() {
+            self.staged_steers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(file_name, _)| !taken_names.contains(file_name));
         }
         unclaimed
     }
@@ -209,9 +252,11 @@ impl AntigravitySteerChannel {
 
         let seq = self.next_sequence;
         self.next_sequence = self.next_sequence.saturating_add(1);
+        let file_name = format!("{seq:020}.json");
         let payload = json!({
             "userMessage": user_message,
             "systemMessage": system_message,
+            "promptId": envelope.steer_prompt_id,
         });
         let serialized = serde_json::to_vec(&payload).map_err(|error| {
             DaemonError::LocalTransport {
@@ -222,7 +267,7 @@ impl AntigravitySteerChannel {
         })?;
 
         let temp_path = pending_dir.join(format!(".tmp-{seq:020}-{:08x}", rand::random::<u32>()));
-        let final_path = pending_dir.join(format!("{seq:020}.json"));
+        let final_path = pending_dir.join(&file_name);
         write_private_file(&temp_path, &serialized, "antigravity_steer_write")
             .map_err(|error| error.steer_not_submitted(true))?;
         if let Err(error) = fs::rename(&temp_path, &final_path) {
@@ -254,6 +299,13 @@ impl AntigravitySteerChannel {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => {}
             }
+        }
+
+        if let Some(prompt_id) = envelope.steer_prompt_id.as_ref() {
+            self.staged_steers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((file_name, prompt_id.clone()));
         }
 
         Ok(())

@@ -504,3 +504,147 @@ fn row2987_delayed_urgent_message_notifies_sender_when_delivered_or_read() {
     assert_eq!(race_notices.len(), 1, "{race_notices:?}");
     assert_eq!(race_notices[0].payload["delivery"], "read_in_inbox");
 }
+
+#[test]
+fn delayed_message_delivered_notice_reports_utc_read_timestamp() {
+    let f = Fixture::new();
+    f.begin("p");
+    let delayed = message(&f, "urgent-ts", true, false);
+    f.apply(Operation::Defer {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        now: 1_798_814_400_000, // 2027-01-01T14:40:00Z
+    });
+    f.apply(Operation::MarkDeliveryNotice {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+    });
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        prompt: "p-next-ts".into(),
+        target: None,
+        run: Some("run-1".into()),
+        now: 1_798_814_405_000,
+        work: None,
+        through: 0,
+    });
+    f.apply(Operation::Receipt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        state: "accepted".into(),
+        now: 1_798_814_410_000, // 2027-01-01T14:40:10Z
+    });
+    let notices: Vec<_> = f
+        .store
+        .agent_inbox(ROOM, "parent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.kind == MESSAGE_DELIVERED && event.payload["message_sequence"] == delayed.sequence
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0].payload["delivered_at"].as_str(),
+        Some("14:40:10Z"),
+        "delivery notice must include concrete UTC delivered_at: {:?}",
+        notices[0].payload
+    );
+    assert_eq!(
+        notices[0].payload["delivered_at_ms"].as_u64(),
+        Some(1_798_814_410_000),
+        "delivery notice must include delivered_at_ms: {:?}",
+        notices[0].payload
+    );
+    assert!(
+        notices[0].payload["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("14:40:10Z")),
+        "delivery notice summary must tell the sender when it was read/delivered: {:?}",
+        notices[0].payload
+    );
+}
+
+#[test]
+fn notify_message_waiting_is_idempotent_and_preserves_final_delivered_notice() {
+    let f = Fixture::new();
+    f.begin("p");
+    let delayed = message(&f, "urgent-waiting-followup", true, false);
+    f.apply(Operation::MarkDeliveryNotice {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+    });
+    f.apply(Operation::NotifyMessageWaiting {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        reason: "peer's turn is open since 14:40:00Z".into(),
+        now: 1_798_814_405_000,
+    });
+    // Repeat waiting notice stays idempotent.
+    f.apply(Operation::NotifyMessageWaiting {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        reason: "peer's turn is open since 14:40:00Z".into(),
+        now: 1_798_814_406_000,
+    });
+    let waiting: Vec<_> = f
+        .store
+        .agent_inbox(ROOM, "parent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.kind == MESSAGE_DELIVERED
+                && event.payload["message_sequence"] == delayed.sequence
+                && event.payload["delivery"] == "waiting"
+        })
+        .collect();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].payload["waiting_at"].as_str(), Some("14:40:05Z"));
+    assert!(waiting[0].payload["summary"].as_str().is_some_and(|s| s
+        .contains("still waiting at 14:40:05Z")
+        && s.contains("open since 14:40:00Z")));
+
+    // Later delivery still sends the final read/delivered notice with its UTC timestamp.
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        prompt: "p-later".into(),
+        target: None,
+        run: Some("run-1".into()),
+        now: 1_798_814_420_000,
+        work: None,
+        through: 0,
+    });
+    f.apply(Operation::Receipt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        state: "accepted".into(),
+        now: 1_798_814_425_000,
+    });
+    let delivered: Vec<_> = f
+        .store
+        .agent_inbox(ROOM, "parent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.kind == MESSAGE_DELIVERED
+                && event.payload["message_sequence"] == delayed.sequence
+                && event.payload["delivery"] == "started_next_turn"
+        })
+        .collect();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(
+        delivered[0].payload["delivered_at"].as_str(),
+        Some("14:40:25Z")
+    );
+}

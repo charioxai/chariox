@@ -387,6 +387,14 @@ impl KernelRuntimeState {
                     unreachable!()
                 };
                 let mut result = serde_json::json!({"yield_requested":true,"waiting_commits_at_native_settlement":true,"next_action":"End this turn so the kernel can deliver the wake. You may read and acknowledge an inbox event if you already have one to handle."});
+                self.schedule_yielded_turn_settle_check(
+                    room,
+                    actor,
+                    std::time::Duration::from_millis(
+                        super::super::agent_inbox_delivery::yield_turn_settle_grace_ms()
+                            .saturating_add(250),
+                    ),
+                );
                 let registrations = self
                     .owned
                     .durable_state_store

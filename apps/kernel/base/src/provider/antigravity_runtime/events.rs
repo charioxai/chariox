@@ -261,6 +261,11 @@ fn apply_prompt_response(
             .as_ref()
             .map(AntigravitySteerChannel::take_unclaimed_steers)
             .unwrap_or_default();
+        if let Some(channel) = state.steer_channel.as_ref() {
+            batch
+                .claimed_steer_prompt_ids
+                .extend(channel.drain_claimed_steer_prompt_ids());
+        }
         if !unclaimed.is_empty() {
             if !has_error && !provider_cancelled {
                 if let Some(usage_value) =
@@ -284,6 +289,9 @@ fn apply_prompt_response(
                             }),
                         ) {
                             Ok(next_request_id) => {
+                                batch.claimed_steer_prompt_ids.extend(
+                                    unclaimed.iter().filter_map(|steer| steer.prompt_id.clone()),
+                                );
                                 state.active_prompt_request_id = Some(next_request_id);
                                 state.active_tool_ids.clear();
                                 state.last_background_tool_id = None;

@@ -130,6 +130,10 @@ pub struct PromptEnvelope {
     pub skill_delivery: Option<crate::provider::skill_delivery::ProviderSkillDelivery>,
     #[serde(skip)]
     pub switch_skill_budget: Option<crate::provider::switch_turn::SwitchSkillBudget>,
+    /// Runtime-only prompt ID for hook-staged steers so the kernel can mark the inbox rows
+    /// shown only once the provider hook or continuation actually claims them.
+    #[serde(skip)]
+    pub steer_prompt_id: Option<String>,
 }
 
 impl PromptEnvelope {
@@ -150,6 +154,7 @@ impl PromptEnvelope {
             private_assessment_evidence: None,
             skill_delivery: None,
             switch_skill_budget: None,
+            steer_prompt_id: None,
         }
     }
 

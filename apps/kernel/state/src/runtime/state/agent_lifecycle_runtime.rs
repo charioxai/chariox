@@ -1486,6 +1486,25 @@ impl KernelRuntimeState {
         }
         let attempt = self.attempt_urgent_agent_message(&event).await;
         let mut payload = self.urgent_agent_message_receipt(&event, &attempt)?;
+        if matches!(
+            attempt,
+            super::agent_queued_messages::UrgentDeliveryAttempt::InFlight
+        ) {
+            // If the detached delivery settled between the timeout and marking the notice flag,
+            // make sure the sender still gets its waiting follow-up without racing.
+            if self
+                .owned
+                .durable_state_store
+                .agent_inbox_event(event.sequence)?
+                .is_some_and(|(row, _)| row.state == "pending" && row.attempted_at_ms.is_some())
+            {
+                self.notify_sender_if_in_flight_urgent_still_waiting(
+                    target_room,
+                    target.id(),
+                    event.sequence,
+                );
+            }
+        }
         if let Some(note) =
             self.held_for_stopped_agent_note(target_room, target.id(), event.sequence)?
         {
@@ -1500,21 +1519,14 @@ impl KernelRuntimeState {
         &self,
         event: &ledger::InboxEvent,
     ) -> super::agent_queued_messages::UrgentDeliveryAttempt {
-        // A held receiver lane already tells us delivery cannot be confirmed yet.
-        let lane_held = self
-            .owned
-            .provider_store
-            .get_run_for_agent(&event.room_id, &event.agent_id)
-            .is_some_and(|run| self.provider_runtime_lanes.try_acquire(run.id()).is_none());
-        // Keep delivery independent of both the sender and its receipt deadline.
+        // Keep delivery independent of both the sender and its receipt deadline. Wait up to the
+        // receipt window even when the receiver's lane is briefly held by a poll or dispatch so
+        // short contention confirms instead of returning unconfirmed.
         let delivery = self.spawn_agent_inbox_delivery(
             event.room_id.clone(),
             event.agent_id.clone(),
             event.sequence,
         );
-        if lane_held {
-            return super::agent_queued_messages::UrgentDeliveryAttempt::InFlight;
-        }
         match tokio::time::timeout(std::time::Duration::from_millis(750), delivery).await {
             Ok(Ok(Ok(outcome))) => {
                 super::agent_queued_messages::UrgentDeliveryAttempt::from_inbox_outcome(outcome)
@@ -1545,7 +1557,10 @@ impl KernelRuntimeState {
             #[cfg(any(test, feature = "test-support"))]
             let _delivery_guard = delivery_guard;
             match Box::pin(state.deliver_agent_inbox_with_outcome(&room, &agent)).await {
-                Ok(outcome) => Ok(outcome),
+                Ok(outcome) => {
+                    state.notify_sender_if_in_flight_urgent_still_waiting(&room, &agent, sequence);
+                    Ok(outcome)
+                }
                 Err(error) => {
                     let redacted =
                         crate::secret_redaction::redact_secrets(&error.to_string()).into_owned();
@@ -1559,6 +1574,7 @@ impl KernelRuntimeState {
                             .list_session_attachment_ids(&room),
                         format!("Event {sequence} is durable and pending: {redacted}"),
                     );
+                    state.notify_sender_if_in_flight_urgent_still_waiting(&room, &agent, sequence);
                     Err(redacted)
                 }
             }
@@ -2921,6 +2937,24 @@ impl KernelRuntimeState {
                 format!("cancel:{}", task.task_id),
                 move |state| async move {
                     Box::pin(state.cancel_agent_task_resources(&cancelled)).await
+                },
+            );
+        }
+        if task.state == ExecutionState::Working && task.wait.is_some() {
+            let (room_id, agent_id) = (task.room_id.clone(), task.agent_id.clone());
+            self.spawn_child_task_work(
+                format!("yield-settle:{}", task.task_id),
+                move |state| async move {
+                    if matches!(
+                        state
+                            .settle_open_yielded_turn_if_ready(&room_id, &agent_id, now)
+                            .await?,
+                        super::agent_inbox_delivery::YieldedTurnSettle::Settled
+                    ) {
+                        let _ = Box::pin(state.deliver_agent_inbox(&room_id, &agent_id)).await;
+                        let _ = state.owned.session_snapshot(&room_id);
+                    }
+                    Ok(())
                 },
             );
         }

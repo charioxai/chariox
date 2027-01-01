@@ -1035,6 +1035,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         | Operation::MarkRead { .. }
         | Operation::Defer { .. }
         | Operation::MarkDeliveryNotice { .. }
+        | Operation::NotifyMessageWaiting { .. }
         | Operation::ReleaseQueuedMessage { .. }
         | Operation::CancelQueuedMessage { .. }
         | Operation::BindSubmission { .. }

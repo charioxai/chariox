@@ -4048,6 +4048,7 @@ for line in sys.stdin:
             Default::default(),
         );
         urgent.steering = true;
+        urgent.steer_prompt_id = Some("steer-prompt-while-waiting".to_string());
         submit_antigravity_prompt(&run, &mut binding.state, &urgent)
             .expect("steer while continuation-paused must enqueue for the agent's next step");
         assert!(
@@ -4070,6 +4071,11 @@ for line in sys.stdin:
         assert!(
             !still_alive.prompt_completed && still_alive.terminal_failure.is_none(),
             "long-running background command with continuation-paused must never be killed by a silence timer"
+        );
+        assert!(
+            still_alive.claimed_steer_prompt_ids.is_empty(),
+            "row 3369: unread steer still sitting in pending/ must never report claimed before a hook reads it: {:?}",
+            still_alive.claimed_steer_prompt_ids
         );
         assert_eq!(binding.state.child_pid(), initial_pid);
 
@@ -4107,6 +4113,13 @@ for line in sys.stdin:
         assert!(
             !hook_root.join("continuation-paused").exists(),
             "PreInvocation must clear continuation-paused"
+        );
+        let after_claim =
+            drain_antigravity_events(&run, &mut binding.state, None).expect("drain after claim");
+        assert_eq!(
+            after_claim.claimed_steer_prompt_ids,
+            vec!["steer-prompt-while-waiting".to_string()],
+            "row 3369: once PreInvocation claims the steer file, drain must report its prompt_id as claimed"
         );
 
         // Once the background command finishes, the turn completes cleanly on the same child.
