@@ -277,3 +277,53 @@ test('Mirror2Wheel.lastMoved() stays null when Shift+Wheel or native delegation 
   assert.equal(wheel.lastMoved(), null)
   wheel.close()
 })
+
+test('row 3121: inner scrollable container at its top/bottom edge in an unscrollable document stays local instead of forwarding to page', () => {
+  const styles = new WeakMap<FakeEl, FakeStyle>()
+  const { doc, makeEl } = makeFakeDoc(styles)
+  // Unscrollable viewport (like Spotify / Kaggle / Twitch) hosting an inner scroll pane.
+  doc.documentElement.scrollHeight = 300
+  doc.documentElement.clientHeight = 300
+  doc.body.scrollHeight = 300
+  doc.body.clientHeight = 300
+  styles.set(doc.body, { overflowY: 'hidden' })
+  const pane = makeEl({ overflowY: 'scroll' }, { parentElement: doc.body, scrollHeight: 2000, clientHeight: 300, scrollTop: 0 })
+  const item = makeEl({}, { parentElement: pane })
+
+  const wheel = new Mirror2Wheel(() => 1, () => {})
+  // At top (scrollTop === 0), wheeling up stays native instead of returning 'page' (which would settleLocalScroll & clearScrollOwnership).
+  assert.equal(
+    wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: -240 } as WheelEvent, item as unknown as Element, 100, doc as unknown as Document),
+    'native',
+    'inner scroller at top edge must not forward to kernel page',
+  )
+  // Scroll down into the pane, then start an upward glide that overshoots top (0): follow-up ticks keep easing locally.
+  pane.scrollTop = 100
+  assert.equal(
+    wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: -240 } as WheelEvent, item as unknown as Element, 500, doc as unknown as Document),
+    'scrolled',
+  )
+  assert.equal(
+    wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: -240 } as WheelEvent, item as unknown as Element, 516, doc as unknown as Document),
+    'scrolled',
+    'active inner-scroller glide hitting top edge must stay scrolled instead of forwarding to page',
+  )
+  // At bottom (scrollTop === max), wheeling down also stays native.
+  wheel.cancel()
+  pane.scrollTop = 1700
+  assert.equal(
+    wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 240 } as WheelEvent, item as unknown as Element, 900, doc as unknown as Document),
+    'native',
+    'inner scroller at bottom edge must not forward to kernel page',
+  )
+  // A truly unscrollable map/canvas page with no scrollable inner container still forwards to 'page',
+  // even when wrapped in an overflow:auto box whose content does not overflow.
+  const mapWrap = makeEl({ overflowY: 'auto' }, { parentElement: doc.body, scrollHeight: 300, clientHeight: 300 })
+  const map = makeEl({ overflowY: 'hidden' }, { parentElement: mapWrap, scrollHeight: 300, clientHeight: 300 })
+  assert.equal(
+    wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: -120 } as WheelEvent, map as unknown as Element, 1000, doc as unknown as Document),
+    'page',
+    'unscrollable map without overflowing scrollable ancestors still forwards to page',
+  )
+  wheel.close()
+})

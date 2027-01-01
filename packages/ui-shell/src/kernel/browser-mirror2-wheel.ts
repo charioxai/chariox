@@ -374,8 +374,8 @@ export class Mirror2Wheel {
       return d > 0 ? max > 0 && at < max && max - at <= 1 : d < 0 ? at > 0 && at <= 1 : false
     }
     const chainable = Boolean(topDoc && containsDoc(topDoc, startTarget.ownerDocument))
+    let boundaryScroller: { el: Element; dx: number; dy: number } | null = null
     for (let target: Element | null = startTarget, depth = 0; target && depth < 64; depth++) {
-      let bodyBoundary: { el: Element; sx: boolean; sy: boolean } | null = null
       for (let el: Element | null = target; el;) {
         if (root(el)) { el = flatParent(el); continue }
         const style = view(el).getComputedStyle(el)
@@ -415,7 +415,10 @@ export class Mirror2Wheel {
             }
             return dx && !sx || dy && !sy || (style.scrollSnapType || 'none').trim().toLowerCase() !== 'none' ? 'native' : { el, dx, dy }
           }
-          if (independentBody && (dx !== 0 && sx || dy !== 0 && sy)) bodyBoundary = { el, sx, sy }
+          const [emx, emy] = limit(el)
+          if ((!boundaryScroller || !this.glides.has(boundaryScroller.el) && this.glides.has(el)) && (dx !== 0 && sx && emx > 0.5 || dy !== 0 && sy && emy > 0.5)) {
+            boundaryScroller = { el, dx: sx && emx > 0.5 ? dx : 0, dy: sy && emy > 0.5 ? dy : 0 }
+          }
         }
         // Top-layer elements (:modal, :popover-open) use the viewport as their containing block, skipping DOM ancestors.
         if (isTopLayer(el)) break
@@ -461,7 +464,7 @@ export class Mirror2Wheel {
       // flooding the kernel with non-coalescable wheel barriers. Only an unscrollable document forwards to 'page'.
       const [mx, my] = limit(top)
       if (dx !== 0 && !hiddenX && mx > 0.5 || dy !== 0 && !hiddenY && my > 0.5) return this.glides.has(top) ? { el: top, dx: hiddenX ? 0 : dx, dy: hiddenY ? 0 : dy } : 'native'
-      if (bodyBoundary) return this.glides.has(bodyBoundary.el) ? { el: bodyBoundary.el, dx: bodyBoundary.sx ? dx : 0, dy: bodyBoundary.sy ? dy : 0 } : 'native'
+      if (boundaryScroller) return this.glides.has(boundaryScroller.el) ? boundaryScroller : 'native'
       return 'page'
     }
     return 'page'

@@ -4373,13 +4373,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       /(?:^|[\s,])(?:transform|perspective|filter|backdrop-filter|rotate|scale|translate|contain)(?=$|[\s,])/.test(style.willChange || '') ||
       style.contentVisibility === 'auto' || style.contentVisibility === 'hidden';
     const topLayer = el => { try { return el.matches(':modal, :popover-open, :fullscreen'); } catch { return false; } };
-    const clip = (node, x, y, nearest = false) => {
-      const into = (value, low, high) => value >= low && value < high ? value : nearest ? Math.min(Math.max(value, low), high - 1) : null;
+    const scrollableAxis = ov => ov === 'auto' || ov === 'scroll' || ov === 'overlay';
+    const clip = (node, x, y, nearest = false, fallback = null, preferFallback = false) => {
+      const clamp = (value, low, high) => Math.min(Math.max(value, low), Math.max(low, high - 1));
       for (let view = node.ownerDocument.defaultView; ; view = view.parent) {
-        x = into(x, 0, view.innerWidth); y = into(y, 0, view.innerHeight);
+        const origX = x, origY = y;
+        let minX = 0, maxX = view.innerWidth, minY = 0, maxY = view.innerHeight;
+        let paneMinX = 0, paneMaxX = view.innerWidth, paneMinY = 0, paneMaxY = view.innerHeight;
+        let clippedOutX = false, clippedOutY = false;
         let pos = node.nodeType === 1 ? view.getComputedStyle(node).position : 'static';
         let escapedTopLayer = node.nodeType === 1 && topLayer(node);
-        for (let el = flatAncestor(node), depth = 0; !escapedTopLayer && x !== null && y !== null && el && depth < DEPTH && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; depth++, el = flatAncestor(el)) {
+        for (let el = flatAncestor(node), depth = 0; !escapedTopLayer && el && depth < DEPTH && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; depth++, el = flatAncestor(el)) {
           const style = view.getComputedStyle(el);
           // A display:contents wrapper (e.g. a slot) generates no box: it neither clips nor contains.
           if (style.display === 'contents') continue;
@@ -4399,13 +4403,49 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (clipX || clipY) {
             const r = el.getBoundingClientRect(), sx = el.offsetWidth > 0 ? r.width / el.offsetWidth : 1, sy = el.offsetHeight > 0 ? r.height / el.offsetHeight : 1;
             const left = r.x + el.clientLeft * sx, top = r.y + el.clientTop * sy;
-            if (clipX) x = into(x, left, left + el.clientWidth * sx);
-            if (clipY) y = into(y, top, top + el.clientHeight * sy);
+            const right = left + el.clientWidth * sx, bottom = top + el.clientHeight * sy;
+            if (clipX) {
+              const nMin = Math.max(minX, left), nMax = Math.min(maxX, right);
+              if (nMin < nMax) { minX = nMin; maxX = nMax; } else clippedOutX = true;
+            }
+            if (clipY) {
+              const nMin = Math.max(minY, top), nMax = Math.min(maxY, bottom);
+              if (nMin < nMax) { minY = nMin; maxY = nMax; } else clippedOutY = true;
+            }
+            const isScrollPane =
+              (scrollableAxis(style.overflowX) && el.scrollWidth > el.clientWidth + 1) ||
+              (scrollableAxis(style.overflowY) && el.scrollHeight > el.clientHeight + 1);
+            if (isScrollPane) {
+              const pxMin = Math.max(paneMinX, left), pxMax = Math.min(paneMaxX, right);
+              const pyMin = Math.max(paneMinY, top), pyMax = Math.min(paneMaxY, bottom);
+              if (pxMin + 1 <= pxMax && pyMin + 1 <= pyMax) {
+                paneMinX = pxMin; paneMaxX = pxMax;
+                paneMinY = pyMin; paneMaxY = pyMax;
+              }
+            }
           }
           if (isTopLayer) { escapedTopLayer = true; break; }
           pos = style.position;
         }
-        if (x === null || y === null) return null;
+        const inView = !clippedOutX && !clippedOutY && origX >= minX && origX < maxX && origY >= minY && origY < maxY;
+        const hasFallback = view === window && fallback && Number.isFinite(fallback.x) && Number.isFinite(fallback.y);
+        if (!inView) {
+          if (!nearest) return null;
+          if (hasFallback && preferFallback) {
+            x = clamp(fallback.x, paneMinX, paneMaxX);
+            y = clamp(fallback.y, paneMinY, paneMaxY);
+          } else {
+            x = clippedOutX
+              ? clamp(hasFallback ? fallback.x : origX, paneMinX, paneMaxX)
+              : (hasFallback && fallback.x >= minX && fallback.x < maxX ? fallback.x : clamp(origX, minX, maxX));
+            y = clippedOutY
+              ? clamp(hasFallback ? fallback.y : origY, paneMinY, paneMaxY)
+              : (hasFallback && fallback.y >= minY && fallback.y < maxY ? fallback.y : clamp(origY, minY, maxY));
+          }
+        } else if (nearest && preferFallback && hasFallback) {
+          x = clamp(fallback.x, paneMinX, paneMaxX);
+          y = clamp(fallback.y, paneMinY, paneMaxY);
+        }
         if (view === window) return { x, y };
         node = view.frameElement; if (!node) throw new Error('mirror2 frame unavailable');
         const step = frameStep(node); x = step.x + step.sx * x; y = step.y + step.sy * y;
@@ -4417,18 +4457,29 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const point = request => {
       let node = live(request.node_id);
       if (node.nodeType !== 1) throw new Error('mirror2 element required');
-      let [bx, by, width, height] = hostBox(node), moved = false;
-      // A closed root's content can paint outside its host's box: the viewer's offset stays relative to the host.
-      const ink = closedInk(node, [bx, by, width, height]), [ix, iy] = ink ? [ink[0] - bx, ink[1] - by] : [0, 0];
-      if (ink) [bx, by, width, height] = ink;
-      for (let up = 0; !(width > 0 && height > 0) && up < 32; up++) { const next = flatAncestor(node); if (!next) break; node = next; [bx, by, width, height] = box(node); moved = true; }
-      if (!(width > 0 && height > 0)) throw new Error('mirror2 invisible node');
-      const ox = !moved && Number.isFinite(request.x) ? Math.min(Math.max(request.x - ix, 0.5), width - 0.5) : width / 2;
-      const oy = !moved && Number.isFinite(request.y) ? Math.min(Math.max(request.y - iy, 0.5), height - 0.5) : height / 2;
-      let x = bx + ox, y = by + oy;
-      // A wheel step aimed at a node the page has scrolled past goes to the nearest visible point of the same panes and
-      // frames: the viewer's earlier steps moved the node, and showing it again would take them back.
-      const at = clip(node, x, y, request.wheel === true);
+      let x, y;
+      const isRootWheel = request.wheel === true && (node === node.ownerDocument?.documentElement || node === node.ownerDocument?.body);
+      if (isRootWheel) {
+        // Root wheel targets carry document-viewport coordinates so a mirror copy scrolled ahead of the real page
+        // never shifts the wheel point by (copyScrollY - realScrollY).
+        const view = node.ownerDocument?.defaultView || window;
+        const vw = Math.max(1, view.innerWidth || 0), vh = Math.max(1, view.innerHeight || 0);
+        x = Number.isFinite(request.x) ? Math.min(Math.max(request.x, 0.5), vw - 0.5) : vw / 2;
+        y = Number.isFinite(request.y) ? Math.min(Math.max(request.y, 0.5), vh - 0.5) : vh / 2;
+      } else {
+        let [bx, by, width, height] = hostBox(node), moved = false;
+        // A closed root's content can paint outside its host's box: the viewer's offset stays relative to the host.
+        const ink = closedInk(node, [bx, by, width, height]), [ix, iy] = ink ? [ink[0] - bx, ink[1] - by] : [0, 0];
+        if (ink) [bx, by, width, height] = ink;
+        for (let up = 0; !(width > 0 && height > 0) && up < 32; up++) { const next = flatAncestor(node); if (!next) break; node = next; [bx, by, width, height] = box(node); moved = true; }
+        if (!(width > 0 && height > 0)) throw new Error('mirror2 invisible node');
+        const ox = !moved && Number.isFinite(request.x) ? Math.min(Math.max(request.x - ix, 0.5), width - 0.5) : width / 2;
+        const oy = !moved && Number.isFinite(request.y) ? Math.min(Math.max(request.y - iy, 0.5), height - 0.5) : height / 2;
+        x = bx + ox; y = by + oy;
+      }
+      // A wheel step aimed at a node that moved or scrolled past stays at the mouse's viewport position inside
+      // any still-visible enclosing clip/scroll pane and frame, never producing negative or offscreen coordinates.
+      const at = clip(node, x, y, request.wheel === true, request.fallback ?? null, request.preferFallback === true);
       if (!at) throw new Error('mirror2 offscreen node');
       return { x: Math.floor(at.x), y: Math.floor(at.y), visible: document.visibilityState === 'visible' };
     };
@@ -4438,9 +4489,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       return (cachedScroll = [scrollX, scrollY]);
     };
-    // Re-validates at dispatch time: nothing protected is at the point now.
-    const hitCheck = (pt, id) => {
-      live(id);
+    // Re-validates at dispatch time: clicks still require the target node to stay connected;
+    // wheel steps only require the resolved viewport point to stay in bounds (Row 2652).
+    const hitCheck = (pt, id, wheel = false) => {
+      if (!wheel) live(id);
       if (![pt.x, pt.y].every(Number.isFinite) || pt.x < 0 || pt.y < 0 || pt.x >= innerWidth || pt.y >= innerHeight) throw new Error('mirror2 offscreen node');
       return true;
     };
@@ -4695,11 +4747,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Content-box origin of a cross-origin frame element in this viewport.
     // With the point the viewer clicked in that frame's own viewport, a frame clipped away at it is reported offscreen
     // (a wheel step moves to the nearest visible point instead); the point in this viewport follows the origin and scale.
-    const frameOrigin = (id, local, wheel = false) => {
+    const frameOrigin = (id, local, wheel = false, fallback = null, preferFallback = false) => {
       const node = live(id); if (node.localName !== 'iframe' || !foreign.has(id)) throw new Error('mirror2 frame required');
       const up = frameMap(node), own = frameStep(node), origin = [up.tx + up.sx * own.x, up.ty + up.sy * own.y, up.sx * own.sx, up.sy * own.sy];
       if (!local) return origin;
-      const at = clip(node, own.x + own.sx * local[0], own.y + own.sy * local[1], wheel);
+      const at = clip(node, own.x + own.sx * local[0], own.y + own.sy * local[1], wheel, fallback, preferFallback);
       if (!at) throw new Error('mirror2 offscreen node');
       return [...origin, at.x, at.y];
     };
