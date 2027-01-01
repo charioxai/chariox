@@ -72,7 +72,7 @@ const tab: WindowTab = {
   title: "Assistants",
 }
 
-async function mountAssistant(t: TestContext, name: string) {
+async function mountAssistant(t: TestContext, name: string, machine = assistant.machine) {
   const prevRaf = window.requestAnimationFrame
   const prevCaf = window.cancelAnimationFrame
   window.requestAnimationFrame = cb => Number(setTimeout(() => cb(Date.now()), 0))
@@ -92,8 +92,8 @@ async function mountAssistant(t: TestContext, name: string) {
       <AssistantsWindow
         tab={tab}
         navigator={stubNavigator}
-        kernels={kernels}
-        assistants={[{ ...assistant, name }]}
+        kernels={kernels.map(kernel => ({ ...kernel, name: machine, machineName: machine }))}
+        assistants={[{ ...assistant, name, machine }]}
         selectedKey={assistantKey(assistant)}
         focused
         onSelect={() => {}}
@@ -118,8 +118,9 @@ test("3055: the default assistant and machine remain readable beside the phone f
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
   const styles = [stylesheet, terminalOsStyles, phoneShellStyles, assistantsStyles].join("\n")
-  for (const name of ["abcd", "Principal Architecture Reviewer"]) {
-    const host = await mountAssistant(t, name)
+  const longName = "Principal Architecture Reviewer"
+  for (const [name, machine] of [["abcd", assistant.machine], [longName, assistant.machine], [longName, "Mac"]] as const) {
+    const host = await mountAssistant(t, name, machine)
     await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
       <style>${styles} body { margin: 0; }</style>
       <div class="terminal-os" data-compact="true"><div class="shell variant-a" data-phone-window="true">
@@ -131,13 +132,20 @@ test("3055: the default assistant and machine remain readable beside the phone f
         const value = el.querySelector<HTMLElement>(selector + " .room-footer-value")!
         return { width: value.clientWidth, full: value.scrollWidth, text: value.textContent }
       }
-      return { width: el.clientWidth, assistant: field("[data-assistant-footer-name]"), machine: field("[data-assistant-footer-machine]"), overflow: el.scrollWidth - el.clientWidth }
+      const group = el.querySelector(".assistants-footer-identity")!
+      const machineValue = group.querySelector("[data-assistant-footer-machine] .room-footer-value")!
+      const unused = group.getBoundingClientRect().right - machineValue.getBoundingClientRect().right
+      return { unused, width: el.clientWidth, assistant: field("[data-assistant-footer-name]"), machine: field("[data-assistant-footer-machine]"), overflow: el.scrollWidth - el.clientWidth }
     })
     assert.equal(identity.width, 390, "footer spans the phone window")
     assert.equal(identity.assistant.text, name)
     if (name === "abcd") assert.ok(identity.assistant.width > 0 && identity.assistant.width >= identity.assistant.full, "abcd must fit in full")
     else assert.ok(identity.assistant.width > 0)
-    assert.ok(identity.machine.width >= 48, "the beginning of the machine name must be visible")
+    assert.equal(identity.machine.text, machine)
+    if (machine === "Mac") {
+      assert.equal(identity.machine.width, identity.machine.full)
+      assert.ok(identity.assistant.width >= identity.assistant.full || identity.unused <= 1, "a clipped assistant must use the space left by a short machine name")
+    } else assert.ok(identity.machine.width >= 48, "the beginning of the machine name must be visible")
     assert.equal(identity.overflow, 0)
     for (const action of ["clear-default-assistant", "rename-assistant", "delete-assistant"]) {
       const box = await footer.locator(`[data-action="${action}"]`).boundingBox()

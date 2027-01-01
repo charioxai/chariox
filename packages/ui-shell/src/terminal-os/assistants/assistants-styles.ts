@@ -40,7 +40,11 @@ export const assistantsStyles = `
 .terminal-os .assistants-footer-icon-button:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .assistants-default-action > .icon-star { display: none; }
 @media (max-width: 700px) {
-  .terminal-os .assistants-footer-identity { grid-template-columns: minmax(0, max-content) minmax(min(45%, 7em), 1fr); }
+  .terminal-os .assistants-footer-identity { display: flex; }
+  /* Reserve the start of a long machine name, but give any space a short name leaves back to the assistant. */
+  .terminal-os .assistants-footer-identity > [data-assistant-footer-machine] {
+    container: none; width: auto; flex: 1 0 min(45%, 7em); max-width: max-content;
+  }
   .terminal-os .assistants-footer-meta:has(.assistants-default-action) .assistants-footer-default-badge,
   .terminal-os .assistants-default-action > span { display: none; }
   .terminal-os .assistants-default-action > .icon-star { display: block; }
