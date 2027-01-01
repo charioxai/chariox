@@ -1162,6 +1162,29 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
         first.payload["app_id"].as_str()
     );
     assert!(!manifest.app_id.is_empty());
+    let guide = first.payload["screen"].as_str().unwrap();
+    assert!(
+        guide.starts_with("# What a Chariox App is"),
+        "app_create must teach the App contract before an agent edits the screen"
+    );
+    assert!(guide.split_whitespace().count() <= 400);
+    for term in [
+        "agentActions",
+        "app.ts",
+        "bundle/schemas/tools.json",
+        "window.chariox.call",
+        "bundle/ui/view.js",
+        "bundle/ui/view.css",
+        "phone",
+        "light and dark",
+    ] {
+        assert!(guide.contains(term), "missing {term} from the App guide");
+    }
+    assert_eq!(
+        std::fs::read_to_string(source.join("AGENTS.md")).unwrap(),
+        guide,
+        "an agent opening the project later gets the same guide"
+    );
     // The builder can wire the first screen from the creation result alone.
     let declared: serde_json::Value =
         serde_json::from_slice(&std::fs::read(source.join("bundle/schemas/tools.json")).unwrap())
@@ -1177,6 +1200,11 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(names, ["list", "add"]);
+    for tool in declared["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        assert!(guide.contains(&format!("'{name}'")));
+        assert!(!tool["description"].as_str().unwrap_or("").trim().is_empty());
+    }
     assert_eq!(declared["tools"][1]["inputSchema"]["required"][0], "title");
     let view = source.join("bundle/ui/view.js");
     assert!(std::fs::read_to_string(&view)
@@ -1205,6 +1233,7 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
     let retry = create().await.unwrap();
     assert!(retry.ok);
     assert_eq!(retry.payload["app_id"], first.payload["app_id"]);
+    assert_eq!(retry.payload["screen"], guide);
     assert_eq!(retry.payload["directory"], first.payload["directory"]);
     assert_eq!(std::fs::read_to_string(entry).unwrap(), "// in progress");
     assert!(std::fs::read_to_string(view).unwrap().contains("Meals"));

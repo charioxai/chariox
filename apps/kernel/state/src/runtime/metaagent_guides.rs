@@ -13,6 +13,11 @@ pub struct MetaagentGuide {
     pub body: &'static str,
 }
 
+pub(crate) const APP_GUIDE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../packages/app-sdk-js/template/APP_GUIDE.md"
+));
+
 pub const METAAGENT_GUIDES: &[MetaagentGuide] = &[
     MetaagentGuide {
         id: "workflows/basic-components",
@@ -146,9 +151,9 @@ pub const METAAGENT_GUIDES: &[MetaagentGuide] = &[
     },
     MetaagentGuide {
         id: "agent-apps/generate-app",
-        title: "Generate an agent app",
-        summary: "Recipe for building an app by planning, delegating to regular agents, and validating through workers.",
-        tags: &["agent-app", "webapp", "delegation", "workflow"],
+        title: "What a Chariox App is",
+        summary: "Make a personal App with the SDK and give people and agents the same actions.",
+        tags: &["agent-app", "app", "sdk", "agentActions", "delegation", "workflow"],
         commands: &[
             "agent spawn",
             "prompt",
@@ -157,7 +162,7 @@ pub const METAAGENT_GUIDES: &[MetaagentGuide] = &[
             "workflow runs",
             "workflow get-run",
         ],
-        body: include_str!("../../../src/runtime/metaagent_guides/agent-apps/generate-app.md"),
+        body: APP_GUIDE,
     },
     MetaagentGuide {
         id: "device/phone-settings",

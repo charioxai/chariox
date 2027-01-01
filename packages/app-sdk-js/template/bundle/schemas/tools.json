@@ -2,6 +2,7 @@
   "tools": [
     {
       "name": "list",
+      "description": "Show all saved items.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false
@@ -9,6 +10,7 @@
     },
     {
       "name": "add",
+      "description": "Save an item and show the updated list.",
       "inputSchema": {
         "type": "object",
         "properties": {
