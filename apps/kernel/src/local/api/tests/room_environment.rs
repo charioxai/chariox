@@ -1677,6 +1677,7 @@ fn room_environment_reconciles_human_and_agent_presence() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

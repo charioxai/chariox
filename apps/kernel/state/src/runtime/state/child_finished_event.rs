@@ -204,6 +204,9 @@ impl KernelRuntimeState {
                 "public_answer": event_answer,
             }),
         );
+        if let Some(notify) = task.notify {
+            event.payload["notify"] = serde_json::json!(notify);
+        }
         self.owned.tell_work_going_on(task, &mut event.payload)?;
         self.attach_late_finish_note(
             task,

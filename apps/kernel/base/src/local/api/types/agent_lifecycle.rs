@@ -12,6 +12,8 @@ pub struct SpawnAgentRequest {
     /// First prompt to admit as part of spawning the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     /// Set only by the receiving kernel after admitting a peer spawn.
     #[serde(skip)]
     pub peer_spawn: Option<PeerSpawnOrigin>,
@@ -102,6 +104,7 @@ impl SpawnAgentsRequestItem {
         SpawnAgentRequest {
             instructions: self.instructions,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: self.max_context_tokens,
             no_subscribe: false,

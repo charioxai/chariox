@@ -143,6 +143,8 @@ pub struct PromptQueueItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     external_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     external_provider_session_id: Option<String>,
@@ -444,6 +446,8 @@ pub struct PendingPromptSubmission {
     prompt_origin: PromptOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     external_provider: Option<String>,
     external_provider_session_id: Option<String>,
     external_provider_turn_id: Option<String>,
@@ -470,6 +474,7 @@ impl PendingPromptSubmission {
             launch_wait: prompt.launch_wait,
             prompt_origin: prompt.prompt_origin,
             prompt_author: prompt.prompt_author,
+            task_notify: prompt.task_notify,
             external_provider: prompt.external_provider,
             external_provider_session_id: prompt.external_provider_session_id,
             external_provider_turn_id: prompt.external_provider_turn_id,
@@ -494,6 +499,7 @@ impl PendingPromptSubmission {
             launch_wait: self.launch_wait,
             prompt_origin: self.prompt_origin,
             prompt_author: self.prompt_author,
+            task_notify: self.task_notify,
             external_provider: self.external_provider,
             external_provider_session_id: self.external_provider_session_id,
             external_provider_turn_id: self.external_provider_turn_id,
@@ -527,6 +533,7 @@ impl PromptQueueItem {
             launch_wait: None,
             prompt_origin: PromptOrigin::Chariox,
             prompt_author: None,
+            task_notify: None,
             external_provider: None,
             external_provider_session_id: None,
             external_provider_turn_id: None,
@@ -1443,6 +1450,20 @@ impl PromptQueueItem {
 
     pub fn status(&self) -> PromptStatus {
         self.status
+    }
+
+    pub fn with_task_notify(
+        mut self,
+        notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
+    ) -> Self {
+        self.task_notify = notify;
+        self
+    }
+
+    pub fn task_notify(
+        &self,
+    ) -> Option<crate::durable_state::agent_lifecycle::finish_notice::Notify> {
+        self.task_notify
     }
 
     pub fn with_prompt_author(mut self, name: &str) -> Self {

@@ -43,6 +43,8 @@ pub struct TaskUnblock {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTaskExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<super::finish_notice::Notify>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<super::goals::AgentGoal>,
     pub task_id: String,
     pub room_id: String,
@@ -782,6 +784,16 @@ pub enum Operation {
         prompt: String,
         run: Option<String>,
         now: u64,
+    },
+    /// Like Begin, with the notification choice of a direct assignment.
+    BeginAssigned {
+        owner: String,
+        room: String,
+        agent: String,
+        prompt: String,
+        run: Option<String>,
+        now: u64,
+        notify: super::finish_notice::Notify,
     },
     BindDelegate {
         parent_task: String,

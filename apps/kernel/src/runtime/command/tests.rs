@@ -227,6 +227,7 @@ fn normalizes_session_runtime_commands_as_interactive_commands() {
         &LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

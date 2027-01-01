@@ -160,6 +160,7 @@ async fn kernel_websocket_streams_workflow_run_updates() {
         LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

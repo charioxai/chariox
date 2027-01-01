@@ -208,6 +208,7 @@ async fn kernel_websocket_replays_persisted_events_after_server_restart() {
             "request": LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
                 instructions: None,
                 initial_task: None,
+                notify: None,
                 peer_spawn: None,
                 max_context_tokens: None,
                 no_subscribe: false,

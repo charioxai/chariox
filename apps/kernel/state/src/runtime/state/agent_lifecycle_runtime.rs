@@ -81,6 +81,20 @@ impl KernelRuntimeOwnedState {
                 run: None,
                 now: crate::session::unix_epoch_ms(),
             }
+        } else if let Some(notify) = prepared.prompt.task_notify() {
+            Operation::BeginAssigned {
+                owner: self
+                    .session_store
+                    .get_session(&prepared.session_id)?
+                    .owner_user_id()
+                    .into(),
+                room: prepared.session_id.clone(),
+                agent: prepared.prompt.target_agent_id().into(),
+                prompt: prompt.into(),
+                run: None,
+                now: crate::session::unix_epoch_ms(),
+                notify,
+            }
         } else {
             Operation::Begin {
                 owner: self

@@ -3022,6 +3022,7 @@ fn new_task(
     now: u64,
 ) -> AgentTaskExecution {
     AgentTaskExecution {
+        notify: None,
         goal: None,
         task_id: prompt.clone(),
         room_id: room,

@@ -335,6 +335,7 @@ fn spawning_named_agent_on_unauthenticated_account_names_agent_and_account() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,
@@ -415,6 +416,7 @@ fn spawning_named_agent_on_unauthenticated_account_names_agent_and_account() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

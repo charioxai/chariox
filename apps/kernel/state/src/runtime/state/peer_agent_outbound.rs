@@ -26,6 +26,7 @@ pub struct PeerRoomWorkflowStart<'a> {
     pub workflow_ref: &'a str,
     pub endpoint_ref: &'a str,
     pub prompt: Option<String>,
+    pub notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     pub request_id: String,
 }
 
@@ -535,6 +536,7 @@ impl KernelRuntimeState {
             effort: spawn.effort,
             alias: spawn.alias,
             prompt: spawn.prompt,
+            notify: spawn.notify,
             execution_mode: None,
             permission_level: spawn.permission_level,
             caller_authority: caller.authority,

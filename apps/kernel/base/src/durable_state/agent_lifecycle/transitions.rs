@@ -84,6 +84,10 @@ fn end_registration(
 }
 
 pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
+    let task_notify = match &op {
+        Operation::BeginAssigned { notify, .. } => Some(*notify),
+        _ => None,
+    };
     let question = matches!(
         &op,
         Operation::BlockForQuestion { .. } | Operation::AskOwner { .. }
@@ -256,7 +260,16 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             reason,
             now,
         } => super::goals::retry_continuation(tx, task, prompt, attempt, max_attempts, reason, now),
-        Operation::Begin {
+        Operation::BeginAssigned {
+            owner,
+            room,
+            agent,
+            prompt,
+            run,
+            now,
+            ..
+        }
+        | Operation::Begin {
             owner,
             room,
             agent,
@@ -300,7 +313,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     // continuation owns the task now, and this turn begins nothing.
                     return Ok(Outcome::Task(task));
                 } else {
-                    new_admitted_task(tx, room, agent, prompt, run.clone(), now)?
+                    let mut created = new_admitted_task(tx, room, agent, prompt, run.clone(), now)?;
+                    created.notify = task_notify;
+                    created
                 }
             };
             // Queue recovery can race an owner cancellation/block. Provider

@@ -1189,6 +1189,8 @@ pub enum RelayPeerRequest {
         effort: Option<String>,
         alias: Option<String>,
         prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
         execution_mode: Option<crate::provider::AgentExecutionMode>,
         permission_level: Option<crate::provider::AgentPermissionLevel>,
         caller_authority: PeerCallerAuthority,

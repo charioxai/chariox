@@ -26,6 +26,7 @@ fn agent_task_projection_shape_is_bound_to_protocol452() {
         crate::test_support::expected_local_protocol_version()
     );
     let task = AgentTaskExecution {
+        notify: None,
         goal: None,
         task_id: "task".into(),
         room_id: "room".into(),

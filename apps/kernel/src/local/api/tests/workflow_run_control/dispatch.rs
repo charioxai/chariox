@@ -18,6 +18,7 @@ fn local_request_api_routes_and_schedules_downstream_workflow_nodes() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,
@@ -46,6 +47,7 @@ fn local_request_api_routes_and_schedules_downstream_workflow_nodes() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,
@@ -667,6 +669,7 @@ fn workflow_node_dispatch_blocks_and_retries_on_workspace_claim_release() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

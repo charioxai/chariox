@@ -66,6 +66,7 @@ async fn spawn(
     let request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens,
         no_subscribe: false,

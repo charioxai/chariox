@@ -438,6 +438,7 @@ async fn agent_spawn_refreshes_focus_projection_for_followup_prompt_routing() {
     let spawn_request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,

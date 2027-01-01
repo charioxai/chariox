@@ -875,6 +875,7 @@ pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest
             effort: None,
             alias: Some("allow".into()),
             prompt: Some("allow".into()),
+            notify: None,
             execution_mode: None,
             permission_level: None,
             caller_authority: authority,

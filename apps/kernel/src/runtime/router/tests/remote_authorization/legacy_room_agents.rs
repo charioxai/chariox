@@ -91,6 +91,7 @@ async fn f4_legacy_agents_inner() {
             let spawn = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
                 instructions: None,
                 initial_task: None,
+                notify: None,
                 peer_spawn: None,
                 max_context_tokens: None,
                 session_id: id.clone(),

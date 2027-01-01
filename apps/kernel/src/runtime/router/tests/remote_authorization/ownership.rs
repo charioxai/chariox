@@ -181,6 +181,7 @@ async fn remote_owned_session_objects_record_caller_user_inner() {
     let spawn_one = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
@@ -215,6 +216,7 @@ async fn remote_owned_session_objects_record_caller_user_inner() {
     let spawn_two = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
@@ -617,6 +619,7 @@ async fn remote_user_cannot_control_other_users_agents_or_endpoint_inner() {
     let spawn_user_two = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,

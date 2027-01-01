@@ -755,6 +755,7 @@ async fn respond_to_interaction_completes_promptly_while_session_lane_is_blocked
         max_context_tokens: None,
         no_subscribe: false,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         worktree_placement: None,
         metaagent: false,

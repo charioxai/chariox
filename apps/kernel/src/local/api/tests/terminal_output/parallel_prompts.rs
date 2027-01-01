@@ -34,6 +34,7 @@ fn terminal_output_drain_streams_parallel_agent_prompts_for_same_attachment() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

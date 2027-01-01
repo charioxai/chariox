@@ -80,6 +80,7 @@ fn structured_output_pump_applies_finished_jobs_from_other_runs() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

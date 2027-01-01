@@ -83,6 +83,7 @@ fn local_daemon_protocol_kernel_targeted_spawn_shape_is_versioned() {
     let request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: Some("Inspect the current change and report.".to_string()),
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
@@ -143,6 +144,7 @@ fn local_daemon_protocol_slice_targeted_spawn_shape_is_versioned() {
     let request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,

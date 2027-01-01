@@ -41,6 +41,7 @@ async fn user_agent_lifecycle_events_notify_metaagent_but_meta_commands_do_not_i
     let human_spawn = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
@@ -192,6 +193,7 @@ async fn forged_metaagent_caller_id_does_not_suppress_lifecycle_events() {
     let request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,

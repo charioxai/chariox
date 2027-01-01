@@ -630,6 +630,7 @@ async fn local_spawn_answer(world: &World, key: Option<&str>) -> serde_json::Val
     let request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: true,

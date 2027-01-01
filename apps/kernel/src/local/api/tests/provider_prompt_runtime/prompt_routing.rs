@@ -206,6 +206,7 @@ fn focusing_another_agent_during_a_prompt_keeps_the_working_run_active() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,
@@ -404,6 +405,7 @@ fn spawning_agent_during_active_prompt_keeps_snapshot_on_working_run() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

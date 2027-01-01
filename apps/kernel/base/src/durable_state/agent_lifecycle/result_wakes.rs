@@ -339,3 +339,36 @@ fn an_existing_spawn_brief_still_reports_its_result_by_default() {
     let row = record(&f.store, finish);
     assert_eq!(front(&f.store), Some(row));
 }
+
+#[test]
+fn first_assignment_keeps_its_choice_when_a_queued_turn_starts_after_restart() {
+    use super::finish_notice::Notify;
+    let dir = crate::test_temp_dir::TestTempDir::new("notice-restart");
+    let path = dir.path().join("state.sqlite");
+    let begin = |notify| Operation::BeginAssigned {
+        owner: "owner".into(),
+        room: ROOM.into(),
+        agent: "elm".into(),
+        prompt: "spawn-prompt-elm".into(),
+        run: None,
+        now: 10,
+        notify,
+    };
+    {
+        let store = DurableKernelStateStore::open_owned(path.clone()).unwrap();
+        store.agent_lifecycle(begin(Notify::InboxOnly)).unwrap();
+    }
+    let store = DurableKernelStateStore::open_owned(path).unwrap();
+    let Outcome::Task(task) = store.agent_lifecycle(begin(Notify::EveryTurn)).unwrap() else {
+        panic!("no task")
+    };
+    assert_eq!(task.notify, Some(Notify::InboxOnly));
+    let mut old = serde_json::to_value(&task).unwrap();
+    old.as_object_mut().unwrap().remove("notify");
+    assert_eq!(
+        serde_json::from_value::<AgentTaskExecution>(old)
+            .unwrap()
+            .notify,
+        None
+    );
+}

@@ -97,6 +97,7 @@ fn kernel_websocket_state_and_cancel_ack_while_structured_provider_io_is_slow() 
             LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
                 instructions: None,
                 initial_task: None,
+                notify: None,
                 peer_spawn: None,
                 max_context_tokens: None,
                 no_subscribe: false,

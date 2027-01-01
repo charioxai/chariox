@@ -254,6 +254,7 @@ async fn other_owner() {
     let request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
