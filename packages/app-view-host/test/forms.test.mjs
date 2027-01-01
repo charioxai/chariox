@@ -107,15 +107,21 @@ test('App forms handle Enter and Save locally without sending data or navigating
 
     const changes = [];
     page.context().on('page', () => changes.push('new page'));
-    page.on('framenavigated', () => changes.push('navigation'));
+    page.on('framenavigated', frame => changes.push('navigation to ' + frame.url().split(':')[0]));
     page.on('framedetached', () => changes.push('detached frame'));
     for (const method of ['GET', 'POST']) {
       for (const target of ['_self', '_blank', '_top']) {
         const form = app.locator('form');
         await form.evaluate((el, attrs) => { Object.assign(el, attrs); }, { method, target, action: destination });
-        await save.click();
-        await form.evaluate(el => el.submit());
-        await form.evaluate(el => el.requestSubmit());
+        for (const action of ['button', 'submit', 'requestSubmit']) {
+          if (action === 'button') await save.click();
+          else await form.evaluate((el, action) => el[action](), action);
+          // Let Chromium finish a scheduled navigation before attempting the next submission.
+          await page.waitForTimeout(100);
+          const step = [hostUrl, method, target, action].join(' ');
+          assert.deepEqual({ received, changes }, { received: [], changes: [] }, step);
+          assert.equal(await form.count(), 1, step);
+        }
       }
     }
     await page.waitForTimeout(200);
