@@ -76,7 +76,11 @@ export function StoreFeeds({ navigator, kernels, machine, query, detail, inspect
         <section className="store-detail-section"><h3>Example of a new version</h3><p>Garden uses pine-kit 2.4.0. Version 2.4.1 is available.</p></section>
         <section className="store-detail-section"><h3>Example of a security warning</h3><p>A security warning affects pine-kit 2.4.0 in Garden. Version 2.4.1 fixes it.</p></section>
       </>}
-    <p>Your machine checks for updates. Your list of libraries stays on it.</p>
+    <section className="store-detail-section">
+      <h3>When updates arrive</h3>
+      <p>We aim to deliver security warnings within 15 minutes. New versions arrive in an hourly update.</p>
+      <p>Your machine checks for matches. The service can see that this machine subscribes to Feeds. It can’t see which projects or libraries you follow.</p>
+    </section>
   </div>
 
   const search = [title, description, publisher, ...subscriptions.map(describe)].join(" ").toLowerCase()
