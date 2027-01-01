@@ -8,7 +8,7 @@ use crate::local::{
 };
 use base64::Engine as _;
 
-/// A Room terminal and the client that asks for it over the relay.
+/// A Room and the client that asks for it over the relay.
 struct Asker {
     router: CommandRouter,
     cache: Arc<CommandResultCache>,
@@ -19,14 +19,34 @@ struct Asker {
 }
 
 impl Asker {
-    fn new() -> Self {
+    fn new(agent_count: u32) -> Self {
         let worktree = crate::test_support::TestWorktree::new("relay_unpaged_reply");
         let app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
-        let session = app
+        let mut session = app
             .sessions_mut()
             .create_session(worktree.session_request())
             .unwrap();
         let session_id = session.id().to_string();
+        if agent_count > 0 {
+            let agents = (0..agent_count)
+                .map(|i| {
+                    app.agents_mut()
+                        .restore_agent(crate::agent::AgentInstance::new(
+                            format!("agent-{i}"),
+                            format!("a{i}"),
+                            &session_id,
+                            Some(format!("orchid-{i:0120}")),
+                            "codex",
+                            None,
+                            None,
+                            None,
+                            crate::agent::GridPosition::new(i, 0, 1, 1),
+                        ))
+                })
+                .collect();
+            session.set_agents(agents);
+            app.sessions_mut().restore_session(session);
+        }
         let router =
             CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
         let kernel_public_key =
@@ -52,6 +72,17 @@ impl Asker {
             host_agent: None,
             operation,
         });
+        let (response, size) = self.send(request).await?;
+        let LocalDaemonResponse::RoomTerminal { result } = response else {
+            panic!("a terminal answer");
+        };
+        Ok((result, size))
+    }
+
+    async fn send(
+        &self,
+        request: LocalDaemonRequest,
+    ) -> Result<(LocalDaemonResponse, usize), RelayError> {
         let body = serde_json::json!({ "request": request }).to_string();
         let encrypted = relay_crypto::encrypt_payload_for_peer(
             &self.client_key,
@@ -80,12 +111,48 @@ impl Asker {
         .plaintext;
         // Snapshot and output replies carry their bytes in CXT1 framing, as the client opens them.
         let json = crate::transport::terminal_output_wire::open(&plaintext).unwrap();
-        let LocalDaemonResponse::RoomTerminal { result } = serde_json::from_slice(&json).unwrap()
-        else {
-            panic!("a terminal answer");
-        };
-        Ok((result, plaintext.len()))
+        Ok((serde_json::from_slice(&json).unwrap(), plaintext.len()))
     }
+}
+
+// Neither the initial view nor a later refresh has a cursor for the agent roster.
+async fn check_large_room(open: bool) {
+    const AGENTS: u32 = 2200;
+    let asker = Asker::new(AGENTS);
+    let session_id = asker.session_id.clone();
+    let request = if open {
+        LocalDaemonRequest::AttachSessionView(crate::local::AttachSessionViewRequest {
+            session_id,
+            client_id: "orchid".into(),
+            capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+            preferred_agent_id: None,
+            latest_prompt_count: None,
+        })
+    } else {
+        LocalDaemonRequest::GetSessionState(crate::local::GetSessionStateRequest { session_id })
+    };
+    let (answer, size) = asker.send(request).await.unwrap();
+    assert!(size > MAX_REPLY_BYTES, "fixture only produced {size} bytes");
+    let state = match answer {
+        LocalDaemonResponse::SessionViewAttached { state, .. } if open => *state,
+        state if !open => state,
+        _ => panic!("missing initial Room view"),
+    };
+    let LocalDaemonResponse::SessionState { session, .. } = state else {
+        panic!("missing Room state");
+    };
+    assert_eq!(session.id(), asker.session_id);
+    assert_eq!(session.agents().len(), AGENTS as usize);
+}
+
+#[tokio::test]
+async fn open_a_room_larger_than_one_relay_page() {
+    check_large_room(true).await;
+}
+
+#[tokio::test]
+async fn refresh_a_room_larger_than_one_relay_page() {
+    check_large_room(false).await;
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11 (relayproof r4, F1): a 240-column Room terminal with 5,000
@@ -104,7 +171,7 @@ fn a_wide_terminal_snapshot_above_the_reply_ceiling_is_answered_over_the_relay()
                 .build()
                 .unwrap()
                 .block_on(async {
-                    let asker = Asker::new();
+                    let asker = Asker::new(0);
                     let (RoomTerminalResult::Opened { terminal }, _) = asker
                         .terminal(RoomTerminalOperation::Open {
                             cols: 240,

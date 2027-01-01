@@ -641,14 +641,15 @@ pub(super) async fn handle_prepared_daemon_request(
     }
 }
 
-/// A reply is never bigger than this once serialized; one that is would hold the relay (and the
-/// client's link) for the whole answer, so the client is told to ask for it in pages.
+/// A pageable answer must fit one page. Larger answers are refused so a client can ask
+/// for less at a time.
 pub(crate) const MAX_REPLY_BYTES: usize = 1024 * 1024;
-/// The answers a caller cannot ask for in pages: a terminal snapshot, a captured image and an
-/// answer of OpenCode's server to its own window have no offset, length or cursor, so refusing
-/// them at the ceiling would leave no way to get them.
-/// They travel as bounded chunks like any bulk reply and stay below what one transfer carries.
-const UNPAGED_REPLY_KINDS: [&str; 3] = [
+/// These answers have no offset, length or cursor. Room history is paged, but the Room
+/// state needed both to open and to refresh a view is a single snapshot. Like terminal
+/// snapshots, large replies travel as bounded chunks on the bulk lane.
+const UNPAGED_REPLY_KINDS: [&str; 5] = [
+    "session.view.attach",
+    "session.state.get",
     "terminal.room.snapshot",
     "screenshot.capture",
     "native_provider.server",
