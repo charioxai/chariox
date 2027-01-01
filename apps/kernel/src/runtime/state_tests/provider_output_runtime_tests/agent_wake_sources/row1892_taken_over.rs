@@ -775,7 +775,10 @@ async fn spawned_background_work_wakes_the_leader_once_at_settlement() {
     );
     let result = wakes[0];
     assert_eq!(result.payload["child_task_id"], task.task_id);
-    assert!(result.payload.get("background_work_still_running").is_none());
+    assert!(result
+        .payload
+        .get("background_work_still_running")
+        .is_none());
     if let Some(event) = front {
         assert_eq!(event.sequence, result.sequence);
     } else {
