@@ -85,7 +85,7 @@ fn signing_inode_moved_into_the_open_bundle_is_rejected_before_reading() {
         read_bundle_open(
             &opened,
             &Limits::default(),
-            Some(fs::identity(&signing.file).unwrap())
+            Some(fs::identity(&signing.file, &private).unwrap())
         )
         .unwrap_err()
         .code,
@@ -480,5 +480,50 @@ fn developer_pack_and_validate_refuse_unwired_voice_capabilities() {
         validate_err.message.contains("\"voice\""),
         "unexpected validate error: {}",
         validate_err.message
+    );
+}
+
+#[test]
+fn row_3377_io_error_reasons_cover_common_errno_values_without_leaking_key_bytes() {
+    assert_eq!(fs::errno_reason(libc::ENOENT), "not found");
+    assert_eq!(fs::errno_reason(libc::EACCES), "no permission");
+    assert_eq!(fs::errno_reason(libc::EPERM), "no permission");
+    assert_eq!(fs::errno_reason(libc::EEXIST), "already exists");
+    assert_eq!(fs::errno_reason(libc::ENOSPC), "disk full");
+    assert_eq!(fs::errno_reason(libc::EDQUOT), "disk full");
+
+    let scratch = Scratch::new();
+    let keys_dir = scratch.0.join("keys");
+    disk::DirBuilder::new()
+        .mode(0o700)
+        .create(&keys_dir)
+        .unwrap();
+    let key_path = keys_dir.join("private.key");
+    let sentinel_seed = b"SECRET-SEED-BYTES-MUST-NEVER-LEAK";
+    disk::write(&key_path, sentinel_seed).unwrap();
+    disk::set_permissions(&key_path, disk::Permissions::from_mode(0o600)).unwrap();
+
+    let err = keys::keygen(
+        "com.example",
+        "Developer",
+        &key_path,
+        &scratch.0.join("publisher.json"),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Io);
+    assert!(
+        err.message.contains(&key_path.display().to_string()),
+        "expected key path: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("already exists"),
+        "expected reason: {}",
+        err.message
+    );
+    assert!(
+        !err.message.contains("SECRET-SEED"),
+        "key content must never appear in error: {}",
+        err.message
     );
 }

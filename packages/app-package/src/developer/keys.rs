@@ -87,9 +87,12 @@ pub fn keygen(
         ));
     }
     let mut seed = Zeroizing::new([0u8; 32]);
-    OsRng
-        .try_fill_bytes(seed.as_mut())
-        .map_err(|_| fs::io_error())?;
+    OsRng.try_fill_bytes(seed.as_mut()).map_err(|_| {
+        PackageError::new(
+            ErrorCode::Io,
+            "could not generate signing key: random number generator failed",
+        )
+    })?;
     let signing = SigningKey::from_bytes(&seed);
     let publisher = Publisher {
         id: publisher_id.to_owned(),
@@ -114,10 +117,13 @@ pub fn keygen(
         ));
     }
     private.publish()?;
-    public.publish().map_err(|_| {
+    public.publish().map_err(|error| {
         PackageError::new(
             ErrorCode::Io,
-            "private key was created; enrollment publication failed; existing files were preserved",
+            format!(
+                "private key was created; {}; existing files were preserved",
+                error.message
+            ),
         )
     })?;
     Ok(KeygenReport {
@@ -149,7 +155,9 @@ pub(crate) struct SigningInput {
 pub(crate) fn read_signing_key(path: &Path) -> Result<SigningInput> {
     let (directory, file) = fs::open_file(path, true)?;
     let bytes = Zeroizing::new(fs::read_open(
-        file.try_clone().map_err(|_| fs::io_error())?,
+        file.try_clone()
+            .map_err(|error| fs::std_io_error("read", path, error))?,
+        path,
         32,
     )?);
     let seed: &[u8; 32] = bytes.as_slice().try_into().map_err(|_| {

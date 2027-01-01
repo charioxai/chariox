@@ -165,7 +165,8 @@ fn read_bundle_open(
                 match directory.entry(&name)? {
                     fs::Entry::Directory(child) => self.visit(&child, &path)?,
                     fs::Entry::File(file) => {
-                        if self.signing_identity == Some(fs::identity(&file)?) {
+                        let entry_path = directory.join_cstr(&name);
+                        if self.signing_identity == Some(fs::identity(&file, &entry_path)?) {
                             return Err(PackageError::new(
                                 ErrorCode::InvalidPath,
                                 "bundle contains the signing key inode",
@@ -181,7 +182,11 @@ fn read_bundle_open(
                                     "bundle exceeds byte limit",
                                 )
                             })?;
-                        let bytes = fs::read_open(file, self.limits.max_file_bytes.min(remaining))?;
+                        let bytes = fs::read_open(
+                            file,
+                            &entry_path,
+                            self.limits.max_file_bytes.min(remaining),
+                        )?;
                         self.bytes += bytes.len();
                         self.files.insert(path, bytes);
                     }
@@ -279,7 +284,11 @@ pub fn pack_directory(
             "manifest publisher key ID does not match the private signing key",
         ));
     }
-    let files = read_bundle_open(&bundle, limits, Some(fs::identity(&signing.file)?))?;
+    let files = read_bundle_open(
+        &bundle,
+        limits,
+        Some(fs::identity(&signing.file, private_key)?),
+    )?;
     let manifest = &with_migrations(manifest, &files, limits)?;
     let bytes = crate::pack(manifest, &files, &signing.key, limits)?;
     let mut policy = VerificationPolicy::new(

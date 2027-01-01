@@ -908,3 +908,353 @@ fn row_2323_symlinked_temp_ancestor_works_while_links_inside_bundle_stay_refused
     );
     assert!(!via_link.join("refused.cxapp").exists());
 }
+
+#[test]
+fn row_3377_pack_and_validate_io_errors_name_path_and_reason() {
+    let fixture = Fixture::new();
+    let publisher = fixture.keygen();
+    let manifest = developer::generate_manifest(
+        ManifestOptions::new(
+            "com.example.errors".into(),
+            "1.0.0".into(),
+            publisher.publisher.clone(),
+            285,
+        ),
+        &Limits::default(),
+    )
+    .unwrap();
+    developer::write_manifest(&fixture.path("app.json"), &manifest, &Limits::default()).unwrap();
+
+    // 1. Bundle missing.
+    let err = fixture.cli(
+        &[
+            "pack",
+            "--bundle",
+            "missing-bundle",
+            "--manifest",
+            "app.json",
+            "--key",
+            "keys/private",
+            "--output",
+            "out.cxapp",
+            "--kernel-protocol",
+            "285",
+        ],
+        4,
+    );
+    assert_eq!(err["error"]["code"], "IO");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("missing-bundle"),
+        "expected bundle path: {msg}"
+    );
+    assert!(msg.contains("not found"), "expected reason: {msg}");
+
+    // 2. Manifest missing.
+    let err = fixture.cli(
+        &[
+            "pack",
+            "--bundle",
+            "bundle",
+            "--manifest",
+            "missing-manifest.json",
+            "--key",
+            "keys/private",
+            "--output",
+            "out.cxapp",
+            "--kernel-protocol",
+            "285",
+        ],
+        4,
+    );
+    assert_eq!(err["error"]["code"], "IO");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("missing-manifest.json"),
+        "expected manifest path: {msg}"
+    );
+    assert!(msg.contains("not found"), "expected reason: {msg}");
+
+    // 3. Signing key missing (path shown, no secret content).
+    let err = fixture.cli(
+        &[
+            "pack",
+            "--bundle",
+            "bundle",
+            "--manifest",
+            "app.json",
+            "--key",
+            "keys/missing-signing.key",
+            "--output",
+            "out.cxapp",
+            "--kernel-protocol",
+            "285",
+        ],
+        4,
+    );
+    assert_eq!(err["error"]["code"], "IO");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("keys/missing-signing.key"),
+        "expected key path: {msg}"
+    );
+    assert!(msg.contains("not found"), "expected reason: {msg}");
+
+    // 4. Output already exists.
+    fs::write(fixture.path("existing.cxapp"), b"keep-existing").unwrap();
+    let err = fixture.cli(
+        &[
+            "pack",
+            "--bundle",
+            "bundle",
+            "--manifest",
+            "app.json",
+            "--key",
+            "keys/private",
+            "--output",
+            "existing.cxapp",
+            "--kernel-protocol",
+            "285",
+        ],
+        4,
+    );
+    assert_eq!(err["error"]["code"], "IO");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("existing.cxapp"),
+        "expected output path: {msg}"
+    );
+    assert!(msg.contains("already exists"), "expected reason: {msg}");
+    assert_eq!(
+        fs::read(fixture.path("existing.cxapp")).unwrap(),
+        b"keep-existing"
+    );
+
+    // Create a real archive to test validate errors.
+    fixture.cli(
+        &[
+            "pack",
+            "--bundle",
+            "bundle",
+            "--manifest",
+            "app.json",
+            "--key",
+            "keys/private",
+            "--output",
+            "valid.cxapp",
+            "--kernel-protocol",
+            "285",
+        ],
+        0,
+    );
+
+    // 5. Trust file missing.
+    let err = fixture.cli(
+        &[
+            "validate",
+            "valid.cxapp",
+            "--trust",
+            "missing-trust.json",
+            "--kernel-protocol",
+            "285",
+        ],
+        4,
+    );
+    assert_eq!(err["error"]["code"], "IO");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("missing-trust.json"),
+        "expected trust path: {msg}"
+    );
+    assert!(msg.contains("not found"), "expected reason: {msg}");
+
+    // 6. Archive missing (validate and inspect).
+    let err = fixture.cli(
+        &[
+            "validate",
+            "missing-archive.cxapp",
+            "--trust",
+            "publisher.json",
+            "--kernel-protocol",
+            "285",
+        ],
+        4,
+    );
+    assert_eq!(err["error"]["code"], "IO");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("missing-archive.cxapp"),
+        "expected archive path: {msg}"
+    );
+    assert!(msg.contains("not found"), "expected reason: {msg}");
+
+    let err = fixture.cli(&["inspect", "missing-inspect.cxapp"], 4);
+    assert_eq!(err["error"]["code"], "IO");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("missing-inspect.cxapp"),
+        "expected archive path: {msg}"
+    );
+    assert!(msg.contains("not found"), "expected reason: {msg}");
+
+    // 7. Folder without permission as a normal user (pack and validate).
+    // Allow traversal into the temp root and readable fixtures for an unprivileged UID,
+    // while locking the target directories to 0o000.
+    struct RestorePerms(Vec<PathBuf>);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    fs::set_permissions(&fixture.root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(fixture.path("app.json"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(
+        fixture.path("publisher.json"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    fs::set_permissions(
+        fixture.path("valid.cxapp"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let as_root = unsafe { libc::geteuid() } == 0;
+    if as_root {
+        let normal_user_bin = fixture.path("chariox-app-package-bin");
+        fs::copy(env!("CARGO_BIN_EXE_chariox-app-package"), &normal_user_bin).unwrap();
+        fs::set_permissions(&normal_user_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let locked_bundle = fixture.path("locked-bundle");
+    let locked_dir = fixture.path("locked-dir");
+    fs::create_dir(&locked_bundle).unwrap();
+    fs::create_dir(&locked_dir).unwrap();
+    fs::write(locked_dir.join("hidden.cxapp"), b"not-readable").unwrap();
+    let _restore = RestorePerms(vec![locked_bundle.clone(), locked_dir.clone()]);
+    fs::set_permissions(&locked_bundle, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let run_as_normal_user = |args: &[&str], expected_status: i32| -> Value {
+        let mut command = if as_root {
+            Command::new("./chariox-app-package-bin")
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_chariox-app-package"))
+        };
+        command.current_dir(&fixture.root).args(args);
+        if as_root {
+            // Drop to nobody (65534) so POSIX permission checks are enforced by the kernel.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setgid(65534) != 0 || libc::setuid(65534) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected_status),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["ok"], expected_status == 0);
+        value
+    };
+
+    // Positive control: the normal user can execute the tool and read readable files.
+    let ok = run_as_normal_user(&["inspect", "valid.cxapp"], 0);
+    assert_eq!(ok["result"]["status"], "untrusted-claims-only");
+
+    let err = run_as_normal_user(
+        &[
+            "pack",
+            "--bundle",
+            "locked-bundle",
+            "--manifest",
+            "app.json",
+            "--key",
+            "keys/private",
+            "--output",
+            "out.cxapp",
+            "--kernel-protocol",
+            "285",
+        ],
+        4,
+    );
+    assert_eq!(err["error"]["code"], "IO");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("locked-bundle"),
+        "expected locked bundle path: {msg}"
+    );
+    assert!(msg.contains("no permission"), "expected reason: {msg}");
+
+    let err = run_as_normal_user(
+        &[
+            "validate",
+            "locked-dir/hidden.cxapp",
+            "--trust",
+            "publisher.json",
+            "--kernel-protocol",
+            "285",
+        ],
+        4,
+    );
+    assert_eq!(err["error"]["code"], "IO");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("locked-dir/hidden.cxapp"),
+        "expected locked archive path: {msg}"
+    );
+    assert!(msg.contains("no permission"), "expected reason: {msg}");
+
+    // 8. Nested locked folder inside a bundle and v2 pack error path.
+    let v2_manifest = fixture.path("v2-app.json");
+    fixture.cli(
+        &[
+            "manifest",
+            "--app-id",
+            "com.example.errors.v2",
+            "--version",
+            "1.0.0",
+            "--publisher",
+            "publisher.json",
+            "--kernel-protocol",
+            "285",
+            "--output",
+            "v2-app.json",
+        ],
+        0,
+    );
+    fs::set_permissions(&v2_manifest, fs::Permissions::from_mode(0o644)).unwrap();
+    let err = fixture.cli(
+        &[
+            "pack",
+            "--bundle",
+            "missing-v2-bundle",
+            "--manifest",
+            "v2-app.json",
+            "--key",
+            "keys/private",
+            "--output",
+            "v2.cxapp",
+            "--kernel-protocol",
+            "285",
+        ],
+        4,
+    );
+    assert_eq!(err["error"]["code"], "IO");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("missing-v2-bundle"),
+        "expected v2 bundle path: {msg}"
+    );
+    assert!(msg.contains("not found"), "expected reason: {msg}");
+}
