@@ -438,3 +438,32 @@ fn a_persons_prompt_names_the_leader_notice_only_when_chosen() {
     request["notify"] = "unknown".into();
     assert!(serde_json::from_value::<crate::local::SubmitPromptRequest>(request).is_err());
 }
+
+#[test]
+fn a_peer_receipt_keeps_its_first_decision_when_the_creator_follow_ends() {
+    let f = tests::Fixture::new();
+    let mut event = occurrence(
+        ROOM,
+        LEAD,
+        "south/orchard/elm",
+        "task-terminal-pick",
+        "peer_event",
+        json!({"task_id":"first","success":true,"unrelated_turn":true,
+               "turn":{"agent_id":"elm","turn_ref":"pick"}}),
+    );
+    let first = record(&f.store, event.clone());
+    assert!(first.quiet_notice());
+    event
+        .payload
+        .as_object_mut()
+        .unwrap()
+        .remove("unrelated_turn");
+    event.payload["task_id"] = "later".into();
+    let retry = record(&f.store, event.clone());
+    assert_eq!(retry.sequence, first.sequence);
+    assert!(retry.quiet_notice());
+    assert_eq!(retry.payload["task_ids"], json!(["first", "later"]));
+    assert!(front(&f.store).is_none());
+    event.payload["success"] = false.into();
+    assert!(f.store.agent_lifecycle(Operation::Occur(event)).is_err());
+}
