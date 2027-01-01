@@ -80,7 +80,7 @@ impl KernelRuntimeState {
         if self.provider_history_appends.has_refusal(provider_run_id) {
             if let Err(error) = self.flush_provider_history(provider_run_id).await {
                 if matches!(error, DaemonError::StorageFull { .. }) {
-                    self.defer_for_storage(session_id, provider_run_id, pending);
+                    self.defer_for_storage(session_id, provider_run_id, pending, false);
                 }
                 return Err(error);
             }
@@ -433,6 +433,7 @@ impl KernelRuntimeState {
                             &run_session_id,
                             &finished_run_id,
                             std::iter::once(job).chain(pending).collect(),
+                            false,
                         );
                         return Ok(records);
                     }
@@ -470,6 +471,7 @@ impl KernelRuntimeState {
                             &run_session_id,
                             &finished_run_id,
                             pending.collect(),
+                            false,
                         );
                     }
                     return Err(error);
@@ -1334,7 +1336,12 @@ impl KernelRuntimeState {
                     if !settle_prompt {
                         return Ok(records);
                     }
-                    self.defer_for_storage(session_id, provider_run_id, Vec::new());
+                    self.defer_for_storage(
+                        session_id,
+                        provider_run_id,
+                        Vec::new(),
+                        prompt_completed && terminal_failure.is_none(),
+                    );
                     if let Some(message) = terminal_failure.as_ref() {
                         owned.structured_output_records.retain_terminal_outcome(
                             provider_run_id,

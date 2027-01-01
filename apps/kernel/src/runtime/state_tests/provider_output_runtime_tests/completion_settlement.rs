@@ -3915,7 +3915,13 @@ async fn row2628_history_full_for_an_hour_mid_answer_preserves_order() {
     check_refused_turn_settlement(Refusal::MidAnswer).await;
 }
 
+#[tokio::test]
+async fn row2628_restart_after_refused_answer_recovers_without_redispatch() {
+    check_refused_turn_settlement(Refusal::Restart).await;
+}
+
 enum Refusal {
+    Restart,
     Writer,
     History,
     Failed,
@@ -3933,7 +3939,7 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
     let worktree = crate::test_support::TestWorktree::new("g18-refused-settlement");
     let mut config = crate::config::DaemonConfig::for_tests();
     config.room_agent_tools = true;
-    let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon bootstrap should succeed");
     if mid_answer {
         // The next finished poll comes from this test. An automatic empty
         // poll would consume its in-flight identity before the second chunk.
@@ -3983,6 +3989,19 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
         .prompt_state_owner
         .active_prompt_for_agent(&snapshot, agent.id())
         .expect("the turn is running");
+    if matches!(refusal, Refusal::Restart) {
+        runtime
+            .owned
+            .mark_active_prompt_delivery(
+                session.id(),
+                agent.id(),
+                prompt.id(),
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(run.id().to_owned()),
+                Some("row2628-delivered".into()),
+            )
+            .unwrap();
+    }
     runtime
         .owned
         .durable_state_store
@@ -4083,6 +4102,37 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
                 .and_then(|wait| wait.resource.as_ref()),
             Some(crate::runtime::process_resources::WaitReason::Disk)
         ));
+        if matches!(refusal, Refusal::Restart) {
+            drop(runtime);
+            drop(app);
+            let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+            let restored = owned_runtime_state(&app).await;
+            let targets = restored.durable_restart_recovery_targets();
+            assert!(
+                targets.contains(&(session.id().into(), agent.id().into(), prompt.id().into())),
+                "{targets:?}"
+            );
+            let recovery = restored
+                .drive_durable_restart_recovery(
+                    &targets,
+                    &Default::default(),
+                    std::time::Duration::from_millis(100),
+                    std::time::Duration::from_millis(1),
+                )
+                .await;
+            assert_eq!(recovery.finished_local_prompts_ended, 1, "{recovery:?}");
+            assert_eq!(
+                recovery.accepted_local_redispatched
+                    + recovery.uncertain_original_redispatched
+                    + recovery.provider_continuations_dispatched
+                    + recovery.provider_continuations_in_flight,
+                0
+            );
+            let snapshot = restored.owned.build_session_snapshot(session.id()).unwrap();
+            assert!(snapshot.active_prompt_for_agent(agent.id()).is_none());
+            assert_eq!(copies(), 1);
+            return;
+        }
         if mid_answer {
             tokio::time::pause();
             for _ in 0..60 {

@@ -1130,6 +1130,45 @@ impl KernelRuntimeState {
             }
             return summary;
         }
+        let records = &self.owned.provider_storage_waits.records;
+        let key = super::provider_storage_recovery::turn_key(session.id(), agent_id, prompt.id());
+        if let Some(record) = records.get(&key) {
+            match self
+                .restore_answer(session.id(), agent_id, &prompt, record)
+                .await
+            {
+                Ok(true) => {
+                    summary.finished_local_prompts_ended += 1;
+                    records.write(key, None);
+                }
+                Ok(false) => {
+                    let target = (
+                        session.id().to_owned(),
+                        agent_id.to_owned(),
+                        prompt.id().to_owned(),
+                    );
+                    let reason = "The disk was full when Chariox restarted. The end of this answer was not saved.";
+                    self.end_prompts_interrupted_by_restart(
+                        &mut summary,
+                        std::iter::once((target, reason)),
+                    )
+                    .await;
+                    if summary.unrecoverable_local_prompts_cancelled == 1 {
+                        records.write(key, None);
+                    }
+                }
+                Err(error) => {
+                    summary.failed_reconciliations += 1;
+                    summary.failed_local_prompts.push((
+                        session.id().to_owned(),
+                        agent_id.to_owned(),
+                        prompt.id().to_owned(),
+                    ));
+                    log_restart_recovery_failure(session.id(), agent_id, prompt.id(), &error);
+                }
+            }
+            return summary;
+        }
         // A question the turn blocked on died with the old process. Resuming the
         // provider would hand the model a refusal nobody gave; end the turn as
         // interrupted by the restart instead. A graceful stop withdrew the card

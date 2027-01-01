@@ -1078,6 +1078,7 @@ pub use provider_login_state::{
 };
 pub mod provider_history_runtime;
 pub mod provider_mcp_continuation_runtime;
+mod provider_storage_recovery;
 mod provider_storage_wait;
 pub use provider_mcp_continuation_runtime::arms_catalog_reload;
 pub mod claude_trust_card;
@@ -1506,6 +1507,9 @@ impl KernelRuntimeState {
             .bind_outside_events(durable_state_store.clone());
         room_terminals.bind_outside_events(durable_state_store.clone());
         call_text_lock::connect(&durable_state_store, &config_projection);
+        let provider_storage_waits = Arc::new(provider_storage_wait::ProviderStorageWaits::open(
+            durable_state_store.path(),
+        ));
         let workspace_live_sync_journal =
             match crate::git_observer::WorkspaceLiveSyncJournal::restore_from_durable_state(
                 &durable_state_store,
@@ -1922,7 +1926,7 @@ impl KernelRuntimeState {
                 claude_token_checks: Arc::default(),
                 prompt_state_owner,
                 active_turns,
-                provider_storage_waits: Default::default(),
+                provider_storage_waits,
                 prompt_activity,
                 provider_output_deadlines: ProviderOutputDeadlineStore::default(),
                 provider_stalls: Arc::default(),

@@ -296,6 +296,26 @@ impl ProviderHistoryAppends {
         }
         *lease.tail = Some(job);
     }
+    pub(super) fn refused_answer(
+        &self,
+        run_id: &str,
+    ) -> super::provider_storage_recovery::Recovery {
+        let run = self
+            .tails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .cloned();
+        run.and_then(|run| {
+            run.refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(|batch| super::provider_storage_recovery::Recovery::from_events(&batch.events))
+        })
+        .unwrap_or_default()
+    }
+
     pub(super) fn has_refusal(&self, run_id: &str) -> bool {
         self.tails
             .lock()

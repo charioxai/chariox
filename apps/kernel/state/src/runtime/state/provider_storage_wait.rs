@@ -8,10 +8,15 @@ use crate::provider::FinishedProviderOutputPollJob;
 use std::sync::{Mutex as StdMutex, PoisonError};
 use tokio::time::Instant;
 
-#[derive(Default)]
-pub(super) struct ProviderStorageWaits(StdMutex<BTreeMap<String, Wait>>);
+use super::provider_storage_recovery::{turn_key, RestartRecords};
+pub(super) struct ProviderStorageWaits {
+    runs: StdMutex<BTreeMap<String, Wait>>,
+    pub(super) records: RestartRecords,
+}
 
 struct Wait {
+    key: Option<[u8; 32]>,
+    saved: bool,
     prompt_id: Option<String>,
     jobs: Vec<FinishedProviderOutputPollJob>,
     since_ms: u64,
@@ -21,31 +26,44 @@ struct Wait {
 }
 
 impl ProviderStorageWaits {
-    pub(super) fn waiting_since(&self, run: &str, prompt: &str) -> Option<u64> {
-        self.0
+    pub(super) fn open(database: &std::path::Path) -> Self {
+        Self {
+            runs: StdMutex::default(),
+            records: RestartRecords::open(database),
+        }
+    }
+    pub(super) fn waiting_since(&self, run: &str, prompt: &str) -> Option<(u64, bool)> {
+        self.runs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(run)
             .filter(|wait| !wait.cancelled && wait.prompt_id.as_deref() == Some(prompt))
-            .map(|wait| wait.since_ms)
+            .map(|wait| (wait.since_ms, wait.saved))
     }
 
     pub(super) fn clear(&self, run: &str) -> bool {
-        self.0
+        let removed = self
+            .runs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(run)
-            .is_some()
+            .remove(run);
+        if let Some(key) = removed.as_ref().and_then(|w| w.key) {
+            self.records.write(key, None);
+        }
+        removed.is_some()
     }
 
     pub(super) fn cancel(&self, run: &str, prompt: &str) -> bool {
-        let mut waits = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut waits = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(wait) = waits
             .get_mut(run)
             .filter(|w| w.prompt_id.as_deref() == Some(prompt))
         else {
             return false;
         };
+        if let Some(key) = wait.key {
+            self.records.stop(key);
+        }
         wait.jobs.clear();
         wait.cancelled = true;
         wait.after = Instant::now();
@@ -58,7 +76,12 @@ impl ProviderStorageWaits {
         condition: DurableWriterCondition,
     ) {
         let now = Instant::now();
-        for (run, wait) in self.0.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+        for (run, wait) in self
+            .runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             if condition == DurableWriterCondition::Writable && wait.after <= now {
                 ready.insert(run.clone());
             } else {
@@ -72,7 +95,7 @@ impl ProviderStorageWaits {
         run: &str,
         condition: DurableWriterCondition,
     ) -> Option<Vec<FinishedProviderOutputPollJob>> {
-        let mut waits = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut waits = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(wait) = waits.get_mut(run) else {
             return Some(Vec::new());
         };
@@ -89,6 +112,7 @@ impl KernelRuntimeState {
         session_id: &str,
         run: &str,
         jobs: Vec<FinishedProviderOutputPollJob>,
+        finished: bool,
     ) {
         let owned = &self.owned;
         let provider = owned.provider_store.get_run(run).ok();
@@ -99,19 +123,28 @@ impl KernelRuntimeState {
                 .active_prompt_for_agent(&owned.session_store.get_session(session_id).ok()?, id)
         });
         let prompt_id = prompt.as_ref().map(|p| p.id().to_owned());
-        let mut waits = owned
-            .provider_storage_waits
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let storage = &owned.provider_storage_waits;
+        let mut waits = storage.runs.lock().unwrap_or_else(PoisonError::into_inner);
         let first = !waits.contains_key(run);
-        let wait = waits.entry(run.to_owned()).or_insert_with(|| Wait {
-            prompt_id,
-            jobs: Vec::new(),
-            since_ms: crate::session::unix_epoch_ms(),
-            after: Instant::now(),
-            delay: Duration::from_secs(1),
-            cancelled: false,
+        let wait = waits.entry(run.to_owned()).or_insert_with(|| {
+            let key = agent
+                .zip(prompt_id.as_deref())
+                .map(|(agent, id)| turn_key(session_id, agent, id));
+            let saved = key.zip(agent).is_some_and(|(key, agent)| {
+                let record =
+                    self.pending_answer(session_id, agent, run, prompt.as_ref(), &jobs, finished);
+                storage.records.write(key, Some(&record))
+            });
+            Wait {
+                key,
+                saved,
+                prompt_id,
+                jobs: Vec::new(),
+                since_ms: crate::session::unix_epoch_ms(),
+                after: Instant::now(),
+                delay: Duration::from_secs(1),
+                cancelled: false,
+            }
         });
         if !wait.cancelled {
             wait.jobs.extend(jobs);

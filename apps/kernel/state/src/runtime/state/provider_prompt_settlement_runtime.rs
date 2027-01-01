@@ -47,7 +47,7 @@ impl KernelRuntimeState {
             // busy after the writer recovers.
             let full = matches!(&settled, Err(DaemonError::StorageFull { .. }));
             if full {
-                self.defer_for_storage(session_id, provider_run_id, Vec::new());
+                self.defer_for_storage(session_id, provider_run_id, Vec::new(), true);
             }
             self.owned
                 .retry_failed_prompt_settlement(provider_run_id, full);

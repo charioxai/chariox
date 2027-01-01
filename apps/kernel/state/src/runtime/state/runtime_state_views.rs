@@ -452,14 +452,18 @@ impl KernelRuntimeState {
                     .floor_provider_wait(self.owned.agent_wakes.started_at_ms, now_ms);
                 continue;
             };
-            if let Some(since_ms) = entry.active_turn.as_ref().and_then(|turn| {
+            if let Some((since_ms, saved)) = entry.active_turn.as_ref().and_then(|turn| {
                 self.owned
                     .provider_storage_waits
                     .waiting_since(&run_id, &turn.prompt_id)
             }) {
                 entry.liveness.waiting_on = Some(crate::runtime::projection::AgentWaitingOn {
                     kind: crate::runtime::projection::AgentWaitKind::Provider,
-                    detail: String::new(),
+                    detail: if saved {
+                        String::new()
+                    } else {
+                        "Keep Chariox running until the answer is saved.".to_owned()
+                    },
                     resource: Some(crate::runtime::process_resources::WaitReason::Disk),
                     since_ms,
                     due_at_ms: None,

@@ -49,7 +49,7 @@ pub type AgentOutputSequenceUpdate = (String, String, Option<u64>);
 
 #[derive(Default)]
 pub(super) struct TranscriptBatch {
-    events: Vec<crate::history::HistoryEvent>,
+    pub(super) events: Vec<crate::history::HistoryEvent>,
     updates: Vec<AgentOutputSequenceUpdate>,
 }
 
