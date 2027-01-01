@@ -1597,7 +1597,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       setAgentParent: async (agent, parent) => { await prompts.setAgentParent(agent, parent); void refresh(agent.kernelId) },
       updateProfile: (agent, selection) => settled(agent, "settings", () => prompts.updateProfile(agent, selection)),
       setConfiguration: (agent, mode, permission) => settled(agent, "settings", () => prompts.setConfiguration(agent, mode, permission)),
-      submit: (target, prompt, attachments, dispatched, selections, stagedPendingId) => settled(target.kind === "agent" || target.kind === "roomDefault" ? target.agent : null, "send", () => prompts.submit(target, prompt, attachments, dispatched, selections, stagedPendingId)),
+      submit: (target, ...args) => settled(target.kind === "agent" || target.kind === "roomDefault" ? target.agent : null, "send", () => prompts.submit(target, ...args)),
     },
     requestKernel,
     workflows: startWorkflowActions(requestKernel),
