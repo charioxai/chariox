@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { holdUnsentPrompt, readPromptDraft, readUnacceptedPrompt, recoverUnsentPrompts, releaseUnsentPrompt, savePromptDraft } from "@chariox/terminal-domain"
+import { emitHydratedPromptDrafts } from "./data/prompt-draft-events.js"
 import { memoryStorage, mount } from "./shell-test-support.js"
 
 for (const compact of [false, true]) {
@@ -195,4 +196,47 @@ test("row 2991: clicking Send on an untouched draft cannot race a clear from ano
   assert.ok(savePromptDraft(storage, person, target, { text: "", attachments: [] }).saved)
   await shell.click('[data-action="send-prompt"]')
   assert.equal(shell.kernel.requests.some(request => "SubmitPrompt" in request), false)
+})
+
+test("row 2991: hydrated unsent draft is not shadowed by an empty focused or cleared local cache entry", async t => {
+  const storage = memoryStorage()
+  const shell = await mount(t, { storage })
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: null }))
+  await shell.openRoom()
+  const view = shell.doc.defaultView!
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+
+  // Case 1: composer focused while still empty before continuity hydration writes storage.
+  await act(async () => field.focus())
+  assert.equal(field.value, "")
+  assert.ok(savePromptDraft(storage, person, target, { text: "hydrated while focused", attachments: [] }).saved)
+  await act(async () => { emitHydratedPromptDrafts(person, [target]) })
+  assert.equal(field.value, "hydrated while focused", "empty held focus draft must not hide a hydrated unsent draft")
+
+  // Case 2: after typing and clearing locally (leaving an empty entry in drafts.current), a later hydrated draft must appear.
+  await act(async () => {
+    field.value = "a"
+    field.dispatchEvent(new view.Event("input", { bubbles: true }))
+    field.value = ""
+    field.dispatchEvent(new view.Event("input", { bubbles: true }))
+    field.blur()
+  })
+  assert.equal(field.value, "")
+  assert.ok(savePromptDraft(storage, person, target, { text: "hydrated after clear", attachments: [] }).saved)
+  await act(async () => { emitHydratedPromptDrafts(person, [target]) })
+  assert.equal(field.value, "hydrated after clear", "empty cached draft entry must not shadow a hydrated unsent draft")
+})
+
+test("row 2991: phone debounced local edit is still saved when another window writes a different non-empty draft", async t => {
+  const { storage, field, view, changed } = await openDraft(t, true)
+  await act(async () => {
+    field.focus()
+    field.value = "phone latest edit"
+    field.dispatchEvent(new view.Event("input", { bubbles: true }))
+  })
+  // Another window saves a different non-empty draft (not a send/clear) before the 180 ms phone persist fires.
+  assert.ok(savePromptDraft(storage, person, target, { text: "other window edit", attachments: [] }).saved)
+  await changed()
+  await act(async () => { view.dispatchEvent(new view.Event("pagehide")) })
+  assert.equal(readPromptDraft(storage, person, target).text, "phone latest edit", "phone unsent edit must not be discarded by another window's non-empty save")
 })
