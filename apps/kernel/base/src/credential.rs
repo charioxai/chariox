@@ -141,16 +141,19 @@ fn unreadable_text_name(text: &str) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
+/// Whether the text of an entry that cannot be read still says that its value is under `key`.
+fn unreadable_text_says_vault_key(text: &str, key: &str) -> bool {
+    text.split(['\n', ',', '{', '}'])
+        .filter_map(|piece| piece.split_once(':'))
+        .any(|(name, value)| {
+            matches!(bare_scalar(name), "key" | "vault_key") && bare_scalar(value) == key
+        })
+}
+
 /// Whether the text of an entry that cannot be read names the Vault key `key`. Its file name counts
 /// too: the kernel stores most values under the id of their entry.
 fn unreadable_text_names_vault_key(id: &str, text: &str, key: &str) -> bool {
-    id == key
-        || text
-            .split(['\n', ',', '{', '}'])
-            .filter_map(|piece| piece.split_once(':'))
-            .any(|(name, value)| {
-                matches!(bare_scalar(name), "key" | "vault_key") && bare_scalar(value) == key
-            })
+    id == key || unreadable_text_says_vault_key(text, key)
 }
 
 impl CharioxCredentialRegistry {
@@ -365,7 +368,7 @@ impl CharioxCredentialRegistry {
 
     /// Moves the file of an entry that cannot be read into the Vault's folder, with its rights and
     /// every byte, so that a mistake can be undone; nothing deletes it there, and the value stays in
-    /// the Vault. `None` when `id` can be read or does not exist. Only a request that names the
+    /// the Vault, where nobody finds it by name (`vault_key_is_set_aside`). `None` when `id` can be read or does not exist. Only a request that names the
     /// entry, from the owner or an agent the owner asked, comes here; `remove` and every write refuse.
     pub fn set_aside_unreadable(&self, id: &str) -> Result<Option<SetAsideEntry>, DaemonError> {
         const OPERATION: &str = "credential.remove";
@@ -402,6 +405,60 @@ impl CharioxCredentialRegistry {
     /// Beside the Vault file: `credentials` holds entries only, and a copy of it takes no others.
     fn set_aside_folder(&self) -> PathBuf {
         self.root.with_file_name("vault").join("set-aside")
+    }
+
+    /// The set-aside files of the entries that kept their value under the Vault key `key`.
+    fn set_aside_files_naming(&self, key: &str) -> Result<Vec<PathBuf>, DaemonError> {
+        let folder = match fs::read_dir(self.set_aside_folder()) {
+            Ok(folder) => folder,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(io_error("credential.read")(error)),
+        };
+        let mut files = Vec::new();
+        for file in folder {
+            let path = file.map_err(io_error("credential.read"))?.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            // `<id>.<time>.yaml`, as `set_aside_unreadable` names them.
+            let Some((id, _)) = name
+                .strip_suffix(".yaml")
+                .and_then(|name| name.rsplit_once('.'))
+            else {
+                continue;
+            };
+            if unreadable_text_names_vault_key(id, &unreadable_text(&path), key) {
+                files.push(path);
+            }
+        }
+        Ok(files)
+    }
+
+    /// Whether the value under the Vault key `key` belongs to an entry that was deleted or replaced
+    /// while it could not be read, and to no entry that still stands. It is kept only for the day
+    /// the file is put back: until then whoever asks for it by name finds nothing.
+    pub fn vault_key_is_set_aside(&self, key: &str) -> Result<bool, DaemonError> {
+        let key = key.trim();
+        if self.set_aside_files_naming(key)?.is_empty() {
+            return Ok(false);
+        }
+        // A file name alone does not count here: the entry that replaced the old one has its name.
+        let inventory = self.inventory()?;
+        Ok(!inventory.credentials.iter().any(|credential| {
+            matches!(&credential.source, UserCredentialSourceConfig::Vault { key: used } if used.trim() == key)
+        }) && !inventory.unreadable.iter().any(|entry| {
+            let text = unreadable_text(&self.root.join(format!("{}.yaml", entry.id)));
+            unreadable_text_says_vault_key(&text, key)
+        }))
+    }
+
+    /// After a new value was stored under `key` itself: the set-aside files no longer speak for it.
+    /// They stay, under a name that says so.
+    pub fn vault_key_has_new_value(&self, key: &str) -> Result<(), DaemonError> {
+        for file in self.set_aside_files_naming(key.trim())? {
+            let mut renamed = file.clone().into_os_string();
+            renamed.push(".value-replaced");
+            fs::rename(&file, renamed).map_err(io_error("credential.write"))?;
+        }
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Result<Option<UserCredentialConfig>, DaemonError> {

@@ -384,6 +384,7 @@ pub async fn execute_set_credential_secret_request(
             .await?;
     }
     service.set_vault_secret(&request.key, value_to_store.as_str())?;
+    crate::credential::CharioxCredentialRegistry::user()?.vault_key_has_new_value(&request.key)?;
     runtime_state.calls().clear_call_no_voice_reasons();
     if !request.value.is_empty() {
         runtime_state.refill_environment_secrets_at_vault_key(&request.key)?;

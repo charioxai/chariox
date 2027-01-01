@@ -211,7 +211,7 @@ impl VaultKeyResolver for KernelVaultKeyResolver {
         let service = crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), vault)
             .map_err(|_| missing())?;
         service
-            .vault_secret_for_dictation(&key_handle)
+            .vault_secret_by_name(&key_handle)
             .map_err(|error| {
                 if crate::secret::is_chariox_vault_locked_error(&error) {
                     duplex_error(

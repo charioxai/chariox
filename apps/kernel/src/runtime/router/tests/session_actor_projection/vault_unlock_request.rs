@@ -1394,6 +1394,161 @@ async fn an_app_gets_the_value_that_replaced_an_unreadable_entry() {
         .await
         .unwrap();
     assert_eq!(client(), "new-client");
+
+    // Nor does the old value come back when the new entry is damaged in its turn, or deleted.
+    let path = registry.path_for(NAME).unwrap();
+    let replacement = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, "id: cut").unwrap();
+    assert!(service()
+        .vault_secret_for_oauth_client(NAME)
+        .unwrap()
+        .is_none());
+    std::fs::write(&path, replacement).unwrap();
+    fixture
+        .send(LocalDaemonRequest::OwnerVault(Request::Delete {
+            id: NAME.into(),
+        }))
+        .await
+        .unwrap();
+    assert!(service()
+        .vault_secret_for_oauth_client(NAME)
+        .unwrap()
+        .is_none());
+}
+
+/// Row 3274: when an entry that cannot be read is deleted, by the owner or by an agent, whoever asks
+/// for it by its fixed name finds what a missing entry gives. Its file put back leads to the value
+/// again, another entry with the same value keeps it, and a new value under the name counts.
+#[tokio::test]
+async fn nobody_finds_the_value_of_a_deleted_unreadable_entry_by_its_name() {
+    crate::test_support::isolated_env_test!();
+    use crate::local::OwnerVaultRequest as Request;
+    use crate::voice_capabilities::{duplex_vault_key, KernelVaultKeyResolver, VaultKeyResolver};
+    let fixture = Fixture::locked();
+    fixture.unlock(PASSPHRASE).await.unwrap();
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.credential_vault.backend = CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = fixture.vault.display().to_string();
+    let service = || {
+        crate::secret::RuntimeSecretService::with_vault_config(
+            crate::credential::load_user_credentials().unwrap(),
+            &config.user_config.credential_vault,
+        )
+        .unwrap()
+    };
+    let voice = duplex_vault_key("owner", "speech");
+    let names = ["oauth-client-google", voice.as_str()];
+    let asks = |name: &str| {
+        if name == voice {
+            return KernelVaultKeyResolver
+                .resolve_key(
+                    "owner",
+                    "speech",
+                    Some(&config.user_config.credential_vault),
+                )
+                .ok()
+                .map(|value| value.to_string());
+        }
+        service()
+            .vault_secret_for_oauth_client(name)
+            .unwrap()
+            .map(|value| value.to_string())
+    };
+    let save = |id: &str, key: &str, value: &str| {
+        let credential = crate::config::UserCredentialConfig {
+            id: id.into(),
+            description: Some(id.into()),
+            source: crate::config::UserCredentialSourceConfig::Vault { key: key.into() },
+            allowed_hosts: Vec::new(),
+            allowed_uses: Vec::new(),
+            injection: crate::config::UserCredentialInjectionConfig::Provider,
+            metadata: None,
+        };
+        service()
+            .upsert_vault_backed_credential_with_secret(&registry, credential, value, true)
+            .unwrap();
+    };
+    let folder = registry
+        .path_for("any")
+        .unwrap()
+        .parent()
+        .unwrap()
+        .with_file_name("vault")
+        .join("set-aside");
+    let set_aside = |name: &str| {
+        std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .find(|path| {
+                let file = path.file_name().unwrap().to_string_lossy().into_owned();
+                file.starts_with(name) && file.ends_with(".yaml")
+            })
+            .unwrap()
+    };
+    let owner_deletes = |id: &str| {
+        fixture.send(LocalDaemonRequest::OwnerVault(Request::Delete {
+            id: id.into(),
+        }))
+    };
+
+    for name in names {
+        let path = registry.path_for(name).unwrap();
+        save(name, name, "old-value");
+        let whole = std::fs::read_to_string(&path).unwrap();
+        // Cut off, and whole but for one line too many.
+        for damaged in ["id: cut".to_owned(), format!("{whole}id: again\n")] {
+            for by_agent in [false, true] {
+                std::fs::write(&path, &damaged).unwrap();
+                assert!(registry.unreadable(name).unwrap().is_some());
+                assert_eq!(asks(name).as_deref(), Some("old-value"));
+                if by_agent {
+                    fixture
+                        .send_as(
+                            caller_of(Some(KernelConnectionClass::KernelAgent), None),
+                            LocalDaemonRequest::RemoveCredential(
+                                crate::local::RemoveCredentialRequest { id: name.into() },
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    owner_deletes(name).await.unwrap();
+                }
+                assert_eq!(asks(name), None, "{name}, agent: {by_agent}");
+                std::fs::rename(set_aside(name), &path).unwrap();
+                assert_eq!(asks(name).as_deref(), Some("old-value"));
+            }
+        }
+
+        // Another entry keeps its value in the same place and loses nothing.
+        std::fs::write(&path, &whole).unwrap();
+        let second = format!("second-{name}");
+        save(&second, name, "old-value");
+        std::fs::write(&path, "id: cut").unwrap();
+        owner_deletes(name).await.unwrap();
+        let reader = service();
+        let place = reader.credential_vault_key(&second).unwrap().unwrap();
+        let value = reader.vault_secret_for_dictation(place).unwrap().unwrap();
+        assert_eq!(value.as_str(), "old-value");
+        assert_eq!(asks(name).as_deref(), Some("old-value"));
+        registry.remove(&second).unwrap();
+        assert_eq!(asks(name), None);
+
+        // A new value stored under the name itself is not the deleted one.
+        fixture
+            .send(LocalDaemonRequest::SetCredentialSecret(
+                crate::local::SetCredentialSecretRequest {
+                    session_id: None,
+                    agent_id: None,
+                    key: name.into(),
+                    value: "new-value".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(asks(name).as_deref(), Some("new-value"));
+    }
 }
 
 /// Row 3274: three entries share one value and one of them cannot be read. Replacing the value of a
