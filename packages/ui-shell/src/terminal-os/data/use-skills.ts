@@ -51,8 +51,9 @@ export function useSkillsCatalog(navigator: Navigator, target: SkillsTarget | nu
   const params = useMemo(() => ({ projectId: target?.projectId ?? null, agentId: target?.agentId ?? null }), [target?.projectId, target?.agentId])
   const view = useResource(skillsCatalogResource, kernelId, params)
   const [runtime, setRuntime] = useState<SkillsRuntime>("checking")
+  const [loadError, setLoadError] = useState(false)
   const read = useRef<() => Promise<void>>(async () => {})
-  useEffect(() => { setRuntime("checking") }, [kernelId])
+  useEffect(() => { setRuntime("checking"); setLoadError(false) }, [kernelId, params])
   useEffect(() => {
     if (!active || !kernelId || !kernelReady) return
     let live = true
@@ -71,7 +72,7 @@ export function useSkillsCatalog(navigator: Navigator, target: SkillsTarget | nu
             error => ({ ok: false as const, error }),
           ),
         ])
-        if (!available) { if (live) setRuntime("missing"); return pollDone }
+        if (!available) { if (live) { setRuntime("missing"); setLoadError(false) } return pollDone }
         runtimeReady = true
         if (!outcome.ok) throw outcome.error
         catalog = outcome.value
@@ -79,16 +80,30 @@ export function useSkillsCatalog(navigator: Navigator, target: SkillsTarget | nu
       if (!live) return
       const held = store.view(skillsCatalogResource, kernelId, params)
       setRuntime("ready")
+      setLoadError(false)
       if (held.state === "data" && held.data.revision > catalog.revision) return
       store.put(skillsCatalogResource, kernelId, params, catalog)
     }
-    read.current = async () => { await load() }
-    const stop = pollWhileVisible(() => load().catch(error => { reportBackgroundReadError("skills.catalog", error); throw error }), { intervalMs: catalogPollMs })
-    const stopEvents = navigator.onSkillsChanged((changed, change) => { if (changed === kernelId && change.kind === "changed") void load().catch(error => reportBackgroundReadError("skills.catalog", error)) })
+    const runRead = async (rethrow: boolean) => {
+      try {
+        await load()
+      } catch (error) {
+        if (live) setLoadError(true)
+        reportBackgroundReadError("skills.catalog", error)
+        if (rethrow) throw error
+      }
+    }
+    read.current = async () => {
+      if (live) setLoadError(false)
+      await runRead(false)
+    }
+    const stop = pollWhileVisible(() => runRead(true), { intervalMs: catalogPollMs })
+    const stopEvents = navigator.onSkillsChanged((changed, change) => { if (changed === kernelId && change.kind === "changed") void runRead(false) })
     return () => { live = false; read.current = async () => {}; stop(); stopEvents() }
   }, [navigator, store, kernelId, kernelReady, params, active])
   const reload = useCallback(() => read.current(), [])
-  return { catalog: view.state === "data" ? view.data : null, runtime, reload }
+  const retry = useCallback(() => { setLoadError(false); return read.current() }, [])
+  return { catalog: view.state === "data" ? view.data : null, runtime, loadError: view.state !== "data" && loadError, reload, retry }
 }
 
 /** Which skills the kernel loaded into this agent's turns, read when the window opens (once connected), on reconnect, and when the kernel says one was loaded. */

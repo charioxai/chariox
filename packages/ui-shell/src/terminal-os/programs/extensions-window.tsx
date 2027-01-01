@@ -8,7 +8,8 @@ import type { ShellState } from "@chariox/terminal-os-model"
 
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
-import { useRoomApps, type RoomApp } from "../room-apps.js"
+import { useKnownRoomApps, type RoomApp } from "../room-apps.js"
+import { DelayedLoadingMark } from "./files/delayed-loading-mark.js"
 import { useCompact } from "../use-compact.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { useSettingsCommands } from "../ui-actions/settings-commands.js"
@@ -27,12 +28,12 @@ export const ExtensionsWindow = memo(function ExtensionsWindow({ navigator, shel
   useEffect(() => navigator.data?.subscribe(() => bump(v => v + 1)), [navigator.data])
   // Hydrate remembered Apps even when visible in the background so a cached overlay never retires to an empty placeholder.
   const remembered = roomId !== null ? navigator.data?.view(roomAppsResource, kernelId, { roomId }) : undefined
-  const liveApps = useRoomApps(navigator, kernelId, roomId ?? "", current && roomId !== null)
-  const apps = liveApps.length > 0 ? liveApps : remembered?.state === "data" ? remembered.data : []
+  const knownApps = useKnownRoomApps(navigator, kernelId, roomId ?? "", current && roomId !== null)
+  const apps = knownApps ?? (remembered?.state === "data" ? remembered.data : [])
   const root = useRef<HTMLDivElement>(null)
   useFastTouchTap(root, compact && current && apps.length > 0, "button[data-open-app]", cachedKind === "settings" ? ".settings-view" : ".extensions-window")
   const noRoomConfirmed = roomId === null && kernelRooms.phase.state === "ready"
-  const ready = apps.length > 0 || remembered?.state === "data" || noRoomConfirmed || navigator.data === undefined
+  const ready = knownApps !== null || remembered?.state === "data" || noRoomConfirmed || navigator.data === undefined
   const cached = cachedViewMarks(cachedKind, ready)
   useSettingsCommands(root, envelope => {
     if (envelope.command.kind !== "extensionsOpenApp") return
@@ -44,6 +45,7 @@ export const ExtensionsWindow = memo(function ExtensionsWindow({ navigator, shel
     open(match)
     envelope.detail = { opened: match.name, installationId: match.installationId, kernelId }
   })
+  if (apps.length === 0 && !ready) return <div ref={root} className="feature-view extensions-window" data-extensions-window {...cached}><DelayedLoadingMark /></div>
   if (apps.length === 0) return <PlaceholderView icon="extensions" title="No extensions yet" line="Extensions are Apps you can open in a Room. Ask an agent in a Room to install an App on this machine." data-extensions-window {...cached} />
   return <div ref={root} className="feature-view extensions-window" data-extensions-window {...cached} role="group" aria-label="Apps">
     {apps.map(app => <ActionControl key={app.installationId} action="extensions.open_app"><NavRowButton className="nav-row-primary" data-open-app={app.installationId} data-tooltip={app.name} data-tooltip-overflow="span" onClick={() => open(app)}><Icon name="grid" /><span>{app.name}</span></NavRowButton></ActionControl>)}

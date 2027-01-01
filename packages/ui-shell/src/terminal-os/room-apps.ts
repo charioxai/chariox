@@ -25,7 +25,7 @@ export function useOwnerRoomApps(navigator: Navigator, kernelId: KernelId, roomI
   return known ?? expected
 }
 
-function useKnownRoomApps(navigator: Navigator, kernelId: KernelId, roomId: string, open: boolean): readonly RoomApp[] | null {
+export function useKnownRoomApps(navigator: Navigator, kernelId: KernelId, roomId: string, open: boolean): readonly RoomApp[] | null {
   const params = useMemo(() => ({ roomId }), [roomId])
   const remembered = useOptionalResource(roomAppsResource, open && roomId ? kernelId : null, params)
   const [live, setLive] = useState<{ readonly key: string; readonly apps: readonly RoomApp[] } | null>(null)
