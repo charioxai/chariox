@@ -245,7 +245,7 @@ async fn battery_saving_asks_at_twenty_percent_and_ends_at_eighty_on_the_charger
 
     charge(CHARGING, 80.0).await;
     for _ in 0..1000 {
-        if !services.battery_saving_on().await {
+        if !services.battery_saving_on().await && told() == "normal\n" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

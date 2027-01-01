@@ -526,14 +526,16 @@ test("Cut 2 CI contract fails when any test group or kernel crate is forgotten o
 })
 
 test("node CI job runs workspace tests with --no-bail and fails non-zero listing all failing packages", async t => {
-  const { nodeTestGroups } = await import("./run-node-tests.mjs")
+  const { nodeTestGroups, verifyNodeCiShardCoverage } = await import("./run-node-tests.mjs")
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
-  const nodeJobStart = workflow.indexOf("\n  node:\n")
-  const nextJobStart = workflow.indexOf("\n  python:\n", nodeJobStart + 1)
-  assert.ok(nodeJobStart >= 0 && nextJobStart > nodeJobStart, "node job block must exist in ci.yml")
-  const nodeJob = workflow.slice(nodeJobStart, nextJobStart)
-  assert.match(nodeJob, /node scripts\/run-node-tests\.mjs --no-bail/)
+  const shardJobStart = workflow.indexOf("\n  node-shard:\n")
+  const gateJobStart = workflow.indexOf("\n  node:\n", shardJobStart + 1)
+  const nextJobStart = workflow.indexOf("\n  python:\n", gateJobStart + 1)
+  assert.ok(shardJobStart >= 0 && gateJobStart > shardJobStart && nextJobStart > gateJobStart, "node-shard and closing node gate job blocks must exist in ci.yml")
+  const nodeJob = workflow.slice(shardJobStart, gateJobStart)
+  assert.match(nodeJob, /node scripts\/run-node-tests\.mjs --no-bail --shard "\$\{\{ matrix\.shard \}\}"/)
   assert.equal(pkg.scripts.test, "node scripts/run-node-tests.mjs")
+  verifyNodeCiShardCoverage({ workflowSource: workflow })
   const groups = nodeTestGroups({ noBail: true })
   assert.deepEqual(
     groups.map(group => group.name),

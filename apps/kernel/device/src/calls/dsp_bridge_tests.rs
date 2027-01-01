@@ -18,99 +18,707 @@ use super::*;
 use crate::error::DaemonError;
 use crate::test_temp_dir::TestTempDir;
 
-const AMIXER: &str = r#"#!/bin/bash
+const STANDIN_C: &str = r##"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int file_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+static void join_path(char *out, size_t n, const char *dir, const char *name) {
+    snprintf(out, n, "%s/%s", dir, name);
+}
+
+static void append_line(const char *path, const char *line) {
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    fprintf(f, "%s\n", line);
+    fclose(f);
+}
+
+static void write_line(const char *path, const char *line) {
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "%s\n", line);
+    fclose(f);
+}
+
+static int read_first_line(const char *path, char *buf, size_t n) {
+    buf[0] = '\0';
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    if (!fgets(buf, (int)n, f)) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+        buf[--len] = '\0';
+    }
+    return 1;
+}
+
+static void strip_eol(char *s) {
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r')) {
+        s[--len] = '\0';
+    }
+}
+
+static void join_args(char *out, size_t n, int argc, char **argv) {
+    size_t pos = 0;
+    out[0] = '\0';
+    for (int i = 1; i < argc; i++) {
+        if (i > 1 && pos + 1 < n) out[pos++] = ' ';
+        size_t l = strlen(argv[i]);
+        if (pos + l >= n) l = n - pos - 1;
+        memcpy(out + pos, argv[i], l);
+        pos += l;
+        out[pos] = '\0';
+    }
+}
+
+static int amixer_cset(const char *dir, const char *name, const char *want) {
+    char p_log[4096], p_ign[4096], p_fail[4096], p_stuck[4096], p_ctrl[4096], p_tmp[4096];
+    char entry[2048];
+    join_path(p_log, sizeof(p_log), dir, "cset.log");
+    snprintf(entry, sizeof(entry), "%s=%s", name, want);
+    append_line(p_log, entry);
+
+    join_path(p_ign, sizeof(p_ign), dir, "ignore-cut");
+    if (strcmp(want, "ZERO") == 0 && file_exists(p_ign)) {
+        snprintf(entry, sizeof(entry), "%s=cut ignored", name);
+        append_line(p_log, entry);
+        return 0;
+    }
+
+    join_path(p_fail, sizeof(p_fail), dir, "fail-cset");
+    if (file_exists(p_fail)) {
+        FILE *ff = fopen(p_fail, "r");
+        if (ff) {
+            char fline[2048];
+            while (fgets(fline, sizeof(fline), ff)) {
+                strip_eol(fline);
+                if (strcmp(fline, entry) == 0) {
+                    fclose(ff);
+                    fprintf(stderr, "amixer: Input/output error\n");
+                    return 1;
+                }
+            }
+            fclose(ff);
+        }
+    }
+
+    join_path(p_stuck, sizeof(p_stuck), dir, "voice-output-stuck");
+    int voice_select = (strstr(name, " Voice Mixer ") != NULL) && !file_exists(p_stuck);
+
+    join_path(p_ctrl, sizeof(p_ctrl), dir, "controls.tsv");
+    snprintf(p_tmp, sizeof(p_tmp), "%s/controls.new.%ld", dir, (long)getpid());
+    FILE *in = fopen(p_ctrl, "r");
+    FILE *out = fopen(p_tmp, "w");
+    if (!in || !out) {
+        if (in) fclose(in);
+        if (out) fclose(out);
+        unlink(p_tmp);
+        return 1;
+    }
+
+    int found = 0;
+    char line[4096];
+    while (fgets(line, sizeof(line), in)) {
+        strip_eol(line);
+        char *t1 = strchr(line, '\t');
+        if (!t1) continue;
+        *t1 = '\0';
+        char *type = t1 + 1;
+        char *t2 = strchr(type, '\t');
+        if (!t2) continue;
+        *t2 = '\0';
+        char *value = t2 + 1;
+        char *t3 = strchr(value, '\t');
+        char *items = "";
+        if (t3) {
+            *t3 = '\0';
+            items = t3 + 1;
+        }
+        const char *cname = line;
+        char val_buf[256];
+        const char *new_val = value;
+        if (strcmp(cname, name) == 0) {
+            found = 1;
+            if (strcmp(type, "ENUMERATED") == 0) {
+                int idx = -1, i = 0;
+                const char *p = items;
+                while (1) {
+                    const char *c = strchr(p, ',');
+                    size_t len = c ? (size_t)(c - p) : strlen(p);
+                    if (strlen(want) == len && strncmp(p, want, len) == 0) {
+                        idx = i;
+                    }
+                    if (!c) break;
+                    p = c + 1;
+                    i++;
+                }
+                if (idx < 0) {
+                    fclose(in);
+                    fclose(out);
+                    unlink(p_tmp);
+                    fprintf(stderr, "amixer: Invalid value '%s'\n", want);
+                    return 1;
+                }
+                snprintf(val_buf, sizeof(val_buf), "%d", idx);
+                new_val = val_buf;
+            } else {
+                if (strcmp(want, "on") == 0 || strcmp(want, "off") == 0) {
+                    new_val = want;
+                } else {
+                    fclose(in);
+                    fclose(out);
+                    unlink(p_tmp);
+                    fprintf(stderr, "amixer: Invalid value '%s'\n", want);
+                    return 1;
+                }
+            }
+        }
+        if (voice_select && strstr(cname, " Voice Mixer ") != NULL) {
+            new_val = (strcmp(cname, name) == 0) ? "on" : "off";
+        }
+        fprintf(out, "%s\t%s\t%s\t%s\n", cname, type, new_val, items);
+    }
+    fclose(in);
+    fclose(out);
+    if (!found) {
+        unlink(p_tmp);
+        fprintf(stderr, "amixer: Cannot find the given element from control hw:0\n");
+        return 1;
+    }
+    if (rename(p_tmp, p_ctrl) != 0) {
+        unlink(p_tmp);
+        return 1;
+    }
+    return 0;
+}
+
+static int run_amixer(const char *dir, int argc, char **argv) {
+    if (argc < 4 || strcmp(argv[1], "-c") != 0) return 64;
+    int idx = 3;
+    if (idx < argc && strcmp(argv[idx], "-q") == 0) idx++;
+    if (idx >= argc) return 64;
+    if (strcmp(argv[idx], "contents") == 0) {
+        char p_ctrl[4096];
+        join_path(p_ctrl, sizeof(p_ctrl), dir, "controls.tsv");
+        FILE *f = fopen(p_ctrl, "r");
+        if (!f) return 1;
+        char line[4096];
+        int n = 0;
+        while (fgets(line, sizeof(line), f)) {
+            strip_eol(line);
+            char *t1 = strchr(line, '\t');
+            if (!t1) continue;
+            *t1 = '\0';
+            char *type = t1 + 1;
+            char *t2 = strchr(type, '\t');
+            if (!t2) continue;
+            *t2 = '\0';
+            char *value = t2 + 1;
+            char *t3 = strchr(value, '\t');
+            char *items = "";
+            if (t3) {
+                *t3 = '\0';
+                items = t3 + 1;
+            }
+            n++;
+            printf("numid=%d,iface=MIXER,name='%s'\n", n, line);
+            if (strcmp(type, "ENUMERATED") == 0) {
+                int count = 1;
+                for (const char *p = items; *p; p++) if (*p == ',') count++;
+                printf("  ; type=ENUMERATED,access=rw------,values=1,items=%d\n", count);
+                const char *p = items;
+                int i = 0;
+                while (1) {
+                    const char *c = strchr(p, ',');
+                    size_t len = c ? (size_t)(c - p) : strlen(p);
+                    printf("  ; Item #%d '%.*s'\n", i, (int)len, p);
+                    if (!c) break;
+                    p = c + 1;
+                    i++;
+                }
+            } else {
+                printf("  ; type=BOOLEAN,access=rw------,values=1\n");
+            }
+            printf("  : values=%s\n", value);
+        }
+        fclose(f);
+        return 0;
+    }
+    if (strcmp(argv[idx], "cset") == 0) {
+        if (idx + 2 >= argc) return 64;
+        const char *name = argv[idx + 1];
+        if (strncmp(name, "name=", 5) == 0) name += 5;
+        return amixer_cset(dir, name, argv[idx + 2]);
+    }
+    return 64;
+}
+
+static int run_busctl(const char *dir, int argc, char **argv) {
+    char joined[4096], path[4096], path2[4096], reply[256];
+    join_args(joined, sizeof(joined), argc, argv);
+    join_path(path, sizeof(path), dir, "busctl.log");
+    append_line(path, joined);
+
+    join_path(path, sizeof(path), dir, "daemon-reselect");
+    if (strstr(joined, "EnableSpeaker b true") && file_exists(path)) {
+        join_path(path2, sizeof(path2), dir, "card.profile");
+        write_line(path2, "Voice Call (Earpiece, Mic)");
+    }
+
+    join_path(path, sizeof(path), dir, "busctl.reply");
+    read_first_line(path, reply, sizeof(reply));
+    if (strcmp(reply, "b true") == 0) {
+        if (strstr(joined, "MuteMic b true")) {
+            join_path(path, sizeof(path), dir, "source.muted");
+            write_line(path, "1");
+            join_path(path, sizeof(path), dir, "persist-wireplumber-mute");
+            if (file_exists(path)) {
+                join_path(path2, sizeof(path2), dir, "hifi.source.muted");
+                write_line(path2, "1");
+            }
+        } else if (strstr(joined, "MuteMic b false")) {
+            join_path(path, sizeof(path), dir, "refuse-unmute-mic");
+            if (file_exists(path)) {
+                printf("b false\n");
+                return 0;
+            }
+            join_path(path, sizeof(path), dir, "source.muted");
+            write_line(path, "0");
+        } else if (strstr(joined, "SelectMode u 1")) {
+            join_path(path, sizeof(path), dir, "verb-opens-microphone");
+            if (file_exists(path)) {
+                amixer_cset(dir, "CDC_IF TX7 MUX", "DEC7");
+            }
+            join_path(path, sizeof(path), dir, "two-outputs");
+            if (file_exists(path)) {
+                join_path(path2, sizeof(path2), dir, "card.profile");
+                write_line(path2, "Voice Call");
+            }
+        } else if (strstr(joined, "SelectMode u 0")) {
+            join_path(path, sizeof(path), dir, "card.profile");
+            write_line(path, "HiFi");
+            join_path(path, sizeof(path), dir, "hifi.source.muted");
+            if (file_exists(path)) {
+                char muted[64];
+                read_first_line(path, muted, sizeof(muted));
+                join_path(path2, sizeof(path2), dir, "source.muted");
+                write_line(path2, muted);
+            }
+        }
+    }
+    printf("%s\n", reply);
+    return 0;
+}
+
+static int run_pactl(const char *dir, int argc, char **argv) {
+    char joined[4096], path[4096], path2[4096], profile[512];
+    join_args(joined, sizeof(joined), argc, argv);
+    join_path(path, sizeof(path), dir, "pactl.log");
+    append_line(path, joined);
+
+    join_path(path, sizeof(path), dir, "service-hangs");
+    while (file_exists(path)) usleep(50000);
+
+    join_path(path, sizeof(path), dir, "card.profile");
+    read_first_line(path, profile, sizeof(profile));
+
+    const char *a1 = argc > 1 ? argv[1] : "";
+    const char *a2 = argc > 2 ? argv[2] : "";
+    if (strcmp(a1, "list") == 0 && strcmp(a2, "cards") == 0) {
+        printf("Card #42\n");
+        printf("\tName: alsa_card.platform-sound\n");
+        printf("\tDriver: alsa\n");
+        printf("\tProfiles:\n");
+        printf("\t\tHiFi (Mic, Speaker): Play HiFi quality Music (sinks: 1, sources: 1, priority: 8400, available: yes)\n");
+        printf("\t\tVoice Call (Earpiece, Mic): Make a phone call (sinks: 1, sources: 1, priority: 4400, available: yes)\n");
+        join_path(path, sizeof(path), dir, "no-speaker-profile");
+        if (!file_exists(path)) {
+            printf("\t\tVoice Call (Mic, Speaker): Make a phone call (sinks: 1, sources: 1, priority: 4300, available: yes)\n");
+        }
+        printf("\t\toff: Off (sinks: 0, sources: 0, priority: 0, available: yes)\n");
+        printf("\tActive Profile: %s\n", profile);
+        return 0;
+    }
+    if (strcmp(a1, "list") == 0 && strcmp(a2, "sources") == 0) {
+        join_path(path, sizeof(path), dir, "hifi-dual-mics");
+        if (strcmp(profile, "HiFi") == 0 && file_exists(path)) {
+            printf("53\talsa_input.platform-sound.HiFi__Mic1__source\tPipeWire\n");
+            printf("73\talsa_input.platform-sound.HiFi__Mic2__source\tPipeWire\n");
+        } else {
+            printf("79\talsa_output.platform-sound.Voice_Call__Speaker__sink.monitor\tPipeWire\n");
+            join_path(path, sizeof(path), dir, "wrong-card");
+            join_path(path2, sizeof(path2), dir, "missing-source");
+            if (file_exists(path) && strcmp(profile, "Voice Call (Mic, Speaker)") == 0) {
+                printf("80\talsa_input.other.Voice_Call__Mic__source\tPipeWire\n");
+            } else if (!file_exists(path2) || strcmp(profile, "Voice Call (Earpiece, Mic)") == 0) {
+                printf("80\talsa_input.platform-sound.Voice_Call__Mic__source\tPipeWire\n");
+            }
+        }
+        return 0;
+    }
+    if (strcmp(a1, "list") == 0 && strcmp(a2, "sinks") == 0) {
+        join_path(path, sizeof(path), dir, "revert");
+        if (file_exists(path) && strcmp(profile, "Voice Call (Mic, Speaker)") == 0) {
+            join_path(path2, sizeof(path2), dir, "seen");
+            if (file_exists(path2)) {
+                join_path(path, sizeof(path), dir, "card.profile");
+                write_line(path, "Voice Call (Earpiece, Mic)");
+            }
+            FILE *sf = fopen(path2, "w");
+            if (sf) fclose(sf);
+        }
+        join_path(path, sizeof(path), dir, "hifi-only");
+        join_path(path2, sizeof(path2), dir, "stuck-earpiece-sink");
+        if (strcmp(profile, "Voice Call") == 0) {
+            printf("71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n");
+            printf("79\talsa_output.platform-sound.Voice_Call__Speaker__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n");
+        } else if (file_exists(path) && strcmp(profile, "Voice Call (Mic, Speaker)") == 0) {
+            printf("79\talsa_output.platform-sound.HiFi__Speaker__sink\tPipeWire\n");
+        } else if (file_exists(path2)) {
+            printf("71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n");
+        } else if (strcmp(profile, "Voice Call (Mic, Speaker)") == 0) {
+            printf("79\talsa_output.platform-sound.Voice_Call__Speaker__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n");
+        } else {
+            printf("71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n");
+        }
+        return 0;
+    }
+    if (strcmp(a1, "set-card-profile") == 0 && strcmp(a2, "alsa_card.platform-sound") == 0 && argc >= 4) {
+        join_path(path, sizeof(path), dir, "ignore-profile-switch");
+        if (file_exists(path)) return 0;
+        join_path(path, sizeof(path), dir, "card.profile");
+        write_line(path, argv[3]);
+        join_path(path, sizeof(path), dir, "reset-mic");
+        if (file_exists(path)) {
+            amixer_cset(dir, "CDC_IF TX7 MUX", "DEC7");
+        }
+        return 0;
+    }
+    if (strcmp(a1, "set-default-sink") == 0 && argc >= 3) {
+        if (strcmp(profile, "Voice Call") != 0) {
+            fprintf(stderr, "Failure: No such entity\n");
+            return 1;
+        }
+        join_path(path, sizeof(path), dir, "default.sink");
+        write_line(path, a2);
+        join_path(path, sizeof(path), dir, "choice");
+        write_line(path, a2);
+        return 0;
+    }
+    if (strcmp(a1, "get-default-sink") == 0 && argc == 2) {
+        char ds[512];
+        join_path(path, sizeof(path), dir, "default.sink");
+        read_first_line(path, ds, sizeof(ds));
+        printf("%s\n", ds);
+        return 0;
+    }
+    if (strcmp(a1, "get-default-source") == 0 && argc == 2) {
+        char ds[512];
+        join_path(path, sizeof(path), dir, "default.source");
+        if (read_first_line(path, ds, sizeof(ds))) {
+            printf("%s\n", ds);
+        } else {
+            printf("alsa_input.platform-sound.HiFi__Mic1__source\n");
+        }
+        return 0;
+    }
+    if (strcmp(a1, "set-default-source") == 0 && argc >= 3) {
+        join_path(path, sizeof(path), dir, "default.source");
+        write_line(path, a2);
+        return 0;
+    }
+    if (strcmp(a1, "get-source-mute") == 0 && strcmp(a2, "@DEFAULT_SOURCE@") == 0) {
+        char muted[64];
+        join_path(path, sizeof(path), dir, "source.muted");
+        if (read_first_line(path, muted, sizeof(muted)) && strcmp(muted, "1") == 0) {
+            printf("Mute: yes\n");
+        } else {
+            printf("Mute: no\n");
+        }
+        return 0;
+    }
+    if (strcmp(a1, "set-source-mute") == 0 && strcmp(a2, "@DEFAULT_SOURCE@") == 0 && argc >= 4) {
+        const char *want = argv[3];
+        join_path(path, sizeof(path), dir, "refuse-source-unmute");
+        if (file_exists(path) && strcmp(want, "0") == 0) {
+            fprintf(stderr, "Failure: Access denied\n");
+            return 1;
+        }
+        join_path(path, sizeof(path), dir, "source.muted");
+        write_line(path, want);
+        join_path(path, sizeof(path), dir, "persist-wireplumber-mute");
+        if (file_exists(path)) {
+            join_path(path2, sizeof(path2), dir, "hifi.source.muted");
+            write_line(path2, want);
+        }
+        return 0;
+    }
+    fprintf(stderr, "unexpected pactl args: %s\n", joined);
+    return 64;
+}
+
+static int run_pw_metadata(const char *dir, int argc, char **argv) {
+    char joined[4096], path[4096];
+    const char *key = "default.configured.audio.sink";
+    join_args(joined, sizeof(joined), argc, argv);
+    join_path(path, sizeof(path), dir, "pw-metadata.log");
+    append_line(path, joined);
+
+    join_path(path, sizeof(path), dir, "service-hangs");
+    while (file_exists(path)) usleep(50000);
+
+    if (argc == 5 && strcmp(argv[1], "-n") == 0 && strcmp(argv[2], "default") == 0
+        && strcmp(argv[3], "0") == 0 && strcmp(argv[4], key) == 0) {
+        printf("Found \"default\" metadata 33\n");
+        join_path(path, sizeof(path), dir, "choice");
+        char ch[512];
+        if (read_first_line(path, ch, sizeof(ch))) {
+            printf("update: id:0 key:'%s' value:'{\"name\":\"%s\"}' type:'Spa:String:JSON'\n", key, ch);
+        }
+        return 0;
+    }
+    if (argc == 6 && strcmp(argv[1], "-n") == 0 && strcmp(argv[2], "default") == 0
+        && strcmp(argv[3], "-d") == 0 && strcmp(argv[4], "0") == 0 && strcmp(argv[5], key) == 0) {
+        join_path(path, sizeof(path), dir, "choice");
+        unlink(path);
+        return 0;
+    }
+    if (argc == 7 && strcmp(argv[1], "-n") == 0 && strcmp(argv[2], "default") == 0
+        && strcmp(argv[3], "0") == 0 && strcmp(argv[4], key) == 0
+        && strcmp(argv[6], "Spa:String:JSON") == 0) {
+        const char *p = strstr(argv[5], "\"name\":");
+        if (p) {
+            p += 7;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '"') {
+                p++;
+                const char *end = strchr(p, '"');
+                if (end) {
+                    char val[512];
+                    size_t len = (size_t)(end - p);
+                    if (len >= sizeof(val)) len = sizeof(val) - 1;
+                    memcpy(val, p, len);
+                    val[len] = '\0';
+                    join_path(path, sizeof(path), dir, "choice");
+                    write_line(path, val);
+                    return 0;
+                }
+            }
+        }
+    }
+    fprintf(stderr, "unexpected pw-metadata args: %s\n", joined);
+    return 64;
+}
+
+int main(int argc, char **argv) {
+    const char *prog = argv[0];
+    const char *slash = strrchr(prog, '/');
+    char dir[4096];
+    const char *base = prog;
+    if (slash) {
+        size_t dlen = (size_t)(slash - prog);
+        if (dlen >= sizeof(dir)) dlen = sizeof(dir) - 1;
+        memcpy(dir, prog, dlen);
+        dir[dlen] = '\0';
+        base = slash + 1;
+    } else {
+        strcpy(dir, ".");
+    }
+    if (strcmp(base, "amixer") == 0) return run_amixer(dir, argc, argv);
+    if (strcmp(base, "busctl") == 0) return run_busctl(dir, argc, argv);
+    if (strcmp(base, "pactl") == 0) return run_pactl(dir, argc, argv);
+    if (strcmp(base, "pw-metadata") == 0) return run_pw_metadata(dir, argc, argv);
+    fprintf(stderr, "unknown standin: %s\n", base);
+    return 64;
+}
+"##;
+
+fn compiled_standin_elf() -> Option<&'static [u8]> {
+    static ELF: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    ELF.get_or_init(|| {
+        let dir = TestTempDir::new("dsp-standin-cc");
+        let src = dir.path().join("standin.c");
+        let bin = dir.path().join("standin");
+        std::fs::write(&src, STANDIN_C).ok()?;
+        let status = std::process::Command::new("cc")
+            .args(["-O2", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        std::fs::read(&bin).ok()
+    })
+    .as_deref()
+}
+
+const AMIXER: &str = r#"#!/bin/sh
 # amixer stand-in: -c CARD contents | -c CARD -q cset name=NAME VALUE
 set -u
-dir=$(dirname "$0")
-[ "$1" = -c ] || exit 64
+case "$0" in */*) dir=${0%/*} ;; *) dir=. ;; esac
+[ "${1:-}" = -c ] || exit 64
 shift 2
 [ "${1:-}" = -q ] && shift
 case "${1:-}" in
 contents)
 	n=0
-	while IFS=$'\t' read -r name type value items; do
+	while IFS='	' read -r name type value items; do
 		n=$((n + 1))
-		echo "numid=$n,iface=MIXER,name='$name'"
+		printf "numid=%d,iface=MIXER,name='%s'\n" "$n" "$name"
 		if [ "$type" = ENUMERATED ]; then
-			IFS=, read -ra it <<<"$items"
-			echo "  ; type=ENUMERATED,access=rw------,values=1,items=${#it[@]}"
-			for i in "${!it[@]}"; do echo "  ; Item #$i '${it[$i]}'"; done
+			oldifs=$IFS
+			set -f
+			IFS=,
+			set -- $items
+			IFS=$oldifs
+			set +f
+			printf '  ; type=ENUMERATED,access=rw------,values=1,items=%d\n' "$#"
+			i=0
+			for it in "$@"; do
+				printf "  ; Item #%d '%s'\n" "$i" "$it"
+				i=$((i + 1))
+			done
 		else
-			echo "  ; type=BOOLEAN,access=rw------,values=1"
+			printf '  ; type=BOOLEAN,access=rw------,values=1\n'
 		fi
-		echo "  : values=$value"
+		printf '  : values=%s\n' "$value"
 	done < "$dir/controls.tsv"
 	;;
 cset)
 	name=${2#name=}
 	want=$3
-	echo "$name=$want" >> "$dir/cset.log"
-    if [ "$want" = ZERO ] && [ -f "$dir/ignore-cut" ]; then echo "$name=cut ignored" >> "$dir/cset.log"; exit 0; fi
-    if grep -qxF "$name=$want" "$dir/fail-cset" 2>/dev/null; then echo "amixer: Input/output error" >&2; exit 1; fi
+	printf '%s=%s\n' "$name" "$want" >> "$dir/cset.log"
+	if [ "$want" = ZERO ] && [ -f "$dir/ignore-cut" ]; then
+		printf '%s=cut ignored\n' "$name" >> "$dir/cset.log"
+		exit 0
+	fi
+	if [ -f "$dir/fail-cset" ]; then
+		while IFS= read -r fline || [ -n "$fline" ]; do
+			if [ "$fline" = "$name=$want" ]; then
+				printf 'amixer: Input/output error\n' >&2
+				exit 1
+			fi
+		done < "$dir/fail-cset"
+	fi
+	# The chip has one voice output: any write to one of its switches selects that one, "off" too.
+	voice_select=0
+	case "$name" in
+	*" Voice Mixer "*) [ -f "$dir/voice-output-stuck" ] || voice_select=1 ;;
+	esac
 	found=0
-	: > "$dir/controls.new"
-	while IFS=$'\t' read -r cname type value items; do
+	tmp="$dir/controls.new.$$"
+	exec 3> "$tmp"
+	while IFS='	' read -r cname type value items; do
 		if [ "$cname" = "$name" ]; then
 			found=1
 			if [ "$type" = ENUMERATED ]; then
-				IFS=, read -ra it <<<"$items"
+				oldifs=$IFS
+				set -f
+				IFS=,
+				set -- $items
+				IFS=$oldifs
+				set +f
 				idx=
-				for i in "${!it[@]}"; do [ "${it[$i]}" = "$want" ] && idx=$i; done
-				[ -n "$idx" ] || { echo "amixer: Invalid value '$want'" >&2; exit 1; }
+				i=0
+				for it in "$@"; do
+					[ "$it" = "$want" ] && idx=$i
+					i=$((i + 1))
+				done
+				if [ -z "$idx" ]; then
+					exec 3>&-
+					rm -f "$tmp"
+					printf "amixer: Invalid value '%s'\n" "$want" >&2
+					exit 1
+				fi
 				value=$idx
 			else
-				case $want in on | off) value=$want ;; *) echo "amixer: Invalid value '$want'" >&2; exit 1 ;; esac
+				case "$want" in
+				on | off) value=$want ;;
+				*)
+					exec 3>&-
+					rm -f "$tmp"
+					printf "amixer: Invalid value '%s'\n" "$want" >&2
+					exit 1
+					;;
+				esac
 			fi
 		fi
-		printf '%s\t%s\t%s\t%s\n' "$cname" "$type" "$value" "$items" >> "$dir/controls.new"
+		if [ "$voice_select" = 1 ]; then
+			case "$cname" in
+			*" Voice Mixer "*)
+				if [ "$cname" = "$name" ]; then value=on; else value=off; fi
+				;;
+			esac
+		fi
+		printf '%s\t%s\t%s\t%s\n' "$cname" "$type" "$value" "$items" >&3
 	done < "$dir/controls.tsv"
-	[ $found = 1 ] || { echo "amixer: Cannot find the given element from control hw:0" >&2; exit 1; }
-	mv "$dir/controls.new" "$dir/controls.tsv"
-	# The chip has one voice output: any write to one of its switches selects that one, "off" too.
-	if [[ "$name" == *" Voice Mixer "* ]] && [ ! -f "$dir/voice-output-stuck" ]; then
-		awk -F'\t' -v OFS='\t' -v on="$name" '$1 ~ / Voice Mixer / { $3 = ($1 == on) ? "on" : "off" } 1' \
-			"$dir/controls.tsv" > "$dir/controls.new" && mv "$dir/controls.new" "$dir/controls.tsv"
+	exec 3>&-
+	if [ "$found" != 1 ]; then
+		rm -f "$tmp"
+		printf 'amixer: Cannot find the given element from control hw:0\n' >&2
+		exit 1
 	fi
+	mv "$tmp" "$dir/controls.tsv"
 	;;
 *) exit 64 ;;
 esac
 "#;
 
-const BUSCTL: &str = r#"#!/bin/bash
+const BUSCTL: &str = r#"#!/bin/sh
 # busctl stand-in for callaudiod: logs the call, answers with the reply file
-dir=$(dirname "$0")
-echo "$*" >> "$dir/busctl.log"
+case "$0" in */*) dir=${0%/*} ;; *) dir=. ;; esac
+printf '%s\n' "$*" >> "$dir/busctl.log"
 # Note: like real callaudiod on OnePlus 6, EnableSpeaker does NOT switch the sound card profile!
-if [[ "$*" == *"EnableSpeaker b true"* && -f "$dir/daemon-reselect" ]]; then
-    echo "Voice Call (Earpiece, Mic)" > "$dir/card.profile"
-fi
-reply=$(cat "$dir/busctl.reply")
+case "$*" in
+*"EnableSpeaker b true"*)
+	[ ! -f "$dir/daemon-reselect" ] || printf 'Voice Call (Earpiece, Mic)\n' > "$dir/card.profile"
+	;;
+esac
+reply=
+IFS= read -r reply < "$dir/busctl.reply" || true
 if [ "$reply" = "b true" ]; then
 	case "$*" in
 	*"MuteMic b true"*)
-		echo 1 > "$dir/source.muted"
+		printf '1\n' > "$dir/source.muted"
 		if [ -f "$dir/persist-wireplumber-mute" ]; then
-			echo 1 > "$dir/hifi.source.muted"
+			printf '1\n' > "$dir/hifi.source.muted"
 		fi
 		;;
 	*"MuteMic b false"*)
 		if [ -f "$dir/refuse-unmute-mic" ]; then
-			echo "b false"
+			printf 'b false\n'
 			exit 0
 		fi
-		echo 0 > "$dir/source.muted"
+		printf '0\n' > "$dir/source.muted"
 		;;
 	*"SelectMode u 1"*)
 		# The "Voice Call" verb of the phone's sound profile puts the microphone on the line.
 		if [ -f "$dir/verb-opens-microphone" ]; then
 			"$dir/amixer" -c 0 -q cset "name=CDC_IF TX7 MUX" DEC7
 		fi
-		[ ! -f "$dir/two-outputs" ] || echo "Voice Call" > "$dir/card.profile"
+		[ ! -f "$dir/two-outputs" ] || printf 'Voice Call\n' > "$dir/card.profile"
 		;;
 	*"SelectMode u 0"*)
-		echo "HiFi" > "$dir/card.profile"
+		printf 'HiFi\n' > "$dir/card.profile"
 		if [ -f "$dir/hifi.source.muted" ]; then
-			cp "$dir/hifi.source.muted" "$dir/source.muted"
+			muted=
+			IFS= read -r muted < "$dir/hifi.source.muted" || true
+			printf '%s\n' "$muted" > "$dir/source.muted"
 		fi
 		;;
 	esac
@@ -118,63 +726,64 @@ fi
 printf '%s\n' "$reply"
 "#;
 
-const PACTL: &str = r#"#!/bin/bash
+const PACTL: &str = r#"#!/bin/sh
 # pactl stand-in for PipeWire/PulseAudio sound card profiles and sinks
 set -u
-dir=$(dirname "$0")
-echo "$*" >> "$dir/pactl.log"
+case "$0" in */*) dir=${0%/*} ;; *) dir=. ;; esac
+printf '%s\n' "$*" >> "$dir/pactl.log"
 while [ -f "$dir/service-hangs" ]; do sleep 0.05; done
-profile=$(cat "$dir/card.profile")
+profile=
+IFS= read -r profile < "$dir/card.profile" || true
 case "${1:-} ${2:-}" in
 "list cards")
-	echo "Card #42"
-	echo -e "\tName: alsa_card.platform-sound"
-	echo -e "\tDriver: alsa"
-	echo -e "\tProfiles:"
-	echo -e "\t\tHiFi (Mic, Speaker): Play HiFi quality Music (sinks: 1, sources: 1, priority: 8400, available: yes)"
-	echo -e "\t\tVoice Call (Earpiece, Mic): Make a phone call (sinks: 1, sources: 1, priority: 4400, available: yes)"
+	printf 'Card #42\n'
+	printf '\tName: alsa_card.platform-sound\n'
+	printf '\tDriver: alsa\n'
+	printf '\tProfiles:\n'
+	printf '\t\tHiFi (Mic, Speaker): Play HiFi quality Music (sinks: 1, sources: 1, priority: 8400, available: yes)\n'
+	printf '\t\tVoice Call (Earpiece, Mic): Make a phone call (sinks: 1, sources: 1, priority: 4400, available: yes)\n'
 	if [ ! -f "$dir/no-speaker-profile" ]; then
-		echo -e "\t\tVoice Call (Mic, Speaker): Make a phone call (sinks: 1, sources: 1, priority: 4300, available: yes)"
+		printf '\t\tVoice Call (Mic, Speaker): Make a phone call (sinks: 1, sources: 1, priority: 4300, available: yes)\n'
 	fi
-	echo -e "\t\toff: Off (sinks: 0, sources: 0, priority: 0, available: yes)"
-	echo -e "\tActive Profile: $profile"
+	printf '\t\toff: Off (sinks: 0, sources: 0, priority: 0, available: yes)\n'
+	printf '\tActive Profile: %s\n' "$profile"
 	;;
 "list sources")
-    if [ "$profile" = "HiFi" ] && [ -f "$dir/hifi-dual-mics" ]; then
-        echo -e "53\talsa_input.platform-sound.HiFi__Mic1__source\tPipeWire"
-        echo -e "73\talsa_input.platform-sound.HiFi__Mic2__source\tPipeWire"
-    else
-        echo -e "79\talsa_output.platform-sound.Voice_Call__Speaker__sink.monitor\tPipeWire"
-        if [ -f "$dir/wrong-card" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
-            echo -e "80\talsa_input.other.Voice_Call__Mic__source\tPipeWire"
-        elif [ ! -f "$dir/missing-source" ] || [ "$profile" = "Voice Call (Earpiece, Mic)" ]; then
-            echo -e "80\talsa_input.platform-sound.Voice_Call__Mic__source\tPipeWire"
-        fi
-    fi
-    ;;
-"list sinks")
-    if [ -f "$dir/revert" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
-        # Late reversal after the original two immediate reads both saw Speaker.
-        if [ -f "$dir/seen" ]; then
-            echo "Voice Call (Earpiece, Mic)" > "$dir/card.profile"
-        fi
-        touch "$dir/seen"
-    fi
-    if [ "$profile" = "Voice Call" ]; then
-        echo -e "71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED"
-        echo -e "79\talsa_output.platform-sound.Voice_Call__Speaker__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED"
-    elif [ -f "$dir/hifi-only" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
-        echo -e "79\talsa_output.platform-sound.HiFi__Speaker__sink\tPipeWire"
-	elif [ -f "$dir/stuck-earpiece-sink" ]; then
-		echo -e "71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED"
-	elif [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
-		echo -e "79\talsa_output.platform-sound.Voice_Call__Speaker__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED"
+	if [ "$profile" = "HiFi" ] && [ -f "$dir/hifi-dual-mics" ]; then
+		printf '53\talsa_input.platform-sound.HiFi__Mic1__source\tPipeWire\n'
+		printf '73\talsa_input.platform-sound.HiFi__Mic2__source\tPipeWire\n'
 	else
-		echo -e "71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED"
+		printf '79\talsa_output.platform-sound.Voice_Call__Speaker__sink.monitor\tPipeWire\n'
+		if [ -f "$dir/wrong-card" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
+			printf '80\talsa_input.other.Voice_Call__Mic__source\tPipeWire\n'
+		elif [ ! -f "$dir/missing-source" ] || [ "$profile" = "Voice Call (Earpiece, Mic)" ]; then
+			printf '80\talsa_input.platform-sound.Voice_Call__Mic__source\tPipeWire\n'
+		fi
+	fi
+	;;
+"list sinks")
+	if [ -f "$dir/revert" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
+		# Late reversal after the original two immediate reads both saw Speaker.
+		if [ -f "$dir/seen" ]; then
+			printf 'Voice Call (Earpiece, Mic)\n' > "$dir/card.profile"
+		fi
+		: > "$dir/seen"
+	fi
+	if [ "$profile" = "Voice Call" ]; then
+		printf '71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n'
+		printf '79\talsa_output.platform-sound.Voice_Call__Speaker__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n'
+	elif [ -f "$dir/hifi-only" ] && [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
+		printf '79\talsa_output.platform-sound.HiFi__Speaker__sink\tPipeWire\n'
+	elif [ -f "$dir/stuck-earpiece-sink" ]; then
+		printf '71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n'
+	elif [ "$profile" = "Voice Call (Mic, Speaker)" ]; then
+		printf '79\talsa_output.platform-sound.Voice_Call__Speaker__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n'
+	else
+		printf '71\talsa_output.platform-sound.Voice_Call__Earpiece__sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n'
 	fi
 	;;
 "set-card-profile alsa_card.platform-sound")
-	want="$3"
+	want=$3
 	if [ -f "$dir/ignore-profile-switch" ]; then
 		exit 0
 	fi
@@ -185,31 +794,41 @@ case "${1:-} ${2:-}" in
 	fi
 	;;
 "set-default-sink "*)
-	[ "$profile" = "Voice Call" ] || { echo "Failure: No such entity" >&2; exit 1; }
+	[ "$profile" = "Voice Call" ] || { printf 'Failure: No such entity\n' >&2; exit 1; }
 	printf '%s\n' "$2" > "$dir/default.sink"
 	printf '%s\n' "$2" > "$dir/choice"
 	;;
 "get-default-sink ")
-	cat "$dir/default.sink"
+	ds=
+	IFS= read -r ds < "$dir/default.sink" || true
+	printf '%s\n' "$ds"
 	;;
 "get-default-source ")
-	cat "$dir/default.source" 2>/dev/null || echo "alsa_input.platform-sound.HiFi__Mic1__source"
+	ds=
+	if [ -f "$dir/default.source" ] && IFS= read -r ds < "$dir/default.source"; then
+		printf '%s\n' "$ds"
+	else
+		printf 'alsa_input.platform-sound.HiFi__Mic1__source\n'
+	fi
 	;;
 "set-default-source "*)
 	printf '%s\n' "$2" > "$dir/default.source"
 	;;
 "get-source-mute @DEFAULT_SOURCE@")
-	muted=$(cat "$dir/source.muted" 2>/dev/null || echo 0)
+	muted=0
+	if [ -f "$dir/source.muted" ]; then
+		IFS= read -r muted < "$dir/source.muted" || true
+	fi
 	if [ "$muted" = "1" ]; then
-		echo "Mute: yes"
+		printf 'Mute: yes\n'
 	else
-		echo "Mute: no"
+		printf 'Mute: no\n'
 	fi
 	;;
 "set-source-mute @DEFAULT_SOURCE@")
-	want="$3"
+	want=$3
 	if [ -f "$dir/refuse-source-unmute" ] && [ "$want" = "0" ]; then
-		echo "Failure: Access denied" >&2
+		printf 'Failure: Access denied\n' >&2
 		exit 1
 	fi
 	printf '%s\n' "$want" > "$dir/source.muted"
@@ -218,7 +837,7 @@ case "${1:-} ${2:-}" in
 	fi
 	;;
 *)
-	echo "unexpected pactl args: $*" >&2
+	printf 'unexpected pactl args: %s\n' "$*" >&2
 	exit 64
 	;;
 esac
@@ -262,10 +881,19 @@ impl Phone {
         )
         .unwrap();
         std::fs::write(dir.path().join("source.muted"), "0\n").unwrap();
-        for (name, body) in [("amixer", AMIXER), ("busctl", BUSCTL), ("pactl", PACTL)] {
-            let path = dir.path().join(name);
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if let Some(elf) = compiled_standin_elf() {
+            let standin = dir.path().join("standin");
+            std::fs::write(&standin, elf).unwrap();
+            std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            for name in ["amixer", "busctl", "pactl"] {
+                std::fs::hard_link(&standin, dir.path().join(name)).unwrap();
+            }
+        } else {
+            for (name, body) in [("amixer", AMIXER), ("busctl", BUSCTL), ("pactl", PACTL)] {
+                let path = dir.path().join(name);
+                std::fs::write(&path, body).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
         Self { dir, socket: None }
     }
@@ -1329,39 +1957,50 @@ async fn agent_call_mute_silences_playback_mixer_and_pre_arms_handset_mute_for_t
 }
 
 /// `aplay` in place of the sound card: every device plays into its own file, and a start is one line of `aplay.log`.
-const APLAY: &str = r#"#!/bin/bash
-dir=$(dirname "$0")
-echo "$2" >> "$dir/aplay.log"
+const APLAY: &str = r#"#!/bin/sh
+case "$0" in */*) dir=${0%/*} ;; *) dir=. ;; esac
+printf '%s\n' "$2" >> "$dir/aplay.log"
 exec cat >> "$dir/heard-$2"
 "#;
 
 /// `pacat` in place of an ordinary program of the sound service: its running sound follows the default output.
-const PACAT: &str = r#"#!/bin/bash
-dir=$(dirname "$0")
-echo "$*" >> "$dir/pacat.log"
-[ -f "$dir/player-fails" ] && { echo "Connection failure: Connection refused" >&2; exit 1; }
+const PACAT: &str = r#"#!/bin/sh
+case "$0" in */*) dir=${0%/*} ;; *) dir=. ;; esac
+printf '%s\n' "$*" >> "$dir/pacat.log"
+[ -f "$dir/player-fails" ] && { printf 'Connection failure: Connection refused\n' >&2; exit 1; }
 while [ -f "$dir/service-hangs" ]; do sleep 0.05; done
 chunk="$dir/chunk.$$"
 while dd bs=640 count=1 iflag=fullblock of="$chunk" 2>/dev/null && [ -s "$chunk" ]; do
-	cat "$chunk" >> "$dir/heard-$(cat "$dir/default.sink")"
+	ds=
+	IFS= read -r ds < "$dir/default.sink" || true
+	cat "$chunk" >> "$dir/heard-$ds"
 done
 rm -f "$chunk"
 "#;
 
 /// `pw-metadata`, where the sound service keeps the output the person chose.
-const PW_METADATA: &str = r#"#!/bin/bash
-dir=$(dirname "$0")
-echo "$*" >> "$dir/pw-metadata.log"
+const PW_METADATA: &str = r#"#!/bin/sh
+case "$0" in */*) dir=${0%/*} ;; *) dir=. ;; esac
+printf '%s\n' "$*" >> "$dir/pw-metadata.log"
 while [ -f "$dir/service-hangs" ]; do sleep 0.05; done
 KEY=default.configured.audio.sink
 case "$*" in
 "-n default 0 $KEY")
-	echo 'Found "default" metadata 33'
-	[ ! -f "$dir/choice" ] || echo "update: id:0 key:'$KEY' value:'{\"name\":\"$(cat "$dir/choice")\"}' type:'Spa:String:JSON'"
+	printf 'Found "default" metadata 33\n'
+	if [ -f "$dir/choice" ]; then
+		ch=
+		IFS= read -r ch < "$dir/choice" || true
+		printf "update: id:0 key:'%s' value:'{\"name\":\"%s\"}' type:'Spa:String:JSON'\n" "$KEY" "$ch"
+	fi
 	;;
 "-n default -d 0 $KEY") rm -f "$dir/choice" ;;
-"-n default 0 $KEY {"*"} Spa:String:JSON") sed -E 's/^.*"name": *"([^"]*)".*$/\1/' <<<"$5" > "$dir/choice" ;;
-*) echo "unexpected pw-metadata args: $*" >&2; exit 64 ;;
+"-n default 0 $KEY {"*"} Spa:String:JSON")
+	val=${5#*\"name\":}
+	val=${val#*\"}
+	val=${val%%\"*}
+	printf '%s\n' "$val" > "$dir/choice"
+	;;
+*) printf 'unexpected pw-metadata args: %s\n' "$*" >&2; exit 64 ;;
 esac
 "#;
 
@@ -1389,14 +2028,18 @@ fn phone_with_two_outputs(name: &str) -> Phone {
     ] {
         std::fs::write(phone.dir.path().join(name), text).unwrap();
     }
-    for (name, body) in [
-        ("aplay", APLAY),
-        ("pacat", PACAT),
-        ("pw-metadata", PW_METADATA),
-    ] {
+    for (name, body) in [("aplay", APLAY), ("pacat", PACAT)] {
         let path = phone.dir.path().join(name);
         std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let standin = phone.dir.path().join("standin");
+    let pw_path = phone.dir.path().join("pw-metadata");
+    if standin.exists() {
+        std::fs::hard_link(&standin, &pw_path).unwrap();
+    } else {
+        std::fs::write(&pw_path, PW_METADATA).unwrap();
+        std::fs::set_permissions(&pw_path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     phone
 }

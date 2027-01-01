@@ -21,10 +21,15 @@ on:
     types: [opened, reopened, ready_for_review, synchronize]
 
 jobs:
-  node:
+  node-shard:
+    name: Node (${{ matrix.shard }})
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core, ui, cli]
 
     steps:
       - name: Check out repository
@@ -79,20 +84,41 @@ jobs:
         run: pnpm build:shared
 
       - name: Card type admission ratchet fixtures
+        if: matrix.shard == 'core'
         run: node --test scripts/checks/runtime-card-registry.test.mjs
 
+      - name: Check Node CI shard coverage
+        if: matrix.shard == 'core'
+        run: node scripts/run-node-tests.mjs --check-shards
+
       - name: Lint
+        if: matrix.shard == 'core'
         run: pnpm lint
 
       - name: Build
         run: pnpm build
 
       - name: Test
-        run: node scripts/run-node-tests.mjs --no-bail
+        run: node scripts/run-node-tests.mjs --no-bail --shard "${{ matrix.shard }}"
 
       - name: Test the boot release packager and installer as root
         # The installer accepts only root-owned files, so these tests are skipped for another user.
+        if: matrix.shard == 'core'
         run: sudo "$(command -v node)" --test deploy/runtime-release/*.test.mjs packages/app-wasm-worker/tests/boot/install.test.mjs
+
+  node:
+    name: node
+    needs: [node-shard]
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all Node shards to succeed
+        env:
+          SHARDS_RESULT: ${{ needs.node-shard.result }}
+        run: |
+          echo "node-shard result: $SHARDS_RESULT"
+          test "$SHARDS_RESULT" = "success"
 
   python:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
