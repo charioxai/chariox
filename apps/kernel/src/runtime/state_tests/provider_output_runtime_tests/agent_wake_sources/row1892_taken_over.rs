@@ -747,20 +747,37 @@ async fn spawned_background_work_wakes_the_leader_once_at_settlement() {
     let early = inbox();
     assert_eq!(early.len(), 1);
     assert!(early[0].quiet_notice());
-    assert!(f.store().agent_delivery_front(&f.room, parent).unwrap().is_none());
+    assert!(f
+        .store()
+        .agent_delivery_front(&f.room, parent)
+        .unwrap()
+        .is_none());
 
     exit_undelivered(&f, "build", Some(0));
     let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
     for _ in 0..2 {
         let task = f.task(&ended.task_id);
-        f.runtime.publish_finished_task(&task, &session).await.unwrap();
+        f.runtime
+            .publish_finished_task(&task, &session)
+            .await
+            .unwrap();
     }
     assert!(f.store().agent_task_terminal_recorded(&ended).unwrap());
     let notices = inbox();
-    let wakes: Vec<_> = notices.iter().filter(|e| !e.quiet_notice() && e.state != "handled").collect();
-    assert_eq!(wakes.len(), 1, "the assigned result was lost or repeated: {notices:?}");
+    let wakes: Vec<_> = notices
+        .iter()
+        .filter(|e| !e.quiet_notice() && e.state != "handled")
+        .collect();
+    assert_eq!(
+        wakes.len(),
+        1,
+        "the assigned result was lost or repeated: {notices:?}"
+    );
     assert_eq!(wakes[0].payload["child_task_id"], task.task_id);
-    assert!(wakes[0].payload.get("background_work_still_running").is_none());
+    assert!(wakes[0]
+        .payload
+        .get("background_work_still_running")
+        .is_none());
     assert_eq!(notices.iter().filter(|e| e.quiet_notice()).count(), 1);
 }
 
@@ -779,8 +796,15 @@ async fn followed_background_work_wakes_once_at_settlement_across_rooms() {
     let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
     for _ in 0..2 {
         let task = f.task(&ended.task_id);
-        f.runtime.publish_finished_task(&task, &session).await.unwrap();
+        f.runtime
+            .publish_finished_task(&task, &session)
+            .await
+            .unwrap();
     }
     let events = inbox();
-    assert_eq!(events.iter().filter(|e| !e.quiet_notice()).count(), 1, "{events:?}");
+    assert_eq!(
+        events.iter().filter(|e| !e.quiet_notice()).count(),
+        1,
+        "{events:?}"
+    );
 }

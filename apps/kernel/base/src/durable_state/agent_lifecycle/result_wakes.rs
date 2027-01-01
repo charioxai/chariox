@@ -484,13 +484,22 @@ fn queued_or_earlier_messages_cannot_replace_the_result() {
     for urgent in [false, true] {
         let f = tests::Fixture::new();
         start_child(&f);
-        let mut message = occurrence(ROOM, LEAD, "elm", "boxes", "message", json!({"message":"Ready"}));
+        let mut message = occurrence(
+            ROOM,
+            LEAD,
+            "elm",
+            "boxes",
+            "message",
+            json!({"message":"Ready"}),
+        );
         message.urgent = urgent;
         let Outcome::Event(sent) = f.apply(Operation::Send {
             task: "pick".into(),
             prompt: "pick".into(),
             event: message,
-        }) else { panic!("missing message") };
+        }) else {
+            panic!("missing message")
+        };
         if urgent {
             handled(&f.store, &sent);
             f.apply(Operation::Progress {
@@ -508,21 +517,38 @@ fn queued_or_earlier_messages_cannot_replace_the_result() {
 #[test]
 fn a_nonurgent_peer_message_is_not_a_wake() {
     let f = tests::Fixture::new();
-    record(&f.store, occurrence(
-        ROOM, LEAD, "peer:south:elm", "south:result", "message",
-        json!({"message":"Ready","sender_kernel_id":"south","sender_room_id":"orchard","sender_agent_id":"elm","sender_prompt_id":"pick"}),
-    ));
-    let finish = record(&f.store, occurrence(
-        ROOM, LEAD, "south/orchard/elm", "task-terminal-pick", "peer_event",
-        json!({"success":true,"turn":{"agent_id":"elm","turn_ref":"pick"}}),
-    ));
+    record(
+        &f.store,
+        occurrence(
+            ROOM,
+            LEAD,
+            "peer:south:elm",
+            "south:result",
+            "message",
+            json!({"message":"Ready","sender_kernel_id":"south","sender_room_id":"orchard","sender_agent_id":"elm","sender_prompt_id":"pick"}),
+        ),
+    );
+    let finish = record(
+        &f.store,
+        occurrence(
+            ROOM,
+            LEAD,
+            "south/orchard/elm",
+            "task-terminal-pick",
+            "peer_event",
+            json!({"success":true,"turn":{"agent_id":"elm","turn_ref":"pick"}}),
+        ),
+    );
     assert_eq!(front(&f.store), Some(finish));
 }
 
 #[test]
 fn an_unrelated_later_turn_does_not_replace_an_assigned_result() {
     let f = tests::Fixture::new();
-    let finish = record(&f.store, end("elm", "spawn-prompt-elm", json!({"worked_since":true})));
+    let finish = record(
+        &f.store,
+        end("elm", "spawn-prompt-elm", json!({"worked_since":true})),
+    );
     assert_eq!(front(&f.store), Some(finish));
 }
 
@@ -530,7 +556,11 @@ fn brief_in_running_turn(steer: bool) {
     let f = tests::Fixture::new();
     start_child(&f);
     let mut message = occurrence(
-        ROOM, "elm", LEAD, "boxes", "message",
+        ROOM,
+        "elm",
+        LEAD,
+        "boxes",
+        "message",
         json!({"message":"Pick apples","sender_room_id":ROOM,"sender_agent_id":LEAD}),
     );
     message.urgent = steer;
@@ -548,15 +578,21 @@ fn brief_in_running_turn(steer: bool) {
             through: 0,
         });
         f.apply(Operation::Receipt {
-            room: ROOM.into(), agent: "elm".into(), sequence: brief.sequence,
-            state: "accepted".into(), now: 3,
+            room: ROOM.into(),
+            agent: "elm".into(),
+            sequence: brief.sequence,
+            state: "accepted".into(),
+            now: 3,
         });
     }
     f.apply(Operation::MarkShown {
         room: ROOM.into(),
         agent: "elm".into(),
         sequences: vec![brief.sequence],
-        reader: Some(InboxReader { task: "pick".into(), prompt: "pick".into() }),
+        reader: Some(InboxReader {
+            task: "pick".into(),
+            prompt: "pick".into(),
+        }),
     });
     let finish = record(&f.store, end("elm", "pick", json!({})));
     assert_eq!(front(&f.store), Some(finish));
@@ -586,13 +622,25 @@ fn an_explicit_wait_survives_a_quiet_finish_in_either_order() {
             finish.agent_id = "parent".into();
             assert!(record(&f.store, finish).quiet_notice());
         };
-        if first { quiet(); }
+        if first {
+            quiet();
+        }
         f.apply(Operation::SourceOutcome {
-            now: 4, room: "room".into(), source: "child".into(),
-            occurrence: "task-terminal-pick".into(), success: true, public_answer: None,
+            now: 4,
+            room: "room".into(),
+            source: "child".into(),
+            occurrence: "task-terminal-pick".into(),
+            success: true,
+            public_answer: None,
         });
-        if !first { quiet(); }
-        let receipt = f.store.agent_delivery_front("room", "parent").unwrap().expect("wait lost");
+        if !first {
+            quiet();
+        }
+        let receipt = f
+            .store
+            .agent_delivery_front("room", "parent")
+            .unwrap()
+            .expect("wait lost");
         assert_eq!(receipt.kind, "source_completed");
     }
 }
@@ -603,7 +651,11 @@ fn the_creators_brief_can_be_second_in_a_peer_batch() {
         let f = tests::Fixture::new();
         let send = |sender: &str, urgent| {
             let mut message = occurrence(
-                "orchard", "elm", &format!("peer:south:{sender}"), sender, "message",
+                "orchard",
+                "elm",
+                &format!("peer:south:{sender}"),
+                sender,
+                "message",
                 json!({"message":"Pick apples","sender_kernel_id":"south","sender_room_id":ROOM,"sender_agent_id":sender}),
             );
             message.urgent = urgent;
@@ -613,28 +665,54 @@ fn the_creators_brief_can_be_second_in_a_peer_batch() {
         let last = send(LEAD, urgent);
         let prompt = first.transport_prompt_id(false);
         f.apply(Operation::Attempt {
-            room: "orchard".into(), agent: "elm".into(), sequence: first.sequence,
-            prompt: prompt.clone(), target: None, run: Some("picking".into()), now: 2,
-            work: None, through: last.sequence,
+            room: "orchard".into(),
+            agent: "elm".into(),
+            sequence: first.sequence,
+            prompt: prompt.clone(),
+            target: None,
+            run: Some("picking".into()),
+            now: 2,
+            work: None,
+            through: last.sequence,
         });
-        assert_eq!(f.store.agent_inbox_event(last.sequence).unwrap().unwrap().prompt_id, Some(prompt.clone()));
+        assert_eq!(
+            f.store
+                .agent_inbox_event(last.sequence)
+                .unwrap()
+                .unwrap()
+                .0
+                .prompt_id,
+            Some(prompt.clone())
+        );
         f.apply(Operation::Receipt {
-            room: "orchard".into(), agent: "elm".into(), sequence: first.sequence,
-            state: "accepted".into(), now: 3,
+            room: "orchard".into(),
+            agent: "elm".into(),
+            sequence: first.sequence,
+            state: "accepted".into(),
+            now: 3,
         });
         f.apply(Operation::Begin {
-            room: "orchard".into(), agent: "elm".into(), owner: "owner".into(),
-            prompt: prompt.clone(), run: Some("picking".into()), now: 4,
+            room: "orchard".into(),
+            agent: "elm".into(),
+            owner: "owner".into(),
+            prompt: prompt.clone(),
+            run: Some("picking".into()),
+            now: 4,
         });
         let id = format!("task-terminal-{prompt}");
         let facts = {
             let mut db = f.store.lock_connection("test.peer_batch").unwrap();
             let tx = db.transaction().unwrap();
-            peer_notice::facts(&tx, "orchard", "elm", &id, Some("south")).unwrap().unwrap()
+            peer_notice::facts(&tx, "orchard", "elm", &id, Some("south"))
+                .unwrap()
+                .unwrap()
         };
         let mut payload = json!({"success":true});
         peer_notice::attach(&facts, transitions::EndHeardBy::Creator, LEAD, &mut payload);
-        let finish = record(&f.store, occurrence(ROOM, LEAD, "north/orchard/elm", &id, "peer_event", payload));
+        let finish = record(
+            &f.store,
+            occurrence(ROOM, LEAD, "north/orchard/elm", &id, "peer_event", payload),
+        );
         assert_eq!(front(&f.store), Some(finish), "urgent={urgent}");
     }
 }
