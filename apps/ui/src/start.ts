@@ -56,7 +56,7 @@ export async function startTerminalOs(document: Document, onFailure = showTermin
       } catch { /* ignore unavailable storage */ }
     }
     const hasValidOwnedLook = storedLook !== undefined && storedOwner !== null
-    if (hasValidOwnedLook) startEarlyPromptTyping(document, { expectedPrincipal: storedOwner })
+    if (hasValidOwnedLook && !narrow) startEarlyPromptTyping(document, { expectedPrincipal: storedOwner })
     // Warm the predicted full background image at t=0 only from browser Cache Storage (never over the network)
     // so a cached wallpaper adds ~0 ms to reveal without contending with boot JS bundles on slow lines.
     const preloadTheme = hasValidOwnedLook

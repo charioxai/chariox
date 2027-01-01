@@ -5,7 +5,7 @@
 // Text lives only in this page's memory (never stored or logged) and is dropped on lock, sign-in,
 // sign-out, or a different signed-in person.
 import { pageRuntimeState } from "@chariox/kernel-transport/page-runtime-state"
-import { shouldFocusPromptForKey, type FocusedElementFacts } from "@chariox/terminal-os-model"
+import { phoneMediaQuery, shouldFocusPromptForKey, type FocusedElementFacts } from "@chariox/terminal-os-model"
 import { terminalViewCacheInvalidatedEvent } from "../terminal/terminal-view-cache-store.js"
 
 export interface EarlyPromptTypingOptions {
@@ -115,6 +115,10 @@ function isSecretOrLockedPage(doc: Document): boolean {
   return hasVisibleMatch(doc, lockOrSecretSelector)
 }
 
+function isPhoneViewport(doc: Document): boolean {
+  return Boolean(doc.defaultView?.matchMedia?.(phoneMediaQuery)?.matches)
+}
+
 function activeFactsOf(active: HTMLElement | null): FocusedElementFacts {
   return {
     tagName: active?.tagName,
@@ -183,7 +187,7 @@ export function discardEarlyPromptTyping(doc: Document | null | undefined): void
 
 export function startEarlyPromptTyping(doc: Document | null | undefined, options: EarlyPromptTypingOptions): void {
   if (!doc) return
-  if (options.locked || !options.expectedPrincipal || isSecretOrLockedPage(doc)) {
+  if (options.locked || !options.expectedPrincipal || isSecretOrLockedPage(doc) || isPhoneViewport(doc)) {
     discardEarlyPromptTyping(doc)
     return
   }
@@ -221,7 +225,7 @@ export function startEarlyPromptTyping(doc: Document | null | undefined, options
       claim.onReady(null)
       return
     }
-    if (controller.expectedPrincipal !== claim.principal || isSecretOrLockedPage(doc)) {
+    if (controller.expectedPrincipal !== claim.principal || isSecretOrLockedPage(doc) || isPhoneViewport(doc)) {
       discardEarlyPromptTyping(doc)
       claim.onReady(null)
       return
@@ -234,7 +238,7 @@ export function startEarlyPromptTyping(doc: Document | null | undefined, options
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (controllers.get(doc) !== controller) return
-    if (isSecretOrLockedPage(doc)) {
+    if (isSecretOrLockedPage(doc) || isPhoneViewport(doc)) {
       discardEarlyPromptTyping(doc)
       return
     }
@@ -307,7 +311,7 @@ export function claimEarlyPromptTyping(
     onReady(null)
     return () => {}
   }
-  if (controller.expectedPrincipal !== principal || isSecretOrLockedPage(doc)) {
+  if (controller.expectedPrincipal !== principal || isSecretOrLockedPage(doc) || isPhoneViewport(doc)) {
     discardEarlyPromptTyping(doc)
     onReady(null)
     return () => {}

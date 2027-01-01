@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { promptDraftId, readPromptDraft, savePromptDraft } from "@chariox/terminal-domain"
-import { activeTabForFrame, initialShellState, openWindow, saveShellState, selectWindowPromptTarget, shellStateStorageName, type ShellState } from "@chariox/terminal-os-model"
+import { activeTabForFrame, initialShellState, openWindow, phoneMediaQuery, saveShellState, selectWindowPromptTarget, shellStateStorageName, type ShellState } from "@chariox/terminal-os-model"
 import { startEarlyPromptTyping } from "../platform/early-prompt-typing.js"
 import { startOsViewFirstPaint } from "../platform/os-view-cache-page.js"
 import { terminalViewCacheInvalidatedEvent, terminalViewStorageEpoch } from "../terminal/terminal-view-cache-store.js"
@@ -498,47 +498,17 @@ test("row 2924 (R8a): early Enter with follow-up text behind it leaves hidden ba
   assert.equal((submits[0] as { SubmitPrompt: { prompt: string } }).SubmitPrompt.prompt, "first msg")
 })
 
-test("row 2924 (R8b): folded bar on phone/narrow viewport unfolds and focuses when early letters arrive", async t => {
+test("row 2924 (R8c): none-to-agent migration preserves early caret on a wide hidden desktop bar", async t => {
   resetFloatingPromptRuntimeForTests()
   const storage = memoryStorage()
-  storage.values.set("chariox.os.v1.phone-prompt.person-1", "folded")
-
-  const shell = await startDeferredShell(t, {
-    lastPrincipal: "person-1",
-    shell: roomOneOpen,
-    hidden: false,
-    compact: true,
-    storage,
-    url: "https://app.chariox.test/terminal?top_inset=44",
-  })
-  const { doc } = shell
-  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "phone preview revealed")
-  browserType(doc, "hello phone")
-
-  await shell.resolvePrincipal("person-1")
-  await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
-  await until(() => doc.querySelector<HTMLElement>("[data-prompt-bar]")?.dataset.phoneFolded === "false", "folded phone bar unfolds when early letters arrive")
-  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
-  await until(() => doc.activeElement === input, "unfolded phone textarea receives focus")
-  assert.equal(input.value, "hello phone")
-  assert.equal(input.selectionStart, "hello phone".length)
-  assert.equal(doc.querySelector("[data-early-prompt-sink]"), null)
-})
-
-test("row 2924 (R8c): none-to-agent migration preserves early caret while focus waits on folded bar", async t => {
-  resetFloatingPromptRuntimeForTests()
-  const storage = memoryStorage()
-  storage.values.set("chariox.os.v1.phone-prompt.person-1", "folded")
   const agentRef = { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }
   savePromptDraft(storage, "person-1", promptDraftId({ kind: "agent", source: "window", agent: agentRef }), { text: "pre ", attachments: [] })
 
   const shell = await startDeferredShell(t, {
     lastPrincipal: "person-1",
     shell: roomOneOpen,
-    hidden: false,
-    compact: true,
+    hidden: true,
     storage,
-    url: "https://app.chariox.test/terminal?top_inset=44",
   })
   const { doc } = shell
   await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
@@ -550,7 +520,7 @@ test("row 2924 (R8c): none-to-agent migration preserves early caret while focus 
   await shell.resolvePrincipal("person-1")
   await until(() => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")?.value === "pre abcd", "migrated behind stored draft")
   const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
-  await until(() => doc.activeElement === input, "focused after unfold + migration")
+  await until(() => doc.activeElement === input, "focused after reveal + migration")
   assert.equal(input.selectionStart, "pre ".length + 2, "early caret preserved across none->agent migration")
   assert.equal(input.selectionEnd, "pre ".length + 2)
 })
@@ -924,4 +894,39 @@ test("row 2924 (R8l): unmounting PromptBar while early Enter waits persists both
   const allSaved = [...storage.values.values()].map(v => String(v)).join("\n")
   assert.ok(allSaved.includes("first"), "first message must be persisted if bar unmounts while waiting")
   assert.ok(allSaved.includes("secondXY"), "follow-up text must be persisted if bar unmounts while waiting")
+})
+
+test("row 2924 (R9): phone width (phoneMediaQuery) never starts early typing, keeps no sink or letters, and never sends on early Enter", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+  const agentRef = { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }
+  storage.write(focusKey("person-1"), { kind: "room", agent: agentRef })
+
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    storage,
+    compact: true,
+    late: true,
+  })
+  const { doc } = shell
+  assert.equal(doc.defaultView?.matchMedia(phoneMediaQuery).matches, true, "test viewport matches phoneMediaQuery")
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+
+  // Typing and pressing Enter before PromptBar mounts at phone width must never create a sink or buffer keys.
+  browserType(doc, "early phone msg")
+  browserKey(doc, "Enter")
+  assert.equal(doc.querySelector("[data-early-prompt-sink]"), null, "phone width must never mount an early prompt sink")
+
+  await shell.resolvePrincipal("person-1")
+  await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
+  await act(async () => {
+    shell.kernel.setStatus(connected)
+    await new Promise(r => setTimeout(r, 200))
+  })
+
+  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(input.value, "", "phone width must not hand off early letters into PromptBar")
+  const sent = shell.kernel.requests.filter(r => "SubmitPrompt" in r)
+  assert.equal(sent.length, 0, "phone width must never send an early Enter prompt")
 })
