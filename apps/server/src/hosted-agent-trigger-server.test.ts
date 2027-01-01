@@ -75,6 +75,26 @@ test("hosted viewer keeps history browser-to-kernel; GET, HEAD, prefetch and sig
   } finally {await f.close()}
 })
 
+test("an empty question, HEAD and a prefetch never reach the kernel at any hosted address", async () => {
+  const f = await fixture({route: "/run", methods: ["GET"], parser: {kind: "query_params"}, mode: "async"}), base = "/agent-triggers/deployment/"
+  try {
+    for (const query of ["?", "?prompt=", "?prompt=%20", "?prompt=&detail=one", "?utm_source=share"]) {
+      const page = await f.app.inject({url: base + query, headers: {accept: "*/*"}})
+      assert.equal(page.statusCode, 200);assert.match(page.body, /data-cloud-deployment="deployment"/)
+    }
+    // More than the three requests the rate limit lets through: none of them counts.
+    for (let n = 0; n < 4; n++) {
+      const head = await f.app.inject({method: "HEAD", url: base + "run"})
+      assert.deepEqual([head.statusCode, head.headers.allow], [405, "GET, POST"])
+      assert.equal((await f.app.inject({url: base + "run", headers: {"sec-purpose": "prefetch;prerender"}})).statusCode, 503)
+    }
+    assert(f.metadata.every(item => item.url.includes("access=read")))
+    assert.deepEqual([f.closed(), f.reads.length, f.requests.length], [0, 0, 0])
+    assert.equal((await f.app.inject({url: base + "run", headers: {"x-chariox-browser-session": "owner"}})).statusCode, 202)
+    assert.equal(f.requests.length, 1, "a route of its own still starts without a question")
+  } finally {await f.close()}
+})
+
 test("hosted HTML invocation redirects to its firing without replay on refresh", async () => {
   const f = await fixture()
   try {

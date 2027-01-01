@@ -12,6 +12,7 @@ import { AgentTriggerClient } from "./agent-trigger-client.js"
 import { installRawBodyParsers } from "./publication-raw-body-parsers.js"
 import { agentTriggerPage, agentTriggerErrorPage } from "./agent-trigger-page.js"
 import { foreignRequestReason } from "./agent-trigger-origin-guard.js"
+import { asksSomething, isPrefetch } from "./start-rule.js"
 import { invocationPath, invokeHttpTrigger, sendPageMessage, visitorCookie, visitorOfCookies, type HttpTriggerKernel, type HttpTriggerResponse } from "./agent-trigger-http.js"
 
 const KEY_NEEDED = "This address needs its key"
@@ -166,10 +167,9 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
   }
   const every = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
   const path = invocationPath((await client.options()).options)
-  // The page lives at the base; a request with a query there, or any request at another route, is a firing.
+  // The page lives at the base; a request that asks something there, or any request at another route, is a firing.
   app.route({ method: every, url: base, exposeHeadRoute: false, handler: async (request, reply) => {
-    const prefetch = String(request.headers["sec-purpose"] ?? request.headers.purpose ?? "").toLowerCase().includes("prefetch")
-    const read = request.method === "HEAD" || (request.method === "GET" && (prefetch || !request.url.includes("?")))
+    const read = request.method === "HEAD" || isPrefetch(request) || (request.method === "GET" && !asksSomething(request.url))
     if (read || path !== "/") return read ? viewer(request, reply) : failure(request, reply, 404, "trigger not found")
     return invoke(request, reply)
   } })

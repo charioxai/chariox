@@ -1,4 +1,5 @@
 import { readFile, realpath, stat } from "node:fs/promises"
+import { isPrefetch, refusePrefetch } from "@chariox/agent-trigger-gateway/start-rule"
 import {
   closeSync,
   constants as fsConstants,
@@ -175,7 +176,7 @@ export function installAgentAppRoutes(
       method: "GET",
       url: route.path,
       exposeHeadRoute: false,
-      handler: async (request, reply) => invokeAgentAppRoute(route, request, reply, publication, deps),
+      handler: async (request, reply) => isPrefetch(request) ? refusePrefetch(reply) : invokeAgentAppRoute(route, request, reply, publication, deps),
     })
   }
   app.route({

@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
+import { publicationHttpMethods } from "./publication-config.js"
 import type {
   PublicationTraceLevel,
   WorkflowInvocationResult,
@@ -204,7 +205,7 @@ export function viewerTraceNodes(publication: WorkflowPublicationConfig): Viewer
 export function viewerComposerEnabled(publication: WorkflowPublicationConfig): boolean {
   const transport = viewerTransport(publication)
   if (transport !== "human_http") return false
-  return (publication.methods ?? ["GET", "POST"]).includes("POST")
+  return publicationHttpMethods(publication).includes("POST")
 }
 
 function publicationInputPrompt(input: unknown): string | null {

@@ -216,6 +216,13 @@ test("MP-08/MP-10/MP-11: URL GET and POST invoke once; HEAD and prefetch do not"
       { method: "GET" as const, url: "/local-test/?prompt=prefetch", headers: { "sec-purpose": "prefetch" } }]) {
       assert.equal((await f.app.inject(request)).statusCode, 200)
     }
+    for (const url of ["/local-test/?", "/local-test/?prompt=", "/local-test/?prompt=%20", "/local-test/?prompt=&detail=one", "/local-test/?utm_source=share"]) {
+      const page = await f.app.inject({ url, headers: { accept: "*/*" } })
+      assert.equal(page.statusCode, 200)
+      assert.match(page.body, /id="initial-conversation"/, `${url} shows the page`)
+    }
+    const unread = await f.app.inject("/local-test/?ref=newsletter")
+    assert.deepEqual([unread.statusCode, unread.headers.location], [303, "/local-test/"], "the JSON parser reads only the prompt of an address")
     assert.equal(f.invocations.length, 0)
     assert.equal((await f.app.inject({ method: "GET", url: "/local-test/?prompt=hello&detail=one", headers: { accept: "application/json" } })).statusCode, 202)
     assert.equal((f.invocations[0] as { prompt: string }).prompt, "hello")

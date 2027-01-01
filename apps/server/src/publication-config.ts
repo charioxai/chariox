@@ -461,13 +461,18 @@ function positiveFiniteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
 }
 
+/** The HTTP methods that start a publication's workflow, each once. */
+export function publicationHttpMethods(publication: Pick<WorkflowPublicationConfig, "methods">): Array<"GET" | "POST"> {
+  return normalizeHttpMethods(publication.methods) ?? ["GET", "POST"]
+}
+
 function normalizeHttpMethods(methods: unknown): Array<"GET" | "POST"> | undefined {
   if (!Array.isArray(methods)) return undefined
   const normalized = methods
     .filter((method): method is string => typeof method === "string")
     .map((method) => method.toUpperCase())
     .filter((method): method is "GET" | "POST" => method === "GET" || method === "POST")
-  return normalized.length > 0 ? normalized : undefined
+  return normalized.length > 0 ? [...new Set(normalized)] : undefined
 }
 
 function publicationTransportKind(value: unknown): string | undefined {

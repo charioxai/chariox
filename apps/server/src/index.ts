@@ -3,6 +3,7 @@ import process from "node:process"
 import { pathToFileURL } from "node:url"
 
 import Fastify from "fastify"
+import { asksPrompt, asksSomething, isPrefetch, refusePrefetch } from "@chariox/agent-trigger-gateway/start-rule"
 import {
   consumeKernelLocalAuthTokenFromEnv,
   LocalIpcClient,
@@ -42,6 +43,7 @@ import {
   assertWorkflowPublicationTransport,
   defaultPublicationConfig,
   loadGatewayPublicationConfig,
+  publicationHttpMethods,
   publicationTakesRequests,
   resolveHttpsOptions,
 } from "./publication-config.js"
@@ -155,7 +157,7 @@ export const buildServer = (config?: WorkflowPublicationConfig, deps: GatewayDep
   } else if (isAgentAppPublication(publication)) {
     installAgentAppRoutes(app, publication, deps)
   } else {
-    const methods = publication.methods?.length ? publication.methods : ["GET", "POST"]
+    const methods = publicationHttpMethods(publication)
     if (methods.includes("GET")) installHeadWithoutStart(app, publication.route ?? "/")
     for (const method of methods) {
       app.route({
@@ -166,12 +168,13 @@ export const buildServer = (config?: WorkflowPublicationConfig, deps: GatewayDep
           if (
             humanRootHandlesViewer
             && request.method === "GET"
-            && (!hasQueryValue(request.url)
+            && (!asksForAStart(request.url, publication)
               || (shouldReturnHumanHtml(request as unknown as GatewayRequest, publication) && !hasHumanHttpPromptQuery(request.url)))
           ) {
             reply.type("text/html; charset=utf-8")
             return publicationViewerPage(publication)
           }
+          if (isPrefetch(request)) return refusePrefetch(reply)
           const parsed = await parseAndValidateRequest(request as unknown as GatewayRequest, publication).catch((error) => {
             reply.code(request.method === "GET" && hasHumanHttpPromptQuery(request.url) ? (error instanceof Error && error.message.startsWith("GET URL exceeds") ? 414 : 422) : 400).headers({ "content-type": "application/json" })
             return { __chariox_parse_error: error instanceof Error ? error.message : String(error) }
@@ -211,13 +214,14 @@ export const buildServer = (config?: WorkflowPublicationConfig, deps: GatewayDep
 
 function isHumanRootGetPublication(publication: WorkflowPublicationConfig) {
   const transport = publication.transport ?? "human_http"
-  const methods = publication.methods?.length ? publication.methods : ["GET", "POST"]
-  return transport === "human_http" && (publication.route ?? "/") === "/" && methods.includes("GET")
+  return transport === "human_http" && (publication.route ?? "/") === "/" && publicationHttpMethods(publication).includes("GET")
 }
 
-function hasQueryValue(url: string) {
-  const queryIdx = url.indexOf("?")
-  return queryIdx !== -1 && [...new URLSearchParams(url.slice(queryIdx + 1)).values()].some((value) => value.trim())
+/** A GET has no body, so the JSON parser reads only its prompt; every other parser reads the rest of the query too. */
+function asksForAStart(url: string, publication: WorkflowPublicationConfig) {
+  return (publication.parser?.kind ?? "json") === "json"
+    ? asksPrompt(url)
+    : asksSomething(url, publication.input_schema?.properties)
 }
 
 function hasHumanHttpPromptQuery(url: string) {
