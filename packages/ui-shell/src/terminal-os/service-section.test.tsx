@@ -115,7 +115,7 @@ test("row 2178: phone workflow run card portaled into phone-service-section matc
 
     const card = shell.querySelector<HTMLElement>(".phone-service-section article.workflow-run-card")
     assert.ok(card, "opened ServiceSection portals workflow-run-card into .terminal-os .shell")
-    assert.equal(card.closest(".workflow-surface-page"), null, "portaled run card sits outside .workflow-surface-page")
+    assert.ok(card.closest(".workflow-surface-page") === null, "portaled run card sits outside .workflow-surface-page")
     const facts = Object.fromEntries(
       [...card.querySelectorAll<HTMLElement>("dl > div")].map(row => [
         row.querySelector("dt")?.textContent ?? "",

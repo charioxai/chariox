@@ -643,7 +643,7 @@ test("command approval card renders full multi-line command, folder, and reason 
   })
   const choiceCard = host.querySelector<HTMLElement>('[data-interaction-id="int-choice-cmd"]')!
   assert.equal(choiceCard.dataset.commandApprovalCard, undefined)
-  assert.equal(choiceCard.querySelector("[data-approval-command]"), null)
+  assert.ok(choiceCard.querySelector("[data-approval-command]") === null)
 
   // Question card with an inline answer field carries data-has-inline-reply="true" for extra message room inside the same card height
   const questionWithReply: RoomInteraction = {

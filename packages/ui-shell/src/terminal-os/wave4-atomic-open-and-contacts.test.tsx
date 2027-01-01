@@ -228,11 +228,7 @@ test("Wave 4C: ContactsWindow suppresses 'This phone's address book' notice on n
   }
 
   const desktopHost = await mountWithPhoneFlag(false)
-  assert.equal(
-    desktopHost.querySelector("[data-contacts-book]"),
-    null,
-    "non-phone computer must never show 'This phone's address book' notice",
-  )
+  assert.ok(desktopHost.querySelector("[data-contacts-book]") === null, "non-phone computer must never show 'This phone's address book' notice")
   assert.doesNotMatch(desktopHost.textContent ?? "", /This phone's address book/i)
 
   const phoneHost = await mountWithPhoneFlag(true)
@@ -324,7 +320,7 @@ test("Wave 4D: EnvironmentWindow never lies 'not on this machine' while models h
       </SelectedMachineContext.Provider>,
     )
   })
-  assert.equal(host.querySelector("[data-environment-absent]"), null, "must not lie 'is not on this machine' when selected kernel owns projectId")
+  assert.ok(host.querySelector("[data-environment-absent]") === null, "must not lie 'is not on this machine' when selected kernel owns projectId")
   assert.ok(host.querySelector("[data-loading-mark]"), "shows quiet deferred LoadingMark while model hydrates")
 
   // 2) Model exists, but environment === null (initial read in flight): must show LoadingMark, never fake Setup/Variables form.
@@ -363,7 +359,7 @@ test("Wave 4D: EnvironmentWindow never lies 'not on this machine' while models h
       </SelectedMachineContext.Provider>,
     )
   })
-  assert.equal(host.querySelector(".vault-credentials-page"), null, "must not flash disabled Setup/Variables form while environment is null")
+  assert.ok(host.querySelector(".vault-credentials-page") === null, "must not flash disabled Setup/Variables form while environment is null")
   assert.ok(host.querySelector("[data-loading-mark]"), "shows quiet deferred LoadingMark while environment loads")
 
   // 3) Selected machine genuinely does NOT have project p1: still says "is not on this machine".

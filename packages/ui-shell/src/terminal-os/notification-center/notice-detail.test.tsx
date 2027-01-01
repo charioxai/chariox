@@ -37,7 +37,7 @@ test("an opened notice names its sender, its time and its title, and closes with
   assert.equal(detail()!.querySelector("h2")!.textContent, "The nightly check is done", "the source stands above, so the title does not say it again")
   assert.equal(detail()!.querySelector(".interaction-message")!.textContent, "Nothing to do.")
   await act(async () => { fireEvent.click(detail()!.querySelector("[data-action='close-notice']")!) })
-  assert.equal(detail(), null)
+  assert.ok(detail() === null)
 })
 
 test("a notice opened in its agent's pane names the agent", async () => {

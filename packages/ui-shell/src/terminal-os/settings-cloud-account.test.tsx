@@ -201,10 +201,10 @@ test("when the page is not let back in after restart, the dialog stops spinning 
   assert.ok(alert, "expected disconnected alert in dialog")
   assert.match(alert.textContent!, /Open Chariox again from its icon/)
   assert.doesNotMatch(alert.textContent!, /Nothing was changed/, "must not claim nothing changed when outcome is unknown")
-  assert.equal(dialog()!.querySelector('[data-action="join-accounts"]'), null, "Bring together button hidden when disconnected")
+  assert.ok(dialog()!.querySelector('[data-action="join-accounts"]') === null, "Bring together button hidden when disconnected")
   const closeBtn = dialog()!.querySelector<HTMLButtonElement>('[data-action="close-account-join"]')!
   assert.equal(closeBtn.disabled, false, "Close button must be enabled")
   assert.equal(closeBtn.textContent, "Close")
   await press("close-account-join")
-  assert.equal(dialog(), null, "Close button dismisses the dialog")
+  assert.ok(dialog() === null, "Close button dismisses the dialog")
 })

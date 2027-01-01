@@ -86,7 +86,7 @@ test("row 2219: tapping typed text in collapsed phone prompt expands without tri
     trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, detail: 1, clientX: 93, clientY: 810 }))
   })
   assert.equal(trigger.getAttribute("aria-expanded"), "false", "tap-through from touching typed text must not open Select model")
-  assert.equal(shell.doc.activeElement, composer, "composer keeps focus so the person can edit the message")
+  assert.ok(shell.doc.activeElement === composer, "composer keeps focus so the person can edit the message")
 
   // A rapid follow-up tap at the exact same coordinates (e.g. double-tapping typed text to edit/select a word)
   // right after the bar expands upward must also not open Select model.
@@ -95,7 +95,7 @@ test("row 2219: tapping typed text in collapsed phone prompt expands without tri
     trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, detail: 2, clientX: 96, clientY: 812 }))
   })
   assert.equal(trigger.getAttribute("aria-expanded"), "false", "same-spot rapid follow-up tap after expand must not open Select model")
-  assert.equal(shell.doc.activeElement, composer, "composer keeps focus after guarded rapid follow-up tap")
+  assert.ok(shell.doc.activeElement === composer, "composer keeps focus after guarded rapid follow-up tap")
 
   // A subsequent intentional tap on [data-phone-model-trigger] away from the collapsed-tap spot opens Select model.
   await act(async () => {

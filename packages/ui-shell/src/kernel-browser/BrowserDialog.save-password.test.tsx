@@ -34,7 +34,7 @@ function makeShellViewport(): { shellRoot: HTMLDivElement; viewport: HTMLDivElem
 test("save_password BrowserDialog waits beside the page without stealing focus or swallowing clicks", async (t) => {
   const { shellRoot, viewport, pageControl, host } = makeShellViewport()
   pageControl.focus()
-  assert.equal(document.activeElement, pageControl)
+  assert.ok(document.activeElement === pageControl)
 
   const answers: Array<{ action: "accept" | "dismiss"; promptText?: string }> = []
   const controller = {
@@ -65,7 +65,7 @@ test("save_password BrowserDialog waits beside the page without stealing focus o
   })
 
   // Opening the offer must not pull focus away from the page.
-  assert.equal(document.activeElement, pageControl)
+  assert.ok(document.activeElement === pageControl)
 
   const layer = viewport.querySelector<HTMLElement>(".kernel-browser-offer-layer")
   assert.ok(layer, "save_password dialog renders with kernel-browser-offer-layer")
@@ -130,7 +130,7 @@ test("outside the shell only the host of an offer is marked to let the page take
 test("modal BrowserDialog (confirm) still takes focus and dismisses on backdrop press", async (t) => {
   const { shellRoot, viewport, pageControl, host } = makeShellViewport()
   pageControl.focus()
-  assert.equal(document.activeElement, pageControl)
+  assert.ok(document.activeElement === pageControl)
 
   const answers: Array<"accept" | "dismiss"> = []
   const controller = {
@@ -159,11 +159,11 @@ test("modal BrowserDialog (confirm) still takes focus and dismisses on backdrop 
     root.render(<BrowserDialog dialog={dialog} controller={controller} viewport={viewport} />)
   })
 
-  assert.equal(viewport.querySelector(".kernel-browser-offer-layer"), null)
+  assert.ok(viewport.querySelector(".kernel-browser-offer-layer") === null)
   const acceptButton = viewport.querySelector<HTMLButtonElement>("[data-dialog-action='accept']")
   assert.ok(acceptButton)
   assert.equal(acceptButton.hasAttribute("data-autofocus"), true)
-  assert.equal(document.activeElement, acceptButton)
+  assert.ok(document.activeElement === acceptButton)
 
   const layer = viewport.querySelector<HTMLElement>(".kernel-browser-dialog-layer")
   assert.ok(layer)
@@ -201,5 +201,5 @@ test("Overlay with beside and deferFocus does not steal focus after animation fr
   })
 
   for (const run of queued) run()
-  assert.equal(document.activeElement, pageControl)
+  assert.ok(document.activeElement === pageControl)
 })

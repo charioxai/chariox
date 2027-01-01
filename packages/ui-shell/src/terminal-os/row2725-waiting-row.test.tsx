@@ -734,9 +734,9 @@ test("row 2725: AgentPane renders TranscriptWaitRow inside scrolling .agent-term
   assert.ok(reserve, ".ap-reserve must render inside .agent-terminal")
   assert.ok(workStack, ".agent-work-stack stripes container must render")
   assert.equal(terminal.contains(waitRow), true, "TranscriptWaitRow must sit INSIDE the scrolling .agent-terminal container")
-  assert.equal(waitRow.parentElement, terminal, "TranscriptWaitRow must be a direct child of .agent-terminal")
-  assert.equal(waitRow.nextElementSibling, reserve, "TranscriptWaitRow must sit as the last conversation line right before .ap-reserve")
-  assert.equal(terminal.nextElementSibling, workStack, ".agent-work-stack stripes must stay directly below .agent-terminal")
+  assert.ok(waitRow.parentElement === terminal, "TranscriptWaitRow must be a direct child of .agent-terminal")
+  assert.ok(waitRow.nextElementSibling === reserve, "TranscriptWaitRow must sit as the last conversation line right before .ap-reserve")
+  assert.ok(terminal.nextElementSibling === workStack, ".agent-work-stack stripes must stay directly below .agent-terminal")
 })
 
 test("row 2725 per-wait X leaves cards and goal waits without an X and stops only the timer directly", async t => {
@@ -1066,8 +1066,8 @@ test("row 2725: Waiting row lives inside .agent-terminal as the last line before
 
   assert.ok(terminal.contains(waitRow), "Waiting row must sit INSIDE the scrolling .agent-terminal conversation")
   assert.equal(waitRow.classList.contains("ap-wait-pinned"), false, "Waiting row must not carry the retired ap-wait-pinned class")
-  assert.equal(waitRow.nextElementSibling, reserve, "Waiting row must sit directly before .ap-reserve")
-  assert.equal(reserve.nextElementSibling, tail, ".ap-reserve must remain directly before .terminal-os-output-tail")
+  assert.ok(waitRow.nextElementSibling === reserve, "Waiting row must sit directly before .ap-reserve")
+  assert.ok(reserve.nextElementSibling === tail, ".ap-reserve must remain directly before .terminal-os-output-tail")
   const turns = [...terminal.querySelectorAll(".ap-turn")]
   const lastTurn = turns.at(-1)!
   assert.ok(
@@ -1078,7 +1078,7 @@ test("row 2725: Waiting row lives inside .agent-terminal as the last line before
   // New agent output arrives above the Waiting row; Waiting row stays last before .ap-reserve.
   await renderPane(waits, ["First output line.", "Second output line."])
   const waitRowAfterOutput = doc.querySelector<HTMLElement>("[data-wait-row]")!
-  assert.equal(waitRowAfterOutput.nextElementSibling, reserve, "Waiting row stays last after new agent output")
+  assert.ok(waitRowAfterOutput.nextElementSibling === reserve, "Waiting row stays last after new agent output")
 
   // Simulate layout geometry for follow-at-end vs scrolled-up checks.
   let scrollHeight = 1400
@@ -1197,7 +1197,7 @@ test("row 2725: non-expandable ordinary WaitLine at 390px phone width keeps its 
   await act(async () => root.render(
     <WaitLine title="Waiting" status="running" events={[]} goalOwned={false} onRemoveAll={() => { removed += 1 }} />,
   ))
-  assert.equal(doc.querySelector(".ap-wait-what"), null, "0/1-task ordinary wait does not expand on phone")
+  assert.ok(doc.querySelector(".ap-wait-what") === null, "0/1-task ordinary wait does not expand on phone")
   const stop = doc.querySelector<HTMLButtonElement>('[data-action="cancel-wait"]')
   assert.ok(stop, "non-expandable WaitLine at 390px must keep its inline remove button")
   await act(async () => { stop.click() })
@@ -1216,7 +1216,7 @@ test("row 3046: expanded multi-wait footer offers truthful one-click Stop all / 
 
   // 1) Collapsed bar NEVER shows Stop all waits; expanded list with 3 unshared stoppable waits shows "Stop all waits"
   await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[u1, u2, u3]} liveness={undefined} session={session} />))
-  assert.equal(doc.querySelector('[data-action="cancel-all-waits"]'), null, "collapsed bar must never show Stop all waits")
+  assert.ok(doc.querySelector('[data-action="cancel-all-waits"]') === null, "collapsed bar must never show Stop all waits")
   await act(async () => { doc.querySelector<HTMLButtonElement>("[data-wait-row] button[aria-expanded]")!.click() })
   const stopAllBtn = doc.querySelector<HTMLButtonElement>('.ap-wait-events [data-action="cancel-all-waits"]')
   assert.ok(stopAllBtn, "expanded list with 3 stoppable waits must show bulk stop button")
@@ -1224,7 +1224,7 @@ test("row 3046: expanded multi-wait footer offers truthful one-click Stop all / 
 
   // 2) One click acts immediately with NO confirmation dialog, and sends ONE cancelWait for the unshared 3-wait task
   await act(async () => { stopAllBtn.click() })
-  assert.equal(doc.querySelector(".app-popup"), null, "bulk stop must not open a confirmation dialog")
+  assert.ok(doc.querySelector(".app-popup") === null, "bulk stop must not open a confirmation dialog")
   assert.deepEqual(cancelledWaits, [{ taskId: "work-shared", startedAtMs: sameStart }], "unshared 3-wait task cancels atomically with one cancelWait")
   assert.deepEqual(cancelledWakes, [], "unshared 3-wait task must not fire 3 separate cancelWake calls")
 
@@ -1258,12 +1258,12 @@ test("row 3046: expanded multi-wait footer offers truthful one-click Stop all / 
   // 5) Only 1 stoppable wait alongside a card -> bulk button hidden
   await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[u1, cardWait]} liveness={undefined} session={session} />))
   await act(async () => { doc.querySelector<HTMLButtonElement>("[data-wait-row] button[aria-expanded]")!.click() })
-  assert.equal(doc.querySelector('[data-action="cancel-all-waits"]'), null, "hide bulk button when fewer than 2 waits are stoppable")
+  assert.ok(doc.querySelector('[data-action="cancel-all-waits"]') === null, "hide bulk button when fewer than 2 waits are stoppable")
 
   // 6) Read-only pane hides bulk button
   await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[u1, u2]} liveness={undefined} session={session} readOnly />))
   await act(async () => { doc.querySelector<HTMLButtonElement>("[data-wait-row] button[aria-expanded]")!.click() })
-  assert.equal(doc.querySelector('[data-action="cancel-all-waits"]'), null, "readOnly pane must hide bulk button")
+  assert.ok(doc.querySelector('[data-action="cancel-all-waits"]') === null, "readOnly pane must hide bulk button")
 })
 
 test("row 3046: partial failure leaves failed wait in the list and uses the single-Stop failure path with no extra notice", async t => {
@@ -1302,7 +1302,7 @@ test("row 3046: partial failure leaves failed wait in the list and uses the sing
   await act(async () => { doc.querySelector<HTMLButtonElement>("[data-wait-row] button[aria-expanded]")!.click() })
   await act(async () => { doc.querySelector<HTMLButtonElement>('[data-action="cancel-all-waits"]')!.click() })
 
-  assert.equal(doc.querySelector('[data-wait-event="wake-task-1"]'), null, "succeeded wait is removed optimistically")
+  assert.ok(doc.querySelector('[data-wait-event="wake-task-1"]') === null, "succeeded wait is removed optimistically")
   assert.ok(doc.querySelector('[data-wait-row]')?.textContent?.includes("check-2"), "failed wait stays visible")
   assert.equal(notices.length, 1, "reports failure once via existing single-Stop notice path")
   assert.match(notices[0]!, /Couldn’t stop wait/i)

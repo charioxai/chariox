@@ -168,7 +168,7 @@ test("row 3063 (condition 1): with no machine connected, desktop and expanded ph
   const phoneStrip = phone.querySelector("[aria-label='New Room prompt configuration']")
   assert.ok(phoneStrip, "phone prompt settings container stays mounted")
   assert.doesNotMatch(phoneStrip.textContent ?? "", /Loading/)
-  assert.equal(phoneStrip.querySelector("[data-phone-model-trigger]"), null, "no dead phone model trigger with zero machines")
+  assert.ok(phoneStrip.querySelector("[data-phone-model-trigger]") === null, "no dead phone model trigger with zero machines")
 })
 
 test("row 3063 (condition 1): while machine list is still coming, desktop and phone stay quiet and keep their size", async t => {
@@ -186,7 +186,7 @@ test("row 3063 (condition 1): while machine list is still coming, desktop and ph
   const phoneStrip = phone.querySelector("[aria-label='New Room prompt configuration']")
   assert.ok(phoneStrip)
   assert.equal((phoneStrip.textContent ?? "").trim(), "")
-  assert.equal(phoneStrip.querySelector("[data-phone-model-trigger]"), null)
+  assert.ok(phoneStrip.querySelector("[data-phone-model-trigger]") === null)
 })
 
 test("row 3063 (condition 1): an offline machine is not no-machine and keeps its known values without Loading", async t => {
@@ -311,9 +311,9 @@ test("row 3063 (condition 3): New Room popup with no machine shows only the way 
   assert.ok(popup, "New Room popup mounts")
   assert.doesNotMatch(popup.textContent ?? "", /Loading…/, "no Loading… rows with zero machines")
   assert.doesNotMatch(popup.textContent ?? "", /—/, "no dead — rows with zero machines")
-  assert.equal(popup.querySelector(".create-room-button"), null, "no dead disabled Create Room button with zero machines")
+  assert.ok(popup.querySelector(".create-room-button") === null, "no dead disabled Create Room button with zero machines")
   for (const dead of ["project", "provider", "account", "model", "variant", "workspace", "worktree"]) {
-    assert.equal(popup.querySelector(`[data-row='${dead}']`), null, `dead row ${dead} must not show with zero machines`)
+    assert.ok(popup.querySelector(`[data-row='${dead}']`) === null, `dead row ${dead} must not show with zero machines`)
   }
   const addButton = popup.querySelector<HTMLButtonElement>("[data-action='add-this-machine']")
   assert.ok(addButton, "existing Add this machine action is offered")
@@ -337,7 +337,7 @@ test("row 3063 (condition 4): typing a prompt and sending without a machine keep
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
 
   assert.equal(input.value, "Check the release logs", "typed text must stay in the prompt box")
-  assert.equal(shell.doc.querySelector("[role='alert']"), null, "no technical error banner on send without a machine")
+  assert.ok(shell.doc.querySelector("[role='alert']") === null, "no technical error banner on send without a machine")
   const popup = shell.doc.querySelector(".new-room-popup")
   assert.ok(popup, "same way to a machine opens on Send")
   assert.doesNotMatch(popup.textContent ?? "", /Loading…|—/)
@@ -391,7 +391,7 @@ test("row 3063 (condition 3, Cloud): New Room popup with no machine and managed-
 
   const popup = document.querySelector(".new-room-popup")!
   assert.doesNotMatch(popup.textContent ?? "", /Loading…|—/)
-  assert.equal(popup.querySelector(".create-room-button"), null)
+  assert.ok(popup.querySelector(".create-room-button") === null)
   const machineRow = popup.querySelector<HTMLButtonElement>("[data-row='machine']")
   assert.ok(machineRow && !machineRow.disabled, "Machine row is offered for New managed machine…")
   const addButton = popup.querySelector<HTMLButtonElement>("[data-action='add-this-machine']")

@@ -104,7 +104,7 @@ test("warm-cache slice 4: SettingsAgentAccess paints warm grants on frame 1, hol
       <SettingsAgentAccess kernels={[kernelOf(k1, "studio")]} access={service} pollMs={0} />
     </DataProvider>,
   ))
-  assert.equal(el.querySelector("[data-agent-access-loading]"), null, "warm reopen never flashes loading placeholder")
+  assert.ok(el.querySelector("[data-agent-access-loading]") === null, "warm reopen never flashes loading placeholder")
   assert.deepEqual(grantIds(), ["g-1", "g-2"], "warm reopen paints grants on Frame 1")
 
   // 2. Condition 3: pointerdown freezes rows during quiet DataStore refresh; pointerup applies cleanly!

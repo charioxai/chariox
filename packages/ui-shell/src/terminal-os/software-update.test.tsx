@@ -107,7 +107,7 @@ test("row 2581 mixed automatic and manual provider updates do not count the manu
   const opencodeRow = host.querySelector("[data-update-line='opencode-1']")
   assert.ok(opencodeRow, "OpenCode row is rendered")
   assert.equal(opencodeRow.getAttribute("data-update-status"), "manual")
-  assert.equal(opencodeRow.querySelector("[data-action='update-component']"), null, "manual row does not offer a broken Update button")
+  assert.ok(opencodeRow.querySelector("[data-action='update-component']") === null, "manual row does not offer a broken Update button")
 
   const manualDetail = opencodeRow.querySelector("[data-update-manual='opencode-1']")
   assert.ok(manualDetail, "manual row explains how to update inline")
@@ -141,14 +141,14 @@ test("row 2581 a manual provider update without a command explains inline why th
   assert.ok(summary)
   assert.match(summary.textContent ?? "", /1 manual update/)
   assert.doesNotMatch(summary.textContent ?? "", /1 update ready/)
-  assert.equal(summary.querySelector("[data-action='update-all-components']"), null)
+  assert.ok(summary.querySelector("[data-action='update-all-components']") === null)
 
   const row = host.querySelector("[data-update-line='opencode-standalone']")
   assert.ok(row)
   const detail = row.querySelector("[data-update-manual='opencode-standalone']")
   assert.ok(detail, "manual row without a command still explains inline why it cannot update here")
   assert.match(detail.textContent ?? "", /Update manually on this machine/)
-  assert.equal(row.querySelector("[data-action='copy-manual-update']"), null)
+  assert.ok(row.querySelector("[data-action='copy-manual-update']") === null)
 })
 
 test("row 2581 a manual Chariox update shows its manual instruction instead of claiming an automatic restart", async t => {

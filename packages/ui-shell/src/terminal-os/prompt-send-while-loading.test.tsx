@@ -98,7 +98,7 @@ test("row 3026: pasting a file and pressing Enter immediately sends once with th
   assert.equal(submitRequests(shell.kernel).length, 0, "must not send text without its file")
   assert.equal(area.value, "", "composer clears immediately so follow-up typing stays separate")
   assert.equal(sendButtonOf(shell)?.getAttribute("aria-busy"), "true", "send button reports busy while waiting for file read")
-  assert.equal(shell.doc.querySelector("[data-prompt-bar] [role='status']"), null, "no new status notice while waiting")
+  assert.ok(shell.doc.querySelector("[data-prompt-bar] [role='status']") === null, "no new status notice while waiting")
 
   // A second Enter on the empty composer must not send twice.
   await act(async () => { pressEnter(area) })
@@ -781,7 +781,7 @@ test("row 3026: read failure or storage quota refusal clears staged pending row 
   assert.ok(shell.doc.querySelector("[data-pending-prompt]"), "staged row visible while reading")
   await act(async () => { reads[0]!.fail() })
   await settle(2)
-  assert.equal(shell.doc.querySelector("[data-pending-prompt]"), null, "read failure must clear staged pending row")
+  assert.ok(shell.doc.querySelector("[data-pending-prompt]") === null, "read failure must clear staged pending row")
   assert.equal(inputOf(shell).value, "will fail read")
 
   // 2) Full storage quota failure on holdUnsentPrompt (even text-only blocked) after FileReader succeeds clears staged pending row and restores draft + attachment.
@@ -796,7 +796,7 @@ test("row 3026: read failure or storage quota refusal clears staged pending row 
   blockAllWrites = true
   await act(async () => { reads[1]!.succeed("data:application/octet-stream;base64,QUJDRA==") })
   await settle(2)
-  assert.equal(shell.doc.querySelector("[data-pending-prompt]"), null, "storage refusal must clear staged pending row")
+  assert.ok(shell.doc.querySelector("[data-pending-prompt]") === null, "storage refusal must clear staged pending row")
   assert.equal(inputOf(shell).value, "too big for localStorage")
   assert.match(shell.doc.querySelector("[data-prompt-bar]")?.textContent ?? "", /huge\.bin/)
 })
@@ -964,7 +964,7 @@ test("row 3026: pending prompt draws the same sent file tile above text from mil
   assert.equal(strip.querySelector(".freeform-attachment-file")?.textContent, "TXT")
   assert.match(strip.textContent ?? "", /report\.txt/)
   assert.match(strip.textContent ?? "", /1\.0 MB/)
-  assert.equal(pendingEl.querySelector("small"), null, "must not draw legacy small inline filename beside text")
+  assert.ok(pendingEl.querySelector("small") === null, "must not draw legacy small inline filename beside text")
   reads[0]!.succeed("data:text/plain;base64,QQ==")
   await settle(2)
 })
@@ -1015,7 +1015,7 @@ test("row 3026: very first Assistant prompt while reading is visible on screen f
   assert.equal(sent.length, 1)
   assert.equal(sent[0]!.prompt, "first ever assistant message")
   assert.deepEqual(sent[0]!.attachments?.map(a => a.filename), ["first.txt"])
-  assert.equal(shell.doc.querySelector("[data-unanchored-pending]"), null, "unanchored preview clears once accepted")
+  assert.ok(shell.doc.querySelector("[data-unanchored-pending]") === null, "unanchored preview clears once accepted")
 })
 
 test("row 3026: attachment exceeding browser localStorage quota keeps text recovery and still delivers the file to the kernel", async t => {
@@ -1120,7 +1120,7 @@ test("row 3026: oversized attachment refusal shows plain 8 MB wording and never 
   const header = shell.doc.querySelector<HTMLElement>(".agent-head")
   assert.ok(header, "agent pane header exists")
   assert.doesNotMatch(header.textContent ?? "", /\bError\b/, "client-side size refusal must not mark a healthy agent header as Error")
-  assert.equal(header.querySelector('[data-status="error"]'), null, "agent dot must stay healthy when only the page refused to send")
+  assert.ok(header.querySelector('[data-status="error"]') === null, "agent dot must stay healthy when only the page refused to send")
   assert.equal(inputOf(shell).value, "too big file")
 })
 

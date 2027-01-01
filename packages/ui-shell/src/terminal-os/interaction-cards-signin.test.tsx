@@ -100,7 +100,7 @@ test("row 2989: stripe Sign in opens the sign-in card without answering empty, v
   await act(async () => { saveBtn.click() })
   assert.equal(answers.length, 0)
   assert.equal(detail.querySelector("[data-signin-username-error]")?.textContent, "Enter your username.")
-  assert.equal(detail.querySelector("[data-signin-password-error]"), null)
+  assert.ok(detail.querySelector("[data-signin-password-error]") === null)
 
   // 5. Fill username, leave password empty -> field-local error under Password only.
   const userInput = detail.querySelector<HTMLInputElement>("[data-signin-username]")!
@@ -108,7 +108,7 @@ test("row 2989: stripe Sign in opens the sign-in card without answering empty, v
   await act(async () => { setInputValue(userInput, "  demo-user  ") })
   await act(async () => { saveBtn.click() })
   assert.equal(answers.length, 0)
-  assert.equal(detail.querySelector("[data-signin-username-error]"), null)
+  assert.ok(detail.querySelector("[data-signin-username-error]") === null)
   assert.equal(detail.querySelector("[data-signin-password-error]")?.textContent, "Enter your password.")
 
   // 6. Short 1-character password is accepted (no minimum length barrier) and submits trimmed username + raw password.
@@ -297,11 +297,11 @@ test("row 2989: sign-in card focuses the first empty input on every desktop open
     await act(async () => { openBtn.click() })
     const userInput = document.querySelector<HTMLInputElement>("[data-signin-username]")!
     assert.ok(userInput, `open #${i + 1}: username input rendered`)
-    assert.equal(document.activeElement, userInput, `open #${i + 1}: desktop sign-in card must focus Username on open`)
+    assert.ok(document.activeElement === userInput, `open #${i + 1}: desktop sign-in card must focus Username on open`)
     await act(async () => {
       document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
     })
-    assert.equal(document.querySelector('[data-signin-card="true"]'), null, `open #${i + 1}: Escape closed card`)
+    assert.ok(document.querySelector('[data-signin-card="true"]') === null, `open #${i + 1}: Escape closed card`)
   }
 
   // 2. Desktop with prefilled username: must focus Password immediately.
@@ -317,7 +317,7 @@ test("row 2989: sign-in card focuses the first empty input on every desktop open
   })
   await act(async () => { host.querySelector<HTMLButtonElement>('button[data-action="reply-interaction"]')!.click() })
   const passInput = document.querySelector<HTMLInputElement>("[data-signin-password]")!
-  assert.equal(document.activeElement, passInput, "desktop sign-in card with prefilled username must focus Password")
+  assert.ok(document.activeElement === passInput, "desktop sign-in card with prefilled username must focus Password")
   await act(async () => {
     document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
   })
@@ -337,7 +337,7 @@ test("row 2989: sign-in card focuses the first empty input on every desktop open
   assert.ok(backBtn, "phone sheet Back button rendered")
   assert.equal(phoneUser.hasAttribute("data-autofocus"), false, "phone sign-in card must not set data-autofocus on Username")
   assert.equal(phonePass.hasAttribute("data-autofocus"), false, "phone sign-in card must not set data-autofocus on Password")
-  assert.equal(document.activeElement, backBtn, "phone sign-in sheet must focus Back rather than raising the software keyboard on an input")
-  assert.notEqual(document.activeElement, phoneUser, "phone sign-in card must not auto-focus Username input on open")
-  assert.notEqual(document.activeElement, phonePass, "phone sign-in card must not auto-focus Password input on open")
+  assert.ok(document.activeElement === backBtn, "phone sign-in sheet must focus Back rather than raising the software keyboard on an input")
+  assert.ok(document.activeElement !== phoneUser, "phone sign-in card must not auto-focus Username input on open")
+  assert.ok(document.activeElement !== phonePass, "phone sign-in card must not auto-focus Password input on open")
 })

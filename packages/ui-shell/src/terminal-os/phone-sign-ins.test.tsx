@@ -125,7 +125,7 @@ test("a code that this phone already approved is not offered for approval again"
   await page.press("Continue")
   assert.equal(document.querySelector('[role="alert"]')?.textContent, "You already approved this code. To sign in again, get a new code on the device.")
   assert.ok(document.querySelector('[aria-label="Code on the new device"]'), "another code can be typed")
-  assert.equal(page.button("Approve"), undefined)
+  assert.ok(page.button("Approve") === undefined)
 })
 
 test("a wrong code and a wrong PIN are said where they were typed", async t => {

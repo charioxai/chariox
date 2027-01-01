@@ -128,8 +128,8 @@ test("Settings -> Apps and Settings -> Voice keep fixed rows steady with empty v
     const voice = host.querySelector("[data-test-voice]")!
     assert.doesNotMatch(apps.textContent ?? "", /Checking…|Checking signed-in sites/, `${phase}: AppsSettings must not flash Checking text`)
     assert.doesNotMatch(voice.textContent ?? "", /Checking dictation|Checking speech output|Not set up/, `${phase}: DictationSettings must not flash Checking or Not set up before status`)
-    assert.equal(apps.querySelector(".loading-mark"), null, `${phase}: AppsSettings must never insert a 56px LoadingMark above H.264 video`)
-    assert.equal(voice.querySelector(".loading-mark"), null, `${phase}: DictationSettings must never replace known rows with LoadingMark`)
+    assert.ok(apps.querySelector(".loading-mark") === null, `${phase}: AppsSettings must never insert a 56px LoadingMark above H.264 video`)
+    assert.ok(voice.querySelector(".loading-mark") === null, `${phase}: DictationSettings must never replace known rows with LoadingMark`)
 
     const dictationRow = voice.querySelector<HTMLButtonElement>("[data-dictation-service]")
     const voiceRow = voice.querySelector<HTMLButtonElement>("[data-voice-service]")
@@ -200,9 +200,9 @@ test("Skills, Archived Rooms, Addresses, and DelayedDeviceWait stay quiet at t=0
     )
   })
 
-  assert.equal(host.querySelector("[data-test-skills] .loading-mark"), null, "SkillsWindow must stay quiet at t=0")
-  assert.equal(host.querySelector("[data-test-archived] .loading-mark"), null, "ArchivedRooms must stay quiet at t=0")
-  assert.equal(host.querySelector("[data-test-addresses] .loading-mark"), null, "SettingsAddresses must stay quiet at t=0")
+  assert.ok(host.querySelector("[data-test-skills] .loading-mark") === null, "SkillsWindow must stay quiet at t=0")
+  assert.ok(host.querySelector("[data-test-archived] .loading-mark") === null, "ArchivedRooms must stay quiet at t=0")
+  assert.ok(host.querySelector("[data-test-addresses] .loading-mark") === null, "SettingsAddresses must stay quiet at t=0")
   assert.equal(host.querySelector("[data-test-device-wait]")?.textContent, "", "DelayedDeviceWait must stay empty at t=0")
 
   await act(async () => { await new Promise(resolve => setTimeout(resolve, loaderDelayMs + 60)) })

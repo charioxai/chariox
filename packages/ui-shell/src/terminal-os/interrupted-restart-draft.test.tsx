@@ -119,7 +119,7 @@ test("row 2159: interrupted non-retryable turn stands as a draft with its senten
   await page.press({ key: "Enter" }, "[data-prompt-input]")
   await until("one press sends the draft", () => page.submitted().length === 1)
   await until("draft clears once admitted", () => page.input().value === "")
-  assert.equal(page.doc.querySelector("[data-interrupted-draft-note]"), null, "note clears once sent")
+  assert.ok(page.doc.querySelector("[data-interrupted-draft-note]") === null, "note clears once sent")
 })
 
 test("row 2159: begun text in the Prompt bar stays untouched when an interrupted turn arrives, and Edit and resend still works", async t => {
@@ -127,7 +127,7 @@ test("row 2159: begun text in the Prompt bar stays untouched when an interrupted
   await until("the turn renders", () => page.doc.querySelector("[data-turn-id='turn-interrupted-1']") !== null)
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
   assert.equal(page.input().value, "already typing something else", "existing draft text must stay untouched")
-  assert.equal(page.doc.querySelector("[data-interrupted-draft-note]"), null, "must not attach interrupted note to unrelated draft")
+  assert.ok(page.doc.querySelector("[data-interrupted-draft-note]") === null, "must not attach interrupted note to unrelated draft")
   assert.equal(page.submitted().length, 0, "must never auto-resend")
 
   const editButton = page.doc.querySelector<HTMLButtonElement>("[data-action='edit-prompt']")
@@ -150,7 +150,7 @@ test("row 2159: a retryable restart turn keeps Continue and does not populate th
   await until("the turn renders", () => page.doc.querySelector("[data-turn-id='turn-retryable-1']") !== null)
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
   assert.equal(page.input().value, "", "retryable turns use Continue rather than auto-populating the draft")
-  assert.equal(page.doc.querySelector("[data-interrupted-draft-note]"), null)
+  assert.ok(page.doc.querySelector("[data-interrupted-draft-note]") === null)
 })
 
 test("row 2159: interrupted draft and note survive reload before sending, and are not re-inserted after sending", async t => {
@@ -174,7 +174,7 @@ test("row 2159: interrupted draft and note survive reload before sending, and ar
   await until("the turn renders after send", () => afterSend.doc.querySelector("[data-turn-id='turn-interrupted-1']") !== null)
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
   assert.equal(afterSend.input().value, "", "an already-sent interrupted turn must not be re-inserted as a draft")
-  assert.equal(afterSend.doc.querySelector("[data-interrupted-draft-note]"), null)
+  assert.ok(afterSend.doc.querySelector("[data-interrupted-draft-note]") === null)
 })
 
 test("row 2159: long interrupted prompt (>16 Ki chars) waits for delayed text blob before offering draft", async t => {
@@ -244,7 +244,7 @@ test("row 2159: long interrupted prompt (>16 Ki chars) waits for delayed text bl
   )
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
   assert.equal(page.input().value, "", "must not offer truncated prompt text while its blob is still loading")
-  assert.equal(page.doc.querySelector("[data-interrupted-draft-note]"), null)
+  assert.ok(page.doc.querySelector("[data-interrupted-draft-note]") === null)
 
   releaseBlob!()
   await until("the complete >16 Ki-char prompt populates the Prompt bar once the blob loads", () =>

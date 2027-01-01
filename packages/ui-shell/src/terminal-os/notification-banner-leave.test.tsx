@@ -64,9 +64,9 @@ test("row 1912: a closed banner moves out without input or name, and is gone whe
   const [gone] = page.leaving()
   assert.equal(gone?.textContent?.includes("Question one"), true, "it leaves with what it said")
   assert.equal(gone?.inert && gone.getAttribute("aria-hidden"), "true")
-  assert.equal(gone?.querySelector("[data-action]"), null, "nothing in it can be pressed")
+  assert.ok(gone?.querySelector("[data-action]") === null, "nothing in it can be pressed")
   await page.end()
-  assert.deepEqual(page.leaving(), [])
+  assert.equal(page.leaving().length, 0)
 })
 
 test("row 1912: the next banner does not wait for the one that leaves", async t => {
@@ -130,7 +130,7 @@ test("row 1912: a card's sheet that opens with the banner leaves the banner alon
   t.after(async () => { await act(async () => root.unmount()); page.remove() })
   await act(async () => root.render(<div className="shell"><div className="desktop" /><div data-notification-banner-layer /><div className="shell-overlay"><section role="dialog" aria-modal="true"><PhoneSheetControls back={() => {}} /></section></div></div>))
   assert.ok(page.querySelector(".desktop")!.matches(outOfReach), "what the sheet covers takes no input")
-  assert.equal(page.querySelector("[data-notification-banner-layer]")!.closest(outOfReach), null)
+  assert.ok(page.querySelector("[data-notification-banner-layer]")!.closest(outOfReach) === null)
 })
 
 test("row 1912: what leaves takes no input and still moves", () => {
@@ -178,7 +178,7 @@ test("row 1912: on the phone a request whose own card opens gets its sound and n
   await page.show([request("one")], [entry("one")])
   assert.ok(page.card(), "its card stands")
   await page.escape()
-  assert.equal(page.card(), null)
+  assert.ok(page.card() === null)
   assert.deepEqual([page.titles(), page.seen, page.sounds()], [[], [], 1])
 })
 
@@ -210,7 +210,7 @@ test("row 1912: a second request that waits in the open card has its sound and n
   await page.show(requests, entries, { key: "k1:two", nonce: 1 })
   await page.escape()
   await page.escape()
-  assert.equal(page.card(), null)
+  assert.ok(page.card() === null)
   assert.deepEqual([page.seen, page.sounds()], [[], 2])
 })
 
@@ -264,7 +264,7 @@ test("row 2602: on the desktop a request whose own card is open gets its sound a
 
   // Closing the card does not resurrect the dismissed duplicate banner for that question.
   await page.escape()
-  assert.equal(page.card(), null)
+  assert.ok(page.card() === null)
   assert.deepEqual([page.titles(), page.seen], [[], ["Notice mail"]])
 
   // When no card is in view (or its chunk fails to load), the question's banner still arrives on desktop.

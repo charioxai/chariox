@@ -66,11 +66,7 @@ test("cancelScreenshotCapture cancels a pending capture started while screenshot
     await loadScreenshotCapture()
     await new Promise(resolve => setTimeout(resolve, 30))
 
-    assert.equal(
-      document.querySelector(".screenshot-capture-overlay"),
-      null,
-      "capture cancelled while screenshot/overlay was loading must never open an overlay",
-    )
+    assert.ok(document.querySelector(".screenshot-capture-overlay") === null, "capture cancelled while screenshot/overlay was loading must never open an overlay")
   } finally {
     unmount?.()
   }
@@ -85,14 +81,14 @@ test("cancelScreenshotCapture cancels a capture while region-overlay is loading 
     assert.equal(overlay.startScreenshotCapture({ isTrusted: true } as Event), true)
     cancelScreenshotCapture()
     await new Promise(resolve => setTimeout(resolve, 30))
-    assert.equal(document.querySelector(".screenshot-capture-overlay"), null, "cancel while arming prevents overlay from opening")
+    assert.ok(document.querySelector(".screenshot-capture-overlay") === null, "cancel while arming prevents overlay from opening")
 
     // Positive control: starting without cancel opens the real overlay, and cancelScreenshotCapture dismisses it.
     assert.equal(overlay.startScreenshotCapture({ isTrusted: true } as Event), true)
     await new Promise(resolve => setTimeout(resolve, 30))
     assert.ok(document.querySelector(".screenshot-capture-overlay"), "uncancelled capture opens the overlay")
     cancelScreenshotCapture()
-    assert.equal(document.querySelector(".screenshot-capture-overlay"), null, "cancelScreenshotCapture dismisses an open overlay")
+    assert.ok(document.querySelector(".screenshot-capture-overlay") === null, "cancelScreenshotCapture dismisses an open overlay")
   } finally {
     unmount?.()
   }

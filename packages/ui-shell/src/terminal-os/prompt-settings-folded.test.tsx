@@ -183,7 +183,7 @@ test("row 2992: the phone trigger always writes the variant, typing or not", asy
       const element = trigger.querySelector(".phone-model-variant")
       assert.equal(element?.textContent, variant)
       // Typing hides the access summary alone (row 1070), so the variant stands outside it.
-      assert.equal(element!.closest(".phone-model-summary"), null)
+      assert.ok(element!.closest(".phone-model-summary") === null)
     })
   }
   assert.doesNotMatch(phonePromptStyles, /data-phone-typing[^{}]*\.phone-model-(variant|effort|details)/)
@@ -351,7 +351,7 @@ test("row 2992: the Assistant's unfolded line writes the variant and fast mode i
       assert.equal(variant?.textContent ?? null, text)
       assert.equal(variant?.querySelector(".prompt-speed-bolt") != null, bolt)
       // Shown only: the Assistant line offers no choice it did not offer before.
-      if (variant) assert.equal(variant.closest("button"), null)
+      if (variant) assert.ok(variant.closest("button") === null)
     })
   }
 })

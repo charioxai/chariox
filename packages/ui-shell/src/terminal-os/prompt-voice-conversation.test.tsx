@@ -62,7 +62,7 @@ test("Row 1248: Prompt bar Talk button starts a live voice conversation with no 
   assert.equal(audio.isCapturing(), true, "live voice conversation starts mic uplink")
   assert.equal(talkBtn.getAttribute("aria-pressed"), "true")
   assert.equal(talkBtn.dataset.voiceState, "listening")
-  assert.equal(shell.doc.querySelector("[data-voice-conversation-pill]"), null, "no floating pill is rendered")
+  assert.ok(shell.doc.querySelector("[data-voice-conversation-pill]") === null, "no floating pill is rendered")
 
   // 3. Uplink PCM frames stream to the kernel; state transitions, audio, and barge-in stop_playback drive the Talk icon & downlink.
   await act(async () => { audio.emitMic(new Float32Array(640).fill(0.25), 16_000) })
@@ -167,7 +167,7 @@ test("Row 1248 (phone compact): Talk entry works in phone layout and surfaces ke
   }
   await act(async () => { talkBtn.click() })
   await settle(60)
-  assert.equal(shell.doc.querySelector("[data-voice-conversation-pill]"), null)
+  assert.ok(shell.doc.querySelector("[data-voice-conversation-pill]") === null)
   assert.match(shell.doc.querySelector("[data-dictation-problem]")?.textContent ?? "", /Voice conversation unavailable right now\./)
 })
 
@@ -201,7 +201,7 @@ test("Row 1248: step-by-step engine attribute, mic permission error in prompt ba
   })
   await settle(60)
 
-  assert.equal(shell.doc.querySelector("[data-voice-conversation-pill]"), null, "no floating pill")
+  assert.ok(shell.doc.querySelector("[data-voice-conversation-pill]") === null, "no floating pill")
   assert.equal(talkBtn.dataset.voiceEngine, "step_by_step")
   assert.match(shell.doc.querySelector("[data-dictation-problem]")?.textContent ?? "", /Microphone permission denied\./)
 
@@ -466,7 +466,7 @@ test("folded phone prompt during Talk shows live Talk state and End button witho
   await settle(60)
   assert.equal(audio.isCapturing(), false, "End on folded bar stops mic capture")
   assert.ok(shell.kernel.voiceConversations.some(cmd => cmd.op === "end"), "End dispatches VoiceConversation.end")
-  assert.equal(shell.doc.querySelector("[data-action='end-voice-conversation']"), null, "folded Talk button disappears once Talk ends")
+  assert.ok(shell.doc.querySelector("[data-action='end-voice-conversation']") === null, "folded Talk button disappears once Talk ends")
   assert.equal(bar.getAttribute("data-phone-folded"), "true", "prompt bar stays folded after ending Talk")
 })
 

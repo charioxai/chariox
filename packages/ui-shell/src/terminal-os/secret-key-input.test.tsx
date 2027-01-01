@@ -60,7 +60,7 @@ test("SecretKeyInput pastes 100-char values cleanly, toggles visibility without 
 
       const input = host.querySelector<HTMLInputElement>("[data-dictation-key]")
       assert.ok(input, "renders input with data attribute")
-      assert.equal(input, inputRef.current)
+      assert.ok(input === inputRef.current)
       assert.equal(input.type, "password")
       assert.equal(input.getAttribute("autocapitalize"), "none")
       assert.equal(input.getAttribute("autocorrect"), "off")

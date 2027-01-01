@@ -86,7 +86,7 @@ test("Row 1691: when focus is returning to the control that opened an inner phon
   listTimer()
   assert.equal(frames.length, 1, "the late 400 ms timer queued the list's applyFocus")
   await escape()
-  assert.equal(doc.querySelector("[aria-label='Member'][aria-modal=true]"), null, "inner member sheet closed")
+  assert.ok(doc.querySelector("[aria-label='Member'][aria-modal=true]") === null, "inner member sheet closed")
   assert.equal(frames.length, 2, "the inner sheet queued its focus return to #row after it")
   flushFrames()
   assert.equal(doc.activeElement?.id, "row", "focus returns to the member control instead of the list's Back button")

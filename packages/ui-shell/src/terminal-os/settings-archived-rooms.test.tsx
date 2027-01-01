@@ -84,7 +84,7 @@ test("Settings > Archived Rooms shows a plain empty state when nothing is archiv
     await shell.kernel.pushResources()
   })
   await settle()
-  assert.equal(shell.doc.querySelector("[data-archived-rooms-empty]"), null, "empty-state message clears once an archived Room arrives")
+  assert.ok(shell.doc.querySelector("[data-archived-rooms-empty]") === null, "empty-state message clears once an archived Room arrives")
   assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Design notes"])
 })
 
@@ -106,7 +106,7 @@ test("row 2587: Settings > Archived Rooms shows an empty-state message when ther
     await shell.kernel.pushResources()
   })
   await settle()
-  assert.equal(shell.doc.querySelector("[data-archived-rooms-empty]"), null, "empty state hides when archived Rooms exist")
+  assert.ok(shell.doc.querySelector("[data-archived-rooms-empty]") === null, "empty state hides when archived Rooms exist")
   assert.equal(shell.doc.querySelectorAll("[data-archived-room]").length, 1)
 
   // Restoring the last archived Room brings the empty-state message back immediately.
@@ -122,7 +122,7 @@ test("row 2587: Settings > Archived Rooms does not spin forever when no machine 
   await shell.click("[data-settings-section='archived']")
   await settle()
 
-  assert.equal(shell.doc.querySelector("[data-archived-rooms] [data-loading-mark]"), null)
+  assert.ok(shell.doc.querySelector("[data-archived-rooms] [data-loading-mark]") === null)
   assert.equal(shell.doc.querySelector("[data-archived-rooms] [data-archived-rooms-empty]")?.textContent, "No archived Rooms yet.")
 })
 
@@ -134,7 +134,7 @@ test("warm-cache slice 1 (Archived Rooms): warm reopen paints frame 1, holds reo
   await shell.click("[data-action='close-window']")
   await shell.click("[data-dock-item='settings']")
   await shell.click("[data-settings-section='archived']")
-  assert.equal(shell.doc.querySelector("[data-archived-rooms] [data-loading-mark]"), null, "warm reopen never flashes loading mark")
+  assert.ok(shell.doc.querySelector("[data-archived-rooms] [data-loading-mark]") === null, "warm reopen never flashes loading mark")
   assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Old spike", "Bug bash"], "warm reopen paints cached archived Rooms on frame 1")
 
   // 2. Condition 3: quiet refresh does not shift rows while pointer is down; applies on pointerup!

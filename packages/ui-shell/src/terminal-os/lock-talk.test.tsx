@@ -75,7 +75,7 @@ test("the locked phone says that it listens, shows the words, and nothing else o
   assert.match(phone.text(".device-lock-talk-top [data-lock-clock]") ?? "", /^\d\d:\d\d$/, "the clock stays")
   assert.ok(phone.doc.querySelector(".device-lock-talk-top [aria-label='Locked']"), "the lock sign stays")
   for (const hidden of [".device-lock-hero", "[data-lock-notifications]", "[data-action='lock-screen-talk']", "[data-action='lock-open-camera']"]) {
-    assert.equal(phone.doc.querySelector(hidden), null, hidden)
+    assert.ok(phone.doc.querySelector(hidden) === null, hidden)
   }
   assert.ok(phone.doc.querySelector("[data-action='lock-open-emergency']"), "emergency calls stay")
   assert.ok(phone.doc.querySelector("[data-action='lock-swipe-unlock']"))
@@ -107,8 +107,8 @@ test("only a phone that records says Listening, and each failure says what to do
     assert.equal(phone.text(".device-lock-talk-status"), notice, "locked notice shows only the true line")
     assert.equal(phone.text("[data-lock-talk-answer]"), "", "notice is not duplicated below the status")
     assert.doesNotMatch(phone.doc.body.textContent ?? "", /That did not work\./, "must not contradict the notice with 'That did not work.'")
-    assert.equal(phone.doc.querySelector("[data-action='lock-talk-again']"), null, "must not offer 'Talk again' when Talk or a call is already open")
-    assert.equal(phone.doc.querySelector("[data-device-talk-notice]"), null, "lock screen shows the notice inline without duplicating the floating pill")
+    assert.ok(phone.doc.querySelector("[data-action='lock-talk-again']") === null, "must not offer 'Talk again' when Talk or a call is already open")
+    assert.ok(phone.doc.querySelector("[data-device-talk-notice]") === null, "lock screen shows the notice inline without duplicating the floating pill")
   }
 })
 
@@ -146,7 +146,7 @@ test("a tap on the microphone finishes speaking, and Talk again starts, with an 
     assert.equal(phone.text(".device-lock-talk-status"), "Starting…")
     await phone.hears("listening")
     assert.equal(phone.text(".device-lock-talk-status"), "Listening")
-    assert.equal(phone.doc.querySelector("[data-action='lock-talk-again']"), null)
+    assert.ok(phone.doc.querySelector("[data-action='lock-talk-again']") === null)
   }
 })
 
@@ -167,9 +167,9 @@ test("the PIN pad opened meanwhile still says that the phone listens, and a new 
   assert.ok(phone.doc.querySelector("[data-lock-pin-panel]"))
   assert.match(phone.text("[data-lock-talk-strip]") ?? "", /^Listening\./)
   await phone.hears("nothing_heard")
-  assert.equal(phone.doc.querySelector("[data-lock-talk-strip]"), null)
+  assert.ok(phone.doc.querySelector("[data-lock-talk-strip]") === null)
   await phone.hears("listening")
-  assert.equal(phone.doc.querySelector("[data-lock-pin-panel]"), null)
+  assert.ok(phone.doc.querySelector("[data-lock-pin-panel]") === null)
   assert.equal(phone.text(".device-lock-talk-status"), "Listening")
 })
 
@@ -179,7 +179,7 @@ test("after the words the locked phone says what the agent does, and shows its a
   await phone.hears("thinking", "Add milk to my todos")
   assert.equal(phone.text(".device-lock-talk-status"), "Thinking…")
   assert.equal(words(), "Add milk to my todos", "what was said stays")
-  assert.equal(phone.doc.querySelector("[data-action='lock-talk-again']"), null)
+  assert.ok(phone.doc.querySelector("[data-action='lock-talk-again']") === null)
   assert.equal(phone.doc.querySelector("[data-action='lock-talk-stop']")?.getAttribute("aria-label"), "Stop")
 
   await phone.hears("answering", "Add milk to my todos", undefined, "Milk is on your list.")
@@ -201,7 +201,7 @@ test("what the person has to do first is said, and talking again is not offered"
   ] as const) {
     await phone.hears(state)
     assert.equal(phone.text(".device-lock-talk-status"), says)
-    assert.equal(phone.doc.querySelector("[data-action='lock-talk-again']"), null, state)
+    assert.ok(phone.doc.querySelector("[data-action='lock-talk-again']") === null, state)
     assert.ok(phone.doc.querySelector("[data-action='lock-swipe-unlock']"), state)
   }
   await phone.hears("waits_for_unlock")
@@ -240,8 +240,8 @@ test("an unlocked phone tells which agent is open without asking about talk whil
   // Row 2369: even with talk_while_locked unset and nothing focused, no question or warning appears.
   await says()
   await says()
-  assert.equal(shell.doc.querySelector("[data-talk-question]"), null)
-  assert.equal(shell.doc.querySelector("[role='dialog']"), null)
+  assert.ok(shell.doc.querySelector("[data-talk-question]") === null)
+  assert.ok(shell.doc.querySelector("[role='dialog']") === null)
   assert.doesNotMatch(shell.doc.body.textContent ?? "", /Talk to your agent while the phone is locked\?|imitates your voice/)
   assert.equal(asked.some(command => command.action === "set_talk_while_locked"), false)
 })
@@ -363,11 +363,11 @@ test("row 2429: unlocked phone keeps focused agent over an open App, stays unloc
   // Kernel pushes unlocked talk states: phone stays unlocked (DeviceLockScreen must not mount,
   // and no floating UnlockedTalkPanel card is rendered).
   await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [35, 60, 45] } })
-  assert.equal(shell.doc.querySelector("[data-device-lock-screen]"), null, "phone stays unlocked")
+  assert.ok(shell.doc.querySelector("[data-device-lock-screen]") === null, "phone stays unlocked")
   const talkSurfaces = shell.doc.querySelectorAll("[data-unlocked-talk]")
   assert.equal(talkSurfaces.length, 1, "only the Prompt bar shows unlocked Talk")
-  assert.equal(talkSurfaces[0], shell.doc.querySelector("[data-prompt-bar]"), "no floating unlocked talk card")
-  assert.equal(shell.doc.querySelector("[data-device-talk-notice]"), null, "listening does not show a refusal notice")
+  assert.ok(talkSurfaces[0] === shell.doc.querySelector("[data-prompt-bar]"), "no floating unlocked talk card")
+  assert.ok(shell.doc.querySelector("[data-device-talk-notice]") === null, "listening does not show a refusal notice")
 
   // Row 2544: failed talk notices ("Talk is already open.", "Finish the call to talk.") show on the open screen
   // and clear automatically when the kernel clears lock.talk.
@@ -375,7 +375,7 @@ test("row 2429: unlocked phone keeps focused agent over an open App, stays unloc
     await emitLock({ ...lock, talk: { state: "failed", words: "", answer: notice } })
     assert.equal(shell.doc.querySelector("[data-device-talk-notice]")?.textContent, notice)
     await emitLock({ ...lock, talk: undefined })
-    assert.equal(shell.doc.querySelector("[data-device-talk-notice]"), null)
+    assert.ok(shell.doc.querySelector("[data-device-talk-notice]") === null)
   }
 })
 
@@ -765,8 +765,8 @@ test("row 2429 / tracker #1465: unlocked double-press shows one-line status and 
   assert.equal(shellEl.dataset.phonePromptFolded, undefined, "shell keeps Browser prompt reserve above the folded Show prompt pill")
 
   await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [35, 60, 45] } })
-  assert.equal(shell.doc.querySelector("[data-device-lock-screen]"), null, "phone stays unlocked")
-  assert.equal(shell.doc.querySelector(".unlocked-talk-panel"), null, "no floating card covers the page or App")
+  assert.ok(shell.doc.querySelector("[data-device-lock-screen]") === null, "phone stays unlocked")
+  assert.ok(shell.doc.querySelector(".unlocked-talk-panel") === null, "no floating card covers the page or App")
   assert.equal(promptBar.getAttribute("data-phone-folded"), "false", "folded prompt bar unfolds into the single-line talk bar")
   assert.equal(shellEl.dataset.phonePromptFolded, undefined, "shell reserves Prompt bar space during unlocked talk so nothing overlaps the Browser")
   assert.equal(promptBar.getAttribute("data-unlocked-talk"), "listening")
@@ -785,7 +785,7 @@ test("row 2429 / tracker #1465: unlocked double-press shows one-line status and 
   assert.equal(promptBar.getAttribute("data-unlocked-talk"), "answering")
   assert.equal(promptBar.querySelector("[data-unlocked-talk-status]")?.textContent, "Speaking…")
   assert.equal(speakerBtn.getAttribute("aria-pressed"), "false", "tracker #1465: speaker shows ON while double-press answer is spoken")
-  assert.equal(shell.doc.querySelector(".unlocked-talk-panel"), null, "answering renders no floating card over the Browser/App")
+  assert.ok(shell.doc.querySelector(".unlocked-talk-panel") === null, "answering renders no floating card over the Browser/App")
 
   // Tracker #1465: one tap on the speaker button silences immediately and shows OFF.
   await act(async () => { speakerBtn.click() })

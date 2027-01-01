@@ -250,7 +250,7 @@ test("row 2409: agent file-request Question card renders Choose file and answers
   const chooseBtn = host.querySelector<HTMLButtonElement>("[data-action='choose-files']")
   assert.ok(chooseBtn, "renders Choose file button for agent file_request card")
   assert.equal(chooseBtn.textContent, "Choose file")
-  assert.equal(host.querySelector("[data-choice-id='files']"), null, "raw files choice button is replaced by file chooser")
+  assert.ok(host.querySelector("[data-choice-id='files']") === null, "raw files choice button is replaced by file chooser")
   const input = host.querySelector<HTMLInputElement>("[data-choose-files-input]")
   assert.ok(input)
   assert.equal(input.multiple, false)

@@ -166,9 +166,9 @@ test("shows plain Account row with provider and human account name from Accounts
   assert.equal(rows.get("Provider"), "claude")
   assert.equal(rows.get("Account"), "Claude · Personal")
   assert.equal(rows.get("Model"), "claude-opus-4-6")
-  assert.equal(document.querySelector('[role="alert"]'), null)
+  assert.ok(document.querySelector('[role="alert"]') === null)
   const dl = document.querySelector("dl.workflow-node-parameters")!
-  assert.equal(dl.querySelector("[data-warning], .warning, .ap-warning"), null)
+  assert.ok(dl.querySelector("[data-warning], .warning, .ap-warning") === null)
 })
 
 test("leased agent reads home Accounts catalog first (for default and named ids) and uses worker only for an unmatched named id", async (t) => {

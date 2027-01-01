@@ -52,7 +52,7 @@ test('pointerFocusTarget walks assignedSlot into shadow DOM focusable buttons an
   label.parentElement = host
   label.assignedSlot = slot
 
-  assert.equal(pointerFocusTarget(label as unknown as Element), innerBtn as unknown as HTMLElement)
+  assert.ok(pointerFocusTarget(label as unknown as Element) === (innerBtn as unknown as HTMLElement))
 
   // Inert wrapper around <slot> inside shadow DOM blocks pointer focus on slotted button.
   const modalHost = makeEl('my-modal')
@@ -64,7 +64,7 @@ test('pointerFocusTarget walks assignedSlot into shadow DOM focusable buttons an
   slottedBtn.parentElement = modalHost
   slottedBtn.assignedSlot = modalSlot
 
-  assert.equal(pointerFocusTarget(slottedBtn as unknown as Element), null)
+  assert.ok(pointerFocusTarget(slottedBtn as unknown as Element) === null)
 })
 
 test('forwardsDrag recognizes composed [role="slider"] ancestors across assignedSlot and shadow DOM', () => {
