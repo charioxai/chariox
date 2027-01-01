@@ -1451,6 +1451,9 @@ export class BrowserMirror2Renderer {
         // An edit without a target goes to whatever the kernel has focused, so it waits for the outcome of the click, focus
         // or range written before it (the queue may change meanwhile: look again).
         if (head && unaddressed(head.action) && this.focusOutcomes.size) { await Promise.all(this.focusOutcomes.keys()); continue }
+        // A drag uses direct viewport coordinates (`op: 'input'`), outside `mirror_input` ordering: wait for any
+        // in-flight `scroll_to` to finish on the kernel so the dragged widget stands at the expected viewport point.
+        if (head?.action.kind === 'drag' && this.scrollToReplies.size) { await Promise.all(this.scrollToReplies); continue }
         const next = this.queue.shift(); if (!next || this.disposed) break
         // A scroll has no dependents: it leaves behind the writes before it (a position the viewer settled is not taken back
         // by a step it preceded) and does not wait for its reply; its refusal is the region's own failure.
@@ -2398,6 +2401,24 @@ export class BrowserMirror2Renderer {
       } finally { this.applying = prev }
     }
   }
+  // Stop a forwarded-wheel glide right where the viewer sees the page (no jump away from the pointer)
+  // and align the kernel's root scroll to that visible position ahead of the pointer gesture.
+  private arrestKernelScrollGlide(): void {
+    const glide = this.kernelScrollGlide
+    if (!glide) return
+    this.cancelKernelScrollGlide(false)
+    this.forwardedWheelAt = -Infinity
+    this.deferredRoot = null
+    if (this.disposed || !this.doc?.defaultView) return
+    const view = this.doc.defaultView
+    if (view.scrollX === glide.tx && view.scrollY === glide.ty) return
+    this.applied.set(this.doc, [view.scrollX, view.scrollY])
+    this.sendScrollPosition(this.doc)
+    if (this.scrollPendingForDoc()) {
+      this.kernelOwnsByTarget.set(this.doc, false)
+      this.scrollCooldownSuppressed = true
+    }
+  }
   private stepKernelScrollGlide(now: number): void {
     const glide = this.kernelScrollGlide
     if (!glide) return
@@ -2610,7 +2631,7 @@ export class BrowserMirror2Renderer {
       setTimeout(() => { dragged = false; if (!mousePress) flushPointerFocus() }, 0)
     }
     on('pointerdown', event => {
-      this.cancelKernelScrollGlide(true)
+      this.arrestKernelScrollGlide()
       this.clearSelectAllContextMenuSuppression()
       this.pendingSelectAll = null
       const e = event as PointerEvent, pid = e.pointerId ?? 0
@@ -2731,7 +2752,7 @@ export class BrowserMirror2Renderer {
     })
     // B4 / Row 662: forward right-click to the page first; open the Room Browser context menu only if the page did not handle it.
     on('contextmenu', event => {
-      this.cancelKernelScrollGlide(true)
+      this.arrestKernelScrollGlide()
       event.preventDefault()
       const mouse = event as MouseEvent
       if (this.suppressSelectAllContextMenu && mouse.button !== 2 && (event as PointerEvent).pointerType !== 'touch') {
@@ -2870,7 +2891,7 @@ export class BrowserMirror2Renderer {
     on('input', this.pickedInput)
     on('change', this.committed)
     on('mousedown', event => {
-      this.cancelKernelScrollGlide(true)
+      this.arrestKernelScrollGlide()
       this.clearSelectAllContextMenuSuppression()
       const button = (event as MouseEvent).button
       if (button === 1) { event.preventDefault(); return }
@@ -2884,7 +2905,7 @@ export class BrowserMirror2Renderer {
     })
     // Row 661: middle-click opens links in a new background tab (suppresses viewer autoscroll and forwards button: 'middle').
     on('auxclick', event => {
-      this.cancelKernelScrollGlide(true)
+      this.arrestKernelScrollGlide()
       event.preventDefault()
       const mouse = event as MouseEvent
       if (mouse.button !== 1) return

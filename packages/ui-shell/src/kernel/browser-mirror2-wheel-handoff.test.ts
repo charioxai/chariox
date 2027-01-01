@@ -95,6 +95,10 @@ function makeWheelHandoffEnv(): WheelTestEnv {
   const docEl: Record<string, unknown> = {
     nodeType: 1,
     localName: 'html',
+    tagName: 'HTML',
+    childNodes: [],
+    children: [],
+    textContent: '',
     isConnected: true,
     parentElement: null,
     assignedSlot: null,
@@ -832,6 +836,679 @@ test('Row 3049 (1x DPR small delta): stepKernelScrollGlide reaches 1-2px targets
     await env.applyPacket({ sequence: 2, scroll: [0, 1002], scroll_ack: 0 } as Partial<Mirror2Packet>, 0)
     for (let i = 0; i < 10; i++) env.stepRaf(16)
     assert.equal(env.view.scrollY, 1002, '1x DPR integer scrollTo must still reach +2px target without hitting stuck')
+  } finally {
+    env.renderer.close()
+  }
+})
+
+function makePointerGlideEnv(width: number, height: number) {
+  let clock = 1000
+  const origPerfNow = performance.now.bind(performance)
+  const rafQueue = new Map<number, FrameRequestCallback>()
+  let nextRaf = 1
+  const reqRaf = (fn: FrameRequestCallback): number => {
+    const id = nextRaf++
+    rafQueue.set(id, fn)
+    return id
+  }
+  const cancelRaf = (id: number): void => { rafQueue.delete(id) }
+
+  let scrollX = 0
+  let scrollY = 0
+  const docListeners = new Map<string, Array<(e: unknown) => void>>()
+  const contextMenus: Array<Record<string, unknown>> = []
+
+  const iframe: Record<string, unknown> = {
+    setAttribute: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    remove: () => {},
+    style: {},
+    dataset: {},
+    inert: false,
+    isConnected: true,
+    offsetWidth: width,
+    offsetHeight: height,
+    clientLeft: 0,
+    clientTop: 0,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: width, bottom: height, width, height }),
+  }
+  const ownerView = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    requestAnimationFrame: reqRaf,
+    cancelAnimationFrame: cancelRaf,
+  }
+  const ownerDoc = {
+    body: { tagName: 'BODY' },
+    createElement: () => iframe,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    defaultView: ownerView,
+  }
+  iframe.ownerDocument = ownerDoc
+  const container = {
+    ownerDocument: ownerDoc,
+    append: () => {},
+    children: [],
+    toggleAttribute: () => {},
+    contains: () => true,
+  }
+
+  let autoResolve = true
+  const sent: Array<{ action: Record<string, unknown>; epoch: { sequence: number; document_id: string }; written?: () => void; resolve: (reply?: unknown) => void }> = []
+  const renderer = new BrowserMirror2Renderer(container as unknown as HTMLElement, (action, epoch, written) => {
+    return new Promise<unknown>(resolve => {
+      const entry = { action: action as unknown as Record<string, unknown>, epoch, written, resolve }
+      sent.push(entry)
+      if (autoResolve) {
+        queueMicrotask(() => {
+          written?.()
+          resolve(action.kind === 'click' && action.button === 'right' ? { context_menu: { handled: false } } : undefined)
+        })
+      }
+    })
+  })
+  renderer.onContextMenu = info => { contextMenus.push(info as unknown as Record<string, unknown>) }
+
+  const docEl: Record<string, unknown> = {
+    nodeType: 1,
+    localName: 'html',
+    tagName: 'HTML',
+    childNodes: [],
+    children: [],
+    textContent: '',
+    isConnected: true,
+    parentElement: null,
+    parentNode: null,
+    assignedSlot: null,
+    scrollLeft: 0,
+    get scrollTop() { return scrollY },
+    set scrollTop(v: number) { scrollY = Math.max(0, Math.min(2400, v)) },
+    scrollHeight: 3000,
+    clientHeight: height,
+    scrollWidth: width,
+    clientWidth: width,
+    scrollTo: (xOrOpts: number | { left?: number; top?: number }, y?: number) => {
+      if (typeof xOrOpts === 'object' && xOrOpts) {
+        if (typeof xOrOpts.left === 'number') scrollX = Math.max(0, xOrOpts.left)
+        if (typeof xOrOpts.top === 'number') scrollY = Math.max(0, Math.min(2400, xOrOpts.top))
+      } else {
+        if (typeof xOrOpts === 'number') scrollX = Math.max(0, xOrOpts)
+        if (typeof y === 'number') scrollY = Math.max(0, Math.min(2400, y))
+      }
+    },
+    getBoundingClientRect: () => ({ left: 0, top: -scrollY, right: width, bottom: 3000 - scrollY, width, height: 3000 }),
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    closest: () => null,
+    getRootNode: () => doc,
+    matches: () => false,
+    offsetHeight: 3000,
+  }
+  const view = {
+    frameElement: iframe,
+    innerHeight: height,
+    innerWidth: width,
+    get scrollX() { return scrollX },
+    get scrollY() { return scrollY },
+    focus: () => {},
+    scrollTo: (xOrOpts: number | { left?: number; top?: number }, y?: number) => {
+      if (typeof xOrOpts === 'object' && xOrOpts) {
+        if (typeof xOrOpts.left === 'number') scrollX = Math.max(0, xOrOpts.left)
+        if (typeof xOrOpts.top === 'number') scrollY = Math.max(0, Math.min(2400, xOrOpts.top))
+      } else {
+        if (typeof xOrOpts === 'number') scrollX = Math.max(0, xOrOpts)
+        if (typeof y === 'number') scrollY = Math.max(0, Math.min(2400, y))
+      }
+    },
+    getComputedStyle: (el: Record<string, unknown>) => ({
+      overflowY: el === docEl ? 'auto' : 'visible',
+      overflowX: 'visible',
+      zoom: '1',
+      writingMode: 'horizontal-tb',
+      direction: 'ltr',
+      scrollSnapType: 'none',
+      overscrollBehavior: 'auto',
+      position: 'static',
+      display: 'block',
+      cursor: 'default',
+      userSelect: 'auto',
+      touchAction: el.localName === 'canvas' ? 'none' : 'auto',
+      getPropertyValue: () => '',
+    }),
+    requestAnimationFrame: reqRaf,
+    cancelAnimationFrame: cancelRaf,
+  }
+  type FlowEl = Record<string, unknown> & {
+    id: string
+    docRect: { left: number; top: number; width: number; height: number }
+    getBoundingClientRect: () => { left: number; top: number; right: number; bottom: number; width: number; height: number }
+  }
+  const interactiveElements: FlowEl[] = []
+  let containerEl!: FlowEl
+  const hitAt = (x: number, y: number): FlowEl => {
+    for (let i = interactiveElements.length - 1; i >= 0; i--) {
+      const el = interactiveElements[i]!
+      const r = el.getBoundingClientRect()
+      if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return el
+    }
+    return containerEl
+  }
+  const doc: Record<string, unknown> = {
+    nodeType: 9,
+    documentElement: docEl,
+    scrollingElement: docEl,
+    body: docEl,
+    activeElement: null,
+    defaultView: view,
+    elementFromPoint: (x: number, y: number) => hitAt(x, y),
+    addEventListener: (type: string, fn: (e: unknown) => void) => {
+      if (!docListeners.has(type)) docListeners.set(type, [])
+      docListeners.get(type)!.push(fn)
+    },
+    getSelection: () => null,
+    hasFocus: () => true,
+  }
+  docEl.ownerDocument = doc
+  docEl.parentNode = doc
+  iframe.contentWindow = view
+  iframe.contentDocument = doc
+
+  const internal = renderer as unknown as {
+    navigation: { painted: boolean; holding: boolean; present: (v: boolean) => void; syncBusyCursor: () => void }
+    bind(d: unknown): void
+    doc: unknown
+    documentId: string
+    sequence: number
+    records: Map<string, Record<string, unknown>>
+    dom: Map<string, unknown>
+    ids: WeakMap<object, string>
+    interactive: boolean
+    currentSize: [number, number]
+    reset: (packet: Mirror2Packet, scrolls: unknown[]) => void
+    syncAnimations: (packet: Mirror2Packet) => void
+    targets: (fragment: string | null) => void
+    scrollAnchoring: (d: Document) => void
+    navigationPaint: () => void
+    keepPlace: (keep: boolean) => void
+    keepPlaceWhileScrolling: () => void
+    syncGutters: () => void
+    apply: (packet: Mirror2Packet, includedScroll?: number) => Promise<void>
+  }
+
+  const makeFlowEl = (
+    id: string,
+    tag: string,
+    attrs: Record<string, string>,
+    docRect: { left: number; top: number; width: number; height: number },
+    parent: Record<string, unknown>,
+    registerHit = true,
+  ): FlowEl => {
+    const el: FlowEl = {
+      id,
+      nodeType: 1,
+      localName: tag,
+      tagName: tag.toUpperCase(),
+      childNodes: [],
+      children: [],
+      textContent: '',
+      isConnected: true,
+      parentElement: parent,
+      parentNode: parent,
+      assignedSlot: null,
+      scrollLeft: 0,
+      scrollTop: 0,
+      scrollHeight: docRect.height,
+      clientHeight: docRect.height,
+      scrollWidth: docRect.width,
+      clientWidth: docRect.width,
+      docRect,
+      getBoundingClientRect: () => ({
+        left: docRect.left - scrollX,
+        top: docRect.top - scrollY,
+        right: docRect.left - scrollX + docRect.width,
+        bottom: docRect.top - scrollY + docRect.height,
+        width: docRect.width,
+        height: docRect.height,
+      }),
+      getAttribute: (name: string) => attrs[name] ?? null,
+      hasAttribute: (name: string) => Object.hasOwn(attrs, name),
+      closest: (selector: string) => {
+        if (selector.includes('a[href]') && tag === 'a' && Object.hasOwn(attrs, 'href')) return el
+        return null
+      },
+      matches: (selector: string) => selector.split(',').some(part => {
+        const s = part.trim()
+        if (s === 'a[href]') return tag === 'a' && Object.hasOwn(attrs, 'href')
+        return s === tag
+      }),
+      getRootNode: () => doc,
+      ownerDocument: doc,
+      focus: () => {},
+      setPointerCapture: () => {},
+    }
+    internal.records.set(id, { id, kind: 'element', tag, attrs })
+    internal.dom.set(id, el)
+    internal.ids.set(el, id)
+    if (registerHit) interactiveElements.push(el)
+    return el
+  }
+
+  internal.records.set('n1', { id: 'n1', kind: 'document', parent: null })
+  internal.dom.set('n1', doc)
+  internal.ids.set(doc, 'n1')
+  internal.records.set('n2', { id: 'n2', kind: 'element', tag: 'html', parent: 'n1' })
+  internal.dom.set('n2', docEl)
+  internal.ids.set(docEl, 'n2')
+
+  containerEl = makeFlowEl('n3', 'div', {}, { left: 0, top: 0, width, height: 2400 }, docEl, false)
+  const carouselEl = makeFlowEl('n4', 'div', { 'chariox-wheel': '1' }, { left: 0, top: 0, width, height: 2400 }, containerEl, false)
+  // Place a 20px-high link, a 30px-high draggable widget, and a neighbor below them in document flow.
+  const linkEl = makeFlowEl('n5', 'a', { href: 'https://example.com/target' }, { left: 20, top: 460, width: 160, height: 20 }, containerEl)
+  const belowEl = makeFlowEl('n6', 'div', {}, { left: 20, top: 480, width: 160, height: 80 }, containerEl)
+  const dragEl = makeFlowEl('n7', 'div', { draggable: 'true' }, { left: 200, top: 460, width: 120, height: 30 }, containerEl)
+  const belowDragEl = makeFlowEl('n8', 'div', {}, { left: 200, top: 490, width: 120, height: 80 }, containerEl)
+
+  internal.doc = doc
+  internal.documentId = 'd1'
+  internal.sequence = 1
+  internal.interactive = true
+  internal.navigation.painted = true
+  internal.navigation.present = () => {}
+  internal.navigation.syncBusyCursor = () => {}
+  internal.navigationPaint = () => {}
+  internal.syncAnimations = () => {}
+  internal.targets = () => {}
+  internal.scrollAnchoring = () => {}
+  internal.keepPlace = () => {}
+  internal.keepPlaceWhileScrolling = () => {}
+  internal.syncGutters = () => {}
+  internal.reset = () => {}
+  internal.currentSize = [width, height]
+  internal.bind(doc)
+
+  const origRaf = globalThis.requestAnimationFrame
+  const origCancelRaf = globalThis.cancelAnimationFrame
+  globalThis.requestAnimationFrame = reqRaf
+  globalThis.cancelAnimationFrame = cancelRaf
+  performance.now = () => clock
+  const origClose = renderer.close.bind(renderer)
+  renderer.close = (opts?: Parameters<typeof renderer.close>[0]) => {
+    try {
+      return origClose(opts)
+    } finally {
+      performance.now = origPerfNow
+      globalThis.requestAnimationFrame = origRaf
+      globalThis.cancelAnimationFrame = origCancelRaf
+    }
+  }
+
+  let seq = 1
+  const applyPacket = async (partial: Partial<Mirror2Packet>, includedScroll?: number) => {
+    seq += 1
+    const packet: Mirror2Packet = {
+      wire: 2,
+      subscription_id: 's1',
+      tab_id: 't1',
+      generation: 1,
+      document_id: 'd1',
+      sequence: partial.sequence ?? seq,
+      base_sequence: partial.reset ? null : (partial.sequence ?? seq) - 1,
+      reset: partial.reset ?? false,
+      css_width: width,
+      css_height: height,
+      device_scale_factor: 1,
+      scroll: [0, scrollY],
+      focused: null,
+      selection: null,
+      focus_visible: false,
+      page_wheel: false,
+      media_playing: false,
+      snapshot_complete: true,
+      resources: [],
+      tiles: [],
+      ops: [],
+      ...(partial.reset ? { root: 'n1', nodes: [{ id: 'n1', parent: null, kind: 'document' as const }] } : {}),
+      ...partial,
+    }
+    await internal.apply(packet, includedScroll)
+  }
+
+  const fire = (type: string, ev: Record<string, unknown>) => {
+    for (const fn of docListeners.get(type) ?? []) fn(ev)
+  }
+  const pathOf = (el: FlowEl) => el === containerEl ? [containerEl, docEl, doc] : [el, containerEl, docEl, doc]
+  const dispatchWheel = (deltaY: number) => {
+    fire('wheel', {
+      type: 'wheel',
+      target: carouselEl,
+      deltaX: 0,
+      deltaY,
+      deltaMode: 0,
+      shiftKey: false,
+      ctrlKey: false,
+      clientX: 40,
+      clientY: 40,
+      buttons: 0,
+      isTrusted: true,
+      composedPath: () => [carouselEl, containerEl, docEl, doc],
+      preventDefault: () => {},
+    })
+  }
+  const stepRaf = (ms = 16): number => {
+    clock += ms
+    const batch = [...rafQueue.entries()]
+    rafQueue.clear()
+    for (const [, fn] of batch) fn(clock)
+    return batch.length
+  }
+
+  const startActiveGlide = async () => {
+    await applyPacket({ reset: true, sequence: 1, scroll: [0, 300], scroll_ack: 0 } as Partial<Mirror2Packet>, 0)
+    dispatchWheel(100)
+    await pause(5)
+    await applyPacket({ sequence: 2, scroll: [0, 400], scroll_ack: 0 } as Partial<Mirror2Packet>, 0)
+    // One frame into the ease: scrollY is strictly between 300 and 400 (about ~340..360), leaving >40px of glide remaining.
+    stepRaf(16)
+    const midY = view.scrollY
+    assert.ok(midY > 300 && midY < 375, `expected active glide between 300 and 375, got ${midY}`)
+    sent.length = 0
+    return midY
+  }
+
+  return {
+    renderer,
+    view,
+    sent,
+    contextMenus,
+    linkEl,
+    belowEl,
+    dragEl,
+    belowDragEl,
+    containerEl,
+    hitAt,
+    pathOf,
+    fire,
+    applyPacket,
+    stepRaf,
+    startActiveGlide,
+    setAutoResolve: (v: boolean) => { autoResolve = v },
+  }
+}
+
+for (const [label, width, height, pointerType] of [
+  ['1440px desktop', 1440, 900, 'mouse'],
+  ['390px mobile', 390, 844, 'touch'],
+] as const) {
+  test(`Row 3049 (${label}): click during forwarded-wheel glide lands on the element under the pointer without snapping away`, async () => {
+    const env = makePointerGlideEnv(width, height)
+    try {
+      const midY = await env.startActiveGlide()
+      // Visually, the 20px link (docY 460..480) stands at clientY = (460 - midY)..(480 - midY).
+      const pressX = 60
+      const pressY = (460 - midY) + 10
+      const downTarget = env.hitAt(pressX, pressY)
+      assert.equal(downTarget.id, env.linkEl.id, 'precondition: link stands under the pointer before press')
+
+      env.setAutoResolve(false)
+      env.fire('pointerdown', {
+        type: 'pointerdown',
+        target: downTarget,
+        pointerId: 1,
+        pointerType,
+        button: 0,
+        buttons: 1,
+        clientX: pressX,
+        clientY: pressY,
+        screenX: pressX,
+        screenY: pressY,
+        isTrusted: true,
+        composedPath: () => env.pathOf(downTarget),
+        preventDefault: () => {},
+      })
+      assert.equal(env.view.scrollY, midY, 'pointerdown must arrest the glide in place without jumping the link away')
+
+      // Even if a stale kernel packet from the old glide destination arrives mid-press, scroll must not jump.
+      await env.applyPacket({ sequence: 3, scroll: [0, 400], scroll_ack: 0 } as Partial<Mirror2Packet>, 0)
+      assert.equal(env.view.scrollY, midY, 'stale pre-arrest kernel packet must not jump the page during the press')
+
+      const mousedownTarget = env.hitAt(pressX, pressY)
+      env.fire('mousedown', {
+        type: 'mousedown',
+        target: mousedownTarget,
+        button: 0,
+        buttons: 1,
+        clientX: pressX,
+        clientY: pressY,
+        isTrusted: true,
+        composedPath: () => env.pathOf(mousedownTarget),
+        preventDefault: () => {},
+      })
+      assert.equal(env.view.scrollY, midY, 'mousedown must not jump the page')
+
+      const upTarget = env.hitAt(pressX, pressY)
+      assert.equal(upTarget.id, env.linkEl.id, 'link must still be under the pointer on release')
+      env.fire('pointerup', {
+        type: 'pointerup',
+        target: upTarget,
+        pointerId: 1,
+        pointerType,
+        button: 0,
+        buttons: 0,
+        clientX: pressX,
+        clientY: pressY,
+        isTrusted: true,
+        composedPath: () => env.pathOf(upTarget),
+        preventDefault: () => {},
+      })
+      // As in Chromium: if pointerdown and pointerup hit different elements, click dispatches on their common ancestor.
+      const clickTarget = downTarget === upTarget ? downTarget : env.containerEl
+      env.fire('click', {
+        type: 'click',
+        target: clickTarget,
+        button: 0,
+        buttons: 0,
+        detail: 1,
+        clientX: pressX,
+        clientY: pressY,
+        isTrusted: true,
+        composedPath: () => env.pathOf(clickTarget),
+        preventDefault: () => {},
+      })
+      // Drain the input queue so scroll_to and click dispatch in FIFO order.
+      for (let i = 0; i < 6; i++) {
+        await pause(2)
+        for (const item of env.sent) { item.written?.(); item.resolve() }
+      }
+      await pause(5)
+
+      const scrollIdx = env.sent.findIndex(s => s.action.kind === 'scroll_to' && s.action.node_id === null)
+      const clickIdx = env.sent.findIndex(s => s.action.kind === 'click' && s.action.button === undefined)
+      assert.ok(scrollIdx >= 0, 'arrested glide must send scroll_to to align the kernel to the visible position')
+      assert.ok(clickIdx > scrollIdx, 'scroll_to must precede click in the input queue')
+      assert.equal(env.sent[scrollIdx]!.action.y, midY, 'scroll_to must carry the arrested visible scrollY')
+      const clickAction = env.sent[clickIdx]!.action
+      assert.equal(clickAction.node_id, env.linkEl.id, 'click must target the link that stood under the pointer')
+      assert.equal(clickAction.x, 40, 'click x offset must stay relative to the link')
+      assert.equal(clickAction.y, 10, 'click y offset must land inside the 20px link where the user pressed')
+    } finally {
+      env.renderer.close()
+    }
+  })
+
+  test(`Row 3049 (${label}): right-click during forwarded-wheel glide lands on the element under the pointer`, async () => {
+    const env = makePointerGlideEnv(width, height)
+    try {
+      const midY = await env.startActiveGlide()
+      const pressX = 60
+      const pressY = (460 - midY) + 10
+      const downTarget = env.hitAt(pressX, pressY)
+      assert.equal(downTarget.id, env.linkEl.id)
+
+      env.fire('pointerdown', {
+        type: 'pointerdown',
+        target: downTarget,
+        pointerId: 1,
+        pointerType,
+        button: 2,
+        buttons: 2,
+        clientX: pressX,
+        clientY: pressY,
+        isTrusted: true,
+        composedPath: () => env.pathOf(downTarget),
+        preventDefault: () => {},
+      })
+      assert.equal(env.view.scrollY, midY, 'secondary pointerdown must not snap the link out from under the pointer')
+
+      const ctxTarget = env.hitAt(pressX, pressY)
+      assert.equal(ctxTarget.id, env.linkEl.id, 'contextmenu must hit the link that stood under the pointer')
+      env.fire('contextmenu', {
+        type: 'contextmenu',
+        target: ctxTarget,
+        pointerType,
+        button: 2,
+        clientX: pressX,
+        clientY: pressY,
+        isTrusted: true,
+        composedPath: () => env.pathOf(ctxTarget),
+        preventDefault: () => {},
+      })
+      await pause(10)
+
+      const scrollIdx = env.sent.findIndex(s => s.action.kind === 'scroll_to' && s.action.node_id === null)
+      const rightClickIdx = env.sent.findIndex(s => s.action.kind === 'click' && s.action.button === 'right')
+      assert.ok(scrollIdx >= 0, 'right-click during glide must align kernel scroll to visible position')
+      assert.ok(rightClickIdx > scrollIdx, 'scroll_to must precede right-click')
+      assert.equal(env.sent[scrollIdx]!.action.y, midY)
+      const rightClick = env.sent[rightClickIdx]!.action
+      assert.equal(rightClick.node_id, env.linkEl.id, 'right-click must target the pressed link')
+      assert.equal(rightClick.x, 40)
+      assert.equal(rightClick.y, 10, 'right-click y offset must stay inside the 20px link')
+      assert.equal(env.contextMenus.length, 1)
+      assert.equal(env.contextMenus[0]!.targetNodeId, env.linkEl.id)
+      assert.equal(env.contextMenus[0]!.clientY, pressY)
+    } finally {
+      env.renderer.close()
+    }
+  })
+
+  test(`Row 3049 (${label}): press-and-drag during forwarded-wheel glide grabs the widget under the pointer`, async () => {
+    const env = makePointerGlideEnv(width, height)
+    try {
+      const midY = await env.startActiveGlide()
+      // Draggable widget stands at docY 460..490, left 200..320; visually top = 460 - midY.
+      const startX = 240
+      const startY = (460 - midY) + 15
+      const endX = 310
+      const endY = startY + 20
+      const downTarget = env.hitAt(startX, startY)
+      assert.equal(downTarget.id, env.dragEl.id, 'precondition: draggable widget stands under the pointer')
+
+      env.setAutoResolve(false)
+      env.fire('pointerdown', {
+        type: 'pointerdown',
+        target: downTarget,
+        pointerId: 1,
+        pointerType,
+        button: 0,
+        buttons: 1,
+        clientX: startX,
+        clientY: startY,
+        screenX: startX,
+        screenY: startY,
+        isTrusted: true,
+        composedPath: () => env.pathOf(downTarget),
+        preventDefault: () => {},
+      })
+      assert.equal(env.view.scrollY, midY, 'drag pointerdown must arrest the glide in place without shifting the widget')
+      await pause(5)
+      const arrestScroll = env.sent.find(s => s.action.kind === 'scroll_to' && s.action.node_id === null)
+      assert.ok(arrestScroll, 'drag during glide must dispatch arrest scroll_to immediately')
+      arrestScroll!.written?.()
+
+      env.fire('pointermove', {
+        type: 'pointermove',
+        target: downTarget,
+        pointerId: 1,
+        pointerType,
+        button: 0,
+        buttons: 1,
+        clientX: endX,
+        clientY: endY,
+        isTrusted: true,
+        composedPath: () => env.pathOf(downTarget),
+        preventDefault: () => {},
+      })
+      env.fire('pointerup', {
+        type: 'pointerup',
+        target: downTarget,
+        pointerId: 1,
+        pointerType,
+        button: 0,
+        buttons: 0,
+        clientX: endX,
+        clientY: endY,
+        isTrusted: true,
+        composedPath: () => env.pathOf(downTarget),
+        preventDefault: () => {},
+      })
+      await pause(5)
+      assert.equal(
+        env.sent.some(s => s.action.kind === 'drag'),
+        false,
+        'drag must wait for the in-flight arrest scroll_to reply so direct viewport coordinates land on the widget',
+      )
+      for (let i = 0; i < 6; i++) {
+        for (const item of env.sent) { item.written?.(); item.resolve() }
+        await pause(2)
+      }
+      await pause(5)
+
+      const scrollIdx = env.sent.findIndex(s => s.action.kind === 'scroll_to' && s.action.node_id === null)
+      const dragIdx = env.sent.findIndex(s => s.action.kind === 'drag')
+      assert.ok(scrollIdx >= 0, 'drag during glide must align kernel scroll to visible position')
+      assert.ok(dragIdx > scrollIdx, 'scroll_to must precede drag so kernel coordinates match the grabbed widget')
+      assert.equal(env.sent[scrollIdx]!.action.y, midY)
+      const dragAction = env.sent[dragIdx]!.action
+      assert.equal(dragAction.x, Math.round(startX), 'drag start x must match visual grab point')
+      assert.equal(dragAction.y, Math.round(startY), 'drag start y must match visual grab point at arrested scrollY')
+      assert.equal(dragAction.to_x, Math.round(endX), 'drag end x must match release point')
+      assert.equal(dragAction.to_y, Math.round(endY), 'drag end y must match release point')
+    } finally {
+      env.renderer.close()
+    }
+  })
+}
+
+test('Row 3049: direct contextmenu without prior pointerdown during glide keeps target and offset intact', async () => {
+  const env = makePointerGlideEnv(1440, 900)
+  try {
+    const midY = await env.startActiveGlide()
+    const pressX = 60
+    const pressY = (460 - midY) + 10
+    const target = env.hitAt(pressX, pressY)
+    assert.equal(target.id, env.linkEl.id)
+
+    env.fire('contextmenu', {
+      type: 'contextmenu',
+      target,
+      pointerType: 'mouse',
+      button: 2,
+      clientX: pressX,
+      clientY: pressY,
+      isTrusted: true,
+      composedPath: () => env.pathOf(target),
+      preventDefault: () => {},
+    })
+    await pause(10)
+
+    assert.equal(env.view.scrollY, midY, 'direct contextmenu must not jump scroll before measuring offset')
+    const scrollIdx = env.sent.findIndex(s => s.action.kind === 'scroll_to' && s.action.node_id === null)
+    const rightClickIdx = env.sent.findIndex(s => s.action.kind === 'click' && s.action.button === 'right')
+    assert.ok(scrollIdx >= 0 && rightClickIdx > scrollIdx)
+    assert.equal(env.sent[rightClickIdx]!.action.node_id, env.linkEl.id)
+    assert.equal(env.sent[rightClickIdx]!.action.y, 10)
   } finally {
     env.renderer.close()
   }
