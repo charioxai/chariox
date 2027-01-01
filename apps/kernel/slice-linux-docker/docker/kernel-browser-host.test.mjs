@@ -12187,7 +12187,7 @@ test("row 2647: deferred foreground open with inline mirror arms Keychain watche
   }
 }, { realCdp: true }));
 
-test("row 2647: startup CDP timeout with open connection and lingering SecurityAgent is not misclassified as Keychain wait when cookie store responds", () => using(async ({ host, connection, chromium }) => {
+test("row 2647: post-launch startNow CDP timeout (Target.getTargets) with open connection and lingering SecurityAgent is not misclassified as Keychain wait when cookie store responds", () => using(async ({ host, connection, chromium }) => {
   host.machineName = () => "Miguel's Mac";
   host.keychainCookieProbeTimeoutMs = 40;
   const origStart = chromium.start.bind(chromium);

@@ -138,7 +138,7 @@ export class HostChromium {
     this.root = root;
     this.appStorageRoot = appStorageRoot;
     this.environment = environment;
-    this.keychainPromptWaiting = keychainPromptWaiting ?? (() => macos.isKeychainPromptWaiting({ environment: this.environment }));
+    this.keychainPromptWaiting = keychainPromptWaiting ?? ((opts = {}) => macos.isKeychainPromptWaiting({ environment: this.environment, ...opts }));
     this.startupAnswerMs = startupAnswerMs;
     this.keychainProbeMs = keychainProbeMs;
     this.child = null;
@@ -295,6 +295,7 @@ export class HostChromium {
       started: false,
       stopping: false,
       waitingForKeychain: false,
+      startedAtMs: Date.now(),
       startupStderr: '',
       spawnCode: undefined,
       readReports: null,
@@ -412,13 +413,15 @@ export class HostChromium {
     return await this.finishStartup(child, connection, launchState, { keepDesktop });
   }
   async finishStartup(child, connection, launchState, { keepDesktop = false } = {}) {
-    const timeoutMs = launchState.waitingForKeychain ? this.keychainProbeMs : this.startupAnswerMs;
+    const wasWaitingForKeychain = launchState.waitingForKeychain === true;
+    const timeoutMs = wasWaitingForKeychain ? this.keychainProbeMs : this.startupAnswerMs;
+    const promptOpts = { startedAfterMs: launchState.startedAtMs ?? Date.now(), chromePid: child.pid };
     const probeAbort = new AbortController();
     let keychainAborted = false;
     let settled = false;
-    const probeTimer = !launchState.waitingForKeychain && this.keychainProbeMs < timeoutMs
+    const probeTimer = !wasWaitingForKeychain && this.keychainProbeMs < timeoutMs
       ? setTimeout(() => {
-        void this.keychainPromptWaiting().catch(() => false).then(waiting => {
+        void this.keychainPromptWaiting(promptOpts).catch(() => false).then(waiting => {
           if (waiting && !settled && child.exitCode === null && child.signalCode === null && connection.isOpen?.() !== false) {
             keychainAborted = true;
             probeAbort.abort();
@@ -444,11 +447,18 @@ export class HostChromium {
     } catch (startupError) {
       settled = true;
       const stillAlive = child.exitCode === null && child.signalCode === null && connection.isOpen?.() !== false;
-      // Row 2647: when macOS SecurityAgent blocks startup CDP while Chrome stays alive, keep Chrome
-      // running so the person can answer the Keychain window and continue on the same connection.
-      if (stillAlive && (keychainAborted || (startupError?.code === 'browser_cdp_timeout' && await this.keychainPromptWaiting().catch(() => false)))) {
+      // Row 2647: when a macOS SecurityAgent started at or after our Chrome blocks startup CDP
+      // while Chrome stays alive, keep Chrome running so the person can answer the Keychain window
+      // and continue on the same connection. Once SecurityAgent leaves, grant a fresh startupAnswerMs
+      // window so a genuinely hung Chrome still terminates as browser_startup_timeout and recovers.
+      if (stillAlive && (keychainAborted || (startupError?.code === 'browser_cdp_timeout' && await this.keychainPromptWaiting(promptOpts).catch(() => false)))) {
         launchState.waitingForKeychain = true;
         throw Object.assign(new Error('MD-2: host Chromium launch waiting for macOS Keychain'), { code: 'browser_macos_keychain_waiting' });
+      }
+      if (stillAlive && wasWaitingForKeychain && startupError?.code === 'browser_cdp_timeout') {
+        clearTimeout(probeTimer);
+        launchState.waitingForKeychain = false;
+        return await this.finishStartup(child, connection, launchState, { keepDesktop });
       }
       launchState.stopping = true;
       launchState.waitingForKeychain = false;
