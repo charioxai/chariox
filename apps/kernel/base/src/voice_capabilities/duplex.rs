@@ -33,6 +33,10 @@ pub const OPENAI_REALTIME_VAD_EAGERNESS: &str = "high";
 /// How much silence ends the caller's turn at the service when its replies start early (row 1334). Far too short to
 /// answer on: the reply waits unheard until the call itself is certain ([`TurnEnd::Early`]).
 pub const OPENAI_REALTIME_EARLY_SILENCE_MS: u32 = 300;
+/// Metadata key stamped onto `response.create` for pane-stored agent readbacks on providers that
+/// echo `response.metadata` on `response.created`, so an intervening server-VAD reply can never
+/// steal readback suppression.
+pub const READBACK_ID_METADATA_KEY: &str = "chariox_readback_id";
 /// Marks our requests to drop an unheard reply: the service refusing one is not an error of the call.
 const DROP_REPLY_EVENT_ID: &str = "chariox-drop-reply";
 /// Reasoning effort for OpenAI Realtime GA (`minimal` = skip heavy internal chain-of-thought
@@ -58,6 +62,10 @@ pub struct DuplexGuidance {
     /// When `true`, ask the voice model to speak immediately rather than waiting for the caller.
     #[serde(default)]
     pub speak_now: bool,
+    /// When set, binds the spoken reply triggered by this guidance to a pane-stored answer number
+    /// so live Talk suppresses mirroring only that readback response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readback_id: Option<u64>,
 }
 
 impl DuplexGuidance {
@@ -66,6 +74,7 @@ impl DuplexGuidance {
             text: text.into(),
             updated_instructions: None,
             speak_now: false,
+            readback_id: None,
         }
     }
 
@@ -76,6 +85,11 @@ impl DuplexGuidance {
 
     pub fn with_speak_now(mut self, speak_now: bool) -> Self {
         self.speak_now = speak_now;
+        self
+    }
+
+    pub fn with_readback_id(mut self, readback_id: u64) -> Self {
+        self.readback_id = Some(readback_id);
         self
     }
 
@@ -99,6 +113,7 @@ impl DuplexGuidance {
             text,
             updated_instructions,
             speak_now: self.speak_now,
+            readback_id: self.readback_id,
         })
     }
 }
@@ -159,8 +174,11 @@ impl std::ops::AddAssign for ReplyUsage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DuplexEvent {
     ResponseStarted,
-    /// `response.created` carrying a non-empty `response.conversation_id` (in-band answer).
-    InBandResponseStarted,
+    /// `response.created` carrying a non-empty `response.conversation_id` (in-band answer),
+    /// plus any echoed `response.metadata.chariox_readback_id`.
+    InBandResponseStarted {
+        readback_id: Option<u64>,
+    },
     /// `response.created` carrying `response.conversation_id: null` (`conversation: "none"`).
     OutOfBandResponseStarted,
     ResponseFinished(ReplyUsage),
@@ -217,6 +235,11 @@ pub trait DuplexFrontUplink: Send + Sync {
     fn supports_out_of_band(&self) -> bool {
         false
     }
+    /// Whether this front attaches and echoes `response.metadata` on `response.create` /
+    /// `response.created` so readback replies are identified by wire metadata rather than arrival order.
+    fn supports_response_metadata(&self) -> bool {
+        false
+    }
     /// Speaks one short out-of-band utterance without modifying the active conversation history
     /// (for handover acknowledgements and streamed sentences while `ask_chariox_agent` runs).
     /// Returns `Ok(true)` if the front accepted the utterance, `Ok(false)` if unsupported.
@@ -231,6 +254,14 @@ pub trait DuplexFrontUplink: Send + Sync {
         call_id: &'a str,
         output: &'a str,
     ) -> BoxFuture<'a, Result<(), DaemonError>>;
+    fn send_tool_result_with_readback<'a>(
+        &'a self,
+        call_id: &'a str,
+        output: &'a str,
+        _readback_id: Option<u64>,
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        self.send_tool_result(call_id, output)
+    }
     /// Delivers the tool output to the conversation context without asking the front to speak a
     /// new reply (used when every sentence of the answer was already spoken out-of-band or muted).
     fn send_tool_result_only<'a>(
@@ -246,6 +277,12 @@ pub trait DuplexFrontUplink: Send + Sync {
     /// active response). Fronts that queue turns automatically keep the default no-op.
     fn request_response<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
         Box::pin(async { Ok(()) })
+    }
+    fn request_response_with_readback<'a>(
+        &'a self,
+        _readback_id: Option<u64>,
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        self.request_response()
     }
     /// Takes an unheard reply back: stops it while it is still made (`running`) and removes its items from the
     /// conversation. Only a front that serves [`TurnEnd::Early`] has something to take back.
@@ -287,12 +324,27 @@ impl DuplexUplink {
         self.inner.supports_out_of_band()
     }
 
+    pub fn supports_response_metadata(&self) -> bool {
+        self.inner.supports_response_metadata()
+    }
+
     pub async fn speak_out_of_band(&self, instructions: &str) -> Result<bool, DaemonError> {
         self.inner.speak_out_of_band(instructions).await
     }
 
     pub async fn send_tool_result(&self, call_id: &str, output: &str) -> Result<(), DaemonError> {
         self.inner.send_tool_result(call_id, output).await
+    }
+
+    pub async fn send_tool_result_with_readback(
+        &self,
+        call_id: &str,
+        output: &str,
+        readback_id: Option<u64>,
+    ) -> Result<(), DaemonError> {
+        self.inner
+            .send_tool_result_with_readback(call_id, output, readback_id)
+            .await
     }
 
     pub async fn send_tool_result_only(
@@ -309,6 +361,13 @@ impl DuplexUplink {
 
     pub async fn request_response(&self) -> Result<(), DaemonError> {
         self.inner.request_response().await
+    }
+
+    pub async fn request_response_with_readback(
+        &self,
+        readback_id: Option<u64>,
+    ) -> Result<(), DaemonError> {
+        self.inner.request_response_with_readback(readback_id).await
     }
 
     pub async fn drop_reply(&self, running: bool, item_ids: &[String]) -> Result<(), DaemonError> {
@@ -424,6 +483,12 @@ pub enum DuplexMark {
     /// answer to it starts.
     CallerWords,
     ResponseStarted,
+    /// An in-band reply started that is reading back the pane-stored agent answer identified by
+    /// `readback_id` (matching [`DuplexAction::AgentToolCompleted::readback_id`] or
+    /// [`DuplexGuidance::readback_id`]).
+    ReadbackResponseStarted {
+        readback_id: u64,
+    },
     /// An out-of-band spoken update (`conversation: "none"`, e.g. handover ack or streamed answer
     /// sentence) started; it does not serve pending caller follow-ups.
     OutOfBandResponseStarted,
@@ -459,6 +524,9 @@ pub enum DuplexAction {
         prompt: String,
         reply: String,
         stored_in_pane: bool,
+        /// Sequence number binding this pane-stored answer to its matching
+        /// [`DuplexMark::ReadbackResponseStarted`] when the voice front speaks it back.
+        readback_id: Option<u64>,
     },
     GuidanceApplied {
         text: String,
@@ -633,9 +701,17 @@ impl OpenAiRealtimeCodec {
     }
 
     pub fn tool_result_frames(call_id: &str, output: &str) -> [String; 2] {
+        Self::tool_result_frames_with_readback(call_id, output, None)
+    }
+
+    pub fn tool_result_frames_with_readback(
+        call_id: &str,
+        output: &str,
+        readback_id: Option<u64>,
+    ) -> [String; 2] {
         [
             Self::tool_result_item_frame(call_id, output),
-            json!({ "type": "response.create" }).to_string(),
+            Self::response_create_frame(readback_id),
         ]
     }
 
@@ -658,7 +734,22 @@ impl OpenAiRealtimeCodec {
     }
 
     pub fn request_response_frame() -> String {
-        json!({ "type": "response.create" }).to_string()
+        Self::response_create_frame(None)
+    }
+
+    pub fn response_create_frame(readback_id: Option<u64>) -> String {
+        match readback_id {
+            Some(id) => json!({
+                "type": "response.create",
+                "response": {
+                    "metadata": {
+                        READBACK_ID_METADATA_KEY: id.to_string(),
+                    }
+                }
+            })
+            .to_string(),
+            None => json!({ "type": "response.create" }).to_string(),
+        }
     }
 
     /// Stops a reply nobody heard and removes its items, so the voice never believes it said them.
@@ -716,7 +807,7 @@ impl OpenAiRealtimeCodec {
             .to_string(),
         );
         if guidance.speak_now {
-            frames.push(json!({ "type": "response.create" }).to_string());
+            frames.push(Self::response_create_frame(guidance.readback_id));
         }
         frames
     }
@@ -725,16 +816,34 @@ impl OpenAiRealtimeCodec {
         let value: Value = serde_json::from_str(text).ok()?;
         let kind = value.get("type")?.as_str()?;
         match kind {
-            "response.created" => match value
-                .get("response")
-                .and_then(|response| response.get("conversation_id"))
-            {
-                Some(Value::Null) => Some(DuplexEvent::OutOfBandResponseStarted),
-                Some(Value::String(id)) if !id.is_empty() => {
-                    Some(DuplexEvent::InBandResponseStarted)
+            "response.created" => {
+                let response = value.get("response");
+                let conv = response
+                    .and_then(|r| r.get("conversation_id"))
+                    .or_else(|| response.and_then(|r| r.get("conversation")));
+                let readback_id = response
+                    .and_then(|r| r.get("metadata"))
+                    .and_then(|m| m.get(READBACK_ID_METADATA_KEY))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    });
+                match conv {
+                    Some(Value::Null) => Some(DuplexEvent::OutOfBandResponseStarted),
+                    Some(Value::String(id)) if id.eq_ignore_ascii_case("none") => {
+                        Some(DuplexEvent::OutOfBandResponseStarted)
+                    }
+                    Some(Value::String(id)) if !id.is_empty() => {
+                        Some(DuplexEvent::InBandResponseStarted { readback_id })
+                    }
+                    _ => match readback_id {
+                        Some(id) => Some(DuplexEvent::InBandResponseStarted {
+                            readback_id: Some(id),
+                        }),
+                        None => Some(DuplexEvent::ResponseStarted),
+                    },
                 }
-                _ => Some(DuplexEvent::ResponseStarted),
-            },
+            }
             "response.done" => Some(DuplexEvent::ResponseFinished(reply_usage(&value))),
             "response.output_audio.delta" => {
                 let encoded = value.get("delta")?.as_str()?;
@@ -994,6 +1103,10 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         true
     }
 
+    fn supports_response_metadata(&self) -> bool {
+        true
+    }
+
     fn speak_out_of_band<'a>(
         &'a self,
         instructions: &'a str,
@@ -1014,7 +1127,18 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         call_id: &'a str,
         output: &'a str,
     ) -> BoxFuture<'a, Result<(), DaemonError>> {
-        let frames = OpenAiRealtimeCodec::tool_result_frames(call_id, output).to_vec();
+        self.send_tool_result_with_readback(call_id, output, None)
+    }
+
+    fn send_tool_result_with_readback<'a>(
+        &'a self,
+        call_id: &'a str,
+        output: &'a str,
+        readback_id: Option<u64>,
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        let frames =
+            OpenAiRealtimeCodec::tool_result_frames_with_readback(call_id, output, readback_id)
+                .to_vec();
         Box::pin(async move {
             self.enqueue(
                 WriterCommand::TextBatch(frames),
@@ -1051,7 +1175,14 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
     }
 
     fn request_response<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
-        let frame = OpenAiRealtimeCodec::request_response_frame();
+        self.request_response_with_readback(None)
+    }
+
+    fn request_response_with_readback<'a>(
+        &'a self,
+        readback_id: Option<u64>,
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        let frame = OpenAiRealtimeCodec::response_create_frame(readback_id);
         Box::pin(async move {
             self.enqueue(
                 WriterCommand::Text(frame),

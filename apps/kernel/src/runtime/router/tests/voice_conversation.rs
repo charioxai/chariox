@@ -2222,3 +2222,64 @@ fn voice_conversation_captions_do_not_echo_onto_agent_reply_stream() {
         "voice captions must never be echoed back onto voice.replies() (would cause a speech feedback loop)"
     );
 }
+
+#[test]
+fn row_2521_mirrored_voice_caption_live_stream_carries_turn_prompt_id() {
+    let harness = LocalRouterTestHarness::new();
+    let (session_id, agent_id) = owners_room(&harness);
+    let attachment = harness.with_app_mut(|app| {
+        crate::app::KernelSessionService::new(app)
+            .attach(crate::attachment::AttachRequest::new(
+                &session_id,
+                "voice-caption-turn-id",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attachment should attach")
+    });
+    let state = harness.runtime_state();
+
+    state.record_voice_conversation_caption(
+        &session_id,
+        &agent_id,
+        "vc-turn-1",
+        "voice:vc-turn-1:t1",
+        1,
+        crate::local::VoiceCaptionSpeaker::Person,
+        "Did the nightly job finish?",
+        "Did the nightly job finish?",
+    );
+    state.record_voice_conversation_caption(
+        &session_id,
+        &agent_id,
+        "vc-turn-1",
+        "voice:vc-turn-1:t1",
+        2,
+        crate::local::VoiceCaptionSpeaker::Voice,
+        "Yes, it finished cleanly.",
+        "Yes, it finished cleanly.",
+    );
+
+    let LocalDaemonResponse::TerminalOutput { records } = harness
+        .dispatch(LocalDaemonRequest::PumpTerminalOutput(
+            crate::local::PumpTerminalOutputRequest {
+                session_id: session_id.clone(),
+                attachment_id: attachment.id().to_owned(),
+            },
+        ))
+        .expect("pump should succeed")
+    else {
+        panic!("expected TerminalOutput response");
+    };
+    assert_eq!(
+        records.len(),
+        2,
+        "both mirrored voice captions must fan out to the live terminal stream"
+    );
+    for record in &records {
+        assert_eq!(
+            record.prompt_id.as_deref(),
+            Some("voice:vc-turn-1:t1"),
+            "mirrored voice caption live record must carry its turn_prompt_id so history hydration reconciles instead of doubling: {record:?}"
+        );
+    }
+}

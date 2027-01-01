@@ -598,3 +598,94 @@ test("Row 2567: PromptSound never opens the microphone during read-aloud by defa
   assert.equal(bargeInTriggers, 1, "explicit opt-in still interrupts on sustained speech")
   await unmountHost()
 })
+
+test("Row 2521: starting full-duplex Talk clears any standing prompt banner and normal Talk closure leaves no standing banner in the way", async t => {
+  const { DictationRecorderError } = await import("@chariox/terminal-domain")
+  const audio = fakeAudioDriver()
+  const failingDictation: import("@chariox/terminal-domain").DictationRecorder = {
+    async begin() { throw new DictationRecorderError("microphoneUnavailable") },
+  }
+  const shell = await mount(t, { compact: true, dictation: failingDictation, voiceAudioDriver: audio.driver })
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await shell.openRoom()
+  await settle(60)
+
+  // 1. Trigger a standing prompt banner before starting full-duplex Talk.
+  const micBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-microphone']")!
+  const talkBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-voice-conversation']")!
+  await act(async () => { micBtn.click() })
+  await settle(60)
+  assert.ok(shell.doc.querySelector("[data-dictation-problem]"), "standing prompt banner appears before Talk starts")
+
+  // 2. Starting full-duplex Talk must clear any standing banner above the Prompt bar.
+  await act(async () => { talkBtn.click() })
+  await settle(60)
+  assert.equal(talkBtn.dataset.voiceState, "listening", "full-duplex Talk is active")
+  assert.equal(
+    shell.doc.querySelector("[data-dictation-problem]"),
+    null,
+    "no standing notice may stay above the Prompt bar while full-duplex Talk runs",
+  )
+
+  const currentVoiceId = () => `voice-${shell.kernel.voiceConversations.filter(c => c.op === "read_aloud" || c.op === "start").length}`
+
+  // 3. Normal endings the person caused (ending Talk, locking the device) must stay silent.
+  for (const normalReason of [
+    "You ended the conversation.",
+    "This device was locked.",
+  ]) {
+    if (talkBtn.dataset.voiceState === undefined) {
+      await act(async () => { talkBtn.click() })
+      await settle(60)
+      assert.equal(talkBtn.dataset.voiceState, "listening", `Talk restarted before checking ${normalReason}`)
+    }
+    const id = currentVoiceId()
+    await act(async () => {
+      shell.kernel.emitVoiceConversation(id, { kind: "ended", reason: normalReason })
+    })
+    await settle(40)
+    assert.equal(talkBtn.dataset.voiceState, undefined, `Talk returned to idle on ${normalReason}`)
+    assert.equal(
+      shell.doc.querySelector("[data-dictation-problem]"),
+      null,
+      `normal Talk closure (${normalReason}) must not raise a standing prompt banner`,
+    )
+  }
+
+  // 4. Mid-talk dropout ("No device was listening any more.") and service faults must show once
+  //    so the person knows nobody hears them, and each clears when live Talk starts again.
+  for (const faultReason of [
+    "No device was listening any more.",
+    "The voice service closed the conversation.",
+  ]) {
+    await act(async () => { talkBtn.click() })
+    await settle(60)
+    assert.equal(talkBtn.dataset.voiceState, "listening", `Talk restarted before checking ${faultReason}`)
+    const faultId = currentVoiceId()
+    await act(async () => {
+      shell.kernel.emitVoiceConversation(faultId, { kind: "ended", reason: faultReason })
+    })
+    await settle(40)
+    const faultBanner = shell.doc.querySelector("[data-dictation-problem]")
+    assert.ok(faultBanner, `unexpected Talk ending (${faultReason}) must show once so the person knows`)
+    assert.equal(
+      faultBanner.textContent?.includes(faultReason),
+      true,
+      `banner must carry the ending reason (${faultReason}), got: ${faultBanner.textContent}`,
+    )
+
+    await act(async () => { talkBtn.click() })
+    await settle(60)
+    assert.equal(talkBtn.dataset.voiceState, "listening")
+    assert.equal(
+      shell.doc.querySelector("[data-dictation-problem]"),
+      null,
+      `starting live Talk again must clear the previous banner (${faultReason})`,
+    )
+    const cleanId = currentVoiceId()
+    await act(async () => {
+      shell.kernel.emitVoiceConversation(cleanId, { kind: "ended", reason: "You ended the conversation." })
+    })
+    await settle(40)
+  }
+})

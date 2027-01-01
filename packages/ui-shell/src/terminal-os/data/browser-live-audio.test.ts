@@ -73,9 +73,7 @@ test("Row 1248: browser live audio keeps Chrome AEC+NS on with AGC off, no downl
         connect() {},
         disconnect() {},
       }
-      if (this.index >= 2) {
-        queueMicrotask(() => { uplinkHandler = node.onaudioprocess })
-      }
+      queueMicrotask(() => { uplinkHandler = node.onaudioprocess })
       return node
     }
   }
@@ -615,4 +613,122 @@ test("row 2530: Talk startUplink hot-swaps from opaque Linux default Chrome AUDI
 
   uplink.stop()
   assert.equal(concreteStopped, 1)
+})
+
+test("Row 2521: live Talk shares one output AudioContext across downlink and uplink and closes it only after both stop", async t => {
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+  const prevAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext
+  t.after(() => {
+    if (originalNavigator) Object.defineProperty(globalThis, "navigator", originalNavigator)
+    else delete (globalThis as Record<string, unknown>).navigator
+    ;(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioContext
+  })
+
+  let nextCtxId = 0
+  let closeCalls = 0
+  let micTrackStopped = 0
+  let proc: { onaudioprocess: ((e: { inputBuffer: { getChannelData: () => Float32Array } }) => void) | null } | null = null
+  const connectedCtxIds = new Set<number>()
+  const gainsToDestination: Array<{ readonly gain: { value: number }; readonly sources: number }> = []
+  class FakeOutputTrackingCtx {
+    readonly id = ++nextCtxId
+    state = "running"
+    sampleRate = 48_000
+    currentTime = 0
+    readonly destination = { ctxId: this.id }
+    resume() { return Promise.resolve() }
+    close() {
+      this.state = "closed"
+      closeCalls += 1
+      return Promise.resolve()
+    }
+    createGain() {
+      const destRef = this.destination
+      const id = this.id
+      const node = {
+        gain: { value: 1 },
+        sources: 0,
+        connect(target: unknown) {
+          if (target === destRef) {
+            connectedCtxIds.add(id)
+            gainsToDestination.push(node)
+          }
+        },
+        disconnect() {},
+      }
+      return node
+    }
+    createBuffer(_ch: number, len: number, sr: number) { return { duration: len / sr, copyToChannel() {} } }
+    createBufferSource() {
+      return {
+        buffer: null,
+        onended: null,
+        connect(target: unknown) {
+          const bus = target as { sources?: number } | null
+          if (bus && typeof bus.sources === "number") bus.sources += 1
+        },
+        disconnect() {},
+        stop() {},
+        start() {},
+      }
+    }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+    createScriptProcessor() {
+      proc = { onaudioprocess: null }
+      return Object.assign(proc, { connect() {}, disconnect() {} })
+    }
+  }
+
+  const micStream = {
+    getTracks: () => [{ label: "Mic", getSettings: () => ({ deviceId: "hw-1" }), stop() { micTrackStopped += 1 } }],
+    getAudioTracks: () => [{ label: "Mic", getSettings: () => ({ deviceId: "hw-1" }), stop() { micTrackStopped += 1 } }],
+  } as unknown as MediaStream
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        enumerateDevices: async () => [{ kind: "audioinput", deviceId: "hw-1", groupId: "g1", label: "Mic" }],
+        getUserMedia: async () => micStream,
+      },
+    },
+  })
+  ;(globalThis as { AudioContext?: unknown }).AudioContext = FakeOutputTrackingCtx
+
+  let receivedChunks = 0
+  const driver = createBrowserLiveAudioDriver()
+  const downlink = driver.startDownlink(24_000)
+  const uplink = await driver.startUplink(() => { receivedChunks += 1 })
+  try {
+    assert.ok(
+      connectedCtxIds.size <= 1,
+      `live Talk opened ${connectedCtxIds.size} simultaneous output AudioContexts connected to destination`,
+    )
+    assert.equal(nextCtxId, 1, "downlink and uplink must share one AudioContext")
+    // Reply plays straight into the shared destination bus at unity gain (AEC playback reference),
+    // while uplink's sink gain stays muted at 0 so mic audio never contaminates the AEC reference.
+    downlink.playFrame(new Float32Array([0.2, -0.2, 0.2, -0.2]), 24_000)
+    assert.equal(
+      gainsToDestination.filter(g => g.gain.value === 1 && g.sources === 1).length,
+      1,
+      "downlink reply must drive the shared destination at unity gain for AEC reference",
+    )
+    assert.equal(
+      gainsToDestination.filter(g => g.gain.value === 0).length,
+      1,
+      "uplink sink gain must remain muted at 0 on the shared destination",
+    )
+    // Stopping downlink (e.g. toggling speaker off mid-Talk) must keep the shared context and mic alive.
+    downlink.stop()
+    assert.equal(closeCalls, 0, "stopping downlink while uplink is active must not close shared AudioContext")
+    assert.equal(micTrackStopped, 0, "stopping downlink must not stop the microphone track")
+    const liveMicFrame = new Float32Array(320).fill(0.2)
+    proc!.onaudioprocess!({ inputBuffer: { getChannelData: () => liveMicFrame } })
+    assert.equal(receivedChunks, 1, "microphone uplink must keep delivering chunks after downlink stops")
+  } finally {
+    uplink.stop()
+    downlink.stop()
+  }
+  assert.equal(micTrackStopped, 1, "microphone track stops once uplink stops")
+  assert.equal(closeCalls, 1, "shared AudioContext closes once both downlink and uplink stop")
 })
