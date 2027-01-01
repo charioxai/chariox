@@ -765,8 +765,48 @@ impl<'a> KernelSessionService<'a> {
     }
 
     pub fn end_session(&mut self, session_id: &str) -> Result<RuntimeSession, DaemonError> {
-        let session =
-            SessionStateReader::new(self.app.session_state_store()).get_session(session_id)?;
+        let sessions = self.app.session_state_store();
+        let (_closing, session) =
+            sessions.save_ended_room(&self.app.durable_state_store(), session_id, |session| {
+                let mut ended = session.clone();
+                let details = if session.status() == SessionStatus::Ended {
+                    serde_json::json!({"already_ended": true})
+                } else {
+                    let agents = self.app.agents.get_session_agents(session_id);
+                    let labels = agents
+                        .iter()
+                        .map(|a| format!("{} ({})", a.agent_ref(), a.id()))
+                        .collect::<Vec<_>>();
+                    let runs = self
+                        .app
+                        .providers
+                        .list_runs()
+                        .into_iter()
+                        .filter(|run| {
+                            run.session_id() == session_id
+                                && run.state() != crate::provider::ProviderRunState::Ended
+                        })
+                        .map(|run| run.id().to_owned())
+                        .collect::<Vec<_>>();
+                    ended.set_agents(agents);
+                    ended.set_active_provider_run(None);
+                    let attachments = self.app.attachments.list_session_attachment_ids(session_id);
+                    serde_json::json!({
+                        "removed_attachment_ids": attachments,
+                        "terminated_provider_run_ids": runs,
+                        "removed_agents": labels,
+                    })
+                };
+                if !ended.transition_to(SessionStatus::Ended) {
+                    return Err(DaemonError::InvalidSessionTransition {
+                        session_id: session_id.into(),
+                        from: session.status(),
+                        to: SessionStatus::Ended,
+                    });
+                }
+                ended.touch();
+                Ok((ended, details, session))
+            })?;
 
         if session.status() == SessionStatus::Ended {
             self.app.prompt_owner_remove_session(session_id);
@@ -778,14 +818,6 @@ impl<'a> KernelSessionService<'a> {
                 .detach_session(session_id);
             let ended =
                 SessionStateOwner::new(self.app.session_state_store()).end_session(session_id)?;
-            self.app.durable_state_store().append_event(
-                "session.ended",
-                Some(ended.id().to_string()),
-                serde_json::json!({
-                    "session": &ended,
-                    "already_ended": true,
-                }),
-            )?;
             return Ok(ended);
         }
 
@@ -855,19 +887,6 @@ impl<'a> KernelSessionService<'a> {
                 "removed_agents": removed_agent_ids,
             }),
         );
-        self.app.durable_state_store().append_event(
-            "session.ended",
-            Some(ended.id().to_string()),
-            serde_json::json!({
-                "session": &ended,
-                "removed_attachment_ids": removed_attachments
-                    .iter()
-                    .map(|attachment| attachment.id().to_string())
-                    .collect::<Vec<_>>(),
-                "terminated_provider_run_ids": terminated_run_ids,
-                "removed_agents": removed_agent_ids,
-            }),
-        )?;
         Ok(ended)
     }
 

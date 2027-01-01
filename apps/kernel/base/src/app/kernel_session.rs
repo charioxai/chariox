@@ -143,16 +143,20 @@ impl<'a> KernelSessionService<'a> {
         let mut sessions = session_store.write();
         let agent = self.app.agents.create_agent(agent_request, &mut sessions)?;
         drop(sessions);
-        let session =
-            SessionStateReader::new(self.app.session_state_store()).get_session(session.id())?;
-        self.app.durable_state_store().append_event(
-            "session.created",
-            Some(session.id().to_string()),
-            serde_json::json!({
-                "session": &session,
-                "default_agent": &agent,
-            }),
-        )?;
+        let session = match session_store.save_created_room(
+            &self.app.durable_state_store(),
+            session.id(),
+            self.app.agents(),
+            Some(agent.id()),
+            None,
+        ) {
+            Ok(stored) => stored,
+            Err(error) => {
+                self.app.agents.remove_session_agents(session.id());
+                session_store.delete_session(session.id())?;
+                return Err(error);
+            }
+        };
 
         crate::logging::info_with_fields(
             "daemon.session",

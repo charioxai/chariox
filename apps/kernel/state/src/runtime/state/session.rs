@@ -319,11 +319,10 @@ impl KernelRuntimeOwnedState {
         if let (Some(setup), Some(agent)) = (&setup, &agent) {
             self.room_setup.begin(session.id(), agent.id(), setup)?;
         }
-        session = self.update_session_projection(session);
-        self.runtime_projection_changes.record_change();
+        self.project_session_runtime_view(&mut session);
         crate::logging::info_with_fields(
             "daemon.kernel_session",
-            "create session completed",
+            "create session prepared",
             serde_json::json!({
                 "session_id": session.id(),
                 "agent_count": session.agents().len(),

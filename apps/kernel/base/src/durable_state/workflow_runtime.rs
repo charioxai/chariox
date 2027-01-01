@@ -263,7 +263,7 @@ impl DurableKernelStateStore {
         Ok(())
     }
 
-    pub fn persist_session_deleted(
+    pub(crate) fn persist_session_deleted(
         &self,
         session: &RuntimeSession,
         reason: &str,
@@ -287,7 +287,7 @@ impl DurableKernelStateStore {
 
     /// The Room goes without a person having deleted it, so everything written in it stays, here and
     /// in its own record. Only its inbox notices go, with their snoozes: nobody can open them any more.
-    pub fn persist_session_deleted_keeping_words(
+    pub(crate) fn persist_session_deleted_keeping_words(
         &self,
         session: &RuntimeSession,
         reason: &str,

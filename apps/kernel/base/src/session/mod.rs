@@ -13,7 +13,7 @@ pub use internal_prompts::{
 mod metaagent_task;
 mod owner;
 mod room_write;
-pub use room_write::RoomUpdate;
+pub use room_write::{ClosingRoom, RoomUpdate};
 mod prompt_queue;
 pub use prompt_queue::{is_not_a_persons_client, PromptWriter, KERNEL_PROMPT_CLIENT_PREFIX};
 mod prompt_runtime;

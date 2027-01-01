@@ -15,19 +15,63 @@ use crate::error::DaemonError;
 use crate::provider::ExternalProviderImportMetadata;
 
 #[derive(Debug, Default)]
-pub(super) struct RoomWriters(Mutex<BTreeMap<String, Weak<Mutex<()>>>>);
+pub(super) struct RoomWriters(Mutex<BTreeMap<String, Weak<Mutex<bool>>>>);
 
 impl RoomWriters {
-    fn writer(&self, id: &str) -> Arc<Mutex<()>> {
+    fn writer(&self, id: &str) -> Arc<Mutex<bool>> {
         let mut writers = self.0.lock().expect("Room writer index poisoned");
         if let Some(writer) = writers.get(id).and_then(Weak::upgrade) {
             return writer;
         }
         writers.retain(|_, entry| entry.strong_count() != 0);
-        let writer = Arc::new(Mutex::new(()));
+        let writer = Arc::new(Mutex::new(false));
         writers.insert(id.to_owned(), Arc::downgrade(&writer));
         writer
     }
+}
+
+/// End and Delete do asynchronous cleanup after their durable commit.
+/// Fence new writes without keeping a thread lock across an await.
+#[must_use]
+pub struct ClosingRoom {
+    rooms: SessionStateStore,
+    id: String,
+    writer: Arc<Mutex<bool>>,
+    deleted: bool,
+}
+
+impl Drop for ClosingRoom {
+    fn drop(&mut self) {
+        let mut closing = self.writer.lock().expect("Room writer poisoned");
+        // Even cancellation during cleanup cannot make the active copy
+        // authoritative again. A closed Room reads from its archived record.
+        if self
+            .rooms
+            .with_live_session(&self.id, |room| {
+                self.deleted || room.status() != super::SessionStatus::Ended
+            })
+            .unwrap_or(false)
+        {
+            self.rooms.remove_restored_session(&self.id);
+        }
+        *closing = false;
+    }
+}
+
+fn lock_open<'a>(
+    id: &str,
+    writer: &'a Mutex<bool>,
+) -> Result<std::sync::MutexGuard<'a, bool>, DaemonError> {
+    let guard = crate::runtime::checked_lock::lock_watched("room_write", writer)
+        .expect("Room writer poisoned");
+    if *guard {
+        return Err(DaemonError::SessionOperationNotAllowed {
+            session_id: id.to_owned(),
+            status: super::SessionStatus::Ended,
+            operation: "change a closing Room",
+        });
+    }
+    Ok(guard)
 }
 
 pub enum RoomUpdate<'a> {
@@ -61,9 +105,49 @@ impl SessionStateStore {
         write: impl FnOnce() -> Result<T, DaemonError>,
     ) -> Result<T, DaemonError> {
         let writer = self.room_writers.writer(id);
-        let _guard = crate::runtime::checked_lock::lock_watched("room_write", &writer)
-            .expect("Room writer poisoned");
+        let _guard = lock_open(id, &writer)?;
         write()
+    }
+
+    /// The owner change is a single transaction spanning several Rooms.
+    /// Always acquire its locks in Room ID order before taking the index.
+    pub(crate) fn with_room_writers<T>(
+        &self,
+        ids: &std::collections::BTreeSet<String>,
+        write: impl FnOnce() -> Result<T, DaemonError>,
+    ) -> Result<T, DaemonError> {
+        let writers = ids
+            .iter()
+            .map(|id| self.room_writers.writer(id))
+            .collect::<Vec<_>>();
+        let _guards = ids
+            .iter()
+            .zip(&writers)
+            .map(|(id, writer)| lock_open(id, writer))
+            .collect::<Result<Vec<_>, _>>()?;
+        write()
+    }
+
+    fn close_room<T>(
+        &self,
+        id: &str,
+        deleted: bool,
+        save: impl FnOnce() -> Result<T, DaemonError>,
+    ) -> Result<(ClosingRoom, T), DaemonError> {
+        let writer = self.room_writers.writer(id);
+        let mut closing = lock_open(id, &writer)?;
+        let result = save()?;
+        *closing = true;
+        drop(closing);
+        Ok((
+            ClosingRoom {
+                rooms: self.clone(),
+                id: id.to_owned(),
+                writer,
+                deleted,
+            },
+            result,
+        ))
     }
 
     pub fn change_room<T>(
@@ -98,6 +182,15 @@ impl SessionStateStore {
                 return Ok(None);
             };
             let saved = (|| {
+                if before.status() == super::SessionStatus::Ended
+                    && !matches!(update, RoomUpdate::Restore(..))
+                {
+                    return Err(DaemonError::SessionOperationNotAllowed {
+                        session_id: id.into(),
+                        status: before.status(),
+                        operation: "change an ended Room",
+                    });
+                }
                 let mut session = next.durable_runtime_snapshot();
                 project(&mut session)?;
                 let payload = RoomPayload {
@@ -159,6 +252,124 @@ impl SessionStateStore {
                 _ => {}
             }
             Ok(Some(result))
+        })
+    }
+}
+
+impl SessionStateStore {
+    pub fn save_created_room(
+        &self,
+        store: &DurableKernelStateStore,
+        id: &str,
+        agents: &AgentServiceStore,
+        default_agent: Option<&str>,
+        project: Option<&super::RuntimeProject>,
+    ) -> Result<RuntimeSession, DaemonError> {
+        self.with_room_writer(id, || {
+            let mut session = self.get_session(id)?;
+            if session.status() == super::SessionStatus::Ended {
+                return Err(DaemonError::SessionOperationNotAllowed {
+                    session_id: id.into(),
+                    status: session.status(),
+                    operation: "publish a new Room",
+                });
+            }
+            session.set_agents(agents.get_session_agents(id));
+            let mut payload = serde_json::json!({"session":&session});
+            if let Some(agent) = default_agent {
+                payload["default_agent"] = serde_json::json!(agents.get_agent(agent)?);
+            }
+            if let Some(project) = project {
+                payload["project"] = serde_json::json!(project);
+            }
+            store.append_event("session.created", Some(id.to_owned()), payload)?;
+            Ok(session)
+        })
+    }
+
+    pub fn save_ended_room<T>(
+        &self,
+        store: &DurableKernelStateStore,
+        id: &str,
+        prepare: impl FnOnce(
+            RuntimeSession,
+        ) -> Result<(RuntimeSession, serde_json::Value, T), DaemonError>,
+    ) -> Result<(ClosingRoom, T), DaemonError> {
+        self.close_room(id, false, || {
+            let (ended, mut payload, result) = prepare(self.get_session(id)?)?;
+            if ended.id() != id || ended.status() != super::SessionStatus::Ended {
+                return Err(DaemonError::InternalInvariant {
+                    operation: "end Room",
+                    message: "expected the ended Room".into(),
+                });
+            }
+            payload["session"] = serde_json::json!(ended.durable_runtime_snapshot());
+            store.append_event("session.ended", Some(id.into()), payload)?;
+            Ok(result)
+        })
+    }
+
+    pub fn save_deleted_room<T>(
+        &self,
+        store: &DurableKernelStateStore,
+        id: &str,
+        keep_words: bool,
+        prepare: impl FnOnce(RuntimeSession) -> Result<(RuntimeSession, T), DaemonError>,
+    ) -> Result<(ClosingRoom, T), DaemonError> {
+        self.close_room(id, true, || {
+            let (ended, result) = prepare(self.get_session(id)?)?;
+            if ended.id() != id || ended.status() != super::SessionStatus::Ended {
+                return Err(DaemonError::InternalInvariant {
+                    operation: "delete Room",
+                    message: "expected the ended Room".into(),
+                });
+            }
+            if keep_words {
+                store.persist_session_deleted_keeping_words(&ended, "runtime_delete_session")?;
+            } else {
+                store.persist_session_deleted(&ended, "runtime_delete_session")?;
+            }
+            Ok(result)
+        })
+    }
+
+    pub fn save_materialized_room(
+        &self,
+        store: &DurableKernelStateStore,
+        id: &str,
+        project: impl FnOnce() -> Result<RuntimeSession, DaemonError>,
+    ) -> Result<RuntimeSession, DaemonError> {
+        self.with_room_writer(id, || {
+            let session = project()?;
+            if session.status() == super::SessionStatus::Ended || session.id() != id {
+                return Err(DaemonError::SessionOperationNotAllowed {
+                    session_id: id.into(),
+                    status: session.status(),
+                    operation: "materialize publication",
+                });
+            }
+            store.append_event(
+                "workflow.publication.materialized",
+                Some(id.to_owned()),
+                serde_json::json!({"session":&session}),
+            )?;
+            Ok(session)
+        })
+    }
+
+    pub(crate) fn save_migrated_room(
+        &self,
+        store: &DurableKernelStateStore,
+        id: &str,
+    ) -> Result<RuntimeSession, DaemonError> {
+        self.with_room_writer(id, || {
+            let session = self.get_session(id)?;
+            let payload = serde_json::json!({
+                "session": &session,
+                "reason": "canonical_workspace_project_migration",
+            });
+            store.append_event("session.updated", Some(id.into()), payload)?;
+            Ok(session)
         })
     }
 }

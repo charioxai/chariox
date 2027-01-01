@@ -13,6 +13,7 @@ node --test scripts/checks/*.test.mjs   # each check plants a violation in a thr
 
 | Check | Rule | Root fix |
 |---|---|---|
+| `room-writes` | Read and save the current Room under its own lock | Pass the Room ID and the change to `SessionStateStore::change_room` |
 | `no-provider-sdk` | Runtime rule 2: providers run only through their official tools | drive the provider through its CLI, local server or documented hook and delete the SDK dependency |
 | `relay-isolation` | Runtime rule 3: the relay only carries encrypted traffic and never inspects a payload | keep payload parsing, decryption and session logic in the kernel or shared protocol |
 | `no-kernel-credential-fetch` | Runtime rule 8: no kernel depends on another kernel after installation | transfer the credential once as an owner-started copy and let the receiving kernel use its own; then delete the peer message, or name an install-time transfer in `TRANSFERS` |

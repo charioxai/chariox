@@ -492,14 +492,9 @@ impl DaemonApp {
             )?;
         }
         for (previous, session) in migrated_sessions {
-            self.durable_state.append_event(
-                "session.updated",
-                Some(session.id().to_string()),
-                serde_json::json!({
-                    "session": &session,
-                    "reason": "canonical_workspace_project_migration",
-                }),
-            )?;
+            let session = self
+                .sessions
+                .save_migrated_room(&self.durable_state, session.id())?;
             self.update_session_projection(session.clone());
             crate::logging::info_with_fields(
                 "durable_state.restore",
