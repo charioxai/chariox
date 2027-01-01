@@ -936,17 +936,6 @@ impl KernelRuntimeState {
         self.destroy_agent(agent_id, caller_user_id).await
     }
 
-    /// Marks the agent's subtree as deleting, then destroys the agent and its
-    /// sub-agents depth-first (A4).
-    pub async fn destroy_agent(
-        &self,
-        agent_id: &str,
-        caller_user_id: &str,
-    ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        self.mark_subtree_deleting(agent_id, caller_user_id)?;
-        self.destroy_subtree(agent_id, caller_user_id).await
-    }
-
     /// `cascade` destroys a sub-agent whose parent the command already removed:
     /// the command's own target is gone, so only its epoch, peer and grant are
     /// rechecked, not its reach.
@@ -955,6 +944,17 @@ impl KernelRuntimeState {
         agent_id: &str,
         caller_user_id: &str,
         cascade: bool,
+    ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        self.destroy_after_worker_ack(agent_id, caller_user_id, cascade, None)
+            .await
+    }
+
+    pub(super) async fn destroy_after_worker_ack(
+        &self,
+        agent_id: &str,
+        caller_user_id: &str,
+        cascade: bool,
+        ended_lease: Option<&str>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         self.authorize_destroy(cascade)?;
         let agent = self.owned.agent_store.get_agent(agent_id)?;
@@ -974,7 +974,7 @@ impl KernelRuntimeState {
         self.authorize_destroy(cascade)?;
         // Local deletion retains its app-lock-independent owned-state path.
         let destroyed = if agent.remote_execution().is_some() {
-            self.destroy_agent_on_worker(&agent, caller_user_id, cascade)
+            self.destroy_agent_on_worker(&agent, caller_user_id, cascade, ended_lease)
                 .await?
         } else {
             self.owned.destroy_agent(agent_id, caller_user_id)?
@@ -1033,23 +1033,22 @@ impl KernelRuntimeState {
     /// The worker ends the agent first. Relay projection ingestion also owns the app lock, so
     /// the home deletes under it: an already-admitted snapshot cannot revive the ended run. A
     /// prompt that met the ended lease meanwhile may have renewed it; then the new one ends too.
-    pub async fn destroy_agent_on_worker(
+    async fn destroy_agent_on_worker(
         &self,
         agent: &crate::agent::AgentInstance,
         caller_user_id: &str,
         cascade: bool,
+        ended_lease: Option<&str>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         let agent_id = agent.id();
         let mut binding = agent.remote_execution().cloned();
         loop {
-            if let Some(leased) = &binding {
-                self.authorize_destroy(cascade)?;
-                self.end_worker_execution(leased, &|| self.authorize_destroy(cascade))
-                    .await
-                    .map_err(|error| DaemonError::AgentWorkerCleanup {
-                        agent_id: agent_id.to_owned(),
-                        source: Box::new(error),
-                    })?;
+            if let Some(leased) = binding
+                .as_ref()
+                .filter(|b| Some(b.execution_lease_id.as_str()) != ended_lease)
+            {
+                self.end_deleting_agent_lease(agent_id, leased, cascade)
+                    .await?;
             }
             let step = self
                 .with_app_side_effect(|app| {
@@ -1072,6 +1071,21 @@ impl KernelRuntimeState {
                 Err(renewed) => binding = renewed,
             }
         }
+    }
+
+    pub(super) async fn end_deleting_agent_lease(
+        &self,
+        agent_id: &str,
+        binding: &crate::agent::RemoteAgentBinding,
+        cascade: bool,
+    ) -> Result<(), DaemonError> {
+        self.authorize_destroy(cascade)?;
+        self.end_worker_execution(binding, &|| self.authorize_destroy(cascade))
+            .await
+            .map_err(|error| DaemonError::AgentWorkerCleanup {
+                agent_id: agent_id.to_owned(),
+                source: Box::new(error),
+            })
     }
 
     /// Ends the leased agent and its lease; the app lock is free while the worker answers.

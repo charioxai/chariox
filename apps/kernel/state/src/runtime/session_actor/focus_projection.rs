@@ -21,6 +21,26 @@ impl FocusedAgentProjection {
         }
     }
 
+    pub(super) async fn refresh(
+        &self,
+        id: &str,
+        rooms: &crate::runtime::projection::SessionStateProjectionStore,
+    ) {
+        let mut focus = self.focused_agents.lock().await;
+        match rooms
+            .get_shared(id)
+            .as_deref()
+            .and_then(|room| room.focused_agent_id())
+        {
+            Some(agent) => {
+                focus.insert(id.to_owned(), agent.to_owned());
+            }
+            None => {
+                focus.remove(id);
+            }
+        }
+    }
+
     pub async fn remove(&self, session_id: &str) {
         self.focused_agents.lock().await.remove(session_id);
     }

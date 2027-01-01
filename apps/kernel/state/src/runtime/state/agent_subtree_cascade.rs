@@ -94,21 +94,29 @@ impl KernelRuntimeState {
         agent_id: &str,
         caller_user_id: &str,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        let destroyed = self
-            .destroy_one_agent(agent_id, caller_user_id, false)
-            .await?;
-        self.destroy_sub_agents_of(destroyed.id()).await;
-        Ok(destroyed)
+        self.destroy_confirmed_subtree(agent_id, caller_user_id, &Default::default())
+            .await
     }
 
-    /// Destroys what is left below an agent that is already gone. A failure
-    /// leaves that child with a dangling edge for the next scheduler pass.
-    pub async fn destroy_sub_agents_of(&self, parent_id: &str) {
-        let mut stack = self.sub_agents_of(parent_id);
+    pub(super) async fn destroy_confirmed_subtree(
+        &self,
+        agent_id: &str,
+        caller_user_id: &str,
+        ended: &std::collections::BTreeMap<String, String>,
+    ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        let confirmed = |id: &str| ended.get(id).map(String::as_str);
+        let destroyed = self
+            .destroy_after_worker_ack(agent_id, caller_user_id, false, confirmed(agent_id))
+            .await?;
+        // A failure leaves that child with a durable mark for the next pass.
+        let mut stack = self.sub_agents_of(agent_id);
         stack.reverse();
         while let Some(child) = stack.pop() {
             let owner = child.owner_user_id().to_owned();
-            match self.destroy_one_agent(child.id(), &owner, true).await {
+            match self
+                .destroy_after_worker_ack(child.id(), &owner, true, confirmed(child.id()))
+                .await
+            {
                 Ok(_) => {
                     let mut grandchildren = self.sub_agents_of(child.id());
                     grandchildren.reverse();
@@ -118,6 +126,7 @@ impl KernelRuntimeState {
                     "A4: sub-agent cleanup retained for the next pass"),
             }
         }
+        Ok(destroyed)
     }
 
     /// The single owner rule for whether an agent's creator is permanently deleted (never merely

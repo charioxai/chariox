@@ -90,6 +90,89 @@ impl KernelRuntimeState {
         self.owned.spawn_agent(request)
     }
 
+    pub async fn destroy_agent(
+        &self,
+        agent_id: &str,
+        caller_user_id: &str,
+    ) -> Result<AgentInstance, DaemonError> {
+        self.authorize_current_external_command()?;
+        let (root, selected) = {
+            // Use the same lock order as finished cleanup. No move, new child or
+            // prompt may slip between reading the tree and fencing its members.
+            let _interactions = self
+                .owned
+                .pending_interactions
+                .mutation
+                .lock()
+                .map_err(|_| DaemonError::LocalTransport {
+                    operation: "destroy agent",
+                    message: "Interaction store is unavailable".into(),
+                })?;
+            let _sessions = self.owned.session_store.read();
+            let root = self
+                .owned
+                .ensure_agent_owner(agent_id, caller_user_id, "destroy agent")?;
+            let children = self.descendants_depth_first(agent_id);
+            let mut ids = Vec::with_capacity(children.len() + 1);
+            for agent in std::iter::once(&root).chain(&children) {
+                if agent.agent_move().is_some()
+                    || self
+                        .owned
+                        .agent_moves
+                        .dispatch_fenced(agent.session_id(), agent.id())
+                {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "destroy agent",
+                        message: "An agent is moving. Try again when the move finishes.".into(),
+                    });
+                }
+                ids.push(agent.id().to_owned());
+            }
+            self.owned
+                .prompt_state_owner
+                .plan_and_fence_deletion(|view| {
+                    if ids.iter().any(|id| view.is_fenced(id)) {
+                        return Err(DaemonError::LocalTransport {
+                            operation: "destroy agent",
+                            message: "An agent is already being deleted".into(),
+                        });
+                    }
+                    Ok(((root, ids.clone()), ids))
+                })?
+        };
+        let mut guard =
+            DeletionFenceGuard::new(self.owned.prompt_state_owner.clone(), selected.clone());
+        self.delete_fenced_subtree(&root, &selected, caller_user_id, &mut guard)
+            .await
+    }
+
+    async fn delete_fenced_subtree(
+        &self,
+        root: &AgentInstance,
+        ids: &[String],
+        caller: &str,
+        guard: &mut DeletionFenceGuard,
+    ) -> Result<AgentInstance, DaemonError> {
+        if ids.len() == 1 {
+            return self.destroy_one_agent(root.id(), caller, false).await;
+        }
+        // Keep the entire tree at home until every worker has answered. A refusal
+        // drops the fences without leaving a deletion for the scheduler to finish.
+        let mut ended = BTreeMap::new();
+        for id in ids {
+            let agent = self.owned.agent_store.get_agent(id)?;
+            if let Some(binding) = agent.remote_execution() {
+                self.end_deleting_agent_lease(id, binding, false).await?;
+                ended.insert(id.clone(), binding.execution_lease_id.clone());
+            }
+        }
+        self.mark_selected_subtree_deleting(root, ids, caller)?;
+        // After the durable mark, interrupted work belongs to the recovery pass.
+        guard.disarm(ids);
+        self.destroy_confirmed_subtree(root.id(), caller, &ended)
+            .await
+    }
+
     pub async fn delete_finished_agents_in_session(
         &self,
         session_id: &str,
@@ -119,9 +202,8 @@ impl KernelRuntimeState {
         }
 
         for (root, subtree_ids) in &planned.selected_roots {
-            self.mark_selected_subtree_deleting(root, subtree_ids, caller_user_id)?;
-            fence_guard.disarm(subtree_ids);
-            self.destroy_subtree(root.id(), caller_user_id).await?;
+            self.delete_fenced_subtree(root, subtree_ids, caller_user_id, &mut fence_guard)
+                .await?;
         }
 
         Ok((planned.deleted, planned.kept))

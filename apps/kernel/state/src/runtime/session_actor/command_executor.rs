@@ -183,11 +183,45 @@ impl SessionRuntimeCommandExecutor {
         self.publish_result(result, projection_action).await
     }
 
+    async fn refresh_after_deletion(&self, id: &str) -> Result<(), DaemonError> {
+        self.store.refresh_after_deletion(
+            id,
+            &self.session_projection,
+            &self.agent_runtime_projection,
+        )?;
+        self.focus_projection
+            .refresh(id, &self.session_projection)
+            .await;
+        Ok(())
+    }
+
     pub(super) async fn publish_result(
         &self,
         result: Result<LocalDaemonResponse, DaemonError>,
         projection_action: Option<SessionProjectionAction>,
     ) -> Result<LocalDaemonResponse, DaemonError> {
+        // A worker can reply after the Room changed. Never republish the
+        // earlier command snapshot or clear focus for a read-only preview.
+        match &result {
+            Ok(LocalDaemonResponse::AgentDestroyed { agent }) => {
+                self.refresh_after_deletion(agent.session_id()).await?;
+                return result;
+            }
+            Ok(LocalDaemonResponse::FinishedAgentsDeleted {
+                dry_run, deleted, ..
+            }) => {
+                let mut rooms = std::collections::BTreeSet::new();
+                if !*dry_run && !deleted.is_empty() {
+                    rooms.insert(self.session_id.as_str());
+                    rooms.extend(deleted.iter().map(|entry| entry.session_id.as_str()));
+                }
+                for room in rooms {
+                    self.refresh_after_deletion(room).await?;
+                }
+                return result;
+            }
+            _ => {}
+        }
         let projected_session = match projection_action {
             Some(SessionProjectionAction::Update(session)) => {
                 publish_session_runtime_projection(
