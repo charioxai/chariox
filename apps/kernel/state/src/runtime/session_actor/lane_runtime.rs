@@ -370,9 +370,9 @@ async fn run_session_command_lane(
                 let mut lanes = lanes.lock().await;
                 if rx.sender_strong_count() == 1
                     && rx.is_empty()
-                    && lanes
-                        .get(&lane_id)
-                        .is_some_and(|sender| queue.same_channel_as_sender(sender))
+                    && lanes.get(&lane_id).is_some_and(|sender| {
+                        queue.upgrade().is_some_and(|old| old.same_channel(sender))
+                    })
                 {
                     lanes.remove(&lane_id);
                     return;
