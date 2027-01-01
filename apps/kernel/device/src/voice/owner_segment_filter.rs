@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
@@ -72,6 +72,54 @@ pub struct FilteredSpeech {
     pub segments_checked: usize,
     pub segments_dropped: usize,
     pub foreground_trimmed: bool,
+}
+
+/// Whole-recording owner-filter output together with the exact dropped frame spans and per-frame
+/// keep mask when at least one stranger segment was dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilteredRecording {
+    pub speech: FilteredSpeech,
+    pub dropped_frame_spans: Vec<(usize, usize)>,
+    pub keep_mask: Vec<bool>,
+}
+
+impl FilteredRecording {
+    /// Returns `true` when any positively identified stranger segment overlaps `[start_byte, end_byte)`.
+    pub fn range_has_dropped_segment(&self, start_byte: usize, end_byte: usize) -> bool {
+        if self.speech.segments_dropped == 0 || start_byte >= end_byte {
+            return false;
+        }
+        let start_frame = start_byte / VAD_FRAME_BYTES;
+        let end_frame = end_byte.div_ceil(VAD_FRAME_BYTES);
+        self.dropped_frame_spans
+            .iter()
+            .any(|&(s, e)| s < end_frame && e > start_frame)
+    }
+
+    /// Slices the kept 20 ms frames from `heard[start_byte..end_byte]` using the recording-wide
+    /// keep mask. Returns an empty `Vec` when no kept frames remain in the range.
+    pub fn slice_kept_pcm(&self, heard: &[u8], start_byte: usize, end_byte: usize) -> Vec<u8> {
+        let start_frame = start_byte / VAD_FRAME_BYTES;
+        let end_frame = (end_byte / VAD_FRAME_BYTES).min(self.keep_mask.len());
+        if start_frame >= end_frame {
+            return Vec::new();
+        }
+        let kept_frames = self.keep_mask[start_frame..end_frame]
+            .iter()
+            .filter(|&&k| k)
+            .count();
+        if kept_frames == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(kept_frames * VAD_FRAME_BYTES);
+        for frame in start_frame..end_frame {
+            if self.keep_mask[frame] {
+                let byte_start = frame * VAD_FRAME_BYTES;
+                out.extend_from_slice(&heard[byte_start..byte_start + VAD_FRAME_BYTES]);
+            }
+        }
+        out
+    }
 }
 
 fn frame_dbfs_list(pcm: &[u8]) -> Vec<f32> {
@@ -269,7 +317,7 @@ async fn score_check_pcm(owner_check: &dyn CallerVoiceCheck, check_pcm: Vec<u8>)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn assemble_filtered_speech(
+fn assemble_filtered_recording(
     pcm: Vec<u8>,
     n_frames: usize,
     segments: &[(usize, usize)],
@@ -278,16 +326,20 @@ fn assemble_filtered_speech(
     segments_dropped: usize,
     any_fits: bool,
     mode: OwnerFilterMode,
-) -> FilteredSpeech {
+) -> FilteredRecording {
     // Open-phone rule: a guest holding the open phone who taps the mic button is deliberate.
     // Drop other voices ONLY when the owner (`Fits`) is somewhere in the same recording;
     // otherwise keep the whole recording as on `main`.
     if mode == OwnerFilterMode::KeepUnlessOwnerFits && !any_fits {
-        return FilteredSpeech {
-            pcm,
-            segments_checked,
-            segments_dropped: 0,
-            foreground_trimmed: false,
+        return FilteredRecording {
+            speech: FilteredSpeech {
+                pcm,
+                segments_checked,
+                segments_dropped: 0,
+                foreground_trimmed: false,
+            },
+            dropped_frame_spans: Vec::new(),
+            keep_mask: Vec::new(),
         };
     }
 
@@ -295,6 +347,7 @@ fn assemble_filtered_speech(
     //    of an unscored `Short` segment from another segment so short owner replies ("Yes")
     //    after rejected speech are always preserved.
     let mut keep_mask = vec![false; n_frames];
+    let mut dropped_frame_spans = Vec::new();
     for (&(s, e), &verdict) in segments.iter().zip(verdicts.iter()) {
         let keep = matches!(verdict, SegmentVerdict::Keep | SegmentVerdict::Short);
         if keep {
@@ -303,16 +356,26 @@ fn assemble_filtered_speech(
             for slot in &mut keep_mask[pad_start..pad_end] {
                 *slot = true;
             }
+        } else {
+            dropped_frame_spans.push((s, e));
         }
     }
 
     let kept_frames = keep_mask.iter().filter(|&&k| k).count();
     if kept_frames == 0 {
-        return FilteredSpeech {
-            pcm: Vec::new(),
-            segments_checked,
-            segments_dropped,
-            foreground_trimmed: false,
+        return FilteredRecording {
+            speech: FilteredSpeech {
+                pcm: Vec::new(),
+                segments_checked,
+                segments_dropped,
+                foreground_trimmed: false,
+            },
+            dropped_frame_spans,
+            keep_mask: if segments_dropped > 0 {
+                keep_mask
+            } else {
+                Vec::new()
+            },
         };
     }
 
@@ -325,17 +388,56 @@ fn assemble_filtered_speech(
     }
 
     let (trimmed, foreground_trimmed) = trim_dictation_foreground_pcm(&filtered);
-    FilteredSpeech {
-        pcm: trimmed,
+    FilteredRecording {
+        speech: FilteredSpeech {
+            pcm: trimmed,
+            segments_checked,
+            segments_dropped,
+            foreground_trimmed,
+        },
+        dropped_frame_spans,
+        keep_mask: if segments_dropped > 0 {
+            keep_mask
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_filtered_speech(
+    pcm: Vec<u8>,
+    n_frames: usize,
+    segments: &[(usize, usize)],
+    verdicts: &[SegmentVerdict],
+    segments_checked: usize,
+    segments_dropped: usize,
+    any_fits: bool,
+    mode: OwnerFilterMode,
+) -> FilteredSpeech {
+    assemble_filtered_recording(
+        pcm,
+        n_frames,
+        segments,
+        verdicts,
         segments_checked,
         segments_dropped,
-        foreground_trimmed,
-    }
+        any_fits,
+        mode,
+    )
+    .speech
+}
+
+struct WorkerShared {
+    completed: Mutex<HashMap<SegmentKey, ScoredSegment>>,
+    needed: Mutex<Option<HashSet<SegmentKey>>>,
+    in_flight: Mutex<Option<SegmentKey>>,
 }
 
 struct WorkerHandle {
     cancelled: Arc<AtomicBool>,
-    handle: Option<JoinHandle<HashMap<SegmentKey, ScoredSegment>>>,
+    shared: Arc<WorkerShared>,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl WorkerHandle {
@@ -346,15 +448,47 @@ impl WorkerHandle {
         }
     }
 
-    async fn drain(mut self) -> HashMap<SegmentKey, ScoredSegment> {
-        let Some(handle) = self.handle.as_mut() else {
-            return HashMap::new();
+    async fn drain_needed(
+        mut self,
+        needed: HashSet<SegmentKey>,
+        dispatched: &HashSet<SegmentKey>,
+    ) -> HashMap<SegmentKey, ScoredSegment> {
+        // Tell the worker which keys are actually needed by finish() so any queued check
+        // invalidated by a late noise-floor shift is skipped immediately instead of running.
+        *self.shared.needed.lock().unwrap_or_else(|e| e.into_inner()) = Some(needed.clone());
+        let in_flight_is_stale = self
+            .shared
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|key| !needed.contains(&key));
+        let any_needed_pending = !in_flight_is_stale && {
+            let done = self
+                .shared
+                .completed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            needed
+                .iter()
+                .any(|key| dispatched.contains(key) && !done.contains_key(key))
         };
-        // Keep `self.handle` armed while awaiting so cancelling `finish_with_stats()` drops
-        // `WorkerHandle` and aborts the background worker immediately.
-        let completed = handle.await.unwrap_or_default();
-        self.handle = None;
-        completed
+        if any_needed_pending {
+            if let Some(handle) = self.handle.as_mut() {
+                // Keep `self.handle` armed while awaiting so cancelling finish() drops
+                // `WorkerHandle` and aborts the background worker immediately.
+                let _ = handle.await;
+                self.handle = None;
+            }
+        } else {
+            self.cancel_now();
+        }
+        std::mem::take(
+            &mut *self
+                .shared
+                .completed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 }
 
@@ -375,6 +509,7 @@ impl Drop for WorkerHandle {
 pub struct StreamingOwnerSegmentFilter {
     owner_check: Option<Arc<dyn CallerVoiceCheck>>,
     mode: OwnerFilterMode,
+    expected_trailing_silence_frames: usize,
     pcm: Vec<u8>,
     dbs: Vec<f32>,
     sorted_dbs: Vec<f32>,
@@ -395,24 +530,50 @@ impl StreamingOwnerSegmentFilter {
                 let worker_check = Arc::clone(check);
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let worker_cancelled = Arc::clone(&cancelled);
+                let shared = Arc::new(WorkerShared {
+                    completed: Mutex::new(HashMap::new()),
+                    needed: Mutex::new(None),
+                    in_flight: Mutex::new(None),
+                });
+                let worker_shared = Arc::clone(&shared);
                 let handle = tokio::spawn(async move {
-                    let mut completed = HashMap::new();
                     while let Some((key, check_pcm)) = rx.recv().await {
                         if worker_cancelled.load(Ordering::Acquire) {
                             break;
                         }
+                        let skip = worker_shared
+                            .needed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .is_some_and(|needed| !needed.contains(&key));
+                        if skip {
+                            continue;
+                        }
+                        *worker_shared
+                            .in_flight
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(key);
                         let scored = score_check_pcm(worker_check.as_ref(), check_pcm).await;
+                        *worker_shared
+                            .in_flight
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                         if worker_cancelled.load(Ordering::Acquire) {
                             break;
                         }
-                        completed.insert(key, scored);
+                        worker_shared
+                            .completed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key, scored);
                     }
-                    completed
                 });
                 (
                     Some(tx),
                     Some(WorkerHandle {
                         cancelled,
+                        shared,
                         handle: Some(handle),
                     }),
                 )
@@ -422,6 +583,7 @@ impl StreamingOwnerSegmentFilter {
         Self {
             owner_check,
             mode,
+            expected_trailing_silence_frames: 0,
             pcm: Vec::new(),
             dbs: Vec::new(),
             sorted_dbs: Vec::new(),
@@ -431,6 +593,42 @@ impl StreamingOwnerSegmentFilter {
             worker,
             last_scan_frames: 0,
         }
+    }
+
+    /// Hints how many 20 ms trailing silence frames the caller's endpoint detector will append
+    /// before calling `finish()` (for example `AutoEnd`'s 1.5 s pause = 75 frames).
+    ///
+    /// This only guides live cache-key prediction so the 10th-percentile noise floor estimated
+    /// during speech matches the final threshold after the trailing pause arrives; `finish()`
+    /// always evaluates the exact batch threshold over the real recording.
+    pub fn with_expected_trailing_silence_frames(mut self, frames: usize) -> Self {
+        self.expected_trailing_silence_frames = frames;
+        self
+    }
+
+    fn predicted_voiced_threshold(&self) -> f32 {
+        let n_frames = self.sorted_dbs.len();
+        if n_frames == 0 {
+            return VOICED_FLOOR_MIN_DBFS;
+        }
+        let extra = self.expected_trailing_silence_frames;
+        if extra == 0 {
+            return voiced_threshold_from_sorted(&self.sorted_dbs);
+        }
+        let floor_idx = (n_frames / 50).min(n_frames - 1);
+        let room_floor = self.sorted_dbs[floor_idx];
+        let total = n_frames + extra;
+        let target_rank = (total.saturating_sub(1) * 15) / 100;
+        let below_or_eq_floor = self
+            .sorted_dbs
+            .partition_point(|db| db.total_cmp(&room_floor).is_le());
+        let raw_floor = if target_rank < below_or_eq_floor + extra {
+            room_floor
+        } else {
+            self.sorted_dbs[(target_rank - extra).min(n_frames - 1)]
+        };
+        let floor = raw_floor.min(MAX_NOISE_FLOOR_DBFS);
+        (floor + VOICED_ABOVE_FLOOR_DB).max(VOICED_FLOOR_MIN_DBFS)
     }
 
     /// Appends the next microphone chunk (any byte length, including partial 20 ms frames) without
@@ -471,7 +669,7 @@ impl StreamingOwnerSegmentFilter {
         if n_frames < MIN_CHECK_VOICED_FRAMES {
             return;
         }
-        let voiced_thresh = voiced_threshold_from_sorted(&self.sorted_dbs);
+        let voiced_thresh = self.predicted_voiced_threshold();
         let voiced: Vec<bool> = self.dbs.iter().map(|&db| db >= voiced_thresh).collect();
         let raw_spans = collect_raw_spans(&voiced);
         let mut sub_segments = Vec::new();
@@ -506,56 +704,121 @@ impl StreamingOwnerSegmentFilter {
         self.finish_with_stats().await.0
     }
 
+    /// Completes filtering and returns the whole-recording [`FilteredRecording`] including
+    /// dropped frame spans and per-frame keep mask for piece-level slicing.
+    pub async fn finish_recording(mut self) -> FilteredRecording {
+        let pcm = std::mem::take(&mut self.pcm);
+        let dbs = std::mem::take(&mut self.dbs);
+        let sorted_dbs = std::mem::take(&mut self.sorted_dbs);
+        self.finish_inner_recording(pcm, dbs, sorted_dbs).await.0
+    }
+
+    /// Completes filtering for a finalized PCM buffer (for example after a mid-speech cut trims
+    /// trailing bytes or appends cut silence), reusing every cached live-scored verdict whose
+    /// `(start, end, sha256(check_pcm))` matches byte-for-byte. Output is bit-for-bit identical
+    /// to `filter_pcm_for_owner(final_pcm, owner_check, mode)`.
+    pub async fn finish_for_pcm(self, final_pcm: Vec<u8>) -> FilteredSpeech {
+        self.finish_for_pcm_with_stats(final_pcm).await.0
+    }
+
     /// Completes filtering and returns both the [`FilteredSpeech`] and live-vs-tail counters.
     pub async fn finish_with_stats(mut self) -> (FilteredSpeech, StreamingFilterStats) {
+        let pcm = std::mem::take(&mut self.pcm);
+        let dbs = std::mem::take(&mut self.dbs);
+        let sorted_dbs = std::mem::take(&mut self.sorted_dbs);
+        let (rec, stats) = self.finish_inner_recording(pcm, dbs, sorted_dbs).await;
+        (rec.speech, stats)
+    }
+
+    /// Like [`Self::finish_with_stats`], but evaluates against `final_pcm` while still reusing
+    /// every cached verdict whose segment range and voiced PCM bytes match byte-for-byte.
+    pub async fn finish_for_pcm_with_stats(
+        mut self,
+        final_pcm: Vec<u8>,
+    ) -> (FilteredSpeech, StreamingFilterStats) {
+        if final_pcm == self.pcm {
+            let dbs = std::mem::take(&mut self.dbs);
+            let sorted_dbs = std::mem::take(&mut self.sorted_dbs);
+            let (rec, stats) = self
+                .finish_inner_recording(final_pcm, dbs, sorted_dbs)
+                .await;
+            return (rec.speech, stats);
+        }
+        let n_frames = final_pcm.len() / VAD_FRAME_BYTES;
+        let dbs: Vec<f32> = (0..n_frames)
+            .map(|i| pcm16_rms_dbfs(&final_pcm[i * VAD_FRAME_BYTES..(i + 1) * VAD_FRAME_BYTES]))
+            .collect();
+        let mut sorted_dbs = dbs.clone();
+        sorted_dbs.sort_by(f32::total_cmp);
+        let (rec, stats) = self
+            .finish_inner_recording(final_pcm, dbs, sorted_dbs)
+            .await;
+        (rec.speech, stats)
+    }
+
+    async fn finish_inner_recording(
+        mut self,
+        pcm: Vec<u8>,
+        dbs: Vec<f32>,
+        sorted_dbs: Vec<f32>,
+    ) -> (FilteredRecording, StreamingFilterStats) {
         let mut stats = StreamingFilterStats {
             segments_dispatched_live: self.segments_dispatched_live,
             segments_reused_from_cache: 0,
             segments_scored_after_end: 0,
         };
         let Some(owner_check) = self.owner_check.take() else {
-            let (trimmed, foreground_trimmed) = trim_dictation_foreground_pcm(&self.pcm);
+            let (trimmed, foreground_trimmed) = trim_dictation_foreground_pcm(&pcm);
             return (
-                FilteredSpeech {
-                    pcm: trimmed,
-                    segments_checked: 0,
-                    segments_dropped: 0,
-                    foreground_trimmed,
+                FilteredRecording {
+                    speech: FilteredSpeech {
+                        pcm: trimmed,
+                        segments_checked: 0,
+                        segments_dropped: 0,
+                        foreground_trimmed,
+                    },
+                    dropped_frame_spans: Vec::new(),
+                    keep_mask: Vec::new(),
                 },
                 stats,
             );
         };
 
-        // Close the submission channel so the background worker drains only already-queued segments.
-        drop(self.tx.take());
-        let completed = match self.worker.take() {
-            Some(worker) => worker.drain().await,
-            None => HashMap::new(),
-        };
-
-        let n_frames = self.dbs.len();
+        let n_frames = dbs.len();
         if n_frames == 0 {
+            drop(self.tx.take());
+            drop(self.worker.take());
             return (
-                FilteredSpeech {
-                    pcm: self.pcm,
-                    segments_checked: 0,
-                    segments_dropped: 0,
-                    foreground_trimmed: false,
+                FilteredRecording {
+                    speech: FilteredSpeech {
+                        pcm,
+                        segments_checked: 0,
+                        segments_dropped: 0,
+                        foreground_trimmed: false,
+                    },
+                    dropped_frame_spans: Vec::new(),
+                    keep_mask: Vec::new(),
                 },
                 stats,
             );
         }
 
-        let voiced_thresh = voiced_threshold_from_sorted(&self.sorted_dbs);
-        let voiced: Vec<bool> = self.dbs.iter().map(|&db| db >= voiced_thresh).collect();
+        let voiced_thresh = voiced_threshold_from_sorted(&sorted_dbs);
+        let voiced: Vec<bool> = dbs.iter().map(|&db| db >= voiced_thresh).collect();
         let raw_spans = collect_raw_spans(&voiced);
         if raw_spans.is_empty() {
+            drop(self.tx.take());
+            drop(self.worker.take());
             return (
-                FilteredSpeech {
-                    pcm: self.pcm,
-                    segments_checked: 0,
-                    segments_dropped: 0,
-                    foreground_trimmed: false,
+                FilteredRecording {
+                    speech: FilteredSpeech {
+                        pcm,
+                        segments_checked: 0,
+                        segments_dropped: 0,
+                        foreground_trimmed: false,
+                    },
+                    dropped_frame_spans: Vec::new(),
+                    keep_mask: Vec::new(),
                 },
                 stats,
             );
@@ -566,18 +829,42 @@ impl StreamingOwnerSegmentFilter {
             subdivide_span(s, e, &mut segments);
         }
 
+        let mut planned_checks: Vec<Option<(SegmentKey, Vec<u8>)>> =
+            Vec::with_capacity(segments.len());
+        let mut needed_keys = HashSet::new();
+        for &(s, e) in &segments {
+            if let Some(check_pcm) = segment_check_pcm(&pcm, &voiced, s, e) {
+                let key = SegmentKey::new(s, e, &check_pcm);
+                needed_keys.insert(key);
+                planned_checks.push(Some((key, check_pcm)));
+            } else {
+                planned_checks.push(None);
+            }
+        }
+
+        // Close submission and collect only completed/in-flight checks matching `needed_keys`;
+        // any queued checks invalidated by a late noise-floor shift are skipped immediately.
+        drop(self.tx.take());
+        let completed = match self.worker.take() {
+            Some(worker) => {
+                worker
+                    .drain_needed(needed_keys, &self.dispatched_keys)
+                    .await
+            }
+            None => HashMap::new(),
+        };
+
         let mut verdicts = Vec::with_capacity(segments.len());
         let mut segments_checked = 0usize;
         let mut segments_dropped = 0usize;
         let mut any_fits = false;
 
-        for &(s, e) in &segments {
-            let Some(check_pcm) = segment_check_pcm(&self.pcm, &voiced, s, e) else {
+        for planned in planned_checks {
+            let Some((key, check_pcm)) = planned else {
                 verdicts.push(SegmentVerdict::Short);
                 continue;
             };
             segments_checked += 1;
-            let key = SegmentKey::new(s, e, &check_pcm);
             let scored = if let Some(&cached) = completed.get(&key) {
                 stats.segments_reused_from_cache += 1;
                 cached
@@ -594,8 +881,8 @@ impl StreamingOwnerSegmentFilter {
             verdicts.push(scored.verdict);
         }
 
-        let filtered = assemble_filtered_speech(
-            self.pcm,
+        let filtered = assemble_filtered_recording(
+            pcm,
             n_frames,
             &segments,
             &verdicts,
@@ -1433,5 +1720,108 @@ mod tests {
             1,
             "queued segments must never start after finish_with_stats() is cancelled"
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_filter_auto_end_trailing_pause_hits_cache_and_skips_stale_checks() {
+        // 800 ms lead silence (-64 dB) + 14 s continuous speech containing periodic soft
+        // consonants (-45 dB, between -56 dB and -40 dB) + 1.8 s trailing AutoEnd pause (-64 dB).
+        // Without the trailing silence hint, the 15th-percentile floor shifts from -48 dB during
+        // speech (thresh = -40 dB) to -64 dB at finish() (thresh = -56 dB), changing voiced
+        // frames at -45 dB and missing cache.
+        let mut pcm = tone_frames(40, -64.0, 100.0);
+        for block in 0..35usize {
+            let db = if block % 5 == 2 { -45.0 } else { -24.0 };
+            pcm.extend_from_slice(&tone_frames(20, db, 220.0));
+        }
+        pcm.extend_from_slice(&tone_frames(90, -64.0, 100.0));
+
+        // 1. With AutoEnd trailing pause hint (90 frames), live threshold matches finish() so
+        //    all 3 earlier 4 s segments hit cache and output is bit-for-bit identical to batch.
+        let batch_check = Arc::new(FrequencyVoiceCheck::new(VoiceMatch::Fits));
+        let batch_out = filter_pcm_for_owner(
+            pcm.clone(),
+            Some(batch_check.as_ref()),
+            OwnerFilterMode::DropStrangerOnly,
+        )
+        .await;
+
+        let stream_check = Arc::new(FrequencyVoiceCheck::new(VoiceMatch::Fits));
+        let mut stream = StreamingOwnerSegmentFilter::new(
+            Some(Arc::clone(&stream_check) as Arc<dyn CallerVoiceCheck>),
+            OwnerFilterMode::DropStrangerOnly,
+        )
+        .with_expected_trailing_silence_frames(90);
+        for chunk in pcm.chunks(640) {
+            stream.push(chunk);
+        }
+        let (stream_out, stats) = stream.finish_with_stats().await;
+        assert_eq!(stream_out, batch_out);
+        assert!(
+            stats.segments_reused_from_cache >= 3,
+            "AutoEnd trailing pause hint must keep >= 3 segments cached, got {stats:?}"
+        );
+        assert!(
+            stats.segments_scored_after_end <= 1,
+            "only the final unclosed tail should run after end, got {stats:?}"
+        );
+
+        // 2. Even when a surprise late noise-floor shift invalidates queued checks (no hint),
+        //    finish() cancels stale queued checks immediately instead of draining them.
+        struct RejectIfStaleThenPass {
+            started: Arc<AtomicUsize>,
+            first_started: Arc<tokio::sync::Notify>,
+            gate_first: Arc<tokio::sync::Notify>,
+            gated: Arc<AtomicBool>,
+        }
+        impl CallerVoiceCheck for RejectIfStaleThenPass {
+            fn compare(&self, _speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+                let started = Arc::clone(&self.started);
+                let first_started = Arc::clone(&self.first_started);
+                let gate_first = Arc::clone(&self.gate_first);
+                let gated = Arc::clone(&self.gated);
+                Box::pin(async move {
+                    let n = started.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 && gated.load(Ordering::Acquire) {
+                        first_started.notify_one();
+                        gate_first.notified().await;
+                    }
+                    Ok(VoiceMatch::Fits)
+                })
+            }
+        }
+        let started = Arc::new(AtomicUsize::new(0));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let gate_first = Arc::new(tokio::sync::Notify::new());
+        let gated = Arc::new(AtomicBool::new(true));
+        let check = Arc::new(RejectIfStaleThenPass {
+            started: Arc::clone(&started),
+            first_started: Arc::clone(&first_started),
+            gate_first: Arc::clone(&gate_first),
+            gated: Arc::clone(&gated),
+        });
+        let mut stale_stream = StreamingOwnerSegmentFilter::new(
+            Some(check as Arc<dyn CallerVoiceCheck>),
+            OwnerFilterMode::DropStrangerOnly,
+        );
+        // Feed speech only (threshold = -28 dB), queueing stale segments while segment 1 blocks.
+        let speech_end = pcm.len() - 90 * VAD_FRAME_BYTES;
+        for chunk in pcm[..speech_end].chunks(640) {
+            stale_stream.push(chunk);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), first_started.notified())
+            .await
+            .expect("first stale segment should start");
+        // Now push the surprise 1.8 s silence (flips final threshold to -56 dB) and release gate
+        // for final scoring while keeping stale worker cancelled.
+        stale_stream.push(&pcm[speech_end..]);
+        gated.store(false, Ordering::Release);
+        let (stale_out, _stale_stats) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stale_stream.finish_with_stats(),
+        )
+        .await
+        .expect("finish() must abort stale gated worker instead of hanging on it");
+        assert_eq!(stale_out, batch_out);
     }
 }

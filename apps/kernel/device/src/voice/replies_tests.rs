@@ -531,3 +531,189 @@ fn row_2165_finish_turn_retires_eof_and_unclosed_fences_for_next_unkeyed_turn() 
     turn2.extend(unclosed.finish_turn());
     assert_eq!(aloud(&turn2), "Next unkeyed turn is spoken.");
 }
+
+#[test]
+fn finished_sentence_before_new_text_block_is_emitted_at_once_and_in_order() {
+    let mut splitter = SentenceSplitter::starting_early();
+    // Pre-tool block ends cleanly with a period and no trailing space.
+    assert!(splitter
+        .pieces(&added("block-1", "I'm ringing the dentist."))
+        .is_empty());
+    // When a new text block begins, the finished sentence from the earlier block must go out first.
+    let on_second_block = splitter.pieces(&added("block-2", "The line was busy. "));
+    assert_eq!(
+        texts(on_second_block),
+        ["I'm ringing the dentist.", "The line was busy."]
+    );
+    assert!(
+        splitter.last_pieces().is_empty(),
+        "already emitted pre-tool sentence must not be spoken again at turn end"
+    );
+}
+
+#[test]
+fn finished_sentence_before_tool_boundary_is_emitted_at_once_without_duplication() {
+    let mut splitter = SentenceSplitter::starting_early();
+    assert!(splitter
+        .pieces(&added("block-1", "I'm ringing the dentist."))
+        .is_empty());
+    // The moment a tool starts, the finished sentence goes out immediately.
+    assert_eq!(
+        texts(splitter.pieces(&ReplyText::block_boundary())),
+        ["I'm ringing the dentist."]
+    );
+    // Repeated tool status updates and same-text replacements must not speak it twice.
+    assert!(splitter.pieces(&ReplyText::block_boundary()).is_empty());
+    assert!(splitter
+        .pieces(&whole("block-1", "I'm ringing the dentist."))
+        .is_empty());
+    // Post-tool reply streams normally in order, and turn end emits nothing duplicated.
+    assert_eq!(
+        texts(splitter.pieces(&added("block-2", "The line was busy. "))),
+        ["The line was busy."]
+    );
+    assert!(splitter.last_pieces().is_empty());
+}
+
+#[test]
+fn tool_boundary_keeps_incomplete_fragments_list_numbers_and_open_code_fences_buffered() {
+    let mut incomplete = SentenceSplitter::starting_early();
+    assert!(incomplete
+        .pieces(&added("a", "I'm looking at your"))
+        .is_empty());
+    assert!(
+        incomplete.pieces(&ReplyText::block_boundary()).is_empty(),
+        "mid-sentence fragment must stay buffered on a tool boundary"
+    );
+    assert_eq!(
+        texts(incomplete.pieces(&added("a", " Friday."))),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        texts(incomplete.pieces(&ReplyText::block_boundary())),
+        ["I'm looking at your Friday."]
+    );
+
+    let mut list_num = SentenceSplitter::starting_early();
+    assert!(list_num.pieces(&added("a", "1.")).is_empty());
+    assert!(
+        list_num.pieces(&ReplyText::block_boundary()).is_empty(),
+        "line-leading list marker must not flush alone"
+    );
+
+    let mut fenced = SentenceSplitter::starting_early();
+    assert!(fenced
+        .pieces(&added("a", "```sh\ncargo test.\n"))
+        .is_empty());
+    assert!(
+        fenced.pieces(&ReplyText::block_boundary()).is_empty(),
+        "code inside an open fence must never flush on a tool boundary"
+    );
+
+    for (raw, expected_spoken) in [
+        (
+            "**I'm looking at your Friday.**",
+            "I'm looking at your Friday.",
+        ),
+        (
+            "Voy a mirar tu calendario del jueves.",
+            "Voy a mirar tu calendario del jueves.",
+        ),
+        (
+            "¿Busco el horario de la Clínica Abedul?",
+            "¿Busco el horario de la Clínica Abedul?",
+        ),
+        (
+            "Katson kalenteristasi hammaslääkäriaikaa.",
+            "Katson kalenteristasi hammaslääkäriaikaa.",
+        ),
+    ] {
+        let mut s = SentenceSplitter::starting_early();
+        assert!(s.pieces(&added("a", raw)).is_empty());
+        let flushed = s.pieces(&ReplyText::block_boundary());
+        assert_eq!(aloud(&flushed), expected_spoken, "raw={raw:?}");
+        assert!(s.last_pieces().is_empty(), "raw={raw:?}");
+    }
+}
+
+#[test]
+fn earlier_block_without_trailing_punctuation_stays_in_order_before_later_block() {
+    let mut splitter = SentenceSplitter::starting_early();
+    assert!(splitter
+        .pieces(&added("block-1", "Checking your Friday"))
+        .is_empty());
+    assert_eq!(
+        texts(splitter.pieces(&added("block-2", "You have two meetings. "))),
+        ["Checking your Friday", "You have two meetings."]
+    );
+    assert!(splitter.last_pieces().is_empty());
+}
+
+#[tokio::test]
+async fn reply_listeners_publish_block_boundary_delivers_with_prompt_id() {
+    let listeners = ReplyListeners::default();
+    // With nobody listening (voice off), publishing a boundary creates no channel state.
+    listeners.publish_block_boundary_for_prompt("room", "ada", Some("prompt-0"));
+    assert!(listeners.listeners().is_empty());
+
+    let mut ada = listeners.listen("room", "ada");
+    listeners.publish_block_boundary_for_prompt("room", "ada", Some("prompt-1"));
+    let received = ada.recv().await.unwrap();
+    assert_eq!(received.signal, super::ReplySignal::BlockBoundary);
+    assert_eq!(received.prompt_id.as_deref(), Some("prompt-1"));
+    assert!(
+        received.text.is_empty() && received.merge_key.is_none(),
+        "tool boundary must carry no tool text or metadata"
+    );
+}
+
+#[test]
+fn three_tools_and_three_sentences_are_each_heard_once_in_order() {
+    let mut splitter = SentenceSplitter::starting_early();
+    let mut heard_all = Vec::new();
+
+    for (key, sentence) in [
+        ("block-1", "I'm looking at your Friday."),
+        ("block-2", "I'm checking the contacts for Studio Larkspur."),
+        ("block-3", "I'm reading your packing list."),
+    ] {
+        assert!(
+            splitter.pieces(&added(key, sentence)).is_empty(),
+            "sentence waits without trailing whitespace until tool starts"
+        );
+        let on_tool = texts(splitter.pieces(&ReplyText::block_boundary()));
+        assert_eq!(on_tool, [sentence]);
+        heard_all.extend(on_tool);
+        // Repeated tool progress updates emit nothing.
+        assert!(splitter.pieces(&ReplyText::block_boundary()).is_empty());
+    }
+
+    assert!(
+        splitter.finish_turn().is_empty(),
+        "sentences already sent before tools must not be sent again when the turn ends"
+    );
+    assert_eq!(
+        heard_all,
+        [
+            "I'm looking at your Friday.",
+            "I'm checking the contacts for Studio Larkspur.",
+            "I'm reading your packing list.",
+        ]
+    );
+}
+
+#[test]
+fn unfinished_clause_or_colon_stays_buffered_on_tool_boundary() {
+    for unfinished in [
+        "Checking your Friday",
+        "Checking your Friday:",
+        "Checking...",
+    ] {
+        let mut s = SentenceSplitter::starting_early();
+        assert!(s.pieces(&added("a", unfinished)).is_empty());
+        assert!(
+            s.pieces(&ReplyText::block_boundary()).is_empty(),
+            "unfinished text {unfinished:?} must not be cut off and spoken at tool start"
+        );
+    }
+}

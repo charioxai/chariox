@@ -630,20 +630,30 @@ impl KernelRuntimeOwnedState {
                     })
                     .clone(),
             };
-            if let (crate::terminal::TerminalOutputKind::ProviderOutput, Some(agent)) =
-                (&output.kind, agent_id.as_deref())
-            {
+            if let Some(agent) = agent_id.as_deref() {
                 // Never echo live voice conversation captions back onto the agent reply stream.
                 if !output.provider_run_id.starts_with("voice:") {
-                    // Row 1248: read aloud as it is written (structured providers' replies come this way).
-                    self.voice.replies().publish_for_prompt(
-                        session_id,
-                        agent,
-                        prompt_metadata.prompt_id.as_deref(),
-                        output.merge_key.as_deref(),
-                        &delta_bytes,
-                        false,
-                    );
+                    match output.kind {
+                        crate::terminal::TerminalOutputKind::ProviderOutput => {
+                            // Row 1248: read aloud as it is written (structured providers' replies come this way).
+                            self.voice.replies().publish_for_prompt(
+                                session_id,
+                                agent,
+                                prompt_metadata.prompt_id.as_deref(),
+                                output.merge_key.as_deref(),
+                                &delta_bytes,
+                                false,
+                            );
+                        }
+                        crate::terminal::TerminalOutputKind::ProviderTool => {
+                            self.voice.replies().publish_block_boundary_for_prompt(
+                                session_id,
+                                agent,
+                                prompt_metadata.prompt_id.as_deref(),
+                            );
+                        }
+                        _ => {}
+                    }
                 }
             }
             let provider_terminal =

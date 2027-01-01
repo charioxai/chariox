@@ -17,6 +17,9 @@ const LISTENER_BUFFER: usize = 1024;
 pub enum ReplySignal {
     #[default]
     Chunk,
+    /// A tool call or separate reply step began: speak any finished sentence waiting at the end
+    /// of an open text block now instead of waiting for more text or turn end.
+    BlockBoundary,
     /// The agent's turn finished normally: speak whatever sentence tail remains now.
     TurnComplete,
     /// The person interrupted or stopped the turn: discard unsaid text and stop speaking it.
@@ -41,6 +44,16 @@ impl ReplyText {
             text,
             replaces,
             signal: ReplySignal::Chunk,
+        }
+    }
+
+    pub fn block_boundary() -> Self {
+        Self {
+            prompt_id: None,
+            merge_key: None,
+            text: String::new(),
+            replaces: false,
+            signal: ReplySignal::BlockBoundary,
         }
     }
 
@@ -145,6 +158,28 @@ impl ReplyListeners {
                 replaces,
             )
             .with_prompt_id(prompt_id.map(str::to_owned)),
+        );
+    }
+
+    /// Announces that a tool or separate reply step began so any finished sentence waiting at the
+    /// end of the preceding text block is spoken immediately.
+    pub fn publish_block_boundary(&self, session_id: &str, agent_id: &str) {
+        self.publish_block_boundary_for_prompt(session_id, agent_id, None);
+    }
+
+    pub fn publish_block_boundary_for_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: Option<&str>,
+    ) {
+        if self.listened.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        self.send_event(
+            session_id,
+            agent_id,
+            ReplyText::block_boundary().with_prompt_id(prompt_id.map(str::to_owned)),
         );
     }
 
@@ -306,10 +341,21 @@ impl SentenceSplitter {
 
     /// What this piece completes: sentences, or the first part of a long first sentence.
     pub fn pieces(&mut self, piece: &ReplyText) -> Vec<Piece> {
-        if piece.signal != ReplySignal::Chunk {
-            return Vec::new();
+        match piece.signal {
+            ReplySignal::Chunk => {}
+            ReplySignal::BlockBoundary => return self.flush_finished_sentences(),
+            ReplySignal::TurnComplete | ReplySignal::TurnCancelled => return Vec::new(),
         }
-        if !self.texts.contains_key(&piece.merge_key) {
+        let mut sentences = Vec::new();
+        if let Some(pos) = self.order.iter().position(|key| key == &piece.merge_key) {
+            if !piece.text.is_empty() {
+                sentences.extend(self.flush_keys_before(pos));
+            }
+        } else {
+            if !piece.text.is_empty() {
+                let prev_len = self.order.len();
+                sentences.extend(self.flush_keys_before(prev_len));
+            }
             self.order.push(piece.merge_key.clone());
         }
         let written = self.texts.entry(piece.merge_key.clone()).or_default();
@@ -334,7 +380,6 @@ impl SentenceSplitter {
         } else {
             written.text.push_str(&piece.text);
         }
-        let mut sentences = Vec::new();
         while written.pass_code() {
             let rest = &written.text[written.handed..];
             let scan_limit =
@@ -353,6 +398,48 @@ impl SentenceSplitter {
             }
         }
         sentences
+    }
+
+    /// Flushes any complete sentence waiting at the end of an open text block (for example right
+    /// before a tool starts, where no trailing space or following sentence has arrived yet).
+    pub fn flush_finished_sentences(&mut self) -> Vec<Piece> {
+        let mut out = Vec::new();
+        for key in &self.order {
+            let Some(written) = self.texts.get_mut(key) else {
+                continue;
+            };
+            while written.pass_code() {
+                let rest = &written.text[written.handed..];
+                let scan_limit = incomplete_fence_tail_start(rest, written.at_line_start())
+                    .unwrap_or(rest.len());
+                let scannable = &rest[..scan_limit];
+                if let Some(end) = sentence_end(scannable) {
+                    if let Some(piece) = written.hand_out(end) {
+                        self.starts_early = false;
+                        out.push(piece);
+                    }
+                    continue;
+                }
+                if ends_with_finished_sentence(scannable) {
+                    if let Some(piece) = written.hand_out(scan_limit) {
+                        self.starts_early = false;
+                        out.push(piece);
+                    }
+                }
+                break;
+            }
+        }
+        out
+    }
+
+    fn flush_keys_before(&mut self, count: usize) -> Vec<Piece> {
+        let mut out = Vec::new();
+        for key in &self.order[..count] {
+            if let Some(written) = self.texts.get_mut(key) {
+                out.extend(flush_written(written, &mut self.starts_early));
+            }
+        }
+        out
     }
 
     /// Finish the current turn immediately and allow the next reply to start early.
@@ -379,30 +466,45 @@ impl SentenceSplitter {
         let mut rest = Vec::new();
         for key in &self.order {
             if let Some(written) = self.texts.get_mut(key) {
-                while written.pass_code() {
-                    let tail = &written.text[written.handed..];
-                    if tail.is_empty() {
-                        break;
-                    }
-                    let at_line_start = written.at_line_start();
-                    if let Some(code_line_start) = next_code_line_start(tail) {
-                        rest.extend(written.hand_out(code_line_start));
-                        continue;
-                    }
-                    if let Some(limit) = incomplete_fence_tail_start(tail, at_line_start) {
-                        if limit > 0 {
-                            rest.extend(written.hand_out(limit));
-                        }
-                        break;
-                    }
-                    let end = tail.len();
-                    rest.extend(written.hand_out(end));
-                    break;
-                }
+                rest.extend(flush_written(written, &mut self.starts_early));
             }
         }
         rest
     }
+}
+
+fn flush_written(written: &mut Written, starts_early: &mut bool) -> Vec<Piece> {
+    let mut rest = Vec::new();
+    while written.pass_code() {
+        let tail = &written.text[written.handed..];
+        if tail.is_empty() {
+            break;
+        }
+        let at_line_start = written.at_line_start();
+        if let Some(code_line_start) = next_code_line_start(tail) {
+            if let Some(piece) = written.hand_out(code_line_start) {
+                *starts_early = false;
+                rest.push(piece);
+            }
+            continue;
+        }
+        if let Some(limit) = incomplete_fence_tail_start(tail, at_line_start) {
+            if limit > 0 {
+                if let Some(piece) = written.hand_out(limit) {
+                    *starts_early = false;
+                    rest.push(piece);
+                }
+            }
+            break;
+        }
+        let end = tail.len();
+        if let Some(piece) = written.hand_out(end) {
+            *starts_early = false;
+            rest.push(piece);
+        }
+        break;
+    }
+    rest
 }
 
 /// The code block `rest` begins with, and where it begins.
@@ -538,6 +640,30 @@ fn sentence_end(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// True when `text` ends with a full stop, question mark, or exclamation mark (optionally followed
+/// by closing quotes, brackets or Markdown emphasis and whitespace), excluding line-leading list
+/// numbers like `"1."`. Unfinished clauses and colons stay buffered.
+fn ends_with_finished_sentence(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let core = trimmed.trim_end_matches(|c: char| {
+        matches!(c, '"' | '\'' | '”' | '’' | '»' | ')' | ']' | '*' | '_')
+    });
+    let Some((punct_idx, ch)) = core.char_indices().next_back() else {
+        return false;
+    };
+    if !matches!(ch, '.' | '!' | '?' | '。' | '！' | '？') {
+        return false;
+    }
+    if ch == '.' && (core[..punct_idx].ends_with('.') || is_line_leading_number(&core[..punct_idx]))
+    {
+        return false;
+    }
+    core[..punct_idx].chars().any(char::is_alphanumeric)
 }
 
 fn is_line_leading_number(before_dot: &str) -> bool {

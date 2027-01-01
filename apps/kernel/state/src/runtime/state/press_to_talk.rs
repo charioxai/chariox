@@ -254,22 +254,44 @@ const FRESH_MS: u64 = 2_000;
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 const PRESS_NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Shared spoken-turn instructions (calling, language, pre-tool sentence, notes order, and
+/// read-aloud answer rules) kept once so unlocked and locked turns never drift or contradict.
+macro_rules! spoken_shared_guidance {
+    () => {
+        "Whenever the person asks to call someone (in any wording, including a regular phone \
+         call), dial right away with chariox.call.request (or chariox.call.place) without asking \
+         first; only open the Phone app when they ask to open it. Reply in the language the \
+         person spoke. If you need a tool, first write one short sentence that says what you do \
+         now — naming the thing or the person, for example \"I'm ringing the dentist.\" or \"I'm \
+         looking at your Friday.\" (\"One moment\" or \"Let me check\" alone says nothing) — then \
+         use the tool at once in the same reply; if no tool is needed, start with the answer \
+         itself. Your own notes, memory and files come after the answer, never before it. Your \
+         answer is read aloud: after an action, one short plain sentence stating what you did and \
+         naming who any message went to (or, if it failed, what went wrong or what you need); for \
+         a question, give everything asked, as short as possible; do not read back or quote a \
+         message body unless asked."
+    };
+}
+
 /// Spoken turns on the locked phone use the kernel's PIN wait for restricted actions; the agent
 /// calls the tool directly and never tells the person "I can't, unlock first".
-pub(super) const SPOKEN_WHILE_LOCKED: &str = "Spoken on the locked phone. Call the App or Chariox tool directly; \
-     when an action needs the PIN, the phone asks the person for the PIN and runs it once entered. \
-     Never tell the person you cannot do it or ask them to unlock first. Whenever the person asks to \
-     call someone (in any wording, including a regular phone call), dial right away with \
-     chariox.call.request (or chariox.call.place) without asking first; only open the Phone app \
-     when they ask to open it. Do not bypass Chariox tools with scripts or raw commands for sending, \
-     calling, paying or deleting. Your answer is read aloud: keep it short and plain.";
+pub(super) const SPOKEN_WHILE_LOCKED: &str = concat!(
+    "Spoken on the locked phone from speech-to-text; watch for phonetic mishearings of names and \
+     languages (such as 'finish' for 'Finnish' or 'polish' for 'Polish') and keep each \
+     recipient's exact spelling from Contacts. Call the App or Chariox tool directly; when an \
+     action needs the PIN, the phone asks the person for the PIN and runs it once entered. Never \
+     tell the person you cannot do it or ask them to unlock first. Do not bypass Chariox tools \
+     with scripts or raw commands for sending, calling, paying or deleting. ",
+    spoken_shared_guidance!()
+);
 
-/// Spoken turns on a phone without a PIN need no lock wait; keep replies brief and plain.
-pub(super) const SPOKEN_ANSWER_BRIEF: &str =
-    "Whenever the person asks to call someone (in any wording, \
-     including a regular phone call), dial right away with chariox.call.request (or \
-     chariox.call.place) without asking first; only open the Phone app when they ask to open it. \
-     Your answer is read aloud: keep it short and plain.";
+/// Spoken turns on an unlocked phone need no lock wait; keep replies brief, direct, and plain.
+pub(super) const SPOKEN_ANSWER_BRIEF: &str = concat!(
+    "Spoken request from speech-to-text; watch for phonetic mishearings of names and languages \
+     (such as 'finish' for 'Finnish' or 'polish' for 'Polish') and keep each recipient's exact \
+     spelling from Contacts. ",
+    spoken_shared_guidance!()
+);
 
 /// As much of an answer as the lock screen shows and one breath of listening takes in.
 pub(super) const SHOWN_CHARS: usize = 600;
@@ -4863,5 +4885,41 @@ mod row_2557_finishable_audio_tests {
         );
         assert!(mic.take_handoff_for_press(505).is_some());
         assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn spoken_briefs_join_call_pre_tool_and_read_aloud_guidance_once() {
+        let shared = "Whenever the person asks to call someone (in any wording, including a \
+            regular phone call), dial right away with chariox.call.request (or \
+            chariox.call.place) without asking first; only open the Phone app when they ask to \
+            open it. Reply in the language the person spoke. If you need a tool, first write one \
+            short sentence that says what you do now — naming the thing or the person, for \
+            example \"I'm ringing the dentist.\" or \"I'm looking at your Friday.\" (\"One \
+            moment\" or \"Let me check\" alone says nothing) — then use the tool at once in the \
+            same reply; if no tool is needed, start with the answer itself. Your own notes, \
+            memory and files come after the answer, never before it. Your answer is read aloud: \
+            after an action, one short plain sentence stating what you did and naming who any \
+            message went to (or, if it failed, what went wrong or what you need); for a question, \
+            give everything asked, as short as possible; do not read back or quote a message body \
+            unless asked.";
+        assert!(super::SPOKEN_WHILE_LOCKED.ends_with(shared));
+        assert!(super::SPOKEN_ANSWER_BRIEF.ends_with(shared));
+        assert!(super::SPOKEN_WHILE_LOCKED.contains("locked phone from speech-to-text"));
+        assert!(super::SPOKEN_WHILE_LOCKED.contains("phonetic mishearings"));
+        assert!(super::SPOKEN_WHILE_LOCKED.contains("Do not bypass Chariox tools"));
+        assert!(super::SPOKEN_ANSWER_BRIEF.starts_with("Spoken request from speech-to-text;"));
+        assert!(super::SPOKEN_ANSWER_BRIEF.contains("phonetic mishearings"));
+        assert_eq!(
+            super::SPOKEN_ANSWER_BRIEF
+                .matches("language the person spoke")
+                .count(),
+            1
+        );
+        assert_eq!(
+            super::SPOKEN_WHILE_LOCKED
+                .matches("language the person spoke")
+                .count(),
+            1
+        );
     }
 }

@@ -529,6 +529,108 @@ async fn read_aloud_interrupted_turn_is_not_read_to_the_end() {
     );
 }
 
+#[tokio::test]
+async fn read_aloud_block_boundary_flushes_pre_tool_sentence_and_interrupt_stops_cleanly() {
+    let (_tmp, voice, engine) = test_voice_service(Duration::from_millis(80));
+    let replies = voice.replies().listen("sess-1", "agent-1");
+    let shared = Shared::new(
+        "read-aloud-boundary",
+        VoiceConversationTarget {
+            session_id: "sess-1".to_owned(),
+            agent_id: "agent-1".to_owned(),
+        },
+        "Agent".to_owned(),
+        VoiceConversationEngine::ReadAloud {
+            service: "local".to_owned(),
+        },
+    );
+    let mut feed = shared.feed.subscribe();
+    let task = tokio::spawn(read_aloud(
+        Weak::new(),
+        "read-aloud-boundary".to_owned(),
+        "owner-1".to_owned(),
+        voice.clone(),
+        None,
+        replies,
+        shared.clone(),
+    ));
+
+    // Pre-tool sentence without trailing space flushes at once on BlockBoundary (well before
+    // READ_ALOUD_QUIET = 1200ms).
+    voice.replies().publish(
+        "sess-1",
+        "agent-1",
+        Some("m1"),
+        b"I'm looking at your Friday.",
+        false,
+    );
+    voice.replies().publish_block_boundary("sess-1", "agent-1");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    loop {
+        if engine
+            .spoken
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "I'm looking at your Friday.")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pre-tool sentence must speak immediately on BlockBoundary, got {:?}",
+            engine.spoken.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Talking over / interrupting after the boundary still emits StopPlayback and drops unsaid text.
+    voice.replies().publish(
+        "sess-1",
+        "agent-1",
+        Some("m2"),
+        b"After tool sentence one. Unsaid tail after interrupt",
+        false,
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    voice.replies().publish_turn_cancelled("sess-1", "agent-1");
+
+    let saw_stop = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            if matches!(
+                feed.recv().await,
+                Ok(VoiceConversationFeedEvent::StopPlayback)
+            ) {
+                break true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        saw_stop,
+        "interrupting after BlockBoundary must emit StopPlayback"
+    );
+
+    // Dropping the conversation / stopping the task behaves cleanly with no duplicate pre-tool line.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    task.abort();
+    let spoken = engine.spoken.lock().unwrap().clone();
+    assert_eq!(
+        spoken
+            .iter()
+            .filter(|s| s.as_str() == "I'm looking at your Friday.")
+            .count(),
+        1,
+        "pre-tool sentence must be spoken exactly once, got {spoken:?}"
+    );
+    assert!(
+        !spoken.iter().any(|s| s.contains("Unsaid tail")),
+        "cancelled tail must not be spoken, got {spoken:?}"
+    );
+}
+
 struct TestKeys;
 
 impl VaultKeyResolver for TestKeys {

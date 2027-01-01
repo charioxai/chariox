@@ -2299,6 +2299,7 @@ async fn read_aloud(
                     unsaid = true;
                     splitter.pieces(&piece)
                 }
+                ReplySignal::BlockBoundary => splitter.flush_finished_sentences(),
                 ReplySignal::TurnComplete => {
                     unsaid = false;
                     splitter.finish_turn()
