@@ -1431,6 +1431,25 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 .terminal-os .workflow-run-proof-status li small {
   color: var(--muted);
 }
+.terminal-os .workflow-run-proof-status code.inline {
+  padding: .1em .35em;
+  border-radius: var(--radius-4);
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  font-family: var(--ap-mono);
+  font-size: 0.92em;
+}
+.terminal-os .workflow-run-failure-details {
+  margin-top: var(--size-6);
+}
+.terminal-os .workflow-run-failure-details > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: var(--ap-small, 0.85rem);
+  user-select: none;
+}
+.terminal-os .workflow-run-failure-details > pre {
+  margin-top: var(--size-4);
+}
 .terminal-os .workflow-node-schema > header {
   margin-bottom: var(--size-5);
   color: var(--muted);

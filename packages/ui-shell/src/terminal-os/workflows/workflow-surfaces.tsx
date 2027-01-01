@@ -28,6 +28,12 @@ type WorkflowRun = NonNullable<RuntimeSessionSummary["workflow_runs"]>[number]
 
 const endedWithRoom = (failure: unknown): boolean => (failure as { readonly cause?: unknown } | null)?.cause === "room_ended"
 
+const isProofCheckFailure = (failure: unknown): boolean => (failure as { readonly kind?: unknown } | null)?.kind === "proof_check_failed"
+
+/** Render backtick-wrapped spans as inline code without literal backticks. */
+const renderInlineCodeText = (text: string) =>
+  text.split(/(`[^`\n]+`)/).map((part, index) => /^`[^`\n]+`$/.test(part) ? <code key={index} className="inline">{part.slice(1, -1)}</code> : part)
+
 /** Whether the run still carries all it was started with. A run that passed an entry gate keeps only the gate's text for its steps, and one from a public link had more than a prompt: started again from here, both would run without their input. */
 const carriesItsInput = (run: WorkflowRun): boolean => run.publication_invocation == null
   && (Boolean(run.invocation_prompt?.trim()) || (run.messages != null && !run.messages.some(message => message.message_type === "invocation")))
@@ -112,13 +118,18 @@ export const WorkflowSurface = memo(function WorkflowSurface({ markedRun = null,
                 : `Holding for missing proof (reminder ${nodeRun.proof_check_state.reminder_count ?? 1})`}</strong>
             <ul>
               {(nodeRun.proof_check_state.outcomes ?? []).map((outcome, idx) => <li key={idx} data-outcome-passed={outcome.passed ? "true" : "false"}>
-                <span>{outcome.passed ? "Passed" : "Missing"}: {outcome.label}</span>
-                {outcome.reason ? <small> — {outcome.reason}</small> : null}
+                <span>{outcome.passed ? "Passed" : "Failed"}: {renderInlineCodeText(outcome.label)}</span>
+                {outcome.reason ? <small> — {renderInlineCodeText(outcome.reason)}</small> : null}
               </li>)}
             </ul>
           </section> : null}
           {nodeRun.completion?.output != null || nodeRun.summary ? <pre>{typeof nodeRun.completion?.output?.message === "string" ? nodeRun.completion.output.message : nodeRun.completion?.output != null ? formatWorkflowConsolePayload(nodeRun.completion.output) : nodeRun.summary}</pre> : null}
-        </div>)}{run.final_output != null ? <pre>{formatWorkflowConsolePayload(run.final_output)}</pre> : null}{run.failure_events?.filter(failure => !endedWithRoom(failure)).map((failure, index) => <pre key={index}>{formatWorkflowConsolePayload(failure)}</pre>)}</article></ServiceSection>)}</div> : null}
+        </div>)}{run.final_output != null ? <pre>{formatWorkflowConsolePayload(run.final_output)}</pre> : null}{run.failure_events?.filter(failure => !endedWithRoom(failure)).map((failure, index) => {
+          const hasProofSummary = Boolean(run.node_runs?.some(nodeRun => nodeRun.proof_check_state != null))
+          return hasProofSummary && isProofCheckFailure(failure)
+            ? <details key={index} className="workflow-run-failure-details"><summary>Details</summary><pre>{formatWorkflowConsolePayload(failure)}</pre></details>
+            : <pre key={index}>{formatWorkflowConsolePayload(failure)}</pre>
+        })}</article></ServiceSection>)}</div> : null}
     {surface === "live" ? <>
       {session.workflow_schedules?.filter(schedule => schedule.workflow_id === workflow.id).map(schedule => <ServiceSection key={schedule.id} label={schedule.id}><article key={schedule.id} className="workflow-live-card"><header><span><strong>{schedule.id}</strong><small>{schedule.enabled ? "Active" : "Paused"}</small></span></header><p>{schedule.invocation_prompt}</p><div className="workflow-trigger-row"><span><strong>{schedule.trigger ? JSON.stringify(schedule.trigger) : ""}</strong><small>{schedule.next_run_at_ms ? formatLocaleDateTime(schedule.next_run_at_ms) : schedule.last_status}</small></span><span><ActionControl action="workflow.schedule"><button type="button" className="button-secondary button-compact" onClick={() => run(() => workflowOperations(controller, roomId).setScheduleEnabled(schedule.id, !schedule.enabled))}>{schedule.enabled ? "Pause" : "Resume"}</button></ActionControl><ActionControl action="workflow.schedule"><button type="button" className="button-danger button-compact" onClick={() => run(() => workflowOperations(controller, roomId).removeSchedule(schedule.id))}>Remove</button></ActionControl></span></div></article></ServiceSection>)}
       {session.workflow_publications?.filter(publication => publication.workflow_id === workflow.id).map(publication => <ServiceSection key={publication.id} label={publication.alias || publication.id}><PublicationCard key={publication.id} publication={publication} roomId={roomId} controller={controller} run={run} /></ServiceSection>)}
