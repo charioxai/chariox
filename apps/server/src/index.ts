@@ -33,6 +33,7 @@ import {
 import {
   forwardHumanHttpResult,
   HUMAN_HTTP_FORM_INVOKE_PATH,
+  installHeadWithoutStart,
   installHumanHttpRoutes,
   shouldReturnHumanHtml,
 } from "./publication-human-http.js"
@@ -155,15 +156,18 @@ export const buildServer = (config?: WorkflowPublicationConfig, deps: GatewayDep
     installAgentAppRoutes(app, publication, deps)
   } else {
     const methods = publication.methods?.length ? publication.methods : ["GET", "POST"]
+    if (methods.includes("GET")) installHeadWithoutStart(app, publication.route ?? "/")
     for (const method of methods) {
       app.route({
         method,
         url: publication.route ?? "/",
+        exposeHeadRoute: false,
         handler: async (request, reply) => {
           if (
             humanRootHandlesViewer
-            && shouldReturnHumanHtml(request as unknown as GatewayRequest, publication)
-            && !hasHumanHttpPromptQuery(request.url)
+            && request.method === "GET"
+            && (!hasQueryValue(request.url)
+              || (shouldReturnHumanHtml(request as unknown as GatewayRequest, publication) && !hasHumanHttpPromptQuery(request.url)))
           ) {
             reply.type("text/html; charset=utf-8")
             return publicationViewerPage(publication)
@@ -209,6 +213,11 @@ function isHumanRootGetPublication(publication: WorkflowPublicationConfig) {
   const transport = publication.transport ?? "human_http"
   const methods = publication.methods?.length ? publication.methods : ["GET", "POST"]
   return transport === "human_http" && (publication.route ?? "/") === "/" && methods.includes("GET")
+}
+
+function hasQueryValue(url: string) {
+  const queryIdx = url.indexOf("?")
+  return queryIdx !== -1 && [...new URLSearchParams(url.slice(queryIdx + 1)).values()].some((value) => value.trim())
 }
 
 function hasHumanHttpPromptQuery(url: string) {

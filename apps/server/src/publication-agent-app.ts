@@ -41,6 +41,7 @@ import {
 } from "./publication-caller-claims.js"
 import {
   forwardHumanHttpResult,
+  installHeadWithoutStart,
 } from "./publication-human-http.js"
 import {
   validateInput,
@@ -60,6 +61,7 @@ type AgentAppFastify = {
   route: (options: {
     method: string | string[]
     url: string
+    exposeHeadRoute?: boolean
     handler: (request: AgentAppRequest, reply: AgentAppReply) => unknown
   }) => unknown
 }
@@ -168,9 +170,11 @@ export function installAgentAppRoutes(
 ): void {
   if (!isAgentAppPublication(publication)) return
   for (const route of publication.agent_app?.routes ?? []) {
+    installHeadWithoutStart(app as never, route.path)
     app.route({
       method: "GET",
       url: route.path,
+      exposeHeadRoute: false,
       handler: async (request, reply) => invokeAgentAppRoute(route, request, reply, publication, deps),
     })
   }

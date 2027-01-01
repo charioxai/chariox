@@ -154,6 +154,15 @@ function normalizePollMs(value: number | null | undefined): number {
     : 500
 }
 
+type HeadRouteApp = {
+  route: (options: { method: "HEAD"; url: string; handler: (request: unknown, reply: { send: () => unknown }) => unknown }) => unknown
+}
+
+/** HEAD asks whether an address is there. Fastify would answer it by running the GET handler, which starts the workflow. */
+export function installHeadWithoutStart(app: HeadRouteApp, url: string) {
+  app.route({ method: "HEAD", url, handler: async (_request, reply) => reply.send() })
+}
+
 export function shouldReturnHumanHtml(
   request: GatewayRequest,
   publication: WorkflowPublicationConfig,

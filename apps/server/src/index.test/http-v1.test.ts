@@ -58,6 +58,37 @@ test("HTTP V1 keeps GET address-bar and POST form/API invocation on one trigger"
   }
 })
 
+test("reading a published address never starts its workflow", async () => {
+  const inputs: unknown[] = []
+  const deps = { invokeWorkflow: async (invocation: { input: unknown }) => {
+    inputs.push(invocation.input)
+    return { accepted: true, workflow_run: { id: `run-${inputs.length}`, status: "Completed", final_output: { message: "done" } } }
+  } }
+  const root = buildServer({ ...baseConfig, transport: "human_http", route: "/", methods: ["GET", "POST"], parser: { kind: "query_params" }, mode: "async" }, deps)
+  const own = buildServer({ ...baseConfig, transport: "human_http", route: "/run", methods: ["GET"], parser: { kind: "query_params" }, mode: "async" }, deps)
+  try {
+    for (const accept of [undefined, "*/*", "application/json", "text/html"]) {
+      for (const url of ["/", "/?", "/?prompt=", "/?prompt=%20"]) {
+        const page = await root.app.inject({ method: "GET", url, headers: accept ? { accept } : {} })
+        assert.equal(page.statusCode, 200)
+        assert.match(page.body, /class="publication-viewer/, `GET ${url} for ${accept} shows the page`)
+      }
+    }
+    for (const [server, url] of [[root, "/"], [root, "/?prompt=review"], [own, "/run"], [own, "/run?prompt=review"]] as const) {
+      const head = await server.app.inject({ method: "HEAD", url })
+      assert.deepEqual([head.statusCode, head.body], [200, ""])
+    }
+    assert.deepEqual(inputs, [])
+
+    assert.equal((await root.app.inject({ method: "GET", url: "/?prompt=review" })).statusCode, 200)
+    assert.equal((await own.app.inject({ method: "GET", url: "/run" })).statusCode, 200)
+    assert.equal(inputs.length, 2, "a question at the root and a route of its own still start the workflow")
+  } finally {
+    await root.app.close()
+    await own.app.close()
+  }
+})
+
 test("HTTP V1 retains supported request parsers", async () => {
   const cases: Array<{
     config: WorkflowPublicationConfig
