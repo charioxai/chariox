@@ -24,3 +24,4 @@ packages/app-wasm-worker
 packages/app-node-worker
 packages/app-sdk-rust
 packages/app-sdk-tools
+packages/app-sdk-js/template

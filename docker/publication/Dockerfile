@@ -74,6 +74,7 @@ COPY packages/app-wasm-worker packages/app-wasm-worker
 COPY packages/app-node-worker packages/app-node-worker
 COPY packages/app-sdk-rust packages/app-sdk-rust
 COPY packages/app-sdk-tools packages/app-sdk-tools
+COPY packages/app-sdk-js/template packages/app-sdk-js/template
 COPY deploy/runtime-release/extract-release.py deploy/runtime-release/extract-release.py
 COPY packages/device-interface packages/device-interface
 COPY packages/event-protocol packages/event-protocol
