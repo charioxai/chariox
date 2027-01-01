@@ -510,3 +510,76 @@ fn forgotten_offline_machine_survives_restart_within_24h_and_is_restored_by_appr
         "unexpected error: {expired_err}"
     );
 }
+
+#[test]
+fn forgotten_pending_machine_unlinked_by_directory_stays_pending_after_undo() {
+    crate::test_support::isolated_env_test!();
+    let now_ms = crate::session::unix_epoch_ms();
+    let two_hours_ago = now_ms.saturating_sub(2 * 60 * 60 * 1000);
+    let directory = "https://cloud.test/account/realm".to_string();
+    DaemonConfig::update_machine_registry(|registry| {
+        registry.push(crate::config::PersistedMachineRegistration {
+            machine_id: "machine-pending-unlinked".to_string(),
+            approved: false,
+            last_seen_ms: two_hours_ago,
+            display_name: Some("pending-mac".to_string()),
+            directory: Some(directory.clone()),
+            public_key_thumbprint: None,
+            paired_at_ms: None,
+        });
+    })
+    .expect("persist pending machine");
+
+    let harness = LocalRouterTestHarness::with_config(DaemonConfig::for_tests());
+    // Two directory reads without the machine mark it unlinked; forget_unlinked drops it and
+    // records it in the 24-hour forgotten_machines Undo list.
+    let unlinked = harness.with_app_mut(|app| {
+        let store = app.remote_relay_inventory_projection_store();
+        store.record_directory_machines(&directory, Some(std::collections::BTreeSet::new()));
+        store.record_directory_machines(&directory, Some(std::collections::BTreeSet::new()));
+        let ids = [String::from("machine-pending-unlinked")];
+        store.gone_machines(&directory, ids.iter())
+    });
+    assert!(unlinked.contains("machine-pending-unlinked"));
+    DaemonConfig::update_machine_presence(|registry, forgotten| {
+        let dropped =
+            crate::runtime::machine_presence::forget_unlinked(registry, &directory, &unlinked);
+        for entry in dropped {
+            crate::config::record_forgotten_machine_in(forgotten, entry, now_ms);
+        }
+        crate::config::prune_forgotten_machines_in(forgotten, registry, now_ms);
+    })
+    .expect("forget unlinked pending machine");
+    assert!(DaemonConfig::machine_registry_entries().is_empty());
+
+    // Undo (forgotten_only: true) must restore the machine with its original Pending state,
+    // never auto-approving a machine that was never approved.
+    match harness
+        .dispatch(LocalDaemonRequest::ApproveRemoteMachine(
+            crate::local::ApproveRemoteMachineRequest {
+                machine_ref: "machine-pending-unlinked".to_string(),
+                forgotten_only: true,
+            },
+        ))
+        .expect("undo of unlinked pending machine must succeed")
+    {
+        LocalDaemonResponse::RemoteMachineApproved { machine } => {
+            assert_eq!(machine.machine_id, "machine-pending-unlinked");
+            assert_eq!(
+                machine.trust_status,
+                crate::local::RemoteMachineTrustStatus::Pending
+            );
+            assert!(machine.pending);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    let restored = DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .find(|entry| entry.machine_id == "machine-pending-unlinked")
+        .expect("restored pending machine must be persisted");
+    assert!(
+        !restored.approved,
+        "Undo must preserve approved=false for a machine that was never approved"
+    );
+}

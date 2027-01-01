@@ -692,9 +692,6 @@ pub struct KernelRuntimeOwnedState {
     pub unconfirmed_prompts_shown: Arc<std::sync::Mutex<BTreeMap<String, (String, &'static str)>>>,
     /// Running provider runs whose working directory the sweep has seen as a git worktree.
     pub git_workspaces_seen: Arc<std::sync::Mutex<BTreeSet<String>>>,
-    /// Recently forgotten remote machine registrations kept in memory for undo-forget parity.
-    pub forgotten_remote_machines:
-        Arc<std::sync::Mutex<BTreeMap<String, crate::config::PersistedMachineRegistration>>>,
     pub room_display_leases: room_shared_display::RoomDisplayLeases,
     pub room_secret_observations: room_secret_observation::RoomSecretObservations,
     pub kernel_browser_secret_observations: room_secret_observation::RoomSecretObservations,
@@ -1771,7 +1768,6 @@ impl KernelRuntimeState {
                 )),
                 outside_waits: Default::default(),
                 sudo_turns: sudo_windows.store(),
-                forgotten_remote_machines: Default::default(),
                 agent_auth_registrations: Default::default(),
                 sudo_timers: Default::default(),
                 pending_machine_acquires: Default::default(),

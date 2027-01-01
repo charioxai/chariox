@@ -224,34 +224,62 @@ impl DaemonConfig {
         )
     }
 
-    /// Restores a previously forgotten machine registration (undo-forget) and clears its lease revocation.
-    pub fn restore_remote_machine(
-        entry: PersistedMachineRegistration,
+    /// Atomically resolves and restores a persisted forgotten remote machine still inside the
+    /// 24-hour Undo window in one config write. When `force_approve` is false (`forgotten_only`
+    /// Undo), the entry's prior `approved` flag is preserved instead of elevating a Pending
+    /// machine. `on_restored` runs once the save succeeds, while the config lock is still held.
+    pub fn restore_forgotten_remote_machine(
+        machine_ref: &str,
+        now_ms: u64,
+        force_approve: bool,
         on_restored: impl FnOnce(&PersistedMachineRegistration),
-    ) -> Result<PersistedMachineRegistration, DaemonError> {
-        validate_non_empty("machine_id", &entry.machine_id)?;
-        let restored = entry.clone();
+    ) -> Result<Result<PersistedMachineRegistration, String>, DaemonError> {
         update_persisted_daemon_config_then(
             "restore forgotten machine",
             |persisted| {
-                if let Some(existing) = persisted
-                    .machines
-                    .iter_mut()
-                    .find(|item| item.machine_id == entry.machine_id)
-                {
-                    *existing = entry.clone();
-                } else {
-                    persisted.machines.push(entry.clone());
+                persisted.forgotten_machines.retain(|item| {
+                    now_ms.saturating_sub(item.forgotten_at_ms) <= FORGOTTEN_MACHINE_UNDO_WINDOW_MS
+                });
+                match forgotten_machine_key(&persisted.forgotten_machines, machine_ref) {
+                    Ok(key) => {
+                        let Some(index) = persisted
+                            .forgotten_machines
+                            .iter()
+                            .position(|item| item.entry.machine_id == key)
+                        else {
+                            return Ok(Err(format!(
+                                "no machine named `{}` was forgotten on this kernel",
+                                machine_ref.trim()
+                            )));
+                        };
+                        let mut entry = persisted.forgotten_machines.remove(index).entry;
+                        if force_approve {
+                            entry.approved = true;
+                        }
+                        if let Some(existing) = persisted
+                            .machines
+                            .iter_mut()
+                            .find(|item| item.machine_id == entry.machine_id)
+                        {
+                            *existing = entry.clone();
+                        } else {
+                            persisted.machines.push(entry.clone());
+                        }
+                        if entry.approved {
+                            persisted
+                                .revoked_worker_machines
+                                .retain(|revoked| revoked != &entry.machine_id);
+                        }
+                        Ok(Ok(entry))
+                    }
+                    Err(message) => Ok(Err(message)),
                 }
-                persisted
-                    .revoked_worker_machines
-                    .retain(|revoked| revoked != &entry.machine_id);
-                persisted
-                    .forgotten_machines
-                    .retain(|item| item.entry.machine_id != entry.machine_id);
-                Ok(entry)
             },
-            |_| on_restored(&restored),
+            |outcome| {
+                if let Ok(entry) = outcome.as_ref() {
+                    on_restored(entry);
+                }
+            },
         )
     }
 
@@ -267,48 +295,17 @@ impl DaemonConfig {
         })
     }
 
-    /// Drops a persisted forgotten entry by machine id (for example when taken from memory).
-    pub fn drop_forgotten_remote_machine(machine_id: &str) -> Result<(), DaemonError> {
-        update_persisted_daemon_config("drop forgotten machine", |persisted| {
-            persisted
-                .forgotten_machines
-                .retain(|item| item.entry.machine_id != machine_id);
-            Ok(())
-        })
-    }
-
-    /// Atomically resolves and removes a persisted forgotten remote machine still inside the
-    /// 24-hour Undo window, by machine id or unambiguous display name.
-    pub fn take_forgotten_remote_machine_strict(
-        machine_ref: &str,
-        now_ms: u64,
-    ) -> Result<PersistedMachineRegistration, String> {
-        let mut taken: Result<PersistedMachineRegistration, String> = Err(format!(
-            "no machine named `{}` was forgotten on this kernel",
-            machine_ref.trim()
-        ));
-        update_persisted_daemon_config("take forgotten machine", |persisted| {
-            persisted.forgotten_machines.retain(|item| {
+    /// Resolves a forgotten machine inside the 24-hour Undo window without removing it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn forgotten_remote_machine_id(machine_ref: &str, now_ms: u64) -> Result<String, String> {
+        let forgotten: Vec<PersistedForgottenMachine> = load_persisted_daemon_config()
+            .forgotten_machines
+            .into_iter()
+            .filter(|item| {
                 now_ms.saturating_sub(item.forgotten_at_ms) <= FORGOTTEN_MACHINE_UNDO_WINDOW_MS
-            });
-            match forgotten_machine_key(&persisted.forgotten_machines, machine_ref) {
-                Ok(key) => {
-                    if let Some(index) = persisted
-                        .forgotten_machines
-                        .iter()
-                        .position(|item| item.entry.machine_id == key)
-                    {
-                        taken = Ok(persisted.forgotten_machines.remove(index).entry);
-                    }
-                }
-                Err(message) => {
-                    taken = Err(message);
-                }
-            }
-            Ok(())
-        })
-        .map_err(|error| error.to_string())?;
-        taken
+            })
+            .collect();
+        forgotten_machine_key(&forgotten, machine_ref)
     }
 
     /// Lets `update` change the machine registry and persisted forgotten-machine Undo records

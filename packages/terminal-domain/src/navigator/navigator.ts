@@ -1574,40 +1574,45 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
         return pending
       },
       async undoKernelRemoval(removal: PendingKernelRemoval) {
-        const beforeKernelIds = new Set(kernels.get().order)
+        // Row 2325: removing an offline machine also asked connected kernels to forget it, so
+        // Undo restores only removal.machineId on connected kernels before completing the Cloud
+        // undo. Unexpected failures (e.g. locked kernel, timeout) surface with the machine name
+        // and leave the Cloud pending removal intact so Undo can be pressed again.
+        const machineId = typeof removal.machineId === "string" ? removal.machineId.trim() : ""
+        let restoredOnAny = false
+        if (machineId) {
+          const currentMachines = machines.get()
+          const online = onlineMachineIds(kernels.get())
+          const needsRestore = !online.has(machineId)
+            && !(currentMachines.phase === "known" && machineId in currentMachines.listed)
+          if (needsRestore) {
+            const readyConnections = [...connections.entries()].filter(([id, connection]) =>
+              connection.link.status().state === "ready" && !machinesRefused.has(id))
+            if (readyConnections.length > 0) {
+              const request = approveMachineRequest(machineId, { forgottenOnly: true })
+              const notForgotten = (message: string, code?: string | null) =>
+                code === "local_transport_error" && message.includes("was forgotten on this kernel")
+              const results = await Promise.allSettled(readyConnections.map(([, { link }]) =>
+                link.send(request, { timeoutMs: answerWaitMs, expectedFailure: notForgotten })))
+              const unexpectedFailures: string[] = []
+              for (const result of results) {
+                if (result.status === "fulfilled") {
+                  restoredOnAny = true
+                } else {
+                  const reason = errorReason(result.reason)
+                  const code = (result.reason as { code?: string | null } | null)?.code ?? null
+                  if (!notForgotten(reason, code)) unexpectedFailures.push(reason)
+                }
+              }
+              if (unexpectedFailures.length > 0) {
+                const detail = unexpectedFailures[0]
+                throw new Error(detail ? `Could not restore ${removal.kernelName}. ${detail}` : `Could not restore ${removal.kernelName}. Try again.`)
+              }
+            }
+          }
+        }
         await deps.directory.undoRemoval!(removal)
         await Promise.all([syncDirectory(), syncKernelRemovals()])
-        // Row 2325: removing an offline machine also asked connected kernels to forget it, so
-        // Undo restores that forgotten entry on connected kernels while leaving online and
-        // reconnecting Undo untouched.
-        const currentKernels = kernels.get()
-        const restoredMachineIds = new Set<string>()
-        if (typeof removal.machineId === "string" && removal.machineId.trim()) {
-          restoredMachineIds.add(removal.machineId.trim())
-        }
-        for (const id of currentKernels.order) {
-          if (beforeKernelIds.has(id)) continue
-          const machineId = currentKernels.byId[id]?.machineId
-          if (machineId) restoredMachineIds.add(machineId)
-        }
-        if (restoredMachineIds.size === 0) return
-        const currentMachines = machines.get()
-        const online = onlineMachineIds(currentKernels)
-        const offlineToRestore = [...restoredMachineIds].filter(machineId =>
-          !online.has(machineId) && !(currentMachines.phase === "known" && machineId in currentMachines.listed))
-        if (offlineToRestore.length === 0) return
-        const readyConnections = [...connections.entries()].filter(([id, connection]) =>
-          connection.link.status().state === "ready" && !machinesRefused.has(id))
-        if (readyConnections.length === 0) return
-        let restoredOnAny = false
-        for (const machineId of offlineToRestore) {
-          const request = approveMachineRequest(machineId, { forgottenOnly: true })
-          const notForgotten = (message: string, code?: string | null) =>
-            code === "local_transport_error" && message.includes("was forgotten on this kernel")
-          const results = await Promise.allSettled(readyConnections.map(([, { link }]) =>
-            link.send(request, { timeoutMs: answerWaitMs, expectedFailure: notForgotten })))
-          if (results.some(result => result.status === "fulfilled")) restoredOnAny = true
-        }
         if (restoredOnAny && machinesFrom !== null) await connections.get(machinesFrom)?.machines.refresh()
       },
     } : {}),
