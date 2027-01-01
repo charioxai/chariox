@@ -651,6 +651,7 @@ impl KernelRuntimeState {
                     message: String::new(),
                     urgent: true,
                     reply_requested: false,
+                    notify: None,
                 },
                 request_id.to_owned(),
             )

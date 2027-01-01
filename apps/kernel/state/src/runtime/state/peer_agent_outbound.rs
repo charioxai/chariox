@@ -26,7 +26,6 @@ pub struct PeerRoomWorkflowStart<'a> {
     pub workflow_ref: &'a str,
     pub endpoint_ref: &'a str,
     pub prompt: Option<String>,
-    pub notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     pub request_id: String,
 }
 
@@ -184,6 +183,7 @@ pub struct RoomPeerSpawn {
     pub effort: Option<String>,
     pub alias: Option<String>,
     pub prompt: Option<String>,
+    pub notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     pub permission_level: Option<crate::provider::AgentPermissionLevel>,
     /// Names the call across turns, as `agent spawn --command-id` does on this kernel.
     pub command_id: Option<String>,
