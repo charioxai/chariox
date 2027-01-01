@@ -3682,10 +3682,23 @@ export class Mirror2 {
     const x0 = Math.max(0, Math.floor(Math.min(...boxes.map(b => area(b)[0])))), y0 = Math.max(0, Math.floor(Math.min(...boxes.map(b => area(b)[1]))));
     const x1 = Math.min(viewport.width, Math.ceil(Math.max(...boxes.map(b => area(b)[0] + area(b)[2])))), y1 = Math.min(viewport.height, Math.ceil(Math.max(...boxes.map(b => area(b)[1] + area(b)[3]))));
     if (x1 <= x0 || y1 <= y0) return out;
+    const readScroll = async () => {
+      const pos = await this.evaluate(world, '[window.scrollX,window.scrollY]').catch(() => null);
+      return Array.isArray(pos) && pos.length === 2 && Number.isFinite(pos[0]) && Number.isFinite(pos[1]) ? pos : null;
+    };
+    const scrollBefore = boxes.find(b => Array.isArray(b.scroll) && b.scroll.length === 2)?.scroll ?? await readScroll();
+    if (stream.movedAt !== scrollMark) { stream.tilesPending = true; return out; }
     const clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0, scale: 1 };
     const masks = await captureRegionMasks(world.connection, world.sessionId);
     const captured = await this.host.screenshot(tab, clip);
     const protectedRegions = await masks.afterCapture({ width: viewport.width * scale, height: viewport.height * scale });
+    const scrollAfter = scrollBefore ? await readScroll() : null;
+    const scrolledMidCapture = stream.movedAt !== scrollMark || Boolean(scrollBefore && scrollAfter && (Math.abs(scrollAfter[0] - scrollBefore[0]) > 1 || Math.abs(scrollAfter[1] - scrollBefore[1]) > 1));
+    if (scrolledMidCapture) {
+      stream.tilesPending = true;
+      stream.tilesAt = Math.min(stream.tilesAt, Date.now() - TILE_REFRESH_MS + 150);
+      return out;
+    }
     // Re-read videoLayers after the screenshot so a backdrop or modal that appeared or vanished mid-capture is discarded
     // instead of applying stale withoutLayers() math to the wrong pixels.
     const racedVideos = new Set();

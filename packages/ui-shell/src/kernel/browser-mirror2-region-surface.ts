@@ -4,7 +4,7 @@ import type { Mirror2RegionGeometry, Mirror2RegionSurface } from './browser-mirr
 import { FILM_BELOW_ATTRIBUTE, FILM_KEY_COLOUR, type FilmHole, type FilmSpot } from './browser-mirror2-film-below.js'
 import {regionVideoWriter} from './browser-mirror2-region-video.js'
 import {browserDisplayTiming} from '@chariox/kernel-transport/browser-room-display-timing'
-import { withoutLayersFilter } from './browser-mirror2-region-layers.js'
+import { hasOverlayOver, withoutLayersFilter } from './browser-mirror2-region-layers.js'
 import { ancestorClipRect, dropLayersFilter, putLayersFilter, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
 import { keepTileInkLayout, paddingOrigin, registerTileInkPositionGuard, tileInkSlot } from './browser-mirror2-tile-ink.js'
 
@@ -929,8 +929,12 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     closed = true; wakeAckWaiters(); off(); placeWatchOff(); fsSyncOff(); fsSyncOff = () => {}; fsSyncDoc = undefined; layersSyncOff(); layersSyncOff = () => {}; layersSyncDoc = undefined; hole?.close(); clearTimeout(layersTimer)
     if (workerCallback !== undefined) video.cancelVideoFrameCallback?.(workerCallback)
     workerCallback = undefined
-    const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected)
-    const holdInPlaceVideo = Boolean(!preserveFrame && !overlay && originalVideo && !holdDirectVideo && stream && shownAt && element.isConnected)
+    // Screen-cutout (layered or composited overlay) frames already contain any fixed notice, sticky header, or modal
+    // sitting over the video; freezing such a frame into a retirement hold would duplicate the notice once the video scrolls.
+    const layeredObstructed = Boolean((shownAt?.layered || overlay) && hasOverlayOver(element))
+    if (layeredObstructed && originalVideo) releaseInPlaceHold(originalVideo)
+    const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected && !layeredObstructed)
+    const holdInPlaceVideo = Boolean(!preserveFrame && !overlay && originalVideo && !holdDirectVideo && stream && shownAt && element.isConnected && !layeredObstructed)
     const heldBox = (): { doc: Document; box: PatchBox } | null => {
       if (!element.isConnected) return null
       const r = rootRect(element, owner), view = r.doc.defaultView
@@ -940,7 +944,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       return box.shown ? { doc: r.doc, box } : null
     }
     // Asked before a picture is captured and encoded: a region that retires off-screen, clipped away, or covered by fullscreen needs none.
-    const hold = !coveredByFullscreen(element, owner) && (holdDirectVideo || (overlay && stream && validPlacement)) ? heldBox() : null
+    const hold = !coveredByFullscreen(element, owner) && !layeredObstructed && (holdDirectVideo || (overlay && stream && validPlacement)) ? heldBox() : null
     const willHold = Boolean(hold || (shadow && element === element.ownerDocument.body && stream))
     // Capture in-place retirement still for non-overlay <video> BEFORE detaching srcObject / stopping tracks,
     // staying inside DOM stacking order (never a top-layer popover) so sticky headers/controls stay above the video

@@ -78,6 +78,51 @@ function layersOver(video: Element): Layer[] {
   return found.map(layer).filter(one => one !== null)
 }
 
+/** True when an opaque or visible fixed/sticky overlay (cookie notice, header, modal, shadow host) covers any sampled point over `video`. */
+export function hasOverlayOver(video: Element): boolean {
+  const view = video.ownerDocument.defaultView, own = video.getBoundingClientRect(), root = video.getRootNode() as Document | ShadowRoot
+  if (!view || typeof root.elementsFromPoint !== 'function') return false
+  const clip = ancestorClipRect(video, view.frameElement?.ownerDocument ?? video.ownerDocument)
+  const left = Math.max(0, own.left, clip?.left ?? 0), top = Math.max(0, own.top, clip?.top ?? 0)
+  const right = Math.min(view.innerWidth, own.right, clip?.right ?? Infinity), bottom = Math.min(view.innerHeight, own.bottom, clip?.bottom ?? Infinity)
+  if (!(right - left > 2 && bottom - top > 2)) return false
+  const isOwnPatch = (at: Element): boolean =>
+    at.hasAttribute?.('data-chariox-region-video') || at.hasAttribute?.('data-chariox-region-held') || at.hasAttribute?.('data-chariox-region-backdrop')
+  const fixedOrSticky = (at: Element): boolean => {
+    for (let up: Element | null = at; up && !up.contains(video); up = up.parentElement) {
+      const pos = styleOf(up).position
+      if (pos === 'fixed' || pos === 'sticky') return true
+    }
+    return false
+  }
+  const coverKind = (at: Element): boolean => {
+    if (at === video || isOwnPatch(at) || at.contains(video) || video.contains(at)) return false
+    const style = styleOf(at)
+    if (style.visibility !== 'visible') return false
+    let opacity = 1
+    for (let up: Element | null = at; up && !up.contains(video); up = up.parentElement) {
+      const raw = styleOf(up).opacity
+      opacity *= raw === '' || raw === undefined ? 1 : Number(raw)
+    }
+    if (opacity <= 0.01) return false
+    if ((at as Element & { shadowRoot?: ShadowRoot | null }).shadowRoot != null) return true
+    const isMedia = at.localName === 'img' || at.localName === 'video' || at.localName === 'canvas' || at.localName === 'iframe' || at.localName === 'svg'
+    const hasBgImage = Boolean(style.backgroundImage && style.backgroundImage !== 'none')
+    const plain = COLOUR.exec(style.backgroundColor), wide = plain ? null : WIDE.exec(style.backgroundColor)
+    const alpha = plain || wide ? Number((plain ?? wide)![4] ?? 1) * opacity : 0
+    if (opacity >= 0.9 && (isMedia || hasBgImage || alpha >= 0.9)) return true
+    if (fixedOrSticky(at) && (isMedia || hasBgImage || alpha > 0.01 || Boolean(style.backdropFilter && style.backdropFilter !== 'none'))) return true
+    return false
+  }
+  const points: ReadonlyArray<readonly [number, number]> = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95], [0.5, 0.05], [0.5, 0.95], [0.05, 0.5], [0.95, 0.5]]
+  for (const [fx, fy] of points) {
+    const hits = root.elementsFromPoint(left + (right - left) * fx, top + (bottom - top) * fy), idx = hits.indexOf(video)
+    if (idx < 0) continue
+    if (hits.slice(0, idx).some(coverKind)) return true
+  }
+  return false
+}
+
 /** The filter that takes the layers out again: shown = keep x video + added, so video = (shown - added) / keep. Null without layers. */
 export function withoutLayersFilter(video: Element): string | null {
   let keep = 1, added = 0

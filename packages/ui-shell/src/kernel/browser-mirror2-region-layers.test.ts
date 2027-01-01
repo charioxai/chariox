@@ -231,6 +231,48 @@ test('Row 3087: DOM removal of a backdrop via Mirror2RegionSlots.apply drops the
   }
 })
 
+test('layered video retiring while partially covered by a fixed cookie notice skips in-place hold still so the notice is never duplicated on scroll', async () => {
+  const { doc, body, makeEl } = makeLayersDom()
+  const video = makeEl('video', body, rect(40, 200, 500, 500))
+  const cookieNotice = makeEl('div', body, rect(0, 480, 460, 220), { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)', opacity: '1' })
+  const hitIn = (el: any, x: number, y: number) => {
+    const r = el.getBoundingClientRect()
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+  }
+  doc.elementsFromPoint = (x: number, y: number) => {
+    const stack: any[] = [video, body, doc.documentElement]
+    if (cookieNotice.isConnected && hitIn(cookieNotice, x, y)) stack.unshift(cookieNotice)
+    return stack
+  }
+
+  const makeCanvas = () => {
+    const c: any = {
+      width: 500, height: 500, dataset: {} as Record<string, string>, style: makeStyleBag(), ownerDocument: owner,
+      getContext: () => ({ clearRect() {}, drawImage() {} }),
+      toDataURL: () => 'data:image/jpeg;base64,FAKE_COOKIE_FRAME',
+      captureStream: () => ({ getVideoTracks: () => [{ requestFrame() {}, stop() {} }], getTracks: () => [{ stop() {} }] }),
+    }
+    return c
+  }
+  const owner: any = {
+    nodeType: 9,
+    defaultView: { devicePixelRatio: 1 },
+    createElement: (tag: string) => (tag === 'canvas' ? makeCanvas() : makeEl(tag, null, rect(0, 0, 0, 0))),
+  }
+  const surface = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
+  const src = makeCanvas()
+  surface.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
+  surface.close()
+  assert.equal(video.style.getPropertyValue('background-image'), '', 'layered video obstructed by fixed cookie notice must not freeze a retirement still')
+
+  // Once unobstructed (cookie notice gone / scrolled clear), layered video still captures its in-place hold cleanly.
+  cookieNotice.remove()
+  const surface2 = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
+  surface2.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
+  surface2.close()
+  assert.match(video.style.getPropertyValue('background-image'), /^url\("data:image\/jpeg/, 'unobstructed video keeps in-place retirement hold')
+})
+
 test('Row 3087: fading backdrop whose final layered frame arrives inside the 120 ms throttle window clears on trailing recheck', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { doc, body, makeEl } = makeLayersDom()

@@ -53,10 +53,13 @@ function makeObserverHarness(videosSpec, innerWidth = 1338, innerHeight = 575) {
   }
   const defaultStyle = {
     display: 'block', visibility: 'visible', opacity: '1',
-    position: 'static', overflowX: 'visible', overflowY: 'visible',
+    position: 'static', zIndex: 'auto', overflowX: 'visible', overflowY: 'visible',
     transform: 'none', perspective: 'none', filter: 'none', backdropFilter: 'none',
     rotate: 'none', scale: 'none', translate: 'none', contain: 'none', willChange: 'auto',
     contentVisibility: 'visible', mixBlendMode: 'normal', fontFamily: 'sans-serif',
+    clipPath: 'none', maskImage: 'none', webkitMaskImage: 'none',
+    backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none', pointerEvents: 'auto', isolation: 'auto',
+    borderTopLeftRadius: '0px', borderTopRightRadius: '0px', borderBottomRightRadius: '0px', borderBottomLeftRadius: '0px',
     paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
     borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
   };
@@ -95,6 +98,7 @@ function makeObserverHarness(videosSpec, innerWidth = 1338, innerHeight = 575) {
       controls: false,
       getAttribute: (name) => attrs.find(a => a.name === name)?.value ?? null,
       hasAttribute: (name) => attrs.some(a => a.name === name),
+      contains: (other) => { for (let cur = other; cur; cur = cur.parentNode) if (cur === node) return true; return false; },
       getRootNode: () => doc,
       getBoundingClientRect: () => ({ x: rect.x, y: rect.y, left: rect.x, top: rect.y, width: rect.width, height: rect.height, right: rect.x + rect.width, bottom: rect.y + rect.height }),
       matches: () => false,
@@ -161,7 +165,7 @@ function makeObserverHarness(videosSpec, innerWidth = 1338, innerHeight = 575) {
     obs.dispose();
     throw err;
   }
-  return { obs, snap, doc, videoNodes };
+  return { obs, snap, doc, body, makeNode, videoNodes };
 }
 
 test('Row 2842: observer opaqueBoxes(true) emits bounded near-viewport ready videos, excludes far/unloaded/poster-0, and wakes only on near loadeddata', () => {
@@ -816,6 +820,145 @@ test('drop-shadow-only filter marks video as drop_shadow(_ancestor) with video:t
   }
 });
 
+test('drop-shadow paired with clip-path or border-radius stays distorted as filter(_ancestor) and disables video fallback stills', () => {
+  const { obs, snap } = makeObserverHarness([
+    {
+      id: 'vid-ds-rounded-self',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ filter: 'drop-shadow(0px 8px 16px rgba(0, 0, 0, 0.2))' }],
+      style: { borderTopLeftRadius: '16px', borderTopRightRadius: '16px', borderBottomRightRadius: '16px', borderBottomLeftRadius: '16px' },
+    },
+    {
+      id: 'vid-ds-rounded-parent',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ filter: 'drop-shadow(0px 8px 16px rgba(0, 0, 0, 0.2))', overflowX: 'hidden', overflowY: 'hidden', borderTopLeftRadius: '12px' }],
+    },
+    {
+      id: 'vid-ds-clip-parent',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ filter: 'drop-shadow(0px 8px 16px rgba(0, 0, 0, 0.2))', clipPath: 'inset(0px round 16px)' }],
+    },
+    {
+      id: 'vid-ds-clip-self',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      style: { filter: 'drop-shadow(0px 8px 16px rgba(0, 0, 0, 0.2))', clipPath: 'circle(50%)' },
+    },
+    {
+      id: 'vid-plain-rounded',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      style: { borderTopLeftRadius: '16px' },
+    },
+  ]);
+
+  const idOf = domId => snap.nodes.find(n => n.attrs?.id === domId)?.id;
+  try {
+    const boxes = new Map(Array.from(obs.opaqueBoxes()).map(b => [b.id, b]));
+
+    assert.equal(boxes.get(idOf('vid-ds-rounded-self'))?.distorted, 'filter_ancestor');
+    assert.equal(boxes.get(idOf('vid-ds-rounded-self'))?.video, undefined);
+
+    assert.equal(boxes.get(idOf('vid-ds-rounded-parent'))?.distorted, 'filter_ancestor');
+    assert.equal(boxes.get(idOf('vid-ds-rounded-parent'))?.video, undefined);
+
+    assert.equal(boxes.get(idOf('vid-ds-clip-parent'))?.distorted, 'filter_ancestor');
+    assert.equal(boxes.get(idOf('vid-ds-clip-parent'))?.video, undefined);
+
+    assert.equal(boxes.get(idOf('vid-ds-clip-self'))?.distorted, 'filter');
+    assert.equal(boxes.get(idOf('vid-ds-clip-self'))?.video, undefined);
+
+    assert.equal(boxes.get(idOf('vid-plain-rounded'))?.distorted, undefined);
+    assert.equal(boxes.get(idOf('vid-plain-rounded'))?.video, true);
+  } finally {
+    obs.dispose();
+  }
+});
+
+test('partial fixed cookie notice or sticky header over a video (with or without drop-shadow) blocks viewport-crop stills until scrolled clear', () => {
+  const shadowRect = { x: 200, y: 220, width: 640, height: 350 };
+  const plainRect = { x: 200, y: 220, width: 640, height: 350 };
+  const { obs, snap, doc, body, makeNode, videoNodes } = makeObserverHarness([
+    {
+      id: 'vid-shadow',
+      rect: shadowRect,
+      readyState: 4, videoWidth: 1080, videoHeight: 675,
+      ancestors: [{ filter: 'drop-shadow(rgba(0, 0, 0, 0.1) 0px 16px 32px)' }],
+    },
+    {
+      id: 'vid-plain',
+      rect: plainRect,
+      readyState: 4, videoWidth: 1080, videoHeight: 675,
+    },
+  ], 1280, 720);
+
+  const shadowVid = videoNodes.get('vid-shadow');
+  const plainVid = videoNodes.get('vid-plain');
+  shadowVid.getBoundingClientRect = () => ({ x: shadowRect.x, y: shadowRect.y, left: shadowRect.x, top: shadowRect.y, width: shadowRect.width, height: shadowRect.height, right: shadowRect.x + shadowRect.width, bottom: shadowRect.y + shadowRect.height });
+  plainVid.getBoundingClientRect = () => ({ x: plainRect.x, y: plainRect.y, left: plainRect.x, top: plainRect.y, width: plainRect.width, height: plainRect.height, right: plainRect.x + plainRect.width, bottom: plainRect.y + plainRect.height });
+
+  // Fixed cookie banner sitting across the bottom-center/bottom-left of the viewport (partially overlapping y=500..570 of video)
+  const cookieNotice = makeNode('div', body, { x: 0, y: 500, width: 520, height: 220 }, {});
+  Object.assign(cookieNotice._style, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
+  // Narrow bottom-center fixed notice (tests midpoint sampling, misses corners)
+  const centerNotice = makeNode('div', body, { x: 420, y: 520, width: 200, height: 180 }, {});
+  Object.assign(centerNotice._style, { position: 'fixed', backgroundColor: 'rgba(255, 255, 255, 0.85)' });
+  // Shadow DOM cookie banner host: position:static, transparent background on host (real opaque white card lives inside shadowRoot)
+  const openShadowBanner = makeNode('div', body, { x: 0, y: 480, width: 520, height: 240 }, {});
+  openShadowBanner.shadowRoot = { mode: 'open' };
+  // Closed Shadow DOM cookie banner host (shadowRoot === null, registered via markClosedHost)
+  const closedShadowBanner = makeNode('div', body, { x: 0, y: 480, width: 520, height: 240 }, {});
+  obs.markClosedHost.call(closedShadowBanner, false, { querySelectorAll: () => [] });
+
+  let activeBanner = cookieNotice;
+  const hitIn = (el, x, y) => { const r = el.getBoundingClientRect(); return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; };
+  let activeVid = shadowVid;
+  doc.elementsFromPoint = (x, y) => {
+    const stack = [activeVid, body, doc.documentElement];
+    if (activeBanner && hitIn(activeBanner, x, y)) stack.unshift(activeBanner);
+    return stack;
+  };
+
+  const idOf = domId => snap.nodes.find(n => n.attrs?.id === domId)?.id;
+  try {
+    // 1. Fixed opaque cookie notice partially covering bottom-left of drop-shadow video -> occluded (null)
+    activeVid = shadowVid;
+    activeBanner = cookieNotice;
+    assert.equal(obs.videoLayers(idOf('vid-shadow')), null, 'partial fixed cookie notice over drop-shadow video must block viewport-crop still');
+
+    // 2. Same partial fixed cookie notice over plain non-shadow video (main fault) -> occluded (null)
+    activeVid = plainVid;
+    assert.equal(obs.videoLayers(idOf('vid-plain')), null, 'partial fixed cookie notice over non-shadow video must also block viewport-crop still');
+
+    // 3. Narrow bottom-center frosted fixed notice (misses corners, hits bottom-center midpoint) -> occluded (null)
+    activeVid = shadowVid;
+    activeBanner = centerNotice;
+    assert.equal(obs.videoLayers(idOf('vid-shadow')), null, 'narrow bottom-center fixed frosted notice must block viewport-crop still');
+
+    // 4. Open Shadow DOM cookie banner host (position:static, transparent host) over plain or drop-shadow video -> occluded (null)
+    activeVid = plainVid;
+    activeBanner = openShadowBanner;
+    assert.equal(obs.videoLayers(idOf('vid-plain')), null, 'open shadow-host cookie banner over video must block viewport-crop still');
+
+    // 5. Closed Shadow DOM cookie banner host (shadowRoot===null, transparent host) over plain or drop-shadow video -> occluded (null)
+    activeBanner = closedShadowBanner;
+    assert.equal(obs.videoLayers(idOf('vid-plain')), null, 'closed shadow-host cookie banner over video must block viewport-crop still');
+
+    // 6. After page scrolls so video moves clear above the fixed notice (y=80..430, notice at y=500..720) -> unobstructed ([])
+    shadowRect.y = 80;
+    plainRect.y = 80;
+    activeBanner = cookieNotice;
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-shadow')))), [], 'unobstructed drop-shadow video after scroll allows fallback still');
+    activeVid = plainVid;
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-plain')))), [], 'unobstructed plain video after scroll allows fallback still');
+  } finally {
+    obs.dispose();
+  }
+});
+
 test('Mirror2.tiles() falls back to viewport screenshot crop for cross-origin drop-shadow video but never for filter_ancestor/opacity_ancestor', async () => {
   const pngBytes = (w, h, r, g, b) => {
     const pixels = Buffer.alloc(w * h * 4);
@@ -891,4 +1034,30 @@ test('Mirror2.tiles() falls back to viewport screenshot crop for cross-origin dr
   assert.equal(screenshotCalls, 1, 'readable drop-shadow video must not call screenshot()');
   assert.deepEqual(out2.map(t => [t.node_id, t.data_base64]), [['n5', 'DIRECT_OWN_FRAME']]);
   assert.equal(stream.videoStills.has('n5'), true);
+
+  // If the page scrolls while screenshot() is in flight (stream.movedAt or window.scrollY changes),
+  // Mirror2.tiles() MUST discard the raced crop instead of pasting a wrong-height slice.
+  stream.realStills.delete('n2');
+  stream.tileHashes.delete('n2');
+  evaluatedBoxes = [
+    { id: 'n2', box: [40, 60, 200, 120], view: [1280, 800], distorted: 'drop_shadow_ancestor', tag: 'video', video: true },
+  ];
+  let simScrollY = 1200;
+  mirror.evaluate = async (_world, expr) => {
+    if (expr.includes('.opaqueBoxes(')) return evaluatedBoxes;
+    if (expr.includes('.elementPixels(')) return null;
+    if (expr.includes('.coveredBy(')) return {};
+    if (expr.includes('.videoLayers(')) return [];
+    if (expr.includes('window.scrollX')) return [0, simScrollY];
+    return null;
+  };
+  host.screenshot = async (_tab, clip) => {
+    screenshotCalls += 1;
+    simScrollY = 1440; // page scrolled 240px mid-capture!
+    return { data_base64: pngBytes(clip.width, clip.height, 24, 96, 180) };
+  };
+  const outRaced = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outRaced.length, 0, 'screenshot raced across a scroll must be discarded');
+  assert.equal(stream.tilesPending, true, 'raced scroll must keep tilesPending=true for clean retry');
+  assert.equal(stream.realStills.has('n2'), false, 'raced scroll must not mark video as having a real still');
 });
