@@ -11,6 +11,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+mod create;
 pub mod dev_push;
 pub mod invocation;
 pub mod view_agent;
@@ -18,6 +19,7 @@ pub mod view_agent;
 #[cfg(any(test, feature = "test-support"))]
 pub fn app_builtin_tool_specs_for_test() -> Vec<RuntimeToolSpec> {
     let mut specs = view_agent::specs();
+    specs.push(create::spec());
     specs.push(dev_push::spec());
     specs
 }
@@ -349,6 +351,9 @@ impl KernelRuntimeState {
         tool_name: &str,
         input: serde_json::Value,
     ) -> Result<Option<RuntimeToolResult>, DaemonError> {
+        if tool_name == create::NAME {
+            return self.create_private_app(provider_run, input).await.map(Some);
+        }
         if tool_name == "app_dev_push" {
             return self
                 .dispatch_app_dev_push(provider_run, input)
