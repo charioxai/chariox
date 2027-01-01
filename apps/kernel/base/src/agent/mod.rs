@@ -31,7 +31,7 @@ pub use types::{
     calculate_agent_layout, generate_agent_ref, recalculate_positions, AgentInstance,
     AgentOperatingMode, AgentRef, AgentRole, AgentState, AgentSubstituteProfile,
     CreateAgentRequest, GitWorktreePlacement, GridPosition, PendingAgentProfile,
-    RemoteAgentBinding, UsageLimitStop, UsageLimitStopState,
+    RemoteAgentBinding, SpawnFocus, UsageLimitStop, UsageLimitStopState,
 };
 
 mod outside_events;

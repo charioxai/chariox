@@ -337,6 +337,9 @@ impl SessionRuntimeStore {
         Result<LocalDaemonResponse, DaemonError>,
         Option<SessionProjectionAction>,
     ) {
+        if let Err(error) = self.state.authorize_placement() {
+            return self.with_session_projection_action_result(Err(error)).await;
+        }
         if request.metaagent {
             return self
                 .with_session_projection_action_result(Err(DaemonError::LocalTransport {
@@ -383,6 +386,9 @@ impl SessionRuntimeStore {
             Ok(guards) => guards,
             Err(error) => return self.with_session_projection_action_result(Err(error)).await,
         };
+        if let Err(error) = self.state.authorize_placement() {
+            return self.with_session_projection_action_result(Err(error)).await;
+        }
         let defaults = session.agent_defaults();
         let same_provider = request
             .provider
@@ -743,6 +749,9 @@ impl SessionRuntimeStore {
         Result<LocalDaemonResponse, DaemonError>,
         Option<SessionProjectionAction>,
     ) {
+        if let Err(error) = self.state.authorize_placement() {
+            return self.with_session_projection_action_result(Err(error)).await;
+        }
         if caller_metaagent_id.is_none() && request.agents.len() > Self::MAX_BATCH_SPAWN_AGENTS {
             return self
                 .with_session_projection_action_result(Err(DaemonError::LocalTransport {
@@ -792,6 +801,9 @@ impl SessionRuntimeStore {
             Ok(guards) => guards,
             Err(error) => return self.with_session_projection_action_result(Err(error)).await,
         };
+        if let Err(error) = self.state.authorize_placement() {
+            return self.with_session_projection_action_result(Err(error)).await;
+        }
         let defaults = session.agent_defaults();
         let default_provider = defaults.provider.clone();
         let default_model = defaults.model.clone();

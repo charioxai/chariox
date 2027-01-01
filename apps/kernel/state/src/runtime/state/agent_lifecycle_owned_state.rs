@@ -537,6 +537,20 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         caller_user_id: &str,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        self.focus_agent_if_unchanged(session_id, agent_id, caller_user_id, None)?
+            .ok_or(DaemonError::InternalInvariant {
+                operation: "focus agent",
+                message: "unconditional selection was skipped".to_owned(),
+            })
+    }
+
+    pub(super) fn focus_agent_if_unchanged(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        caller_user_id: &str,
+        generation: Option<u64>,
+    ) -> Result<Option<crate::agent::AgentInstance>, DaemonError> {
         let mut sessions = self.session_store.write();
         // The session store is write-locked here: the owner rule is applied with the room owner
         // already read, never through the lookup that takes the store's read lock.
@@ -565,6 +579,9 @@ impl KernelRuntimeOwnedState {
         ) {
             return Err(agent_owner_denied(&agent, caller_user_id, "focus agent"));
         }
+        if generation.is_some_and(|then| then != sessions.active_focus_generation(session_id)) {
+            return Ok(None);
+        }
         let mut agent = self
             .agent_store
             .focus_agent(session_id, agent_id, &mut sessions)?;
@@ -577,7 +594,7 @@ impl KernelRuntimeOwnedState {
         if !self.should_defer_provider_run_sync_for_focus_change(session_id, agent_id)? {
             self.sync_active_provider_run_for_agent(session_id, agent_id)?;
         }
-        Ok(agent)
+        Ok(Some(agent))
     }
 
     pub fn cycle_agent_focus(

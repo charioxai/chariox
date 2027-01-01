@@ -343,7 +343,10 @@ impl KernelRuntimeState {
             return Ok(agent_message_failure(error));
         }
         let durable = self.owned.config_projection.snapshot().room_agent_tools;
-        if let (None, Some(name)) = (&args.kernel, &args.agent) {
+        if args.kernel.is_none()
+            && (args.agent.is_some() || args.agents.is_some())
+            && parse_send_target_mode(&args).is_ok()
+        {
             let room = if durable {
                 self.require_message_authority(session, sender)?;
                 self.resolve_message_scope_room(session, sender, args.room.as_deref())?
@@ -351,7 +354,9 @@ impl KernelRuntimeState {
                 session.id().to_owned()
             };
             // Both paths check the sender's active turn again after the wait.
-            self.wait_for_placement(&room, name).await;
+            let names = args.agents.as_deref().unwrap_or(args.agent.as_slice());
+            self.wait_for_placements(&room, names.iter().map(String::as_str))
+                .await;
         }
         if durable {
             return self.send_durable_agent_message(session, sender, args).await;

@@ -530,9 +530,11 @@ fn session_command_lane_id(request: &LocalDaemonRequest, session_id: &str) -> St
 fn borrowed_machines(request: &LocalDaemonRequest) -> Option<String> {
     let named = |kernel: &Option<String>, slice: &Option<String>| {
         kernel
-            .as_deref()
-            .or(slice.as_deref())
-            .map(|name| name.trim().to_owned())
+            .iter()
+            .chain(slice)
+            .map(|name| name.trim())
+            .find(|name| !name.is_empty())
+            .map(str::to_owned)
     };
     let machines: std::collections::BTreeSet<String> = match request {
         LocalDaemonRequest::SpawnAgent(agent) => named(&agent.kernel_ref, &agent.slice_ref)

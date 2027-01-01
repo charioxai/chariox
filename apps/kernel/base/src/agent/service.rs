@@ -88,11 +88,7 @@ impl AgentService {
         binding: RemoteAgentBinding,
         sessions: &mut SessionService,
     ) -> Result<AgentInstance, DaemonError> {
-        let take_focus = request
-            .focus_generation_at_request
-            .is_none_or(|generation| {
-                generation == sessions.active_focus_generation(&request.session_id)
-            });
+        let take_focus = Self::may_focus(&request, sessions);
         let mut agent = self
             .admit_agents(vec![request], sessions, "create agent")?
             .remove(0);
@@ -103,14 +99,27 @@ impl AgentService {
             .remove(0))
     }
 
+    fn may_focus(request: &CreateAgentRequest, sessions: &SessionService) -> bool {
+        match request.focus {
+            super::SpawnFocus::Normal => true,
+            super::SpawnFocus::IfUnchanged(generation) => {
+                generation == sessions.active_focus_generation(&request.session_id)
+            }
+            super::SpawnFocus::AfterBatch => false,
+        }
+    }
+
     fn create_agents_with_operation(
         &mut self,
         requests: Vec<CreateAgentRequest>,
         sessions: &mut SessionService,
         operation: &'static str,
     ) -> Result<Vec<AgentInstance>, DaemonError> {
+        let take_focus = requests
+            .first()
+            .is_some_and(|request| Self::may_focus(request, sessions));
         let agents = self.admit_agents(requests, sessions, operation)?;
-        self.insert_admitted_agents(agents, true, sessions)
+        self.insert_admitted_agents(agents, take_focus, sessions)
     }
 
     fn admit_agents(

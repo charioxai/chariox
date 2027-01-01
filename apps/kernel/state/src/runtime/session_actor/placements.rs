@@ -69,15 +69,14 @@ impl Placements {
     }
 
     /// Take only the waits that preceded this message. Later requests cannot extend them.
-    fn preceding(&self, room: &str, name: &str) -> Vec<watch::Receiver<()>> {
+    fn preceding(&self, room: &str, names: &[String]) -> Vec<watch::Receiver<()>> {
         let rooms = self.0.lock().expect("pending placements");
         let Some(pending) = rooms.get(room) else {
             return Vec::new();
         };
-        let name = name.to_lowercase();
         pending
             .iter()
-            .filter(|p| p.names.contains(&name))
+            .filter(|p| names.iter().any(|name| p.names.contains(name)))
             .map(|p| p.done.clone())
             .collect()
     }
@@ -106,35 +105,18 @@ pub(crate) struct BorrowOrigin {
 }
 
 impl crate::runtime::state::KernelRuntimeState {
-    pub(crate) async fn wait_for_placement(&self, room: &str, alias: &str) {
-        let name = alias.trim().trim_start_matches('@');
-        let mut waits: Vec<_> = self
-            .placements
-            .preceding(room, name)
+    pub(crate) async fn wait_for_placements<'a>(
+        &self,
+        room: &str,
+        names: impl IntoIterator<Item = &'a str>,
+    ) {
+        let names = names
             .into_iter()
-            .map(|mut done| {
-                Box::pin(async move {
-                    let _ = done.changed().await;
-                })
-            })
-            .collect();
-        while !waits.is_empty() {
-            if self
-                .owned
-                .agent_store
-                .get_session_agents(room)
-                .iter()
-                .any(|a| {
-                    a.id() == name
-                        || a.agent_ref() == name
-                        || a.alias()
-                            .is_some_and(|alias| alias.to_lowercase() == name.to_lowercase())
-                })
-            {
-                return;
-            }
-            let (_, _, rest) = futures_util::future::select_all(waits).await;
-            waits = rest;
+            .map(|name| name.trim().trim_start_matches('@').to_lowercase())
+            .collect::<Vec<_>>();
+        // A batch can still roll back a visible member. Wait through publication of the Room.
+        for mut done in self.placements.preceding(room, &names) {
+            let _ = done.changed().await;
         }
     }
 

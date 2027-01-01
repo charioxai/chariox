@@ -612,6 +612,13 @@ impl KernelRuntimeState {
         request.works_for_a_guest |= self.is_carried_out_elevated_for_a_guest();
         request.kernel_ref = self.settle_kernel_ref(request.kernel_ref.take()).await?;
         self.authorize_placement()?;
+        if let Some(origin) = self
+            .borrow_origin
+            .as_ref()
+            .filter(|_| request.focus == crate::agent::SpawnFocus::Normal)
+        {
+            request.focus = crate::agent::SpawnFocus::IfUnchanged(origin.focus_generation);
+        }
         if request.kernel_ref.is_none() {
             self.check_child_directory(&request)?;
             let (request, checkout) = self.prepare_local_agent_worktree_placement(request)?;
@@ -625,10 +632,6 @@ impl KernelRuntimeState {
                 Err(error) => Err(self.discard_unused_checkouts(checkout, error)),
             };
         }
-        request.focus_generation_at_request = self
-            .borrow_origin
-            .as_ref()
-            .map(|origin| origin.focus_generation);
         let worker_ref = request.kernel_ref.clone().unwrap_or_default();
         self.prepare_claude_login_for_worker(&request, &worker_ref)
             .await?;

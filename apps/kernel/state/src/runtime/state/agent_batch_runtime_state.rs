@@ -8,7 +8,7 @@ impl KernelRuntimeState {
         caller_user_id: &str,
         slice_refs: &[Option<String>],
     ) -> Result<Vec<AgentInstance>, DaemonError> {
-        self.authorize_current_external_command()?;
+        self.authorize_placement()?;
         if requests.len() != slice_refs.len() {
             return Err(DaemonError::InternalInvariant {
                 operation: "agents.spawn",
@@ -17,6 +17,9 @@ impl KernelRuntimeState {
         }
         let for_a_guest = self.is_carried_out_elevated_for_a_guest();
         for request in &mut requests {
+            if let Some(origin) = &self.borrow_origin {
+                request.focus = crate::agent::SpawnFocus::IfUnchanged(origin.focus_generation);
+            }
             request.works_for_a_guest |= for_a_guest;
             request.kernel_ref = self.settle_kernel_ref(request.kernel_ref.take()).await?;
         }
@@ -58,7 +61,10 @@ impl KernelRuntimeState {
         let result = async {
             let mut local_requests = Vec::new();
             let mut local_indices = Vec::new();
-            for (index, request) in requests.into_iter().enumerate() {
+            for (index, mut request) in requests.into_iter().enumerate() {
+                self.authorize_placement()?;
+                // No member should consume the generation needed by the last member.
+                request.focus = crate::agent::SpawnFocus::AfterBatch;
                 if request.kernel_ref.is_none() {
                     let (request, checkout) =
                         self.prepare_local_agent_worktree_placement(request)?;
@@ -70,7 +76,7 @@ impl KernelRuntimeState {
                 }
             }
             if !local_requests.is_empty() {
-                self.authorize_current_external_command()?;
+                self.authorize_placement()?;
                 let local_agents = self.owned.spawn_agents(local_requests)?;
                 for (index, agent) in local_indices.into_iter().zip(local_agents) {
                     ordered_agents[index] = Some(agent);
@@ -84,24 +90,18 @@ impl KernelRuntimeState {
                     operation: "agents.spawn",
                     message: "batch spawn returned incomplete results".to_string(),
                 })?;
-            // Worker-backed batches follow the same rule as local ones: a
-            // metaagent's new agents never take the focus, and none takes it from an agent the
-            // person chose while the workers were found.
-            let target = crate::agent::new_agent_focus_target(&agents).filter(|agent| {
-                self.owned.agent_store.get_agent(agent.id()).is_ok()
-                    && self.borrow_origin.as_ref().is_none_or(|origin| {
-                        origin.focus_generation
-                            == self
-                                .owned
-                                .session_store
-                                .read()
-                                .active_focus_generation(agent.session_id())
-                    })
-            });
-            if let Some(target) = target {
-                self.authorize_current_external_command()?;
-                self.owned
-                    .focus_agent(target.session_id(), target.id(), caller_user_id)?;
+            self.authorize_placement()?;
+            if let Some(target) = crate::agent::new_agent_focus_target(&agents)
+                .filter(|agent| self.owned.agent_store.get_agent(agent.id()).is_ok())
+            {
+                self.owned.focus_agent_if_unchanged(
+                    target.session_id(),
+                    target.id(),
+                    caller_user_id,
+                    self.borrow_origin
+                        .as_ref()
+                        .map(|origin| origin.focus_generation),
+                )?;
             }
             Ok(agents)
         }
