@@ -3920,7 +3920,19 @@ async fn row2628_restart_after_refused_answer_recovers_without_redispatch() {
     check_refused_turn_settlement(Refusal::Restart).await;
 }
 
+#[tokio::test]
+async fn row2628_restart_after_history_retry_does_not_duplicate_the_answer() {
+    check_refused_turn_settlement(Refusal::RestartAfterCommit).await;
+}
+
+#[tokio::test]
+async fn row2628_restart_after_stop_does_not_restore_or_repeat_the_turn() {
+    check_refused_turn_settlement(Refusal::RestartAfterStop).await;
+}
+
 enum Refusal {
+    RestartAfterStop,
+    RestartAfterCommit,
     Restart,
     Writer,
     History,
@@ -3932,6 +3944,11 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
     let history_full = !matches!(refusal, Refusal::Writer);
     let mid_answer = matches!(refusal, Refusal::MidAnswer);
     let failure = matches!(refusal, Refusal::Failed);
+    let restart = matches!(
+        refusal,
+        Refusal::Restart | Refusal::RestartAfterStop | Refusal::RestartAfterCommit
+    );
+    let stopped = matches!(refusal, Refusal::RestartAfterStop);
     use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
     let temp = crate::test_support::TestTempDir::new("refused-settlement");
     let faults = temp.path();
@@ -3989,7 +4006,7 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
         .prompt_state_owner
         .active_prompt_for_agent(&snapshot, agent.id())
         .expect("the turn is running");
-    if matches!(refusal, Refusal::Restart) {
+    if restart {
         runtime
             .owned
             .mark_active_prompt_delivery(
@@ -4102,7 +4119,22 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
                 .and_then(|wait| wait.resource.as_ref()),
             Some(crate::runtime::process_resources::WaitReason::Disk)
         ));
-        if matches!(refusal, Refusal::Restart) {
+        if restart {
+            if stopped {
+                let cancelled = runtime
+                    .owned
+                    .cancel_local_prompt(session.id(), agent.id(), attachment.id())
+                    .unwrap()
+                    .expect("Stop accepted");
+                assert_eq!(
+                    cancelled.cancellation.prompt.status(),
+                    crate::session::PromptStatus::Cancelling
+                );
+            }
+            if matches!(refusal, Refusal::RestartAfterCommit) {
+                runtime.flush_provider_history(run.id()).await.unwrap();
+                assert_eq!(copies(), 1);
+            }
             drop(runtime);
             drop(app);
             let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
@@ -4120,7 +4152,11 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
                     std::time::Duration::from_millis(1),
                 )
                 .await;
-            assert_eq!(recovery.finished_local_prompts_ended, 1, "{recovery:?}");
+            assert_eq!(
+                recovery.finished_local_prompts_ended,
+                usize::from(!stopped),
+                "{recovery:?}"
+            );
             assert_eq!(
                 recovery.accepted_local_redispatched
                     + recovery.uncertain_original_redispatched
@@ -4130,7 +4166,7 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
             );
             let snapshot = restored.owned.build_session_snapshot(session.id()).unwrap();
             assert!(snapshot.active_prompt_for_agent(agent.id()).is_none());
-            assert_eq!(copies(), 1);
+            assert_eq!(copies(), i64::from(!stopped));
             return;
         }
         if mid_answer {
