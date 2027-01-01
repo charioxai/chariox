@@ -141,7 +141,7 @@ impl KernelRuntimeState {
                         });
                     }
                 }
-                self.owned.record_internal_notice(
+                self.owned.record_error_notice(
                     session_id,
                     Some(run.id()),
                     self.owned.attachment_store.list_session_attachment_ids(session_id),

@@ -203,7 +203,7 @@ impl DaemonApp {
                     started.previous_active_run_id.as_deref(),
                 ) {
                     Ok(Some(resumed_run)) => {
-                        self.record_internal_notice(
+                        self.record_error_notice(
                             run.session_id(),
                             Some(resumed_run.id()),
                             recipients,

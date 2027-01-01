@@ -31,11 +31,19 @@ impl KernelRuntimeState {
         let result = self.request_remote_agent_profile(agent_id, update).await;
         if let Err(error) = &result {
             // The home keeps the profile it had; every attachment learns why.
-            notify(format!(
-                "The worker's profile change failed; the agent keeps {} · {}. {error}",
-                agent.provider(),
-                agent.model().unwrap_or("default model"),
-            ));
+            self.owned.record_error_notice_for_agent(
+                agent.session_id(),
+                None,
+                Some(agent_id),
+                self.owned
+                    .attachment_store
+                    .list_session_attachment_ids(agent.session_id()),
+                format!(
+                    "The worker's profile change failed; the agent keeps {} · {}. {error}",
+                    agent.provider(),
+                    agent.model().unwrap_or("default model"),
+                ),
+            );
         }
         result
     }

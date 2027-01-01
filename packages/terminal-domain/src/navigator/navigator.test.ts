@@ -2527,3 +2527,184 @@ test("row 2568: remembered launch seeds missing providers on cold start but neve
 
   await navigator.close()
 })
+
+test("row 2174: Stop failure on an Assistant held working by an accepted prompt is not swallowed as idle", async () => {
+  const { navigator, latest, later } = setup([entry("k1")])
+  await settle()
+
+  const link = latest("k1")!
+  const assistantAgent = { kernelId: kernelId("k1"), sessionId: "hidden-1", agentId: "helper-1" }
+  let hangStopReads = false
+  link.answer = request => {
+    if ("GetRoomListSnapshot" in request) {
+      return reply({
+        ...snapshot([]),
+        assistants: [{
+          assistant_id: "asst-1",
+          name: "Helper",
+          provider: "codex",
+          is_default: true,
+          thread: { session_id: "hidden-1", agent_id: "helper-1" },
+          created_at_ms: 1,
+          activity: "idle",
+        }],
+      })
+    }
+    if ("AttachSessionView" in request) {
+      return { SessionViewAttached: { attachment: { id: "att-1", session_id: "hidden-1" } } }
+    }
+    if ("SubmitPrompt" in request) {
+      return { PromptSubmitted: { session_id: "hidden-1", outcome: { Started: { prompt: { id: "prompt-1", target_agent_id: "helper-1" } } } } }
+    }
+    if ("GetSessionState" in request && hangStopReads) {
+      return new Promise(() => {})
+    }
+    return {}
+  }
+  link.setStatus({ state: "ready", protocol: 1041 })
+  await settle()
+
+  // Submit a prompt to the Assistant so visibleAssistants holds it working while raw inventory still reports idle.
+  await navigator.prompts.submit({ kind: "agent", source: "explicit", agent: assistantAgent }, "hello", [])
+  assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "working")
+
+  // Drop the pending row (as happens once the turn appears in the transcript) while the working hold stays active.
+  navigator.prompts.pending.update(() => [])
+  assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "working")
+
+  // Hold the machine and press Stop: once the settle timer fires, Stop must record the failure rather than dropping it as idle.
+  hangStopReads = true
+  navigator.stops.stop(assistantAgent, turnOnlyStop)
+  await later(10_000)
+
+  const failure = navigator.prompts.failures.get().find(row => row.action === "stop" && row.agent.agentId === "helper-1")
+  assert.ok(failure, "Stop failure is recorded while visibleAssistants holds the Assistant working")
+  assert.equal(failure.cause.kind, "refused")
+
+  await navigator.close()
+})
+
+test("row 2174: outstanding Stop survives machine offline and reconnects to read back still-running turn for Room and Assistant", async () => {
+  const { virtualClock } = await import("./test-support.js")
+  for (const kind of ["room", "assistant"] as const) {
+    const clock = virtualClock()
+    const directory = new FakeDirectory()
+    directory.entries = [entry("k1")]
+    const links: FakeLink[] = []
+    const target = kind === "room"
+      ? { kernelId: kernelId("k1"), sessionId: "r1", agentId: "a1" }
+      : { kernelId: kernelId("k1"), sessionId: "hidden-1", agentId: "helper-1" }
+    let cancelPending = false
+    let sessionStateRunning = true
+
+    const attachAnswer = (l: FakeLink) => {
+      l.answer = request => {
+        if ("GetRoomListSnapshot" in request) {
+          return reply({
+            ...snapshot(kind === "room" ? [{ id: "r1", agents: [{ id: "a1", working: true }] }] : []),
+            ...(kind === "assistant" ? {
+              assistants: [{
+                assistant_id: "asst-1",
+                name: "Helper",
+                provider: "codex",
+                is_default: true,
+                thread: { session_id: "hidden-1", agent_id: "helper-1" },
+                created_at_ms: 1,
+                activity: "working",
+              }],
+            } : {}),
+          })
+        }
+        if ("AttachSessionView" in request) {
+          return { SessionViewAttached: { attachment: { id: "att-1", session_id: target.sessionId } } }
+        }
+        if ("GetSessionState" in request) {
+          return recordedSessionStateReply({
+            session: {
+              id: target.sessionId,
+              agents: [{ id: target.agentId, provider: "codex" }],
+              prompt_states: sessionStateRunning
+                ? { [target.agentId]: { active_prompt: { id: "prompt-1", target_agent_id: target.agentId, status: "running" }, queued_prompts: [] } }
+                : {},
+            },
+            agent_activity: { [target.agentId]: { status: sessionStateRunning ? "working" : "idle" } },
+          })
+        }
+        if ("CancelActivePrompt" in request && cancelPending) {
+          return new Promise(() => {})
+        }
+        return {}
+      }
+    }
+    const navigator = startNavigator({
+      directory,
+      openKernelLink: id => {
+        const link = new FakeLink(id)
+        attachAnswer(link)
+        links.push(link)
+        return link
+      },
+      now: clock.now,
+      schedule: clock.schedule,
+      jitter: delay => delay,
+    })
+    try {
+      await clock.advance(100)
+      links.at(-1)!.setStatus({ state: "ready", protocol: 1041 })
+      await clock.advance(100)
+
+      // Press Stop while CancelActivePrompt hangs, then the machine becomes offline.
+      cancelPending = true
+      navigator.stops.stop(target, turnOnlyStop)
+      await clock.advance(100)
+
+      // Machine becomes offline: publishOnKernelChange republishes visibleAgents/visibleAssistants as idle,
+      // which must NOT drop the outstanding Stop attempt before reconnect reads back the turn.
+      links.at(-1)!.setStatus({ state: "unreachable", reason: "target daemon is not connected to relay" })
+      directory.entries = [entry("k1", { presence: "offline" })]
+      directory.changed()
+      for (let second = 0; second < 90; second++) {
+        await clock.advance(1_000)
+        if (links.at(-1)!.status().state !== "unreachable") {
+          links.at(-1)!.setStatus({ state: "unreachable", reason: "target daemon is not connected to relay" })
+        }
+      }
+      if (kind === "room") assert.equal(navigator.agents.get()[kernelId("k1")]?.["r1"]?.[0]?.working, false, "room agent displays idle while offline")
+      else assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "idle", "assistant displays idle while offline")
+      assert.ok(
+        navigator.stops.turns.get().some(row => row.agent.agentId === target.agentId),
+        `${kind}: outstanding Stop attempt is preserved while machine is offline`,
+      )
+
+      // Machine comes back online while the original prompt is still running -> Stop must settle and report the failure.
+      cancelPending = false
+      directory.entries = [entry("k1", { presence: "online" })]
+      directory.changed()
+      await clock.advance(100)
+      links.at(-1)!.setStatus({ state: "ready", protocol: 1041 })
+      await clock.advance(15_000)
+
+      const failure = navigator.prompts.failures.get().find(row => row.action === "stop" && row.agent.agentId === target.agentId)
+      assert.ok(failure, `${kind}: reconnect reads back still-running turn and records Stop failure`)
+      assert.equal(failure.cause.kind, "refused")
+
+      // Going offline again must NOT dismiss an existing Stop failure either.
+      links.at(-1)!.setStatus({ state: "unreachable", reason: "target daemon is not connected to relay" })
+      directory.entries = [entry("k1", { presence: "offline" })]
+      directory.changed()
+      for (let second = 0; second < 90; second++) {
+        await clock.advance(1_000)
+        if (links.at(-1)!.status().state !== "unreachable") {
+          links.at(-1)!.setStatus({ state: "unreachable", reason: "target daemon is not connected to relay" })
+        }
+      }
+      assert.ok(
+        navigator.prompts.failures.get().some(row => row.action === "stop" && row.agent.agentId === target.agentId),
+        `${kind}: offline display state must not dismiss an existing Stop failure`,
+      )
+      sessionStateRunning = false
+    } finally {
+      await navigator.close()
+    }
+  }
+})

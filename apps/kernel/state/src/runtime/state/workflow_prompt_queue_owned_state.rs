@@ -1429,9 +1429,10 @@ impl KernelRuntimeOwnedState {
             .resets_at_ms
             .map(|at_ms| format!(" until {}", crate::substitute_admission::reset_label(at_ms)))
             .unwrap_or_default();
-        self.record_internal_notice(
+        self.record_error_notice_for_agent(
             session_id,
             None,
+            Some(agent_id),
             self.attachment_store
                 .list_session_attachment_ids(session_id),
             format!(

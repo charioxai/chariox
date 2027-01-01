@@ -69,6 +69,7 @@ async fn remote_profile_preparation_is_visible_to_every_home_attachment() {
             notices
                 .iter()
                 .any(|notice| notice.agent_id.as_deref() == Some(agent.as_str())
+                    && notice.notice_kind == crate::history::RuntimeNoticeKind::Internal
                     && notice.message == "Preparing the worker's profile change…"),
             "each home attachment must observe the worker profile reservation"
         );
@@ -76,6 +77,7 @@ async fn remote_profile_preparation_is_visible_to_every_home_attachment() {
             notices
                 .iter()
                 .any(|notice| notice.agent_id.as_deref() == Some(agent.as_str())
+                    && notice.notice_kind == crate::history::RuntimeNoticeKind::Error
                     && notice
                         .message
                         .starts_with("The worker's profile change failed; the agent keeps ")),

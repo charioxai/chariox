@@ -111,6 +111,10 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
     return () => { host.removeEventListener(PANE_COMPLETE, all); host.removeEventListener("copy", all, true) }
   }, [whole])
   const showStart = !transcript.cursor && !transcript.partial
+  const hasSudoWindow = useSyncExternalStore(
+    session.state.subscribe,
+    () => session.state.get().sudoWindows.some(window => window.agentId === agentId),
+  )
   const leadingNotices = useMemo(() => {
     const byIndex = new Map<number, SessionHistoryPageEntry>()
     for (const notice of roomNotices ?? []) byIndex.set(notice.entry_index, notice)
@@ -119,8 +123,12 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
     }
     if (byIndex.size === 0) return []
     const ordered = [...byIndex.values()].sort((a, b) => a.entry_index - b.entry_index)
-    return historyEntries(ordered, agentId, "room-notices", catalog)
-  }, [agentId, catalog, roomNotices, showStart, transcript.notices])
+    const entries = historyEntries(ordered, agentId, "room-notices", catalog)
+    // A waiting-message notice before the first turn clears by itself once a turn starts (or after sudo ends for sudo-deferred).
+    return transcript.turns.length > 0
+      ? entries.filter(entry => entry.noticeReason !== "inbox_deferred" && (hasSudoWindow || entry.noticeReason !== "sudo_inbox_deferred"))
+      : entries
+  }, [agentId, catalog, hasSudoWindow, roomNotices, showStart, transcript.notices, transcript.turns.length])
   // Hide stale usage cards once work moved on (any later answer, newer usage stop, or non-usage end),
   // and hide transient error cards/notices when Chariox itself retried/resumed without a new person message
   // and a later auto-continuation turn produced a real answer. Stored history is never mutated.
@@ -146,13 +154,13 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
   const ownUsageControls = readOnly ? undefined : usageLimitControls
   return <PaneMentionContext.Provider value={context}><PaneOpenRowsContext.Provider value={session}>
     {transcript.paging ? <div className="ap-skeleton" role="status" aria-label="Loading earlier turns"><i /><b /><b /></div> : showStart ? <p className="ap-start">Start of conversation{transcript.turns.length > 0 ? ` · ${dayAndClockTime(transcript.turns[0]!.started_at_ms)}` : ""}</p> : null}
-    {leadingNotices.length > 0 ? <div className="ap-notices" data-room-notices>{leadingNotices.map(entry => entry.role === "error" ? <div key={entry.key} data-entry-key={entry.key} className="ap-error-final" role="alert"><p>{entry.text}</p></div> : <TranscriptEntry key={entry.key} entry={entry} />)}</div> : null}
+    {leadingNotices.length > 0 ? <div className="ap-notices" data-room-notices>{leadingNotices.map(entry => entry.role === "error" && !deliveryNote(entry) ? <div key={entry.key} data-entry-key={entry.key} className="ap-error-final" role="alert"><p>{entry.text}</p></div> : <TranscriptEntry key={entry.key} entry={entry} />)}</div> : null}
     {whole ? null : <span hidden ref={mark} data-transcript-progress />}
     {transcript.turns.map(turn => {
       if (!whole && !limits.has(turn.turn_id)) return null
       const isLatest = transcript.turns.at(-1)?.turn_id === turn.turn_id
       const isUsageTurn = turn.turn_id === activeUsageTurnId
-      return <RoomTurn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} hideOutcome={supersededOutcomes.has(turn.turn_id)} hideErrorNotices={recoveredErrorTurns.has(turn.turn_id)} usageLimit={isUsageTurn ? usageLimit : undefined} usageLimitControls={isUsageTurn ? ownUsageControls : undefined} turn={turn} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} suppressLiveWait={suppressLiveWait} />
+      return <RoomTurn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} hasSudoWindow={hasSudoWindow} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} hideOutcome={supersededOutcomes.has(turn.turn_id)} hideErrorNotices={recoveredErrorTurns.has(turn.turn_id)} usageLimit={isUsageTurn ? usageLimit : undefined} usageLimitControls={isUsageTurn ? ownUsageControls : undefined} turn={turn} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} suppressLiveWait={suppressLiveWait} />
     })}
     {!agentWorking && usageLimit && !activeUsageTurnId && !usageLimitSuperseded ? <TurnFailure outcome={{ kind: "usage_limit", retryable: true, reason: "" }} kernelId={session.kernelId} agentId={agentId} session={session} usageLimit={usageLimit} usageLimitControls={ownUsageControls} /> : null}
   </PaneOpenRowsContext.Provider></PaneMentionContext.Provider>
@@ -177,6 +185,7 @@ type RoomTurnProps = {
   readonly usageLimit?: RoomUsageLimit | null | undefined
   readonly usageLimitControls?: UsageLimitCardControls | undefined
   readonly latest: boolean
+  readonly hasSudoWindow?: boolean
   readonly onContinue?: () => Promise<void>
   readonly status?: string
   readonly turn: SessionHistoryOutlineTurn
@@ -193,6 +202,7 @@ function roomTurnPropsEqual(previous: RoomTurnProps, next: RoomTurnProps): boole
   if (
     previous.turn !== next.turn ||
     previous.latest !== next.latest ||
+    previous.hasSudoWindow !== next.hasSudoWindow ||
     previous.agentId !== next.agentId ||
     previous.session !== next.session ||
     previous.catalog !== next.catalog ||
@@ -223,7 +233,7 @@ function roomTurnPropsEqual(previous: RoomTurnProps, next: RoomTurnProps): boole
 }
 
 // Memoized: a progressive chunk or streamed token changes only the affected turn.
-const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, session, catalog, onContinue, status, statusSinceMs, liveness, hideClock = false, hideOutcome = false, hideErrorNotices = false, usageLimit, usageLimitControls, readOnly, suppressLiveWait, limit, onParts }: RoomTurnProps) {
+const RoomTurn = memo(function RoomTurn({ turn, latest, hasSudoWindow = false, agentId, transcript, session, catalog, onContinue, status, statusSinceMs, liveness, hideClock = false, hideOutcome = false, hideErrorNotices = false, usageLimit, usageLimitControls, readOnly, suppressLiveWait, limit, onParts }: RoomTurnProps) {
   const article = useRef<HTMLElement | null>(null)
   const continuePending = useRef(false)
   const [continuing, setContinuing] = useState(false)
@@ -268,12 +278,23 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   // That another machine has not confirmed the prompt holds only until the agent's own output follows it or the turn ends.
   const confirmedSince = (item: typeof content[number], index: number) => item.kind === "entry" && item.entry.noticeReason === "prompt_unconfirmed" && (turn.lifecycle !== "open" || content.slice(index + 1).some(later =>
     later.kind === "blob" ? later.blob.kind !== "user_prompt" && later.blob.kind !== "provider_error" : later.kind === "entry" && (later.entry.role === "assistant" || later.entry.role === "reasoning" || later.entry.role === "tool")))
+  // A waiting-message notice holds while the agent is still paused after that turn.
+  // For stopped-agent holds (`inbox_deferred`), any later turn lifts the stop; for sudo holds (`sudo_inbox_deferred`),
+  // correlated sudo wakes can start later turns while the unrelated message still waits, so it clears only once sudo ends.
+  const deferredDelivered = (item: typeof content[number], index: number) => {
+    if (item.kind !== "entry") return false
+    const reason = item.entry.noticeReason
+    if (reason !== "inbox_deferred" && reason !== "sudo_inbox_deferred") return false
+    if (reason === "sudo_inbox_deferred" && hasSudoWindow) return false
+    return !latest || content.slice(index + 1).some(later =>
+      later.kind === "blob" ? later.blob.kind !== "provider_error" : later.kind === "entry" && (later.entry.role === "user" || later.entry.role === "assistant" || later.entry.role === "reasoning" || later.entry.role === "tool"))
+  }
   const turnTimeMs = turn.completed_at_ms ?? turn.started_at_ms
   // Inside an answered turn (or a failed turn whose marked retry answered / usage stop moved on),
   // hide only the provider's own error entries (no noticeKind). Kernel notices with noticeKind "error"
   // and delivery warnings always stay visible because the kernel already decided the person must see them.
   const suppressProviderErrors = hideErrorNotices || (turn.lifecycle === "completed" && !failed && turnHasRealAnswer(turn))
-  const flow = content.filter((item, index) => !nextPrompt(item, index) && !confirmedSince(item, index) && !hiddenWakeRest(item) && (item.kind !== "entry" || item.entry.key !== prompt?.key && !(suppressProviderErrors && item.entry.role === "error" && !item.entry.noticeKind && !deliveryNote(item.entry)) && !(outcome?.reason && item.entry.role === "error" && !item.entry.noticeKind && item.entry.key === finalKey) && !(outcome && failed && duplicatesTurnFailure(item.entry, outcome, turnTimeMs))))
+  const flow = content.filter((item, index) => !nextPrompt(item, index) && !confirmedSince(item, index) && !deferredDelivered(item, index) && !hiddenWakeRest(item) && (item.kind !== "entry" || item.entry.key !== prompt?.key && !(suppressProviderErrors && item.entry.role === "error" && !item.entry.noticeKind && !deliveryNote(item.entry)) && !(outcome?.reason && item.entry.role === "error" && !item.entry.noticeKind && item.entry.key === finalKey) && !(outcome && failed && duplicatesTurnFailure(item.entry, outcome, turnTimeMs))))
   // A settled turn runs nothing: a call it left running was stopped with it, except one the agent left running in the background
   // and a job, whose row the kernel ends when the job ends.
   const ended = (source: ActivitySource | null) => source && turn.lifecycle !== "open" && source.member.status === "running" && source.background === undefined && source.job === undefined ? { ...source, member: { ...source.member, status: "stopped" as const } } : source
@@ -959,9 +980,9 @@ export const PromptWithCode = memo(function PromptWithCode({ text }: { readonly 
 })
 
 /** A turn's entries in kernel order, with long messages joined from their blobs and the blobs they leave. */
-/** The kernel's note on message delivery or a refused target deadline: shown in-turn without looking like a fatal turn error. */
+/** The kernel's note on message delivery, a waiting inbox message, or a refused target deadline: shown in-turn without looking like a fatal turn error. */
 function deliveryNote(entry: Pick<TerminalOutputEntry, "noticeReason">): boolean {
-  return entry.noticeReason === "steer_unconfirmed" || entry.noticeReason === "prompt_unconfirmed" || entry.noticeReason === "agent_deadline_reached"
+  return entry.noticeReason === "steer_unconfirmed" || entry.noticeReason === "prompt_unconfirmed" || entry.noticeReason === "agent_deadline_reached" || entry.noticeReason === "inbox_deferred" || entry.noticeReason === "sudo_inbox_deferred"
 }
 
 function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, agentId: string, catalog?: ProviderCatalog | null) {

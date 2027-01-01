@@ -1554,15 +1554,19 @@ impl KernelRuntimeState {
                 now: crate::session::unix_epoch_ms(),
             })?;
         let name = self.agent_notice_name(agent);
-        self.owned.record_internal_notice_for_agent(
-            room,
-            None,
-            Some(agent),
+        self.owned.record_notice_entry(
+            crate::history::SessionHistoryEntry::notice(
+                room,
+                None,
+                Some(agent),
+                format!(
+                    "A message from {} is waiting for {name}, which you stopped. It is delivered after your next prompt to {name}, or once {name} gets a new parent.",
+                    self.agent_notice_name(&event.source_id)
+                ),
+            )
+            .with_notice_kind(crate::history::RuntimeNoticeKind::Error)
+            .with_notice_reason(crate::history::SessionHistoryNoticeReason::InboxDeferred),
             self.owned.attachment_store.list_session_attachment_ids(room),
-            format!(
-                "A message from {} is waiting for {name}, which you stopped. It is delivered after your next prompt to {name}, or once {name} gets a new parent.",
-                self.agent_notice_name(&event.source_id)
-            ),
         );
         Ok(())
     }
@@ -1591,15 +1595,19 @@ impl KernelRuntimeState {
                 sequence: front.sequence,
                 now: crate::session::unix_epoch_ms(),
             })?;
-        self.owned.record_internal_notice_for_agent(
-            room,
-            None,
-            Some(agent),
+        self.owned.record_notice_entry(
+            crate::history::SessionHistoryEntry::notice(
+                room,
+                None,
+                Some(agent),
+                format!(
+                    "Deferred inbox event {} from {}: agent {agent} is running sudo-bound work for its owner. It is delivered as a regular turn once that work ends, its window expires or it is revoked.",
+                    front.sequence, front.source_id
+                ),
+            )
+            .with_notice_kind(crate::history::RuntimeNoticeKind::Error)
+            .with_notice_reason(crate::history::SessionHistoryNoticeReason::SudoInboxDeferred),
             self.owned.attachment_store.list_session_attachment_ids(room),
-            format!(
-                "Deferred inbox event {} from {}: agent {agent} is running sudo-bound work for its owner. It is delivered as a regular turn once that work ends, its window expires or it is revoked.",
-                front.sequence, front.source_id
-            ),
         );
         Ok(())
     }

@@ -48,6 +48,8 @@ pub enum SessionHistoryNoticeReason {
     AgentDeadlineReached,
     SteerUnconfirmed,
     PromptUnconfirmed,
+    InboxDeferred,
+    SudoInboxDeferred,
 }
 
 impl SessionHistoryNoticeReason {
@@ -56,7 +58,10 @@ impl SessionHistoryNoticeReason {
     fn readable_by_v012(self) -> bool {
         match self {
             Self::AgentDeadlineReached => true,
-            Self::SteerUnconfirmed | Self::PromptUnconfirmed => false,
+            Self::SteerUnconfirmed
+            | Self::PromptUnconfirmed
+            | Self::InboxDeferred
+            | Self::SudoInboxDeferred => false,
         }
     }
 }

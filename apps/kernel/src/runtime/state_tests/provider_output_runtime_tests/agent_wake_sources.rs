@@ -3466,6 +3466,21 @@ async fn urgent_message_to_an_owner_stopped_agent_waits_for_the_owner() {
         1,
         "the waiting message is shown once: {notices}"
     );
+    let stopped_entries = f
+        .runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(&f.room, Some(&f.agent))
+        .unwrap();
+    assert!(
+        stopped_entries.iter().any(|entry| {
+            entry.text.contains("which you stopped")
+                && entry.notice_kind == Some(crate::history::RuntimeNoticeKind::Error)
+                && entry.notice_reason
+                    == Some(crate::history::SessionHistoryNoticeReason::InboxDeferred)
+        }),
+        "stopped-agent held message notice must be tagged InboxDeferred: {stopped_entries:?}"
+    );
 
     // The owner's next prompt lifts the stop; the message follows it.
     let next = f.begin("owner-next");

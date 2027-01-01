@@ -339,9 +339,10 @@ impl KernelRuntimeState {
                     Ok(true) => continue,
                     Ok(false) => return None,
                     Err(error) => {
-                        self.owned.record_internal_notice(
+                        self.owned.record_error_notice_for_agent(
                             session_id,
                             None,
+                            Some(agent_id),
                             self.owned
                                 .attachment_store
                                 .list_session_attachment_ids(session_id),
@@ -405,9 +406,10 @@ impl KernelRuntimeState {
                             &refusal.to_string(),
                         ) {
                             Ok(dispatches) => self.spawn_workflow_prompt_dispatches(dispatches),
-                            Err(error) => self.owned.record_internal_notice(
+                            Err(error) => self.owned.record_error_notice_for_agent(
                                 session_id,
                                 None,
+                                Some(agent_id),
                                 self.owned
                                     .attachment_store
                                     .list_session_attachment_ids(session_id),
@@ -477,9 +479,10 @@ impl KernelRuntimeState {
                         Ok(Some(failed)) => Some((failed, false)),
                         Ok(None) => None,
                         Err(error) => {
-                            self.owned.record_internal_notice(
+                            self.owned.record_error_notice_for_agent(
                                 session_id,
                                 None,
+                                Some(agent_id),
                                 self.owned
                                     .attachment_store
                                     .list_session_attachment_ids(session_id),
@@ -493,9 +496,10 @@ impl KernelRuntimeState {
                 }
                 Ok(None) => None,
                 Err(error) => {
-                    self.owned.record_internal_notice(
+                    self.owned.record_error_notice_for_agent(
                         session_id,
                         None,
+                        Some(agent_id),
                         self.owned
                             .attachment_store
                             .list_session_attachment_ids(session_id),
@@ -517,9 +521,10 @@ impl KernelRuntimeState {
                 ))
                 .await
                 {
-                    self.owned.record_internal_notice(
+                    self.owned.record_error_notice_for_agent(
                         session_id,
                         None,
+                        Some(agent_id),
                         self.owned
                             .attachment_store
                             .list_session_attachment_ids(session_id),

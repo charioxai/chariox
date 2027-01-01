@@ -131,6 +131,18 @@ fn row2174_notice_kind_and_delivery_reasons_survive_operational_history_and_wire
             "status",
             Some("prompt_unconfirmed"),
         ),
+        (
+            RuntimeNoticeKind::Error,
+            Some(SessionHistoryNoticeReason::InboxDeferred),
+            "error",
+            Some("inbox_deferred"),
+        ),
+        (
+            RuntimeNoticeKind::Error,
+            Some(SessionHistoryNoticeReason::SudoInboxDeferred),
+            "error",
+            Some("sudo_inbox_deferred"),
+        ),
     ];
 
     for (index, (kind, reason, expected_kind, expected_reason)) in cases.into_iter().enumerate() {

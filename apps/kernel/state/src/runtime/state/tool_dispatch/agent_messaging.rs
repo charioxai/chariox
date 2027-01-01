@@ -755,7 +755,7 @@ impl KernelRuntimeState {
                             error = %error,
                             "delivered agent message could not be recorded in prompt history"
                         );
-                        self.owned.record_internal_notice(
+                        self.owned.record_error_notice(
                         &dispatch.session_id,
                         Some(&dispatch.provider_run_id),
                         self.owned

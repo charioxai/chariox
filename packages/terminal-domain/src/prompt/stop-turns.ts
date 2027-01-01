@@ -162,11 +162,16 @@ export function startStopTurns(deps: StopTurnsDeps): StopTurns {
   }
   const reconcileListed = () => {
     for (const mine of [...attempts.values()]) {
+      if (linkDownFor(mine.agent)) continue
       if (idle(mine.agent)) end(mine)
       else endIfSuccessor(mine)
     }
     // With the turn over and nothing left waiting, a Stop that did not take has nothing left to say.
-    for (const failure of prompts.failures.get()) if (failure.action === "stop" && idle(failure.agent) && stopEndsOf(deps.ends.get(), failure.agent).length === 0) prompts.dismissFailure(failure.agent, "stop")
+    for (const failure of prompts.failures.get()) {
+      if (failure.action === "stop" && !linkDownFor(failure.agent) && idle(failure.agent) && stopEndsOf(deps.ends.get(), failure.agent).length === 0) {
+        prompts.dismissFailure(failure.agent, "stop")
+      }
+    }
   }
   const stopListed = agents.subscribe(reconcileListed)
   const stopAssistants = deps.assistants?.subscribe(reconcileListed)

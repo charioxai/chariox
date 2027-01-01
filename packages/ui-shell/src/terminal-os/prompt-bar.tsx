@@ -18,6 +18,8 @@ import { cachedViewMarks } from "../platform/os-view-cache-window.js"
 
 let loadedDraftBlobs: typeof import("./prompt-draft-blobs.js") | null = null
 const loadDraftBlobs = () => loadedDraftBlobs ? Promise.resolve(loadedDraftBlobs) : import("./prompt-draft-blobs.js").then(m => (loadedDraftBlobs = m))
+let loadedPromptFailureText: typeof import("@chariox/terminal-domain/dist/prompt/prompt-failure-text.js") | null = null
+const loadPromptFailureText = () => loadedPromptFailureText ? Promise.resolve(loadedPromptFailureText) : import("@chariox/terminal-domain/dist/prompt/prompt-failure-text.js").then(m => (loadedPromptFailureText = m))
 
 const emptyLaunchState: LaunchState = { byKernel: {} }
 
@@ -813,6 +815,25 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       : ""
   useTalkWhileLocked(navigator, phoneFocus, talkFocus, agentDisplayName, followsDefault)
   const stopTurn = useStopTurn(navigator, agent)
+  const stopFailure = useSyncExternalStore(
+    navigator.prompts.failures.subscribe,
+    () => (agent
+      ? navigator.prompts.failures.get().find(failure => failure.action === "stop" && failure.agent.kernelId === agent.kernelId && failure.agent.sessionId === agent.sessionId && failure.agent.agentId === agent.agentId)
+      : undefined),
+  )
+  const [stopFailureText, setStopFailureText] = useState<string | null>(null)
+  useEffect(() => {
+    if (!stopFailure) { setStopFailureText(null); return }
+    const format = (mod: typeof import("@chariox/terminal-domain/dist/prompt/prompt-failure-text.js")) => {
+      const text = mod.promptFailureText(stopFailure)
+      return `${text.what} ${text.todo}`.trim()
+    }
+    if (loadedPromptFailureText) { setStopFailureText(format(loadedPromptFailureText)); return }
+    let active = true
+    void loadPromptFailureText().then(mod => { if (active) setStopFailureText(format(mod)) }).catch(error => reportUiError("prompt.stop-text", error))
+    return () => { active = false }
+  }, [stopFailure])
+  const stopFailureNote = !stopTurn.stopping && stopFailure ? stopFailureText : null
   const [machineNote, setMachineNote] = useState<string | null>(null)
   // A prompt this client sent makes the agent work at once: the kernel answers it only when the agent's program runs, and its Room list names the turn later still.
   const started = useSyncExternalStore(
@@ -2810,7 +2831,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const showResizeHandle = (!phone.active || phoneExpanded) && !dictationLive && !unlockedTalkRunning && !desktopHidden
   const hasPromptSettings = target.kind === "newRoom" || Boolean(agent)
   const promptBannerProblem = dictationProblem ?? voiceConversationProblem ?? unlockedTalkProblem
-  const forceDesktopFloat = dictationLive || voiceConversationActive || Boolean(promptBannerProblem) || Boolean(sendRefusalNote) || Boolean(unlockedTalkRunning)
+  const forceDesktopFloat = dictationLive || voiceConversationActive || Boolean(promptBannerProblem) || Boolean(sendRefusalNote) || Boolean(stopFailureNote) || Boolean(unlockedTalkRunning)
   const desktopFloating = desktopHidden && (floatingOpen || forceDesktopFloat)
   const desktopHiddenPending = !compact && !desktopHidden && desktopPromptHidePending && !promptFocused && displayedText.length === 0 && !hasAttachments && skills.chips.length === 0 && !forceDesktopFloat && panel === null
   desktopHiddenPendingRef.current = desktopHiddenPending
@@ -2928,7 +2949,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         displayedText={displayedText}
         hasAttachments={hasAttachments}
         desktopQuestionSignal={desktopQuestionSignal}
-        layoutDepsKey={`${Number(dictationLive)}:${Number(voiceConversationActive)}:${promptBannerProblem ?? ""}:${sendRefusalNote ?? ""}:${panel ?? ""}:${Number(skills.open)}:${returnedMachineDrafts.length}`}
+        layoutDepsKey={`${Number(dictationLive)}:${Number(voiceConversationActive)}:${promptBannerProblem ?? ""}:${sendRefusalNote ?? ""}:${stopFailureNote ?? ""}:${panel ?? ""}:${Number(skills.open)}:${returnedMachineDrafts.length}`}
       />
     ) : null}
     {phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem ? (
@@ -3023,6 +3044,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       <SkillChips chips={skills.chips} />
       {recipientRemovedNote ? <p className="prompt-bar-note" role="status" data-recipient-removed>{target.reason}. Choose another.</p> : null}
       {sendRefusalNote ? <p className="prompt-bar-note prompt-bar-error" role="alert" data-prompt-send-error>{sendRefusalNote}</p> : null}
+      {stopFailureNote ? <p className="prompt-bar-note prompt-bar-error" role="alert" data-prompt-stop-error>{stopFailureNote}</p> : null}
       {storageUnavailable ? <p className="prompt-bar-note" role="status" data-prompt-unsaved-note>This browser does not allow saving, so drafts are lost if the page reloads.</p> : null}
       {(() => {
         const note = readInterruptedNote(id)
