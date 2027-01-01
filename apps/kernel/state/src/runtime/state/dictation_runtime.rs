@@ -213,16 +213,16 @@ impl KernelRuntimeState {
                             .dictation
                             .snapshot_local_pause_piece(owner, upload_id)
                         {
+                            let mode = if self.owned.dictation.is_upload_owner_matched(
+                                owner,
+                                upload_id,
+                                piece.generation,
+                            ) {
+                                crate::voice::owner_segment_filter::OwnerFilterMode::DropStrangerOnly
+                            } else {
+                                crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits
+                            };
                             let pcm = if piece.cut_abs_bytes.is_some() {
-                                let mode = if self.owned.dictation.is_upload_owner_matched(
-                                    owner,
-                                    upload_id,
-                                    piece.generation,
-                                ) {
-                                    crate::voice::owner_segment_filter::OwnerFilterMode::DropStrangerOnly
-                                } else {
-                                    crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits
-                                };
                                 let filtered =
                                     crate::voice::owner_segment_filter::filter_pcm_for_owner_with_edges(
                                         piece.piece_pcm,
@@ -240,8 +240,26 @@ impl KernelRuntimeState {
                                     );
                                 }
                                 filtered.pcm
+                            } else if !piece.piece_pcm.is_empty() {
+                                let filtered =
+                                    crate::voice::owner_segment_filter::filter_pcm_for_owner_with_edges(
+                                        piece.piece_pcm,
+                                        owner_filter.as_deref(),
+                                        mode,
+                                        false,
+                                        false,
+                                    )
+                                    .await;
+                                if filtered.owner_matched {
+                                    self.owned.dictation.mark_upload_owner_matched(
+                                        owner,
+                                        upload_id,
+                                        piece.generation,
+                                    );
+                                }
+                                filtered.pcm
                             } else {
-                                piece.piece_pcm
+                                Vec::new()
                             };
                             Some(crate::dictation::DictationPcmOverride::Partial(
                                 crate::dictation::FilteredPartialWindow {
@@ -1649,5 +1667,151 @@ mod row_2557_open_phone_mic_tests {
             heard_stop_samples, expected_samples,
             "Stop must hear the exact contiguous utterance (soft trailing syllable + 700 ms pause intact) matching whole-utterance trim, got {heard_stop_samples} vs expected {expected_samples}"
         );
+    }
+
+    #[tokio::test]
+    async fn row3142_owner_clause_followed_by_continuous_stranger_preview_never_leaks_to_stt_or_stop(
+    ) {
+        let (_dir, state, stt_calls, _seen, state_root) = build_open_phone_runtime();
+        let owner = "owner-r3142-stranger-preview";
+        owner_voice_fixture::put_model(&state_root);
+        state
+            .owned
+            .calls
+            .owner_voice()
+            .expect("test modem provides owner_voice")
+            .record(owner, &owner_voice_fixture::speech(20, false))
+            .unwrap();
+
+        // 1) Owner speaks a clause and pauses -> commits owner clause and records owner_matched.
+        let mut p1 = vec![0u8; 16_000];
+        p1.extend_from_slice(&owner_voice_fixture::speech(2, false));
+        p1.extend_from_slice(&vec![0u8; 16_000 * 2]);
+        let mut offset = 0u64;
+        {
+            use base64::Engine as _;
+            let cmd = DictationCommand::AppendAudio {
+                upload_id: "r3142-sp".into(),
+                offset,
+                pcm_base64: base64::engine::general_purpose::STANDARD.encode(&p1),
+            };
+            let req = KernelCommand::from_local_request(
+                "r3142-sp-a1",
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: cmd.clone(),
+                }),
+            );
+            state
+                .dictation_request(&req, owner, cmd, true)
+                .await
+                .unwrap();
+            offset += p1.len() as u64;
+        }
+        let p1_cmd = DictationCommand::TranscribePartial {
+            upload_id: "r3142-sp".into(),
+            context: None,
+        };
+        let p1_req = KernelCommand::from_local_request(
+            "r3142-sp-p1",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: p1_cmd.clone(),
+            }),
+        );
+        let DictationResult::PartialTranscript {
+            text: owner_text, ..
+        } = state
+            .dictation_request(&p1_req, owner, p1_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected owner partial");
+        };
+        assert!(!owner_text.is_empty());
+        assert_eq!(stt_calls.load(Ordering::SeqCst), 1);
+
+        // 2) Nearby stranger speaks continuously (2.0 s, NO pause) across 4 preview polls:
+        //    DropStrangerOnly must drop stranger audio before STT so live preview never leaks it.
+        let stranger_chunk = owner_voice_fixture::speech(1, true)[..16_000].to_vec();
+        for i in 0..4 {
+            use base64::Engine as _;
+            let a_cmd = DictationCommand::AppendAudio {
+                upload_id: "r3142-sp".into(),
+                offset,
+                pcm_base64: base64::engine::general_purpose::STANDARD.encode(&stranger_chunk),
+            };
+            let a_req = KernelCommand::from_local_request(
+                &format!("r3142-sp-s-{i}"),
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: a_cmd.clone(),
+                }),
+            );
+            state
+                .dictation_request(&a_req, owner, a_cmd, true)
+                .await
+                .unwrap();
+            offset += stranger_chunk.len() as u64;
+
+            let pr_cmd = DictationCommand::TranscribePartial {
+                upload_id: "r3142-sp".into(),
+                context: None,
+            };
+            let pr_req = KernelCommand::from_local_request(
+                &format!("r3142-sp-pr-{i}"),
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: pr_cmd.clone(),
+                }),
+            );
+            let DictationResult::PartialTranscript { text, .. } = state
+                .dictation_request(&pr_req, owner, pr_cmd, true)
+                .await
+                .unwrap()
+            else {
+                panic!("expected partial");
+            };
+            assert_eq!(
+                text, owner_text,
+                "continuous stranger speech after owner clause must not enter live preview"
+            );
+        }
+        // Chunk 0 has only 500 ms of stranger speech (below MIN_CHECK_VOICED_FRAMES = 600 ms) plus
+        // trailing pause silence, so at most that single unscored pass can reach STT (and is
+        // withheld by LocalAgreement-2); chunks 1..3 (>= 600 ms voiced) must all be dropped before STT.
+        assert!(
+            stt_calls.load(Ordering::SeqCst) <= 2,
+            "continuous stranger preview >= 600 ms must be dropped before reaching STT (calls={})",
+            stt_calls.load(Ordering::SeqCst)
+        );
+
+        // 3) Stop must still return only the owner's text.
+        let s_cmd = DictationCommand::Transcribe {
+            upload_id: "r3142-sp".into(),
+            context: None,
+        };
+        let s_req = KernelCommand::from_local_request(
+            "r3142-sp-stop",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: s_cmd.clone(),
+            }),
+        );
+        let DictationResult::Transcript {
+            text: final_text, ..
+        } = state
+            .dictation_request(&s_req, owner, s_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected final transcript");
+        };
+        assert_eq!(final_text, owner_text);
     }
 }

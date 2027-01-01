@@ -3521,3 +3521,51 @@ async fn row3142_continuous_speech_without_pause_shows_early_stable_partials_and
     );
     assert!(engine.calls().len() >= 9);
 }
+
+#[tokio::test]
+async fn row3142_open_preview_keeps_growing_when_continuous_speech_exceeds_15s_window() {
+    // Continuous speech without a pause crossing OPEN_PREVIEW_MAX_BYTES (15 s): once the 15 s
+    // window slides past the opening words, the preview must align overlapping words and keep
+    // growing monotonically instead of stalling.
+    let (_dir, service, _engine) = ready_streaming_service(
+        "dictation-r3142-sliding-15s",
+        &[
+            "alpha beta gamma delta epsilon",
+            "alpha beta gamma delta epsilon zeta eta",
+            // Window has slid past "alpha beta": starts at "gamma delta" and adds new words.
+            "gamma delta epsilon zeta eta theta iota",
+            "gamma delta epsilon zeta eta theta iota kappa",
+        ],
+    );
+
+    let chunk_7s = sine_pcm_bytes(16_000 * 7, 8_000.0, 440.0);
+    let chunk_2s = sine_pcm_bytes(16_000 * 2, 8_000.0, 440.0);
+    let chunk_1s = sine_pcm_bytes(16_000, 8_000.0, 440.0);
+    let mut offset = 0u64;
+    let mut texts = Vec::new();
+    for chunk in [&chunk_7s, &chunk_7s, &chunk_2s, &chunk_1s] {
+        service
+            .handle(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: "r3142-slide".into(),
+                    offset,
+                    pcm_base64: encode_pcm(chunk),
+                },
+            )
+            .await
+            .unwrap();
+        offset += chunk.len() as u64;
+        let p = service
+            .transcribe_partial(OWNER, "r3142-slide")
+            .await
+            .unwrap();
+        texts.push(p.text);
+    }
+
+    assert_eq!(texts[1], "alpha beta gamma delta");
+    assert_eq!(
+        texts[3], "alpha beta gamma delta epsilon zeta eta theta",
+        "sliding past 15 s must align overlap and keep growing live preview, got {texts:?}"
+    );
+}

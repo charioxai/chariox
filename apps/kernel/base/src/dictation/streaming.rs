@@ -462,6 +462,7 @@ struct PartialState {
     committed_text: String,
     open_preview_prev: String,
     open_preview_stable: String,
+    open_preview_window_start: u64,
     owner_matched: bool,
     finalizing: bool,
     previous_text: String,
@@ -743,6 +744,7 @@ impl StreamingPartialTracker {
                 committed_text: String::new(),
                 open_preview_prev: String::new(),
                 open_preview_stable: String::new(),
+                open_preview_window_start: 0,
                 owner_matched: false,
                 finalizing: false,
                 previous_text: normalized.clone(),
@@ -843,6 +845,7 @@ impl StreamingPartialTracker {
                 committed_text: String::new(),
                 open_preview_prev: String::new(),
                 open_preview_stable: String::new(),
+                open_preview_window_start: 0,
                 owner_matched: true,
                 finalizing: false,
                 previous_text: String::new(),
@@ -866,6 +869,7 @@ impl StreamingPartialTracker {
                 entry.finalizing = true;
                 entry.open_preview_prev.clear();
                 entry.open_preview_stable.clear();
+                entry.open_preview_window_start = 0;
                 entry.touched = now;
                 return entry.committed_bytes;
             }
@@ -898,6 +902,7 @@ impl StreamingPartialTracker {
                 committed_text: String::new(),
                 open_preview_prev: String::new(),
                 open_preview_stable: String::new(),
+                open_preview_window_start: 0,
                 owner_matched: false,
                 finalizing: true,
                 previous_text: String::new(),
@@ -977,6 +982,7 @@ impl StreamingPartialTracker {
                 committed_text: String::new(),
                 open_preview_prev: String::new(),
                 open_preview_stable: String::new(),
+                open_preview_window_start: 0,
                 owner_matched: false,
                 finalizing: false,
                 previous_text: String::new(),
@@ -1141,6 +1147,7 @@ impl StreamingPartialTracker {
                 }
                 entry.open_preview_prev.clear();
                 entry.open_preview_stable.clear();
+                entry.open_preview_window_start = 0;
                 entry.touched = now;
                 return PartialHypothesis {
                     text: entry.committed_text.clone(),
@@ -1198,6 +1205,7 @@ impl StreamingPartialTracker {
                 committed_text: formatted.clone(),
                 open_preview_prev: String::new(),
                 open_preview_stable: String::new(),
+                open_preview_window_start: 0,
                 owner_matched: false,
                 finalizing: false,
                 previous_text: formatted.clone(),
@@ -1248,6 +1256,10 @@ impl StreamingPartialTracker {
             format_raw(&display_raw)
         };
 
+        let uncommitted_bytes = scanned_bytes.saturating_sub(expected_committed_start);
+        let open_window_start =
+            uncommitted_bytes.saturating_sub(OPEN_PREVIEW_MAX_BYTES as u64) & !1;
+
         if let Some(entry) = self.entries.get_mut(&key) {
             if generation < entry.generation {
                 let display =
@@ -1270,9 +1282,21 @@ impl StreamingPartialTracker {
                     };
                 }
                 if !formatted.is_empty() {
+                    let raw_aligned =
+                        if open_window_start == 0 && entry.open_preview_window_start == 0 {
+                            formatted
+                        } else {
+                            stitch_window_transcript(
+                                &entry.open_preview_prev,
+                                &entry.open_preview_stable,
+                                &formatted,
+                            )
+                        };
+                    let aligned =
+                        ensure_starts_with_stable(&raw_aligned, &entry.open_preview_stable);
                     let prev_words: Vec<&str> =
                         entry.open_preview_prev.split_whitespace().collect();
-                    let next_words: Vec<&str> = formatted.split_whitespace().collect();
+                    let next_words: Vec<&str> = aligned.split_whitespace().collect();
                     let common_len = prev_words
                         .iter()
                         .zip(next_words.iter())
@@ -1292,7 +1316,8 @@ impl StreamingPartialTracker {
                         combined.extend_from_slice(&next_words[existing_words.len()..safe_len]);
                         entry.open_preview_stable = combined.join(" ");
                     }
-                    entry.open_preview_prev = formatted;
+                    entry.open_preview_prev = aligned;
+                    entry.open_preview_window_start = open_window_start;
                 }
                 entry.last_processed_bytes = entry.last_processed_bytes.max(scanned_bytes);
                 if !language.is_empty() {
@@ -1345,6 +1370,7 @@ impl StreamingPartialTracker {
                 committed_text: String::new(),
                 open_preview_prev: formatted,
                 open_preview_stable: String::new(),
+                open_preview_window_start: open_window_start,
                 owner_matched: false,
                 finalizing: false,
                 previous_text: String::new(),
