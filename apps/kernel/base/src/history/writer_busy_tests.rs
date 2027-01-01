@@ -682,6 +682,63 @@ fn busy_kept_pending_survives_subsequent_hard_error_and_commits_on_recovery() {
 }
 
 #[test]
+fn hard_error_classification_followed_by_caller_timeout_retains_accepted_record_atomically() {
+    let root = TestTempDir::new("history-writer-hard-error-timeout-race");
+    let store = reopened_store(&root);
+    store.set_writer_caller_wait_for_test(Duration::from_millis(120));
+    store.set_writer_hard_error_cooldown_for_test(Duration::from_millis(80));
+    store.set_writer_hard_error_for_test(Some("database or disk is full".into()));
+
+    // Synchronize so the writer classifies AttemptError::Hard BEFORE the caller times out,
+    // then pauses right before response resolution until AFTER the caller returns KeptPending.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    store.stall_next_hard_error_resolution_for_test(entered_tx, release_rx);
+
+    let store_for_caller = store.clone();
+    let caller = thread::spawn(move || {
+        store_for_caller.append_outcome(&make_notice_event(
+            &store_for_caller,
+            "accepted-at-hard-error-boundary",
+        ))
+    });
+
+    // Wait until the writer has ALREADY classified AttemptError::Hard.
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer must reach hard-error resolution gate");
+
+    // Caller times out BEFORE writer resolves the response slot -> caller accepts as KeptPending.
+    let outcome = caller
+        .join()
+        .unwrap()
+        .expect("caller timing out before resolution returns KeptPending");
+    assert_eq!(outcome, HistoryWriteOutcome::KeptPending);
+
+    // Release writer resolution: because timeout already won under the slot mutex,
+    // try_fail_if_waiting returns false and the accepted record stays queued.
+    release_tx.send(()).unwrap();
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        store.pending_write_counts().0,
+        1,
+        "accepted record must remain queued when caller timeout beats hard-error resolution"
+    );
+    assert!(
+        store
+            .append_outcome(&make_notice_event(&store, "new-write-still-refused"))
+            .is_err(),
+        "new writes are still refused while disk remains full"
+    );
+
+    // Once disk space clears, the retained record commits automatically with zero loss.
+    store.set_writer_hard_error_for_test(None);
+    store.flush_pending_writes(Duration::from_secs(5)).unwrap();
+    assert_eq!(store.pending_write_counts().0, 0);
+    assert_eq!(stored_words(&store), ["accepted-at-hard-error-boundary"]);
+}
+
+#[test]
 fn handoff_brief_and_compaction_boundary_do_not_stall_caller_when_file_is_busy() {
     let root = TestTempDir::new("history-writer-direct-sql-nonblocking");
     let store = reopened_store(&root);

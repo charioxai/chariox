@@ -98,63 +98,87 @@ impl OperationalHistoryWriteRecord {
 pub(super) type WriteResultSlot<T> = Arc<WriteSlot<Result<T, String>>>;
 
 #[derive(Debug)]
+enum SlotState<T> {
+    Waiting,
+    Completed(T),
+    TimedOut,
+}
+
+#[derive(Debug)]
 pub(super) struct WriteSlot<T> {
-    value: Mutex<Option<T>>,
+    state: Mutex<SlotState<T>>,
     cvar: Condvar,
-    caller_timed_out: AtomicBool,
 }
 
 impl<T> WriteSlot<T> {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
-            value: Mutex::new(None),
+            state: Mutex::new(SlotState::Waiting),
             cvar: Condvar::new(),
-            caller_timed_out: AtomicBool::new(false),
         })
-    }
-
-    pub(super) fn caller_timed_out(&self) -> bool {
-        self.caller_timed_out.load(Ordering::Acquire)
     }
 
     pub(super) fn complete(&self, result: T) {
         let mut guard = self
-            .value
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(result);
+        if matches!(*guard, SlotState::Waiting) {
+            *guard = SlotState::Completed(result);
             self.cvar.notify_all();
+        }
+    }
+
+    /// Atomically completes a still-waiting slot with `result` and wakes its caller.
+    /// Returns `false` if the caller already timed out (and accepted the write as `KeptPending`).
+    pub(super) fn try_fail_if_waiting(&self, result: T) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, SlotState::Waiting) {
+            *guard = SlotState::Completed(result);
+            self.cvar.notify_all();
+            true
+        } else {
+            false
         }
     }
 
     pub(super) fn wait(&self) -> Option<T> {
         let mut guard = self
-            .value
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while guard.is_none() {
+        while matches!(*guard, SlotState::Waiting) {
             guard = self
                 .cvar
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        guard.take()
+        match std::mem::replace(&mut *guard, SlotState::TimedOut) {
+            SlotState::Completed(value) => Some(value),
+            SlotState::Waiting | SlotState::TimedOut => None,
+        }
     }
 
     pub(super) fn wait_timeout(&self, timeout: Duration) -> Option<T> {
         let mut guard = self
-            .value
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(value) = guard.take() {
-            return Some(value);
+        match std::mem::replace(&mut *guard, SlotState::Waiting) {
+            SlotState::Completed(value) => {
+                *guard = SlotState::TimedOut;
+                return Some(value);
+            }
+            other => *guard = other,
         }
         let deadline = Instant::now() + timeout;
-        while guard.is_none() {
+        while matches!(*guard, SlotState::Waiting) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                self.caller_timed_out.store(true, Ordering::Release);
+                *guard = SlotState::TimedOut;
                 return None;
             }
             let (next, wait_res) = self
@@ -166,12 +190,9 @@ impl<T> WriteSlot<T> {
                 break;
             }
         }
-        match guard.take() {
-            Some(value) => Some(value),
-            None => {
-                self.caller_timed_out.store(true, Ordering::Release);
-                None
-            }
+        match std::mem::replace(&mut *guard, SlotState::TimedOut) {
+            SlotState::Completed(value) => Some(value),
+            SlotState::Waiting | SlotState::TimedOut => None,
         }
     }
 }
@@ -251,13 +272,13 @@ impl WriterOp {
         }
     }
 
-    fn caller_timed_out(&self) -> bool {
+    fn try_fail_if_waiting(&self, message: String) -> bool {
         match self {
-            Self::Append(req) => req.response.caller_timed_out(),
-            Self::UpsertTranscript(req) => req.response.caller_timed_out(),
-            Self::EnqueueArchive(req) => req.response.caller_timed_out(),
-            Self::DirectSql(req) => req.response.caller_timed_out(),
-            Self::Flush(_) => false,
+            Self::Append(req) => req.response.try_fail_if_waiting(Err(message)),
+            Self::UpsertTranscript(req) => req.response.try_fail_if_waiting(Err(message)),
+            Self::EnqueueArchive(req) => req.response.try_fail_if_waiting(Err(message)),
+            Self::DirectSql(req) => req.response.try_fail_if_waiting(Err(message)),
+            Self::Flush(slot) => slot.try_fail_if_waiting(Err(message)),
         }
     }
 
@@ -294,6 +315,9 @@ pub(super) struct WriterQueueState {
     injected_hard_error: Option<String>,
     #[cfg(test)]
     commit_stall: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    hard_error_resolution_stall:
+        Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
 }
 
 impl Default for WriterQueueState {
@@ -317,6 +341,8 @@ impl Default for WriterQueueState {
             injected_hard_error: None,
             #[cfg(test)]
             commit_stall: None,
+            #[cfg(test)]
+            hard_error_resolution_stall: None,
         }
     }
 }
@@ -708,6 +734,20 @@ impl OperationalHistoryWriter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.commit_stall = Some((entered, release));
+    }
+
+    #[cfg(test)]
+    pub(super) fn stall_next_hard_error_resolution(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.hard_error_resolution_stall = Some((entered, release));
     }
 }
 
@@ -1103,31 +1143,45 @@ fn run_operational_history_writer(
                     .wait_timeout(guard, OPERATIONAL_HISTORY_BUSY_PAUSE);
             }
             Err(AttemptError::Hard(detail)) => {
+                #[cfg(test)]
+                {
+                    let stall = {
+                        let mut guard = shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.hard_error_resolution_stall.take()
+                    };
+                    if let Some((entered, release)) = stall {
+                        let _ = entered.send(());
+                        let _ = release.recv();
+                    }
+                }
                 let message = format!("{HISTORY_HARD_ERROR_MESSAGE} ({detail})");
-                let mut failed_ops = Vec::new();
+                let mut failed_count = 0usize;
                 let mut retained_accepted = 0usize;
                 let (should_warn, shutdown_unwritten, shutdown_drain) = {
                     let mut guard = shared
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    // Only fail ops whose callers are still waiting synchronously.
-                    // Ops that already returned `KeptPending` were accepted by the kernel
-                    // and stay at the front of the queue in order so clearing disk space
-                    // later commits them without permanent silent loss.
+                    // Resolve timeout acceptance vs. hard-error rejection atomically
+                    // under each response slot's mutex. If the caller is still waiting,
+                    // fail it right now so it cannot return `KeptPending`; if timeout
+                    // already won, retain the op at the front of the queue in order.
                     let mut kept = Vec::new();
                     for _ in 0..op_count {
                         if let Some(op) = guard.queue.pop_front() {
-                            if op.caller_timed_out() {
-                                retained_accepted =
-                                    retained_accepted.saturating_add(op.record_count());
-                                kept.push(op);
-                            } else {
+                            if op.try_fail_if_waiting(message.clone()) {
                                 guard.pending_records =
                                     guard.pending_records.saturating_sub(op.record_count());
                                 guard.pending_bytes =
                                     guard.pending_bytes.saturating_sub(op.memory_bytes());
-                                failed_ops.push(op);
+                                failed_count = failed_count.saturating_add(1);
+                            } else {
+                                retained_accepted =
+                                    retained_accepted.saturating_add(op.record_count());
+                                kept.push(op);
                             }
                         }
                     }
@@ -1168,13 +1222,10 @@ fn run_operational_history_writer(
                         "operational history write failed with non-busy error",
                         serde_json::json!({
                             "error": detail,
-                            "failed_ops": failed_ops.len(),
+                            "failed_ops": failed_count,
                             "retained_pending_records": retained_accepted,
                         }),
                     );
-                }
-                for op in failed_ops {
-                    op.fail(message.clone());
                 }
                 if !shutdown_drain.is_empty() {
                     let close_msg = format!(

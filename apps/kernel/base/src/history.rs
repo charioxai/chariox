@@ -1540,6 +1540,16 @@ impl OperationalHistoryStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn stall_next_hard_error_resolution_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        self.writer
+            .stall_next_hard_error_resolution(entered, release);
+    }
+
+    #[cfg(test)]
     fn enqueue_history_records(
         &self,
         records: Vec<OperationalHistoryWriteRecord>,
