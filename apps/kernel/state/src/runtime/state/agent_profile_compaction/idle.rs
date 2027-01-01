@@ -79,11 +79,61 @@ impl KernelRuntimeState {
             )
             .await;
         match result {
-            Ok(_) => tracing::info!(run = run.id(), "compacted idle Claude session"),
+            Ok(_) => {
+                tracing::info!(run = run.id(), "compacted idle Claude session");
+                if self.can_compact_at_rest(&run) {
+                    self.prepare_post_compaction_in_pause(&run).await;
+                }
+            }
             Err(error) => {
                 tracing::warn!(run = run.id(), %error, "idle Claude compaction stopped")
             }
         }
+    }
+
+    async fn prepare_post_compaction_in_pause(&self, run: &RuntimeProviderRun) {
+        let Some(agent_id) = run.agent_instance_id() else {
+            return;
+        };
+        let session_id = run.session_id().to_string();
+        let agent_id = agent_id.to_string();
+        let owned = self.owned.clone();
+        let run_for_prepare = run.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            owned.prepare_post_compaction_handoff(&run_for_prepare)
+        })
+        .await;
+        let Ok(Ok(Some(handoff))) = prepared else {
+            return;
+        };
+        if !handoff.needs_brief()
+            || !super::super::context_handoff::brief_refresh::writes_handoff_briefs(run)
+            || !self.can_compact_at_rest(run)
+        {
+            return;
+        }
+        if !self
+            .owned
+            .pending_agent_context_handoffs
+            .begin_brief_fold(&session_id, &agent_id)
+        {
+            return;
+        }
+        let runtime = self.clone();
+        let candidate = run.clone();
+        self.with_current_handoff_brief(
+            &self.owned,
+            handoff,
+            &session_id,
+            &agent_id,
+            "",
+            run,
+            move || runtime.can_compact_at_rest(&candidate),
+        )
+        .await;
+        self.owned
+            .pending_agent_context_handoffs
+            .end_brief_fold(&session_id, &agent_id);
     }
 
     fn can_compact_at_rest(&self, run: &RuntimeProviderRun) -> bool {

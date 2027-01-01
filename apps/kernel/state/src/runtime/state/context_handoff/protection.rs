@@ -45,6 +45,16 @@ impl super::super::KernelRuntimeOwnedState {
                     Some(prompt_id),
                     protection,
                 )?,
+                None if handoff.compaction_revision.is_some() => {
+                    load_agent_conversation_with_source_limit(
+                        &self.operational_history_store,
+                        session_id,
+                        agent_id,
+                        Some(prompt_id),
+                        protection,
+                        builder::POST_COMPACTION_SOURCE_BYTES,
+                    )?
+                }
                 None => load_agent_conversation(
                     &self.operational_history_store,
                     session_id,
