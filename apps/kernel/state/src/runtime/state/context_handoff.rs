@@ -12,7 +12,10 @@ pub mod builder;
 pub mod facts;
 pub mod protection;
 pub mod remote;
-use builder::{load_agent_conversation, load_agent_conversation_after_sequence, AgentConversation};
+use builder::{
+    load_agent_conversation, load_agent_conversation_after_sequence,
+    load_agent_conversation_with_source_limit, AgentConversation,
+};
 
 const HIDDEN_HANDOFF_SUFFIX: &str = "The active user request is supplied separately.";
 /// The packet's share of the target model's window, and the bytes it allows
@@ -21,6 +24,9 @@ const HANDOFF_WINDOW_PERCENT: u64 = 15;
 const HANDOFF_BYTES_PER_TOKEN: u64 = crate::skill::resolver::BYTES_PER_TOKEN;
 /// The prompt-prefix transport's cap, whatever the window.
 const MAX_PROMPT_HANDOFF_BYTES: u64 = 256_000;
+/// Same-session post-compaction recovery carries only a small recent tail (~2,000 tokens)
+/// alongside kernel-recorded facts because the native session keeps its own `/compact` summary.
+pub(super) const POST_COMPACTION_HANDOFF_BYTES: u64 = 6_000;
 
 #[derive(Debug, Clone)]
 pub struct PendingAgentContextHandoff {
@@ -227,15 +233,22 @@ impl PendingAgentContextHandoff {
     }
 
     /// The packet size the target allows: 15% of its model's window, within
-    /// the prompt transport's cap.
+    /// the prompt transport's cap. Same-session post-compaction recovery keeps
+    /// only a small recent tail so compaction is not undone on the next turn.
     fn budget(&self) -> usize {
         let window = crate::provider::effective_model_context_window_tokens(
             &self.target_provider,
             self.target_model.as_deref().unwrap_or_default(),
             self.target_1m_context_disabled,
         );
-        (window * HANDOFF_WINDOW_PERCENT / 100 * HANDOFF_BYTES_PER_TOKEN)
-            .min(MAX_PROMPT_HANDOFF_BYTES) as usize
+        let window_cap = (window * HANDOFF_WINDOW_PERCENT / 100 * HANDOFF_BYTES_PER_TOKEN)
+            .min(MAX_PROMPT_HANDOFF_BYTES);
+        let cap = if self.compaction_revision.is_some() {
+            window_cap.min(POST_COMPACTION_HANDOFF_BYTES)
+        } else {
+            window_cap
+        };
+        cap as usize
     }
 
     /// The handoff as the provider reads it, in at most `max_bytes`.
@@ -351,16 +364,25 @@ impl super::KernelRuntimeOwnedState {
     }
 
     /// Native compaction can drop early records without changing the session
-    /// identity. Recover those records through the normal protected handoff
-    /// and brief path on the next turn, just as at a provider session boundary.
+    /// identity. Recover those records through a compact recent tail and the
+    /// protected brief path on the next turn without re-inflating the window.
     pub fn prepare_compacted_session_context_handoff(
         &self,
         source_run: &RuntimeProviderRun,
     ) -> Result<(), DaemonError> {
+        let _ = self.prepare_post_compaction_handoff(source_run)?;
+        Ok(())
+    }
+
+    pub fn prepare_post_compaction_handoff(
+        &self,
+        source_run: &RuntimeProviderRun,
+    ) -> Result<Option<PendingAgentContextHandoff>, DaemonError> {
         let Some(agent_id) = source_run.agent_instance_id() else {
-            return Ok(());
+            return Ok(None);
         };
-        self.operational_history_store
+        let revision = self
+            .operational_history_store
             .record_agent_compaction_boundary(
                 source_run.session_id(),
                 agent_id,
@@ -369,20 +391,38 @@ impl super::KernelRuntimeOwnedState {
                 source_run.account_profile(),
                 native_session_id(source_run),
             )?;
-        self.prepare_context_handoff_for_target(
-            source_run,
+        self.pending_agent_context_handoffs
+            .clear(source_run.session_id(), agent_id);
+        let room_revision = self
+            .room_secret_observations
+            .revision(source_run.session_id())
+            .ok();
+        let Some(mut conversation) = self.agent_conversation_with_source_limit(
             source_run.session_id(),
             agent_id,
-            agent_id,
             None,
-            (
-                source_run.provider(),
-                source_run.account_profile(),
-                None,
-                true,
-            ),
-        );
-        Ok(())
+            builder::POST_COMPACTION_SOURCE_BYTES,
+        ) else {
+            return Ok(None);
+        };
+        conversation.brief = self.stored_handoff_brief(source_run.session_id(), agent_id);
+        let handoff = PendingAgentContextHandoff {
+            source_provider: source_run.provider().to_string(),
+            source_model: source_run.model().to_string(),
+            target_provider_run_id: None,
+            target_provider: source_run.provider().to_string(),
+            target_account_profile: source_run.account_profile().to_string(),
+            target_model: None,
+            target_1m_context_disabled: crate::provider::claude_1m_context_disabled(source_run),
+            conversation,
+            derived: true,
+            compaction_revision: Some(revision),
+            room_revision,
+        }
+        .with_stored_brief_where_needed(source_run);
+        self.pending_agent_context_handoffs
+            .set(source_run.session_id(), agent_id, handoff.clone());
+        Ok(Some(handoff))
     }
 
     pub fn prepare_agent_fork_context_handoff(
@@ -456,12 +496,28 @@ impl super::KernelRuntimeOwnedState {
         agent_id: &str,
         dispatching_prompt_id: Option<&str>,
     ) -> Option<AgentConversation> {
-        load_agent_conversation(
+        self.agent_conversation_with_source_limit(
+            session_id,
+            agent_id,
+            dispatching_prompt_id,
+            builder::MAX_HANDOFF_SOURCE_BYTES,
+        )
+    }
+
+    fn agent_conversation_with_source_limit(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        dispatching_prompt_id: Option<&str>,
+        source_bytes: usize,
+    ) -> Option<AgentConversation> {
+        load_agent_conversation_with_source_limit(
             &self.operational_history_store,
             session_id,
             agent_id,
             dispatching_prompt_id,
             &self.room_secret_observations,
+            source_bytes,
         )
         .map(|conversation| (!conversation.is_empty()).then_some(conversation))
         .unwrap_or_else(|error| {
@@ -582,9 +638,12 @@ impl super::KernelRuntimeOwnedState {
                 // kernel holds no earlier conversation to restore, the turn still starts
                 // and the boundary stays pending for a later turn. Failing here blocked
                 // the task behind a Resume card and lost the agent (row 449).
-                let Some(mut conversation) =
-                    self.agent_conversation(session_id, agent_id, Some(prompt_id))
-                else {
+                let Some(mut conversation) = self.agent_conversation_with_source_limit(
+                    session_id,
+                    agent_id,
+                    Some(prompt_id),
+                    builder::POST_COMPACTION_SOURCE_BYTES,
+                ) else {
                     crate::logging::warn_with_fields(
                         "daemon.provider_context_handoff",
                         "no retained conversation at the pending compaction boundary; the turn starts on the native session",
@@ -1218,6 +1277,79 @@ mod tests {
             .pending_agent_context_handoffs
             .peek_matching(&fixture.session_id, &fixture.agent_id, &source)
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn row_3205_post_compaction_handoff_carries_small_recent_tail_not_full_switch_budget() {
+        let fixture = DerivedHandoffFixture::new().await;
+        let filler = "invented-project-notes-".repeat(120);
+        for turn in 1..=20u64 {
+            fixture.user(
+                turn * 2 - 1,
+                &format!("Turn {turn} question about notebook {filler}"),
+            );
+            fixture.output(
+                turn * 2,
+                "source",
+                "claude",
+                Some("native"),
+                &format!("Turn {turn} answer with details {filler}"),
+            );
+        }
+        fixture.user(41, "Latest short question before pause: check pantry.");
+        fixture.output(
+            42,
+            "source",
+            "claude",
+            Some("native"),
+            "Latest short answer: pantry is stocked.",
+        );
+        let mut source = fixture
+            .run("source", "claude", Some("native"))
+            .projected_for_home_agent_with_id(
+                "source".to_string(),
+                fixture.session_id.clone(),
+                fixture.agent_id.clone(),
+            );
+        source.set_model("claude-sonnet-5-5[1m]");
+        fixture
+            .runtime
+            .owned
+            .prepare_compacted_session_context_handoff(&source)
+            .unwrap();
+        let handoff = fixture
+            .runtime
+            .owned
+            .context_handoff_for_dispatch(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &source,
+                "next-turn-after-compact",
+                false,
+            )
+            .unwrap()
+            .expect("compacted native session should carry its compact recent tail");
+        let rendered = handoff.render_hidden(256_000);
+        assert!(
+            rendered.len() <= 6_000,
+            "post-compaction handoff must carry a small ~6 KB recent tail, not {} bytes",
+            rendered.len()
+        );
+        assert!(
+            rendered.contains("pantry is stocked"),
+            "post-compaction handoff must preserve the latest turn: {rendered}"
+        );
+        let stored = fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .load_session_events(&fixture.session_id, Some(&fixture.agent_id))
+            .unwrap();
+        assert!(
+            stored.len() >= 42,
+            "full history must stay intact on disk (found {} events)",
+            stored.len()
+        );
     }
 
     #[test]

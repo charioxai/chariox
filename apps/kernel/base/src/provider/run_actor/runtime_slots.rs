@@ -32,6 +32,17 @@ pub struct ProviderRunRuntimeRegistry {
         Arc<Mutex<BTreeMap<String, crate::runtime::kernel_access::process::ProcessIdentitySlot>>>,
     claude_owned_processes:
         Arc<Mutex<BTreeMap<String, crate::provider::claude_runtime::ClaudeRuntimeProcess>>>,
+    claude_metadata_discovery: Arc<
+        Mutex<
+            BTreeMap<
+                String,
+                (
+                    crate::provider::ProviderCredentialEnvironment,
+                    crate::provider::ProviderSpawnGate,
+                ),
+            >,
+        >,
+    >,
     pub retiring_claude_runs: Arc<Mutex<BTreeMap<String, Vec<Arc<RetiringClaudeRuntime>>>>>,
     codex_runs: Arc<Mutex<BTreeMap<String, CodexRuntimeSlot>>>,
     opencode_runs: Arc<Mutex<BTreeMap<String, OpenCodeRuntimeSlot>>>,
@@ -100,6 +111,16 @@ impl ProviderRunRuntimeRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(run_id.clone(), state.process_identity_slot());
+        self.claude_metadata_discovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                run_id.clone(),
+                (
+                    state.metadata_discovery_credentials(),
+                    state.spawn_gate().clone(),
+                ),
+            );
         self.claude_runs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -254,6 +275,10 @@ impl ProviderRunRuntimeRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(run_id);
+        self.claude_metadata_discovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id);
         let slot = self
             .claude_runs
             .lock()
@@ -349,6 +374,32 @@ impl ProviderRunRuntimeRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(run_id);
+        self.claude_metadata_discovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id);
+    }
+
+    pub fn claude_metadata_discovery_context(
+        &self,
+        run_id: &str,
+    ) -> Result<
+        (
+            crate::provider::ProviderCredentialEnvironment,
+            crate::provider::ProviderSpawnGate,
+        ),
+        DaemonError,
+    > {
+        self.claude_metadata_discovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .cloned()
+            .ok_or_else(|| DaemonError::ProviderProtocol {
+                provider_run_id: run_id.to_string(),
+                operation: "claude_session_missing",
+                message: "no Claude Code session is bound to this provider run".to_string(),
+            })
     }
 
     pub fn clear_runtime_state(&self, run_id: &str, stop_opencode: bool) {

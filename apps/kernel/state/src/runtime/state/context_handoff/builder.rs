@@ -15,6 +15,9 @@ pub const MAX_HANDOFF_BYTES: usize = 24_000;
 /// enough for the packet's turns and their tool output, the same for any
 /// history length. Older work reaches the new session through the brief.
 pub const MAX_HANDOFF_SOURCE_BYTES: usize = 4 * super::MAX_PROMPT_HANDOFF_BYTES as usize;
+/// Same-session post-compaction recovery carries only a small recent tail, so
+/// its history read stays bounded to four post-compaction packets.
+pub const POST_COMPACTION_SOURCE_BYTES: usize = 4 * super::POST_COMPACTION_HANDOFF_BYTES as usize;
 const MAX_LATEST_TURN_BYTES: usize = 6_500;
 const MAX_LATEST_ITEM_BYTES: usize = 1_500;
 const MAX_PRIOR_USER_BYTES: usize = 1_000;
@@ -60,8 +63,26 @@ pub fn load_agent_conversation(
     dispatching_prompt_id: Option<&str>,
     protection: &super::super::room_secret_observation::RoomSecretObservations,
 ) -> Result<AgentConversation, DaemonError> {
+    load_agent_conversation_with_source_limit(
+        history_store,
+        session_id,
+        agent_id,
+        dispatching_prompt_id,
+        protection,
+        MAX_HANDOFF_SOURCE_BYTES,
+    )
+}
+
+pub fn load_agent_conversation_with_source_limit(
+    history_store: &OperationalHistoryStore,
+    session_id: &str,
+    agent_id: &str,
+    dispatching_prompt_id: Option<&str>,
+    protection: &super::super::room_secret_observation::RoomSecretObservations,
+    source_bytes: usize,
+) -> Result<AgentConversation, DaemonError> {
     let (events, older_left_out) =
-        history_store.load_newest_agent_events(session_id, agent_id, MAX_HANDOFF_SOURCE_BYTES)?;
+        history_store.load_newest_agent_events(session_id, agent_id, source_bytes)?;
     let events = protection.protect_history_events(events);
     let mut conversation = AgentConversation::from_events_window(&events, older_left_out);
     conversation.history_source = Some((

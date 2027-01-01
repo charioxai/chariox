@@ -1142,6 +1142,109 @@ fn a_long_utility_does_not_lock_other_provider_runs() {
 }
 
 #[test]
+fn row_3205_metadata_utility_does_not_block_live_prompt_submit_on_same_run() {
+    use std::time::{Duration, Instant};
+    let root = std::env::temp_dir().join(format!(
+        "chariox-utility-same-run-{:016x}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let utility_marker = root.join("utility-started");
+    let live_marker = root.join("live-received");
+    let request = LaunchProviderRequest::new("s", "claude", "claude", "default", "sonnet");
+    let script = format!(
+        "while IFS= read -r line; do \
+         uuid=$(printf '%s' \"$line\" | sed -n 's/.*\"uuid\":\"\\([^\"]*\\)\".*/\\1/p'); \
+         case \"$line\" in \
+           *'fold-brief'*) touch '{}'; sleep 3;; \
+           *'live-question'*) touch '{}';; \
+         esac; \
+         printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}'; \
+         printf '{{\"type\":\"result\",\"subtype\":\"success\",\"user_message_uuids\":[\"%s\"]}}\\n' \"$uuid\"; \
+         done",
+        utility_marker.display(),
+        live_marker.display(),
+    );
+    let mut run = RuntimeProviderRun::new(
+        "same-run",
+        &request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "fixture".into(),
+            pty_target: None,
+            pty_program: Some("/bin/sh".into()),
+            pty_args: vec!["-c".into(), script],
+            pty_env: Default::default(),
+            pty_env_remove: vec![],
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    run.set_execution_config(
+        crate::provider::AgentExecutionMode::Plan,
+        crate::provider::AgentPermissionLevel::Required,
+    );
+    run.mark_running();
+    let store = crate::provider::ProviderProcessServiceStore::new(ProviderProcessService::new());
+    store.write().insert_run_for_test(run.clone());
+    store.initialize_runtime(&run).unwrap();
+    let worker_store = store.clone();
+    let utility_run = run.clone();
+    let worker = std::thread::spawn(move || {
+        worker_store.run_structured_utility_prompt(
+            &utility_run,
+            "fold-brief",
+            "",
+            Duration::from_secs(6),
+            crate::provider::ProviderUtilityExecutionPolicy::MetadataOnlyDiscovery,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !utility_marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        utility_marker.exists(),
+        "metadata utility should have started before live prompt submit"
+    );
+    let submitted_at = Instant::now();
+    let receipt = store
+        .enqueue_structured_prompt_submit(
+            "s".into(),
+            "same-run".into(),
+            "a".into(),
+            "p-live".into(),
+            "p-live",
+            &run,
+            "live-question",
+            "",
+            &[],
+            crate::prompt_assembly::PromptAssemblyMode::NormalProviderTurn,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+    let received = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async { tokio::time::timeout(Duration::from_millis(800), receipt).await });
+    let live_elapsed = submitted_at.elapsed();
+    let utility_result = worker.join().unwrap();
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(utility_result.unwrap(), "ok");
+    assert!(
+        matches!(
+            received,
+            Ok(Ok(crate::provider::ProviderPromptSubmitReceipt::Accepted))
+        ),
+        "live prompt submit must not queue behind a 3s MetadataOnlyDiscovery utility (elapsed {live_elapsed:?}): {received:?}"
+    );
+}
+
+#[test]
 fn l9_claude_publish_verdict_follows_a_progress_message_without_a_newline() {
     use std::time::Duration;
     let request = LaunchProviderRequest::new("s", "claude", "claude", "default", "sonnet");
