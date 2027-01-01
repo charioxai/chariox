@@ -3,7 +3,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
-import { promptDraftId, savePromptDraft } from "@chariox/terminal-domain"
+import { promptDraftId, readPromptDraft, savePromptDraft } from "@chariox/terminal-domain"
 import { activeTabForFrame, initialShellState, openWindow, saveShellState, selectWindowPromptTarget, shellStateStorageName, type ShellState } from "@chariox/terminal-os-model"
 import { startOsViewFirstPaint } from "../platform/os-view-cache-page.js"
 import { terminalViewCacheInvalidatedEvent, terminalViewStorageEpoch } from "../terminal/terminal-view-cache-store.js"
@@ -551,4 +551,67 @@ test("row 2924 (R8c): none-to-agent migration preserves early caret while focus 
   await until(() => doc.activeElement === input, "focused after unfold + migration")
   assert.equal(input.selectionStart, "pre ".length + 2, "early caret preserved across none->agent migration")
   assert.equal(input.selectionEnd, "pre ".length + 2)
+})
+
+test("row 2924 (R8d): early Enter follow-up text is restored and persisted before a delayed send finishes, keeping subsequent typing in order", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+  const agentRef = { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }
+  const draftId = promptDraftId({ kind: "agent", source: "window", agent: agentRef })
+  storage.write(focusKey("person-1"), { kind: "room", agent: agentRef })
+
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: true,
+    storage,
+  })
+  const { doc } = shell
+
+  // Delay SubmitPrompt until the test explicitly resolves it.
+  let releaseSubmit!: () => void
+  const submitHeld = new Promise<void>(resolve => { releaseSubmit = resolve })
+  const origSend = shell.kernel.send.bind(shell.kernel)
+  let dispatched = false
+  shell.kernel.send = (async (request) => {
+    if ("SubmitPrompt" in request) {
+      dispatched = true
+      await submitHeld
+    }
+    return origSend(request)
+  }) as typeof shell.kernel.send
+
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  browserType(doc, "hello")
+  browserKey(doc, "Enter")
+  browserType(doc, "world")
+
+  await shell.resolvePrincipal("person-1")
+  await until(() => dispatched, "first message dispatched to kernel")
+  // While SubmitPrompt is STILL in flight: "world" must already be in the box, focused at the end, and persisted in storage.
+  await until(() => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")?.value === "world", "follow-up restored before delayed send completes")
+  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await until(() => doc.activeElement === input, "follow-up focused before delayed send completes")
+  assert.equal(input.selectionStart, "world".length)
+  assert.equal(readPromptDraft(storage, "person-1", draftId).text, "world", "follow-up persisted to storage before delayed send completes")
+
+  // Typing "!" while the first send is still waiting produces "world!" (never "!world").
+  await act(async () => {
+    const nativeValueSetter = Object.getOwnPropertyDescriptor(doc.defaultView!.HTMLTextAreaElement.prototype, "value")!.set!
+    nativeValueSetter.call(input, "world!")
+    input.setSelectionRange(6, 6)
+    input.dispatchEvent(new doc.defaultView!.Event("input", { bubbles: true }))
+  })
+  assert.equal(input.value, "world!")
+
+  // Resolving the delayed send keeps "world!" untouched (no duplicate or reordered follow-up).
+  await act(async () => {
+    releaseSubmit()
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  assert.equal(doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")?.value, "world!")
+  const submits = shell.kernel.requests.filter(r => "SubmitPrompt" in r)
+  assert.equal(submits.length, 1)
+  assert.equal((submits[0] as { SubmitPrompt: { prompt: string } }).SubmitPrompt.prompt, "hello")
 })

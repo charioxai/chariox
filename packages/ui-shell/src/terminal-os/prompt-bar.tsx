@@ -915,7 +915,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     registerCancelMachine?.(machineRoom.cancelMachineRoom)
     return () => registerCancelMachine?.(null)
   }, [registerCancelMachine, machineRoom.cancelMachineRoom])
-  const sendLatest = useRef<() => Promise<void>>(async () => {})
+  const sendLatest = useRef<(options?: { readonly onDraftCaptured?: () => void }) => Promise<void>>(async () => {})
   const draftEdits = useRef(new Map<string, number>())
   // Refused sends already visible in the draft keep a separate copy until a draft write succeeds.
   const restored = useRef(new Map<string, Set<string>>())
@@ -1830,8 +1830,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       if (composerTargetId === pending.expectedRecipient) {
         pendingEarlyEnterRef.current = null
         if (input.current && latest.current.id === pending.draftId) input.current.value = pending.text
-        void sendLatest.current().then(() => {
-          if (!pending.followUp) return
+        let followUpRestored = false
+        const restoreFollowUp = () => {
+          if (followUpRestored || !pending.followUp) return
+          followUpRestored = true
           const after = drafts.current.get(pending.draftId) ?? readPromptDraft(storage, principal, pending.draftId)
           const prefix = after.text ? `${after.text}\n` : ""
           put(pending.draftId, { ...after, text: prefix + pending.followUp })
@@ -1842,7 +1844,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
             pendingEarlyFocusRef.current = { id: pending.draftId, start, end, focus: true }
             setEarlyFocusSeq(n => n + 1)
           }
-        })
+        }
+        void sendLatest.current({ onDraftCaptured: restoreFollowUp }).finally(restoreFollowUp)
       } else {
         leaveInBox()
       }
@@ -1950,6 +1953,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       readonly capturedChips?: ReturnType<typeof skills.take>
       readonly stagedPending?: { readonly id: string; readonly claim: () => void }
       readonly onSubmitted?: () => void
+      readonly onDraftCaptured?: () => void
     },
   ) => {
     const key = submittedAssistant ? assistantDraftId(submittedAssistant) : promptDraftId(target)
@@ -1995,6 +1999,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         const current = drafts.current.get(key)
         if (current && (current.text || current.attachments.length > 0)) persist(key, current)
         releaseForeignPreHold()
+        options?.onDraftCaptured?.()
         return
       }
       const now = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
@@ -2002,6 +2007,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       if (empty && options?.capturedChips?.length) skills.restore(key, options.capturedChips)
       put(key, empty ? readySent : { text: [readySent.text, now.text].filter(Boolean).join("\n\n"), attachments: [...readySent.attachments, ...now.attachments] })
       releaseForeignPreHold()
+      options?.onDraftCaptured?.()
     }
     if (targetKernel && blockCause) {
       restoreEarly()
@@ -2065,6 +2071,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       resetPromptHeight(sourceWindowKey)
       closeFloatingAfterSend()
     }
+    options?.onDraftCaptured?.()
     if (desktopHiddenRef.current && targetAgent && !turnAwaySinceEnterRef.current) {
       lastHiddenSentAgentRef.current = { kernelId: targetAgent.kernelId, sessionId: targetAgent.sessionId, agentId: targetAgent.agentId }
     }
@@ -2358,6 +2365,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     readonly stagedPending?: { readonly id: string; readonly claim: () => void }
     readonly unanchoredPendingId?: string
     readonly assistantHold?: { readonly before: Promise<unknown> | null; readonly release: () => void }
+    readonly onDraftCaptured?: () => void
     readonly deskMode?: {
       readonly unfocusedDeskSend: boolean
       readonly deskMachineId: KernelId | null
@@ -2368,7 +2376,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const {
       sourceKey, sourceWindowKey, draft, liveTarget, liveAssistant, currentRecipient,
       startedWithAssistantFocus, preserveDraft, firstAhead, orderEntry,
-      replacedSendIds, preHoldKey, capturedSelections, capturedChips, stagedPending, unanchoredPendingId, assistantHold, deskMode,
+      replacedSendIds, preHoldKey, capturedSelections, capturedChips, stagedPending, unanchoredPendingId, assistantHold, onDraftCaptured, deskMode,
     } = params
     const shouldFocusAssistant = (assistant: PersonAssistantRow) => {
       if (startedWithAssistantFocus && !latest.current.frontAssistant) return false
@@ -2383,6 +2391,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       capturedChips,
       stagedPending,
       onSubmitted: unanchoredPendingId ? () => clearUnanchoredPending(unanchoredPendingId) : undefined,
+      onDraftCaptured,
     }
     if (liveTarget.kind === "newRoom") {
       const needsTransferForNewRoom = !stagedPending && draft.attachments.length > 0 && !promptSchedule(draft.text)
@@ -2424,8 +2433,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     readonly liveAssistant: PersonAssistantRow | null
     readonly currentRecipient: RecipientState["recipient"]
     readonly startedWithAssistantFocus: boolean
+    readonly onDraftCaptured?: () => void
   }) => {
-    const { sourceKey, sourceWindowKey, snapshotDraft, liveTarget, liveAssistant, currentRecipient, startedWithAssistantFocus } = params
+    const { sourceKey, sourceWindowKey, snapshotDraft, liveTarget, liveAssistant, currentRecipient, startedWithAssistantFocus, onDraftCaptured } = params
     if (liveTarget.kind === "none") return
     const unfocusedDeskSend = liveTarget.kind === "newRoom" && latest.current.panel !== "newRoom" && currentRecipient.kind === "shell" && currentRecipient.pin === null
     const deskMachineId = liveTarget.kind === "newRoom"
@@ -2470,6 +2480,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     resetPromptHeight(sourceWindowKey)
     closeFloatingAfterSend()
     syncAttachmentLoads()
+    onDraftCaptured?.()
     await runQueuedSendBehindReads({
       sourceKey, sourceWindowKey, snapshotDraft, liveTarget, liveAssistant, currentRecipient, startedWithAssistantFocus,
       initialAssistantDraftId: INITIAL_ASSISTANT_DRAFT_ID,
@@ -2506,7 +2517,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const launch = launchOf(navigator.launch.get(), machineId)
     return launch.catalog === null || launch.defaults === null
   }
-  const submitPromptDraft = async () => {
+  const submitPromptDraft = async (sendOptions?: { readonly onDraftCaptured?: () => void }) => {
     if (targetRestarted || creating || flushingDictation.current) return
     turnAwaySinceEnterRef.current = false
     touchRecipient()
@@ -2559,6 +2570,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         liveAssistant: latest.current.activeAssistant,
         currentRecipient: recipientState.current.recipient,
         startedWithAssistantFocus,
+        onDraftCaptured: sendOptions?.onDraftCaptured,
       })
       return
     }
@@ -2572,6 +2584,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       currentRecipient: recipientState.current.recipient,
       startedWithAssistantFocus,
       preserveDraft: false,
+      onDraftCaptured: sendOptions?.onDraftCaptured,
     })
   }
   sendLatest.current = submitPromptDraft
