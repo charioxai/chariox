@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useLayoutEffect, useState, type FocusEventHandler } from "react"
+import { memo, useLayoutEffect, useRef, useState, type FocusEventHandler } from "react"
 import { ActionControl } from "./action-control.js"
 import type { ShellUiActionName } from "./ui-actions/shell-ui-catalogue.js"
 
@@ -61,12 +61,37 @@ export const FloatingUndoToast = memo(function FloatingUndoToast({
   onBlur,
 }: FloatingUndoToastProps) {
   const [undoBottom, setUndoBottom] = useState<string | undefined>(undefined)
+  const pressingRef = useRef(false)
+  const pressOriginRef = useRef<{ readonly x: number; readonly y: number } | null>(null)
+  const pendingUpdateRef = useRef(false)
   useLayoutEffect(() => {
     const doc = host.ownerDocument
-    const update = () => setUndoBottom(floatingUndoBottom(doc))
-    update()
+    const applyUpdate = () => {
+      pendingUpdateRef.current = false
+      setUndoBottom(floatingUndoBottom(doc))
+    }
+    const update = () => {
+      if (pressingRef.current) {
+        pendingUpdateRef.current = true
+        return
+      }
+      applyUpdate()
+    }
+    applyUpdate()
     const view = doc.defaultView
     if (!view) return
+    const releasePress = () => {
+      if (!pressingRef.current) return
+      pressingRef.current = false
+      pressOriginRef.current = null
+      if (pendingUpdateRef.current) applyUpdate()
+    }
+    const onPointerMove = (event: PointerEvent) => {
+      if (!pressingRef.current || !pressOriginRef.current) return
+      if (Math.hypot(event.clientX - pressOriginRef.current.x, event.clientY - pressOriginRef.current.y) > 10) {
+        releasePress()
+      }
+    }
     const ResizeObs = view.ResizeObserver
     const observer = ResizeObs ? new ResizeObs(update) : null
     const MutationObs = view.MutationObserver
@@ -87,12 +112,23 @@ export const FloatingUndoToast = memo(function FloatingUndoToast({
     }
     view.addEventListener("resize", update)
     view.visualViewport?.addEventListener("resize", update)
+    view.addEventListener("pointermove", onPointerMove, { passive: true })
+    view.addEventListener("mouseup", releasePress)
+    view.addEventListener("pointercancel", releasePress)
+    view.addEventListener("blur", releasePress)
     return () => {
+      pressingRef.current = false
+      pressOriginRef.current = null
+      pendingUpdateRef.current = false
       observer?.disconnect()
       mutations?.disconnect()
       for (const bar of bars) bar.removeEventListener("transitionend", onTransitionEnd)
       view.removeEventListener("resize", update)
       view.visualViewport?.removeEventListener("resize", update)
+      view.removeEventListener("pointermove", onPointerMove)
+      view.removeEventListener("mouseup", releasePress)
+      view.removeEventListener("pointercancel", releasePress)
+      view.removeEventListener("blur", releasePress)
     }
   }, [host, toastKey])
 
@@ -100,6 +136,11 @@ export const FloatingUndoToast = memo(function FloatingUndoToast({
     <div
       className="ds-toast-region"
       style={undoBottom ? { bottom: undoBottom } : undefined}
+      onMouseDown={event => event.preventDefault()}
+      onPointerDown={event => {
+        pressingRef.current = true
+        pressOriginRef.current = { x: event.clientX, y: event.clientY }
+      }}
       onKeyDown={event => event.stopPropagation()}
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
@@ -114,7 +155,12 @@ export const FloatingUndoToast = memo(function FloatingUndoToast({
             className="window-tab-action"
             data-action={buttonAction}
             aria-label={buttonAriaLabel}
-            onClick={onUndo}
+            onClick={() => {
+              pressingRef.current = false
+              pressOriginRef.current = null
+              pendingUpdateRef.current = false
+              onUndo()
+            }}
           >
             Undo
           </button>

@@ -58,7 +58,7 @@ function setupPhoneHost(t: test.TestContext, viewportHeight = 844, viewportWidth
   }
   t.after(cleanup)
 
-  const renderToast = () => act(async () => {
+  const renderToast = (onUndo: () => void = () => {}) => act(async () => {
     root.render(
       <FloatingUndoToast
         host={host}
@@ -67,7 +67,7 @@ function setupPhoneHost(t: test.TestContext, viewportHeight = 844, viewportWidth
         message="toast2708 deleted"
         action="agent.undo_delete"
         buttonAction="undo-delete"
-        onUndo={() => {}}
+        onUndo={onUndo}
       />,
     )
   })
@@ -196,6 +196,62 @@ test("FloatingUndoToast follows own in-app keyboard and native keyboard in both 
     assert.equal(env.regionBottom(), "calc(82px + var(--density-gap))", "desktop 1440 unchanged")
     await env.cleanup()
   }
+})
+
+test("FloatingUndoToast keeps prompt focus on mousedown and holds its lifted position while pressed so Undo click lands", async t => {
+  const env = setupPhoneHost(t)
+  env.bar.dataset.phoneTyping = "true"
+  env.bar.dataset.inappKeyboard = "true"
+  let undoCalls = 0
+  await env.renderToast(() => { undoCalls += 1 })
+  const liftedBottom = "calc(var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-radius) + 54px + var(--density-gap))"
+  assert.equal(env.regionBottom(), liftedBottom)
+
+  const undoBtn = env.shell.querySelector<HTMLButtonElement>("[data-action='undo-delete']")
+  assert.ok(undoBtn, "expected Undo button")
+
+  // 1. mousedown on Undo cancels focus transfer so the prompt bar does not blur and drop the toast before click.
+  const downEv = new window.MouseEvent("mousedown", { bubbles: true, cancelable: true })
+  await act(async () => { undoBtn.dispatchEvent(downEv) })
+  assert.equal(downEv.defaultPrevented, true, "mousedown on Undo must preventDefault to avoid blurring .prompt-bar")
+
+  // 2. Even if keyboard closes between pointerdown and mouseup (e.g. touch blur), toast holds its lifted position until release.
+  const ptrDown = new window.MouseEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 330, clientY: 420 })
+  await act(async () => { undoBtn.dispatchEvent(ptrDown) })
+  env.setBarRect(844 - 124, 54)
+  await act(async () => {
+    delete env.bar.dataset.phoneTyping
+    delete env.bar.dataset.inappKeyboard
+  })
+  await env.flushMutations()
+  assert.equal(env.regionBottom(), liftedBottom, "toast must stay lifted while pointer is held down on Undo")
+
+  // Releasing via click invokes onUndo and releases press lock.
+  await act(async () => { undoBtn.click() })
+  assert.equal(undoCalls, 1, "Undo click must fire")
+
+  // 3. Pressing the toast and lifting without clicking Undo lowers the toast once mouseup lands.
+  env.bar.dataset.phoneTyping = "true"
+  env.bar.dataset.inappKeyboard = "true"
+  await env.flushMutations()
+  assert.equal(env.regionBottom(), liftedBottom)
+
+  const msg = env.shell.querySelector<HTMLElement>(".ds-toast-message")!
+  await act(async () => {
+    msg.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 200, clientY: 420 }))
+  })
+  await act(async () => {
+    delete env.bar.dataset.phoneTyping
+    delete env.bar.dataset.inappKeyboard
+  })
+  await env.flushMutations()
+  assert.equal(env.regionBottom(), liftedBottom, "toast holds while pressed")
+
+  await act(async () => {
+    window.dispatchEvent(new window.MouseEvent("mouseup", { bubbles: true }))
+  })
+  assert.equal(env.regionBottom(), "calc(124px + var(--density-gap))", "toast settles to resting Dock height after mouseup")
+  await env.cleanup()
 })
 
 test("real Chromium at 390x844 and 1440x900: lifted FloatingUndoToast clears .phone-inapp-kbd, .prompt-bar, and .owner-view-indicator with pressable Undo", { skip: chromePath ? false : "No local browser installed" }, async t => {
