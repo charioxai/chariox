@@ -24,9 +24,6 @@ const HANDOFF_WINDOW_PERCENT: u64 = 15;
 const HANDOFF_BYTES_PER_TOKEN: u64 = crate::skill::resolver::BYTES_PER_TOKEN;
 /// The prompt-prefix transport's cap, whatever the window.
 const MAX_PROMPT_HANDOFF_BYTES: u64 = 256_000;
-/// Same-session post-compaction recovery carries only a small recent tail (~2,000 tokens)
-/// alongside kernel-recorded facts because the native session keeps its own `/compact` summary.
-pub(super) const POST_COMPACTION_HANDOFF_BYTES: u64 = 6_000;
 
 #[derive(Debug, Clone)]
 pub struct PendingAgentContextHandoff {
@@ -44,6 +41,10 @@ pub struct PendingAgentContextHandoff {
     pub derived: bool,
     /// Durable epoch captured for this prepared compaction packet.
     compaction_revision: Option<u64>,
+    /// True only when the target run actually resumes the compacted native
+    /// session (holding the provider's own `/compact` summary), never for a
+    /// fresh-session fallback that must reconstruct from kernel history.
+    same_session_compaction: bool,
     /// Explicit snapshots cannot outlive the Room policy that protected them.
     pub room_revision: Option<u64>,
 }
@@ -233,8 +234,10 @@ impl PendingAgentContextHandoff {
     }
 
     /// The packet size the target allows: 15% of its model's window, within
-    /// the prompt transport's cap. Same-session post-compaction recovery keeps
-    /// only a small recent tail so compaction is not undone on the next turn.
+    /// the prompt transport's cap. Same-session post-compaction recovery sizes
+    /// its budget so the four essentials (running task, open questions/promises,
+    /// files/places, and history-search pointer) always fit whole, followed by
+    /// a small recent tail so compaction is not undone on the next turn.
     fn budget(&self) -> usize {
         let window = crate::provider::effective_model_context_window_tokens(
             &self.target_provider,
@@ -242,13 +245,25 @@ impl PendingAgentContextHandoff {
             self.target_1m_context_disabled,
         );
         let window_cap = (window * HANDOFF_WINDOW_PERCENT / 100 * HANDOFF_BYTES_PER_TOKEN)
-            .min(MAX_PROMPT_HANDOFF_BYTES);
-        let cap = if self.compaction_revision.is_some() {
-            window_cap.min(POST_COMPACTION_HANDOFF_BYTES)
+            .min(MAX_PROMPT_HANDOFF_BYTES) as usize;
+        if self.same_session_compaction {
+            let switch_overhead = self.switch_line().len() + 2;
+            self.conversation
+                .post_compaction_budget(window_cap, switch_overhead)
         } else {
             window_cap
-        };
-        cap as usize
+        }
+    }
+
+    fn switch_line(&self) -> String {
+        format!(
+            "Provider/account switch: {} ({}) -> {} [{}] ({}).",
+            self.source_provider,
+            model_label(Some(&self.source_model)),
+            self.target_provider,
+            self.target_account_profile,
+            model_label(self.target_model.as_deref()),
+        )
     }
 
     /// The handoff as the provider reads it, in at most `max_bytes`.
@@ -257,17 +272,12 @@ impl PendingAgentContextHandoff {
     }
 
     fn render_with(&self, max_bytes: usize, compact: bool) -> Option<String> {
-        let switch = format!(
-            "Provider/account switch: {} ({}) -> {} [{}] ({}).",
-            self.source_provider,
-            model_label(Some(&self.source_model)),
-            self.target_provider,
-            self.target_account_profile,
-            model_label(self.target_model.as_deref()),
-        );
+        let switch = self.switch_line();
         let room = max_bytes.checked_sub(switch.len() + 2)?;
         let context = if compact {
             self.conversation.render_switch_summary(room)
+        } else if self.same_session_compaction {
+            self.conversation.render_post_compaction(room)
         } else {
             self.conversation.render(room)
         }?;
@@ -363,17 +373,62 @@ impl super::KernelRuntimeOwnedState {
         );
     }
 
-    /// Native compaction can drop early records without changing the session
-    /// identity. Recover those records through a compact recent tail and the
-    /// protected brief path on the next turn without re-inflating the window.
+    /// Records a durable compaction boundary before a model downshift or turn-end
+    /// transition. Keeps the full switch budget until a resumed compacted native
+    /// session actually consumes the boundary, so a fresh-session fallback after
+    /// failed compaction never inherits the compact same-session cap.
     pub fn prepare_compacted_session_context_handoff(
         &self,
         source_run: &RuntimeProviderRun,
     ) -> Result<(), DaemonError> {
-        let _ = self.prepare_post_compaction_handoff(source_run)?;
+        let Some(agent_id) = source_run.agent_instance_id() else {
+            return Ok(());
+        };
+        let revision = self
+            .operational_history_store
+            .record_agent_compaction_boundary(
+                source_run.session_id(),
+                agent_id,
+                source_run.provider(),
+                source_run.model(),
+                source_run.account_profile(),
+                native_session_id(source_run),
+            )?;
+        self.pending_agent_context_handoffs
+            .clear(source_run.session_id(), agent_id);
+        let room_revision = self
+            .room_secret_observations
+            .revision(source_run.session_id())
+            .ok();
+        if let Some(conversation) = self.agent_conversation(source_run.session_id(), agent_id, None)
+        {
+            self.pending_agent_context_handoffs.set(
+                source_run.session_id(),
+                agent_id,
+                PendingAgentContextHandoff {
+                    source_provider: source_run.provider().to_string(),
+                    source_model: source_run.model().to_string(),
+                    target_provider_run_id: None,
+                    target_provider: source_run.provider().to_string(),
+                    target_account_profile: source_run.account_profile().to_string(),
+                    target_model: None,
+                    target_1m_context_disabled: crate::provider::claude_1m_context_disabled(
+                        source_run,
+                    ),
+                    conversation,
+                    derived: true,
+                    compaction_revision: Some(revision),
+                    same_session_compaction: false,
+                    room_revision,
+                },
+            );
+        }
         Ok(())
     }
 
+    /// Prepares the compact post-compaction handoff right after idle `/compact`
+    /// succeeded on `source_run`. Pinned to `source_run.id()` so a fresh-session
+    /// fallback run never inherits the 6 KB same-session cap via `peek_matching`.
     pub fn prepare_post_compaction_handoff(
         &self,
         source_run: &RuntimeProviderRun,
@@ -409,7 +464,7 @@ impl super::KernelRuntimeOwnedState {
         let handoff = PendingAgentContextHandoff {
             source_provider: source_run.provider().to_string(),
             source_model: source_run.model().to_string(),
-            target_provider_run_id: None,
+            target_provider_run_id: Some(source_run.id().to_string()),
             target_provider: source_run.provider().to_string(),
             target_account_profile: source_run.account_profile().to_string(),
             target_model: None,
@@ -417,6 +472,7 @@ impl super::KernelRuntimeOwnedState {
             conversation,
             derived: true,
             compaction_revision: Some(revision),
+            same_session_compaction: true,
             room_revision,
         }
         .with_stored_brief_where_needed(source_run);
@@ -484,6 +540,7 @@ impl super::KernelRuntimeOwnedState {
                     conversation,
                     derived,
                     compaction_revision: None,
+                    same_session_compaction: false,
                     room_revision,
                 },
             );
@@ -638,11 +695,19 @@ impl super::KernelRuntimeOwnedState {
                 // kernel holds no earlier conversation to restore, the turn still starts
                 // and the boundary stays pending for a later turn. Failing here blocked
                 // the task behind a Resume card and lost the agent (row 449).
+                // Only a run resuming the compacted native session carries the
+                // provider's `/compact` summary and uses the compact 6 KB tail.
+                let same_session_compaction = native_session_id(target_run).is_some();
+                let source_bytes = if same_session_compaction {
+                    builder::POST_COMPACTION_SOURCE_BYTES
+                } else {
+                    builder::MAX_HANDOFF_SOURCE_BYTES
+                };
                 let Some(mut conversation) = self.agent_conversation_with_source_limit(
                     session_id,
                     agent_id,
                     Some(prompt_id),
-                    builder::POST_COMPACTION_SOURCE_BYTES,
+                    source_bytes,
                 ) else {
                     crate::logging::warn_with_fields(
                         "daemon.provider_context_handoff",
@@ -670,6 +735,7 @@ impl super::KernelRuntimeOwnedState {
                     conversation,
                     derived: true,
                     compaction_revision: Some(boundary.revision),
+                    same_session_compaction,
                     room_revision: self.room_secret_observations.revision(session_id).ok(),
                 }
                 .with_stored_brief_where_needed(target_run);
@@ -855,6 +921,7 @@ impl super::KernelRuntimeOwnedState {
                 conversation,
                 derived: true,
                 compaction_revision: None,
+                same_session_compaction: false,
                 room_revision: self.room_secret_observations.revision(session_id).ok(),
             }
             .with_stored_brief_where_needed(target_run),
@@ -1350,6 +1417,66 @@ mod tests {
             "full history must stay intact on disk (found {} events)",
             stored.len()
         );
+        assert!(
+            rendered.contains("chariox.history.search"),
+            "omitted earlier turns must point to chariox.history.search: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_3205_fresh_session_fallback_after_failed_compaction_keeps_full_budget() {
+        let fixture = DerivedHandoffFixture::new().await;
+        let filler = "coding-context-segment-".repeat(120);
+        for turn in 1..=10u64 {
+            fixture.user(turn * 2 - 1, &format!("Turn {turn} file audit {filler}"));
+            fixture.output(
+                turn * 2,
+                "source",
+                "claude",
+                Some("native-old"),
+                &format!("Turn {turn} recorded result {filler}"),
+            );
+        }
+        let mut source = fixture
+            .run("source", "claude", Some("native-old"))
+            .projected_for_home_agent_with_id(
+                "source".to_string(),
+                fixture.session_id.clone(),
+                fixture.agent_id.clone(),
+            );
+        source.set_model("claude-sonnet-5-5[1m]");
+        fixture
+            .runtime
+            .owned
+            .prepare_compacted_session_context_handoff(&source)
+            .unwrap();
+        // Simulated failed /compact: next run starts a brand-new native session (no native ID).
+        let mut fresh = fixture
+            .run("fresh-fallback", "claude", None)
+            .projected_for_home_agent_with_id(
+                "fresh-fallback".to_string(),
+                fixture.session_id.clone(),
+                fixture.agent_id.clone(),
+            );
+        fresh.set_model("claude-sonnet-5-5[1m]");
+        let handoff = fixture
+            .runtime
+            .owned
+            .context_handoff_for_dispatch(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &fresh,
+                "next-turn-fresh",
+                false,
+            )
+            .unwrap()
+            .expect("fresh fallback session must receive full kernel handoff");
+        let rendered = handoff.render_hidden(256_000);
+        assert!(
+            rendered.len() > 10_000,
+            "fresh-session fallback without native /compact summary must keep full switch budget, got {} bytes",
+            rendered.len()
+        );
     }
 
     #[test]
@@ -1369,6 +1496,7 @@ mod tests {
                 conversation: conversation("prior context"),
                 derived: false,
                 compaction_revision: None,
+                same_session_compaction: false,
                 room_revision: Some(0),
             },
         );
@@ -2608,6 +2736,7 @@ mod tests {
             conversation: AgentConversation::default(),
             derived: true,
             compaction_revision: None,
+            same_session_compaction: false,
             room_revision: Some(0),
         };
         let codex = test_run_in_session("run", "agent", "codex", "gpt-5.5", None);
@@ -2785,6 +2914,7 @@ mod tests {
                 conversation: conversation("workflow context"),
                 derived: false,
                 compaction_revision: None,
+                same_session_compaction: false,
                 room_revision: Some(0),
             },
         );
@@ -2813,6 +2943,7 @@ mod tests {
             conversation: conversation("prior context"),
             derived: false,
             compaction_revision: None,
+            same_session_compaction: false,
             room_revision: Some(0),
         };
         let hidden = handoff.render_hidden(MAX_HANDOFF_BYTES);
@@ -2843,6 +2974,7 @@ mod tests {
                 conversation: conversation("prior context"),
                 derived: false,
                 compaction_revision: None,
+                same_session_compaction: false,
                 room_revision: Some(0),
             },
         );

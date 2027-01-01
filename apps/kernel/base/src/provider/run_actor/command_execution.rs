@@ -299,16 +299,32 @@ pub fn execute_utility_command(
         });
     }
     if run.adapter_key() == "antigravity" {
-        let (slot, mut state) = runtime_registry.take_antigravity_runtime(&run_id)?;
         if policy.is_metadata_only() {
+            if cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return Err(cancelled_metadata_utility(&run));
+            }
             // MP-08: a fresh utility child through the run's spawn gate, without the
-            // run's Project Environment or Vault values. Return the live slot before
-            // running the utility so live prompts never wait behind background folds.
-            let started = state.start_metadata_utility(&run);
-            runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
-            let mut utility = started?.state;
-            return run_antigravity_utility_prompt(&run, &mut utility, &envelope, timeout);
+            // run's Project Environment or Vault values, and without taking the live
+            // Antigravity runtime slot during startup or execution.
+            let spawn_gate = runtime_registry.antigravity_metadata_spawn_gate(&run_id)?;
+            let mut utility =
+                crate::provider::antigravity_runtime::start_antigravity_metadata_utility(
+                    &run,
+                    &spawn_gate,
+                )?
+                .state;
+            let result =
+                crate::provider::antigravity_runtime::run_antigravity_utility_prompt_with_cancellation(
+                    &run,
+                    &mut utility,
+                    &envelope,
+                    timeout,
+                    || cancellation.as_ref().is_some_and(|c| c.is_cancelled()),
+                );
+            drop(utility);
+            return result;
         }
+        let (slot, mut state) = runtime_registry.take_antigravity_runtime(&run_id)?;
         let result = run_antigravity_utility_prompt(&run, &mut state, &envelope, timeout);
         runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
         return result;

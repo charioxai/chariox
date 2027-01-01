@@ -16,6 +16,7 @@ pub use lifecycle::initialize_antigravity_runtime;
 pub use lifecycle::{
     abort_antigravity_turn, antigravity_run_exited_while_idle, drain_antigravity_events,
     initialize_antigravity_runtime_with_credentials, run_antigravity_utility_prompt,
+    run_antigravity_utility_prompt_with_cancellation, start_antigravity_metadata_utility,
     submit_antigravity_prompt,
 };
 pub use state::{AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState};

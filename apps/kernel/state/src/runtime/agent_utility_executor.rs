@@ -295,7 +295,7 @@ pub async fn run_provider_utility_prompt_with_admission(
     timeout: Duration,
     admission: Option<crate::provider::ProviderUtilityAdmission>,
 ) -> Result<String, DaemonError> {
-    run_utility(
+    run_provider_utility_prompt_with_admission_and_stop(
         runtime_state,
         provider_run,
         prompt,
@@ -304,6 +304,30 @@ pub async fn run_provider_utility_prompt_with_admission(
         timeout,
         admission,
         None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_provider_utility_prompt_with_admission_and_stop(
+    runtime_state: &KernelRuntimeState,
+    provider_run: RuntimeProviderRun,
+    prompt: AgentUtilityPromptParts,
+    operation: &'static str,
+    policy: ProviderUtilityExecutionPolicy,
+    timeout: Duration,
+    admission: Option<crate::provider::ProviderUtilityAdmission>,
+    stop: Option<crate::provider::UtilityStop>,
+) -> Result<String, DaemonError> {
+    run_utility(
+        runtime_state,
+        provider_run,
+        prompt,
+        operation,
+        policy,
+        timeout,
+        admission,
+        stop,
     )
     .await
 }

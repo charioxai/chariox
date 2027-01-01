@@ -94,12 +94,20 @@ impl KernelRuntimeState {
         let Some(agent_id) = run.agent_instance_id() else {
             return;
         };
+        if !self.can_compact_at_rest(run) {
+            return;
+        }
         let session_id = run.session_id().to_string();
         let agent_id = agent_id.to_string();
-        let owned = self.owned.clone();
+        let runtime_check = self.clone();
         let run_for_prepare = run.clone();
         let prepared = tokio::task::spawn_blocking(move || {
-            owned.prepare_post_compaction_handoff(&run_for_prepare)
+            if !runtime_check.can_compact_at_rest(&run_for_prepare) {
+                return Ok(None);
+            }
+            runtime_check
+                .owned
+                .prepare_post_compaction_handoff(&run_for_prepare)
         })
         .await;
         let Ok(Ok(Some(handoff))) = prepared else {
@@ -118,18 +126,39 @@ impl KernelRuntimeState {
         {
             return;
         }
+        let stop = crate::provider::UtilityStop::default();
+        let watcher_stop = stop.clone();
+        let watcher_runtime = self.clone();
+        let watcher_run = run.clone();
+        let watcher = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if !watcher_runtime.can_compact_at_rest(&watcher_run) {
+                    watcher_stop.stop();
+                    break;
+                }
+            }
+        });
         let runtime = self.clone();
         let candidate = run.clone();
-        self.with_current_handoff_brief(
-            &self.owned,
-            handoff,
-            &session_id,
-            &agent_id,
-            "",
-            run,
-            move || runtime.can_compact_at_rest(&candidate),
-        )
-        .await;
+        let updated = self
+            .with_current_handoff_brief_until_stopped(
+                &self.owned,
+                handoff,
+                &session_id,
+                &agent_id,
+                "",
+                run,
+                move || runtime.can_compact_at_rest(&candidate),
+                Some(stop),
+            )
+            .await;
+        watcher.abort();
+        if self.can_compact_at_rest(run) {
+            self.owned
+                .pending_agent_context_handoffs
+                .set(&session_id, &agent_id, updated);
+        }
         self.owned
             .pending_agent_context_handoffs
             .end_brief_fold(&session_id, &agent_id);
