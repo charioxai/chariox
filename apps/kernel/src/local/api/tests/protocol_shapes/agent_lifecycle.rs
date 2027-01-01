@@ -59,6 +59,7 @@ fn agent_task_projection_shape_is_bound_to_protocol452() {
         correction_used: false,
         pending_prompt_id: None,
         for_a_guest: false,
+        guest: None,
     };
     let mut session = room_session();
     session.set_agent_tasks(vec![task.clone()]);
@@ -305,7 +306,7 @@ fn owner_agent_cancellation_987_snapshot_and_hash() {
     let bytes = include_bytes!("owner-agent-cancellation-987.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "7f9488805843a962cc48ce5fa22da343ecc9d3bac351adc7197bf955864a0fa2"
+        "0cae9e6925788f569136c2ac8f546f4bc8069dd3455ba230fe89971bb25ec70e"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -324,7 +325,7 @@ fn stop_scope_1024_snapshot_and_hash() {
     let bytes = include_bytes!("stop-scope-1024.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "8189d2cd3a475224f93c9e685df46e3cc0c297d360d42d22f8fecbee6dc65828"
+        "ea71dabe664b237913ce2556022462920fc46e44dfa7c7e101b736f93c9cdead"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

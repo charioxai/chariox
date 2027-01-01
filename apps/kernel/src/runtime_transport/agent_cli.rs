@@ -7,6 +7,7 @@ use crate::local::{KernelConnectionClass, LocalDaemonRequest};
 use crate::provider::RuntimeProviderRun;
 use crate::room_exec::LaunchIntent;
 use crate::runtime::command::{KernelCaller, KernelCallerKind, KernelCommandSource};
+use crate::runtime::kernel_access::Refusal;
 use crate::runtime::router::CommandRouter;
 use crate::transport::kernel_protocol::{KernelOutgoingFrame, KernelTransportError};
 
@@ -180,9 +181,9 @@ impl Live {
                 _ => error.to_string(),
             };
             if message.contains("reach revoked") {
-                crate::runtime::kernel_access::Refusal::EndedRevoked.transport_error()
+                Refusal::EndedRevoked.transport_error()
             } else if message.contains("has ended") {
-                crate::runtime::kernel_access::Refusal::Ended.transport_error()
+                Refusal::Ended.transport_error()
             } else {
                 KernelTransportError {
                     code: "kernel_access_denied".into(),
@@ -191,12 +192,14 @@ impl Live {
                 }
             }
         })?;
+        // Row 3317: a guest was let into a Room of this kernel, so their turn follows nothing on another one.
+        if request.is_none() && reach.guest.is_some() {
+            return Err(Refusal::GuestsTurn.transport_error());
+        }
         if let Some(request) = request {
             state
                 .authorize_gateway_request(&reach.id, request)
-                .map_err(|error| {
-                    crate::runtime::kernel_access::Refusal::of(&error).transport_error()
-                })?;
+                .map_err(|error| Refusal::of(&error).transport_error())?;
         }
         let mut caller = router
             .local_command_caller(
@@ -204,8 +207,8 @@ impl Live {
                 KernelConnectionClass::KernelAgent,
             )
             .await;
+        caller.user_id = Some(reach.acts_as());
         caller.caller_id = reach.id;
-        caller.user_id = Some(reach.owner_user_id);
         Ok(caller)
     }
 }
@@ -244,6 +247,31 @@ pub(super) fn permits_peer_request(
             .is_some_and(|agent| state.authorize_room_agent_request(agent, request).is_ok())
 }
 
+/// An agent without reach still speaks for its turn: when a guest's words are in it, it asks as that guest and stays in
+/// the Room (row 3317).
+pub(super) fn keep_to_the_guest(
+    router: &CommandRouter,
+    live: &Live,
+    command: &mut crate::runtime::command::KernelCommand,
+    request: &LocalDaemonRequest,
+) -> Result<(), crate::error::DaemonError> {
+    let state = router.runtime_state();
+    let agent = live.run().and_then(RuntimeProviderRun::agent_instance_id);
+    let Some(guest) = agent.and_then(|agent| state.guest_behind_agent_id(agent)) else {
+        return Ok(());
+    };
+    // A guest's own agent already carries its owner's name, and its Room fences stay those of its agent.
+    if guest.user_id().is_some() && guest.user_id() == command.caller.user_id.as_deref() {
+        return Ok(());
+    }
+    state.keep_to_the_guests_room(live.session_id(), Some(&guest), request)?;
+    command.source = KernelCommandSource::RelayClient;
+    command.caller.caller_kind = KernelCallerKind::RemoteClient;
+    command.caller.metaagent_id = None;
+    command.caller.user_id = Some(guest.user_id().unwrap_or_default().to_owned());
+    Ok(())
+}
+
 /// What the owner's agent may not do from its shell either: payments and secrets.
 pub(super) fn refusal(
     request_id: String,
@@ -254,14 +282,35 @@ pub(super) fn refusal(
         request_id,
         response: Box::new(None),
         error: Some(KernelTransportError {
-            code: "kernel_access_denied".into(),
+            code: match Refusal::exact(error) {
+                Some(Refusal::GuestsTurn) => Refusal::GuestsTurn.code(),
+                _ => "kernel_access_denied",
+            }
+            .into(),
             message: error.to_string(),
             retryable: false,
         }),
     }
 }
 
-pub(super) fn room_refusal(request_id: String) -> KernelOutgoingFrame {
+/// Another Room is not this shell's. In a turn a guest wrote in, the answer says that this is why.
+pub(super) fn room_refusal(
+    router: &CommandRouter,
+    live: Option<&Live>,
+    request_id: String,
+) -> KernelOutgoingFrame {
+    let state = router.runtime_state();
+    let agent = live
+        .and_then(Live::run)
+        .and_then(RuntimeProviderRun::agent_instance_id)
+        .and_then(|agent| state.owned.agent_store.get_agent(agent).ok());
+    let for_a_guest = agent.is_some_and(|agent| {
+        let guest = state.guest_behind_agent_id(agent.id());
+        guest.is_some_and(|guest| guest.user_id() != Some(agent.owner_user_id()))
+    });
+    if for_a_guest {
+        return refusal(request_id, &Refusal::GuestsTurn.error());
+    }
     KernelOutgoingFrame::Response {
         kernel: None,
         request_id,

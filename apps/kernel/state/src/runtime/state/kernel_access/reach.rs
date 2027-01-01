@@ -27,6 +27,10 @@ pub struct ReachCaller {
     pub owner_user_id: String,
     /// What the target's audit and paired-clients list call the agent.
     pub harness: String,
+    /// The Room the agent works in.
+    pub room_id: String,
+    /// Row 3317: a guest's words are in its turn, so its requests are what that guest may do in this Room.
+    pub guest: Option<crate::session::TurnGuest>,
 }
 
 impl ReachCaller {
@@ -83,6 +87,17 @@ pub fn reach_need(request: &LocalDaemonRequest) -> ReachNeed {
     ReachNeed::Owner
 }
 
+impl ReachCaller {
+    /// The user its requests are judged as: the owner, or the guest whose words are in the turn. A guest without a name
+    /// is nobody, and what needs a member of the Room is refused.
+    pub fn acts_as(&self) -> String {
+        match &self.guest {
+            None => self.owner_user_id.clone(),
+            Some(guest) => guest.user_id().unwrap_or_default().to_owned(),
+        }
+    }
+}
+
 impl KernelRuntimeState {
     /// The live caller of a `reach:<run>` or `reach:job:<exec>` id, for the gateway and
     /// the control plane.
@@ -135,6 +150,9 @@ impl KernelRuntimeState {
             agent_id,
             owner_user_id: job.owner_user_id,
             harness: format!("{room}/job (Chariox job)"),
+            room_id: job.session_id,
+            // The owner opened this job themselves; one that a guest or their agent opens has no reach.
+            guest: None,
         })
     }
 
@@ -219,6 +237,8 @@ impl KernelRuntimeState {
             harness: self
                 .agent_harness_name(agent.session_id(), agent_id)
                 .ok_or_else(|| reach_error("this agent's room is unavailable"))?,
+            room_id: agent.session_id().to_owned(),
+            guest: self.owned.guest_behind(agent),
         })
     }
 
@@ -335,13 +355,21 @@ impl KernelRuntimeState {
             command.session_id = self.reach_agent_session_id(&reach.agent_id);
             command.agent_id = Some(reach.agent_id.clone());
         }
-        command.caller = crate::runtime::command::KernelCaller::for_source(
-            &crate::runtime::command::KernelCommandSource::LocalIpc,
-        )
-        .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
+        // In a guest's turn it asks as the guest's own client does, which comes in over the relay (row 3317).
+        let source = if reach.guest.is_some() {
+            crate::runtime::command::KernelCommandSource::RelayClient
+        } else {
+            crate::runtime::command::KernelCommandSource::LocalIpc
+        };
+        command.caller = crate::runtime::command::KernelCaller::for_source(&source)
+            .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
         command.provider_run_id = Some(reach.run_id.clone());
         command.caller.caller_id = reach.id.clone();
-        command.caller.user_id = Some(reach.owner_user_id.clone());
+        command.caller.user_id = Some(reach.acts_as());
+        if reach.guest.is_some() {
+            command.source = source;
+            return;
+        }
         // MP-08/MP-10/MP-11: an agent's spawns and workflows stay its own (spawn parent,
         // child_finished, the workflow's controlling agent). An assistant acts as the person
         // (row 1162): its commands carry no agent of their own, as the owner's client's do not.

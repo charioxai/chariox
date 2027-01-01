@@ -321,10 +321,27 @@ pub(super) async fn admit_frame(
             KernelIncomingFrame::Request { request, .. } => runtime_state
                 .authorize_reach_request_policy(&reach.id, request)
                 .map_err(|error| Refusal::of(&error)),
+            KernelIncomingFrame::Unsubscribe { .. } => Ok(()),
+            // Row 3317: in a guest's turn it follows the Room the guest was let into, and no list or other kernel.
+            KernelIncomingFrame::Subscribe {
+                kernel,
+                session_id,
+                subscription_scope,
+                ..
+            } if reach.guest.is_some()
+                && (kernel.is_some()
+                    || *session_id != reach.room_id
+                    || matches!(
+                        kernel_subscription_scope(subscription_scope.as_deref()),
+                        KernelSubscriptionScope::RoomList
+                            | KernelSubscriptionScope::KernelResources
+                    )) =>
+            {
+                Err(Refusal::GuestsTurn)
+            }
             KernelIncomingFrame::Subscribe {
                 kernel: Some(_), ..
-            }
-            | KernelIncomingFrame::Unsubscribe { .. } => Ok(()),
+            } => Ok(()),
             // Any of the owner's sessions (through an owner attachment), plus kernel-wide feeds.
             KernelIncomingFrame::Subscribe {
                 session_id,
@@ -369,8 +386,8 @@ pub(super) async fn admit_frame(
                 KernelConnectionClass::KernelAgent,
             )
             .await;
+        caller.user_id = Some(reach.acts_as());
         caller.caller_id = reach.id;
-        caller.user_id = Some(reach.owner_user_id);
         return Ok(caller);
     }
     if bound

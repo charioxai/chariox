@@ -7,7 +7,7 @@
 use crate::error::DaemonError;
 use crate::local::LocalDaemonRequest;
 use crate::runtime::command::{KernelCaller, KernelCallerKind, KernelCommand, KernelCommandSource};
-use crate::runtime::session_membership::scope::request_session_scope;
+use crate::runtime::session_membership::scope::{request_session_scope, room_client_request};
 
 use super::CommandRouter;
 
@@ -95,29 +95,4 @@ impl CommandRouter {
             self.runtime_state.owned.record_owner_time_zone(raw);
         }
     }
-}
-
-/// What a collaborator's Room client sends without a session scope; each carries its own
-/// per-caller rule. Everything else without a session scope is the kernel owner's.
-fn room_client_request(request: &LocalDaemonRequest) -> bool {
-    matches!(
-        request,
-        // Connection health and kernel clock.
-        LocalDaemonRequest::GetDaemonHealth(_)
-            // Entering a Room: the invite.
-            | LocalDaemonRequest::JoinSessionInvite(_)
-            | LocalDaemonRequest::GetRoomListSnapshot(_)
-            | LocalDaemonRequest::ListRoomListSessions(_)
-            // The composer's command and model catalogs, from the caller's own accounts.
-            | LocalDaemonRequest::GetAgentReleaseNotes { .. }
-            | LocalDaemonRequest::GetTerminalCommandCatalog(_)
-            | LocalDaemonRequest::GetProviderCatalog(_)
-            | LocalDaemonRequest::GetClientCatalogSnapshot(_)
-            | LocalDaemonRequest::GetClientCatalogRevisions(_)
-            // Agent actions addressed by agent; the session actor applies the agent-owner rule.
-            | LocalDaemonRequest::ForkAgent(_)
-            | LocalDaemonRequest::UndoTurn(_)
-            // Pairing a terminal: the link proves the owner's consent.
-            | LocalDaemonRequest::JoinTerminalPairingLink(_)
-    )
 }

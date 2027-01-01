@@ -67,7 +67,7 @@ pub struct AgentCommandEnvelope {
     pub external_grant_id: Option<String>,
     pub from_an_agent: bool,
     /// Who sent this by their login, whatever client the request names.
-    pub from_a_guest: bool,
+    pub from_a_guest: Option<crate::session::TurnWriter>,
     /// MP-08/MP-11: keep the submitting turn, including a missing binding.
     pub sudo_binding: Option<(String, String)>,
     pub agent_user: Option<String>,
@@ -147,7 +147,7 @@ impl AgentRuntime {
             telemetry: telemetry.clone(),
             external_grant_id,
             from_an_agent: kernel_command.is_from_an_agent(),
-            from_a_guest: self.store.state.is_sent_for_a_guest(kernel_command),
+            from_a_guest: self.store.state.guest_who_sent(kernel_command),
             sudo_binding,
             agent_user: kernel_command.agent_user(),
             command,
@@ -325,7 +325,7 @@ async fn run_agent_command(
                     };
                     executor
                         .with_agent_user(envelope.agent_user)
-                        .sent_by(envelope.from_an_agent, envelope.from_a_guest)
+                        .sent_by(envelope.from_an_agent, envelope.from_a_guest.clone())
                         .execute(envelope.command)
                         .await
                 }

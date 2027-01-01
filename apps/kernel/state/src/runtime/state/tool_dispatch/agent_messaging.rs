@@ -690,15 +690,12 @@ impl KernelRuntimeState {
         if let Some((operation_id, fingerprint)) = durable_identity.as_ref() {
             prompt = prompt.with_durable_operation(operation_id, fingerprint);
         }
-        let from_a_guests_agent = self.sends_for_a_guest(session, sender);
+        let guest = self.guest_who_sends(session, sender);
         let comes_into_the_turn = || {
-            let guest = crate::session::PromptWriter::Guest;
-            from_a_guests_agent
-                .then(|| self.note_someone_writes(session.id(), target.id(), Ok((guest, None))))
-                .flatten()
+            let guest = guest.clone()?;
+            self.note_someone_writes(session.id(), target.id(), Ok((guest, None)))
         };
-        if from_a_guests_agent {
-            let guest = crate::session::PromptWriter::Guest;
+        if let Some(guest) = guest.clone() {
             prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
         }
         let prepared = self.prepare_local_active_prompt_steer_dispatch(session.id(), &prompt)?;

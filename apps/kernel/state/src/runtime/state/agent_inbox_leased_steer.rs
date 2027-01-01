@@ -111,12 +111,11 @@ impl KernelRuntimeState {
         self.owned.record_woken_waits(&waiting, &attempt);
         self.mark_prompt_events_shown(room, agent, shown)?;
         let wrote = prompt
-            .a_guest_wrote()
-            .then(|| {
-                let guest = crate::session::PromptWriter::Guest;
+            .turn_writer()
+            .filter(|_| prompt.a_guest_wrote())
+            .and_then(|guest| {
                 self.note_someone_writes(room, agent, Ok((guest, Some(active.id()))))
-            })
-            .flatten();
+            });
         let result = self
             .steer_remote_agent_message_for_turn(
                 room,

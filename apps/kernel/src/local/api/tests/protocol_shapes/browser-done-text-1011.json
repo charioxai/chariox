@@ -1,6 +1,6 @@
 {
-  "local": 1155,
-  "peer": 494,
+  "local": 1160,
+  "peer": 500,
   "arguments": {
     "wait": false,
     "message": "Press Send Code, then enter the code from your email",

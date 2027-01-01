@@ -20,6 +20,31 @@ pub enum SessionMembershipScope {
     AttachmentId(String),
 }
 
+/// What a collaborator's Room client sends without a session scope; each carries its own
+/// per-caller rule. Everything else without a session scope is the kernel owner's.
+pub fn room_client_request(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        // Connection health and kernel clock.
+        LocalDaemonRequest::GetDaemonHealth(_)
+            // Entering a Room: the invite.
+            | LocalDaemonRequest::JoinSessionInvite(_)
+            | LocalDaemonRequest::GetRoomListSnapshot(_)
+            | LocalDaemonRequest::ListRoomListSessions(_)
+            // The composer's command and model catalogs, from the caller's own accounts.
+            | LocalDaemonRequest::GetAgentReleaseNotes { .. }
+            | LocalDaemonRequest::GetTerminalCommandCatalog(_)
+            | LocalDaemonRequest::GetProviderCatalog(_)
+            | LocalDaemonRequest::GetClientCatalogSnapshot(_)
+            | LocalDaemonRequest::GetClientCatalogRevisions(_)
+            // Agent actions addressed by agent; the session actor applies the agent-owner rule.
+            | LocalDaemonRequest::ForkAgent(_)
+            | LocalDaemonRequest::UndoTurn(_)
+            // Pairing a terminal: the link proves the owner's consent.
+            | LocalDaemonRequest::JoinTerminalPairingLink(_)
+    )
+}
+
 pub fn request_session_scope(request: &LocalDaemonRequest) -> Option<SessionMembershipScope> {
     match request {
         LocalDaemonRequest::ListAppInstallations(request) => request

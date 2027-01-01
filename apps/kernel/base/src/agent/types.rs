@@ -335,6 +335,9 @@ pub struct AgentInstance {
     /// no words of the owner's calls, and what it sends counts as the guest's (decision 221).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     works_for_a_guest: bool,
+    /// Which guest that is. Absent when an agent on another machine wrote in that turn: then it is no guest's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest: Option<crate::session::TurnGuest>,
     #[serde(default)]
     role: AgentRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -440,6 +443,7 @@ impl AgentInstance {
             peer_spawn_limit: None,
             answers_visitor: false,
             works_for_a_guest: false,
+            guest: None,
             role: AgentRole::Standard,
             meta_mode: None,
             alias,
@@ -557,6 +561,15 @@ impl AgentInstance {
 
     pub fn set_works_for_a_guest(&mut self, works: bool) {
         self.works_for_a_guest = works;
+    }
+
+    pub fn set_guest(&mut self, guest: Option<crate::session::TurnGuest>) {
+        self.guest = guest;
+    }
+
+    /// The guest it was started for.
+    pub fn guest(&self) -> Option<&crate::session::TurnGuest> {
+        self.guest.as_ref()
     }
 
     pub fn set_peer_spawn_limit(
@@ -1344,6 +1357,8 @@ pub struct CreateAgentRequest {
     pub answers_visitor: bool,
     #[serde(skip)]
     pub works_for_a_guest: bool,
+    #[serde(skip)]
+    pub guest: Option<crate::session::TurnGuest>,
     /// A kernel recovery and a visitor's agent have a parent but no turn of it that created them.
     #[serde(skip)]
     pub stall_recovery: bool,
@@ -1377,6 +1392,7 @@ impl CreateAgentRequest {
             spawn_key: None,
             peer_spawn_limit: None,
             works_for_a_guest: false,
+            guest: None,
             stall_recovery: false,
             answers_visitor: false,
             role: AgentRole::Standard,

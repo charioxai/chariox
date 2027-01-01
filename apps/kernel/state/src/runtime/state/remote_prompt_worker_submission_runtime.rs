@@ -1311,6 +1311,7 @@ impl KernelRuntimeState {
                     required_mcps,
                     remote_extension_manifest: manifest,
                     native_skill_selections,
+                    for_a_guest: callback_state.owned.leased_turn_is_for_a_guest(&agent, None),
                 };
                 mark_transport_started.store(true, Ordering::Relaxed);
                 #[cfg(any(test, feature = "test-support"))]

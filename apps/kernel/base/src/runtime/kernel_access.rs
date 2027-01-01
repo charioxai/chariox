@@ -347,6 +347,9 @@ pub fn error(message: impl Into<String>) -> crate::error::DaemonError {
     }
 }
 
+/// Told to an agent whose turn carries a guest's words, so that it can tell the person why.
+pub const GUESTS_TURN: &str = "this turn carries a guest's words; it reaches only this Room";
+
 pub struct PendingGrant {
     pub summary: KernelAccessGrant,
     /// Who the owner's decision binds to: a revoked request records its end under this identity.
@@ -405,13 +408,15 @@ pub enum Refusal {
     AgentUnavailable,
     /// The request only works on the kernel that holds its authority, so forwarding it to another kernel is refused.
     LocalOnly,
+    /// A guest's words are in the agent's turn, so its requests stay in the guest's Room.
+    GuestsTurn,
     /// The kernel cannot pick which program holds the grant: the caller has no running
     /// parent to hold it and no installed provider harness above it.
     HolderUnavailable,
 }
 
 impl Refusal {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::HumanOnly,
         Self::PersonCard,
         Self::TextNeedsApproval,
@@ -436,6 +441,7 @@ impl Refusal {
         Self::HolderUnavailable,
         Self::AgentUnavailable,
         Self::LocalOnly,
+        Self::GuestsTurn,
     ];
 
     pub fn code(self) -> &'static str {
@@ -464,6 +470,7 @@ impl Refusal {
             Self::HolderUnavailable => "kernel_access_holder_unavailable",
             Self::AgentUnavailable => "kernel_access_agent_unavailable",
             Self::LocalOnly => "kernel_access_local_only",
+            Self::GuestsTurn => "kernel_access_guest_turn",
         }
     }
 
@@ -491,6 +498,7 @@ impl Refusal {
             Self::CoverFromJob => "A covered scheduled job cannot cover another process or job; run `chariox access cover` from the approved agent itself.",
             Self::HolderOutside => "That pid is not this process or one of its OS ancestors: `chariox access status` reports only your own access. Run it without --holder-pid.",
             Self::LocalOnly => "This only works on the kernel that holds its authority: run it on the owner's enrolled kernel directly, not through another kernel.",
+            Self::GuestsTurn => GUESTS_TURN,
             Self::AgentUnavailable => "This process is outside a dedicated agent run of the kernel owner. Run `chariox access request --no-wait` from that agent’s shell.",
             Self::HolderUnavailable => "The kernel cannot tell which program should hold access: this program has no long-lived parent to hold it (for example, only a short-lived wrapper like timeout), or it runs in a sandbox with no installed provider harness. Start it from a shell or agent that keeps running, or pass --holder-pid with the host pid of the program that should hold access.",
         }

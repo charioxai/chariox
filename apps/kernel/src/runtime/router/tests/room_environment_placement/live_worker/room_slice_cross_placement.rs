@@ -287,6 +287,7 @@ async fn agent_on_second_home_local_slice_uses_the_room_environment_without_dire
                 required_mcps: Vec::new(),
                 remote_extension_manifest: remote_extension_manifest.clone(),
                 native_skill_selections: Default::default(),
+                for_a_guest: false,
             },
         )
         .await

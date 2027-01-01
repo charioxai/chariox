@@ -544,6 +544,7 @@ impl KernelRuntimeState {
         let session = self.owned.session_store.get_session(session_id)?;
         let agent = self.owned.agent_store.get_agent(initiating_agent_id)?;
         let target = self.owned.agent_store.get_agent(target_agent_id)?;
+        self.refuse_attaching_for_a_guest(&agent)?;
         if agent.session_id() != session.id()
             || target.session_id() != session.id()
             || agent.owner_user_id() != target.owner_user_id()

@@ -276,6 +276,7 @@ impl SessionService {
             return Ok(None);
         }
         Ok(Some(AgentTriggerDispatch {
+            created_by_user_id: trigger.created_by_user_id().map(str::to_owned),
             payload: Some(payload),
             input_kind: kind,
             claim_generation: trigger.dispatch_generation(),
@@ -391,6 +392,7 @@ impl SessionService {
             for trigger in session.agent_triggers_mut() {
                 if trigger.claim_dispatch(now_ms) {
                     dispatches.push(AgentTriggerDispatch {
+                        created_by_user_id: trigger.created_by_user_id().map(str::to_owned),
                         payload: None,
                         input_kind: crate::session::TriggerInputKind::Http,
                         claim_generation: trigger.dispatch_generation(),

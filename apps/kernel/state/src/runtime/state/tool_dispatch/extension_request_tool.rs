@@ -37,6 +37,16 @@ impl KernelRuntimeState {
             });
         }
 
+        let bound_app = args.kind == crate::extension::ExtensionKind::App
+            && self
+                .owned
+                .agent_store
+                .get_agent(agent.id())?
+                .has_extension_grant(crate::extension::ExtensionKind::App, &args.name);
+        if !bound_app {
+            self.refuse_attaching_for_a_guest(agent)?;
+        }
+
         let mcp_registry = mcp_registry_for_workspace(session.workspace_id());
         let mut immediate_app_tools: Option<Vec<crate::transport::runtime_tools::RuntimeToolSpec>> =
             None;
@@ -60,12 +70,7 @@ impl KernelRuntimeState {
                 // grant, no provider reload and no resumed request. Arming the
                 // reload again replayed the request after each reload, so an
                 // agent asked to bind the App asked again, in a loop.
-                if self
-                    .owned
-                    .agent_store
-                    .get_agent(agent.id())?
-                    .has_extension_grant(crate::extension::ExtensionKind::App, &args.name)
-                {
+                if bound_app {
                     return Ok(crate::transport::runtime_tools::RuntimeToolResult {
                         ok: true,
                         payload: serde_json::json!({

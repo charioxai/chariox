@@ -1850,6 +1850,7 @@ pub fn access_request_error(code: &str, message: String) -> DaemonError {
 
 pub mod cover;
 pub mod delegate;
+pub mod guest_tools;
 pub mod job_cover;
 #[cfg(test)]
 pub mod owner_authority_tests;

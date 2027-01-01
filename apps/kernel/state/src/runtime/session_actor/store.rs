@@ -573,6 +573,12 @@ impl SessionRuntimeStore {
         (result, None)
     }
 
+    /// The guest whose words are in the turn of this agent; an empty name when it is nobody this kernel can tell.
+    pub fn guest_an_agent_works_for(&self, agent_id: &str) -> Option<String> {
+        let guest = self.state.guest_behind_agent_id(agent_id)?;
+        Some(guest.user_id().unwrap_or_default().to_owned())
+    }
+
     pub fn authorize_room_agent_request(
         &self,
         actor_id: &str,

@@ -2491,6 +2491,98 @@ fn gated_schedule_admission_failure_retries_original_tick_and_preserves_budget()
     );
 }
 
+/// Row 3317: whose run a schedule starts is decided by who made the schedule, also on a workflow of the owner and also
+/// when the workflow has a gate.
+#[test]
+fn row_3317_a_schedule_starts_the_run_of_whoever_made_it() {
+    use crate::durable_state::workflow_gate::{Operation, Outcome};
+    use crate::session::TurnGuest;
+    use chariox_app_runtime::workflow_gate as gate;
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    for (gated, guest) in [
+        (false, None),
+        (false, Some("ana")),
+        (true, None),
+        (true, Some("ana")),
+    ] {
+        let (runtime, session_id, workflow_id, endpoint_id, _root) = runtime_with_idle_workflow();
+        let schedule = {
+            let mut sessions = runtime.owned.session_store.write();
+            if gated {
+                let digest = gate::sha256(b"row 3317 component");
+                (runtime.owned.durable_state_store)
+                    .gate(Operation::Put {
+                        owner: owner.into(),
+                        digest: digest.clone(),
+                        component: b"row 3317 component".to_vec(),
+                    })
+                    .unwrap();
+                let mut session = sessions.get_session(&session_id).unwrap();
+                session
+                    .workflow_mut(&workflow_id)
+                    .unwrap()
+                    .set_gate(Some(gate::Definition {
+                        abi: gate::ABI.into(),
+                        module_sha256: digest,
+                        config: Default::default(),
+                        config_sha256: gate::sha256(b"{}"),
+                    }));
+                sessions.restore_session(session);
+            }
+            let schedule = sessions
+                .create_workflow_watchdog(
+                    &session_id,
+                    &workflow_id,
+                    &endpoint_id,
+                    Some("default"),
+                    1,
+                    "go on".into(),
+                    crate::session::WorkflowWatchdogPolicy::Queue,
+                    Some(Some(1)),
+                )
+                .unwrap();
+            if let Some(user) = guest {
+                let guest = TurnGuest::named(user);
+                sessions
+                    .mark_schedule_made_by_a_guest(&session_id, schedule.id(), guest)
+                    .unwrap();
+            }
+            schedule
+        };
+        runtime
+            .owned
+            .persist_workflow_runtime_session(&session_id, "row_3317_baseline")
+            .unwrap();
+        runtime
+            .owned
+            .workflow_collect_due_watchdog_dispatches(schedule.next_run_at_ms());
+        if gated {
+            let now = crate::session::unix_epoch_ms();
+            let claimed = (runtime.owned.durable_state_store)
+                .gate(Operation::Claim { now })
+                .unwrap();
+            let Outcome::Claim(Some(claim)) = claimed else {
+                panic!("the tick waits at the gate")
+            };
+            assert_eq!(
+                claim.stored.admission.guest,
+                guest.map(TurnGuest::named),
+                "gated"
+            );
+        } else {
+            let db = rusqlite::Connection::open(runtime.owned.durable_state_store.path()).unwrap();
+            let user: String = db
+                .query_row(
+                    "SELECT metadata_value FROM durable_state_metadata WHERE metadata_key LIKE '%workflow.user_invocation%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(user, guest.unwrap_or(owner));
+        }
+    }
+}
+
 fn unverified_refusal() -> DaemonError {
     DaemonError::ProviderProfileRefused {
         reason: crate::error::ProviderProfileRefusal::Unverified,

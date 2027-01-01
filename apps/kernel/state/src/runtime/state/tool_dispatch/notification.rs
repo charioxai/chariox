@@ -113,7 +113,8 @@ impl KernelRuntimeState {
                 let _: Empty = serde_json::from_value(arguments).map_err(invalid)?;
                 self.owned
                     .ensure_owner_action_notification_source(session)?;
-                let guest = self.notification_guest(session.owner_user_id(), agent.owner_user_id());
+                let guest =
+                    self.notification_guest(session.owner_user_id(), &self.acting_user_of(agent));
                 if !guest {
                     let (stored, _, _) = self
                         .owned
@@ -206,7 +207,7 @@ impl KernelRuntimeState {
                         busy_policy: args.mode,
                         prompt: Some(args.prompt),
                     },
-                    agent.owner_user_id(),
+                    &self.acting_user_of(agent),
                 )
                 .await?
             }
@@ -229,7 +230,7 @@ impl KernelRuntimeState {
                         session_id: session.id().into(),
                         trigger_id: args.trigger_id,
                     },
-                    agent.owner_user_id(),
+                    &self.acting_user_of(agent),
                 )
                 .await?
             }
@@ -255,7 +256,7 @@ impl KernelRuntimeState {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, DaemonError> {
-        if self.notification_guest(session.owner_user_id(), agent.owner_user_id()) {
+        if self.notification_guest(session.owner_user_id(), &self.acting_user_of(agent)) {
             return Err(invalid(
                 "watchers are the Room owner's sources; a collaborator's agent cannot use them",
             ));

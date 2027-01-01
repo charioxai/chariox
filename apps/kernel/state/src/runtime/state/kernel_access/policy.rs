@@ -93,6 +93,13 @@ impl KernelRuntimeState {
             return Err(Refusal::HumanOnly.error());
         }
         authorize_local_only_request(request)?;
+        // The guest was let into a Room of this kernel, not onto another one.
+        if self
+            .reach_for_id(grant_id)
+            .is_some_and(|caller| caller.guest.is_some())
+        {
+            return Err(Refusal::GuestsTurn.error());
+        }
         if let Some(user_id) = grant_id.strip_prefix(super::reach::OWNER_GRANT_PREFIX) {
             return if self.is_gateway_owner(user_id) {
                 Ok(())
@@ -201,7 +208,79 @@ impl KernelRuntimeState {
                 "this kernel request names an empty session_id; pass a session id from chariox.room.overview or ListSessions",
             ));
         }
-        Ok(())
+        self.keep_to_the_guests_room(&caller.room_id, caller.guest.as_ref(), request)
+    }
+
+    /// Row 3317: while a guest's words are in the turn, a request stays in the Room the guest was let into. This is one
+    /// rule for every request: only what names that Room passes, and there the usual checks of a guest's own client
+    /// decide, because the request then carries the guest's name (`act_as_owner_agent`).
+    pub fn keep_to_the_guests_room(
+        &self,
+        room_id: &str,
+        guest: Option<&crate::session::TurnGuest>,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        use crate::runtime::session_membership::scope::{
+            request_session_scope, room_client_request, SessionMembershipScope as Scope,
+        };
+        let Some(guest) = guest else {
+            return Ok(());
+        };
+        let let_in = guest.user_id().is_some_and(|user| {
+            let room = self.owned.session_store.get_session(room_id);
+            room.is_ok_and(|room| room.has_member(user))
+        });
+        let here = |id: &str| id == room_id;
+        let resolved = |reference: &str, workspace: Option<&str>| {
+            let rooms = self.owned.session_store.read();
+            rooms
+                .resolve_session_ref(reference, workspace)
+                .is_ok_and(|room| here(room.id()))
+        };
+        // The clock and the catalogs that every client in a Room reads.
+        let about_no_room = |request: &LocalDaemonRequest| {
+            room_client_request(request)
+                && !matches!(
+                    request,
+                    LocalDaemonRequest::ForkAgent(_)
+                        | LocalDaemonRequest::UndoTurn(_)
+                        | LocalDaemonRequest::JoinSessionInvite(_)
+                        | LocalDaemonRequest::JoinTerminalPairingLink(_)
+                        | LocalDaemonRequest::GetRoomListSnapshot(_)
+                        | LocalDaemonRequest::ListRoomListSessions(_)
+                )
+        };
+        let stays = match request_session_scope(request) {
+            Some(Scope::SessionId(id)) => here(&id),
+            Some(Scope::SessionIds(ids)) => !ids.is_empty() && ids.iter().all(|id| here(id)),
+            Some(
+                Scope::SessionRef {
+                    session_ref,
+                    workspace_id,
+                }
+                | Scope::DeleteSessionRef {
+                    session_ref,
+                    workspace_id,
+                },
+            ) => resolved(&session_ref, workspace_id.as_deref()),
+            Some(Scope::AttachmentId(id)) => self
+                .owned
+                .attachment_store
+                .get_attachment(&id)
+                .is_ok_and(|client| here(client.session_id())),
+            Some(Scope::AllSessions) => false,
+            None => match request {
+                LocalDaemonRequest::ForkAgent(fork) => here(&fork.session_id),
+                LocalDaemonRequest::UndoTurn(undo) => here(&undo.session_id),
+                request if about_no_room(request) => return Ok(()),
+                _ => false,
+            },
+        };
+        if let_in && stays {
+            Ok(())
+        } else {
+            Err(Refusal::GuestsTurn.error())
+        }
     }
 
     fn reach_agent_acts_without_guest(&self, agent_id: &str) -> bool {

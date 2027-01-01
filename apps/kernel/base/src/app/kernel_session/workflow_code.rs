@@ -18,13 +18,11 @@ impl<'a> KernelSessionService<'a> {
         registry_source: Option<crate::session::WorkflowRegistrySource>,
     ) -> Result<WorkflowCodeApplyReport, DaemonError> {
         self.authorize()?;
-        if self.app.config().room_agent_tools
-            && controlled_by_metaagent_id.is_some()
-            && definition
-                .nodes
-                .iter()
-                .any(|node| !node.extensions.is_empty())
-        {
+        let attaches = definition
+            .nodes
+            .iter()
+            .any(|node| !node.extensions.is_empty());
+        if attaches && self.app.config().room_agent_tools && controlled_by_metaagent_id.is_some() {
             return Err(crate::runtime::room_tool_admission::denied(
                 "PR1 room workflows cannot provision capability grants; use owner-admitted capabilities",
             ));
@@ -89,6 +87,21 @@ impl<'a> KernelSessionService<'a> {
         }
 
         let binding_session = self.app.sessions().get_session(session_id)?;
+        // Row 3317: what a node names is the kernel owner's, with the credentials it uses. A guest attaches none of it,
+        // neither through an agent's turn nor from their own window.
+        if attaches {
+            let (config, owner) = (
+                self.app.config_projection_store(),
+                binding_session.owner_user_id(),
+            );
+            if !config.is_the_kernel_owners_login(&created_by_user_id)
+                && config.room_member_user_id_in(owner, &created_by_user_id) != owner
+            {
+                return Err(crate::runtime::room_tool_admission::denied(
+                    "only the owner of this kernel attaches extensions to the agents of a workflow",
+                ));
+            }
+        }
         let mut node_agent_ids = BTreeMap::new();
         for node in &definition.nodes {
             self.authorize()?;

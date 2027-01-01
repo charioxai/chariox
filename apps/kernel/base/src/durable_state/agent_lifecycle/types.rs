@@ -73,8 +73,18 @@ pub struct AgentTaskExecution {
     /// so its later turns get no words of a phone call (decision 221).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_a_guest: bool,
+    /// Which guest that is; absent when it was an agent on another machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<crate::session::TurnGuest>,
 }
 impl AgentTaskExecution {
+    /// The mark that the turns going on with it carry.
+    pub fn turn_writer(&self) -> Option<crate::session::TurnWriter> {
+        use crate::session::TurnWriter;
+        let elsewhere = self.for_a_guest.then_some(TurnWriter::AgentElsewhere);
+        self.guest.clone().map(TurnWriter::Guest).or(elsewhere)
+    }
+
     /// A queued notification can give its prompt to a retained task before it starts work.
     pub fn is_unstarted_prompt_task(&self) -> bool {
         self.task_id == self.prompt_id
@@ -709,6 +719,11 @@ pub enum Operation {
         now: u64,
     },
     /// A guest wrote in the turn of this task that ends now.
+    MarkForThisGuest {
+        task: String,
+        guest: crate::session::TurnGuest,
+    },
+    /// The turn may have a guest's words in it, and who wrote them is not known here: no words of a call (row 1936).
     MarkForAGuest {
         task: String,
     },

@@ -1894,7 +1894,22 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                         close_tx,
                         close_requested,
                         &runtime.transport_health,
-                        agent_cli::room_refusal(request_id),
+                        agent_cli::room_refusal(router, Some(live), request_id),
+                        None,
+                        None,
+                    );
+                    return;
+                }
+                // Row 3317: its reach is taken away, but a guest's turn still asks as the guest.
+                if let Err(error) =
+                    agent_cli::keep_to_the_guest(router, live, &mut command, &request)
+                {
+                    let _ = try_send_outgoing_frame(
+                        outgoing_tx,
+                        close_tx,
+                        close_requested,
+                        &runtime.transport_health,
+                        agent_cli::refusal(request_id, &error),
                         None,
                         None,
                     );
@@ -2415,7 +2430,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                     close_tx,
                     close_requested,
                     &runtime.transport_health,
-                    agent_cli::room_refusal(request_id),
+                    agent_cli::room_refusal(router, agent_live.as_ref(), request_id),
                     None,
                     None,
                 );

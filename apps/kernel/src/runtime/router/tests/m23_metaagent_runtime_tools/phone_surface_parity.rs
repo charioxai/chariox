@@ -864,7 +864,7 @@ async fn row_1936_another_agents_request_is_not_the_person_asking_until_the_pers
 /// guest's, as its messages do. So does what an agent of another kernel sends: who asked it is not known here.
 #[tokio::test]
 async fn row_1936_a_kernel_request_of_an_agent_from_a_guests_turn_counts_as_the_guests() {
-    use crate::session::PromptWriter;
+    use crate::session::{PromptWriter, TurnGuest, TurnWriter};
     for (guest, elsewhere) in [(false, false), (true, false), (false, true)] {
         let what = format!("guest {guest}, from another kernel {elsewhere}");
         let room = setup_room(&format!("r1936-request-{guest}-{elsewhere}"));
@@ -883,20 +883,21 @@ async fn row_1936_a_kernel_request_of_an_agent_from_a_guests_turn_counts_as_the_
             ))
             .await
             .unwrap();
+        let_a_guest_in(&room).await;
         starts_a_turn(&room, None, "Good morning.").await;
         if guest {
             state
                 .note_someone_writes(
                     &room.session_id,
                     &room.agent_id,
-                    Ok((PromptWriter::Guest, None)),
+                    Ok((TurnWriter::Guest(TurnGuest::named(GUEST)), None)),
                 )
                 .expect("the turn runs");
         }
 
         let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
             session_id: room.session_id.clone(),
-            attachment_id: attach(&room, None).await,
+            attachment_id: attach(&room, guest.then_some(GUEST)).await,
             target_agent_id: Some(other.id().into()),
             prompt: "Find out what Mia said.".into(),
             attachments: Vec::new(),
@@ -912,6 +913,10 @@ async fn row_1936_a_kernel_request_of_an_agent_from_a_guests_turn_counts_as_the_
             .clone()
             .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
         command.caller.caller_id = format!("reach:{run}");
+        // Row 3317: such a request carries the name of the guest it is made for.
+        if guest {
+            command.caller.user_id = Some(GUEST.into());
+        }
         if elsewhere {
             let there = serde_json::from_value(serde_json::json!({
                 "origin_kernel": "kernel-b", "grant_id": "reach:run-there", "harness": "claude",
@@ -1500,7 +1505,10 @@ async fn row_1802_an_agent_deletes_a_call_when_the_person_asks_for_it() {
     // The turn that runs is another agent's, then a guest's.
     refused(room.run_cmd("calls delete call-1936").await, not_asked);
     starts_a_turn(&room, Some(GUEST), "Delete the call with Mia.").await;
-    refused(room.run_cmd("calls delete call-1936").await, not_asked);
+    refused(
+        room.run_cmd("calls delete call-1936").await,
+        "this turn carries a guest's words; it reaches only this Room",
+    );
 
     starts_a_turn(&room, None, "Delete the call with Mia.").await;
     let device = room.router.runtime_state().device_services_arc();

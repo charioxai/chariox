@@ -69,6 +69,7 @@ impl Fixture {
             template,
             source_receipt: None,
             notification: None,
+            guest: None,
         };
         Self { db, admission, now }
     }
@@ -195,6 +196,44 @@ fn restart_terminalizes_claim_instead_of_executing_it_twice() {
         .unwrap();
     assert_eq!(count, 1);
 }
+/// Row 3317: an entry of a guest does not become the owner's by being batched with the owner's own.
+#[test]
+fn row_3317_a_batch_with_an_entry_of_a_guest_is_the_guests() {
+    use crate::session::TurnGuest;
+    let ana = TurnGuest::named("ana");
+    for (first, second, whose) in [
+        (None, None, None),
+        (None, Some(ana.clone()), Some(ana.clone())),
+        (Some(ana.clone()), None, Some(ana.clone())),
+        (
+            Some(ana),
+            Some(TurnGuest::named("ben")),
+            Some(TurnGuest::unnamed()),
+        ),
+    ] {
+        let mut f = Fixture::new();
+        let due = f.now + 1000;
+        for (name, guest) in [("first", first), ("second", second)] {
+            f.admission.dedupe_id = name.into();
+            f.admission.trigger.occurrence_id = name.into();
+            f.admission.guest = guest;
+            f.accept();
+            let c = f.claim(f.now + 1).unwrap();
+            f.complete(
+                c,
+                gate::Decision::Batch {
+                    key: "digest".into(),
+                    flush_at_ms: due,
+                    payload: json!({"id": name}),
+                },
+            );
+        }
+        let flush = f.claim(due).unwrap();
+        let tx = f.db.transaction().unwrap();
+        assert_eq!(decisions::guest_of(&tx, &flush.stored).unwrap(), whose);
+    }
+}
+
 #[test]
 fn one_batch_flush_retains_members_and_never_reopens_the_group() {
     let mut f = Fixture::new();

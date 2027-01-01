@@ -400,13 +400,25 @@ impl KernelRuntimeState {
             Some(prompt_id) => OwnTurnBinding::Held { prompt_id },
             None => OwnTurnBinding::Fresh,
         };
-        let fresh_prompt = crate::session::PromptQueueItem::new(
+        // Row 3317: what the provider goes on with comes from the turn before it, so it is still that guest's.
+        let guest = (owned.prompt_state_owner)
+            .running_or_last_turn(&session, agent_id)
+            .and_then(|turn| owned.guest_mark_of(&turn))
+            .or_else(|| {
+                owned
+                    .guest_behind(&agent)
+                    .map(crate::session::TurnWriter::Guest)
+            });
+        let mut fresh_prompt = crate::session::PromptQueueItem::new(
             owned.session_store.reserve_prompt_id(),
             self.ensure_agent_message_attachment(session_id, &agent)?,
             agent_id,
             "",
             crate::session::PromptStatus::Running,
         );
+        if let Some(guest) = guest {
+            fresh_prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
+        }
         let (prompt, binding, segment_open) = match owned.prompt_state_owner.adopt_provider_turn(
             &session,
             fresh_prompt,

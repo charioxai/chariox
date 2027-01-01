@@ -23,7 +23,7 @@ const prompt = (id: string, requestId: string, operation: string) => ({
 async function page(t: { after(run: () => unknown): void }) {
   let handler: (event: KernelEventRecord) => void = () => undefined
   const client: PasskeyPromptClient = {
-    localDaemonProtocolVersion: 1155,
+    localDaemonProtocolVersion: 1160,
     onKernelEvent: next => { handler = next as typeof handler; return () => undefined },
     onClose: () => () => undefined,
     send: async <T,>(request: Record<string, unknown>) => ("GetDaemonHealth" in request ? { DaemonHealth: { now_ms: 10 } } : {}) as T,

@@ -594,3 +594,60 @@ async fn a_restarted_worker_answers_an_idle_lost_agent_only_for_its_retained_lea
 
     world.stop().await;
 }
+
+/// Row 3317: the home says whether a guest's words are in the turn of its leased agent, with the prompt or with a
+/// message into the running turn. The worker keeps it on its own agent, where every reach is judged.
+#[test]
+fn row_3317_the_worker_knows_that_a_leased_turn_is_a_guests() {
+    run_async_with_large_test_stack("leased-turn-of-a-guest", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = NotReceivedWorld::start("leased-turn-of-a-guest").await;
+        let marked = || async {
+            let worker = world.worker_kernel.as_ref().expect("the worker runs");
+            let app = worker.app.lock().await;
+            let leased = app.leased_agents.get(&world.leased_agent.id);
+            let backing = leased.expect("leased here").backing_agent_id.clone();
+            let agent = app.agents().get_agent(&backing).expect("its agent");
+            agent.guest().is_some()
+        };
+        world.submit("owners-turn", "for the owner\n").await;
+        assert!(!marked().await, "the owner's turn");
+
+        let steer = |for_a_guest| RelayPeerRequest::SteerLeasedPrompt {
+            leased_agent_id: world.leased_agent.id.clone(),
+            steer_id: format!("steer-{for_a_guest}"),
+            target_home_prompt_id: "owners-turn".to_string(),
+            prompt: "one more thing\n".to_string(),
+            hidden_system_context: String::new(),
+            attachments: Vec::new(),
+            for_a_guest,
+        };
+        let _ = world.send(steer(false)).await;
+        assert!(!marked().await, "the owner writes into it");
+        let _ = world.send(steer(true)).await;
+        assert!(marked().await, "a guest writes into it");
+        let _ = world.send(steer(false)).await;
+        assert!(marked().await, "their words stay in this turn");
+
+        // The turn ends; the next one is the owner's again.
+        {
+            let worker = world.worker_kernel.as_ref().expect("the worker runs");
+            let mut app = worker.app.lock().await;
+            let leased = app.leased_agents.get_mut(&world.leased_agent.id);
+            leased.expect("leased here").active_home_prompt_id = None;
+        }
+        let _ = world
+            .send(leased_prompt_submission_request(
+                &world.leased_agent.id,
+                world.profile(),
+                &world.home_session_id,
+                &world.lease.home_agent_id,
+                "owners-next-turn",
+                "for the owner again\n",
+            ))
+            .await;
+        assert!(!marked().await, "the owner's next turn");
+        world.stop().await;
+    });
+}

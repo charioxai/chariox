@@ -199,6 +199,7 @@ impl KernelRuntimeState {
                     permission_level_override: source.permission_level_override(),
                     worktree_id: source.worktree_id().map(str::to_string),
                     works_for_a_guest: source.works_for_a_guest(),
+                    guest: source.guest().cloned(),
                     ..crate::agent::CreateAgentRequest::new(&task.room_id, source.provider())
                         .with_owner_user_id(source.owner_user_id())
                         .with_spawn_key(&spawn_key)
@@ -221,8 +222,7 @@ impl KernelRuntimeState {
             crate::session::PromptStatus::Queued,
         )
         .with_durable_operation(&spawn_key, &spawn_key);
-        if task.for_a_guest {
-            let guest = crate::session::PromptWriter::Guest;
+        if let Some(guest) = task.turn_writer() {
             prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
         }
         Box::pin(

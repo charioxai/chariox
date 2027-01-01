@@ -137,6 +137,10 @@ impl KernelRuntimeState {
         // A fork goes on with the guest's work, and what a guest's agent forks is the guest's as what it starts.
         create_request.works_for_a_guest = source_agent.works_for_a_guest()
             || caller_agent_id.is_some_and(|caller| self.agent_sends_for_a_guest(caller));
+        create_request.guest = crate::session::TurnGuest::joined(
+            source_agent.guest().cloned(),
+            caller_agent_id.and_then(|caller| self.guest_behind_agent_id(caller)),
+        );
         let mut forked_agent = self.spawn_agent(create_request).await?;
         self.owned
             .copy_agent_instructions(source_agent.id(), &forked_agent)?;

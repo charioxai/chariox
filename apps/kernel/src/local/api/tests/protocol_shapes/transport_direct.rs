@@ -13,7 +13,7 @@ fn transport_direct_1080_snapshot_and_hash() {
     let bytes = include_bytes!("transport-direct-1080.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "ffb4d7dd15aca2e5ff3107f5535de465b4626b1208f4db0d9a1e49d7d026a983"
+        "3c8de584867db2a028470503232c1c2bc4c787ec118aa49a971b5d9134f781ce"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);

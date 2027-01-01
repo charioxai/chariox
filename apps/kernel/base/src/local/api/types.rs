@@ -1033,4 +1033,5 @@ pub use workspace::*;
 /// Local 1138 (Build 6 local trial; relay peer 494): joins Build 5 + local 1137 (provider table login_methods/reports_usage_meters) + row 2739 (durable ClearDefault) + peer 494 (row 3025 PeerAgentSubscribed.alias).
 /// Local 1144 (row 2924, relay peer unchanged): adds `prompt.hide` to the compiled shell UI catalogue so agents can hide and show the desktop prompt area.
 /// Local 1155 (row 3229, relay peer unchanged): `StoreInstallProgress.new_rights` names, in plain words, the rights an App update nobody asked for adds, while its question is open and after Not now.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1155;
+/// Local 1160 (row 3317, relay peer 500): `guest` on `AgentInstance`, `AgentTaskExecution`, `QueuedMetaagentTask`, `WorkflowScheduleDefinition` and `TriggerDelivery` names the Room member whose words it carries; the refusal `kernel_access_guest_turn`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1160;

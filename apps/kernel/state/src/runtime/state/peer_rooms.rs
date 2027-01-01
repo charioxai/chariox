@@ -405,13 +405,15 @@ impl KernelRuntimeState {
 impl KernelRuntimeOwnedState {
     /// A guest of a room is a member that is not its owner under any identity: it owns the
     /// agent, or it started the agent's running turn. What a guest drives reaches only the agents
-    /// of that room.
+    /// of that room. The same holds for an agent of the owner while a guest's words are in its turn, or while it does
+    /// what such a turn started (row 3317).
     pub fn drives_as_room_guest(
         &self,
         session: &crate::session::RuntimeSession,
         agent: &crate::agent::AgentInstance,
     ) -> bool {
-        agent.answers_visitor()
+        self.guest_behind_in(session, agent).is_some()
+            || agent.answers_visitor()
             || !self.acts_for_owner_in(
                 session.owner_user_id(),
                 agent.owner_user_id(),

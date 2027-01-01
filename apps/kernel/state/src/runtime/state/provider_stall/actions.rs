@@ -346,6 +346,7 @@ impl KernelRuntimeState {
             .with_spawn_key(id);
         request.stall_recovery = true;
         request.works_for_a_guest = agent.works_for_a_guest();
+        request.guest = agent.guest().cloned();
         request.model = agent.model().map(str::to_owned);
         request.effort = agent.effort().map(str::to_owned);
         request.worktree_id = agent.worktree_id().map(str::to_owned);
@@ -388,8 +389,7 @@ impl KernelRuntimeState {
         )
         .with_attachments(original.attachments().to_vec())
         .with_hidden_system_context(context);
-        if original.a_guest_wrote() {
-            let guest = crate::session::PromptWriter::Guest;
+        if let Some(guest) = self.owned.guest_mark_of(original) {
             prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
         }
         let mut prepared = crate::app::KernelPreparedPromptSubmission {
@@ -461,8 +461,7 @@ impl KernelRuntimeState {
                 "Continue the interrupted request. The previous provider process stopped unexpectedly mid-turn; check the current state first and do not repeat any steps, commands, or actions already completed.",
             )
         };
-        if original.a_guest_wrote() {
-            let guest = crate::session::PromptWriter::Guest;
+        if let Some(guest) = self.owned.guest_mark_of(original) {
             prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
         }
         let mut prepared = crate::app::KernelPreparedPromptSubmission {

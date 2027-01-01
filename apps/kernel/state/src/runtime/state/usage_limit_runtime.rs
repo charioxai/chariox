@@ -1062,7 +1062,7 @@ impl KernelRuntimeState {
             agent.id(),
             &stop.prompt_id,
         )?;
-        let for_a_guest = task.as_ref().is_some_and(|task| task.for_a_guest);
+        let guest = task.as_ref().and_then(|task| task.turn_writer());
         if let Some(task) = task.filter(|task| task.state == ExecutionState::Blocked) {
             return self
                 .try_resolve_agent_task_owner_action(&task, OwnerTaskAction::Resume)
@@ -1076,8 +1076,7 @@ impl KernelRuntimeState {
             "[Chariox usage resume] Trying again after the provider usage limit pause. Continue the work you were doing when it stopped. Do not repeat completed work.",
             crate::session::PromptStatus::Queued,
         );
-        if for_a_guest {
-            let guest = crate::session::PromptWriter::Guest;
+        if let Some(guest) = guest {
             prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
         }
         if self.drop_stop_of_cancelled_task(agent, stop).await? {

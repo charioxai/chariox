@@ -50,9 +50,12 @@ use super::workflow_turns::{WorkflowNodeRunStatus, WorkflowRunStatus};
 use super::workspace_links::WorkspaceLinkDefinition;
 
 mod ended_room;
+mod guest_words;
 mod projection;
 mod workflow_visibility;
 mod workflows;
+
+pub use guest_words::WorkflowWords;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCollaborationAgentCounts {

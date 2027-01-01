@@ -48,7 +48,7 @@ impl KernelRuntimeState {
         };
         if !self.can_view_agent_trace_owned_by(
             session,
-            requester.owner_user_id(),
+            &self.acting_user_of(requester),
             target.owner_user_id(),
         ) {
             return Ok(peek_failure(format!(

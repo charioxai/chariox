@@ -567,6 +567,19 @@ pub fn history_failed(message: &str) -> DaemonError {
 }
 
 impl KernelRuntimeState {
+    /// Row 3317: the history is the trace of the Room's agents, so a guest's turn reads it as that guest does.
+    fn shows_public_history_to(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent: &crate::agent::AgentInstance,
+    ) -> bool {
+        self.can_view_agent_trace_owned_by(
+            session,
+            &self.acting_user_of(agent),
+            session.owner_user_id(),
+        )
+    }
+
     pub fn authorize_public_history_room(
         &self,
         session: &crate::session::RuntimeSession,
@@ -594,6 +607,11 @@ impl KernelRuntimeState {
             || session.status() == SessionStatus::Ended
         {
             return Err(denied("history requires an authorized live room agent"));
+        }
+        if !self.shows_public_history_to(session, agent) {
+            return Err(denied(
+                "the room does not show its agents' history to the guest whose words are in this turn",
+            ));
         }
         if let Some((actor, run)) = &self.room_provider_origin {
             if actor != agent.id() {
@@ -787,6 +805,10 @@ impl KernelRuntimeState {
         let session = session.clone();
         let agent = agent.clone();
         tokio::task::spawn_blocking(move || {
+            // One entry that this reader may not see reads as one that is not there.
+            if !state.shows_public_history_to(&session, &agent) {
+                return Ok(unavailable_public_history_ref());
+            }
             let caller_room =
                 state.authorize_public_history_room(&session, &agent, requested.as_deref())?;
             // Derive equivalent owner IDs (e.g. pre-enrollment `local` + enrolled owner)

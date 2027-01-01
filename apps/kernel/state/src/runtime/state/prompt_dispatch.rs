@@ -488,6 +488,8 @@ impl KernelRuntimeState {
             hidden_system_context: owned
                 .hidden_context_with_instructions(agent_id, prompt.hidden_system_context())?,
             attachments,
+            for_a_guest: owned
+                .leased_turn_is_for_a_guest(&owned.agent_store.get_agent(agent_id)?, Some(prompt)),
         };
         let prepared = self
             .with_app_side_effect(|app| {
@@ -1811,6 +1813,10 @@ impl KernelRuntimeState {
                 prepared.prompt.hidden_system_context(),
             )?,
             attachments,
+            for_a_guest: owned.leased_turn_is_for_a_guest(
+                &owned.agent_store.get_agent(&target_agent_id)?,
+                Some(&prepared.prompt),
+            ),
         };
 
         self.authorize_prompt_command(authority)?;
@@ -2403,6 +2409,7 @@ struct RemoteQueuedPromptSteerPayload {
     prompt: String,
     hidden_system_context: String,
     attachments: Vec<crate::transport::relay_peer::RelayPromptAttachment>,
+    for_a_guest: bool,
 }
 
 fn remote_queued_steer_failure_is_definitely_unaccepted(error: &DaemonError) -> bool {
@@ -2479,6 +2486,7 @@ async fn send_remote_queued_prompt_steer(
                 prompt: payload.prompt.clone(),
                 hidden_system_context: payload.hidden_system_context.clone(),
                 attachments: payload.attachments.clone(),
+                for_a_guest: payload.for_a_guest,
             },
             crate::transport::relay_ports::PeerRequestTimeout::Fixed(
                 crate::boundary_constants::LEASED_PROMPT_SUBMIT_RESPONSE_TIMEOUT,

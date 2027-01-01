@@ -1447,6 +1447,7 @@ mod tests {
                 evidence: vec![],
             }),
             for_a_guest: false,
+            guest: None,
             last_progress_at_ms: 1,
         };
         assert!(

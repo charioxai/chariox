@@ -213,6 +213,7 @@ impl AgentService {
             agent.set_peer_spawn_limit(request.peer_spawn_limit);
             agent.set_answers_visitor(request.answers_visitor);
             agent.set_works_for_a_guest(request.works_for_a_guest);
+            agent.set_guest(request.guest);
             agent.set_role(request.role);
             agent.set_service_tier(request.service_tier);
             agent.set_service_tier_inherited(request.service_tier_inherited);
@@ -335,6 +336,7 @@ impl AgentService {
         agent.set_peer_spawn_limit(request.peer_spawn_limit);
         agent.set_answers_visitor(request.answers_visitor);
         agent.set_works_for_a_guest(request.works_for_a_guest);
+        agent.set_guest(request.guest);
         if request.role == crate::agent::AgentRole::Meta {
             return Err(DaemonError::LocalTransport {
                 operation: "create agent",
@@ -613,6 +615,12 @@ impl AgentService {
         }
         self.repair_stale_session_focus(&session_id, sessions)?;
         self.get_agent(agent_id)
+    }
+
+    pub fn set_agent_guest(&mut self, agent_id: &str, guest: Option<crate::session::TurnGuest>) {
+        if let Some(agent) = self.store.get_mut(agent_id) {
+            agent.set_guest(guest);
+        }
     }
 
     pub fn set_agent_hidden(

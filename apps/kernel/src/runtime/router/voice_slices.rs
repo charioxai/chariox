@@ -32,6 +32,9 @@ impl CommandRouter {
     ) -> Result<serde_json::Value, DaemonError> {
         let args: VoiceCommandArgs =
             serde_json::from_value(arguments).map_err(|e| bad_args(VOICE, e))?;
+        if reach.guest.is_some() {
+            return self.voice_in_a_guests_turn(reach, args).await;
+        }
         // `set_language null` turns dictation to detecting any language and keeps the person's list.
         let keep_dictation_languages =
             matches!(&args, VoiceCommandArgs::SetLanguage { language: None, .. });
@@ -166,6 +169,55 @@ impl CommandRouter {
                 )
                 .await?;
             out.insert("voice".into(), reply);
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+
+    /// Row 3317: in a guest's turn the owner's agent still sees which voice is set here, and changes nothing. These are no
+    /// requests of the guest's, so they are read here instead of being asked in their name.
+    async fn voice_in_a_guests_turn(
+        &self,
+        reach: &ReachCaller,
+        args: VoiceCommandArgs,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let VoiceCommandArgs::Get {
+            target,
+            machine: None,
+        } = args
+        else {
+            return Err(crate::runtime::kernel_access::Refusal::GuestsTurn.error());
+        };
+        let owner = reach.owner_user_id.as_str();
+        let command = |request: &LocalDaemonRequest| {
+            crate::runtime::command::KernelCommand::from_local_request(
+                format!("{}:{}", reach.id, rand::random::<u64>()),
+                None,
+                None,
+                request,
+            )
+        };
+        let mut out = serde_json::Map::new();
+        if matches!(target, VoiceTarget::Dictation | VoiceTarget::Both) {
+            let status = || DictationCommand::Status;
+            let request = LocalDaemonRequest::Dictation(DictationRequest { command: status() });
+            let command = command(&request);
+            let read = self
+                .runtime_state
+                .dictation_request(&command, owner, status(), false);
+            let reply = crate::local::LocalDaemonResponse::Dictation {
+                result: read.await?,
+            };
+            out.insert("dictation".into(), serde_json::json!(reply));
+        }
+        if matches!(target, VoiceTarget::Voice | VoiceTarget::Both) {
+            let status = || VoiceCommand::Status;
+            let request = LocalDaemonRequest::Voice(VoiceRequest { command: status() });
+            let command = command(&request);
+            let read = self.runtime_state.voice_request(&command, owner, status());
+            let reply = crate::local::LocalDaemonResponse::Voice {
+                result: read.await?,
+            };
+            out.insert("voice".into(), serde_json::json!(reply));
         }
         Ok(serde_json::Value::Object(out))
     }

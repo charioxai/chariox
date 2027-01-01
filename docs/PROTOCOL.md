@@ -1092,6 +1092,7 @@ creates a separately caller-owned run, without changing definition ownership.
 Running a peer's saved source may create a caller-owned definition/run; it
 does not rewrite the peer artifact's provenance or application history.
 PR1 agent-authored workflow declarations cannot provision extension grants;
+nor can one that a guest sends, from an agent's turn or their own window;
 owner-admitted capability paths remain separate until the capability-grants PR.
 Current room, run/lease and creator fences apply after waits before effects;
 a replaced provider run cannot receive an asynchronous room-tool result.
@@ -3316,7 +3317,17 @@ Rules:
   alone, in a batch, by a workflow or as a fork, stays the guest's for its whole life (`works_for_a_guest` on the agent, only
   when true). A task with such a turn stays the guest's too (`for_a_guest` in `agent_work`, only when true): its later
   turns, after a wait, a question, a usage limit or in a fresh agent, count as written by the guest. What a turn was
-  given before stays given. Otherwise
+  given before stays given.
+  Local 1160 (row 3317, relay peer 500): the mark names the guest, so that a kernel request of such a turn is judged as
+  that guest's own (`docs/KERNEL_ACCESS.md`). `guest` holds the user id on an agent, on a task in `agent_work`, on a
+  queued task, on a workflow schedule, on a waiting workflow start and the run it becomes, and on an unconfirmed trigger
+  delivery. It is absent when no guest is behind it, and empty when two different guests are. `guest_words` on a workflow
+  names the guest who last wrote each part of it that gives words to an agent (`node:<id>`, `schema:<id>`, `prompt`,
+  `gate`). A mark from before 1160 has no name and is kept for the words of a call only.
+  The refusal has the code `kernel_access_guest_turn`. To the worker of a leased agent the home sends `for_a_guest: true`
+  with `SubmitLeasedPrompt` and `SteerLeasedPrompt`, only when it is true and the worker has relay peer 500 or later; a
+  turn on an older worker is the owner's there, as before.
+  Otherwise
   `read` answers `call_text_not_asked` and `history` leaves the words out. While the phone is locked an agent's
   `read` and `history` answer `call_text_locked`. An agent outside Chariox gets no words at all: `read` answers
   `call_text_only_in_chariox`. The same agent's `person_inbox` says that a call took place, without

@@ -69,6 +69,16 @@ impl CommandRouter {
             self.runtime_state
                 .authorize_external_request(&authority, request)?;
         }
+        // Row 3317: a guest wrote into the turn after the request was let through as the owner's.
+        if command
+            .reach_caller_id()
+            .and_then(|id| self.runtime_state.reach_for_id(&id))
+            .is_some_and(|reach| {
+                reach.guest.is_some() && command.caller.user_id != Some(reach.acts_as())
+            })
+        {
+            return Err(crate::runtime::kernel_access::Refusal::GuestsTurn.error());
+        }
         self.runtime_state
             .authorize_prompt_attachment_role(command, request)
     }
@@ -188,7 +198,8 @@ impl CommandRouter {
                 .runtime_state
                 .reach_for_id(&command.caller.caller_id)
                 .is_some_and(|reach| {
-                    command.provider_run_id.as_deref() == Some(reach.run_id.as_str())
+                    reach.guest.is_none()
+                        && command.provider_run_id.as_deref() == Some(reach.run_id.as_str())
                 })
     }
 

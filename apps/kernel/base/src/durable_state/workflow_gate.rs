@@ -110,6 +110,9 @@ pub struct Admission {
     pub template: WorkflowQueuedPrompt,
     pub source_receipt: Option<String>,
     pub notification: Option<crate::local::WorkflowNotificationSubscription>,
+    /// The guest who asked for this entry, or whose schedule did (row 3317): the run is then theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<crate::session::TurnGuest>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stored {

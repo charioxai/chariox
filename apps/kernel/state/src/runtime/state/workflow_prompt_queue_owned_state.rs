@@ -772,6 +772,7 @@ impl KernelRuntimeOwnedState {
                             None,
                         )?;
                     admission.trigger.occurred_at_ms = Some(plan.scheduled_for_ms);
+                    admission.guest = schedule.guest().cloned();
                     let _guard = self.begin_managed_activity_admission()?;
                     let crate::durable_state::workflow_gate::Outcome::Scheduled(after) =
                         self.durable_state_store.gate(
@@ -809,6 +810,16 @@ impl KernelRuntimeOwnedState {
                     let owner = sessions.resolve_workflow_endpoint_ref(
                         &plan.session_id, &plan.workflow_id, &plan.endpoint_id,
                     )?.owner_user_id().to_string();
+                    // Row 3317: a guest's schedule starts their runs, also on the owner's workflow.
+                    let owner = sessions
+                        .get_session(&plan.session_id)?
+                        .workflow_watchdogs()
+                        .iter()
+                        .find(|schedule| schedule.id() == plan.watchdog_id)
+                        .and_then(|schedule| {
+                            Some(schedule.guest()?.user_id().unwrap_or_default().to_owned())
+                        })
+                        .unwrap_or(owner);
                     let queued = sessions.enqueue_workflow_prompt(
                         &plan.session_id,
                         &plan.workflow_id,
@@ -1170,6 +1181,7 @@ impl KernelRuntimeOwnedState {
                             invoking_user.unwrap_or(endpoint.owner_user_id()),
                             creator,
                         )?;
+                    admission.guest = invoking_user.and_then(|user| self.guest_named(user));
                     self.accept_gate_prompt(admission)
                 })
                 .map_err(rollback_before_admission)?;

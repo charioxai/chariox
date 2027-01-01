@@ -90,6 +90,11 @@ impl CallTexts {
 }
 
 pub use chariox_kernel_base::boundary_helpers::{a_guest_wrote, is_started_for_a_guest};
+use chariox_kernel_base::boundary_helpers::{
+    guest_behind_agent, guest_behind_agent_in, guest_in_turn,
+};
+
+use crate::session::{TurnGuest, TurnWriter};
 
 impl KernelRuntimeOwnedState {
     /// The work of a turn that a guest wrote in stays the guest's when it goes on later.
@@ -98,15 +103,112 @@ impl KernelRuntimeOwnedState {
         task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
         turn: &crate::session::PromptQueueItem,
     ) -> Result<(), DaemonError> {
-        if !task.for_a_guest && a_guest_wrote(turn, &self.attachment_store, &self.config_projection)
+        use crate::durable_state::agent_lifecycle::Operation;
+        let guest = guest_in_turn(turn, &self.attachment_store, &self.config_projection);
+        let known = TurnGuest::joined(task.guest.clone(), guest.clone()) == task.guest;
+        let task_id = task.task_id.clone();
+        if let Some(guest) = guest.filter(|_| !known) {
+            self.durable_state_store
+                .agent_lifecycle(Operation::MarkForThisGuest {
+                    task: task_id,
+                    guest,
+                })?;
+        } else if !task.for_a_guest
+            && a_guest_wrote(turn, &self.attachment_store, &self.config_projection)
         {
-            self.durable_state_store.agent_lifecycle(
-                crate::durable_state::agent_lifecycle::Operation::MarkForAGuest {
-                    task: task.task_id.clone(),
-                },
-            )?;
+            self.durable_state_store
+                .agent_lifecycle(Operation::MarkForAGuest { task: task_id })?;
         }
         Ok(())
+    }
+
+    /// The guest whose words this agent works on now, or whom it belongs to (row 3317): what it asks of the kernel is
+    /// what that guest may do in this Room.
+    pub fn guest_behind(&self, agent: &crate::agent::AgentInstance) -> Option<TurnGuest> {
+        guest_behind_agent(
+            agent,
+            &self.durable_state_store,
+            &self.session_store,
+            &self.prompt_state_owner,
+            &self.attachment_store,
+            &self.config_projection,
+        )
+    }
+
+    /// [`Self::guest_behind`] for an agent whose own Room the caller has read; safe while the Rooms are locked.
+    pub fn guest_behind_in(
+        &self,
+        room: &crate::session::RuntimeSession,
+        agent: &crate::agent::AgentInstance,
+    ) -> Option<TurnGuest> {
+        if room.id() != agent.session_id() {
+            return self.guest_behind(agent);
+        }
+        guest_behind_agent_in(
+            Some(room),
+            agent,
+            &self.durable_state_store,
+            &self.prompt_state_owner,
+            &self.attachment_store,
+            &self.config_projection,
+        )
+    }
+
+    /// Whether the worker of a leased agent is told that a guest's words are in the turn, or come into it with `message`.
+    pub fn leased_turn_is_for_a_guest(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        message: Option<&crate::session::PromptQueueItem>,
+    ) -> bool {
+        use crate::transport::relay_peer::LEASED_TURN_FOR_A_GUEST_PEER_VERSION as FIRST;
+        let told = agent
+            .remote_execution()
+            .and_then(|remote| remote.relay_peer_protocol_version)
+            .is_some_and(|version| version >= FIRST);
+        let theirs = |message| {
+            guest_in_turn(message, &self.attachment_store, &self.config_projection).is_some()
+        };
+        // Only the turn that runs: what the last one left behind says nothing about the next.
+        let runs = || {
+            let room = self.session_store.get_session(agent.session_id()).ok();
+            let turn = (room.as_ref()).and_then(|room| {
+                (self.prompt_state_owner).active_prompt_for_agent(room, agent.id())
+            });
+            chariox_kernel_base::boundary_helpers::guest_behind_turn(
+                room.as_ref(),
+                agent,
+                turn.as_ref(),
+                &self.durable_state_store,
+                &self.attachment_store,
+                &self.config_projection,
+            )
+        };
+        told && (runs().is_some() || message.is_some_and(theirs))
+    }
+
+    /// `user_id` as the guest it is; `None` for the owner of this kernel.
+    pub fn guest_named(&self, user_id: &str) -> Option<TurnGuest> {
+        (!self.config_projection.is_the_kernel_owners_login(user_id))
+            .then(|| TurnGuest::named(user_id))
+    }
+
+    /// The mark that a prompt going on with this one carries.
+    pub fn guest_mark_of(&self, turn: &crate::session::PromptQueueItem) -> Option<TurnWriter> {
+        guest_in_turn(turn, &self.attachment_store, &self.config_projection)
+            .map(TurnWriter::Guest)
+            .or_else(|| turn.a_guest_wrote().then_some(TurnWriter::AgentElsewhere))
+    }
+
+    pub fn mark_started_for_a_guest(&self, request: &mut crate::agent::CreateAgentRequest) {
+        chariox_kernel_base::boundary_helpers::mark_started_for_a_guest(
+            request,
+            &self.durable_state_store,
+            &self.agent_store,
+            &self.session_store,
+            &self.prompt_state_owner,
+            &self.attachment_store,
+            &self.config_projection,
+        );
     }
 
     pub fn is_started_for_a_guest(&self, request: &crate::agent::CreateAgentRequest) -> bool {
@@ -241,6 +343,79 @@ impl KernelRuntimeState {
             }
     }
 
+    /// The mark that a prompt sent by this command carries when it counts as a guest's (`is_sent_for_a_guest`).
+    pub fn guest_who_sent(&self, command: &KernelCommand) -> Option<TurnWriter> {
+        if !self.is_sent_for_a_guest(command) {
+            return None;
+        }
+        let user = crate::runtime::command::command_caller_user_id(command);
+        let theirs = (!self.acts_for_kernel_owner(&user)).then(|| TurnGuest::named(user));
+        let behind = self
+            .agent_behind(command)
+            .map(|agent| self.guest_behind_agent_id(&agent));
+        Some(
+            match (TurnGuest::joined(theirs, behind.clone().flatten()), behind) {
+                (Some(guest), _) => TurnWriter::Guest(guest),
+                // Elevated rights of an agent that is not known any more.
+                (None, None) if command.is_sudo_command() => {
+                    TurnWriter::Guest(TurnGuest::unnamed())
+                }
+                (None, _) => TurnWriter::AgentElsewhere,
+            },
+        )
+    }
+
+    pub fn guest_behind_agent_id(&self, agent_id: &str) -> Option<TurnGuest> {
+        let agent = self.owned.agent_store.get_agent(agent_id).ok()?;
+        self.owned.guest_behind(&agent)
+    }
+
+    /// Peer 500, on the worker of a leased agent: its home says whether a guest's words are in the turn. Which guest it
+    /// is means nothing here, because the Room is at home. A turn of a guest that still runs keeps its mark.
+    pub async fn note_whose_leased_turn(
+        &self,
+        leased_agent_id: &str,
+        for_a_guest: bool,
+    ) -> Result<(), DaemonError> {
+        let leased_agent_id = leased_agent_id.to_owned();
+        let owned = self.owned.clone();
+        self.with_app_side_effect_blocking(move |app| {
+            let leased = app.leased_agents.get(&leased_agent_id);
+            // An unknown agent is refused where the turn is taken.
+            if let Some(leased) =
+                leased.filter(|leased| for_a_guest || leased.active_home_prompt_id.is_none())
+            {
+                let guest = for_a_guest.then(TurnGuest::unnamed);
+                let mut agents = owned.agent_store.write();
+                agents.set_agent_guest(&leased.backing_agent_id, guest);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// The user whose rights the Room tools of this agent have now: its owner's, or those of the guest it works for. A
+    /// guest without a name is nobody.
+    pub fn acting_user_of(&self, agent: &crate::agent::AgentInstance) -> String {
+        match self.owned.guest_behind(agent) {
+            None => agent.owner_user_id().to_owned(),
+            Some(guest) => guest.user_id().unwrap_or_default().to_owned(),
+        }
+    }
+
+    /// The mark that what this agent sends now carries, when it counts as a guest's (`sends_for_a_guest`).
+    pub fn guest_who_sends(
+        &self,
+        session: &crate::session::RuntimeSession,
+        sender: &crate::agent::AgentInstance,
+    ) -> Option<TurnWriter> {
+        let guest = self.owned.guest_behind(sender).map(TurnWriter::Guest);
+        guest.or_else(|| {
+            self.sends_for_a_guest(session, sender)
+                .then_some(TurnWriter::AgentElsewhere)
+        })
+    }
+
     pub fn agent_sends_for_a_guest(&self, agent_id: &str) -> bool {
         self.owned
             .agent_store
@@ -270,20 +445,27 @@ impl KernelRuntimeState {
         !self.sends_for_a_guest(&session, &agent)
     }
 
-    /// Whether an elevated request of an agent that sends for a guest is carried out now: what it starts is the guest's.
+    /// An elevated request of an agent that sends for a guest is carried out now: what it starts is the guest's.
     /// Such a request names no agent as the parent of the new one, so the usual check does not see it.
-    pub fn is_carried_out_elevated_for_a_guest(&self) -> bool {
+    pub fn mark_carried_out_elevated(&self, request: &mut crate::agent::CreateAgentRequest) {
         let Some(entry) = self
             .external_command_authority
             .as_ref()
             .map(|authority| authority.grant_id.as_str())
             .filter(|entry| entry.starts_with("sudo:"))
         else {
-            return false;
+            return;
         };
         let agent = (self.owned.sudo_turns.lock().ok())
             .and_then(|turns| Some(turns.get(entry)?.agent_id.clone()));
-        agent.is_none_or(|agent| self.agent_sends_for_a_guest(&agent))
+        request.works_for_a_guest |= agent
+            .as_deref()
+            .is_none_or(|agent| self.agent_sends_for_a_guest(agent));
+        let guest = match agent {
+            Some(agent) => self.guest_behind_agent_id(&agent),
+            None => Some(TurnGuest::unnamed()),
+        };
+        request.guest = TurnGuest::joined(request.guest.take(), guest);
     }
 
     /// The agent of this kernel whose turn sent the command, with its usual rights or with elevated ones.
@@ -338,29 +520,72 @@ impl KernelRuntimeState {
         &self,
         session_id: &str,
         agent_id: &str,
-        mut events: impl Iterator<Item = &'a crate::durable_state::agent_lifecycle::InboxEvent>,
+        events: impl Iterator<Item = &'a crate::durable_state::agent_lifecycle::InboxEvent>,
     ) {
-        if events.any(|event| self.is_from_a_guests_agent(event)) {
-            let guest = crate::session::PromptWriter::Guest;
+        if let Some(guest) = self.guest_who_wrote(events) {
             let _ = self.note_someone_writes(session_id, agent_id, Ok((guest, None)));
         }
     }
 
+    /// The mark that a turn gets from these inbox events: a named guest, or an agent on another machine.
+    pub fn guest_who_wrote<'a>(
+        &self,
+        events: impl Iterator<Item = &'a crate::durable_state::agent_lifecycle::InboxEvent>,
+    ) -> Option<TurnWriter> {
+        let mut elsewhere = false;
+        let mut guest = None;
+        for event in events.filter(|event| self.is_from_a_guests_agent(event)) {
+            elsewhere = true;
+            let named = event.payload["guest"].as_str().map(|user| match user {
+                "" => TurnGuest::unnamed(),
+                user => TurnGuest::named(user),
+            });
+            let of_its_sender = || self.guest_behind_sender(event);
+            guest = TurnGuest::joined(guest, named.or_else(of_its_sender));
+        }
+        guest
+            .map(TurnWriter::Guest)
+            .or(elsewhere.then_some(TurnWriter::AgentElsewhere))
+    }
+
+    /// An agent that belongs to a guest wrote it.
+    fn guest_behind_sender(
+        &self,
+        event: &crate::durable_state::agent_lifecycle::InboxEvent,
+    ) -> Option<TurnGuest> {
+        if !event.payload["sender_kernel_id"].is_null() {
+            return None;
+        }
+        let sender = self.owned.agent_store.get_agent(&event.source_id).ok()?;
+        let owner = sender.owner_user_id();
+        (!self.acts_for_kernel_owner(owner)).then(|| TurnGuest::named(owner))
+    }
+
     /// The person or a guest writes into the agent's running turn: `Ok` says who, and names that turn (`None`:
     /// whichever runs), `Err` a waiting message sent into it, which counts for whoever wrote it.
-    pub fn note_someone_writes(
+    pub fn note_someone_writes<W: Into<TurnWriter>>(
         &self,
         session_id: &str,
         agent_id: &str,
-        turn_or_waiting: Result<(crate::session::PromptWriter, Option<&str>), &str>,
+        turn_or_waiting: Result<(W, Option<&str>), &str>,
     ) -> Option<crate::runtime::prompt_state::WroteInTurn> {
         let session = self.owned.session_store.get_session(session_id).ok()?;
         self.owned.prompt_state_owner.mark_turn_written_by(
             &session,
             agent_id,
-            turn_or_waiting,
+            turn_or_waiting.map(|(writer, turn)| (writer.into(), turn)),
             crate::session::unix_epoch_ms(),
         )
+    }
+
+    /// A waiting message is sent into the running turn: it counts for whoever wrote it.
+    pub fn note_waiting_goes_in(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Option<crate::runtime::prompt_state::WroteInTurn> {
+        self.note_someone_writes::<TurnWriter>(session_id, agent_id, Err(prompt_id))
     }
 
     /// How the delivery of their message ended: one that is not in the turn changes nothing there.
@@ -404,12 +629,12 @@ impl KernelRuntimeState {
             })
     }
 
-    /// Whether a guest of a Room, or an agent of theirs, writes through this client.
-    pub fn is_a_guests_client(&self, attachment_id: &str) -> bool {
-        self.owned
-            .attachment_store
-            .get_attachment(attachment_id)
-            .is_ok_and(|client| !self.acts_for_kernel_owner(client.owner_user_id()))
+    /// The guest of a Room who writes through this client, or whose agent does.
+    pub fn guest_of_client(&self, attachment_id: &str) -> Option<TurnGuest> {
+        let client = self.owned.attachment_store.get_attachment(attachment_id);
+        let client = client.ok()?;
+        let user = client.owner_user_id();
+        (!self.acts_for_kernel_owner(user)).then(|| TurnGuest::named(user))
     }
 
     /// Someone other than the person, a guest or an agent (`None`), changes a waiting message: it is no longer the
@@ -419,14 +644,15 @@ impl KernelRuntimeState {
         session_id: &str,
         agent_id: &str,
         prompt_id: &str,
-        writer: Option<crate::session::PromptWriter>,
+        writer: Option<TurnWriter>,
     ) {
-        let guest_at_ms = (writer == Some(crate::session::PromptWriter::Guest))
-            .then(crate::session::unix_epoch_ms);
+        let guest = writer
+            .filter(|writer| *writer != TurnWriter::Person)
+            .map(|guest| (guest, crate::session::unix_epoch_ms()));
         if let Ok(session) = self.owned.session_store.get_session(session_id) {
             self.owned
                 .prompt_state_owner
-                .mark_queued_prompt_edited_by_another(&session, agent_id, prompt_id, guest_at_ms);
+                .mark_queued_prompt_edited_by_another(&session, agent_id, prompt_id, guest);
         }
     }
 
