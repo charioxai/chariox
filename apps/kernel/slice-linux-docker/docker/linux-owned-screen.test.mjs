@@ -265,7 +265,10 @@ test('row 2899: missing DRI3 falls back automatically to Xvfb without user switc
     assert.equal(binding.environment.DISPLAY, ':42');
     assert.ok(logs.includes('CHARIOX-LOG browser_screen software reason=no_dri3'));
     assert.ok(launches.some(l => l.name === 'bwrap' && l.args.includes('1280x800x24')), 'fell back to Xvfb');
-    assert.equal(desktop.compositorRuntime, null, 'cleaned up compositorRuntime on fallback');
+    const phocLaunch = launches.find(l => l.name === 'phoc');
+    assert.ok(phocLaunch?.env?.XDG_RUNTIME_DIR, 'captured allocated compositor runtime path');
+    assert.equal(desktop.compositorRuntime, null, 'cleared compositorRuntime field on fallback');
+    await assert.rejects(stat(phocLaunch.env.XDG_RUNTIME_DIR), { code: 'ENOENT' }, 'removed private compositor directory on fallback');
   } finally {
     closeServers();
     await desktop.stop();
