@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { Mirror2 } from './kernel-browser-mirror2.mjs';
+import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
 
 const pageSize = () => ({ width: 1280, height: 800 });
 
@@ -413,4 +415,124 @@ test('scrolling an incomplete page defers offscreen images only while in-view co
   stream.scrollInputAt = Date.now();
   const ahead = await next(moving.sequence);
   assert.deepEqual(ahead.resources.map(r => r.key), ['r2'], 'near-bottom image r2 must be fetched ahead once in-view continuation finishes, even while still scrolling');
+});
+
+test('scrollTo wakes a genuinely parked offscreen waiter asynchronously with zero synchronous geometry calls and paces fast scroll bursts', async () => {
+  let rectCalls = 0;
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', backgroundImage: 'none', fontFamily: 'sans-serif',
+    overflowX: 'visible', overflowY: 'visible', position: 'static', zIndex: 'auto', content: 'normal',
+    float: 'none', transform: 'none', boxSizing: 'border-box',
+    marginTop: '0px', marginBottom: '0px', marginLeft: '0px', marginRight: '0px',
+    paddingTop: '0px', paddingBottom: '0px', paddingLeft: '0px', paddingRight: '0px',
+    borderTopWidth: '0px', borderBottomWidth: '0px', borderLeftWidth: '0px', borderRightWidth: '0px',
+    flexDirection: 'row', flexWrap: 'nowrap', writingMode: 'horizontal-tb', getPropertyValue: () => '',
+  };
+  function Element() {}
+  function HTMLElement() {}
+  HTMLElement.prototype = Object.create(Element.prototype);
+  function Document() {}
+  const ctx = {
+    innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0, visualViewport: { scale: 1 },
+    scrollTo(x, y) { ctx.scrollX = typeof x === 'object' ? (x.left || 0) : x; ctx.scrollY = typeof x === 'object' ? (x.top || 0) : y; },
+    devicePixelRatio: 1, location: { href: 'https://example.com/' },
+    getComputedStyle: el => el._style || defaultStyle,
+    addEventListener() {}, removeEventListener() {},
+    requestAnimationFrame: cb => setTimeout(() => cb(performance.now()), 16),
+    cancelAnimationFrame: id => clearTimeout(id),
+    setTimeout, clearTimeout, queueMicrotask, performance, URL, AbortController,
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    CSS: { escape: s => String(s) },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 },
+    Element, HTMLElement, Document,
+    HTMLImageElement: function() {}, HTMLVideoElement: function() {}, HTMLCanvasElement: function() {},
+    HTMLIFrameElement: function() {}, HTMLInputElement: function() {}, HTMLTextAreaElement: function() {},
+    HTMLSelectElement: function() {}, HTMLStyleElement: function() {}, HTMLLinkElement: function() {},
+    SVGElement: function() {}, ShadowRoot: function() {},
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+  };
+  ctx.window = ctx; ctx.self = ctx; ctx.globalThis = ctx;
+  const makeEl = (tag, yPos, h = 200) => {
+    const el = Object.create(HTMLElement.prototype);
+    return Object.assign(el, {
+      nodeType: 1, tagName: tag.toUpperCase(), localName: tag.toLowerCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+      attributes: [], childNodes: [], children: [], firstChild: null, lastChild: null, parentNode: null, parentElement: null,
+      isConnected: true, ownerDocument: null, baseURI: 'https://example.com/', scrollLeft: 0, scrollTop: 0,
+      scrollWidth: 1280, scrollHeight: h, clientWidth: 1280, clientHeight: h, offsetWidth: 1280, offsetHeight: h,
+      getAttribute: () => null, hasAttribute: () => false, getRootNode: () => doc,
+      getBoundingClientRect() { rectCalls++; const top = yPos - ctx.scrollY; return { left: 0, top, right: 1280, bottom: top + h, width: 1280, height: h, x: 0, y: top }; },
+      querySelectorAll: () => [], matches: () => false,
+    });
+  };
+  const N = 250;
+  const html = makeEl('html', 0, N * 200), head = makeEl('head', 0, 0), body = makeEl('body', 0, N * 200);
+  html.childNodes = [head, body]; html.children = [head, body]; html.firstChild = head; html.lastChild = body;
+  head.parentNode = html; head.parentElement = html; body.parentNode = html; body.parentElement = html;
+  for (let i = 0; i < N; i++) {
+    const sec = makeEl('section', i * 200, 200), p1 = makeEl('p', i * 200, 100), p2 = makeEl('p', i * 200 + 100, 100);
+    const t1 = { nodeType: 3, nodeValue: `A${i}`, data: `A${i}`, parentNode: p1, isConnected: true };
+    const t2 = { nodeType: 3, nodeValue: `B${i}`, data: `B${i}`, parentNode: p2, isConnected: true };
+    p1.childNodes = [t1]; p1.firstChild = t1; p1.lastChild = t1; p1.parentNode = sec; p1.parentElement = sec;
+    p2.childNodes = [t2]; p2.firstChild = t2; p2.lastChild = t2; p2.parentNode = sec; p2.parentElement = sec;
+    sec.childNodes = [p1, p2]; sec.children = [p1, p2]; sec.firstChild = p1; sec.lastChild = p2;
+    sec.parentNode = body; sec.parentElement = body; body.childNodes.push(sec); body.children.push(sec);
+  }
+  body.firstChild = body.childNodes[0]; body.lastChild = body.childNodes.at(-1);
+  const allEls = [html, head, body, ...body.children.flatMap(s => [s, ...s.children])];
+  const doc = Object.assign(Object.create(Document.prototype), {
+    nodeType: 9, documentElement: html, head, body, childNodes: [html], children: [html], firstChild: html, lastChild: html,
+    scrollingElement: html, readyState: 'complete', visibilityState: 'visible', title: 'T', URL: 'https://example.com/',
+    baseURI: 'https://example.com/', location: ctx.location, styleSheets: [],
+    fonts: { ready: Promise.resolve(), forEach() {}, addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function*() {} },
+    addEventListener() {}, removeEventListener() {}, querySelectorAll: () => [],
+    getElementsByTagName: t => (t === '*' ? allEls : []), getElementById: () => null, getSelection: () => null,
+    elementsFromPoint: () => [], createTreeWalker: () => ({ nextNode: () => null }), nodeName: '#document',
+  });
+  html.parentNode = doc; for (const el of allEls) el.ownerDocument = doc;
+  ctx.document = doc;
+
+  const api = vm.runInNewContext(`${mirror2ObserverExpression()}; globalThis.__charioxMirror2.get('t');`, ctx);
+  try {
+    api.snapshot([], { viewport_first: true });
+    for (let k = 0; k < 20; k++) {
+      const raw = api.drain(false, false);
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (parsed.snapshot_viewport_complete || parsed.snapshot_complete) break;
+    }
+    api.drain('offscreen', false);
+
+    // 1. Genuinely park waitDrain(500, 'offscreen'), then scrollTo into deferred sections.
+    let resolved = false;
+    const wait1 = api.waitDrain(500, 'offscreen').then(raw => { resolved = true; return typeof raw === 'string' ? JSON.parse(raw) : raw; });
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(resolved, false, 'waitDrain(500, offscreen) must genuinely park when nothing is in view');
+    rectCalls = 0;
+    const t0 = performance.now();
+    api.scrollTo({ x: 0, y: 20000 });
+    assert.equal(rectCalls, 0, 'scrollTo must not measure deferred sections synchronously');
+    assert.equal(resolved, false, 'scrollTo must not run the parked drain synchronously');
+    const pkt1 = await wait1;
+    const wake1Ms = performance.now() - t0;
+    assert.ok(wake1Ms < 200, `parked waiter should wake promptly after scrollTo, took ${wake1Ms.toFixed(1)} ms`);
+    assert.ok((pkt1.ops?.length ?? 0) > 0, 'woken drain should ship newly in-view deferred sections');
+
+    // 2. Rapid burst immediately after: next scroll wake is paced (>= 40 ms) and trailing scroll still wakes.
+    let resolved2 = false;
+    const wait2 = api.waitDrain(500, 'offscreen').then(raw => { resolved2 = true; return typeof raw === 'string' ? JSON.parse(raw) : raw; });
+    await new Promise(r => setTimeout(r, 5));
+    assert.equal(resolved2, false, 'second waitDrain should park after draining current viewport');
+    rectCalls = 0;
+    const tBurst = performance.now();
+    api.scrollTo({ x: 0, y: 30000 });
+    api.scrollTo({ x: 0, y: 40000 });
+    assert.equal(rectCalls, 0, 'burst scrollTo calls must remain O(1) with zero synchronous geometry reads');
+    const pkt2 = await wait2;
+    const wake2Ms = performance.now() - tBurst;
+    assert.ok(wake2Ms >= 30 && wake2Ms < 250, `paced trailing wake should fire after minGap and before timeout, got ${wake2Ms.toFixed(1)} ms`);
+    assert.ok((pkt2.ops?.length ?? 0) > 0, 'trailing scroll wake should ship deferred sections at final scroll position');
+  } finally {
+    api.dispose();
+  }
 });

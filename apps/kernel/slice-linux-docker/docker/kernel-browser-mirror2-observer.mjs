@@ -680,7 +680,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const urlKeys = new Map(), usedKeys = new Set(), cssKeys = new Set(); let snapshotted = false;
     let selectedDoc = null; // the document whose selection changed last
     const tileDeferredSince = new Map();
-    let tileTimer = 0, focusCheckTimer = 0, clickFocusTimer = 0, scrollCheckTimer = 0, gutterTimer = 0, guttersDue = false, lastFocusedNode = null, lastFocusVisible = false, lastSelection = null, cachedScroll = [scrollX, scrollY];
+    let tileTimer = 0, focusCheckTimer = 0, clickFocusTimer = 0, scrollCheckTimer = 0, scrollWakeTimer = 0, gutterTimer = 0, guttersDue = false, lastFocusedNode = null, lastFocusVisible = false, lastSelection = null, cachedScroll = [scrollX, scrollY];
     let newResources = [], pendingSheets = [], adoptedDirty = false, lastFormCheck = 0, formCursor = 0, lastStateCheck = 0, stateCursor = 0, lastHostCheck = 0, hostIterator = null, lastClosedCheck = 0, observerBornAt = performance.now(), pressedAt = -Infinity, clickedAt = -Infinity, lastInputAt = -Infinity;
     // Decision G (Row 1319): a pointer press holds focus/selection briefly (12 ms) while the button is down,
     // and a completed click holds a focus-only packet for one frame + timer margin (50 ms max) so an overlay
@@ -1150,7 +1150,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
+    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(scrollWakeTimer); scrollWakeTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -2413,6 +2413,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const now = performance.now(), b = bandBounds();
         const view = `${scrollX},${scrollY},${innerWidth},${innerHeight},${visualViewport?.scale ?? 1},${viewportScrollGen},${scrolls},${Math.round(b.above)},${Math.round(b.below)},${flushRequested ? 1 : 0}`;
         if (ranked === view && now - rankedAt < Math.max(100, rankCost * 10)) return;
+        if (rankedAt > 0 && !flushRequested && now - rankedAt < Math.max(50, rankCost * 10)) return;
         for (const entry of later) rankOne(entry);
         later.sort(nearestLast);
         ranked = view; rankedAt = performance.now(); rankCost = rankedAt - now;
@@ -2450,6 +2451,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         hasInStack,
         promoteNode,
         invalidateRank,
+        nextRankAt: () => (rankedAt > 0 ? rankedAt + Math.max(50, rankCost * 10) : 0),
         next(inViewOnly = false) {
           for (;;) {
             if (fresh) { fresh = false; return { value: null, done: false }; }
@@ -3155,7 +3157,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const snapshot = (known = [], options = {}) => {
       retained = new Set(known); viewportFirst = options.viewport_first === true; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
       observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
-      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; cancelFrameWake(); clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
+      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; cancelFrameWake(); clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; clearTimeout(scrollWakeTimer); scrollWakeTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // The producer fences the old epoch before calling snapshot. Reclaim the
@@ -4687,9 +4689,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (node?.nodeType === 9 && node.defaultView) { node.defaultView.scrollTo(at(request.x, request.y)); pos = [node.defaultView.scrollX, node.defaultView.scrollY]; if (node === document) cachedScroll = pos; }
         else { const element = live(request.node_id, request.copy), id = mirrored(element); if (element.nodeType !== 1) throw new Error('mirror2 element required'); element.scrollTo(at(request.x, request.y)); pos = [element.scrollLeft, element.scrollTop]; if (!id || !pos[0] && !pos[1]) scrolledIds.delete(id); else scrolledIds.add(id); }
       }
-      if (continuation && waiters.length) {
+      if (continuation) {
         if (request.node_id) continuation.invalidateRank?.();
-        wake();
+        if (!scrollWakeTimer) {
+          const remaining = (continuation.nextRankAt?.() ?? 0) - performance.now();
+          const delay = remaining > 0 ? Math.ceil(remaining) + 1 : 0;
+          scrollWakeTimer = setTimeout(() => {
+            scrollWakeTimer = 0;
+            if (continuation && waiters.length) wake();
+          }, delay);
+        }
       }
       if (!Array.isArray(request.watch) || !request.watch.length) return clamped ? { pos, clamped } : pos;
       const regions = [];
