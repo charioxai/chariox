@@ -485,6 +485,12 @@ pub struct InboxEvent {
     pub resumed_at_ms: Option<u64>,
 }
 impl InboxEvent {
+    /// A passive notice (like `message_waiting`) stays visible in the inbox and rides along on the
+    /// agent's next real turn, without ever waking an idle agent on its own.
+    pub fn quiet_notice(&self) -> bool {
+        self.kind == super::MESSAGE_WAITING
+    }
+
     /// The transport prompt id of this event's next attempt. The worker fences a rejected leased
     /// prompt id, so each leased attempt after a proven rejection uses a fresh id; transport
     /// retries and receipt reconciliation within one attempt keep the same id.
@@ -1027,6 +1033,15 @@ pub enum Operation {
         reason: String,
         now: u64,
     },
+    /// Tells local senders once when a recipient was stopped, deleted, archived, or its Room was
+    /// deleted before their delayed urgent messages were taken.
+    NotifyUndeliveredMessages {
+        room: String,
+        agent: Option<String>,
+        recipient_name: Option<String>,
+        reason: UndeliveredMessageReason,
+        now: u64,
+    },
     /// The person sends a queued message now: it becomes urgent, so it starts its recipient's
     /// turn or steers the running one.
     ReleaseQueuedMessage {
@@ -1434,6 +1449,7 @@ pub enum Outcome {
     LeasedProcess(Option<super::LeasedProcessReceipt>),
     Task(AgentTaskExecution),
     Event(InboxEvent),
+    Events(Vec<InboxEvent>),
     Attempt(AttemptOutcome),
     /// A failed start settled the lead and any siblings sharing its prompt; `failure` is the
     /// highest-attempt start failure among rows that returned to `pending` (none if every row
@@ -1478,6 +1494,25 @@ pub enum Outcome {
         other_work: Vec<u64>,
     },
     Saved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndeliveredMessageReason {
+    AgentStopped,
+    AgentDeleted,
+    AgentArchived,
+    RoomDeleted,
+}
+
+impl UndeliveredMessageReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AgentStopped => "stopped",
+            Self::AgentDeleted => "deleted",
+            Self::AgentArchived => "archived",
+            Self::RoomDeleted => "room_deleted",
+        }
+    }
 }
 pub const REQUEST_GATE_WAITING: u8 = 0;
 pub const REQUEST_GATE_RUNNING: u8 = 1;

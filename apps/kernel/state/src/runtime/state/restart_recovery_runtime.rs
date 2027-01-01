@@ -684,6 +684,7 @@ impl KernelRuntimeState {
         prompts: impl Iterator<Item = (DurableRestartRecoveryTarget, &'static str)>,
     ) {
         for ((session_id, agent_id, prompt_id), reason) in prompts {
+            self.reconcile_taken_antigravity_steers_for_agent(&session_id, &agent_id);
             let cancelled = async {
                 let session = self.owned.session_store.get_session(&session_id)?;
                 let Some(prompt) = self
@@ -1075,6 +1076,7 @@ impl KernelRuntimeState {
         prompt: crate::session::PromptQueueItem,
     ) -> DurableRestartRecoverySummary {
         let mut summary = DurableRestartRecoverySummary::default();
+        self.reconcile_taken_antigravity_steers_for_agent(session.id(), agent_id);
         let delivery_phase = prompt.durable_delivery_phase();
         let agent = match self.owned.agent_store.get_agent(agent_id) {
             Ok(agent) => agent,

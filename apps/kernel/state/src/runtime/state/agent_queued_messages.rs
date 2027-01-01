@@ -488,18 +488,44 @@ impl KernelRuntimeState {
             Err(_) => return,
         };
         let now = crate::session::unix_epoch_ms();
-        if let Ok(ledger::Outcome::Event(updated)) =
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::NotifyMessageWaiting {
-                    room: room.to_owned(),
-                    agent: agent.to_owned(),
-                    sequence,
-                    reason,
-                    now,
-                })
+        // Passive `message_waiting` row: stands in the sender's inbox and rides along on its next
+        // real turn without waking an idle sender solely to hear "still waiting".
+        let _ = self
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::NotifyMessageWaiting {
+                room: room.to_owned(),
+                agent: agent.to_owned(),
+                sequence,
+                reason,
+                now,
+            });
+    }
+
+    /// Tells local senders once when a recipient was stopped, deleted, archived, or its Room was
+    /// deleted before their delayed urgent messages were taken, and wakes surviving local senders.
+    pub fn notify_undelivered_urgent_messages(
+        &self,
+        room: &str,
+        agent: Option<&str>,
+        reason: ledger::UndeliveredMessageReason,
+    ) {
+        let recipient_name = agent.map(|id| self.agent_notice_name(id));
+        let now = crate::session::unix_epoch_ms();
+        if let Ok(ledger::Outcome::Events(notified)) = self
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::NotifyUndeliveredMessages {
+                room: room.to_owned(),
+                agent: agent.map(str::to_owned),
+                recipient_name,
+                reason,
+                now,
+            })
         {
-            self.wake_delayed_message_senders(room, std::iter::once(&updated));
+            if !notified.is_empty() {
+                self.wake_delayed_message_senders(room, notified.iter());
+            }
         }
     }
 

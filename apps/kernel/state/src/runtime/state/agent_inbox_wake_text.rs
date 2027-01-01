@@ -177,6 +177,7 @@ pub fn kind_label(kind: &str) -> String {
     let label = match kind {
         "message" => "message",
         "message_delivered" => "message delivered",
+        "message_waiting" => "message waiting",
         "source_completed" => "finished",
         "peer_event" => "peer event",
         "source_lost" => "lost",

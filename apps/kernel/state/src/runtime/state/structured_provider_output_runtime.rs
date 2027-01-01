@@ -838,40 +838,11 @@ impl KernelRuntimeState {
         }
         if !poll_result.claimed_steer_prompt_ids.is_empty() {
             if let Some(agent_id) = projected_provider_run.agent_instance_id() {
-                for steer_prompt_id in &poll_result.claimed_steer_prompt_ids {
-                    match owned.durable_state_store.agent_events_for_prompt(
-                        session_id,
-                        agent_id,
-                        steer_prompt_id,
-                    ) {
-                        Ok(events) => {
-                            let sequences: Vec<u64> =
-                                events.into_iter().map(|event| event.sequence).collect();
-                            if !sequences.is_empty() {
-                                if let Err(error) =
-                                    self.mark_prompt_events_shown(session_id, agent_id, &sequences)
-                                {
-                                    tracing::warn!(
-                                        session_id,
-                                        agent_id,
-                                        steer_prompt_id,
-                                        %error,
-                                        "could not mark claimed steer events shown"
-                                    );
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                session_id,
-                                agent_id,
-                                steer_prompt_id,
-                                %error,
-                                "could not look up claimed steer events"
-                            );
-                        }
-                    }
-                }
+                self.mark_claimed_steer_prompt_ids_shown(
+                    session_id,
+                    agent_id,
+                    &poll_result.claimed_steer_prompt_ids,
+                );
             }
         }
         Ok(poll_result)

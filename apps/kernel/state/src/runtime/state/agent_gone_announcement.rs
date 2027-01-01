@@ -31,6 +31,30 @@ impl KernelRuntimeOwnedState {
     /// obligation is cancelled, and only work it had really taken settles as failed.
     pub fn announce_agent_gone(&self, room: &str, agent: &str, gone: AgentGone) {
         let actor = self.agent_store.get_agent(agent).ok();
+        let recipient_name = actor
+            .as_ref()
+            .and_then(|actor| actor.alias())
+            .map(str::to_owned);
+        let undelivered_reason = match gone {
+            AgentGone::Removed => {
+                crate::durable_state::agent_lifecycle::UndeliveredMessageReason::AgentDeleted
+            }
+            AgentGone::RoomEnded => {
+                crate::durable_state::agent_lifecycle::UndeliveredMessageReason::RoomDeleted
+            }
+        };
+        if let Err(error) =
+            self.durable_state_store
+                .agent_lifecycle(Operation::NotifyUndeliveredMessages {
+                    room: room.into(),
+                    agent: Some(agent.into()),
+                    recipient_name,
+                    reason: undelivered_reason,
+                    now: crate::session::unix_epoch_ms(),
+                })
+        {
+            tracing::warn!(%error, %room, %agent, "MP-08: senders of unread urgent messages were not notified");
+        }
         // A delegation bound to one of its tasks follows that task, not the agent.
         let tasks = self
             .durable_state_store

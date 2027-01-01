@@ -5,6 +5,9 @@
 pub const ROOM_ENDED_OR_AGENT_REMOVED_REASON: &str = "Room ended or agent removed";
 /// The inbox kind a sender gets when an urgent message that had to wait finally arrives.
 pub const MESSAGE_DELIVERED: &str = "message_delivered";
+/// The passive inbox kind recording that a delayed urgent message is still waiting.
+/// It never starts a turn on its own and rides along on the sender's next real turn.
+pub const MESSAGE_WAITING: &str = "message_waiting";
 /// Internal payload flag on a delayed urgent message requesting a `MESSAGE_DELIVERED` notice.
 pub const NOTIFY_SENDER_ON_DELIVERY: &str = "notify_sender_on_delivery";
 
@@ -132,7 +135,7 @@ pub use types::{
     unresolved_source_outcome, work_obligation, work_one, work_payload, work_row, work_rows,
     work_state, work_state_wire, AttemptOutcome, CancelInitiator, CutBatch, InboxEvent,
     InboxReader, Operation, Outcome, PublicationDelivery, Registration, ReturnedWorkerTask,
-    UndeliveredDelegateEnd, WakeEnd,
+    UndeliveredDelegateEnd, UndeliveredMessageReason, WakeEnd,
 };
 pub const SWEEP_MS: u64 = 30_000;
 pub const DELIVERY_TIMEOUT_MS: u64 = 120_000;
@@ -1506,6 +1509,36 @@ impl DurableKernelStateStore {
         let db = self.lock_connection("agent.lifecycle.reply_recipients")?;
         // Outside recipients (room '') neither request replies nor take deliveries.
         let mut q = db.prepare("SELECT DISTINCT i.room_id,i.agent_id FROM agent_inbox i WHERE i.room_id>'' AND json_valid(i.payload) AND json_extract(i.payload,'$.reply_requested')=1 AND NOT EXISTS(SELECT 1 FROM agent_source_occurrences o WHERE o.room_id=i.room_id AND o.source_id='agent-event-' || i.agent_id || '-' || i.sequence) ORDER BY i.room_id,i.agent_id").map_err(sql)?;
+        let rows = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(sql)?;
+        rows.collect::<Result<_, _>>().map_err(sql)
+    }
+    /// Recipients with unread local delayed urgent messages that still owe their sender a notice
+    /// if the recipient is stopped, archived, deleted, or its Room is deleted before delivery.
+    pub fn agent_pending_delivery_notice_recipients(
+        &self,
+    ) -> Result<Vec<(String, String)>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.delivery_notice_recipients")?;
+        let mut q = db
+            .prepare(
+                "SELECT DISTINCT i.room_id,i.agent_id FROM agent_inbox i \
+                 WHERE i.room_id>'' AND json_valid(i.payload) \
+                 AND json_extract(i.payload,'$.kind')='message' \
+                 AND COALESCE(json_extract(i.payload,'$.urgent'),0)=1 \
+                 AND COALESCE(json_extract(i.payload,'$.payload.notify_sender_on_delivery'),0)=1 \
+                 AND json_extract(i.payload,'$.payload.sender_kernel_id') IS NULL \
+                 AND (json_extract(i.payload,'$.state') IN ('pending','submitting','uncertain','failed') \
+                      OR (json_extract(i.payload,'$.state')='accepted' \
+                          AND json_extract(i.payload,'$.target_prompt_id') IS NOT NULL \
+                          AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=i.sequence))) \
+                 AND NOT EXISTS(SELECT 1 FROM agent_inbox n \
+                      WHERE n.room_id=COALESCE(json_extract(i.payload,'$.payload.sender_room_id'),i.room_id) \
+                      AND n.agent_id=i.source_id AND n.source_id=i.agent_id \
+                      AND n.occurrence_id IN ('message-delivered-' || i.sequence, 'message-undelivered-' || i.sequence)) \
+                 ORDER BY i.room_id,i.agent_id",
+            )
+            .map_err(sql)?;
         let rows = q
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(sql)?;
@@ -3338,10 +3371,10 @@ fn get_event(
     let (source,id,payload):(String,String,String)=tx.query_row("SELECT source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence=?3",params![room,agent,sql_integer(seq)?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(sql)?;
     decode_inbox(sql_integer(seq)?, room, agent, &source, &id, &payload)
 }
-/// Owner cancellations and ended access are passive. Both wait for the next
+/// Owner cancellations, ended access, and waiting-status notes are passive. They wait for the next
 /// ordinary turn and must never start one or hold up an unrelated wake.
 const WAKE_KIND: &str =
-    "COALESCE(json_extract(payload,'$.kind'),'') NOT IN ('work_cancelled','access_ended')";
+    "COALESCE(json_extract(payload,'$.kind'),'') NOT IN ('work_cancelled','access_ended','message_waiting')";
 
 /// SQL predicate: a message that waits for its recipient's next turn. It never starts a turn
 /// and never stands in front of the wakes behind it.

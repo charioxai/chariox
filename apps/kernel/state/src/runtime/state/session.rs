@@ -538,6 +538,18 @@ impl KernelRuntimeOwnedState {
                 operation: "clean up browser downloads",
                 message,
             })?;
+        // Notify surviving cross-room local senders of unread delayed urgent messages BEFORE
+        // RetireWakes expires the Room's inbox rows.
+        let _ = self.durable_state_store.agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::NotifyUndeliveredMessages {
+                room: session_id.into(),
+                agent: None,
+                recipient_name: None,
+                reason:
+                    crate::durable_state::agent_lifecycle::UndeliveredMessageReason::RoomDeleted,
+                now: crate::session::unix_epoch_ms(),
+            },
+        );
         self.cancel_owned_agent_wakes(session_id, None);
         for agent in self.agent_store.get_session_agents(session_id) {
             self.announce_agent_gone(
@@ -709,15 +721,25 @@ impl KernelRuntimeOwnedState {
     > {
         let session_id = session.id().to_string();
         self.withdraw_agent_interactions(&session_id, None)?;
-        let (ended, terminated_run_ids) =
-            if session.status() == crate::session::SessionStatus::Ended {
-                self.external_provider_sessions.detach_session(&session_id);
-                self.attached_provider_transcript_cursors
-                    .detach_session(&session_id);
-                (session, Vec::new())
-            } else {
-                self.end_session(&session_id)?
-            };
+        let (ended, terminated_run_ids) = if session.status()
+            == crate::session::SessionStatus::Ended
+        {
+            let _ = self.durable_state_store.agent_lifecycle(
+                    crate::durable_state::agent_lifecycle::Operation::NotifyUndeliveredMessages {
+                        room: session_id.clone(),
+                        agent: None,
+                        recipient_name: None,
+                        reason: crate::durable_state::agent_lifecycle::UndeliveredMessageReason::RoomDeleted,
+                        now: crate::session::unix_epoch_ms(),
+                    },
+                );
+            self.external_provider_sessions.detach_session(&session_id);
+            self.attached_provider_transcript_cursors
+                .detach_session(&session_id);
+            (session, Vec::new())
+        } else {
+            self.end_session(&session_id)?
+        };
         self.workflow_cleanup_deleted_session_runtime_artifacts(&ended)?;
         if !self.session_store.has_session(ended.id()) {
             self.session_store.restore_session(ended.clone());

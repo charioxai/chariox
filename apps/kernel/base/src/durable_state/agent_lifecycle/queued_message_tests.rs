@@ -601,18 +601,27 @@ fn notify_message_waiting_is_idempotent_and_preserves_final_delivered_notice() {
         .unwrap()
         .into_iter()
         .filter(|event| {
-            event.kind == MESSAGE_DELIVERED
+            event.kind == MESSAGE_WAITING
                 && event.payload["message_sequence"] == delayed.sequence
                 && event.payload["delivery"] == "waiting"
         })
         .collect();
     assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].quiet_notice());
     assert_eq!(waiting[0].payload["waiting_at"].as_str(), Some("14:40:05Z"));
     assert!(waiting[0].payload["summary"].as_str().is_some_and(|s| s
         .contains("still waiting at 14:40:05Z")
         && s.contains("open since 14:40:00Z")));
+    // Passive waiting notice must NEVER wake an idle sender on its own.
+    assert!(
+        f.store
+            .agent_work_delivery_front(ROOM, "parent", None)
+            .unwrap()
+            .is_none(),
+        "passive message_waiting row must not become a waking delivery front"
+    );
 
-    // Later delivery still sends the final read/delivered notice with its UTC timestamp.
+    // Later delivery expires the pending waiting notice and sends the final read/delivered notice.
     f.apply(Operation::Attempt {
         room: ROOM.into(),
         agent: AGENT.into(),
@@ -631,10 +640,14 @@ fn notify_message_waiting_is_idempotent_and_preserves_final_delivered_notice() {
         state: "accepted".into(),
         now: 1_798_814_425_000,
     });
-    let delivered: Vec<_> = f
-        .store
-        .agent_inbox(ROOM, "parent", 0)
-        .unwrap()
+    let parent_inbox = f.store.agent_inbox(ROOM, "parent", 0).unwrap();
+    assert!(
+        parent_inbox
+            .iter()
+            .all(|event| event.kind != MESSAGE_WAITING || event.state == "expired"),
+        "delivery must expire the pending message_waiting notice: {parent_inbox:?}"
+    );
+    let delivered: Vec<_> = parent_inbox
         .into_iter()
         .filter(|event| {
             event.kind == MESSAGE_DELIVERED
@@ -647,4 +660,134 @@ fn notify_message_waiting_is_idempotent_and_preserves_final_delivered_notice() {
         delivered[0].payload["delivered_at"].as_str(),
         Some("14:40:25Z")
     );
+}
+
+#[test]
+fn notify_undelivered_messages_reports_once_for_stopped_deleted_archived_and_room_deleted() {
+    let f = Fixture::new();
+    for (idx, (reason, expected_code, expected_word)) in [
+        (UndeliveredMessageReason::AgentStopped, "stopped", "stopped"),
+        (UndeliveredMessageReason::AgentDeleted, "deleted", "deleted"),
+        (
+            UndeliveredMessageReason::AgentArchived,
+            "archived",
+            "archived",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let agent = format!("agent-end-{idx}");
+        let mut msg = occurrence(
+            ROOM,
+            &agent,
+            "parent",
+            &format!("end-msg-{idx}"),
+            "message",
+            serde_json::json!({"message": "please act", "sender_agent_id": "parent", "sender_room_id": ROOM}),
+        );
+        msg.urgent = true;
+        let Outcome::Event(delayed) = f.apply(Operation::Occur(msg)) else {
+            unreachable!()
+        };
+        f.apply(Operation::MarkDeliveryNotice {
+            room: ROOM.into(),
+            agent: agent.clone(),
+            sequence: delayed.sequence,
+        });
+        f.apply(Operation::NotifyMessageWaiting {
+            room: ROOM.into(),
+            agent: agent.clone(),
+            sequence: delayed.sequence,
+            reason: "busy".into(),
+            now: 1_798_814_405_000,
+        });
+        let Outcome::Events(notified) = f.apply(Operation::NotifyUndeliveredMessages {
+            room: ROOM.into(),
+            agent: Some(agent.clone()),
+            recipient_name: Some(format!("worker-{idx}")),
+            reason,
+            now: 1_798_814_410_000,
+        }) else {
+            unreachable!()
+        };
+        assert_eq!(notified.len(), 1);
+        // Repeat call is idempotent: sender hears once.
+        let Outcome::Events(repeat) = f.apply(Operation::NotifyUndeliveredMessages {
+            room: ROOM.into(),
+            agent: Some(agent.clone()),
+            recipient_name: Some(format!("worker-{idx}")),
+            reason,
+            now: 1_798_814_415_000,
+        }) else {
+            unreachable!()
+        };
+        assert!(repeat.is_empty());
+
+        let inbox = f.store.agent_inbox(ROOM, "parent", 0).unwrap();
+        assert!(
+            inbox.iter().all(|e| {
+                !(e.kind == MESSAGE_WAITING && e.payload["message_sequence"] == delayed.sequence)
+                    || e.state == "expired"
+            }),
+            "undelivered notice must expire pending waiting row: {inbox:?}"
+        );
+        let undelivered: Vec<_> = inbox
+            .iter()
+            .filter(|e| {
+                e.kind == MESSAGE_DELIVERED
+                    && e.payload["message_sequence"] == delayed.sequence
+                    && e.payload["delivery"] == "undelivered"
+            })
+            .collect();
+        assert_eq!(undelivered.len(), 1, "{inbox:?}");
+        assert_eq!(
+            undelivered[0].payload["undelivered_reason"].as_str(),
+            Some(expected_code)
+        );
+        assert!(undelivered[0].payload["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains(expected_word) && s.contains(&format!("worker-{idx}"))));
+    }
+
+    // RoomDeleted notifies a cross-room sender once and skips a same-room sender.
+    let mut cross_event = occurrence(
+        "other-room",
+        "target-in-deleted-room",
+        "parent",
+        "cross-room-del",
+        "message",
+        serde_json::json!({"message": "urgent cross-room", "sender_agent_id": "parent", "sender_room_id": ROOM}),
+    );
+    cross_event.urgent = true;
+    let Outcome::Event(cross_room_msg) = f.apply(Operation::Occur(cross_event)) else {
+        unreachable!()
+    };
+    f.apply(Operation::MarkDeliveryNotice {
+        room: "other-room".into(),
+        agent: "target-in-deleted-room".into(),
+        sequence: cross_room_msg.sequence,
+    });
+    let Outcome::Events(notified) = f.apply(Operation::NotifyUndeliveredMessages {
+        room: "other-room".into(),
+        agent: None,
+        recipient_name: None,
+        reason: UndeliveredMessageReason::RoomDeleted,
+        now: 1_798_814_420_000,
+    }) else {
+        unreachable!()
+    };
+    assert_eq!(notified.len(), 1);
+    let cross_notices: Vec<_> = f
+        .store
+        .agent_inbox(ROOM, "parent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.kind == MESSAGE_DELIVERED
+                && e.payload["message_sequence"] == cross_room_msg.sequence
+                && e.payload["undelivered_reason"] == "room_deleted"
+        })
+        .collect();
+    assert_eq!(cross_notices.len(), 1, "{cross_notices:?}");
 }

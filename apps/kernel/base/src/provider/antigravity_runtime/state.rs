@@ -153,6 +153,10 @@ pub struct AntigravityRuntimeState {
     pub stdout_closed: bool,
     pub exit_reported: bool,
     pub steer_channel: Option<AntigravitySteerChannel>,
+    /// Prompt IDs of unclaimed steers forwarded via a `session/prompt` continuation; only flushed
+    /// to `claimed_steer_prompt_ids` once the continuation produces real turn progress or finishes
+    /// cleanly (never merely when written to stdin).
+    pub pending_continuation_steer_prompt_ids: Vec<String>,
     pub native_approval_origin: Option<NativeInteractionOrigin>,
     /// Metadata for tool calls observed during the active turn so `tool_call_update`
     /// keeps each call's name/input and tracks native background/subagent launches.

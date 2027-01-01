@@ -1,7 +1,7 @@
 //! Per-run Antigravity hook directory for mid-turn steering (`PreInvocation`,
 //! `PostInvocation`, and `Stop` hooks loaded via `agy acp --add-dir`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
@@ -20,6 +20,7 @@ pub const ANTIGRAVITY_STEER_HOOK_PREFIX: &str = "chariox-antigravity-steer-";
 const HOOK_SCRIPT_NAME: &str = "chariox-steer-hook.mjs";
 const PENDING_DIR_NAME: &str = "pending";
 const CLAIMED_DIR_NAME: &str = "claimed";
+const TAKEN_DIR_NAME: &str = "taken";
 const STOP_ALLOWED_FILE_NAME: &str = "stop-allowed";
 const CONTINUATION_PAUSED_FILE_NAME: &str = "continuation-paused";
 /// A real final `Stop` delivers the JSON-RPC `session/prompt` response in milliseconds;
@@ -63,7 +64,10 @@ pub struct AntigravitySteerChannel {
     root: PathBuf,
     owned: bool,
     next_sequence: u64,
-    staged_steers: std::sync::Mutex<Vec<(String, String)>>,
+    /// Filenames in `taken/` already drained during this kernel process lifetime.
+    /// `taken/*.json` stays on disk until `clear_pending()` so hot reload or restart
+    /// before `MarkShown` commits still observes every steer the hook already handed over.
+    reported_taken: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl AntigravitySteerChannel {
@@ -79,7 +83,7 @@ impl AntigravitySteerChannel {
             root,
             owned,
             next_sequence: 0,
-            staged_steers: std::sync::Mutex::new(Vec::new()),
+            reported_taken: std::sync::Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -99,7 +103,7 @@ impl AntigravitySteerChannel {
             root,
             owned,
             next_sequence,
-            staged_steers: std::sync::Mutex::new(Vec::new()),
+            reported_taken: std::sync::Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -132,29 +136,27 @@ impl AntigravitySteerChannel {
     pub fn clear_pending(&self) {
         clear_directory_files(&self.pending_dir());
         clear_directory_files(&self.claimed_dir());
-        self.staged_steers
+        clear_directory_files(&self.taken_dir());
+        self.reported_taken
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
 
-    /// Returns prompt IDs of staged steer files that are no longer in `pending/` because
-    /// Antigravity's hook (`PreInvocation`, `PostInvocation`, or `Stop`) claimed them.
+    /// Returns prompt IDs of steers that Antigravity's hook positively recorded in `taken/`
+    /// right before emitting them to `agy acp`. Leaves `taken/` on disk until `clear_pending()`
+    /// so a hot reload or kernel restart before `MarkShown` commits still reconciles them.
     pub fn drain_claimed_steer_prompt_ids(&self) -> Vec<String> {
-        let pending_dir = self.pending_dir();
-        let mut staged = self
-            .staged_steers
+        let mut reported = self
+            .reported_taken
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut claimed = Vec::new();
-        staged.retain(|(file_name, prompt_id)| {
-            if pending_dir.join(file_name).exists() {
-                true
-            } else {
-                claimed.push(prompt_id.clone());
-                false
+        for (name, prompt_id) in scan_taken_steers(&self.root) {
+            if reported.insert(name) {
+                claimed.push(prompt_id);
             }
-        });
+        }
         claimed
     }
 
@@ -172,7 +174,6 @@ impl AntigravitySteerChannel {
 
         let claimed_dir = self.claimed_dir();
         let mut unclaimed = Vec::new();
-        let mut taken_names = Vec::new();
         for name in names {
             let src = pending_dir.join(&name);
             let claimed = claimed_dir.join(format!(
@@ -183,7 +184,6 @@ impl AntigravitySteerChannel {
             if fs::rename(&src, &claimed).is_err() {
                 continue;
             }
-            taken_names.push(name);
             if let Ok(raw) = fs::read(&claimed) {
                 if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) {
                     let user_message = parsed
@@ -211,12 +211,6 @@ impl AntigravitySteerChannel {
                 }
             }
             let _ = fs::remove_file(&claimed);
-        }
-        if !taken_names.is_empty() {
-            self.staged_steers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|(file_name, _)| !taken_names.contains(file_name));
         }
         unclaimed
     }
@@ -301,13 +295,6 @@ impl AntigravitySteerChannel {
             }
         }
 
-        if let Some(prompt_id) = envelope.steer_prompt_id.as_ref() {
-            self.staged_steers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((file_name, prompt_id.clone()));
-        }
-
         Ok(())
     }
 
@@ -319,6 +306,10 @@ impl AntigravitySteerChannel {
         self.root.join(CLAIMED_DIR_NAME)
     }
 
+    fn taken_dir(&self) -> PathBuf {
+        self.root.join(TAKEN_DIR_NAME)
+    }
+
     fn stop_allowed_path(&self) -> PathBuf {
         self.root.join(STOP_ALLOWED_FILE_NAME)
     }
@@ -326,6 +317,46 @@ impl AntigravitySteerChannel {
     fn continuation_paused_path(&self) -> PathBuf {
         self.root.join(CONTINUATION_PAUSED_FILE_NAME)
     }
+}
+
+/// Reads all steer `promptId`s positively recorded in `taken/*.json` by Antigravity's hook.
+/// Used on both hot reload (`adopt`) and cold restart recovery before settling interrupted turns.
+pub fn read_taken_steer_prompt_ids(root: &Path) -> Vec<String> {
+    scan_taken_steers(root)
+        .into_iter()
+        .map(|(_, prompt_id)| prompt_id)
+        .collect()
+}
+
+fn scan_taken_steers(root: &Path) -> Vec<(String, String)> {
+    let taken_dir = root.join(TAKEN_DIR_NAME);
+    let Ok(entries) = fs::read_dir(&taken_dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".json") && !name.starts_with('.'))
+        .collect();
+    names.sort();
+    let mut taken = Vec::new();
+    for name in names {
+        let Ok(raw) = fs::read(taken_dir.join(&name)) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(prompt_id) = parsed
+            .get("promptId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            taken.push((name, prompt_id.to_string()));
+        }
+    }
+    taken
 }
 
 impl Drop for AntigravitySteerChannel {
@@ -368,6 +399,10 @@ pub fn create_antigravity_steer_hook_root() -> Result<AntigravitySteerHookRoot, 
     create_private_dir(
         &root.path().join(CLAIMED_DIR_NAME),
         "prepare antigravity steer claimed dir",
+    )?;
+    create_private_dir(
+        &root.path().join(TAKEN_DIR_NAME),
+        "prepare antigravity steer taken dir",
     )?;
 
     write_private_file(

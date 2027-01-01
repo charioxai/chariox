@@ -150,13 +150,21 @@ fn wake_disposition(
     }
     WakeDisposition::Deliver
 }
-const DEFAULT_YIELD_TURN_SETTLE_GRACE_MS: u64 = 5_000;
+const DEFAULT_YIELD_TURN_SETTLE_GRACE_MS: u64 = 30_000;
+const DEFAULT_YIELD_TURN_SWEEP_GRACE_MS: u64 = 60_000;
 
 pub fn yield_turn_settle_grace_ms() -> u64 {
     std::env::var("CHARIOX_YIELD_SETTLE_GRACE_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_YIELD_TURN_SETTLE_GRACE_MS)
+}
+
+pub fn yield_turn_sweep_grace_ms() -> u64 {
+    std::env::var("CHARIOX_YIELD_SETTLE_GRACE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_YIELD_TURN_SWEEP_GRACE_MS)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +215,17 @@ impl KernelRuntimeState {
         agent: &str,
         now: u64,
     ) -> Result<YieldedTurnSettle, DaemonError> {
+        self.settle_open_yielded_turn_with_grace(room, agent, now, yield_turn_settle_grace_ms())
+            .await
+    }
+
+    pub async fn settle_open_yielded_turn_with_grace(
+        &self,
+        room: &str,
+        agent: &str,
+        now: u64,
+        grace_ms: u64,
+    ) -> Result<YieldedTurnSettle, DaemonError> {
         let target = self.owned.agent_store.get_agent(agent)?;
         if target.archived() || target.remote_execution().is_some() {
             return Ok(YieldedTurnSettle::NotYielded);
@@ -239,19 +258,21 @@ impl KernelRuntimeState {
         let Some(run) = self.owned.provider_store.get_run_for_agent(room, agent) else {
             return Ok(YieldedTurnSettle::NotYielded);
         };
-        let grace_ms = yield_turn_settle_grace_ms();
-        if self
-            .owned
-            .prompt_activity
-            .read()
-            .get(run.id())
-            .is_some_and(|state| !state.active_tools.is_empty())
-        {
+        let has_in_flight_activity = |run_id: &str| {
+            self.owned
+                .prompt_activity
+                .read()
+                .get(run_id)
+                .is_some_and(|state| !state.active_tools.is_empty())
+                || self.owned.runtime_tool_call_activity.active_count(run_id) > 0
+        };
+        if has_in_flight_activity(run.id()) {
             let delay = std::time::Duration::from_millis(grace_ms.max(250));
             self.schedule_yielded_turn_settle_check(room, agent, delay);
             return Ok(YieldedTurnSettle::WaitingForGrace(delay));
         }
-        let last_activity_ms = run.last_output_at_ms().max(wait_started_ms);
+        let initial_last_output_ms = run.last_output_at_ms();
+        let last_activity_ms = initial_last_output_ms.max(wait_started_ms);
         let elapsed_ms = now.saturating_sub(last_activity_ms);
         if elapsed_ms < grace_ms {
             let remaining = std::time::Duration::from_millis(grace_ms - elapsed_ms);
@@ -296,18 +317,43 @@ impl KernelRuntimeState {
         {
             return Ok(YieldedTurnSettle::NotYielded);
         }
-        let still_yielded = self
+        let Some(refreshed_run) = self
+            .owned
+            .provider_store
+            .get_run_for_agent(room, agent)
+            .filter(|current_run| current_run.id() == run.id())
+        else {
+            return Ok(YieldedTurnSettle::NotYielded);
+        };
+        let Some(refreshed_wait_started_ms) = self
             .owned
             .durable_state_store
             .agent_tasks(Some(room), Some(agent))?
             .iter()
-            .any(|task| {
-                task.state == ExecutionState::Working
-                    && task.prompt_id == active.id()
-                    && task.wait.is_some()
-            });
-        if !still_yielded {
+            .find(|task| task.state == ExecutionState::Working && task.prompt_id == active.id())
+            .and_then(|task| task.wait.as_ref().map(|wait| wait.started_at_ms))
+        else {
             return Ok(YieldedTurnSettle::NotYielded);
+        };
+        // Recheck open provider tools, in-flight runtime tool calls (e.g. permitted inbox
+        // read/ack), and fresh output that landed while waiting on the lane or during the drain.
+        if has_in_flight_activity(refreshed_run.id()) {
+            let delay = std::time::Duration::from_millis(grace_ms.max(250));
+            self.schedule_yielded_turn_settle_check(room, agent, delay);
+            return Ok(YieldedTurnSettle::WaitingForGrace(delay));
+        }
+        let refreshed_last_output_ms = refreshed_run.last_output_at_ms();
+        let refreshed_last_activity_ms = refreshed_last_output_ms.max(refreshed_wait_started_ms);
+        let refreshed_now = now.max(crate::session::unix_epoch_ms());
+        let refreshed_elapsed_ms = refreshed_now.saturating_sub(refreshed_last_activity_ms);
+        if refreshed_last_output_ms > initial_last_output_ms || refreshed_elapsed_ms < grace_ms {
+            let remaining = if refreshed_elapsed_ms < grace_ms {
+                std::time::Duration::from_millis(grace_ms - refreshed_elapsed_ms)
+            } else {
+                std::time::Duration::from_millis(grace_ms.max(250))
+            };
+            self.schedule_yielded_turn_settle_check(room, agent, remaining);
+            return Ok(YieldedTurnSettle::WaitingForGrace(remaining));
         }
         crate::logging::warn_with_fields(
             "runtime.agent_inbox",
@@ -315,12 +361,12 @@ impl KernelRuntimeState {
             serde_json::json!({
                 "session_id": room,
                 "agent_id": agent,
-                "provider_run_id": run.id(),
+                "provider_run_id": refreshed_run.id(),
                 "prompt_id": active.id(),
-                "elapsed_ms": elapsed_ms,
+                "elapsed_ms": refreshed_elapsed_ms,
             }),
         );
-        self.settle_owned_provider_prompt_retiring_run(room, run.id())
+        self.settle_owned_provider_prompt_retiring_run(room, refreshed_run.id())
             .await?;
         Ok(YieldedTurnSettle::Settled)
     }
@@ -366,11 +412,110 @@ impl KernelRuntimeState {
                     .map(|(event, _)| event)
             })
             .filter(|event| {
-                event.room_id == room && event.agent_id == agent && event.state == "accepted"
+                event.room_id == room
+                    && event.agent_id == agent
+                    && matches!(
+                        event.state.as_str(),
+                        "accepted" | "acknowledged" | "handled"
+                    )
             })
             .collect();
         self.wake_delayed_message_senders(room, accepted.iter());
         Ok(())
+    }
+
+    /// Marks Antigravity steers that the hook positively claimed (or continuation executed) as
+    /// shown in durable state so they are never reverted/replayed on turn end or restart.
+    pub fn mark_claimed_steer_prompt_ids_shown(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_ids: &[String],
+    ) {
+        for steer_prompt_id in prompt_ids {
+            match self.owned.durable_state_store.agent_events_for_prompt(
+                session_id,
+                agent_id,
+                steer_prompt_id,
+            ) {
+                Ok(events) => {
+                    let sequences: Vec<u64> =
+                        events.into_iter().map(|event| event.sequence).collect();
+                    if !sequences.is_empty() {
+                        if let Err(error) =
+                            self.mark_prompt_events_shown(session_id, agent_id, &sequences)
+                        {
+                            tracing::warn!(
+                                session_id,
+                                agent_id,
+                                steer_prompt_id,
+                                %error,
+                                "could not mark claimed steer events shown"
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        session_id,
+                        agent_id,
+                        steer_prompt_id,
+                        %error,
+                        "could not look up claimed steer events"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Before settling or cancelling an Antigravity turn after a kernel restart, reconcile any
+    /// steer `promptId`s positively written to `taken/` on disk by the hook before the restart.
+    pub fn reconcile_taken_antigravity_steers_for_agent(&self, session_id: &str, agent_id: &str) {
+        let Some(run) = self
+            .owned
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+        else {
+            return;
+        };
+        let Some(dir) = run
+            .process_environment()
+            .get(crate::provider::ANTIGRAVITY_STEER_HOOK_DIR_ENV)
+            .cloned()
+        else {
+            return;
+        };
+        let taken = crate::provider::read_taken_steer_prompt_ids(std::path::Path::new(&dir));
+        if !taken.is_empty() {
+            self.mark_claimed_steer_prompt_ids_shown(session_id, agent_id, &taken);
+        }
+    }
+
+    /// Whether `agent` currently has a pending wake or urgent message waiting to be delivered.
+    pub fn agent_has_deliverable_inbox_work(
+        &self,
+        room: &str,
+        agent: &str,
+        tasks: &[ledger::AgentTaskExecution],
+    ) -> Result<bool, DaemonError> {
+        Ok(self
+            .owned
+            .durable_state_store
+            .agent_urgent_delivery_front(room, agent)?
+            .is_some()
+            || self
+                .owned
+                .durable_state_store
+                .agent_work_delivery_front(room, agent, None)?
+                .is_some_and(|front| {
+                    front.state == "pending"
+                        && ((front.kind == "message" && front.urgent)
+                            || (front.kind != "message"
+                                && matches!(
+                                    wake_disposition(&front, tasks),
+                                    WakeDisposition::Deliver
+                                )))
+                }))
     }
 
     /// A message from the parent to its sub-agent, alone in its wake, as the
@@ -483,40 +628,20 @@ impl KernelRuntimeState {
                         && task.prompt_id == active_prompt.id()
                         && task.wait.is_some()
                 });
-                if active_yielded {
-                    let has_deliverable_work = self
-                        .owned
-                        .durable_state_store
-                        .agent_urgent_delivery_front(room, agent)?
-                        .is_some()
-                        || self
-                            .owned
-                            .durable_state_store
-                            .agent_work_delivery_front(room, agent, None)?
-                            .is_some_and(|front| {
-                                front.state == "pending"
-                                    && ((front.kind == "message" && front.urgent)
-                                        || (front.kind != "message"
-                                            && matches!(
-                                                wake_disposition(&front, &tasks),
-                                                WakeDisposition::Deliver
-                                            )))
-                            });
-                    if has_deliverable_work {
-                        match self
-                            .settle_open_yielded_turn_if_ready(
-                                room,
-                                agent,
-                                crate::session::unix_epoch_ms(),
-                            )
-                            .await?
-                        {
-                            YieldedTurnSettle::Settled => continue,
-                            YieldedTurnSettle::WaitingForGrace(_) => {
-                                return Ok(InboxDeliveryOutcome::HandedOff);
-                            }
-                            YieldedTurnSettle::NotYielded => {}
+                if active_yielded && self.agent_has_deliverable_inbox_work(room, agent, &tasks)? {
+                    match self
+                        .settle_open_yielded_turn_if_ready(
+                            room,
+                            agent,
+                            crate::session::unix_epoch_ms(),
+                        )
+                        .await?
+                    {
+                        YieldedTurnSettle::Settled => continue,
+                        YieldedTurnSettle::WaitingForGrace(_) => {
+                            return Ok(InboxDeliveryOutcome::HandedOff);
                         }
+                        YieldedTurnSettle::NotYielded => {}
                     }
                 }
             }
@@ -978,7 +1103,10 @@ impl KernelRuntimeState {
                 self.owned
                     .provider_store
                     .get_run(&dispatch.provider_run_id)
-                    .is_ok_and(|run| run.provider() == "antigravity")
+                    .is_ok_and(|run| {
+                        crate::provider::canonical_provider_family(run.provider())
+                            == Some("antigravity")
+                    })
             });
             if !defer_shown_until_hook_claim {
                 self.mark_prompt_events_shown(room, agent, &shown)?;
@@ -1795,6 +1923,11 @@ impl KernelRuntimeState {
                 self.agent_notice_name(&event.source_id)
             ),
         );
+        self.notify_undelivered_urgent_messages(
+            room,
+            Some(agent),
+            ledger::UndeliveredMessageReason::AgentStopped,
+        );
         Ok(())
     }
     fn defer_unrelated_sudo_event(
@@ -2539,7 +2672,13 @@ impl KernelRuntimeState {
         prompt: Option<&str>,
     ) -> Result<WakeBatch, DaemonError> {
         let (text, shown) = match self.parent_brief(agent, lead, batch) {
-            Some(brief) => (brief, vec![lead.sequence]),
+            Some(mut brief) => {
+                let mut shown = vec![lead.sequence];
+                if work.is_none() {
+                    self.include_quiet_notices(room, agent, &mut brief, &mut shown)?;
+                }
+                (brief, shown)
+            }
             None => {
                 let after = self
                     .owned

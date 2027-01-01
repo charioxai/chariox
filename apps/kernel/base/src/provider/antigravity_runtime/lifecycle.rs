@@ -204,6 +204,7 @@ fn initialize_antigravity_runtime_inner(
         stdout_closed: false,
         exit_reported: false,
         steer_channel,
+        pending_continuation_steer_prompt_ids: Vec::new(),
         native_approval_origin: None,
         tool_calls: std::collections::BTreeMap::new(),
         last_background_tool_id: None,
@@ -1176,6 +1177,11 @@ fn settle_idle_stopped_antigravity_turn(
         return;
     }
     if state.turn_emitted_assistant_output && unclaimed.is_empty() {
+        if !state.pending_continuation_steer_prompt_ids.is_empty() {
+            batch
+                .claimed_steer_prompt_ids
+                .append(&mut state.pending_continuation_steer_prompt_ids);
+        }
         let message_id = state
             .session_id
             .as_ref()
@@ -1273,6 +1279,7 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.tool_calls.clear();
     state.last_background_tool_id = None;
     state.continuation_paused_tool_id = None;
+    state.pending_continuation_steer_prompt_ids.clear();
 }
 
 fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {
@@ -1423,6 +1430,7 @@ fn restart_antigravity_child(
     state.tool_calls.clear();
     state.last_background_tool_id = None;
     state.continuation_paused_tool_id = None;
+    state.pending_continuation_steer_prompt_ids.clear();
     state.exit_reported = false;
     perform_initialize_handshake(run, state)
 }

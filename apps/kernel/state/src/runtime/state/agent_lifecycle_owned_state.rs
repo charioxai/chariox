@@ -452,6 +452,19 @@ impl KernelRuntimeOwnedState {
         self.kernel_browser_host.revoke_agent(agent.id());
         let session_id = agent.session_id().to_string();
         self.withdraw_removed_agent_cards(&session_id, agent_id)?;
+        // Notify local senders of unread delayed urgent messages BEFORE RetireWakes expires them.
+        if let Err(error) = self.durable_state_store.agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::NotifyUndeliveredMessages {
+                room: session_id.clone(),
+                agent: Some(agent_id.to_owned()),
+                recipient_name: agent.alias().map(str::to_owned),
+                reason:
+                    crate::durable_state::agent_lifecycle::UndeliveredMessageReason::AgentDeleted,
+                now: crate::session::unix_epoch_ms(),
+            },
+        ) {
+            tracing::warn!(%error, room = %session_id, agent = %agent_id, "senders of unread urgent messages were not notified before agent delete");
+        }
         self.cancel_owned_agent_wakes(&session_id, Some(agent_id));
         self.announce_agent_gone(
             &session_id,
