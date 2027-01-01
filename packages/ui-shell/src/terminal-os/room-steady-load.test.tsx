@@ -118,10 +118,10 @@ test("prototypeStyles and paneStripStyles keep .room-agent-secondary height stea
   )
 })
 
-test("unknown folder keeps the grey place without guessing and never shifts Room or Machine when the real project name arrives", async t => {
+test("Room footer keeps Project, Room, Machine order at natural width with no fixed slot clamp, showing grey bar only when unknown", async t => {
   const state = createStore(roomState("user-1", [agent("a1", "coder")]))
   const rooms = createStore<Record<string, { phase: { state: "ready" }; projects: readonly { id: string; name: string }[]; rooms: readonly { id: string; title: string; projectId?: string; workflows: readonly never[] }[] }>>({
-    k1: { phase: { state: "ready" }, projects: [{ id: "p-chariox", name: "chariox" }], rooms: [] },
+    k1: { phase: { state: "ready" }, projects: [{ id: "p-long", name: "chariox-workspace-long" }], rooms: [] },
   })
   const session = {
     kernelId: "k1", roomId: "r-live-unknown", state, stops: createStore({ waits: [], wakes: [], prompts: [] }),
@@ -166,7 +166,7 @@ test("unknown folder keeps the grey place without guessing and never shifts Room
     </CarryProvider>,
   )
 
-  // Unknown folder has creating.project = null: footer keeps Project first, shows the grey placeholder, and holds a fixed width for this opening.
+  // Unknown folder has creating.project = null: footer keeps Project, Room, Machine order, shows grey bar, and applies no fixed 14ch clamp.
   await act(async () => renderTab({
     id: "tab-unknown-1", kind: "room", title: "New Room", kernel: "k1", roomId: "creating-u1",
     creating: { id: "cu1", provider: "codex", model: "gpt-5", effort: "medium", mode: "build", permission: "required", project: null },
@@ -176,65 +176,156 @@ test("unknown folder keeps the grey place without guessing and never shifts Room
   ))
   const projectField = () => host.querySelector<HTMLElement>("[data-room-project]")
   const projectValue = () => host.querySelector<HTMLElement>("[data-room-project] .room-footer-value")
-  assert.deepEqual(fieldOrder(), ["project", "name", "kernel"], "Room footer keeps Project, Room, machine order")
-  assert.equal(projectField()?.dataset.heldSlot, "true", "unknown folder holds the Project slot width from the first picture")
-  assert.equal(projectValue()?.classList.contains("agent-inline-pending"), true, "unknown folder shows the grey place while creating")
+  assert.deepEqual(fieldOrder(), ["project", "name", "kernel"], "Room footer keeps Project, Room, Machine order")
+  assert.equal(projectField()?.hasAttribute("data-held-slot"), false, "Project field must use natural width, never a fixed slot clamp")
+  assert.doesNotMatch(prototypeStyles, /data-held-slot/, "prototypeStyles must not clamp [data-room-project] to a fixed width")
+  assert.equal(projectValue()?.classList.contains("agent-inline-pending"), true, "unknown folder shows grey bar while creating")
   assert.equal(projectValue()?.getAttribute("aria-hidden"), "true")
-  assert.match(prototypeStyles, /\.terminal-os \.room-footer-field\[data-room-project\]\[data-held-slot="true"\]\s*\{\s*flex:\s*0 1 14ch;\s*width:\s*14ch;\s*\}/, "held Project slot reserves a fixed 14ch width so Room and Machine never shift when a shorter or longer project name arrives")
 
-  // Once the kernel answers via list_rooms, the real project name fills the same held slot without shifting neighbours.
+  // Once the kernel answers via list_rooms, the real project name renders in full at natural width.
   await act(async () => renderTab({ id: "tab-unknown-1", kind: "room", title: "user-1", kernel: "k1", roomId: "r-live-unknown" }))
-  assert.equal(projectValue()?.classList.contains("agent-inline-pending"), true, "still grey place until list_rooms carries the kernel project")
-  assert.equal(projectField()?.dataset.heldSlot, "true")
+  assert.equal(projectValue()?.classList.contains("agent-inline-pending"), true, "still grey bar until list_rooms carries the kernel project")
   await act(async () => rooms.update(current => ({
     ...current,
-    k1: { ...current.k1!, rooms: [{ id: "r-live-unknown", title: "user-1", projectId: "p-chariox", workflows: [] }] },
+    k1: { ...current.k1!, rooms: [{ id: "r-live-unknown", title: "user-1", projectId: "p-long", workflows: [] }] },
   })))
   assert.deepEqual(fieldOrder(), ["project", "name", "kernel"])
-  assert.equal(projectValue()?.textContent, "chariox")
+  assert.equal(projectValue()?.textContent, "chariox-workspace-long")
   assert.equal(projectValue()?.classList.contains("agent-inline-pending"), false)
-  assert.equal(projectField()?.dataset.heldSlot, "true", "held slot stays fixed for this opening until the next opening")
-
-  // A new opening whose project is already in list_rooms shows the name at once without holding the fixed placeholder slot.
-  await act(async () => renderTab({ id: "tab-known-next", kind: "room", title: "user-1", kernel: "k1", roomId: "r-live-unknown" }))
-  assert.equal(projectValue()?.textContent, "chariox")
-  assert.equal(projectField()?.dataset.heldSlot, undefined, "already-known project uses natural width on the next opening")
+  assert.equal(projectField()?.hasAttribute("data-held-slot"), false)
 })
 
-test("creatingProjectName returns only already-known projects and never guesses a folder basename", () => {
+test("creatingProjectName matches kernel ensure_default_project rule (workspace_label, else last part of workspace_id) and returns null for unknown folders or collisions", () => {
   type Known = { name: string; kind?: string | null; workspace_id?: string | null; workspace_ids?: readonly string[] }
+  type Target = { workspace_id?: string | null; workspace_label?: string | null; directory?: string | null }
   const fn = (promptNewRoomActions as {
     creatingProjectName?: (
       projectName: string | null,
       options: { project: { kind: "default" | "new" | "existing" }; workspaceId: string; workspaceDirectory?: string },
       knownProjects: readonly Known[] | null,
+      launchTarget?: Target | null,
     ) => string | null
   }).creatingProjectName
   assert.equal(typeof fn, "function", "prompt-new-room-actions exports creatingProjectName")
 
-  // Unknown folder (empty loaded list, git remote checkout, worktree, etc.) returns null — never guesses a basename.
+  // Kernel rule: workspace_label if non-empty, else last part of workspace_id (canonicalized by kernel).
+  // 1. Plain folder on launch target (no git remote -> workspace_label is null) -> last segment of workspace_id.
   assert.equal(
-    fn!(null, { project: { kind: "default" }, workspaceId: "/home/user/" }, []),
-    null,
-    "unknown folder with empty project list returns null instead of guessing basename",
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/tmp/studio" },
+      [],
+      { workspace_id: "/tmp/studio", workspace_label: null, directory: "/tmp/studio" },
+    ),
+    "studio",
+    "plain folder on launch target uses last path segment matching kernel default_project_name",
   )
   assert.equal(
-    fn!(null, { project: { kind: "default" }, workspaceId: "/root/work/feature-worktree" }, []),
-    null,
-    "unknown git worktree folder returns null so remote repo name never clashes with a basename guess",
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/tmp/chariox-workspace-long" },
+      [],
+      { workspace_id: "/tmp/chariox-workspace-long", workspace_label: null, directory: "/tmp/chariox-workspace-long" },
+    ),
+    "chariox-workspace-long",
+    "long plain folder on launch target returns full name from first frame",
+  )
+
+  // 2. Git repository with an origin remote -> kernel workspace_label wins over folder basename.
+  assert.equal(
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/work/local-checkout" },
+      [],
+      { workspace_id: "/work/local-checkout", workspace_label: "acme/chariox", directory: "/work/local-checkout" },
+    ),
+    "acme/chariox",
+    "repo with origin remote uses kernel workspace_label instead of local folder basename",
+  )
+
+  // 3. Second checkout / git worktree -> kernel canonicalizes workspace_id to common dir and supplies workspace_label (or null).
+  assert.equal(
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/work/main-repo" },
+      [],
+      { workspace_id: "/work/main-repo", workspace_label: null, directory: "/work/main-repo" },
+    ),
+    "main-repo",
+    "second checkout without origin remote uses canonical common-dir basename from launch target",
   )
   assert.equal(
-    fn!("Release", { project: { kind: "new" }, workspaceId: "/home/user" }, []),
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/work/main-repo" },
+      [],
+      { workspace_id: "/work/main-repo", workspace_label: "acme/chariox", directory: "/work/main-repo" },
+    ),
+    "acme/chariox",
+    "second checkout with origin remote uses kernel workspace_label",
+  )
+
+  // 4. Name collision (exact or case-insensitive) with an active project -> returns null (grey bar, never flashes wrong unsuffixed name).
+  assert.equal(
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/tmp/studio" },
+      [{ name: "studio", kind: "named", workspace_id: "/other/place" }],
+      { workspace_id: "/tmp/studio", workspace_label: null, directory: "/tmp/studio" },
+    ),
+    null,
+    "exact name collision returns null so kernel suffix (2) arrives without flashing wrong name",
+  )
+  assert.equal(
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/tmp/studio" },
+      [{ name: "STUDIO", kind: "default", workspace_id: "/other/studio" }],
+      { workspace_id: "/tmp/studio", workspace_label: null, directory: "/tmp/studio" },
+    ),
+    null,
+    "case-insensitive name collision returns null matching kernel project_name_key",
+  )
+  assert.equal(
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/work/local-checkout" },
+      [{ name: "Acme/Chariox", kind: "default", workspace_id: "/other/clone" }],
+      { workspace_id: "/work/local-checkout", workspace_label: "acme/chariox", directory: "/work/local-checkout" },
+    ),
+    null,
+    "workspace_label collision returns null",
+  )
+
+  // 5. Different folder picked in New Room (workspaceChanged) without an existing default project -> null (grey bar).
+  assert.equal(
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/tmp/studio", workspaceDirectory: "/tmp/other-folder" },
+      [],
+      { workspace_id: "/tmp/studio", workspace_label: null, directory: "/tmp/studio" },
+    ),
+    null,
+    "different folder picked outside launch target returns null instead of guessing",
+  )
+  assert.equal(
+    fn!(null, { project: { kind: "default" }, workspaceId: "/home/user/" }, [], null),
+    null,
+    "absent launch target returns null instead of guessing",
+  )
+
+  // 6. Explicit chosen projectName or existing default project owning the folder returns its real name.
+  assert.equal(
+    fn!("Release", { project: { kind: "new" }, workspaceId: "/home/user" }, [], null),
     "Release",
     "explicit chosen projectName is preserved unchanged",
   )
-
-  // Known default project owning the folder returns its real kernel name (even if renamed).
   assert.equal(
     fn!(
       null,
       { project: { kind: "default" }, workspaceId: "/home/user/" },
       [{ name: "Studio", kind: "default", workspace_id: "/home/user" }],
+      null,
     ),
     "Studio",
     "known default project owning workspace_id returns its known name",
@@ -244,18 +335,57 @@ test("creatingProjectName returns only already-known projects and never guesses 
       null,
       { project: { kind: "default" }, workspaceId: "/home/other", workspaceDirectory: "/work/chariox/" },
       [{ name: "Chariox", kind: "default", workspace_id: "/work/main", workspace_ids: ["/work/chariox"] }],
+      null,
     ),
     "Chariox",
     "known default project owning workspaceDirectory via workspace_ids returns its known name",
   )
 
-  // Non-default project owning the folder, unloaded list, or root paths return null.
+  // 7. Unloaded project list or unusable root paths return null.
   assert.equal(
-    fn!(null, { project: { kind: "default" }, workspaceId: "/work/repo" }, [{ name: "Core", kind: "named", workspace_id: "/work/repo" }]),
+    fn!(null, { project: { kind: "default" }, workspaceId: "/home/user" }, null, { workspace_id: "/home/user", workspace_label: null, directory: "/home/user" }),
     null,
   )
-  assert.equal(fn!(null, { project: { kind: "default" }, workspaceId: "/home/user" }, null), null)
   for (const badPath of ["/", "///", "\\", "", "   "]) {
-    assert.equal(fn!(null, { project: { kind: "default" }, workspaceId: badPath }, []), null)
+    assert.equal(fn!(null, { project: { kind: "default" }, workspaceId: badPath }, [], { workspace_id: badPath, workspace_label: null, directory: badPath }), null)
+  }
+})
+
+test("creatingProjectName matches the kernel default-project naming rule across plain folder, origin repo, and second checkout", () => {
+  type Known = { name: string; kind?: string | null; workspace_id?: string | null; workspace_ids?: readonly string[] }
+  type Target = { workspace_id?: string | null; workspace_label?: string | null; directory?: string | null }
+  const fn = (promptNewRoomActions as {
+    creatingProjectName?: (
+      projectName: string | null,
+      options: { project: { kind: "default" | "new" | "existing" }; workspaceId: string; workspaceDirectory?: string },
+      knownProjects: readonly Known[] | null,
+      launchTarget?: Target | null,
+    ) => string | null
+  }).creatingProjectName
+  assert.equal(typeof fn, "function")
+
+  // Mirrors apps/kernel/base/src/session/service/core.rs (ensure_default_project):
+  // workspace_label if non-empty, else last segment of canonical workspace_id.
+  const kernelRule = (target: { workspace_id: string; workspace_label: string | null }): string => {
+    const label = target.workspace_label?.trim()
+    if (label) return label
+    const last = target.workspace_id.replace(/[\\/]+$/, "").split(/[\\/]+/).filter(Boolean).at(-1)
+    return last || "Project"
+  }
+
+  const cases: readonly { label: string; target: { workspace_id: string; workspace_label: string | null; directory: string } }[] = [
+    { label: "plain folder (short)", target: { workspace_id: "/tmp/studio", workspace_label: null, directory: "/tmp/studio" } },
+    { label: "plain folder (long)", target: { workspace_id: "/tmp/chariox-workspace-long", workspace_label: null, directory: "/tmp/chariox-workspace-long" } },
+    { label: "repo with origin", target: { workspace_id: "/tmp/local-checkout", workspace_label: "example-org/example-repo", directory: "/tmp/local-checkout" } },
+    { label: "second checkout without origin", target: { workspace_id: "/tmp/main-repo", workspace_label: null, directory: "/tmp/main-repo" } },
+    { label: "second checkout with origin", target: { workspace_id: "/tmp/main-repo", workspace_label: "example-org/second-repo", directory: "/tmp/main-repo" } },
+  ]
+  for (const c of cases) {
+    const expectedFromKernel = kernelRule(c.target)
+    const fromPage = fn!(null, { project: { kind: "default" }, workspaceId: c.target.workspace_id }, [], c.target)
+    assert.equal(fromPage, expectedFromKernel, `${c.label}: page name must equal kernel name (${expectedFromKernel})`)
+    // Same workspace when an existing project already holds that name must return null (grey bar), never a wrong unsuffixed name.
+    const colliding = fn!(null, { project: { kind: "default" }, workspaceId: c.target.workspace_id }, [{ name: expectedFromKernel.toUpperCase(), kind: "named", workspace_id: "/elsewhere" }], c.target)
+    assert.equal(colliding, null, `${c.label}: name collision must keep grey bar instead of showing wrong name`)
   }
 })

@@ -229,11 +229,6 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
     : listedRoom
       ? listedRooms.projects.find(project => project.id === listedRoom.projectId)?.name ?? "None"
       : createdProject.current?.project ?? null
-  // When a Room opens with an unknown Project (grey placeholder), hold the Project slot's fixed width for this opening so Room and Machine never shift when the kernel name arrives.
-  const heldProjectSlot = useRef<{ readonly tabId: string; readonly held: boolean }>({ tabId: tab.id, held: false })
-  if (heldProjectSlot.current.tabId !== tab.id) heldProjectSlot.current = { tabId: tab.id, held: false }
-  if (projectName === null) heldProjectSlot.current = { tabId: tab.id, held: true }
-  const holdProjectSlot = heldProjectSlot.current.held
   const listed = useMemo(() => new Map(roomAgentList.map(agent => [agent.id, agent])), [roomAgentList])
   const remoteKernelIds = useMemo(() => {
     const ids: KernelId[] = []
@@ -948,7 +943,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
           <footer className="app-kernel-footer room-window-footer" data-room-footer-view={footerView} data-sub-agents-footer={inSubAgentsView ? "" : undefined} aria-label={footerLabel}>
             {inSubAgentsView ? null : (
               <div className="room-footer-context">
-                <span className="room-footer-field" data-room-project data-held-slot={holdProjectSlot ? "true" : undefined}><Icon name="folder" />{projectName === null ? <span key="pending" className="room-footer-value agent-inline-pending" aria-hidden="true">Project name</span> : <span key="value" className="room-footer-value">{projectName}</span>}</span>
+                <span className="room-footer-field" data-room-project><Icon name="folder" />{projectName === null ? <span key="pending" className="room-footer-value agent-inline-pending" aria-hidden="true">Project name</span> : <span key="value" className="room-footer-value">{projectName}</span>}</span>
                 <span className="room-footer-field" data-room-name><Icon name="room" /><span className="room-footer-value">{state.title}</span></span>
                 <span className="room-footer-field" data-room-kernel={kernelId}>
                   <KernelStatusOf kernels={roomKernelsStore} id={kernelId} name={creating?.machine ? (creating.machine.name || "New machine") : (kernel?.name ?? kernelId)} />

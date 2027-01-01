@@ -71,6 +71,14 @@ export interface KnownCreatingProject {
   readonly workspace_ids?: readonly string[]
 }
 
+export interface KnownCreatingLaunchTarget {
+  readonly workspace_id?: string | null
+  readonly workspace_label?: string | null
+  readonly directory?: string | null
+}
+
+const MAX_PROJECT_NAME_CHARS = 120
+
 const normalizeWorkspacePath = (value: string | null | undefined): string => {
   const trimmed = value?.trim() ?? ""
   if (!trimmed) return ""
@@ -83,17 +91,40 @@ const projectOwnsWorkspace = (project: KnownCreatingProject, workspace: string):
   return (project.workspace_ids ?? []).some(entry => normalizeWorkspacePath(entry) === workspace)
 }
 
+const projectNameKey = (name: string): string => name.trim().toLowerCase()
+
+const truncateProjectName = (name: string): string => Array.from(name.trim()).slice(0, MAX_PROJECT_NAME_CHARS).join("")
+
+const folderLastSegment = (workspace: string): string => {
+  const normalized = normalizeWorkspacePath(workspace)
+  if (!normalized || normalized === "/" || normalized === "\\") return ""
+  const parts = normalized.split(/[\\/]+/).filter(Boolean)
+  return parts.at(-1) ?? ""
+}
+
+// Mirrors kernel ensure_default_project (workspace_label, else last part of workspace_id) when
+// creating in the kernel's launch target and no known project collides with that name.
 export function creatingProjectName(
   projectName: string | null,
   options: Pick<NewRoomOptions, "project" | "workspaceId" | "workspaceDirectory">,
   knownProjects: readonly KnownCreatingProject[] | null,
+  launchTarget: KnownCreatingLaunchTarget | null = null,
 ): string | null {
   if (projectName !== null) return projectName
   if (options.project.kind !== "default" || knownProjects === null) return null
   const workspace = normalizeWorkspacePath(options.workspaceDirectory ?? options.workspaceId)
   if (!workspace || workspace === "/" || workspace === "\\") return null
   const defaultForFolder = knownProjects.find(project => project.kind === "default" && projectOwnsWorkspace(project, workspace))
-  return defaultForFolder?.name ?? null
+  if (defaultForFolder) return defaultForFolder.name
+  if (!launchTarget) return null
+  const targetWorkspace = normalizeWorkspacePath(launchTarget.workspace_id)
+  const targetDirectory = normalizeWorkspacePath(launchTarget.directory ?? launchTarget.workspace_id)
+  if (!targetWorkspace || (workspace !== targetWorkspace && workspace !== targetDirectory)) return null
+  const desired = truncateProjectName(launchTarget.workspace_label?.trim() || folderLastSegment(targetWorkspace))
+  if (!desired) return null
+  const desiredKey = projectNameKey(desired)
+  if (knownProjects.some(project => projectNameKey(project.name) === desiredKey)) return null
+  return desired
 }
 
 export function beginNewRoomCreation(params: {
@@ -150,8 +181,8 @@ export function beginNewRoomCreation(params: {
   const chosen = preparation && scope(preparation.requested) === scope(options)
     ? { ...options, workspaceId: preparation.ready.workspaceId, workspaceDirectory: undefined, worktree: preparation.ready.worktree, slice: preparation.ready.slice }
     : options
-  const knownProjects = launchOf(navigator.launch.get(), kernelId).projects
-  const creating: CreatingRoom = { id: `c${crypto.randomUUID()}`, provider: options.provider, model: options.model, effort: options.effort, mode: options.mode, permission: options.permission, project: creatingProjectName(projectName, chosen, knownProjects) }
+  const launch = launchOf(navigator.launch.get(), kernelId)
+  const creating: CreatingRoom = { id: `c${crypto.randomUUID()}`, provider: options.provider, model: options.model, effort: options.effort, mode: options.mode, permission: options.permission, project: creatingProjectName(projectName, chosen, launch.projects, launch.target) }
   const draftId = JSON.stringify([null, "creatingRoom", creating.id])
   const remembered = rememberCreationDraft(storage, principal, draftId)
   if (!remembered.saved) reportUiError("prompt-bar.draft-index", remembered.reason)
