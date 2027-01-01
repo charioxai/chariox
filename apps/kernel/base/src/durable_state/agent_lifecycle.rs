@@ -84,6 +84,8 @@ mod queued_message_tests;
 pub mod replies;
 #[cfg(test)]
 mod reply_terminal_tests;
+#[cfg(test)]
+mod result_wakes;
 mod settled_waits;
 #[cfg(test)]
 mod steered_turn_tests;
