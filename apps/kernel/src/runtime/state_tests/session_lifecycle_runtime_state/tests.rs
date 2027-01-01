@@ -1395,3 +1395,6 @@ async fn row2190_a_restart_keeps_workspace_links_and_a_detached_folder_stays_det
     let links = runtime.list_workspace_links(room).unwrap();
     assert_eq!(links[0].attachments()[0].repo_root(), "/work/shared");
 }
+
+#[path = "room_writes.rs"]
+mod room_writes;

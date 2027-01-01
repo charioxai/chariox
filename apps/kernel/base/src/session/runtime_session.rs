@@ -51,6 +51,7 @@ use super::workspace_links::WorkspaceLinkDefinition;
 
 mod ended_room;
 mod projection;
+mod room_write;
 mod workflow_visibility;
 mod workflows;
 

@@ -842,6 +842,7 @@ impl SessionService {
         workspace_id: &str,
         alias: &str,
     ) -> Result<(), DaemonError> {
+        self.check_pending_alias(workspace_id, alias)?;
         if let Some(holder) = self.store.visible_non_ended_sessions().find(|session| {
             session.workspace_id() == workspace_id && session.alias() == Some(alias)
         }) {
@@ -899,6 +900,7 @@ impl SessionService {
         session_id: &str,
         alias: &str,
     ) -> Result<(), DaemonError> {
+        self.check_pending_alias(workspace_id, alias)?;
         if let Some(holder) = self.store.visible_non_ended_sessions().find(|session| {
             session.id() != session_id
                 && session.workspace_id() == workspace_id
@@ -975,6 +977,17 @@ impl SessionService {
         session_id: &str,
         operation: &'static str,
     ) -> Result<&mut RuntimeSession, DaemonError> {
+        let session = self.active_session_mut(session_id, operation)?;
+        session.touch();
+        Ok(session)
+    }
+
+    /// Metadata such as stars and assistant names does not count as using the Room.
+    pub fn active_session_mut(
+        &mut self,
+        session_id: &str,
+        operation: &'static str,
+    ) -> Result<&mut RuntimeSession, DaemonError> {
         self.ensure_resident_session(session_id)?;
         let session =
             self.store
@@ -991,7 +1004,6 @@ impl SessionService {
             });
         }
 
-        session.touch();
         Ok(session)
     }
 

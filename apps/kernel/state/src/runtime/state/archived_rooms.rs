@@ -72,24 +72,25 @@ impl KernelRuntimeState {
         session_id: &str,
         source: &'static str,
     ) -> Result<RuntimeSession, DaemonError> {
-        let ended = self.owned.session_store.restore_ended_session(session_id)?;
-        // Archiving drops the live agents; the ended snapshot still holds
-        // them, so the restored Room gets its own agents back, not new ones.
-        let agents = ended.agents().to_vec();
-        for agent in &agents {
-            self.owned.agent_store.restore_agent(agent.clone());
-        }
-        let session = self.owned.session_snapshot(ended.id())?;
-        self.append_session_durable_event("session.updated", &session, source)
-            .await?;
-        for agent in &agents {
-            self.owned.durable_state_store.append_event(
-                "agent.updated",
-                Some(agent.id().to_string()),
-                serde_json::json!({"agent": agent, "source": source}),
-            )?;
-        }
-        Ok(session)
+        self.owned.session_store.write_room(
+            &self.owned.durable_state_store,
+            session_id,
+            crate::session::RoomUpdate::Restore(source, &self.owned.agent_store),
+            |sessions| {
+                let room = sessions.get_session(session_id)?;
+                if room.status() != SessionStatus::Ended {
+                    return Err(DaemonError::SessionOperationNotAllowed {
+                        session_id: session_id.to_owned(),
+                        status: room.status(),
+                        operation: "session.restore",
+                    });
+                }
+                sessions.transition_session(session_id, SessionStatus::Parked)?;
+                Ok(Some(()))
+            },
+            |_| Ok(()),
+        )?;
+        self.owned.session_snapshot(session_id)
     }
 
     fn project_is_archived(&self, project_id: &str) -> bool {

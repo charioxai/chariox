@@ -790,6 +790,28 @@ fn new_address_key() -> String {
 pub struct AgentTriggers(pub Vec<AgentTrigger>);
 
 impl AgentTriggers {
+    pub(super) fn install_update(&mut self, before: &Self, next: Self) {
+        self.0.retain(|live| {
+            !before.0.iter().any(|old| old.id == live.id)
+                || next.0.iter().any(|new| new.id == live.id)
+        });
+        for mut trigger in next.0 {
+            let old = before.0.iter().find(|old| old.id == trigger.id);
+            if old == Some(&trigger) {
+                continue;
+            }
+            if let Some(live) = self.0.iter_mut().find(|live| live.id == trigger.id) {
+                if old.is_some_and(|old| old.dispatch_generation != live.dispatch_generation) {
+                    trigger.dispatch_generation = live.dispatch_generation;
+                    trigger.dispatch_in_flight = live.dispatch_in_flight;
+                }
+                *live = trigger;
+            } else if old.is_none() {
+                self.0.push(trigger);
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

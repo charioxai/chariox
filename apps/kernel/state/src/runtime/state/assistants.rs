@@ -519,20 +519,22 @@ impl KernelRuntimeState {
         change: impl FnOnce(&mut SessionAssistant),
         reason: &'static str,
     ) -> Result<RuntimeSession, DaemonError> {
-        {
-            let mut sessions = self.owned.session_store.write();
-            let mut session = sessions.get_session(session_id)?;
-            let assistant = session
-                .assistant_mut()
-                .ok_or_else(|| refused("that Room hosts no assistant"))?;
-            change(assistant);
-            sessions.restore_session(session);
-        }
+        self.owned.session_store.change_room(
+            &self.owned.durable_state_store,
+            session_id,
+            reason,
+            |sessions| {
+                let session = sessions.active_session_mut(session_id, "update assistant")?;
+                let assistant = session
+                    .assistant_mut()
+                    .ok_or_else(|| refused("that Room hosts no assistant"))?;
+                change(assistant);
+                Ok(())
+            },
+        )?;
         let session = self
             .owned
             .session_snapshot_without_projection_update(session_id)?;
-        self.append_session_durable_event("session.updated", &session, reason)
-            .await?;
         self.owned.runtime_projection_changes.record_change();
         Ok(session)
     }

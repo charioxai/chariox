@@ -56,34 +56,34 @@ impl KernelRuntimeState {
         let port = std::num::NonZeroU16::new(port)
             .ok_or_else(|| http_error("cannot reserve a valid loopback port"))?;
         drop(listener);
-        let trigger = self.owned.session_store.write().create_agent_http_trigger(
+        let (trigger, session) = self.owned.change_trigger(
             &request.session_id,
-            &request.agent_id,
-            caller,
-            port,
-            options,
-            request
-                .busy_policy
-                .unwrap_or(crate::session::AgentTriggerBusyPolicy::Queue),
-            request.prompt,
+            "agent_trigger_created",
+            |sessions| {
+                sessions.create_agent_http_trigger(
+                    &request.session_id,
+                    &request.agent_id,
+                    caller,
+                    port,
+                    options,
+                    request
+                        .busy_policy
+                        .unwrap_or(crate::session::AgentTriggerBusyPolicy::Queue),
+                    request.prompt,
+                )
+            },
         )?;
-        self.owned
-            .persist_agent_trigger_session(&request.session_id, "agent_trigger_created")?;
         if let Err(error) = self
             .start_agent_trigger_gateway(&request.session_id, &trigger)
             .await
         {
-            self.owned
-                .session_store
-                .write()
-                .delete_agent_trigger(&request.session_id, trigger.id())?;
-            self.owned.persist_agent_trigger_session(
+            self.owned.change_trigger(
                 &request.session_id,
                 "agent_trigger_gateway_failed",
+                |sessions| sessions.delete_agent_trigger(&request.session_id, trigger.id()),
             )?;
             return Err(error);
         }
-        let session = self.owned.session_snapshot(&request.session_id)?;
         Ok(LocalDaemonResponse::AgentTriggerCreated { trigger, session })
     }
 
@@ -182,59 +182,67 @@ impl KernelRuntimeState {
             Some(crate::durable_state::trigger_visitors::VisitorSender { visitor, from_page });
         let now = crate::session::unix_epoch_ms();
         let result = self.fire_agent_trigger(&dispatch).await;
-        let invocation = match result {
-            Ok(AgentTriggerFiring::Fired {
-                prompt_id,
-                outcome,
-                steer_refusal,
-            }) => {
-                self.owned.session_store.write().mark_agent_trigger_fired(
-                    &request.session_id,
-                    &request.trigger_id,
-                    now,
-                    outcome,
-                    steer_refusal,
-                )?;
-                AgentTriggerInvocation::Accepted {
-                    prompt_id,
-                    outcome,
-                    visitor: value,
-                }
-            }
-            Ok(AgentTriggerFiring::Settled { prompt_id }) => AgentTriggerInvocation::Accepted {
-                prompt_id,
-                outcome: crate::session::AgentTriggerOutcome::Steered,
-                visitor: value,
-            },
-            Ok(
-                AgentTriggerFiring::Skipped
-                | AgentTriggerFiring::Coalesced
-                | AgentTriggerFiring::Deferred
-                | AgentTriggerFiring::AgentGone,
-            ) => {
-                self.owned.session_store.write().mark_agent_trigger_failed(
-                    &request.session_id,
-                    &request.trigger_id,
-                    now,
-                    "agent offline or trigger changed".into(),
-                )?;
-                AgentTriggerInvocation::Offline
-            }
-            Err(error) => {
-                self.owned.session_store.write().mark_agent_trigger_failed(
-                    &request.session_id,
-                    &request.trigger_id,
-                    now,
-                    error.to_string(),
-                )?;
-                self.owned
-                    .persist_agent_trigger_session(&request.session_id, "agent_trigger_refused")?;
-                return Err(error);
-            }
+        let reason = if result.is_err() {
+            "agent_trigger_refused"
+        } else {
+            "agent_trigger_invoked"
         };
-        self.owned
-            .persist_agent_trigger_session(&request.session_id, "agent_trigger_invoked")?;
-        Ok(response(invocation))
+        let (invocation, _) =
+            self.owned
+                .change_trigger(&request.session_id, reason, |sessions| {
+                    let invocation = match result {
+                        Ok(AgentTriggerFiring::Fired {
+                            prompt_id,
+                            outcome,
+                            steer_refusal,
+                        }) => {
+                            sessions.mark_agent_trigger_fired(
+                                &request.session_id,
+                                &request.trigger_id,
+                                now,
+                                outcome,
+                                steer_refusal,
+                            )?;
+                            Ok(AgentTriggerInvocation::Accepted {
+                                prompt_id,
+                                outcome,
+                                visitor: value,
+                            })
+                        }
+                        Ok(AgentTriggerFiring::Settled { prompt_id }) => {
+                            Ok(AgentTriggerInvocation::Accepted {
+                                prompt_id,
+                                outcome: crate::session::AgentTriggerOutcome::Steered,
+                                visitor: value,
+                            })
+                        }
+                        Ok(
+                            AgentTriggerFiring::Skipped
+                            | AgentTriggerFiring::Coalesced
+                            | AgentTriggerFiring::Deferred
+                            | AgentTriggerFiring::AgentGone,
+                        ) => {
+                            sessions.mark_agent_trigger_failed(
+                                &request.session_id,
+                                &request.trigger_id,
+                                now,
+                                "agent offline or trigger changed".into(),
+                            )?;
+                            Ok(AgentTriggerInvocation::Offline)
+                        }
+                        Err(error) => {
+                            sessions.mark_agent_trigger_failed(
+                                &request.session_id,
+                                &request.trigger_id,
+                                now,
+                                error.to_string(),
+                            )?;
+                            Err(error)
+                        }
+                    };
+                    Ok(invocation)
+                })?;
+        Ok(response(invocation?))
     }
 }
 

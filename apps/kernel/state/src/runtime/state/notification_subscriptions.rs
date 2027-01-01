@@ -430,15 +430,19 @@ impl KernelRuntimeState {
                     "Only an agent's subscription has a delivery mode. A workflow's runs queue.",
                 )
             })?;
-        self.owned.session_store.write().update_agent_trigger(
+        self.owned.change_trigger(
             &subscription.session_id,
-            trigger_id,
-            Some(mode),
-            None,
-            None,
+            "agent_trigger_updated",
+            |sessions| {
+                sessions.update_agent_trigger(
+                    &subscription.session_id,
+                    trigger_id,
+                    Some(mode),
+                    None,
+                    None,
+                )
+            },
         )?;
-        self.owned
-            .persist_agent_trigger_session(&subscription.session_id, "agent_trigger_updated")?;
         Ok(())
     }
 

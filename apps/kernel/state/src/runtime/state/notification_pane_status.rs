@@ -48,7 +48,9 @@ impl KernelRuntimeState {
 
 impl KernelRuntimeOwnedState {
     fn publish_notification_health(&self, room: &str) -> Result<(), DaemonError> {
-        self.persist_agent_trigger_session(room, "notification_health")?;
+        // Subscription health is projected from the notification store and
+        // is deliberately absent from durable Room snapshots.
+        self.session_snapshot(room)?;
         self.terminal_stream.notify_terminal_projection_change(room);
         Ok(())
     }

@@ -541,48 +541,43 @@ impl KernelRuntimeState {
                 agent_id: agent_id.to_string(),
             });
         }
-        let (session, changed) = {
-            // Read, mutate, and replace while holding one write guard. The previous
-            // clone -> durable append -> restore sequence could overwrite a provider
-            // or workflow transition that landed while the large session snapshot
-            // was being serialized.
-            let mut sessions = self.owned.session_store.write();
-            let mut session = sessions.get_session(session_id)?;
-            let member_user_id = self
-                .owned
-                .room_member_user_id_in(session.owner_user_id(), caller_user_id);
-            if !self.owned.can_view_agent_trace_owned_by(
-                &session,
-                caller_user_id,
-                agent.owner_user_id(),
-            ) {
-                return Err(DaemonError::OwnershipAccessDenied {
-                    user_id: caller_user_id.to_string(),
-                    owner_user_id: agent.owner_user_id().to_string(),
-                    resource: agent_id.to_string(),
-                    operation: "acknowledge agent output",
-                });
-            }
-            let changed = session.acknowledge_agent_output_seen(&member_user_id, agent_id);
-            if changed {
-                session.touch();
-                sessions.restore_session(session.clone());
-            }
-            (session, changed)
+        let changed = self
+            .owned
+            .session_store
+            .write_room(
+                &self.owned.durable_state_store,
+                session_id,
+                crate::session::RoomUpdate::Change("agent_output_seen_acknowledged"),
+                |sessions| {
+                    let session = sessions
+                        .get_session_mut_for_operation(session_id, "acknowledge agent output")?;
+                    let member_user_id = self
+                        .owned
+                        .room_member_user_id_in(session.owner_user_id(), caller_user_id);
+                    if !self.owned.can_view_agent_trace_owned_by(
+                        session,
+                        caller_user_id,
+                        agent.owner_user_id(),
+                    ) {
+                        return Err(DaemonError::OwnershipAccessDenied {
+                            user_id: caller_user_id.to_string(),
+                            owner_user_id: agent.owner_user_id().to_string(),
+                            resource: agent_id.to_string(),
+                            operation: "acknowledge agent output",
+                        });
+                    }
+                    let changed = session.acknowledge_agent_output_seen(&member_user_id, agent_id);
+                    Ok(changed.then_some(()))
+                },
+                |_| Ok(()),
+            )?
+            .is_some();
+        let session = if changed {
+            self.owned.session_snapshot(session_id)?
+        } else {
+            self.owned.session_store.get_session(session_id)?
         };
-        if !changed {
-            return Ok(AgentOutputSeenAck { session, changed });
-        }
-        self.append_session_durable_event(
-            "session.updated",
-            &session,
-            "agent_output_seen_acknowledged",
-        )
-        .await?;
-        Ok(AgentOutputSeenAck {
-            session: self.owned.session_snapshot(session_id)?,
-            changed,
-        })
+        Ok(AgentOutputSeenAck { session, changed })
     }
 
     pub async fn cycle_agent_focus(

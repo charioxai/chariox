@@ -66,27 +66,20 @@ impl KernelRuntimeState {
             .durable_state_store
             .with_workflow_runtime_transition_lock(|| {
                 self.authorize_current_external_command()?;
-                let mut sessions = self.owned.session_store.write();
-                let before = sessions.get_session(session_id)?;
-                let result = (|| {
-                    let Some(result) = mutate(&mut sessions)? else {
-                        return Ok(None);
-                    };
-                    let mut session = sessions.get_session(session_id)?;
-                    session.set_agents(self.owned.agent_store.get_session_agents(session_id));
-                    self.owned.project_session_runtime_view(&mut session);
-                    self.owned.durable_state_store.append_event(
-                        "session.updated",
-                        Some(session_id.to_string()),
-                        serde_json::json!({"session": &session, "reason": reason, "prompt_private_states": session.durable_prompt_private_states()}),
-                    )?;
-                    Ok(Some((result, session)))
-                })();
-                if result.is_err() {
-                    // Restore under the same write guard, before unrelated writers can intervene.
-                    sessions.restore_session(before);
-                }
-                result
+                let mut committed = None;
+                let result = self.owned.session_store.write_room(
+                    &self.owned.durable_state_store,
+                    session_id,
+                    crate::session::RoomUpdate::Task(reason),
+                    mutate,
+                    |session| {
+                        session.set_agents(self.owned.agent_store.get_session_agents(session_id));
+                        self.owned.project_session_runtime_view(session);
+                        committed = Some(session.clone());
+                        Ok(())
+                    },
+                )?;
+                Ok(result.zip(committed))
             })?;
         let Some((result, committed)) = committed else {
             return Ok(None);
@@ -112,24 +105,27 @@ impl KernelRuntimeState {
         )
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn persist_metaagent_task_session_update_with_activity_mutation(
         &self,
         session_id: &str,
         reason: &str,
         activity_mutation: ManagedActivityMutation<'_>,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        self.owned.session_store.write_room(
+            &self.owned.durable_state_store,
+            session_id,
+            crate::session::RoomUpdate::Task(reason),
+            |_| Ok(Some(())),
+            |session| {
+                session.set_agents(self.owned.agent_store.get_session_agents(session_id));
+                self.owned.project_session_runtime_view(session);
+                Ok(())
+            },
+        )?;
         let session = self
             .owned
             .session_snapshot_without_projection_update(session_id)?;
-        self.owned.durable_state_store.append_event(
-            "session.updated",
-            Some(session_id.to_string()),
-            serde_json::json!({
-                "session": &session,
-                "reason": reason,
-                "prompt_private_states": session.durable_prompt_private_states(),
-            }),
-        )?;
         activity_mutation.record();
         Ok(self.owned.publish_session_after_durable_mutation(session))
     }
@@ -247,59 +243,37 @@ impl KernelRuntimeState {
         }
         let _admission = self.owned.begin_managed_activity_admission()?;
         let activity_mutation = self.owned.begin_managed_activity_mutation();
-        let session_result = {
-            let mut sessions = self.owned.session_store.write();
-            sessions.start_or_update_metaagent_task(session_id, agent_id, task_prompt)
-        };
-        let session = match session_result {
-            Ok(session) => session,
-            Err(error) => {
-                drop(activity_mutation);
-                drop(_admission);
-                let rollback = self.with_external_command_authority(None);
-                let _ = rollback
-                    .sync_remote_leased_agent_meta_mode(session_id, agent_id, false)
-                    .await;
-                let _ = self.owned.agent_store.deactivate_agent_meta_mode(agent_id);
-                let _ = rollback
-                    .reload_agent_provider_for_policy(
-                        session_id,
-                        agent_id,
-                        "meta mode activation rollback",
-                    )
-                    .await;
-                return Err(error);
-            }
-        };
-        let task_id = session
-            .metaagent_task(agent_id)
-            .map(|task| task.task_id().to_string());
-        if let Err(error) = self
-            .owned
-            .agent_store
-            .activate_agent_meta_mode(agent_id, task_id)
-        {
+        let saved = self.owned.session_store.write_room(
+            &self.owned.durable_state_store,
+            session_id,
+            crate::session::RoomUpdate::Task("metaagent_task_started"),
+            |sessions| {
+                sessions.start_or_update_metaagent_task(session_id, agent_id, task_prompt)?;
+                Ok(Some(()))
+            },
+            |session| {
+                let task_id = session
+                    .metaagent_task(agent_id)
+                    .map(|task| task.task_id().to_string());
+                self.owned
+                    .agent_store
+                    .activate_agent_meta_mode(agent_id, task_id)?;
+                session.set_agents(self.owned.agent_store.get_session_agents(session_id));
+                self.owned.project_session_runtime_view(session);
+                Ok(())
+            },
+        );
+        if let Err(error) = saved {
             drop(activity_mutation);
             drop(_admission);
-            let rollback = self.with_external_command_authority(None);
-            let _ = rollback
-                .sync_remote_leased_agent_meta_mode(session_id, agent_id, false)
-                .await;
-            let _ = self.owned.agent_store.deactivate_agent_meta_mode(agent_id);
-            let _ = rollback
-                .reload_agent_provider_for_policy(
-                    session_id,
-                    agent_id,
-                    "meta mode activation rollback",
-                )
-                .await;
+            self.rollback_meta_prompt_activation(&agent).await;
             return Err(error);
         }
-        let session = self.persist_metaagent_task_session_update_with_activity_mutation(
-            session_id,
-            "metaagent_task_started",
-            activity_mutation,
-        )?;
+        activity_mutation.record();
+        let session = self
+            .owned
+            .session_snapshot_without_projection_update(session_id)?;
+        let session = self.owned.publish_session_after_durable_mutation(session);
         Ok(self.project_metaagent_task_session(session))
     }
 

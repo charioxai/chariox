@@ -947,33 +947,17 @@ impl KernelRuntimeOwnedState {
         let activity_mutation = self.begin_managed_activity_mutation();
         let durable_state_store = self.durable_state_store.clone();
         let admitted = durable_state_store.with_workflow_runtime_transition_lock(|| {
-            let mut sessions = self.session_store.write();
-            let session_before_admission = sessions.get_session(session_id)?;
-            let task = match sessions.pop_next_queued_metaagent_task(session_id) {
-                Ok(task) => task,
-                Err(error) => {
-                    sessions.restore_session(session_before_admission);
-                    return Err(error);
-                }
-            };
-            let Some(task) = task else {
-                return Ok(None);
-            };
-            let mut durable_session = sessions.get_session(session_id)?;
-            durable_session.set_agents(self.agent_store.get_session_agents(session_id));
-            self.project_session_runtime_view(&mut durable_session);
-            if let Err(error) = durable_state_store.append_event(
-                "session.updated",
-                Some(session_id.to_string()),
-                serde_json::json!({
-                    "session": &durable_session,
-                    "reason": "metaagent_queued_task_promoted",
-                }),
-            ) {
-                sessions.restore_session(session_before_admission);
-                return Err(error);
-            }
-            Ok(Some(task))
+            self.session_store.write_room(
+                &durable_state_store,
+                session_id,
+                crate::session::RoomUpdate::Change("metaagent_queued_task_promoted"),
+                |sessions| sessions.pop_next_queued_metaagent_task(session_id),
+                |session| {
+                    session.set_agents(self.agent_store.get_session_agents(session_id));
+                    self.project_session_runtime_view(session);
+                    Ok(())
+                },
+            )
         })?;
         if admitted.is_some() {
             activity_mutation.record();

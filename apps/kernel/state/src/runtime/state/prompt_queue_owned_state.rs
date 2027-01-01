@@ -1656,34 +1656,30 @@ impl KernelRuntimeOwnedState {
         prompt_id: &str,
         unconfirmed: Option<crate::session::TriggerDelivery>,
     ) -> Result<(), DaemonError> {
-        let mut sessions = self.session_store.write();
-        let before = sessions.get_session(session_id)?;
-        let settled = (|| {
-            let already_settled = self
-                .durable_state_store
-                .trigger_firing_settled(session_id, prompt_id)?
-                || before
-                    .trigger_deliveries()
-                    .iter()
-                    .any(|delivery| delivery.prompt_id() == prompt_id);
-            sessions.settle_steered_firing(
-                session_id,
-                if already_settled { None } else { trigger_id },
-                crate::session::unix_epoch_ms(),
-                unconfirmed,
-            )?;
-            let session = sessions.get_session(session_id)?.durable_runtime_snapshot();
-            self.durable_state_store.append_event(
-                "session.updated",
-                Some(session_id.to_string()),
-                serde_json::json!({"session": session, "reason": "agent_trigger_fired", "settled_trigger_prompt_id": prompt_id}),
-            )?;
-            Ok(())
-        })();
-        if settled.is_err() {
-            sessions.restore_session(before);
-        }
-        settled
+        self.session_store.write_room(
+            &self.durable_state_store,
+            session_id,
+            crate::session::RoomUpdate::SettledFiring(prompt_id),
+            |sessions| {
+                let before = sessions.get_session(session_id)?;
+                let already_settled = self
+                    .durable_state_store
+                    .trigger_firing_settled(session_id, prompt_id)?
+                    || before
+                        .trigger_deliveries()
+                        .iter()
+                        .any(|delivery| delivery.prompt_id() == prompt_id);
+                sessions.settle_steered_firing(
+                    session_id,
+                    if already_settled { None } else { trigger_id },
+                    crate::session::unix_epoch_ms(),
+                    unconfirmed,
+                )?;
+                Ok(Some(()))
+            },
+            |_| Ok(()),
+        )?;
+        Ok(())
     }
 
     /// Once its transient operation ends, a submitted steer may already sit
