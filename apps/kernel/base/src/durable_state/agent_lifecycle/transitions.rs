@@ -1140,6 +1140,8 @@ pub enum EndHeardBy {
     /// The agent that created the peer on another kernel: it hears the end as a parent hears its
     /// child's, with the peer's answer.
     Creator,
+    /// An independent follow also asks for results of turns the creator did not assign.
+    CreatorAndFollower,
 }
 
 /// The event that tells `task` its source ended. A peer is followed, not waited on: its event
@@ -1156,14 +1158,12 @@ pub fn source_end(
     if heard_by != EndHeardBy::Waiter {
         let mut payload = serde_json::json!({"task_id":task.task_id,"source_id":source,"occurrence_id":occurrence_id,"success":success,"event":peer_event_name(occurrence_id, success)});
         if let Some(notice) = notice {
-            super::peer_notice::attach(
-                notice,
-                heard_by == EndHeardBy::Creator,
-                &task.agent_id,
-                &mut payload,
-            );
+            super::peer_notice::attach(notice, heard_by, &task.agent_id, &mut payload);
         }
-        let answer = if heard_by == EndHeardBy::Creator {
+        let answer = if matches!(
+            heard_by,
+            EndHeardBy::Creator | EndHeardBy::CreatorAndFollower
+        ) {
             public_answer.clone()
         } else {
             public_answer
@@ -1353,18 +1353,11 @@ fn heard_by(
     if !registration.peer || registration.obligation_id.is_some() {
         return Ok(EndHeardBy::Waiter);
     }
-    Ok(
-        if super::created_peers::is_creator_follow(tx, &task.agent_id, registration)?
-            || super::created_peers::hears_as_creator(
-                tx,
-                &task.room_id,
-                &task.agent_id,
-                &registration.source_id,
-            )?
-        {
-            EndHeardBy::Creator
-        } else {
-            EndHeardBy::Follower
-        },
+    super::created_peers::hearing(
+        tx,
+        &task.room_id,
+        &task.agent_id,
+        &registration.source_id,
+        Some(registration),
     )
 }

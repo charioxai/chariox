@@ -86,17 +86,22 @@ pub(super) fn facts(
 
 pub(super) fn attach(
     notice: &PeerNotice,
-    creator: bool,
+    heard_by: super::transitions::EndHeardBy,
     agent: &str,
     payload: &mut serde_json::Value,
 ) {
+    use super::transitions::EndHeardBy;
+    let creator = matches!(
+        heard_by,
+        EndHeardBy::Creator | EndHeardBy::CreatorAndFollower
+    );
     let assigned =
         notice.requester.as_deref() == Some(agent) || (creator && notice.started_by_creator);
     if assigned {
         if let Some(mode) = notice.notify {
             payload["notify"] = serde_json::json!(mode);
         }
-    } else if creator {
+    } else if heard_by == EndHeardBy::Creator {
         payload["unrelated_turn"] = true.into();
     }
     if notice.replaced {

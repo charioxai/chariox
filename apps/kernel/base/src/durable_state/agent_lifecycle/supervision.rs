@@ -459,17 +459,22 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             let tasks = source_tasks(tx, &room, &source)?;
             // One receipt per recipient: how an agent hears this end is chosen once for it, before
             // any of its tasks' follows change below, so all of them write the same receipt. Only
-            // an answer tells a creator from a follower.
-            let mut creators = std::collections::BTreeSet::new();
+            // the creator gets the complete public answer.
+            let mut roles = std::collections::BTreeMap::new();
             if public_answer.is_some() || notice.is_some() {
                 let recipients: std::collections::BTreeSet<_> =
                     tasks.iter().map(|t| (&t.room_id, &t.agent_id)).collect();
                 for (room, agent) in recipients {
-                    if super::created_peers::hears_as_creator(tx, room, agent, &source)? {
-                        creators.insert((room.clone(), agent.clone()));
-                    }
+                    let role = super::created_peers::hearing(tx, room, agent, &source, None)?;
+                    roles.insert((room.clone(), agent.clone()), role);
                 }
             }
+            let role = |t: &AgentTaskExecution| {
+                roles
+                    .get(&(t.room_id.clone(), t.agent_id.clone()))
+                    .copied()
+                    .unwrap_or(super::transitions::EndHeardBy::Follower)
+            };
             for mut t in tasks {
                 let held = registrations(tx, &t.task_id);
                 if peer_only {
@@ -479,12 +484,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         .iter()
                         .any(|reg| reg.peer && reg.live && reg.source_id == source)
                     {
-                        let heard_by =
-                            if creators.contains(&(t.room_id.clone(), t.agent_id.clone())) {
-                                super::transitions::EndHeardBy::Creator
-                            } else {
-                                super::transitions::EndHeardBy::Follower
-                            };
+                        let heard_by = role(&t);
                         event(
                             tx,
                             super::transitions::source_end(
@@ -612,10 +612,8 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         &public_answer,
                         if !peers_ended || obligations_changed {
                             super::transitions::EndHeardBy::Waiter
-                        } else if creators.contains(&(t.room_id.clone(), t.agent_id.clone())) {
-                            super::transitions::EndHeardBy::Creator
                         } else {
-                            super::transitions::EndHeardBy::Follower
+                            role(&t)
                         },
                         notice.as_ref(),
                     );
