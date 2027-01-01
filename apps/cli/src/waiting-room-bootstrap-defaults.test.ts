@@ -107,3 +107,34 @@ test("bootstrap defaults preserve explicit --model and --effort flags when --pro
   assert.equal(stateModelOnly.modelId, "codex/gpt-explicit")
   assert.equal(stateModelOnly.effort, "high")
 })
+
+test("row 3381: configured defaults retry immediately on room_list_changed when >100 Rooms omit initial room_list_rows_changed", async () => {
+  const { LocalIpcError } = await import("./ipc.js")
+  const { readRoomListConfiguredDefaults } = await import("./room-list-bootstrap-defaults.js")
+  let emit!: (event: { event: string }) => void
+  let reads = 0
+  let disposed = 0
+  const client = {
+    onKernelEvent: (handler: typeof emit) => {
+      emit = handler
+      return () => { disposed += 1 }
+    },
+  }
+  const pending = readRoomListConfiguredDefaults(client as never, async () => {
+    reads += 1
+    if (reads === 1) {
+      throw new LocalIpcError("read defaults", "target disconnected", "target_disconnected", true)
+    }
+    return { provider: "codex", model: "codex/gpt-6.1-sol", effort: "low" }
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(reads, 1)
+  emit({ event: "room_list_changed" })
+  const result = await Promise.race([
+    pending,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out waiting for room_list_changed retry")), 500)),
+  ])
+  assert.deepEqual(result, { provider: "codex", model: "codex/gpt-6.1-sol", effort: "low" })
+  assert.equal(reads, 2)
+  assert.equal(disposed, 1)
+})
