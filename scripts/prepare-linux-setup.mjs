@@ -4,9 +4,10 @@
 import { execFileSync } from "node:child_process"
 import { createHash, verify } from "node:crypto"
 import { copyFile, link, lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { renderInstallScript, routedSetupPlatforms } from "./build-chariox-setup.mjs"
+import { appBuilderFiles } from "./lib/app-builder-files.mjs"
 import { assemble, exportSliceBuildContext, PLATFORMS, publicKeyFromHex, SLICE_CONTEXT, verifyBundle } from "./release-bundle.mjs"
 import { ARCHIVE, DESCRIPTOR, fileSha256, releaseArchive } from "./slice-image-archive.mjs"
 
@@ -65,6 +66,17 @@ export async function prepareLinuxSetup({
     if (!info.isFile()) throw new Error(`${source} must be a regular file`)
     const dest = join(executables, "lib", rel)
     await mkdir(join(dest, ".."), { recursive: true })
+    await copyFile(source, dest)
+  }
+  // Preserve the staged compiler bytes covered by the Mac signing receipt.
+  const builder = appBuilderFiles(platform)
+  for (const file of [builder.executable, ...builder.data]) {
+    const rel = join("share/chariox/app-builder", file)
+    const source = join(binaries, rel), dest = join(executables, rel)
+    const info = await lstat(source)
+    if (!info.isFile()) throw new Error(`${source} must be a regular file`)
+    if (file === builder.executable && !(info.mode & 0o100)) throw new Error(`${source} must be executable`)
+    await mkdir(dirname(dest), { recursive: true })
     await copyFile(source, dest)
   }
   if (platform === "darwin-arm64") {
