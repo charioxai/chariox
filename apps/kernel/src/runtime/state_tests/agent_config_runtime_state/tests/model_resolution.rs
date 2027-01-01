@@ -213,6 +213,7 @@ async fn a_new_agent_and_a_new_room_get_the_account_default() {
             None,
             crate::runtime::state::ModelSource::Kept,
             None,
+            crate::runtime::state::ModelSource::Inherited,
             None,
             crate::runtime::state::ModelSource::Inherited,
         )
@@ -1436,4 +1437,506 @@ async fn row_2399_launch_provider_run_reuses_existing_run_when_model_is_removed_
             .contains("unknown model \"opencode/not-in-account-free\""),
         "{refused}"
     );
+}
+
+fn row_2974_opencode_catalog(default_model: &str) -> OpenCodeProviderCatalog {
+    OpenCodeProviderCatalog {
+        all: vec![provider(
+            "opencode",
+            &[
+                ("big-pickle", &[]),
+                ("free-with-low", &["low", "high"]),
+                ("free-with-medium-high", &["medium", "high"]),
+            ],
+        )],
+        default: BTreeMap::from([("opencode".to_string(), default_model.to_string())]),
+        connected: vec!["opencode".to_string()],
+    }
+}
+
+async fn seed_row_2974_catalog(
+    app: &Arc<Mutex<DaemonApp>>,
+    owner: &str,
+    profile_id: &str,
+    default_model: &str,
+) {
+    let projection = app.lock().await.provider_catalog_projection_store();
+    let key = account_catalog_key(owner, "opencode", profile_id);
+    projection.update_scoped(&key, row_2974_opencode_catalog(default_model));
+}
+
+async fn seed_row_2974_opencode_account(
+    app: &Arc<Mutex<DaemonApp>>,
+    owner: &str,
+    default_model: &str,
+) -> String {
+    let registry = app.lock().await.provider_account_profile_registry();
+    let profile = registry
+        .create_managed(owner, "opencode", "OpenCode")
+        .unwrap();
+    registry
+        .set_default(owner, "opencode", &profile.profile_id)
+        .unwrap();
+    seed_row_2974_catalog(app, owner, &profile.profile_id, default_model).await;
+    profile.profile_id
+}
+
+/// Row 2974: a new Room inheriting kernel preset effort (`providers.effort = "low"`) must not
+/// carry that effort onto a model that does not support it (`opencode/big-pickle`, no variants),
+/// and switching a Room to a variantless model without naming effort must clear stale
+/// `providers.effort` in config.toml.
+#[tokio::test]
+async fn row_2974_new_room_preset_effort_falls_back_to_model_default_on_first_prompt() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-2974-room-preset-effort");
+    let _opencode_bin = EnvVarGuard::set(
+        "CHARIOX_OPENCODE_BIN",
+        worktree.path().join("no-such-opencode"),
+    );
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile_id = seed_row_2974_opencode_account(&app, owner, "big-pickle").await;
+
+    // Persist kernel presets: provider=opencode, effort=low, no pinned model.
+    for (path, value) in [
+        ("providers.default", "opencode"),
+        ("providers.effort", "low"),
+    ] {
+        dispatch_local_command(
+            &router,
+            crate::local::LocalDaemonRequest::SetUserConfigValue(
+                crate::local::SetUserConfigValueRequest {
+                    path: path.to_string(),
+                    value: value.to_string(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    // `providers.*` config writes invalidate the catalog cache; re-seed the warm OpenCode catalog.
+    seed_row_2974_catalog(&app, owner, &profile_id, "big-pickle").await;
+
+    // Plain new Room takes the kernel presets (effort = "low").
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent),
+        ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(worktree.session_request()),
+    )
+    .await
+    .expect("plain Room creation should succeed")
+    else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(agent.provider(), "opencode");
+
+    // First-prompt resolution resolves default model `opencode/big-pickle` (no variants) and must
+    // drop the unsupported preset effort without any interaction card or warning notice.
+    let runtime = owned_runtime_state(&app).await;
+    runtime
+        .resolve_prompt_agent_selection(session.id(), agent.id())
+        .await
+        .expect("first-prompt selection should succeed");
+    let resolved = runtime
+        .list_agents()
+        .into_iter()
+        .find(|a| a.id() == agent.id())
+        .expect("resolved agent");
+    assert_eq!(resolved.model(), Some("opencode/big-pickle"));
+    assert_eq!(
+        resolved.effort(),
+        None,
+        "Room preset effort unsupported by opencode/big-pickle must fall back to model default (None)"
+    );
+    assert!(
+        app.lock()
+            .await
+            .sessions()
+            .get_session(session.id())
+            .unwrap()
+            .active_interactions()
+            .is_empty(),
+        "must not raise a card"
+    );
+
+    // Explicit Room switching to opencode/big-pickle without naming effort must also clear stale
+    // `providers.effort` in config.toml so the next plain Room does not inherit a broken pair.
+    let _ = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile_id.clone()),
+                    effort: Some("low".to_string()),
+                    ..crate::session::SessionAgentDefaults::new("opencode")
+                        .with_model("opencode/free-with-low")
+                }),
+        ),
+    )
+    .await
+    .unwrap();
+    seed_row_2974_catalog(&app, owner, &profile_id, "big-pickle").await;
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: Some(pickle_room_agent),
+        ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile_id),
+                    ..crate::session::SessionAgentDefaults::new("opencode")
+                        .with_model("opencode/big-pickle")
+                }),
+        ),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(pickle_room_agent.model(), Some("opencode/big-pickle"));
+    assert_eq!(pickle_room_agent.effort(), None);
+    let crate::local::LocalDaemonResponse::UserConfig { config, .. } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::GetUserConfig(crate::local::GetUserConfigRequest),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected UserConfig");
+    };
+    assert_eq!(
+        config.providers.effort, None,
+        "creating a Room on a variantless model without effort must clear stale providers.effort"
+    );
+}
+
+/// Row 2974: adding an agent (`SpawnAgent` / `SpawnAgents`) in a Room whose preset effort is
+/// `"low"` with a model that does not know `"low"` (`opencode/big-pickle` or
+/// `opencode/free-with-medium-high`) and no explicit effort must use that model's default instead
+/// of carrying over `"low"`.
+#[tokio::test]
+async fn row_2974_spawn_agent_in_room_with_preset_effort_uses_model_default() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-2974-spawn-agent-preset-effort");
+    let _opencode_bin = EnvVarGuard::set(
+        "CHARIOX_OPENCODE_BIN",
+        worktree.path().join("no-such-opencode"),
+    );
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile_id = seed_row_2974_opencode_account(&app, owner, "free-with-low").await;
+
+    let crate::local::LocalDaemonResponse::SessionCreated { session, .. } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile_id.clone()),
+                    effort: Some("low".to_string()),
+                    ..crate::session::SessionAgentDefaults::new("opencode")
+                        .with_model("opencode/free-with-low")
+                }),
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected SessionCreated");
+    };
+    seed_row_2974_catalog(&app, owner, &profile_id, "free-with-low").await;
+
+    let spawn_with_model = |alias: &str, model: &str| {
+        crate::local::LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
+            instructions: None,
+            initial_task: None,
+            peer_spawn: None,
+            max_context_tokens: None,
+            no_subscribe: false,
+            account_profile: Some(profile_id.clone()),
+            session_id: session.id().to_string(),
+            alias: Some(alias.to_string()),
+            provider: Some("opencode".to_string()),
+            model: Some(model.to_string()),
+            effort: None,
+            service_tier: None,
+            execution_mode: None,
+            permission_level: None,
+            worktree_id: Some(worktree.path().display().to_string()),
+            kernel_ref: None,
+            slice_ref: None,
+            worktree_placement: None,
+            metaagent: false,
+        })
+    };
+
+    // 1. Variantless model (`opencode/big-pickle`): drops inherited `"low"` -> `None`.
+    let crate::local::LocalDaemonResponse::AgentSpawned { agent: pickle, .. } =
+        dispatch_local_command(&router, spawn_with_model("pickle", "opencode/big-pickle"))
+            .await
+            .unwrap()
+    else {
+        panic!("expected AgentSpawned");
+    };
+    assert_eq!(pickle.model(), Some("opencode/big-pickle"));
+    assert_eq!(
+        pickle.effort(),
+        None,
+        "opencode/big-pickle has no variants and must not inherit Room preset effort `low`"
+    );
+
+    // 2. Model without `"low"` (`medium`/`high` only): uses its own default (`high`).
+    let crate::local::LocalDaemonResponse::AgentSpawned {
+        agent: med_high, ..
+    } = dispatch_local_command(
+        &router,
+        spawn_with_model("med-high", "opencode/free-with-medium-high"),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected AgentSpawned");
+    };
+    assert_eq!(med_high.model(), Some("opencode/free-with-medium-high"));
+    assert_eq!(med_high.effort(), Some("high"));
+
+    // 3. Model that DOES support `"low"`: preserves inherited `"low"`.
+    let crate::local::LocalDaemonResponse::AgentSpawned {
+        agent: supported, ..
+    } = dispatch_local_command(
+        &router,
+        spawn_with_model("supported", "opencode/free-with-low"),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected AgentSpawned");
+    };
+    assert_eq!(supported.model(), Some("opencode/free-with-low"));
+    assert_eq!(supported.effort(), Some("low"));
+
+    // 4. Batch `SpawnAgents` also drops unsupported inherited `"low"` for `opencode/big-pickle`.
+    let crate::local::LocalDaemonResponse::AgentsSpawned { agents, .. } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::SpawnAgents(crate::local::SpawnAgentsRequest {
+            no_subscribe: false,
+            session_id: session.id().to_string(),
+            agents: vec![crate::local::SpawnAgentsRequestItem {
+                alias: Some("batch-pickle".to_string()),
+                provider: Some("opencode".to_string()),
+                account_profile: Some(profile_id),
+                model: Some("opencode/big-pickle".to_string()),
+                effort: None,
+                service_tier: None,
+                instructions: None,
+                execution_mode: None,
+                permission_level: None,
+                worktree_id: Some(worktree.path().display().to_string()),
+                kernel_ref: None,
+                slice_ref: None,
+                worktree_placement: None,
+                metaagent: false,
+                max_context_tokens: None,
+            }],
+        }),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected AgentsSpawned");
+    };
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].model(), Some("opencode/big-pickle"));
+    assert_eq!(agents[0].effort(), None);
+    assert!(app
+        .lock()
+        .await
+        .sessions()
+        .get_session(session.id())
+        .unwrap()
+        .active_interactions()
+        .is_empty());
+}
+
+/// Row 2974: a helper started by an agent (`agent spawn` / `chariox.agents.run`) with a model
+/// that does not know the parent's effort (`opencode/big-pickle`) and no `--effort` must use
+/// the helper model's own default instead of inheriting the parent's `"low"`.
+#[tokio::test]
+async fn row_2974_helper_started_by_agent_with_preset_effort_uses_model_default() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-2974-helper-preset-effort");
+    let _opencode_bin = EnvVarGuard::set(
+        "CHARIOX_OPENCODE_BIN",
+        worktree.path().join("no-such-opencode"),
+    );
+    let mut config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    config.room_agent_tools = true;
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile_id = seed_row_2974_opencode_account(&app, owner, "free-with-low").await;
+
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(parent),
+        ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile_id.clone()),
+                    effort: Some("low".to_string()),
+                    ..crate::session::SessionAgentDefaults::new("opencode")
+                        .with_model("opencode/free-with-low")
+                }),
+        ),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected SessionCreated");
+    };
+    seed_row_2974_catalog(&app, owner, &profile_id, "free-with-low").await;
+    assert_eq!(parent.model(), Some("opencode/free-with-low"));
+    assert_eq!(parent.effort(), Some("low"));
+
+    // Register a running provider run + auth token for the parent agent so it can invoke the real
+    // `agent spawn` runtime tool (the same path `chariox.agents.run` calls).
+    let auth_token = "row-2974-parent-auth-token";
+    let launch_req = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "opencode",
+        "opencode",
+        &profile_id,
+        "opencode/free-with-low",
+    )
+    .with_agent_id(parent.id())
+    .with_working_directory(worktree.path().to_path_buf());
+    let mut parent_run = crate::provider::RuntimeProviderRun::new(
+        "run-row2974-parent",
+        &launch_req,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "row2974-parent".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: Default::default(),
+            pty_env_remove: Vec::new(),
+            working_directory: launch_req.working_directory.clone(),
+            structured_endpoint: None,
+        },
+    );
+    parent_run.set_runtime_mcp_auth_token(Some(auth_token.to_string()));
+    parent_run.mark_running();
+    {
+        let mut locked = app.lock().await;
+        locked.providers_mut().insert_run_for_test(parent_run);
+        let attachment = crate::app::KernelSessionService::new(&mut locked)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "row-2974-client",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("client attach");
+        let active = crate::session::PromptQueueItem::new(
+            locked.sessions_mut().reserve_prompt_id(),
+            attachment.id(),
+            parent.id(),
+            "start helpers",
+            crate::session::PromptStatus::Queued,
+        );
+        let prompt_id = match locked
+            .prompt_owner_submit_prepared_prompt(session.id(), active, false)
+            .expect("parent turn should become active")
+        {
+            crate::session::PromptSubmissionOutcome::Started { prompt } => prompt.id().to_string(),
+            other => panic!("expected Started prompt: {other:?}"),
+        };
+        locked
+            .durable_state_store()
+            .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                owner: session.owner_user_id().to_string(),
+                room: session.id().to_string(),
+                agent: parent.id().to_string(),
+                prompt: prompt_id,
+                run: Some("run-row2974-parent".to_string()),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .expect("parent lifecycle task");
+    }
+
+    // 1. Helper naming `opencode/big-pickle` with no `--effort` must get `effort: None`.
+    let spawned_pickle = router
+        .dispatch_authenticated_runtime_tool_call(
+            auth_token,
+            crate::transport::runtime_tools::META_RUN_COMMAND_TOOL,
+            serde_json::json!({
+                "command": "agent spawn helper-pickle --model opencode/big-pickle"
+            }),
+        )
+        .await
+        .expect("helper spawn command should dispatch");
+    assert!(spawned_pickle.ok, "{:?}", spawned_pickle.payload);
+    let helper_pickle = app
+        .lock()
+        .await
+        .agents()
+        .list_agents()
+        .into_iter()
+        .find(|a| a.alias() == Some("helper-pickle"))
+        .expect("helper-pickle created");
+    assert_eq!(helper_pickle.model(), Some("opencode/big-pickle"));
+    assert_eq!(
+        helper_pickle.effort(),
+        None,
+        "helper on opencode/big-pickle must not inherit unsupported parent effort `low`"
+    );
+
+    // 2. Helper naming `opencode/free-with-low` with no `--effort` keeps supported parent `"low"`.
+    let spawned_low = router
+        .dispatch_authenticated_runtime_tool_call(
+            auth_token,
+            crate::transport::runtime_tools::META_RUN_COMMAND_TOOL,
+            serde_json::json!({
+                "command": "agent spawn helper-low --model opencode/free-with-low"
+            }),
+        )
+        .await
+        .expect("helper spawn command should dispatch");
+    assert!(spawned_low.ok, "{:?}", spawned_low.payload);
+    let helper_low = app
+        .lock()
+        .await
+        .agents()
+        .list_agents()
+        .into_iter()
+        .find(|a| a.alias() == Some("helper-low"))
+        .expect("helper-low created");
+    assert_eq!(helper_low.model(), Some("opencode/free-with-low"));
+    assert_eq!(helper_low.effort(), Some("low"));
+    assert!(app
+        .lock()
+        .await
+        .sessions()
+        .get_session(session.id())
+        .unwrap()
+        .active_interactions()
+        .is_empty());
 }

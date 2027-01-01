@@ -393,6 +393,11 @@ impl SessionRuntimeStore {
         let model = request
             .model
             .or_else(|| same_provider.then(|| defaults.model.clone()).flatten());
+        let effort_source = if request.effort.is_some() {
+            crate::runtime::state::ModelSource::Named
+        } else {
+            crate::runtime::state::ModelSource::Inherited
+        };
         let effort = request
             .effort
             .or_else(|| same_provider.then(|| defaults.effort.clone()).flatten());
@@ -508,6 +513,7 @@ impl SessionRuntimeStore {
                     model,
                     model_source,
                     effort,
+                    effort_source,
                     service_tier,
                     service_tier_source,
                 )
@@ -843,6 +849,11 @@ impl SessionRuntimeStore {
             let model = item
                 .model
                 .or_else(|| same_provider.then(|| default_model.clone()).flatten());
+            let effort_source = if item.effort.is_some() {
+                crate::runtime::state::ModelSource::Named
+            } else {
+                crate::runtime::state::ModelSource::Inherited
+            };
             let effort = item
                 .effort
                 .or_else(|| same_provider.then(|| default_effort.clone()).flatten());
@@ -929,6 +940,7 @@ impl SessionRuntimeStore {
                         model,
                         model_source,
                         effort,
+                        effort_source,
                         service_tier,
                         service_tier_source,
                     )

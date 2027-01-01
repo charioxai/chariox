@@ -49,6 +49,14 @@ pub(super) fn meta_agent_request(
                     "agent spawn --room requires composed Meta-mode spawn dispatch",
                 ));
             }
+            let same_model = spawn
+                .provider
+                .as_deref()
+                .is_none_or(|provider| provider == metaagent.provider())
+                && spawn
+                    .model
+                    .as_deref()
+                    .is_none_or(|model| Some(model) == metaagent.model());
             Ok(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
                 instructions: spawn.instructions,
                 initial_task: spawn.initial_task,
@@ -64,9 +72,11 @@ pub(super) fn meta_agent_request(
                 model: spawn
                     .model
                     .or_else(|| metaagent.model().map(str::to_string)),
-                effort: spawn
-                    .effort
-                    .or_else(|| metaagent.effort().map(str::to_string)),
+                effort: spawn.effort.or_else(|| {
+                    same_model
+                        .then(|| metaagent.effort().map(str::to_string))
+                        .flatten()
+                }),
                 service_tier: metaagent.service_tier().map(str::to_string),
                 // Omitted, the child takes the parent's effective limit where it is created.
                 execution_mode: None,

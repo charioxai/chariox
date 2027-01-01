@@ -1131,6 +1131,75 @@ impl CommandRouter {
             }
         };
         let same_provider = spawns_same_provider(spawn.provider.as_deref(), metaagent);
+        let same_model = same_provider
+            && spawn
+                .model
+                .as_deref()
+                .is_none_or(|model| Some(model) == metaagent.model());
+        let spawn_provider = spawn
+            .provider
+            .unwrap_or_else(|| metaagent.provider().to_string());
+        let spawn_account_profile = spawn.account_profile.or_else(|| {
+            same_provider
+                .then(|| metaagent.account_profile().map(str::to_string))
+                .flatten()
+        });
+        let model_named = spawn.model.is_some();
+        let spawn_model = spawn.model.or_else(|| {
+            same_provider
+                .then(|| metaagent.model().map(str::to_string))
+                .flatten()
+        });
+        let spawn_service_tier = same_provider
+            .then(|| metaagent.service_tier().map(str::to_string))
+            .flatten();
+        let spawn_owner_user_id = target_room
+            .as_deref()
+            .filter(|room| *room != session.id())
+            .map(|room| {
+                self.runtime_state
+                    .owner_identity_in(room, metaagent.owner_user_id())
+            })
+            .unwrap_or_else(|| metaagent.owner_user_id().to_string());
+        let spawn_effort = if let Some(explicit) = spawn.effort {
+            Some(explicit)
+        } else if same_provider && metaagent.effort().is_some() {
+            if kernel_ref.is_none() && spawn.slice_ref.is_none() {
+                match self
+                    .runtime_state
+                    .resolve_new_agent_selection(
+                        &spawn_owner_user_id,
+                        &spawn_provider,
+                        spawn_account_profile.as_deref(),
+                        spawn_model.clone(),
+                        if model_named {
+                            crate::runtime::state::ModelSource::Named
+                        } else {
+                            crate::runtime::state::ModelSource::Kept
+                        },
+                        metaagent.effort().map(str::to_string),
+                        crate::runtime::state::ModelSource::Inherited,
+                        spawn_service_tier.clone(),
+                        crate::runtime::state::ModelSource::Inherited,
+                    )
+                    .await
+                {
+                    Ok((_, resolved_effort, _)) => resolved_effort,
+                    Err(error) => {
+                        if let Some(slice) = &created_slice {
+                            self.runtime_state.cleanup_unused_agent_slice(slice).await;
+                        }
+                        return Ok(meta_command_failure_result(command, error));
+                    }
+                }
+            } else {
+                same_model
+                    .then(|| metaagent.effort().map(str::to_string))
+                    .flatten()
+            }
+        } else {
+            None
+        };
         let request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: spawn.instructions,
             initial_task: spawn.initial_task,
@@ -1141,28 +1210,12 @@ impl CommandRouter {
                 .clone()
                 .unwrap_or_else(|| session.id().to_string()),
             alias: spawn.alias,
-            provider: spawn
-                .provider
-                .or_else(|| Some(metaagent.provider().to_string())),
+            provider: Some(spawn_provider),
             // The account profile is the caller's choice, not an authority limit.
-            account_profile: spawn.account_profile.or_else(|| {
-                same_provider
-                    .then(|| metaagent.account_profile().map(str::to_string))
-                    .flatten()
-            }),
-            model: spawn.model.or_else(|| {
-                same_provider
-                    .then(|| metaagent.model().map(str::to_string))
-                    .flatten()
-            }),
-            effort: spawn.effort.or_else(|| {
-                same_provider
-                    .then(|| metaagent.effort().map(str::to_string))
-                    .flatten()
-            }),
-            service_tier: same_provider
-                .then(|| metaagent.service_tier().map(str::to_string))
-                .flatten(),
+            account_profile: spawn_account_profile,
+            model: spawn_model,
+            effort: spawn_effort,
+            service_tier: spawn_service_tier,
             // Omitted, the child takes the parent's effective limit where it is created.
             execution_mode: None,
             permission_level: spawn.permission_level,
@@ -1241,6 +1294,11 @@ impl CommandRouter {
         spawn: MetaAgentSpawnArgs,
     ) -> RuntimeToolResult {
         let same_provider = spawns_same_provider(spawn.provider.as_deref(), metaagent);
+        let same_model = same_provider
+            && spawn
+                .model
+                .as_deref()
+                .is_none_or(|model| Some(model) == metaagent.model());
         let inherited =
             |value: Option<&str>| same_provider.then(|| value.map(str::to_string)).flatten();
         let request = crate::runtime::state::peer_agent_outbound::RoomPeerSpawn {
@@ -1252,7 +1310,11 @@ impl CommandRouter {
                 .account_profile
                 .or_else(|| inherited(metaagent.account_profile())),
             model: spawn.model.or_else(|| inherited(metaagent.model())),
-            effort: spawn.effort.or_else(|| inherited(metaagent.effort())),
+            effort: spawn.effort.or_else(|| {
+                same_model
+                    .then(|| metaagent.effort().map(str::to_string))
+                    .flatten()
+            }),
             alias: spawn.alias,
             prompt: spawn.initial_task,
             permission_level: spawn

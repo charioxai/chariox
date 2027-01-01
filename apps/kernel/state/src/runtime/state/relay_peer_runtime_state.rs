@@ -356,6 +356,7 @@ impl KernelRuntimeState {
                 model,
                 super::ModelSource::Named,
                 effort,
+                super::ModelSource::Inherited,
                 service_tier,
                 service_tier_source,
             )

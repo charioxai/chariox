@@ -44,6 +44,7 @@ impl KernelRuntimeState {
                     agent.model().map(str::to_string),
                     super::agent_model_choice::Source::Kept,
                     agent.effort().map(str::to_string),
+                    super::agent_model_choice::Source::Inherited,
                     agent.service_tier().map(str::to_string),
                     super::agent_model_choice::Source::Kept,
                 )

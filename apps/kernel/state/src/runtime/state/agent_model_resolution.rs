@@ -37,6 +37,7 @@ impl KernelRuntimeState {
         model: Option<String>,
         model_source: Source,
         effort: Option<String>,
+        effort_source: Source,
         service_tier: Option<String>,
         service_tier_source: Source,
     ) -> Result<(Option<String>, Option<String>, Option<String>), DaemonError> {
@@ -48,6 +49,7 @@ impl KernelRuntimeState {
                 model,
                 model_source,
                 effort,
+                effort_source,
                 service_tier,
                 service_tier_source,
                 true,
@@ -102,7 +104,27 @@ impl KernelRuntimeState {
                 .get_latest_run_for_agent(session_id, agent_id)
                 .is_some();
         if !has_prior_run && stored_model.is_some() {
-            self.validate_unstarted_agent_model(&agent).await?;
+            if let Some(resolved_effort) = self
+                .validate_unstarted_agent_model_and_effort(&agent)
+                .await?
+            {
+                if resolved_effort != stored_effort {
+                    self.owned
+                        .agent_store
+                        .resolve_agent_model_selection_durably(
+                            &self.owned.durable_state_store,
+                            agent.id(),
+                            agent.provider(),
+                            agent.provider_account_profile(),
+                            agent.model(),
+                            agent.effort(),
+                            stored_model.clone(),
+                            resolved_effort,
+                            agent.service_tier().map(str::to_string),
+                        )?;
+                    let _ = self.owned.session_snapshot(session_id)?;
+                }
+            }
         }
         if stored_model.is_some() && (stored_effort.is_some() || has_prior_run) {
             return Ok(());
@@ -140,6 +162,7 @@ impl KernelRuntimeState {
                 stored_model,
                 model_source,
                 stored_effort,
+                Source::Inherited,
                 agent.service_tier().map(str::to_string),
                 service_tier_source,
                 false,
@@ -214,6 +237,7 @@ impl KernelRuntimeState {
         model: Option<String>,
         model_source: Source,
         effort: Option<String>,
+        effort_source: Source,
         service_tier: Option<String>,
         service_tier_source: Source,
         verify_explicit_go: bool,
@@ -255,6 +279,52 @@ impl KernelRuntimeState {
             && model_source != Source::Named
             && !tier_needs_catalog
         {
+            if effort_source == Source::Inherited {
+                if let Ok(profile) = registry.get(&account_owner, provider, account_selection) {
+                    let request = crate::local::GetProviderCatalogRequest {
+                        provider: Some(provider.to_string()),
+                        account_profiles: BTreeMap::from([(
+                            family.to_string(),
+                            profile.profile_id.clone(),
+                        )]),
+                        ..Default::default()
+                    };
+                    let allow_stale = !crate::provider::provider_descriptor(family)
+                        .is_some_and(|d| d.capabilities.requires_fresh_model_catalog);
+                    let held = crate::runtime::provider_catalog_control::peek_held_catalog(
+                        &self.owned.provider_catalog_projection,
+                        &self.owned.provider_account_profiles,
+                        owner_user_id,
+                        &request,
+                        allow_stale,
+                    );
+                    if let Some(catalog) = held.catalog {
+                        if let Ok(choice) = choose_with_service_tier(
+                            &catalog,
+                            provider,
+                            Requested {
+                                value: model.as_deref(),
+                                source: model_source,
+                            },
+                            Requested {
+                                value: effort.as_deref(),
+                                source: Source::Inherited,
+                            },
+                            Requested {
+                                value: normalized_tier.as_deref(),
+                                source: service_tier_source,
+                            },
+                        ) {
+                            return Ok((
+                                Some(choice.model),
+                                choice.effort,
+                                choice.service_tier,
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
             return Ok((model, effort, normalized_tier, None));
         }
         // An account the owner does not have is refused by the launch admission that follows, with
@@ -289,11 +359,7 @@ impl KernelRuntimeState {
                 },
                 Requested {
                     value: effort.as_deref(),
-                    source: if effort.is_some() {
-                        Source::Named
-                    } else {
-                        Source::Inherited
-                    },
+                    source: effort_source,
                 },
                 Requested {
                     value: normalized_tier.as_deref(),
@@ -337,21 +403,30 @@ impl KernelRuntimeState {
         &self,
         agent: &crate::agent::AgentInstance,
     ) -> Result<(), DaemonError> {
+        self.validate_unstarted_agent_model_and_effort(agent)
+            .await
+            .map(|_| ())
+    }
+
+    async fn validate_unstarted_agent_model_and_effort(
+        &self,
+        agent: &crate::agent::AgentInstance,
+    ) -> Result<Option<Option<String>>, DaemonError> {
         if agent.remote_execution().is_some() {
-            return Ok(());
+            return Ok(None);
         }
         let Some(family) = crate::provider::canonical_provider_family(agent.provider()) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(stored_model) = agent
             .model()
             .map(str::trim)
             .filter(|value| !value.is_empty() && *value != "default")
         else {
-            return Ok(());
+            return Ok(None);
         };
         if crate::provider::is_structured_fixture(agent.provider(), stored_model) {
-            return Ok(());
+            return Ok(None);
         }
         let has_prior_run = self
             .owned
@@ -364,7 +439,7 @@ impl KernelRuntimeState {
                 .get_latest_run_for_agent(agent.session_id(), agent.id())
                 .is_some();
         if has_prior_run {
-            return Ok(());
+            return Ok(None);
         }
         // When primary account admission is refused (either because a usable substitute will
         // serve the turn instead of the primary, or because the primary account itself is
@@ -377,7 +452,7 @@ impl KernelRuntimeState {
                 Ok(false)
             )
         {
-            return Ok(());
+            return Ok(None);
         }
         let registry = self.provider_account_profile_registry();
         let account_selection = agent.provider_account_profile();
@@ -389,7 +464,7 @@ impl KernelRuntimeState {
             account_selection,
         )?;
         let Ok(profile) = registry.get(&account_owner, agent.provider(), account_selection) else {
-            return Ok(());
+            return Ok(None);
         };
         let request = crate::local::GetProviderCatalogRequest {
             provider: Some(agent.provider().to_string()),
@@ -404,18 +479,26 @@ impl KernelRuntimeState {
             false,
         );
         let Some(catalog) = held.catalog else {
-            return Ok(());
+            return Ok(None);
         };
-        choose_explicit_model(
+        let choice = choose_with_service_tier(
             &catalog,
             agent.provider(),
-            stored_model,
-            agent.effort(),
-            agent.service_tier(),
-            Source::Kept,
+            Requested {
+                value: Some(stored_model),
+                source: Source::Named,
+            },
+            Requested {
+                value: agent.effort(),
+                source: Source::Inherited,
+            },
+            Requested {
+                value: agent.service_tier(),
+                source: Source::Kept,
+            },
         )
-        .map(|_| ())
-        .map_err(|refusal| model_refused(agent.provider(), &profile.profile_id, refusal))
+        .map_err(|refusal| model_refused(agent.provider(), &profile.profile_id, refusal))?;
+        Ok(Some(choice.effort))
     }
 
     /// Validates an explicit model requested by `LaunchProviderRun` against the account's catalog
