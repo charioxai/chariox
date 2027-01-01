@@ -35,7 +35,14 @@ pub(super) fn retain_decision(previous: &InboxEvent, incoming: &mut InboxEvent) 
         return;
     }
     if let Some(fields) = incoming.payload.as_object_mut() {
-        for key in ["quiet", "wake_summary"] {
+        // The same peer end may arrive through a second follow after the
+        // creator follow closed. Which task asked is local to the recipient.
+        let keys: &[&str] = if previous.kind == "peer_event" {
+            &["quiet", "wake_summary", "unrelated_turn", "notify"]
+        } else {
+            &["quiet", "wake_summary"]
+        };
+        for &key in keys {
             if let Some(value) = previous.payload.get(key) {
                 fields.insert(key.into(), value.clone());
             } else {
