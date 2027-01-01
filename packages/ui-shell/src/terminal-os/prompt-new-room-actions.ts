@@ -89,18 +89,11 @@ export function creatingProjectName(
   knownProjects: readonly KnownCreatingProject[] | null,
 ): string | null {
   if (projectName !== null) return projectName
-  if (options.project.kind !== "default") return null
-  if (knownProjects === null) return null
+  if (options.project.kind !== "default" || knownProjects === null) return null
   const workspace = normalizeWorkspacePath(options.workspaceDirectory ?? options.workspaceId)
   if (!workspace || workspace === "/" || workspace === "\\") return null
   const defaultForFolder = knownProjects.find(project => project.kind === "default" && projectOwnsWorkspace(project, workspace))
-  if (defaultForFolder) return defaultForFolder.name
-  if (knownProjects.some(project => projectOwnsWorkspace(project, workspace))) return null
-  const base = workspace.split(/[\\/]/).filter(Boolean).at(-1) ?? ""
-  if (!base || base === "." || base === ".." || /^[a-zA-Z]:$/.test(base)) return null
-  const baseKey = base.trim().toLowerCase()
-  if (knownProjects.some(project => project.name.trim().toLowerCase() === baseKey)) return null
-  return base
+  return defaultForFolder?.name ?? null
 }
 
 export function beginNewRoomCreation(params: {

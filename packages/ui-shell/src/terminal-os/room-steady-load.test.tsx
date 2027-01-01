@@ -26,7 +26,7 @@ const roomState = (title: string, agents: readonly ReturnType<typeof agent>[]) =
 })
 
 test("Room footer keeps the chosen project name across the creating -> live handoff until list_rooms catches up", async t => {
-  const state = createStore(roomState("user-1", [agent("a1", "agent-1")]))
+  const state = createStore(roomState("user-1", [agent("a1", "coder")]))
   const rooms = createStore<Record<string, { phase: { state: "ready" }; projects: readonly { id: string; name: string }[]; rooms: readonly { id: string; title: string; projectId?: string; workflows: readonly never[] }[] }>>({
     k1: { phase: { state: "ready" }, projects: [{ id: "p-user", name: "user" }, { id: "p-core", name: "core" }], rooms: [] },
   })
@@ -118,7 +118,81 @@ test("prototypeStyles and paneStripStyles keep .room-agent-secondary height stea
   )
 })
 
-test("creatingProjectName checks known kernel projects first and refuses ambiguous or unusable folder names", () => {
+test("unknown folder keeps the grey place without guessing and never shifts Room or Machine when the real project name arrives", async t => {
+  const state = createStore(roomState("user-1", [agent("a1", "coder")]))
+  const rooms = createStore<Record<string, { phase: { state: "ready" }; projects: readonly { id: string; name: string }[]; rooms: readonly { id: string; title: string; projectId?: string; workflows: readonly never[] }[] }>>({
+    k1: { phase: { state: "ready" }, projects: [{ id: "p-chariox", name: "chariox" }], rooms: [] },
+  })
+  const session = {
+    kernelId: "k1", roomId: "r-live-unknown", state, stops: createStore({ waits: [], wakes: [], prompts: [] }),
+    refresh: async () => {}, refreshHistory: async () => {}, showing: () => {},
+    followAgents: () => ({ update: () => {}, release: () => {} }), attachment: () => null, markRead: () => {}, close: () => {},
+  }
+  const navigator = {
+    kernels: createStore({ byId: { k1: { id: "k1", name: "Studio", link: { state: "ready", protocol: 9999 }, connectivity: { state: "connected" }, serviceTierSupported: false } }, order: ["k1"] }),
+    launch: createStore({ byKernel: { k1: { catalog: null, accountCatalogs: {}, agentConfigurations: {}, refreshing: false } } }),
+    agents: createStore({ k1: { "r-live-unknown": state.get().agents } }),
+    rooms,
+    stops: { turns: none, ends: none, stop: async () => {} },
+    prompts: {
+      creationIssues: nothing, pending: none, failures: none, settingRefusals: none, queueChanges: none, pendingDeletes: none, pendingSpawns: none, configurationChanges: createStore(null),
+      pendingSettings: createStore(new Map()), afterTurn: createStore(new Map()), configurationSnapshot: () => null, withPendingSettings: (_agent: unknown, value: unknown) => value,
+      configuration: async () => ({ provider: "codex", model: "gpt-5" }), removedNow: () => false, hiddenNow: (_agent: unknown, reported: boolean) => reported,
+    },
+    warmLaunch: () => {}, rememberAgentConfiguration: () => {}, openRoom: () => session, openRoomSession: () => session,
+    openViewLink: () => ({ status: () => ({ state: "closed", protocol: null }), onStatus: () => () => {}, onEvent: () => () => {}, send: async () => ({}), close: () => {} }),
+  }
+  const frames = { ask: window.requestAnimationFrame, cancel: window.cancelAnimationFrame }
+  window.requestAnimationFrame = (() => 1) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.requestAnimationFrame = frames.ask
+    window.cancelAnimationFrame = frames.cancel
+  })
+  const hub = { state: createStore({ entries: [], focus: null }), installFailures: none, retain: () => () => {} }
+  const props = {
+    navigator, focused: true, deskActive: true, onClose: () => {}, onRenamed: () => {}, onTarget: () => {},
+    storage: null, principal: "u1", rememberedPrincipal: "u1", views: { select: () => {} },
+  }
+  const renderTab = (tab: Record<string, unknown>) => root.render(
+    <CarryProvider state={null} change={undefined} navigator={navigator as never}>
+      <PasskeyContext.Provider value={hub as never}>
+        <RoomWindow {...(props as unknown as Parameters<typeof RoomWindow>[0])} tab={tab as never} />
+      </PasskeyContext.Provider>
+    </CarryProvider>,
+  )
+
+  // Unknown folder has creating.project = null: footer shows the grey placeholder after Room and Machine, never a guessed name.
+  await act(async () => renderTab({
+    id: "tab-unknown-1", kind: "room", title: "New Room", kernel: "k1", roomId: "creating-u1",
+    creating: { id: "cu1", provider: "codex", model: "gpt-5", effort: "medium", mode: "build", permission: "required", project: null },
+  }))
+  const fieldOrder = () => [...host.querySelectorAll<HTMLElement>(".room-footer-context > .room-footer-field")].map(el => (
+    el.hasAttribute("data-room-name") ? "name" : el.hasAttribute("data-room-kernel") ? "kernel" : el.hasAttribute("data-room-project") ? "project" : "other"
+  ))
+  const projectValue = () => host.querySelector<HTMLElement>("[data-room-project] .room-footer-value")
+  assert.deepEqual(fieldOrder(), ["name", "kernel", "project"], "pending project field stands last so Room and Machine never shift horizontally")
+  assert.equal(projectValue()?.classList.contains("agent-inline-pending"), true, "unknown folder shows the grey place while creating")
+  assert.equal(projectValue()?.getAttribute("aria-hidden"), "true")
+  assert.match(prototypeStyles, /\.terminal-os \.room-footer-field\[data-room-project\]\s*\{\s*flex:\s*1 1 0;\s*\}/, "project footer field reserves the trailing flex slot so neither height nor start shifts when the real name arrives")
+
+  // Once the kernel answers via list_rooms, the real project name replaces the grey place in the exact same slot.
+  await act(async () => renderTab({ id: "tab-unknown-1", kind: "room", title: "user-1", kernel: "k1", roomId: "r-live-unknown" }))
+  assert.equal(projectValue()?.classList.contains("agent-inline-pending"), true, "still grey place until list_rooms carries the kernel project")
+  await act(async () => rooms.update(current => ({
+    ...current,
+    k1: { ...current.k1!, rooms: [{ id: "r-live-unknown", title: "user-1", projectId: "p-chariox", workflows: [] }] },
+  })))
+  assert.deepEqual(fieldOrder(), ["name", "kernel", "project"])
+  assert.equal(projectValue()?.textContent, "chariox")
+  assert.equal(projectValue()?.classList.contains("agent-inline-pending"), false)
+})
+
+test("creatingProjectName returns only already-known projects and never guesses a folder basename", () => {
   type Known = { name: string; kind?: string | null; workspace_id?: string | null; workspace_ids?: readonly string[] }
   const fn = (promptNewRoomActions as {
     creatingProjectName?: (
@@ -129,24 +203,24 @@ test("creatingProjectName checks known kernel projects first and refuses ambiguo
   }).creatingProjectName
   assert.equal(typeof fn, "function", "prompt-new-room-actions exports creatingProjectName")
 
-  // Fresh folder with loaded empty project list derives the kernel default basename.
+  // Unknown folder (empty loaded list, git remote checkout, worktree, etc.) returns null — never guesses a basename.
   assert.equal(
     fn!(null, { project: { kind: "default" }, workspaceId: "/home/user/" }, []),
-    "user",
-    "Auto default project previews the folder basename when no known project owns the folder or name",
+    null,
+    "unknown folder with empty project list returns null instead of guessing basename",
   )
   assert.equal(
-    fn!(null, { project: { kind: "default" }, workspaceId: "/home/user", workspaceDirectory: "/work/chariox" }, []),
-    "chariox",
-    "typed workspaceDirectory takes precedence over workspaceId",
+    fn!(null, { project: { kind: "default" }, workspaceId: "/root/work/feature-worktree" }, []),
+    null,
+    "unknown git worktree folder returns null so remote repo name never clashes with a basename guess",
   )
   assert.equal(
     fn!("Release", { project: { kind: "new" }, workspaceId: "/home/user" }, []),
     "Release",
-    "explicit projectName is preserved unchanged",
+    "explicit chosen projectName is preserved unchanged",
   )
 
-  // Case 1: folder whose default project was renamed uses the known renamed project name, never the folder basename.
+  // Known default project owning the folder returns its real kernel name (even if renamed).
   assert.equal(
     fn!(
       null,
@@ -154,49 +228,25 @@ test("creatingProjectName checks known kernel projects first and refuses ambiguo
       [{ name: "Studio", kind: "default", workspace_id: "/home/user" }],
     ),
     "Studio",
-    "renamed default project for the same folder returns the known renamed name",
+    "known default project owning workspace_id returns its known name",
+  )
+  assert.equal(
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/home/other", workspaceDirectory: "/work/chariox/" },
+      [{ name: "Chariox", kind: "default", workspace_id: "/work/main", workspace_ids: ["/work/chariox"] }],
+    ),
+    "Chariox",
+    "known default project owning workspaceDirectory via workspace_ids returns its known name",
   )
 
-  // Case 2: folder already belonging to another project (or colliding with an existing project's name) falls back to null.
+  // Non-default project owning the folder, unloaded list, or root paths return null.
   assert.equal(
-    fn!(
-      null,
-      { project: { kind: "default" }, workspaceId: "/work/repo" },
-      [{ name: "Core", kind: "named", workspace_id: "/work/repo" }],
-    ),
+    fn!(null, { project: { kind: "default" }, workspaceId: "/work/repo" }, [{ name: "Core", kind: "named", workspace_id: "/work/repo" }]),
     null,
-    "folder owned by a named project with another name returns null instead of guessing",
   )
-  assert.equal(
-    fn!(
-      null,
-      { project: { kind: "default" }, workspaceId: "/work/repo" },
-      [{ name: "Core", kind: "named", workspace_id: "/work/other", workspace_ids: ["/work/other", "/work/repo/"] }],
-    ),
-    null,
-    "folder listed in another project's workspace_ids returns null instead of guessing",
-  )
-  assert.equal(
-    fn!(
-      null,
-      { project: { kind: "default" }, workspaceId: "/work/b/repo" },
-      [{ name: "Repo", kind: "default", workspace_id: "/work/a/repo" }],
-    ),
-    null,
-    "folder whose basename collides case-insensitively with another project returns null so kernel disambiguation never flashes wrong name",
-  )
-  assert.equal(
-    fn!(null, { project: { kind: "default" }, workspaceId: "/home/user" }, null),
-    null,
-    "unloaded project list (null) returns null rather than guessing blindly",
-  )
-
-  // Case 3: top-level root or unusable folder names return null instead of wrong guesses.
-  for (const badPath of ["/", "///", "\\", "C:\\", "C:", "", "   ", ".", "..", "/home/.", "/home/.."]) {
-    assert.equal(
-      fn!(null, { project: { kind: "default" }, workspaceId: badPath }, []),
-      null,
-      `unusable workspace path ${JSON.stringify(badPath)} must return null`,
-    )
+  assert.equal(fn!(null, { project: { kind: "default" }, workspaceId: "/home/user" }, null), null)
+  for (const badPath of ["/", "///", "\\", "", "   "]) {
+    assert.equal(fn!(null, { project: { kind: "default" }, workspaceId: badPath }, []), null)
   }
 })
