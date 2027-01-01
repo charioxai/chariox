@@ -313,3 +313,58 @@ test('pipelined resource batches hold offscreen continuation without starving in
   mirror.pruneInflightBulk(stream);
   assert.equal(mirror.continuationHold(stream), false);
 });
+
+test('recent-scroll continuation packets do not ride large image batches, and ack-relaxed waitDrain re-drains before materializing images', async () => {
+  const { mirror, stream } = makeFixture({ batches: [160 * 1024] });
+
+  // 1. resourcesRide blocks image piggybacking on active continuation packets right after a scroll,
+  // while keeping normal initial-load and non-continuation packets unchanged.
+  stream.scrollInputAt = Date.now();
+  assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'children', id: 'n2', nodes: [], continued: true }], snapshot_complete: false }), false, 'recent-scroll continuation packet must not carry large image batches');
+  assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'text', id: 'n2', text: 'x' }], snapshot_complete: false }), true, 'non-continuation packet still allows riding resources');
+  stream.scrollInputAt = 0;
+  assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'children', id: 'n2', nodes: [], continued: true }], snapshot_complete: false }), true, 'initial load before scroll still rides resources');
+
+  // 2. While a post-reset DOM bulk packet is unacknowledged (domBulkSeq > resetAt), resourcesReady pauses
+  // so image batches cannot flood the WAN pipe ahead of the next in-viewport continuation chunk; initial
+  // reset packets (domBulkSeq === resetAt) keep first-paint image pipelining intact.
+  stream.resetAt = 1;
+  stream.domBulkSeq = 1;
+  stream.bulkSeq = 1;
+  stream.acked = 0;
+  stream.inflightBulk = new Map([[1, { bytes: 48 * 1024, sentAt: Date.now() }]]);
+  assert.equal(mirror.resourcesReady(stream), true, 'initial reset snapshot keeps first-paint image pipelining enabled');
+  stream.domBulkSeq = 2;
+  stream.bulkSeq = 2;
+  stream.acked = 1;
+  stream.inflightBulk = new Map([[2, { bytes: 48 * 1024, sentAt: Date.now() }]]);
+  assert.equal(mirror.resourcesReady(stream), false, 'unacked post-reset DOM bulk packet pauses new image batches');
+
+  // 3. When waitDrain starts with holdContinuation=true and an ack relaxes continuationHold during the wait,
+  // Mirror2 re-drains with the relaxed hold instead of materializing an image-only packet first.
+  const drainCalls = [];
+  const origEval = mirror.evaluate;
+  const baseDelta = { snapshot_complete: true, ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0 };
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('.waitDrain(')) {
+      drainCalls.push(expr);
+      // Simulate ack arriving during waitDrain(waitMs, true) so continuationHold relaxes to false.
+      stream.acked = 2;
+      mirror.pruneInflightBulk(stream);
+      return { ...baseDelta };
+    }
+    if (expr.includes('.drain(')) {
+      drainCalls.push(expr);
+      if (drainCalls.length >= 3) {
+        return { ...baseDelta, ops: [{ op: 'text', id: 'n2', text: 'unblocked-inview', continued: true }] };
+      }
+    }
+    return origEval(w, expr);
+  };
+  stream.scrollInputAt = Date.now();
+  const pkt = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  assert.equal(pkt.ops?.some(op => op.continued && op.text === 'unblocked-inview'), true, `expected re-drained continuation op, got ${JSON.stringify(pkt)}`);
+  assert.equal(pkt.resources?.length ?? 0, 0, 're-drained recent-scroll continuation packet must not wait behind image batch');
+  assert.ok(drainCalls.some(e => e.includes('.waitDrain(') && e.includes(',true')), 'initial waitDrain had full hold');
+  assert.ok(drainCalls.at(-1).includes('.drain()'), `expected immediate relaxed .drain(), got ${JSON.stringify(drainCalls)}`);
+});

@@ -2180,6 +2180,16 @@ export class Mirror2 {
         assertNotCancelled(signal);
         if (more.resync) { reset = true; source = await read(moveWatch); this.register(stream, source); break; }
         this.register(stream, more); source = this.merge(source, more);
+        // When an ack relaxes continuationHold from full hold (true) during waitDrain, immediately
+        // re-drain with the relaxed hold so unblocked in-viewport continuation does not wait behind
+        // an image-only packet materialized from the empty wake.
+        if (holdContinuation === true && this.continuationHold(stream) !== true && this.empty(stream, source)) {
+          const nextDelta = await read(moveWatch);
+          assertLiveStream();
+          assertNotCancelled(signal);
+          if (nextDelta.resync) { reset = true; source = await read(moveWatch); this.register(stream, source); break; }
+          this.register(stream, nextDelta); source = this.merge(source, nextDelta);
+        }
         if (this.empty(stream, source)) {
           await this.refreshFonts(stream, world);
           assertLiveStream();
@@ -2608,7 +2618,10 @@ export class Mirror2 {
   // A packet's resource budget; smaller within a second of viewer input.
   // Resource bytes ride a packet without DOM changes, a streaming viewport-first rest, or (P9) any packet without recent
   // input: a settling document's images then follow its DOM in the same packets, and an echo never queues behind them.
+  // Right after a scroll, keep active continuation packets free of large resource batches so deferred
+  // viewport sections clear immediately instead of waiting behind 128 KB image slices.
   resourcesRide(stream, source) {
+    if ((Date.now() - (stream.scrollInputAt ?? 0)) < 2000 && source?.ops?.some(op => op.continued)) return false;
     return this.empty(stream, source) || this.streamingRest(stream, source) || !this.recentInput(stream);
   }
   // DOM mutations that can introduce elements or selector states whose rules were pruned from first-paint CSS.
@@ -2725,7 +2738,12 @@ export class Mirror2 {
       + (packet.sheets?.length ? Buffer.byteLength(JSON.stringify(packet.sheets)) : 0);
     return domBytes >= BULK_PACKET_BYTES * 3;
   }
-  resourcesReady(stream) { return this.recentInput(stream) ? this.bulkReady(stream) : this.inflightBulkBytes(stream) < this.resourcePipelineBytes(stream); }
+  resourcesReady(stream) {
+    // Do not pipeline new image batches behind an unacknowledged post-reset DOM bulk packet,
+    // otherwise images fill the WAN pipe ahead of the next in-viewport continuation chunk.
+    if (!this.domBulkReady(stream) && (stream.domBulkSeq ?? 0) > (stream.resetAt ?? 0)) return false;
+    return this.recentInput(stream) ? this.bulkReady(stream) : this.inflightBulkBytes(stream) < this.resourcePipelineBytes(stream);
+  }
   sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
   // Pruned first-paint full copies already have every active selector on the viewer; let ready
   // fonts and in-viewport images complete handover before shipping unused full CSS rules.
