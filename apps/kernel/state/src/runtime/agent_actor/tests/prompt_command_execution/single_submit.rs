@@ -220,8 +220,9 @@ async fn prompt_submit_meta_slash_activates_meta_mode_and_strips_command() {
             .map(|task| task.task_markdown()),
         Some("Inspect the repo by delegation.")
     );
+    let choice = Some(crate::durable_state::agent_lifecycle::finish_notice::Notify::EveryTurn);
     let replacement_request = SubmitPromptRequest {
-        notify: None,
+        notify: choice,
         session_id: session_id.clone(),
         attachment_id,
         target_agent_id: Some(agent_id.clone()),
@@ -261,7 +262,10 @@ async fn prompt_submit_meta_slash_activates_meta_mode_and_strips_command() {
             .map(|task| task.task_markdown()),
         Some("Inspect the repo by delegation.")
     );
+    assert_eq!(prompt.task_notify(), choice);
     assert_eq!(replacement_session.queued_metaagent_tasks().len(), 1);
+    let persisted = serde_json::to_value(&replacement_session.queued_metaagent_tasks()[0]).unwrap();
+    assert_eq!(persisted["task_notify"], "every_turn");
     assert_eq!(
         replacement_session
             .queued_metaagent_tasks()
