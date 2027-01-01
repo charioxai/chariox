@@ -875,3 +875,76 @@ fn damaged_snapshot_session_and_agent_records_set_missed_closure_and_access_guar
         "expected access-closed notice for damaged snapshot agent: {notices:?}"
     );
 }
+
+#[test]
+fn interleaved_agent_rename_survives_recovered_prior_profile_update() {
+    let config = DaemonConfig::for_tests();
+    let (agent_id, bad_profile_seq) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (_, mut agent) = svc
+            .create_session(CreateSessionRequest::new("alpha", "alpha"))
+            .unwrap();
+
+        // Sequence A: healthy runtime profile update with the original alias.
+        agent.set_alias(Some("original-alias".into()));
+        agent.set_model(Some("model-b".into()));
+        agent.set_permission_level_override(Some(AgentPermissionLevel::Yolo));
+        store
+            .append_event(
+                "agent.runtime_profile_updated",
+                Some(agent.id().to_string()),
+                json!({ "agent": agent }),
+            )
+            .unwrap();
+
+        // Sequence B: intervening agent rename recorded as `agent.updated`.
+        agent.set_alias(Some("renamed-after-profile".into()));
+        store
+            .append_event(
+                "agent.updated",
+                Some(agent.id().to_string()),
+                json!({ "agent": agent }),
+            )
+            .unwrap();
+
+        // Sequence C: later runtime profile update becomes unreadable on disk.
+        let bad_profile = store
+            .append_event(
+                "agent.runtime_profile_updated",
+                Some(agent.id().to_string()),
+                json!({}),
+            )
+            .unwrap();
+        (agent.id().to_string(), bad_profile.sequence)
+    };
+    corrupt_event_payload(
+        &config.durable_state_path(),
+        bad_profile_seq,
+        "{truncated-profile-after-rename",
+    );
+
+    let app = DaemonApp::bootstrap(config.clone())
+        .expect("startup must recover prior profile update at its original replay position");
+    let agent = app.agents.get_agent(&agent_id).unwrap();
+    assert_eq!(
+        agent.alias(),
+        Some("renamed-after-profile"),
+        "intervening agent.updated rename must not be clobbered by earlier profile recovery"
+    );
+    assert_eq!(
+        agent.model(),
+        Some("model-b"),
+        "earlier readable runtime profile update must still be restored"
+    );
+    assert_eq!(
+        agent.permission_level_override(),
+        Some(AgentPermissionLevel::Required),
+        "fail-closed permission restriction from the damaged newest profile update must still apply"
+    );
+    assert_eq!(
+        raw_event_payload(&config.durable_state_path(), bad_profile_seq).as_deref(),
+        Some("{truncated-profile-after-rename")
+    );
+}

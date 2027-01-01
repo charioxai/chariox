@@ -1388,6 +1388,52 @@ impl DurableKernelStateStore {
         Ok(events)
     }
 
+    /// Returns only the newest coalesced `session.updated` and `agent.runtime_profile_updated`
+    /// row per `(kind, subject_id)` strictly after `after_sequence`, so resilient startup can
+    /// detect an unreadable newest coalesced row before replay and schedule its latest readable
+    /// predecessor at its original sequence position.
+    pub fn load_latest_coalesced_subject_events(
+        &self,
+        after_sequence: u64,
+    ) -> Result<Vec<ResilientReplayEvent>, DaemonError> {
+        let connection =
+            self.lock_connection("durable_state.load_latest_coalesced_subject_events")?;
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT event.sequence, event.event_id, event.kind, event.subject_id,
+                        event.timestamp_ms, event.payload_json
+                 FROM durable_state_events event
+                 JOIN (
+                   SELECT kind, subject_id, MAX(sequence) AS max_sequence
+                   FROM durable_state_events
+                   WHERE sequence > ?1
+                     AND kind IN ('session.updated', 'agent.runtime_profile_updated')
+                     AND subject_id IS NOT NULL
+                   GROUP BY kind, subject_id
+                 ) latest
+                   ON event.sequence = latest.max_sequence
+                 ORDER BY event.sequence ASC",
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_latest_coalesced_subject_events",
+                message: error.to_string(),
+            })?;
+        let mut rows = statement
+            .query(params![after_sequence as i64])
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_latest_coalesced_subject_events",
+                message: error.to_string(),
+            })?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next().map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.load_latest_coalesced_subject_events",
+            message: error.to_string(),
+        })? {
+            events.push(decode_resilient_replay_event(row));
+        }
+        Ok(events)
+    }
+
     /// Walks backwards through prior events for one `(kind, subject_id)` strictly between
     /// `after_sequence` and `before_sequence`, skipping rows with corrupt JSON. Called only
     /// when a coalesced newest `session.updated` or `agent.runtime_profile_updated` row fails

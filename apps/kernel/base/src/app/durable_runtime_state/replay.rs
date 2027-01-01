@@ -256,6 +256,11 @@ impl<'a> ReplayState<'a> {
         let snapshot_restore_ms = snapshot_started.elapsed().as_millis();
         let replay_started = Instant::now();
         let mut diagnostics = DurableRestoreDiagnostics::default();
+        let mut recovery_by_seq = if resilient {
+            self.resolve_prior_coalesced_recoveries(durable_state, replay_after_sequence)?
+        } else {
+            std::collections::BTreeMap::new()
+        };
         let mut replay_cursor = replay_after_sequence;
         let mut replayed_event_count = 0usize;
         loop {
@@ -268,10 +273,24 @@ impl<'a> ReplayState<'a> {
                     break;
                 }
                 for loaded in events {
-                    replay_cursor = replay_cursor.max(loaded.sequence());
+                    let loaded_sequence = loaded.sequence();
+                    while let Some((&rec_seq, _)) = recovery_by_seq.first_key_value() {
+                        if rec_seq >= loaded_sequence {
+                            break;
+                        }
+                        if let Some((_, recovered)) = recovery_by_seq.pop_first() {
+                            if self
+                                .restore_durable_state_event(&recovered, &mut diagnostics)
+                                .is_ok()
+                            {
+                                replayed_event_count += 1;
+                            }
+                        }
+                    }
+                    recovery_by_seq.remove(&loaded_sequence);
+                    replay_cursor = replay_cursor.max(loaded_sequence);
                     match loaded {
                         crate::durable_state::ResilientReplayEvent::CorruptJson {
-                            sequence,
                             kind,
                             subject_id,
                             ..
@@ -281,8 +300,6 @@ impl<'a> ReplayState<'a> {
                                 &kind,
                                 subject_id.as_deref(),
                                 None,
-                                (replay_after_sequence, sequence),
-                                &mut diagnostics,
                             );
                         }
                         crate::durable_state::ResilientReplayEvent::Valid(event) => {
@@ -321,8 +338,6 @@ impl<'a> ReplayState<'a> {
                                         &event.kind,
                                         event.subject_id.as_deref(),
                                         Some(&event.payload),
-                                        (replay_after_sequence, event.sequence),
-                                        &mut diagnostics,
                                     );
                                 }
                             }
@@ -352,6 +367,16 @@ impl<'a> ReplayState<'a> {
                 }
             }
         }
+        if resilient {
+            for (_, recovered) in recovery_by_seq {
+                if self
+                    .restore_durable_state_event(&recovered, &mut diagnostics)
+                    .is_ok()
+                {
+                    replayed_event_count += 1;
+                }
+            }
+        }
         if replayed_event_count > 0 || (resilient && durable_state.has_startup_set_aside_records())
         {
             self.refresh_restored_session_projections()?;
@@ -376,39 +401,98 @@ impl<'a> ReplayState<'a> {
         })
     }
 
+    fn coalesced_event_is_readable(&self, event: &DurableStateEvent) -> bool {
+        match event.kind.as_str() {
+            "session.updated" => {
+                if durable_payload_entity_belongs_to_other_owner(
+                    event,
+                    "session",
+                    "host_daemon_id",
+                    self.daemon_id,
+                ) {
+                    return true;
+                }
+                if decode_durable_payload_field::<RuntimeSession>(
+                    event,
+                    "session",
+                    "durable_state.restore_session_update",
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                if let Some(states) = event.payload.get("prompt_private_states") {
+                    if serde_json::from_value::<Vec<DurablePromptPrivateState>>(states.clone())
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            "agent.runtime_profile_updated" => decode_durable_payload_field::<AgentInstance>(
+                event,
+                "agent",
+                "durable_state.restore_agent_update",
+            )
+            .is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Resolves the latest readable predecessor for any coalesced `session.updated` or
+    /// `agent.runtime_profile_updated` row whose newest entry is unreadable, keyed by its
+    /// original sequence so replay runs in strict chronological order without clobbering
+    /// intervening updates (such as a later `agent.updated` rename).
+    fn resolve_prior_coalesced_recoveries(
+        &self,
+        durable_state: &DurableKernelStateStore,
+        replay_after_sequence: u64,
+    ) -> Result<std::collections::BTreeMap<u64, DurableStateEvent>, ReplayFailure> {
+        let latest = durable_state.load_latest_coalesced_subject_events(replay_after_sequence)?;
+        let mut recoveries = std::collections::BTreeMap::new();
+        for loaded in latest {
+            let (bad_sequence, kind, subject_id) = match loaded {
+                crate::durable_state::ResilientReplayEvent::CorruptJson {
+                    sequence,
+                    kind,
+                    subject_id,
+                    ..
+                } => (sequence, kind, subject_id),
+                crate::durable_state::ResilientReplayEvent::Valid(event) => {
+                    if self.coalesced_event_is_readable(&event) {
+                        continue;
+                    }
+                    (event.sequence, event.kind, event.subject_id)
+                }
+            };
+            let Some(subject_id) = subject_id else {
+                continue;
+            };
+            if let Ok(candidates) = durable_state.load_prior_subject_events_desc(
+                &kind,
+                &subject_id,
+                replay_after_sequence,
+                bad_sequence,
+            ) {
+                if let Some(candidate) = candidates
+                    .into_iter()
+                    .find(|candidate| self.coalesced_event_is_readable(candidate))
+                {
+                    recoveries.insert(candidate.sequence, candidate);
+                }
+            }
+        }
+        Ok(recoveries)
+    }
+
     fn handle_set_aside_event(
         &self,
         durable_state: &DurableKernelStateStore,
         kind: &str,
         subject_id: Option<&str>,
         payload: Option<&serde_json::Value>,
-        sequence_window: (u64, u64),
-        diagnostics: &mut DurableRestoreDiagnostics,
     ) {
-        let (replay_after_sequence, event_sequence) = sequence_window;
-        // Because resilient restore coalesces `session.updated` and
-        // `agent.runtime_profile_updated` to the highest stored sequence per subject,
-        // a damaged newest row would hide earlier healthy updates. Walk backwards and
-        // apply the latest readable earlier update before applying fail-closed guards.
-        if matches!(kind, "session.updated" | "agent.runtime_profile_updated") {
-            if let Some(subject) = subject_id {
-                if let Ok(candidates) = durable_state.load_prior_subject_events_desc(
-                    kind,
-                    subject,
-                    replay_after_sequence,
-                    event_sequence,
-                ) {
-                    for candidate in candidates {
-                        if self
-                            .restore_durable_state_event(&candidate, diagnostics)
-                            .is_ok()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
         let mut room_id = crate::durable_state::startup_set_aside::extract_event_room_id(
             kind, subject_id, payload,
         );
