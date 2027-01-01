@@ -36,7 +36,7 @@ for (const compact of [false, true]) {
     await shell.click(choice)
     const choices = '[role="menu"][aria-label="Tell Orchard choices"] [role="menuitemradio"]'
     const options = [...shell.doc.querySelectorAll(choices)]
-    assert.deepEqual(options.map(option => option.textContent), ["Not", "When there is a result", "After every turn"])
+    assert.deepEqual(options.map(option => option.textContent), ["Never", "When there is a result", "After every turn"])
     assert.deepEqual(options.map(option => option.getAttribute("aria-checked")), ["true", "false", "false"])
     const mode = compact ? "every_turn" : "results"
     await shell.click(`${choices}[data-choice="${mode}"]`)
