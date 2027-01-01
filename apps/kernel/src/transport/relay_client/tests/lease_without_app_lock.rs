@@ -610,3 +610,38 @@ fn row2774_a_copy_whose_room_is_deleted_is_released() {
         connected.stop().await;
     });
 }
+
+#[test]
+fn row2774_cancelling_a_pending_borrow_releases_its_own_lease() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("cancel-pending-borrow", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let connected = connected().await;
+        let home = &connected.home;
+        let busy = home.worker.lock().await;
+        let sender = home.clone();
+        let request = connected.borrow("withdrawn");
+        let borrowing = tokio::spawn(async move { sender.send("withdraw", request).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!borrowing.is_finished());
+        borrowing.abort();
+        assert!(borrowing.await.unwrap_err().is_cancelled());
+        drop(busy);
+        // A later borrow on the same worker completes after the first command has settled.
+        let result = home.send("kept", connected.borrow("kept")).await;
+        assert!(
+            matches!(result, Ok(LocalDaemonResponse::AgentSpawned { .. })),
+            "{result:?}"
+        );
+        let agents = home
+            .router
+            .runtime_state()
+            .owned
+            .agent_store
+            .get_session_agents(connected.room.id());
+        assert!(!agents.iter().any(|a| a.alias() == Some("withdrawn")));
+        assert_eq!(home.agents_on_the_worker().await, 1);
+        connected.stop().await;
+    });
+}
