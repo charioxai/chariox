@@ -844,3 +844,77 @@ test("row 2325: undoing removal of an online or reconnecting machine never sends
     )
   } finally { await navigator.close() }
 })
+
+test("row 2325: undoKernelRemoval skips shared kernels so a connected shared Room kernel never blocks Undo", async () => {
+  const cloud = "https://cloud.test/account/realm"
+  const directory = new FakeDirectory()
+  const oldMac = entry("old", { machineId: "m-old", machineName: "old-mac", presence: "offline", lastSeenAt: 10 })
+  const sharedPeer = entry("shared-peer", { machineId: "m-shared", machineName: "teammate-box", shared: true })
+  directory.entries = [entry("home", { machineId: "m-home", machineName: "studio" }), sharedPeer]
+  let offlineOnHome: { machine_id: string; display_name: string; last_seen_ms: number; directory: string }[] = []
+  const homeLink = new FakeLink(kernelId("home"))
+  homeLink.machinesAnswer = request => {
+    if ("ListRemoteMachines" in request) return { RemoteMachinesListed: { directory: cloud, machines: [], offline_machines: offlineOnHome } }
+    if ("ApproveRemoteMachine" in request) {
+      const body = request.ApproveRemoteMachine as { machine_ref: string; forgotten_only?: boolean }
+      if (body.machine_ref === "m-old" && body.forgotten_only === true) {
+        offlineOnHome = [{ machine_id: "m-old", display_name: "old-mac", last_seen_ms: 10, directory: cloud }]
+        return { RemoteMachineApproved: { machine: { machine_id: "m-old", display_name: "old-mac", presence: "reconnecting", trust_status: "approved", pending: false } } }
+      }
+      return Object.assign(new Error("no matching forgotten machine"), { code: "local_transport_error" })
+    }
+    return {}
+  }
+  const sharedLink = new FakeLink(kernelId("shared-peer"))
+  sharedLink.machinesAnswer = request => {
+    if ("ApproveRemoteMachine" in request) {
+      return Object.assign(new Error("Collaborators cannot approve remote machines."), { code: "forbidden" })
+    }
+    return {}
+  }
+  const links = new Map([
+    ["home", homeLink],
+    ["shared-peer", sharedLink],
+    ["old", new FakeLink(kernelId("old"))],
+  ])
+  const pending: { targetId: string; kernelName: string; removedAt: string; undoUntil: string; machineId?: string }[] = [{
+    targetId: "target-old",
+    kernelName: "old-mac",
+    removedAt: "2027-01-01T14:00:00.000Z",
+    undoUntil: "2027-01-02T14:00:00.000Z",
+    machineId: "m-old",
+  }]
+  let cloudUndone = 0
+  const navigator = startNavigator({
+    directory: {
+      list: () => directory.list(),
+      onChanged: listener => directory.onChanged(listener),
+      listPendingRemovals: async () => pending.map(item => ({ ...item })),
+      undoRemoval: async removal => {
+        cloudUndone++
+        const idx = pending.findIndex(item => item.targetId === removal.targetId)
+        if (idx >= 0) pending.splice(idx, 1)
+        directory.entries = [...directory.entries, oldMac]
+      },
+    },
+    openKernelLink: id => links.get(id)!,
+  })
+  try {
+    await settle()
+    homeLink.setStatus({ state: "ready", protocol: webMinimumKernelProtocol })
+    sharedLink.setStatus({ state: "ready", protocol: webMinimumKernelProtocol })
+    await settle()
+
+    await navigator.undoKernelRemoval!(pending[0]!)
+    await settle()
+
+    assert.equal(cloudUndone, 1, "Undo must complete when only a shared kernel would refuse ApproveRemoteMachine")
+    assert.equal(pending.length, 0)
+    assert.deepEqual(
+      sharedLink.requests.filter(request => "ApproveRemoteMachine" in request),
+      [],
+      "shared kernel must never receive ApproveRemoteMachine during Undo",
+    )
+    assert.deepEqual(offlineMachines(navigator.machines.get(), navigator.kernels.get()).map(m => m.machineId), ["m-old"])
+  } finally { await navigator.close() }
+})

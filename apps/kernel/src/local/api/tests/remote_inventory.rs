@@ -396,7 +396,7 @@ fn forgotten_offline_machine_survives_restart_within_24h_and_is_restored_by_appr
             .all(|entry| entry.machine_id != "machine-offline-undo"));
     }
 
-    // Second kernel instance simulates a restart (empty in-memory forgotten_remote_machines).
+    // Second kernel instance simulates a restart reading the forgotten entry solely from disk.
     let restarted = LocalRouterTestHarness::with_config(DaemonConfig::for_tests());
     // Seed two stale pre-undo directory reads without the machine to ensure restore clears them.
     restarted.with_app_mut(|app| {

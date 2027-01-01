@@ -1620,8 +1620,8 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
     use tokio_tungstenite::tungstenite::Message;
 
     let f = fixture("remote-undo-forget");
-    // Target kernel B has its own KernelRuntimeState (so its own forgotten_remote_machines map),
-    // completely separate from caller kernel A's forgotten_remote_machines.
+    // Target kernel B runs a separate DaemonApp/router from caller kernel A; the undo list lives
+    // in persisted DaemonConfig rather than per-instance in-memory state.
     let target_app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
     let target_router = Arc::new(CommandRouter::with_interactive_capacity(
         Arc::new(Mutex::new(target_app)),

@@ -1586,8 +1586,11 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
           const needsRestore = !online.has(machineId)
             && !(currentMachines.phase === "known" && machineId in currentMachines.listed)
           if (needsRestore) {
+            const knownKernels = kernels.get().byId
             const readyConnections = [...connections.entries()].filter(([id, connection]) =>
-              connection.link.status().state === "ready" && !machinesRefused.has(id))
+              connection.link.status().state === "ready"
+              && !machinesRefused.has(id)
+              && !knownKernels[id]?.shared)
             if (readyConnections.length > 0) {
               const request = approveMachineRequest(machineId, { forgottenOnly: true })
               const notForgotten = (message: string, code?: string | null) =>
