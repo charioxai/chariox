@@ -91,11 +91,11 @@ export const appViewStyles = `
     height: var(--touch-target);
   }
   .terminal-os .app-view-footer .app-project-controls .app-view-footer-btn {
-    height: var(--touch-target); font-size: var(--ui-text-small);
+    height: var(--touch-target); font-size: var(--ui-text-small) !important;
   }
-  .terminal-os .app-project-status {
+  .terminal-os .workspace-app-view .app-project-controls .app-project-status {
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-    white-space: normal; font-size: var(--ui-text-small); line-height: 1.2;
+    white-space: normal; font-size: var(--ui-text-small) !important; line-height: 1.2;
   }
 }
 .terminal-os .app-view-agent-controls { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: var(--density-row); padding: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); background: var(--chrome); }
