@@ -518,15 +518,34 @@ impl super::KernelRuntimeOwnedState {
                 .get_run_for_agent(session_id, agent_id)
                 .map(|run| run.id().to_string())
         });
-        let live_run_session = live_run_id
+        let live_run = live_run_id
             .as_deref()
-            .and_then(|run_id| self.provider_store.get_run(run_id).ok())
+            .and_then(|run_id| self.provider_store.get_run(run_id).ok());
+        let live_run_session = live_run
+            .as_ref()
             .and_then(|run| run.provider_session_id().map(str::to_string));
-        let rotated_native_session = live_run_session.as_deref().is_some_and(|current| {
-            pre_clear_session
-                .as_deref()
-                .is_some_and(|pre| pre != current)
+        // Only Claude natively rotates its provider session on /clear, and even then only
+        // when the live session ID never answered this agent before /clear (so switching
+        // Codex T1 -> Claude -> Codex T1 -> /clear or returning to an old Claude session
+        // can never look rotated just because the last pre-clear answer was another provider).
+        let live_run_is_claude = live_run.as_ref().is_some_and(|run| {
+            crate::provider::canonical_provider_family(run.provider()) == Some("claude")
         });
+        let session_used_before_clear = live_run_session.as_deref().is_some_and(|current| {
+            pre_clear_session.as_deref() == Some(current)
+                || self
+                    .operational_history_store
+                    .load_session_events(session_id, Some(agent_id))
+                    .map(|events| {
+                        events.iter().any(|event| {
+                            event.prompt_id.as_deref() != Some(prompt_id)
+                                && event.provider_session_id.as_deref() == Some(current)
+                        })
+                    })
+                    .unwrap_or(true)
+        });
+        let rotated_native_session =
+            live_run_is_claude && live_run_session.is_some() && !session_used_before_clear;
         let agent_provider =
             self.agent_store.get_agent(agent_id).ok().map(|agent| {
                 crate::provider::adapter_key_for_provider(agent.provider()).to_string()
@@ -534,7 +553,7 @@ impl super::KernelRuntimeOwnedState {
         let stale_session = if rotated_native_session {
             None
         } else {
-            pre_clear_session.as_deref().or(live_run_session.as_deref())
+            live_run_session.as_deref().or(pre_clear_session.as_deref())
         };
         let stale_provider_session = agent_provider.as_deref().zip(stale_session);
         if let Err(error) = self
@@ -2458,6 +2477,83 @@ mod tests {
             "Claude run that rotated its native session on /clear must not be retired"
         );
         assert_eq!(kept.provider_session_id(), Some("session-new"));
+    }
+
+    #[tokio::test]
+    async fn row_3349_switch_back_to_prior_provider_then_clear_still_retires_run() {
+        // Order from review: Codex T1 answers -> Claude S1 answers -> switch back to Codex
+        // (restoring T1) -> /clear as the very first prompt. T1 differs from the LAST answering
+        // session (Claude S1), yet T1 is an old unrotated Codex thread and MUST be retired.
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture
+            .runtime
+            .owned
+            .agent_store
+            .write()
+            .set_agent_runtime_profile_with_account_profile(
+                &fixture.agent_id,
+                "codex",
+                None,
+                None,
+                None,
+                crate::provider::ProviderResumeState::from_codex_thread_id("thread-T1"),
+            )
+            .unwrap();
+        fixture.user(1, "codex secret 8812");
+        fixture.output(2, "run-codex-1", "codex", Some("thread-T1"), "noted 8812");
+        fixture.user(3, "claude turn");
+        fixture.output(4, "run-claude-1", "claude", Some("claude-S1"), "ok");
+
+        // Switch back to Codex: live run restored with thread-T1, then /clear is the first prompt.
+        let restored_codex = fixture
+            .run("run-codex-return", "codex", Some("thread-T1"))
+            .projected_for_home_agent(fixture.session_id.clone(), fixture.agent_id.clone());
+        fixture
+            .runtime
+            .owned
+            .provider_store
+            .write()
+            .insert_run_for_test(restored_codex);
+        fixture.user(5, "/clear");
+        fixture.answer_of(6, "prompt-5", "cleared");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-5",
+            "/clear",
+            Some("run-codex-return"),
+        );
+
+        let after_clear = fixture
+            .runtime
+            .owned
+            .provider_store
+            .get_run("run-codex-return")
+            .unwrap();
+        assert!(
+            after_clear.settings_stale(),
+            "returning to prior Codex thread T1 and running /clear must mark the live run stale"
+        );
+        assert_eq!(
+            after_clear.provider_session_id(),
+            None,
+            "returning to prior Codex thread T1 and running /clear must clear provider_session_id"
+        );
+        fixture
+            .runtime
+            .retire_stale_local_run_after_turn_end(&fixture.session_id, &fixture.agent_id)
+            .await;
+        let retired = fixture
+            .runtime
+            .owned
+            .provider_store
+            .get_run("run-codex-return")
+            .unwrap();
+        assert_eq!(
+            retired.state(),
+            crate::provider::ProviderRunState::Ended,
+            "restored Codex thread T1 must retire at turn end so the next turn starts a new thread"
+        );
     }
 
     #[tokio::test]
