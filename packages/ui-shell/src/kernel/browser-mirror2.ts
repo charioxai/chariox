@@ -21,7 +21,7 @@ import { browserTabShortcut, browserTabShortcutEvent } from '../kernel-browser/t
 import { supportsPointerCursor } from '../kernel-browser/mirror-policy.js'
 import { focusBeyond, isPaneKey, leavePageByPaneKey, pageKeyExit } from '../kernel-browser/page-key-exit.js'
 import { getCurrentMirrorKeyboardTarget, isPhoneFieldDictating, isPhoneKeyboardActive, notifyBrowserHardwareKey, notifyBrowserKeyboardContextChange, notifyBrowserKeyboardFocus, notifyBrowserKeyboardTap, type BrowserDictationKey, type BrowserKeyboardTarget } from '../kernel-browser/phone-keyboard-sink.js'
-import { hideViewerControls, isRegionOverlay, keepRegionSurfaceLayout, raisePatches, releasePatch, syncFullscreenPatches } from './browser-mirror2-region-surface.js'
+import { hideViewerControls, inPlaceHoldArea, isRegionOverlay, keepRegionSurfaceLayout, raisePatches, refreshInPlaceHold, releaseOverlayPatch, releasePatch, syncFullscreenPatches } from './browser-mirror2-region-surface.js'
 import { isTileInk, paddingOrigin, paintTileInk, tileOutsideBox } from './browser-mirror2-tile-ink.js'
 import type { Mirror2RegionSend, Mirror2RegionSlot } from './browser-mirror2-regions.js'
 import { isIndependentBodyScroller, Mirror2Wheel } from './browser-mirror2-wheel.js'
@@ -2113,7 +2113,7 @@ export class BrowserMirror2Renderer {
     }
     return ''
   }
-  private scrollSyncPending(): boolean { return this.scrollFrame !== 0 || this.scrollTargets.size > 0 || [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId) || this.queue.some(q => q.action.kind === 'scroll_to' && q.epoch.document_id === this.documentId) }
+  private scrollSyncPending(): boolean { return this.wheel.hasActive() || this.scrollFrame !== 0 || this.scrollTargets.size > 0 || [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId) || this.queue.some(q => q.action.kind === 'scroll_to' && q.epoch.document_id === this.documentId) }
   // While the viewer owns a scroller, kernel reports for that scroller may predate its scroll_to.
   // Ownership is tracked per scroller so scrolling one container never stalls another's kernel scroll.
   private scrollTargetKey(target: Node): string | null | undefined {
@@ -3158,7 +3158,7 @@ export class BrowserMirror2Renderer {
         })
       }
     }
-    this.regionSlots?.suspendForScroll?.(target)
+    this.regionSlots?.suspendForScroll?.(target, fromWheel ? 32 : undefined)
   }
   private sendScrollPosition(target: Node): void {
     const doc = target.nodeType === 9 ? target as Document : null, id = this.ids.get(target)
@@ -4485,16 +4485,26 @@ export class BrowserMirror2Renderer {
     const element = this.dom.get(tile.node_id) as HTMLElement | undefined; if (!element) return
     const shown = this.tileUrls.get(tile.node_id), shownBox = this.tileBoxes.get(tile.node_id)
     const record = this.records.get(tile.node_id)
-    // Row 2842: kernel-driven eviction of an off-screen <video> still (CLEAR_STILL) immediately frees its blob
-    // and clears its background-image so viewer and kernel stay in exact lockstep.
+    // Row 2842 + Row 3058: kernel-driven eviction of an off-screen <video> PNG still (CLEAR_STILL) frees its blob
+    // and clears tileUrls so viewer and kernel stay in exact lockstep, while preserving any in-place last-frame
+    // JPEG hold captured from live playback so scroll-back (pass 2) never flashes grey.
     if (tile.data_base64 === CLEAR_STILL && record?.kind === 'tile' && record.tag === 'video') {
-      releasePatch(element)
+      releaseOverlayPatch(element)
       if (shown?.startsWith('blob:')) URL.revokeObjectURL(shown)
       const under = this.tileUnder.get(tile.node_id)
       if (under?.url.startsWith('blob:')) URL.revokeObjectURL(under.url)
       this.tileUrls.delete(tile.node_id); this.tileBoxes.delete(tile.node_id); this.clearTiles.delete(tile.node_id); this.tileTurns.delete(tile.node_id); this.tileUnder.delete(tile.node_id)
       this.restoreAuthored(record, element)
+      refreshInPlaceHold(element)
       return
+    }
+    // Row 3058 / nytimes second pass: do not replace a full cached <video> picture or in-place last-frame hold
+    // with a viewport-clipped sliver captured while the video is scrolling out of view.
+    if (record?.kind === 'tile' && record.tag === 'video') {
+      const [recW, recH] = record.size ?? [0, 0]
+      const partial = recW > 0 && recH > 0 && (tile.width < recW - 4 || tile.height < recH - 4)
+      const existingArea = Math.max(shownBox ? shownBox.width * shownBox.height : 0, inPlaceHoldArea(element))
+      if (partial && existingArea > tile.width * tile.height * 1.05) return
     }
     // The sandbox paints a canvas through its CSS background. A small first
     // still can paint without a blob fetch. Canonicalize before putting it in CSS.

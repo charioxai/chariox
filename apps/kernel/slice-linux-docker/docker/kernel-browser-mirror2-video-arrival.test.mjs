@@ -12,6 +12,7 @@ import vm from 'node:vm';
 import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
 import * as mirrorMod from './kernel-browser-mirror2.mjs';
 import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
+import { MirrorFrames, rebaseId } from './kernel-browser-mirror2-frames.mjs';
 import { encodePng } from './kernel-browser-pixels.mjs';
 const { Mirror2, MAX_NEAR_VIDEO_STILLS } = mirrorMod;
 
@@ -723,4 +724,248 @@ test('PR #4889 P2: video_ready_gen wakes credit build before and inside long-pol
   assert.equal(pktB.tiles?.length, 1);
   assert.equal(pktB.tiles[0].node_id, 'n5');
   assert.equal(pktB.tiles[0].data_base64, 'STILL_n5_GEN_2');
+});
+
+test('Row 3058: child-frame observer emits loadeddata video_ready_gen and readyVideo, MirrorFrames.opaqueBoxes emits near-viewport child videos (skipping far/non-media), and Mirror2.tiles pre-captures them in the child world', async () => {
+  // 1. Child-frame observer (window !== window.top): ready <video> inside iframe sets readyVideo:true and bumps video_ready_gen on loadeddata.
+  const { obs: childObs, snap: childSnap, doc: childDoc, videoNodes } = makeObserverHarness([
+    { id: 'embed-v', rect: { x: 0, y: 0, width: 480, height: 270 }, readyState: 1, videoWidth: 0, videoHeight: 0 },
+  ], 480, 270);
+  // Make the child harness look like an iframe (window !== window.top) by running a second harness with top !== win.
+  childObs.dispose();
+  const makeChildObserver = () => {
+    class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+    class FakePerformanceObserver { observe() {} disconnect() {} }
+    class FakeDOMMatrixReadOnly { constructor() { this.is2D = true; this.a = 1; this.b = 0; this.c = 0; this.d = 1; } }
+    const defaultStyle = {
+      display: 'block', visibility: 'visible', opacity: '1', position: 'static',
+      overflowX: 'visible', overflowY: 'visible', transform: 'none', perspective: 'none',
+      filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+      contain: 'none', willChange: 'auto', contentVisibility: 'visible', mixBlendMode: 'normal',
+      fontFamily: 'sans-serif', paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+      borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
+    };
+    const listeners = new Map();
+    const doc = {
+      nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'embed',
+      baseURI: 'http://embed.test/', location: { href: 'http://embed.test/', hash: '' },
+      styleSheets: [], adoptedStyleSheets: [],
+      fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+      activeElement: null,
+      addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
+      removeEventListener(t, fn) { const l = listeners.get(t); if (l) { const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); } },
+      dispatch(t, target) { for (const fn of [...(listeners.get(t) ?? [])]) fn({ target }); },
+      getSelection: () => null, visibilityState: 'visible',
+    };
+    const all = [];
+    const mk = (tag, parent, rect, extra = {}) => {
+      const attrs = extra.id ? [{ name: 'id', value: extra.id }] : [];
+      const node = {
+        nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+        attributes: attrs, childNodes: [], children: [], validity: { customError: false }, validationMessage: '',
+        parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null, ownerDocument: doc,
+        isConnected: true, assignedSlot: null, shadowRoot: null, scrollLeft: 0, scrollTop: 0,
+        scrollWidth: rect.width, scrollHeight: rect.height, clientLeft: 0, clientTop: 0,
+        clientWidth: rect.width, clientHeight: rect.height, offsetWidth: rect.width, offsetHeight: rect.height,
+        readyState: extra.readyState ?? 0, videoWidth: extra.videoWidth ?? 0, videoHeight: extra.videoHeight ?? 0,
+        paused: extra.paused ?? false, ended: false, currentTime: extra.currentTime ?? 0, controls: false,
+        getAttribute: n => attrs.find(a => a.name === n)?.value ?? null, hasAttribute: n => attrs.some(a => a.name === n),
+        getRootNode: () => doc, getBoundingClientRect: () => ({ ...rect, left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height }),
+        matches: () => false, querySelectorAll: () => [], _style: { ...defaultStyle },
+      };
+      if (parent) { parent.childNodes.push(node); parent.children.push(node); }
+      all.push(node);
+      return node;
+    };
+    const html = mk('html', null, { x: 0, y: 0, width: 480, height: 270 }); html.parentNode = doc;
+    const body = mk('body', html, { x: 0, y: 0, width: 480, height: 270 });
+    const vid = mk('video', body, { x: 0, y: 0, width: 480, height: 270 }, { id: 'ev', readyState: 1, videoWidth: 0, videoHeight: 0 });
+    doc.documentElement = html; doc.body = body; doc.childNodes = [html]; doc.children = [html]; doc.scrollingElement = html;
+    doc.getElementsByTagName = t => t === '*' ? all : all.filter(n => n.localName === t);
+    doc.querySelectorAll = () => []; doc.elementsFromPoint = () => [];
+    const win = {
+      document: doc, innerWidth: 480, innerHeight: 270, scrollX: 0, scrollY: 0, devicePixelRatio: 1,
+      AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, ShadowRoot: function ShadowRoot() {},
+      visualViewport: { pageLeft: 0, pageTop: 0, scale: 1, width: 480, height: 270, addEventListener() {}, removeEventListener() {} },
+      addEventListener(t, fn) { doc.addEventListener(t, fn); }, removeEventListener(t, fn) { doc.removeEventListener(t, fn); },
+      getComputedStyle: el => el._style ?? defaultStyle, MutationObserver: FakeMutationObserver,
+      PerformanceObserver: FakePerformanceObserver, DOMMatrixReadOnly: FakeDOMMatrixReadOnly, CSSStyleSheet: class {},
+      performance: { now: () => 100, getEntriesByType: () => [] }, setTimeout, clearTimeout,
+      requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout, URL,
+    };
+    win.window = win;
+    win.top = {}; // cross-origin child frame: window !== window.top
+    win.parent = win.top;
+    doc.defaultView = win;
+    vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
+    const obs = win.__charioxMirror2.get('s-child');
+    obs.snapshot([], {});
+    return { obs, doc, vid };
+  };
+  const ch = makeChildObserver();
+  try {
+    ch.vid.readyState = 4; ch.vid.videoWidth = 640; ch.vid.videoHeight = 360;
+    ch.doc.dispatch('loadeddata', ch.vid);
+    const d1 = ch.obs.drain();
+    assert.ok((d1.video_ready_gen ?? 0) >= 1, 'child-frame loadeddata must bump video_ready_gen');
+    const boxes = Array.from(ch.obs.opaqueBoxes());
+    assert.equal(boxes.length, 1);
+    assert.equal(boxes[0].video, true, 'child-frame visible <video> must emit video:true');
+    assert.equal(boxes[0].readyVideo, true, 'child-frame ready <video> must emit readyVideo:true');
+  } finally {
+    ch.obs.dispose();
+  }
+
+  // 2. MirrorFrames.opaqueBoxes() emits near-viewport off-screen child videos (tagged video:true, nearVideo:true),
+  //    preserves video:true on visible child videos, and skips far-offscreen & zero-opaque child frames.
+  const queriedChildren = [];
+  const childNear = { ref: '__cNear', frame: { id: 'f-near' } };
+  const childFar = { ref: '__cFar', frame: { id: 'f-far' } };
+  const childEmpty = { ref: '__cEmpty', frame: { id: 'f-empty' } };
+  const childVis = { ref: '__cVis', frame: { id: 'f-vis' } };
+  const topWorld = { ref: '__top' };
+  const mockMirror = {
+    host: { pageSize: () => ({ width: 1200, height: 600 }) },
+    evaluate: async (world, expr) => {
+      if (world === topWorld && expr.includes('.frameRects(')) {
+        return {
+          n10: [100, 100, 480, 270],  // visible
+          n11: [100, 750, 480, 270],  // near-viewport (150 px below 600 px viewport)
+          n12: [100, 700, 480, 270],  // near-viewport but opaqueCount=0 -> MUST SKIP
+          n13: [100, 2400, 480, 270], // far off-screen (> 1.25*600=750 below fold) -> MUST SKIP
+        };
+      }
+      if (world === topWorld && expr.includes('.frameOrigin("n10")')) return [100, 100, 1, 1];
+      if (world === topWorld && expr.includes('.frameOrigin("n11")')) return [100, 750, 1, 1];
+      if (expr.includes('.opaqueBoxes()')) {
+        queriedChildren.push(world.ref);
+        if (world === childVis) return [{ id: 'n5', box: [0, 0, 480, 270], video: true, readyVideo: true }];
+        if (world === childNear) return [{ id: 'n6', box: [0, 0, 480, 270], video: true, readyVideo: true }];
+        return [];
+      }
+      return null;
+    },
+  };
+  const frames = new MirrorFrames(mockMirror);
+  const stream = {
+    tab_id: 't1',
+    frames: new Map([
+      ['n10', { slot: 1, owner: 'n10', hostSlot: 0, child: childVis, opaqueCount: 1 }],
+      ['n11', { slot: 2, owner: 'n11', hostSlot: 0, child: childNear, opaqueCount: 1 }],
+      ['n12', { slot: 3, owner: 'n12', hostSlot: 0, child: childEmpty, opaqueCount: 0 }],
+      ['n13', { slot: 4, owner: 'n13', hostSlot: 0, child: childFar, opaqueCount: 1 }],
+    ]),
+    frameSlots: new Map([
+      [1, { slot: 1, owner: 'n10', hostSlot: 0, child: childVis, opaqueCount: 1 }],
+      [2, { slot: 2, owner: 'n11', hostSlot: 0, child: childNear, opaqueCount: 1 }],
+      [3, { slot: 3, owner: 'n12', hostSlot: 0, child: childEmpty, opaqueCount: 0 }],
+      [4, { slot: 4, owner: 'n13', hostSlot: 0, child: childFar, opaqueCount: 1 }],
+    ]),
+  };
+  const frameBoxes = await frames.opaqueBoxes(stream, topWorld, { width: 1200, height: 600 });
+  assert.deepEqual(queriedChildren.sort(), ['__cNear', '__cVis'], 'must query only visible and near-viewport media child frames (never far or opaqueCount=0)');
+  const visBox = frameBoxes.find(b => b.id === rebaseId('n5', 1));
+  const nearBox = frameBoxes.find(b => b.id === rebaseId('n6', 2));
+  assert.ok(visBox && visBox.video === true && !visBox.nearVideo, 'visible child video must preserve video:true');
+  assert.ok(nearBox && nearBox.video === true && nearBox.nearVideo === true, 'near-viewport off-screen child ready video must emit video:true + nearVideo:true');
+
+  // 3. Mirror2.tiles() pre-captures near-viewport cross-origin child video by calling elementPixels in childNear's world!
+  const elementWorldCalls = [];
+  let screenshotCalls = 0;
+  const host = {
+    h264: true, chromium: { display: ':99' }, browser: {}, displays: new Map(),
+    scales: new Map([['t1', 1]]), pageSize: () => ({ width: 1200, height: 600 }),
+    screenshot: async () => { screenshotCalls++; return { data_base64: 'NO' }; },
+  };
+  const mirror = new Mirror2({ host, streams: new Map() });
+  mirror.regions = new Mirror2Regions(mirror);
+  mirror.frames = { opaqueBoxes: async () => [nearBox] };
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('.opaqueBoxes(')) return [];
+    const m = /\.elementPixels\("([^"]+)",(\d+),(\d+)\)/.exec(expr);
+    if (m) {
+      elementWorldCalls.push({ ref: w.ref, id: m[1] });
+      return { x: 0, y: 0, width: 480, height: 270, data_base64: `CHILD_STILL_${m[1]}`, opaque: true };
+    }
+    if (expr.includes('.coveredBy(')) return {};
+    return null;
+  };
+  const sTiles = {
+    id: 'm-child', tilesAt: 0, movedAt: 0, tileKeys: '', tilesPending: false,
+    scrollTilesPending: false, frames: stream.frames, frameSlots: stream.frameSlots,
+  };
+  const preChildTiles = await mirror.tiles(topWorld, { tab_id: 't1', document_id: 'd1' }, sTiles, true, true, false, false);
+  assert.equal(preChildTiles.length, 1, 'near-viewport cross-origin child video must be pre-captured before scrolling in');
+  assert.equal(preChildTiles[0].node_id, rebaseId('n6', 2));
+  assert.equal(preChildTiles[0].data_base64, 'CHILD_STILL_n6');
+  assert.deepEqual(elementWorldCalls, [{ ref: '__cNear', id: 'n6' }], 'must call elementPixels inside the child frame world with localId');
+  assert.equal(screenshotCalls, 0, 'cross-origin near-video pre-capture must never trigger Page.captureScreenshot');
+});
+
+test('Row 3058: MirrorFrames.drain propagates child video_ready_gen into videoReadyGrew and scrollTilesDue settles at 50ms without flooding mid-scroll', async () => {
+  const childWorld = { ref: '__c1', frame: { id: 'f1' }, connection: { send: async () => ({ frameTree: { frame: { id: 'f1', loaderId: 'L1' } } }) }, sessionId: 's1' };
+  const fakeMirror = {
+    evaluate: async () => ({
+      ops: [], changed: [], resources: [], focused: null, focus_visible: false, selection: null,
+      scroll: [0, 0], fragment: null, revision: 1, opaque: true, opaque_count: 1, media_playing: true,
+      video_ready_gen: 1, snapshot_complete: true, font_failures: [], sheets: [], loaded: 0, title: 'p',
+    }),
+    markClosedHosts: async () => false,
+    host: { pageSize: () => ({ width: 1200, height: 600 }) },
+  };
+  const frames = new MirrorFrames(fakeMirror);
+  const entry = { slot: 1, owner: 'n10', child: childWorld, loaderId: 'L1', hostSlot: 0, depth: 1, documentId: rebaseId('n1', 1), scroll: '[0,0]', fragment: null, focus: {}, playing: false, opaqueCount: 1, videoReadyGen: 0, pendingSheets: [] };
+  const s = { frames: new Map([['n10', entry]]), frameSlots: new Map([[1, entry]]) };
+  const drained = await frames.drain(s, {}, { tab_id: 't1' }, false);
+  assert.equal(drained.videoReadyGrew, true, 'child frame video_ready_gen increment must bubble videoReadyGrew:true');
+  assert.equal(entry.videoReadyGen, 1);
+
+  const mirror = new Mirror2({ host: { pageSize: () => ({ width: 1200, height: 600 }) }, streams: new Map() });
+  const now = Date.now();
+  const sScroll = { scrollTilesPending: true, movedAt: now - 40 };
+  assert.equal(mirror.scrollingTiles(sScroll), true, 'must stay in scrollingTiles at 40ms so slow-phone scroll glides do not flood stills');
+  assert.equal(mirror.scrollTilesDue(sScroll), false, 'must not fire scrollTilesDue at 40ms');
+  sScroll.movedAt = now - 75;
+  assert.equal(mirror.scrollingTiles(sScroll), false, 'scrollTiles settle must finish by 75ms (65ms window instead of 150ms)');
+  assert.equal(mirror.scrollTilesDue(sScroll), true, 'scrollTilesDue must fire promptly by 75ms');
+});
+
+test('Row 3058 security: near-viewport cross-origin pre-capture never reads unattached foreign frames, invisible iframes, or protected/masked elements inside child frames', async () => {
+  const queried = [];
+  const childHidden = { ref: '__cHidden', frame: { id: 'f-hid' } };
+  const childProtected = { ref: '__cProt', frame: { id: 'f-prot' } };
+  const topWorld = { ref: '__top' };
+  const frames = new MirrorFrames({
+    host: { pageSize: () => ({ width: 1200, height: 600 }) },
+    evaluate: async (world, expr) => {
+      if (world === topWorld && expr.includes('.frameRects(')) {
+        // frameRects returns null for invisible/opacity:0/display:none parent iframes
+        return { n10: null, n11: [100, 720, 480, 270] };
+      }
+      if (world === topWorld && expr.includes('.frameOrigin("n11")')) return [100, 720, 1, 1];
+      if (expr.includes('.opaqueBoxes()')) {
+        queried.push(world.ref);
+        // Only returns non-video / foreign / non-ready boxes (e.g. a masked/protected target is never kind='tile' so never readyVideo)
+        return [
+          { id: 'n2', box: [0, 0, 200, 40], foreign: true },
+          { id: 'n3', box: [0, 50, 200, 100] }, // canvas or non-ready element (no readyVideo)
+        ];
+      }
+      return null;
+    },
+  });
+  const stream = {
+    tab_id: 't1',
+    frames: new Map([
+      ['n10', { slot: 1, owner: 'n10', hostSlot: 0, child: childHidden, opaqueCount: 1 }],
+      ['n11', { slot: 2, owner: 'n11', hostSlot: 0, child: childProtected, opaqueCount: 1 }],
+    ]),
+    frameSlots: new Map([
+      [1, { slot: 1, owner: 'n10', hostSlot: 0, child: childHidden, opaqueCount: 1 }],
+      [2, { slot: 2, owner: 'n11', hostSlot: 0, child: childProtected, opaqueCount: 1 }],
+    ]),
+  };
+  const boxes = await frames.opaqueBoxes(stream, topWorld, { width: 1200, height: 600 });
+  assert.deepEqual(queried, ['__cProt'], 'invisible parent iframe must never be queried for near-viewport pre-capture');
+  assert.equal(boxes.length, 0, 'foreign and non-readyVideo boxes in a near-viewport child frame must never be emitted');
 });

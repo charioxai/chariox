@@ -10,7 +10,7 @@
 import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
 
 export const FRAME_SLOT = 1e9, KEY_SLOT = 1e6;
-const MAX_FRAMES = 16, MAX_DEPTH = 4, WORLD = 'chariox-mirror-frame';
+const MAX_FRAMES = 16, MAX_DEPTH = 4, WORLD = 'chariox-mirror-frame', NEAR_VIDEO_VIEWPORTS = 1.25, MAX_NEAR_VIDEO_FRAMES = 4;
 export const rebaseId = (id, slot) => slot ? `n${slot * FRAME_SLOT + Number(id.slice(1))}` : id;
 export const rebaseKey = (key, slot) => slot ? `r${slot * KEY_SLOT + Number(key.slice(1))}` : key;
 export const slotOf = id => Math.floor(Number(id.slice(1)) / FRAME_SLOT);
@@ -60,6 +60,19 @@ const rectVisibleArea = (rect, viewport) => {
   if (!Array.isArray(rect) || rect.length !== 4 || !viewport || !(viewport.width > 0 && viewport.height > 0)) return 0;
   const [, , w, h] = intersectRect(rect, [0, 0, viewport.width, viewport.height]);
   return w * h;
+};
+// Row 3058: near-viewport band for off-screen cross-origin frames so embedded <video> players
+// pre-capture their decoded start frame before scrolling into view, matching top-document videos.
+const nearFrameDistance = (rect, viewport) => {
+  if (!Array.isArray(rect) || rect.length !== 4 || !viewport || !(viewport.width > 0 && viewport.height > 0)) return -1;
+  const [x, y, width, height] = rect;
+  if (!(width >= 2 && height >= 2)) return -1;
+  const marginY = Math.max(240, Math.ceil(viewport.height * NEAR_VIDEO_VIEWPORTS));
+  const marginX = Math.max(160, Math.ceil(viewport.width * 0.5));
+  if (x + width <= -marginX || x >= viewport.width + marginX || y + height <= -marginY || y >= viewport.height + marginY) return -1;
+  const dx = x + width <= 0 ? -(x + width) : x >= viewport.width ? x - viewport.width : 0;
+  const dy = y + height <= 0 ? -(y + height) : y >= viewport.height ? y - viewport.height : 0;
+  return dy * 10000 + dx;
 };
 // Prioritize visible frames first, then frames ahead in the scroll direction (attached before entering view),
 // then nearby frames behind, then far off-screen frames, and hidden/0x0 frames last.
@@ -258,7 +271,7 @@ export class MirrorFrames {
     const child = await this.world(host, frame, stream.id);
     const loaderId = await this.loaderId(child);
     const snap = await this.snapshot(child, loaderId, policy, tab, slot, stream, holdBulk);
-    const entry = { slot, owner, child, loaderId, hostSlot, depth, documentId: rebaseId(snap.nodes[0].id, slot), scroll: JSON.stringify(snap.scroll), fragment: snap.fragment ?? null, focus: rebaseFocus(snap, slot), playing: snap.media_playing === true, opaqueCount: Number.isInteger(snap.opaque_count) ? snap.opaque_count : 0, pendingSheets: [...(snap.deferredRawSheets ?? [])] };
+    const entry = { slot, owner, child, loaderId, hostSlot, depth, documentId: rebaseId(snap.nodes[0].id, slot), scroll: JSON.stringify(snap.scroll), fragment: snap.fragment ?? null, focus: rebaseFocus(snap, slot), playing: snap.media_playing === true, opaqueCount: Number.isInteger(snap.opaque_count) ? snap.opaque_count : 0, videoReadyGen: Number.isInteger(snap.video_ready_gen) ? snap.video_ready_gen : 0, pendingSheets: [...(snap.deferredRawSheets ?? [])] };
     stream.frames.set(owner, entry); stream.frameSlots.set(slot, entry);
     stream.deferredFrames?.delete(owner);
     const records = snap.nodes.map(r => rebaseRecord(r, slot));
@@ -439,7 +452,7 @@ export class MirrorFrames {
   hostWorld(stream, entry) { return entry.hostSlot ? stream.frameSlots.get(entry.hostSlot)?.child : this.mirror.parentWorld?.(stream); }
   // Deltas of attached children; a navigated child is re-snapshotted under its owner.
   async drain(stream, policy, tab, holdBulk = false) {
-    const out = { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
+    const out = { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false, videoReadyGrew: false };
     // Each child attached when the credit began, once: a re-mounted child re-enters the map and is drained next credit.
     for (const [owner, entry] of [...stream.frames]) {
       if (stream.frames.get(owner) !== entry) continue; // forgotten with the child that hosted it
@@ -458,6 +471,10 @@ export class MirrorFrames {
           entry.opaqueCount = raw.opaque_count;
         }
         delete raw.opaque_count;
+        const nextVideoReadyGen = Number.isInteger(raw.video_ready_gen) ? raw.video_ready_gen : 0;
+        if (nextVideoReadyGen > (entry.videoReadyGen ?? 0)) out.videoReadyGrew = true;
+        entry.videoReadyGen = nextVideoReadyGen;
+        delete raw.video_ready_gen;
         const delta = rebaseDelta(raw, entry.slot), ops = [], resources = [...delta.resources];
         // A frame the child added is attached from the child's world, like the page's own.
         for (const op of delta.ops) {
@@ -567,7 +584,9 @@ export class MirrorFrames {
     const up = await this.origin(stream, stream.frameSlots.get(entry.hostSlot), top), [sx, sy] = [up[2] ?? 1, up[3] ?? 1];
     return [up[0] + sx * own[0], up[1] + sy * own[1], sx * (own[2] ?? 1), sy * (own[3] ?? 1)];
   }
-  // Viewport boxes of child opaque regions, in top-level coordinates, clipped to the visible top-level page so off-screen frames cost no bytes or CDP calls.
+  // Viewport boxes of child opaque regions, in top-level coordinates, clipped to the visible top-level page so far
+  // off-screen frames cost no bytes or CDP calls. Also inspects at most MAX_NEAR_VIDEO_FRAMES closest near-viewport
+  // off-screen media frames so embedded cross-origin <video> players pre-capture their start picture before scroll.
   async opaqueBoxes(stream, parent, viewport = this.mirror?.host?.pageSize?.(stream.tab_id) ?? null) {
     const out = [];
     if (!stream.frames?.size) return out;
@@ -575,34 +594,66 @@ export class MirrorFrames {
     const topOwners = [...stream.frames.values()].filter(e => !e.hostSlot).map(e => e.owner);
     const topRects = vp && topOwners.length ? await this.measureRects(parent, topOwners) : null;
     const topClip = new Map();
+    const nearSlots = new Map();
+    if (topRects && vp) {
+      const nearCandidates = [];
+      for (const [owner, entry] of stream.frames) {
+        if (entry.hostSlot) continue;
+        if (!Object.hasOwn(topRects, owner)) continue;
+        const rect = topRects[owner];
+        if (!rect || rectVisibleArea(rect, viewport) > 0) continue;
+        if (entry.opaqueCount === 0) continue;
+        const dist = nearFrameDistance(rect, viewport);
+        if (dist >= 0) nearCandidates.push({ slot: entry.slot, dist });
+      }
+      nearCandidates.sort((a, b) => a.dist - b.dist);
+      for (const item of nearCandidates.slice(0, MAX_NEAR_VIDEO_FRAMES)) nearSlots.set(item.slot, item.dist);
+    }
     for (const [owner, entry] of stream.frames) {
+      let isNearFrame = false;
       if (!entry.hostSlot) {
         if (topRects && Object.hasOwn(topRects, owner)) {
           const rect = topRects[owner];
-          if (!rect || rectVisibleArea(rect, viewport) <= 0) continue;
-          topClip.set(entry.slot, intersectRect(rect, vp));
+          if (rect && rectVisibleArea(rect, viewport) > 0) {
+            topClip.set(entry.slot, intersectRect(rect, vp));
+          } else if (nearSlots.has(entry.slot)) {
+            isNearFrame = true;
+          } else {
+            continue;
+          }
         } else if (vp) {
           topClip.set(entry.slot, vp);
         }
       } else {
         const hostClip = topClip.get(entry.hostSlot);
-        if (topRects && !hostClip) continue;
-        if (hostClip) topClip.set(entry.slot, hostClip);
+        if (hostClip) {
+          topClip.set(entry.slot, hostClip);
+        } else if (nearSlots.has(entry.hostSlot)) {
+          nearSlots.set(entry.slot, nearSlots.get(entry.hostSlot));
+          isNearFrame = true;
+        } else if (topRects) {
+          continue;
+        }
       }
       try {
         const origin = await this.origin(stream, entry, parent);
         const boxes = await this.mirror.evaluate(entry.child, `${entry.child.ref}.opaqueBoxes()`);
         const place = box => [origin[0] + (origin[2] ?? 1) * box[0], origin[1] + (origin[3] ?? 1) * box[1], (origin[2] ?? 1) * box[2], (origin[3] ?? 1) * box[3]];
-        const clip = topClip.get(entry.slot) ?? vp;
-        for (const { id, box, ink, distorted, tag, foreign, posterOnly } of boxes) {
+        const clip = isNearFrame ? null : (topClip.get(entry.slot) ?? vp);
+        for (const { id, box, ink, distorted, tag, foreign, posterOnly, video, readyVideo } of boxes) {
           if (foreign && stream.frames.has(rebaseId(id, entry.slot))) continue;
           const placedBox = place(box);
           const placedInk = ink ? place(ink) : null;
+          if (isNearFrame) {
+            if (foreign || !readyVideo) continue;
+            out.push({ id: rebaseId(id, entry.slot), box: placedBox, video: true, nearVideo: true, nearDist: nearSlots.get(entry.slot), ...(distorted ? { distorted, tag } : {}) });
+            continue;
+          }
           if (clip) {
             const [, , vw, vh] = intersectRect(placedInk ?? placedBox, clip);
             if (!(vw > 0 && vh > 0)) continue;
           }
-          out.push({ id: rebaseId(id, entry.slot), box: placedBox, ...(placedInk ? { ink: placedInk } : {}), ...(foreign ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(distorted ? { distorted, tag } : {}) });
+          out.push({ id: rebaseId(id, entry.slot), box: placedBox, ...(placedInk ? { ink: placedInk } : {}), ...(foreign ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(video ? { video: true } : {}), ...(distorted ? { distorted, tag } : {}) });
         }
       } catch {}
     }

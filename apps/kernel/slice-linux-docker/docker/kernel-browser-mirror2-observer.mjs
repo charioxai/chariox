@@ -1173,10 +1173,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         // Row 486: media events do not bubble; the capture listener sees play, pause and end of every mirrored element.
         for (const type of ['playing', 'pause', 'ended', 'emptied']) listen(type, wake);
-        // Row 2842: wake once when a near-viewport or visible <video> finishes decoding its first frame.
+        // Row 2842 + Row 3058: wake once when a near-viewport or visible <video> (top-level or cross-origin child frame) finishes decoding its first frame.
         listen('loadeddata', event => {
           const target = event?.target;
-          if (window === window.top && target?.namespaceURI === HTML && target.localName === 'video' && mirrored(target) && isReadyNearVideo(target)) {
+          if (target?.namespaceURI === HTML && target.localName === 'video' && mirrored(target) && isReadyNearVideo(target)) {
             videoReadyGen++;
             wake();
           }
@@ -3578,7 +3578,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
         if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) {
           const cause = distorted(node), video = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video';
-          out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true } : {}) });
+          const readyVideo = !foreign.has(id) && node.namespaceURI === HTML && node.localName === 'video' && node.readyState >= 2 && node.videoWidth > 0 && node.videoHeight > 0 && !(Boolean(posterKey(node)) && node.paused && node.currentTime === 0);
+          out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true } : {}), ...(readyVideo ? { readyVideo: true } : {}) });
         } else if (window === window.top && !foreign.has(id) && node.namespaceURI === HTML && node.localName === 'video' && node.readyState >= 2 && node.videoWidth > 0 && node.videoHeight > 0 && !invisible(node) && !(Boolean(posterKey(node)) && node.paused && node.currentTime === 0)) {
           const dist = nearVideoBounds(own);
           if (dist >= 0) {

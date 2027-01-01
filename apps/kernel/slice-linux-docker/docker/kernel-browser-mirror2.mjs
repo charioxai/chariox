@@ -248,7 +248,7 @@ const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 // A page busy with its own work answers one question per pause: this many sources are asked for at once, not one after another.
 const READS_AT_ONCE = 8;
-const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NEAR_PX = 800, SETTLE_MS = 150, SCROLL_TILE_SETTLE_MS = 65, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 /** Row 1448: false for the packet a quiet page sends about once a second, which carries nothing. */
 export const packetChangesPage = packet => Boolean(packet.ops?.length) || Object.keys(packet).some(name => !['wire', 'sequence', 'ops'].includes(name));
@@ -2047,7 +2047,7 @@ export class Mirror2 {
       const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, holdBulk);
       stream.handed = handed || Boolean(rebalanced?.ops?.length) || this.carriesChange(children) || children.sheetOps?.length > 0;
       const childOps = children.ops.filter(op => !(op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)));
-      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed], ...(children.opaqueGrew || rebalanced?.opaqueGrew ? { childOpaqueGrew: true } : {}) });
+      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed], ...(children.opaqueGrew || rebalanced?.opaqueGrew ? { childOpaqueGrew: true } : {}), ...(children.videoReadyGrew ? { childVideoReadyGrew: true } : {}) });
     };
     let resources = [], prunedOnly = false, leavingSource = false;
     if (staleBudgetFallback) {
@@ -2153,8 +2153,8 @@ export class Mirror2 {
           if (waited === MOVED) assertDocument();
           continue;
         }
-        const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now;
-        const refine = Math.min(settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
+        const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, tileSettle = stream.movedAt + SCROLL_TILE_SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now;
+        const refine = Math.min(settle > 0 && this.refinePending(stream) ? settle + 1 : 500, tileSettle > 0 && stream.scrollTilesPending ? tileSettle + 1 : 500, burst > 0 ? burst + 1 : 500);
         await this.syncScriptFonts(world, tab);
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
@@ -2301,7 +2301,7 @@ export class Mirror2 {
         const knownMainTiles = stream.tileKeys ? stream.tileKeys.split(',').filter(id => id && !slotOf(id)).length : 0;
         const countGrew = opaqueCount !== null && opaqueCount > (stream.opaqueCount ?? 0);
         const childReveal = source?.childOpaqueGrew === true || (stream.frames.size > 0 && ((source?.childSheets?.length ?? 0) > 0 || source?.ops?.some(op => slotOf(op.id) > 0 && this.hasTileRevealDelta([op]))));
-        if (videoReadyGen !== (stream.videoReadyGen ?? 0)) {
+        if (videoReadyGen !== (stream.videoReadyGen ?? 0) || source?.childVideoReadyGrew === true) {
           videoReadyStill = !sized && !this.recentInput(stream);
           stream.tilesPending = true;
           stream.videoReadyGen = videoReadyGen;
@@ -2573,6 +2573,7 @@ export class Mirror2 {
     return delta;
   }
   videoReadyDue(stream, source) {
+    if (source?.childVideoReadyGrew === true) return true;
     const next = Number.isInteger(source?.video_ready_gen) ? source.video_ready_gen : 0;
     return next > 0 && next !== (stream.videoReadyGen ?? 0);
   }
@@ -2790,8 +2791,8 @@ export class Mirror2 {
     if (typeof this.regions?.hasPresentedDisplay === 'function') return this.regions.hasPresentedDisplay(stream, id);
     return Boolean(this.regions?.hasActiveDisplay?.(stream, id));
   }
-  scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SETTLE_MS; }
-  scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
+  scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SCROLL_TILE_SETTLE_MS; }
+  scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SCROLL_TILE_SETTLE_MS; }
   tilesDue(stream) { return this.scrollTilesDue(stream) || (this.hasUnbackedTiles(stream) || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream); }
   hasUnbackedTiles(stream) {
     if (!stream.tileKeys) return false;
@@ -3593,8 +3594,16 @@ export class Mirror2 {
         .filter(b => !(b.box[2] > 0 && b.box[3] > 0) || (!b.foreign && !b.posterOnly && !stream.realStills.has(b.id) && stream.unreadableStills.get(b.id) !== unreadableKey(b)))
         .map(b => (b.box[2] > 0 && b.box[3] > 0 ? { ...b, startOnly: true } : b));
     }
+    const nearDistOf = b => {
+      if (Number.isFinite(b.nearDist)) return b.nearDist;
+      const [bx, by, bw, bh] = area(b);
+      const dx = bx + bw <= 0 ? -(bx + bw) : bx >= viewport.width ? bx - viewport.width : 0;
+      const dy = by + bh <= 0 ? -(by + bh) : by >= viewport.height ? by - viewport.height : 0;
+      return dy * 10000 + dx;
+    };
     const pendingNear = nearVideos
-      .filter(b => !b.foreign && !slotOf(b.id) && !stream.realStills.has(b.id) && !this.hasPresentedRegion(stream, b.id) && stream.unreadableStills.get(b.id) !== unreadableKey(b))
+      .filter(b => !b.foreign && !stream.realStills.has(b.id) && !this.hasPresentedRegion(stream, b.id) && stream.unreadableStills.get(b.id) !== unreadableKey(b))
+      .sort((a, b) => nearDistOf(a) - nearDistOf(b))
       .slice(0, MAX_NEAR_VIDEO_STILLS);
     if (!boxes.length && !pendingNear.length && !hasPendingVideoEvictions) return out;
     // T3: a region an opaque still covers from above (coveredBy) is never seen: the regions on top take the budget first, and a
@@ -3632,7 +3641,9 @@ export class Mirror2 {
         const b = pendingNear[i];
         const share = Math.min(Math.floor(budget / (pendingNear.length - i)), NEAR_VIDEO_STILL_BUDGET);
         if (share <= 0) break;
-        const own = await this.evaluate(world, `${world.ref}.elementPixels(${JSON.stringify(b.id)},${scale},${share})`, true).catch(() => null);
+        const slot = slotOf(b.id), owner = slot ? stream.frameSlots?.get(slot)?.child : world;
+        if (!owner) continue;
+        const own = await this.evaluate(owner, `${owner.ref}.elementPixels(${JSON.stringify(slot ? localId(b.id) : b.id)},${scale},${share})`, true).catch(() => null);
         if (!own || own.clear || typeof own.data_base64 !== 'string') { markUnreadable(b); continue; }
         if (send(b.id, own)) trackVideoStill(b.id);
       }

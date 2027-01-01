@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { BrowserMirror2Renderer, validateMirror2Packet } from './browser-mirror2.js'
 import { keepRegionSurfaceLayout, openMirror2RegionSurface } from './browser-mirror2-region-surface.js'
+import { Mirror2RegionSlots } from './browser-mirror2-region-slots.js'
 import type { Mirror2RegionSlot } from './browser-mirror2-regions.js'
 import type { Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
 
@@ -528,6 +529,130 @@ test('Row 2842 + #4885/#4896: in-place worker-padded <video> keeps its last live
     assert.equal(vjs.dataset.charioxVideoHeld, '1', 'off-screen retired video must keep its last live picture in-place for scroll-back')
     assert.ok(vjs.style.getPropertyValue('background-image').includes('data:image/jpeg;base64,'), 'off-screen retired video keeps last picture on background-image')
     assert.equal(h.html.children.filter((c: any) => c.hasAttribute?.('data-chariox-region-held')).length, 0, 'zero top-layer popovers for off-screen video')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('Row 3058 / nytimes second pass: kernel CLEAR_STILL eviction revokes PNG blob without wiping inPlaceHeld last-frame snapshot on a previously seen <video>', async () => {
+  const h = makeHarness({ withWorkerTrack: true })
+  const revoked: string[] = []
+  const origRevoke = URL.revokeObjectURL
+  URL.revokeObjectURL = (url: string) => { revoked.push(url) }
+  const CLEAR_STILL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII='
+  try {
+    const container: any = { ownerDocument: h.owner, append() {}, children: [], toggleAttribute() {} }
+    const renderer = new BrowserMirror2Renderer(container, async () => {}) as any
+    renderer.frame.contentDocument = h.doc
+    const rec = { id: 'n20', parent: 'n1', kind: 'tile', tag: 'video', size: [275, 413] } as Mirror2Record
+    const vid = renderer.create(rec, h.doc) as any
+    vid.videoWidth = 275
+    vid.videoHeight = 413
+    vid.readyState = 4
+    vid.getBoundingClientRect = () => ({ left: 0, top: 0, right: 275, bottom: 413, width: 275, height: 413, x: 0, y: 0 })
+    h.body.append(vid)
+    // Pass 1: receives screenshot fallback tile + live region video -> retires off-screen (sets inPlaceHeld).
+    renderer.showTile({ node_id: 'n20', x: 0, y: 0, width: 275, height: 413, data_base64: 'AAAA' }, vid, 'blob:nyt-pass1')
+    const surf = await openMirror2RegionSurface(vid, [275, 413], h.owner, () => () => {}, undefined, false)
+    surf.present({ width: 275, height: 413 } as any, { x: 0, y: 0, width: 275, height: 413, scale: 1 }, { sequence: 1, stream: 1, writtenAt: 10, mediaTimestamp: 100 })
+    vid.getBoundingClientRect = () => ({ left: 0, top: -900, right: 275, bottom: -487, width: 275, height: 413, x: 0, y: -900 })
+    surf.close(false)
+    assert.equal(vid.dataset.charioxVideoHeld, '1', 'off-screen retired video must hold its last live picture')
+
+    // Kernel captures a viewport-clipped bottom sliver (275x48) while the 275x413 video is scrolling off-screen:
+    // MUST NOT wipe inPlaceHeld or replace the full 275x413 cached still with a sliver!
+    renderer.tile({ node_id: 'n20', x: 0, y: 365, width: 275, height: 48, data_base64: 'AAAA' })
+    assert.equal(vid.dataset.charioxVideoHeld, '1', 'viewport-clipped sliver must not wipe inPlaceHeld on a retiring video')
+    assert.equal(renderer.tileBoxes.get('n20')?.height, 413, 'viewport-clipped sliver must not replace full 275x413 cached tile')
+
+    // Kernel evicts n20 from its 4-slot offscreen PNG cache with CLEAR_STILL:
+    // MUST revoke the PNG blob URL and clear tileUrls, while KEEPING inPlaceHeld so pass 2 never flashes grey!
+    renderer.tile({ node_id: 'n20', x: 0, y: 0, width: 1, height: 1, data_base64: CLEAR_STILL })
+    assert.deepEqual(revoked, ['blob:nyt-pass1'], 'CLEAR_STILL must still revoke evicted PNG blob')
+    assert.equal(renderer.tileUrls.has('n20'), false, 'CLEAR_STILL must keep tileUrls in lockstep with kernel')
+    assert.equal(vid.dataset.charioxVideoHeld, '1', 'CLEAR_STILL must NOT wipe inPlaceHeld last-frame snapshot on a previously seen video')
+    assert.ok(vid.style.getPropertyValue('background-image').includes('data:image/jpeg;base64,'), 'previously seen video keeps its in-place JPEG frame for pass 2')
+    assert.equal(vid.style.getPropertyValue('background-image').includes('blob:nyt-pass1'), false, 'revoked PNG blob must not remain in background-image after CLEAR_STILL')
+
+    // Real Blink CSSOM expands shorthand `style="background:#d8d8d8"` so longhand getPropertyValue('background-image')
+    // returns `'initial'` (and similarly for background-repeat/origin/clip/position/size); Blink rejects any
+    // comma-separated list containing a CSS-wide keyword (`url(...), initial`). Verify refreshInPlaceHold filters
+    // CSS-wide keywords and paints a valid single-layer `url("data:image/jpeg;base64,...")`!
+    const blinkRec = { id: 'n21', parent: 'n1', kind: 'tile', tag: 'video', size: [275, 413], attrs: { style: 'background:#d8d8d8;' } } as Mirror2Record
+    const blinkVid = renderer.create(blinkRec, h.doc) as any
+    blinkVid.videoWidth = 275
+    blinkVid.videoHeight = 413
+    blinkVid.readyState = 4
+    blinkVid.getBoundingClientRect = () => ({ left: 0, top: 0, right: 275, bottom: 413, width: 275, height: 413, x: 0, y: 0 })
+    const origSetAttr = blinkVid.setAttribute.bind(blinkVid)
+    const origSetProp = blinkVid.style.setProperty.bind(blinkVid.style)
+    blinkVid.style.setProperty = (prop: string, val: string, prio?: string) => {
+      if (val.includes(',') && /\b(?:initial|inherit|unset|revert|revert-layer)\b/i.test(val)) return // Blink rejects invalid comma-list with CSS-wide keyword
+      origSetProp(prop, val, prio)
+    }
+    blinkVid.setAttribute = (name: string, val: string) => {
+      origSetAttr(name, val)
+      if (name === 'style' && /\bbackground\s*:/i.test(val)) {
+        for (const p of ['background-image', 'background-repeat', 'background-origin', 'background-clip', 'background-position', 'background-size']) {
+          origSetProp(p, 'initial', '')
+        }
+      }
+    }
+    h.body.append(blinkVid)
+    renderer.showTile({ node_id: 'n21', x: 0, y: 0, width: 275, height: 413, data_base64: 'AAAA' }, blinkVid, 'blob:nyt-shorthand')
+    const surf2 = await openMirror2RegionSurface(blinkVid, [275, 413], h.owner, () => () => {}, undefined, false)
+    surf2.present({ width: 275, height: 413 } as any, { x: 0, y: 0, width: 275, height: 413, scale: 1 }, { sequence: 1, stream: 1, writtenAt: 10, mediaTimestamp: 100 })
+    blinkVid.getBoundingClientRect = () => ({ left: 0, top: -900, right: 275, bottom: -487, width: 275, height: 413, x: 0, y: -900 })
+    surf2.close(false)
+    renderer.tile({ node_id: 'n21', x: 0, y: 0, width: 1, height: 1, data_base64: CLEAR_STILL })
+    const blinkBg = blinkVid.style.getPropertyValue('background-image')
+    assert.ok(blinkBg.includes('data:image/jpeg;base64,'), `Blink shorthand style="background:#d8d8d8" must keep JPEG hold after CLEAR_STILL, got: ${blinkBg}`)
+    assert.equal(blinkBg.includes('initial'), false, `background-image must never mix CSS-wide keyword initial into comma list, got: ${blinkBg}`)
+    assert.equal(blinkVid.style.getPropertyValue('background-size'), '275px 413px')
+  } finally {
+    URL.revokeObjectURL = origRevoke
+    h.cleanup()
+  }
+})
+
+test('Row 3058 / Row 3049: Mirror2RegionSlots.suspendForScroll stays suspended mid-scroll and resumes within 60ms once scroll stops (not 120ms)', async () => {
+  const h = makeHarness()
+  try {
+    const vid = h.doc.createElement('video')
+    vid.getBoundingClientRect = () => ({ left: 0, top: 0, right: 480, bottom: 270, width: 480, height: 270, x: 0, y: 0 })
+    h.body.append(vid)
+    let published: Mirror2RegionSlot[] = []
+    let pending = false
+    const rec: Mirror2Record = { id: 'n5', parent: 'n1', kind: 'tile', tag: 'video', size: [480, 270] }
+    const slots = new Mirror2RegionSlots('sub-1', {
+      owner: h.owner,
+      record: () => rec,
+      node: () => vid,
+      id: () => 'n5',
+      bind: () => () => {},
+      scrollSyncPending: () => pending,
+    }, list => { published = list })
+    slots.add('n5')
+    slots.apply({ document_id: 'd1', sequence: 1, device_scale_factor: 1, ops: [] } as any)
+    h.emitVisible([vid])
+    assert.equal(published.length, 1)
+
+    // Wheel suspend (32 ms, guarded by wheel.hasActive()): stays suspended at 15ms and resumes by 55ms.
+    slots.suspendForScroll(h.doc, 32)
+    assert.equal(published.length, 0, 'immediately suspends during wheel scroll')
+    await new Promise(r => setTimeout(r, 15))
+    assert.equal(published.length, 0, 'still suspended at 15ms while wheel may continue')
+    await new Promise(r => setTimeout(r, 40))
+    assert.equal(published.length, 1, 'wheel scroll must resume by 55ms after glide stops (not wait 120ms)')
+
+    // Non-wheel scroll (default 64 ms, safe on a 4x slower phone at 20 fps): stays suspended at 35ms and resumes by 85ms.
+    slots.suspendForScroll(h.doc)
+    assert.equal(published.length, 0, 'immediately suspends during non-wheel scroll')
+    await new Promise(r => setTimeout(r, 35))
+    assert.equal(published.length, 0, 'non-wheel scroll stays suspended at 35ms so 20-25fps phone scroll frames do not churn')
+    await new Promise(r => setTimeout(r, 55))
+    assert.equal(published.length, 1, 'non-wheel scroll must resume by 90ms (below old 120ms floor)')
+    slots.close()
   } finally {
     h.cleanup()
   }
