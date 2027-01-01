@@ -96,6 +96,14 @@ export function createRoomListInventoryRefreshController(
   let inventoryInvalidated = false
   let transportGeneration = 0
   let rowsBaselinePending = false
+  let activePatchState: {
+    kernelId: string
+    inventoryVersion: string
+    beforeTotal: number
+    knownIds: ReadonlySet<string>
+    newRowIds: Set<string>
+    removedSessionIds: Set<string>
+  } | null = null
   let cacheScopeKey = options.getCacheScopeKey?.() ?? null
   let directTargetKernelId = currentDirectTargetKernelId(options)
   const inventoriesByKernel = new Map(
@@ -132,9 +140,16 @@ export function createRoomListInventoryRefreshController(
   }
   if ((options.cachedInventories?.length ?? 0) > 0) restoreCachedInventory()
 
-  const rememberInventory = (inventory: KernelInventory) => {
+  const rememberInventory = (
+    inventory: KernelInventory,
+    { preserveLoadedHistory = true }: { preserveLoadedHistory?: boolean } = {},
+  ) => {
     const previous = inventoriesByKernel.get(inventory.kernelId)
-    if (previous?.structuralVersion === inventory.structuralVersion && previous.sessions.length > inventory.sessions.length) {
+    if (
+      preserveLoadedHistory
+      && previous?.structuralVersion === inventory.structuralVersion
+      && previous.sessions.length > inventory.sessions.length
+    ) {
       inventory = { ...inventory, sessions: [...new Map([...previous.sessions, ...inventory.sessions].map(row => [row.id, row])).values()] }
     }
     inventoriesByKernel.delete(inventory.kernelId)
@@ -224,6 +239,8 @@ export function createRoomListInventoryRefreshController(
         : inventoriesByKernel.get(snapshot.kernelId)?.inventoryVersion
           ?? (previousActiveKernelId === null ? previousInventoryVersion : null)
       inventoryInvalidated = false
+      rowsBaselinePending = false
+      activePatchState = null
       if (snapshot.inventoryVersion === inventoryVersion) {
         applySupplementalInventory(snapshot)
         options.reconcileRoomList(options.getRoomListState())
@@ -311,6 +328,8 @@ export function createRoomListInventoryRefreshController(
     activeKernelId = null
     inventoryVersion = null
     inventoryInvalidated = true
+    rowsBaselinePending = false
+    activePatchState = null
     restoreCachedInventory()
   }
 
@@ -345,6 +364,7 @@ export function createRoomListInventoryRefreshController(
             if (cursor !== null) cursors.add(cursor)
           } while (cursor !== null)
           if (baseline.sessionsTotal !== undefined && sessions.size !== baseline.sessionsTotal) throw new Error("The kernel returned an incomplete session list. Reopen the session list.")
+          activePatchState = null
           rememberInventory({ ...baseline, sessions: [...sessions.values()] })
           options.setAvailableSessions(visibleSessions(inventoriesByKernel, directTargetKernelId))
           options.reconcileRoomList(options.getRoomListState())
@@ -360,11 +380,13 @@ export function createRoomListInventoryRefreshController(
       rowsBaselinePending = true
       inventoryVersion = null
       inventoryInvalidated = true
+      activePatchState = null
       options.setInventoryStatus("loading")
       retainDisconnectedRows()
       options.reconcileRoomList(options.getRoomListState())
     },
     async applyWorkspacePreview(inventory, client) {
+      if (inventory.kernelId === activeKernelId) activePatchState = null
       rememberInventory(inventory)
       options.persistInventory?.(inventory)
       options.setAvailableSessions(visibleSessions(inventoriesByKernel, currentDirectTargetKernelId(options)))
@@ -382,29 +404,66 @@ export function createRoomListInventoryRefreshController(
       // A row patch cannot establish the initial snapshot. Publishing its
       // sessions would also mistake them for cached display before cold load.
       if (!activeInventory) return
-      if (!rowsBaselinePending && patch.inventoryVersion === inventoryVersion) {
+      const isContinuation = !rowsBaselinePending && patch.inventoryVersion === inventoryVersion
+      if (
+        isContinuation
+        && patch.sessions.length === 0
+        && patch.removedSessionIds.length === 0
+        && (patch.projects?.length ?? 0) === 0
+        && (patch.removedProjectIds?.length ?? 0) === 0
+        && (patch.sessionsTotal === undefined || patch.sessionsTotal === activeInventory.sessionsTotal)
+      ) {
         options.reconcileRoomList(options.getRoomListState())
         return
       }
       const currentInventoryVersion = rowsBaselinePending ? null : inventoryVersion
+      const isBaselineReplacement = currentInventoryVersion === null
       rowsBaselinePending = false
       inventoryVersion = patch.inventoryVersion
       options.setInventoryStatus("ready")
       const recentIds = new Set(activeInventory.recentSessionIds ?? activeInventory.sessions.map(row => row.id))
-      const knownIds = new Set(activeInventory.sessions.map(row => row.id))
-      const beforeTotal = activeInventory.sessionsTotal ?? activeInventory.sessions.length
+      const continuingPatch = !isBaselineReplacement
+        && activePatchState !== null
+        && activePatchState.kernelId === activeInventory.kernelId
+        && activePatchState.inventoryVersion === patch.inventoryVersion
+      if (!continuingPatch) {
+        activePatchState = isBaselineReplacement
+          ? null
+          : {
+              kernelId: activeInventory.kernelId,
+              inventoryVersion: patch.inventoryVersion,
+              beforeTotal: activeInventory.sessionsTotal ?? activeInventory.sessions.length,
+              knownIds: new Set(activeInventory.sessions.map(row => row.id)),
+              newRowIds: new Set<string>(),
+              removedSessionIds: new Set<string>(),
+            }
+      }
+      const beforeTotal = activePatchState?.beforeTotal ?? (activeInventory.sessionsTotal ?? activeInventory.sessions.length)
       const afterTotal = patch.sessionsTotal ?? beforeTotal
+      const knownIds = activePatchState?.knownIds ?? new Set(activeInventory.sessions.map(row => row.id))
+      for (const row of patch.sessions) {
+        if (!knownIds.has(row.id)) activePatchState?.newRowIds.add(row.id)
+      }
+      for (const removedId of patch.removedSessionIds) {
+        activePatchState?.removedSessionIds.add(removedId)
+      }
       // The kernel names every row that left its bounded recent window, deleted or merely displaced by a
       // newer Room. The totals tell them apart: a Room that is gone for good makes the total fall short of
       // the known Rooms plus the new ones. With no such shortfall every named row still exists.
-      const newRowCount = patch.sessions.filter(row => !knownIds.has(row.id)).length
-      const historyInvalid = beforeTotal + newRowCount > afterTotal
+      // Split room_list_rows_changed chunks share one inventoryVersion and may carry removedSessionIds before
+      // the matching new sessions, so accumulate both across chunks of the same version before checking.
+      const newRowCount = activePatchState
+        ? activePatchState.newRowIds.size
+        : patch.sessions.filter(row => !knownIds.has(row.id)).length
+      const historyInvalid = !isBaselineReplacement && beforeTotal + newRowCount > afterTotal
       const previousSessions = historyInvalid
         ? activeInventory.sessions.filter(row => recentIds.has(row.id))
         : activeInventory.sessions
-      const removedSessionIds = historyInvalid ? patch.removedSessionIds : []
+      const removedSessionIds = historyInvalid
+        ? [...(activePatchState?.removedSessionIds ?? patch.removedSessionIds)]
+        : []
       const sessions = mergeRoomListSessionRows(
-        currentInventoryVersion === null ? [] : previousSessions,
+        isBaselineReplacement ? [] : previousSessions,
         patch.sessions.map((session) => ({
           ...session,
           kernel_id: activeInventory.kernelId,
@@ -423,15 +482,15 @@ export function createRoomListInventoryRefreshController(
         sessionsTotal: afterTotal,
         ...(patch.sessionsNextCursor !== undefined ? { sessionsNextCursor: patch.sessionsNextCursor } : {}),
         sessions,
-        projects: patch.projects
+        projects: patch.projects !== undefined || (patch.removedProjectIds?.length ?? 0) > 0
           ? mergeRoomListProjectRows(
-              currentInventoryVersion === null ? [] : activeInventory.projects ?? [],
-              patch.projects,
+              isBaselineReplacement ? [] : activeInventory.projects ?? [],
+              patch.projects ?? [],
               patch.removedProjectIds ?? [],
             )
           : activeInventory.projects ?? [],
       }
-      rememberInventory(nextInventory)
+      rememberInventory(nextInventory, { preserveLoadedHistory: !historyInvalid && !isBaselineReplacement })
       options.persistInventory?.(nextInventory)
       options.setAvailableSessions(visibleSessions(inventoriesByKernel, directTargetKernelId))
       if (options.shouldApplyWorkspaceInventory?.(nextInventory) !== false) {
@@ -477,6 +536,7 @@ export function createRoomListInventoryRefreshController(
       refreshProjectionScope()
       inventoryVersion = null
       inventoryInvalidated = true
+      activePatchState = null
     },
   }
 }

@@ -482,9 +482,11 @@ test("MP-08/MP-10 cold row patches cannot skip full snapshot hydration", async (
   assert.equal(harness.reconcileCount(), 1)
 })
 
-test("waiting room inventory row patch ignores duplicate versions and disconnected kernels", async () => {
-  const harness = createHarness({ connected: true })
+test("waiting room inventory row patch merges split same-version chunks, ignores empty duplicates and disconnected kernels", async () => {
+  const persisted: KernelInventory[] = []
+  const harness = createHarness({ connected: true, persistInventory: value => persisted.push(value) })
   await harness.controller.refreshNow()
+  assert.equal(persisted.length, 1)
 
   harness.controller.applyRowsChanged({
     inventoryVersion: "v2",
@@ -500,9 +502,18 @@ test("waiting room inventory row patch ignores duplicate versions and disconnect
     sessions: [session("session-2")],
     removedSessionIds: [],
   })
+  const persistedAfterSplit = persisted.length
+  harness.controller.applyRowsChanged({
+    inventoryVersion: "v2",
+    structuralVersion: "structure-v2",
+    activityRevision: "activity-v1",
+    sessions: [],
+    removedSessionIds: [],
+  })
 
-  assert.deepEqual(harness.availableSessions().map((entry) => entry.id), ["session-1"])
-  assert.equal(harness.reconcileCount(), 3)
+  assert.deepEqual(harness.availableSessions().map((entry) => entry.id).sort(), ["session-1", "session-2"])
+  assert.equal(persisted.length, persistedAfterSplit)
+  assert.equal(harness.reconcileCount(), 4)
 
   const disconnected = createHarness({ connected: false })
   disconnected.controller.applyRowsChanged({
@@ -1037,4 +1048,119 @@ test("history paging sends its ordering version and retries an activity change a
   await harness.controller.loadSessionHistory()
   assert.deepEqual(calls, [[null, "v1"], ["next", "v1"], [null, "v2"]])
   assert.deepEqual(harness.availableSessions().map(row => row.id).sort(), ["kept", "new"])
+})
+
+test("row 3381: reconnect with >100 Rooms clears rowsBaselinePending on refreshNow so a single-Room delta keeps all Rooms and cache", async () => {
+  const all = Array.from({ length: 151 }, (_, i) => session(`room-${String(i).padStart(3, "0")}`))
+  const recent = all.slice(0, 100)
+  const recentIds = recent.map(row => row.id)
+  const keptProjects = [project("p1", "Alpha"), project("p2", "Beta")]
+  const persisted: KernelInventory[] = []
+  const harness = createHarness({
+    snapshots: [
+      inventory("v1", { sessions: recent, recentSessionIds: recentIds, sessionsTotal: 151, sessionsNextCursor: "p2", projects: keptProjects }),
+      inventory("v1", { sessions: recent, recentSessionIds: recentIds, sessionsTotal: 151, sessionsNextCursor: "p2", projects: keptProjects }),
+    ],
+    persistInventory: value => persisted.push(value),
+  })
+
+  await harness.controller.refreshNow()
+  assert.equal(harness.availableSessions().length, 100)
+
+  // Transport drops, then reconnects on a >100-Room kernel: initial room_list_rows_changed is omitted,
+  // room_list_changed triggers refreshNow() instead.
+  harness.controller.applyTransportClosed()
+  await harness.controller.refreshNow()
+  assert.equal(harness.availableSessions().length, 100)
+
+  // Next, a single Room updates via a delta room_list_rows_changed event.
+  harness.controller.applyRowsChanged({
+    inventoryVersion: "v2",
+    structuralVersion: "structure-v2",
+    activityRevision: "activity-v2",
+    sessions: [{ ...session("room-000"), alias: "updated" }],
+    removedSessionIds: [],
+    sessionsTotal: 151,
+  })
+
+  assert.equal(harness.availableSessions().length, 100, "all 100 Rooms stay in the Room list")
+  assert.equal(harness.availableSessions().find(row => row.id === "room-000")?.alias, "updated")
+  assert.deepEqual(harness.projects().map(row => row.id).sort(), ["p1", "p2"])
+  assert.equal(persisted.at(-1)?.sessions.length, 100, "persisted cache keeps all 100 Rooms")
+})
+
+test("row 3381: split room_list_rows_changed chunks sharing one inventoryVersion apply all parts and preserve history math", async () => {
+  const persisted: KernelInventory[] = []
+  const harness = createHarness({
+    snapshots: [inventory("v1", {
+      sessions: [session("room-0")],
+      projects: [project("project-1", "Old")],
+      sessionsTotal: 1,
+    })],
+    persistInventory: value => persisted.push(value),
+  })
+  await harness.controller.refreshNow()
+
+  // Kernel chunks a large live delta for v2 into two room_list_rows_changed events with the same inventoryVersion.
+  harness.controller.applyRowsChanged({
+    inventoryVersion: "v2",
+    structuralVersion: "structure-v2",
+    activityRevision: "activity-v2",
+    sessions: [session("room-1")],
+    removedSessionIds: [],
+    sessionsTotal: 3,
+    projects: [project("project-2", "New")],
+    removedProjectIds: [],
+  })
+  harness.controller.applyRowsChanged({
+    inventoryVersion: "v2",
+    structuralVersion: "structure-v2",
+    activityRevision: "activity-v2",
+    sessions: [session("room-2")],
+    removedSessionIds: [],
+    sessionsTotal: 3,
+    projects: [],
+    removedProjectIds: ["project-1"],
+  })
+
+  assert.deepEqual(harness.availableSessions().map(row => row.id).sort(), ["room-0", "room-1", "room-2"])
+  assert.deepEqual(harness.projects().map(row => row.id), ["project-2"])
+  assert.deepEqual(persisted.at(-1)?.sessions.map(row => row.id).sort(), ["room-0", "room-1", "room-2"])
+
+  // Loaded >100-Room history: split displacement (chunk 1 carries removedSessionIds, chunk 2 carries new sessions).
+  const all = Array.from({ length: 151 }, (_, i) => session(`room-${i}`))
+  const recentIds = all.slice(0, 100).map(row => row.id)
+  const paged = createHarness({
+    getInventory: async () => inventory("v1", { sessions: all.slice(0, 100), recentSessionIds: recentIds, sessionsTotal: 151, sessionsNextCursor: "p2" }),
+    getSessionPage: async cursor => cursor === null ? { sessions: all.slice(0, 100), next_cursor: "p2" } : { sessions: all.slice(100), next_cursor: null },
+  })
+  await paged.controller.refreshNow()
+  await paged.controller.loadSessionHistory()
+  assert.equal(paged.availableSessions().length, 151)
+
+  // Two new Rooms displace room-98 and room-99 from the recent 100 window (total 151 -> 153).
+  paged.controller.applyRowsChanged({
+    inventoryVersion: "v2", structuralVersion: "v2", activityRevision: "v2",
+    sessions: [], removedSessionIds: ["room-98", "room-99"], sessionsTotal: 153,
+  })
+  paged.controller.applyRowsChanged({
+    inventoryVersion: "v2", structuralVersion: "v2", activityRevision: "v2",
+    sessions: [session("room-new-1"), session("room-new-2")], removedSessionIds: [], sessionsTotal: 153,
+  })
+  const afterDisplace = paged.availableSessions().map(row => row.id)
+  assert.equal(afterDisplace.length, 153, "split displacement preserves displaced and older Rooms")
+  assert.ok(afterDisplace.includes("room-98") && afterDisplace.includes("room-150") && afterDisplace.includes("room-new-2"))
+
+  // Split delete + create (room-5 deleted, room-new-3 created, total stays 153): chunk 1 has removal, chunk 2 has creation.
+  paged.controller.applyRowsChanged({
+    inventoryVersion: "v3", structuralVersion: "v3", activityRevision: "v3",
+    sessions: [], removedSessionIds: ["room-5"], sessionsTotal: 153,
+  })
+  paged.controller.applyRowsChanged({
+    inventoryVersion: "v3", structuralVersion: "v3", activityRevision: "v3",
+    sessions: [session("room-new-3")], removedSessionIds: [], sessionsTotal: 153,
+  })
+  const afterDelete = paged.availableSessions().map(row => row.id)
+  assert.equal(afterDelete.includes("room-5"), false, "deleted Room from chunk 1 is removed once chunk 2 confirms shortfall")
+  assert.ok(afterDelete.includes("room-new-3"))
 })

@@ -50,7 +50,7 @@ export async function readRoomListConfiguredDefaults(
   let report!: () => void
   const liveReport = new Promise<void>(resolve => { report = resolve })
   const dispose = client.onKernelEvent?.(event => {
-    if (event.event === "room_list_rows_changed") { reported = true; report() }
+    if (event.event === "room_list_rows_changed" || event.event === "room_list_changed") { reported = true; report() }
   })
   let timeout: ReturnType<typeof setTimeout> | undefined
   try {
