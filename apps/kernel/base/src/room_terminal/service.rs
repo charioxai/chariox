@@ -9,6 +9,7 @@
 use super::REFUSED_CODE;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -97,6 +98,10 @@ pub struct OpenRoomTerminal {
     pub project_environment: BTreeMap<String, String>,
 }
 
+/// Plain user-facing notice when saved terminal records could not all be read
+/// (no file paths, no internal names). Clears automatically once recovery succeeds.
+pub const ROOM_TERMINALS_DEGRADED_NOTICE: &str = "Some saved terminals could not be read and were left untouched on disk. Restore or move the unreadable entry, and they will reappear automatically.";
+
 #[derive(Clone)]
 pub struct RoomTerminalService {
     inner: Arc<Inner>,
@@ -107,6 +112,7 @@ struct Inner {
     /// Serialize terminal creation with Room end and kernel shutdown.
     lifecycle: Mutex<()>,
     store: TerminalStore,
+    recovery_pending: AtomicBool,
     events: BoundEvents,
     outside_events: std::sync::RwLock<Option<crate::durable_state::DurableKernelStateStore>>,
     shell_integration: ShellIntegration,
@@ -164,32 +170,46 @@ impl RoomTerminalService {
         let shell_integration = ShellIntegration::install(&store_root.with_extension("shell"));
         let store = TerminalStore::new(store_root)?;
         #[cfg(unix)]
-        let terminals = {
+        let (terminals, recovery_pending) = {
             let handovers: BTreeMap<_, _> = crate::hot_reload::take_terminals()
                 .into_iter()
                 .map(|handover| (handover.terminal_id.clone(), handover))
                 .collect();
-            let records = store.recover(&handovers.keys().cloned().collect())?;
-            let (terminals, unadopted) = Self::adopt(records, handovers);
+            let report = store.recover_resilient(&handovers.keys().cloned().collect());
+            let mut degraded = report.is_degraded();
+            let (mut terminals, unadopted) = Self::adopt(report.records, handovers);
             for record in &unadopted {
-                store.save(record)?;
+                if let Err(error) = store.save(record) {
+                    degraded = true;
+                    terminals.remove(&record.terminal_id);
+                    crate::logging::error_with_fields(
+                        "room_terminal.recover",
+                        "unadopted terminal update could not be saved; left untouched on disk",
+                        serde_json::json!({ "reason": error.to_string() }),
+                    );
+                }
             }
-            terminals
+            (terminals, degraded)
         };
         #[cfg(not(unix))]
-        let terminals = store
-            .recover(&Default::default())?
-            .into_iter()
-            .map(|record| {
-                (
-                    record.terminal_id.clone(),
-                    Arc::new(TerminalOwner::new(
-                        Terminal::recovered(record),
-                        PtyManager::new(),
-                    )),
-                )
-            })
-            .collect();
+        let (terminals, recovery_pending) = {
+            let report = store.recover_resilient(&Default::default());
+            let degraded = report.is_degraded();
+            let terminals = report
+                .records
+                .into_iter()
+                .map(|record| {
+                    (
+                        record.terminal_id.clone(),
+                        Arc::new(TerminalOwner::new(
+                            Terminal::recovered(record),
+                            PtyManager::new(),
+                        )),
+                    )
+                })
+                .collect();
+            (terminals, degraded)
+        };
         let service = Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State {
@@ -198,6 +218,7 @@ impl RoomTerminalService {
                 }),
                 lifecycle: Mutex::new(()),
                 store,
+                recovery_pending: AtomicBool::new(recovery_pending),
                 events: BoundEvents::default(),
                 outside_events: std::sync::RwLock::new(None),
                 shell_integration,
@@ -228,7 +249,52 @@ impl RoomTerminalService {
         self.inner.events.bind(events);
     }
 
+    /// Plain user-facing notice when some saved terminal records could not be read
+    /// at startup and are awaiting automatic recovery.
+    pub fn recovery_notice(&self) -> Option<&'static str> {
+        self.inner
+            .recovery_pending
+            .load(Ordering::Acquire)
+            .then_some(ROOM_TERMINALS_DEGRADED_NOTICE)
+    }
+
+    /// Re-scans the terminal store only when startup left unreadable or save-blocked
+    /// records behind; a healthy kernel executes a single atomic load.
+    pub fn retry_pending_recovery(&self) {
+        if !self.inner.recovery_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let existing_ids: std::collections::BTreeSet<String> = {
+            let state = self.lock();
+            if state.shutdown {
+                return;
+            }
+            state.terminals.keys().cloned().collect()
+        };
+        let report = self.inner.store.recover_resilient(&existing_ids);
+        let degraded = report.is_degraded();
+        let mut state = self.lock();
+        if state.shutdown {
+            return;
+        }
+        for record in report.records {
+            state
+                .terminals
+                .entry(record.terminal_id.clone())
+                .or_insert_with(|| {
+                    Arc::new(TerminalOwner::new(
+                        Terminal::recovered(record),
+                        PtyManager::new(),
+                    ))
+                });
+        }
+        if !degraded {
+            self.inner.recovery_pending.store(false, Ordering::Release);
+        }
+    }
+
     pub fn open(&self, spec: OpenRoomTerminal) -> Result<RoomTerminalSummary, DaemonError> {
+        self.retry_pending_recovery();
         validate_size(spec.cols, spec.rows)?;
         self.expire_ended();
         self.start_ended_sweep();
@@ -457,6 +523,7 @@ impl RoomTerminalService {
     }
 
     pub fn list(&self, scope: impl Into<TerminalScope>) -> Vec<RoomTerminalSummary> {
+        self.retry_pending_recovery();
         self.expire_ended();
         let owners = self.owners_for_scope(&scope.into());
         let mut summaries = Vec::new();
@@ -477,6 +544,7 @@ impl RoomTerminalService {
         scope: impl Into<TerminalScope>,
         terminal_id: &str,
     ) -> Result<RoomTerminalSnapshot, DaemonError> {
+        self.retry_pending_recovery();
         let owner = self.find(&scope.into(), terminal_id)?;
         let mut state = owner.lock_open()?;
         let TerminalState { pty, terminal, .. } = &mut *state;

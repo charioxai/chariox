@@ -1442,6 +1442,10 @@ impl Default for RegistryDocument {
 
 type UsageSampleObserver = Arc<dyn Fn(&ProviderAccountProfile) + Send + Sync>;
 
+/// Plain user-facing notice when the saved provider accounts file could not be read
+/// (no file paths, no internal names). Clears automatically once the file is restored.
+pub const PROVIDER_ACCOUNTS_CLOSED_NOTICE: &str = "Saved provider accounts could not be read, so account access is closed while the file stays untouched. Restore or fix the file, and accounts will return automatically.";
+
 #[derive(Clone)]
 pub struct ProviderAccountProfileRegistry {
     path: PathBuf,
@@ -1450,6 +1454,11 @@ pub struct ProviderAccountProfileRegistry {
     /// Counts saved changes, so the relay connector republishes the logins it
     /// advertises when one is added, renamed or signed out after it connected.
     generation: Arc<AtomicU64>,
+    /// True while `path` could not be read at startup; keeps all account access closed
+    /// without altering the file on disk until a reload succeeds.
+    unreadable: Arc<std::sync::atomic::AtomicBool>,
+    reload_lock: Arc<Mutex<()>>,
+    deferred_startup_defaults: Arc<Mutex<Option<(String, PathBuf)>>>,
     /// Profiles whose Vault login an import or its rollback is writing right now.
     vault_login_slots: vault_login::VaultLoginSlots,
     copy_logout_serial: copy_serial::CopyLogoutSerial,
@@ -1495,10 +1504,14 @@ impl Drop for ProviderAccountUsageRefreshLease {
 }
 
 impl ProviderAccountProfileRegistry {
-    pub fn open(path: impl Into<PathBuf>) -> Result<Self, DaemonError> {
-        let path = path.into();
-        let (mut document, migrated_legacy_replicas) = if path.exists() {
-            let bytes = fs::read(&path).map_err(registry_io("read account profile registry"))?;
+    fn load_document_from_disk(path: &Path) -> Result<(RegistryDocument, bool), DaemonError> {
+        let entry_present = match fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(registry_io("read account profile registry")(error)),
+        };
+        let (mut document, migrated_legacy_replicas) = if entry_present {
+            let bytes = fs::read(path).map_err(registry_io("read account profile registry"))?;
             let raw_document: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|error| {
                     registry_error("read account profile registry", error.to_string())
@@ -1542,24 +1555,34 @@ impl ProviderAccountProfileRegistry {
             | migrate_automatic_labels(&mut document)
             | document.backfill_claude_account_ids()
             | document.remember_claude_merges();
+        Ok((document, changed))
+    }
+
+    fn from_loaded(path: PathBuf, document: RegistryDocument, unreadable: bool) -> Self {
         let auth_changes = Arc::new(discovery::AuthChanges::new(&document));
-        let registry = Self {
+        Self {
             path,
             document: Arc::new(RwLock::new(document)),
             usage_refresh_attempts: Arc::new(ProviderAccountUsageRefreshCoordinator::default()),
             generation: Arc::new(AtomicU64::new(0)),
+            unreadable: Arc::new(std::sync::atomic::AtomicBool::new(unreadable)),
+            reload_lock: Arc::new(Mutex::new(())),
+            deferred_startup_defaults: Arc::new(Mutex::new(None)),
             vault_login_slots: vault_login::VaultLoginSlots::default(),
             copy_logout_serial: copy_serial::CopyLogoutSerial::default(),
             auth_changes,
             probe_backoff: Arc::default(),
             usage_sample_observers: Arc::new(Mutex::new(Vec::new())),
-        };
+        }
+    }
+
+    fn finish_open_reconciliation(&self, changed: bool) -> Result<(), DaemonError> {
         if changed {
-            let document = registry.read_document()?;
-            registry.persist_locked(&document)?;
+            let document = self.read_document()?;
+            self.persist_locked(&document)?;
         }
         let interrupted_replicas = {
-            let document = registry.read_document()?;
+            let document = self.read_document()?;
             document
                 .profiles
                 .iter()
@@ -1583,9 +1606,99 @@ impl ProviderAccountProfileRegistry {
                 .collect::<BTreeSet<_>>()
         };
         for (owner, provider, profile_id) in interrupted_replicas {
-            registry.reconcile_materialized_replica_rollback(&owner, &provider, &profile_id)?;
+            self.reconcile_materialized_replica_rollback(&owner, &provider, &profile_id)?;
         }
+        Ok(())
+    }
+
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, DaemonError> {
+        let path = path.into();
+        let (document, changed) = Self::load_document_from_disk(&path)?;
+        let registry = Self::from_loaded(path, document, false);
+        registry.finish_open_reconciliation(changed)?;
         Ok(registry)
+    }
+
+    /// Opens the registry for startup, falling back to a fail-closed state if the file on disk
+    /// cannot be read or parsed. The file stays untouched on disk and access resumes
+    /// automatically once it is restored.
+    pub fn open_or_closed(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        match Self::open(path.clone()) {
+            Ok(registry) => registry,
+            Err(error) => {
+                crate::logging::error_with_fields(
+                    "account_profile.open",
+                    "saved provider accounts could not be read; keeping access closed without altering the file",
+                    serde_json::json!({ "reason": error.to_string() }),
+                );
+                Self::from_loaded(path, RegistryDocument::default(), true)
+            }
+        }
+    }
+
+    pub fn is_unreadable(&self) -> bool {
+        self.unreadable.load(Ordering::Acquire)
+    }
+
+    pub fn unreadable_notice(&self) -> Option<&'static str> {
+        self.is_unreadable()
+            .then_some(PROVIDER_ACCOUNTS_CLOSED_NOTICE)
+    }
+
+    pub fn defer_startup_default_migration(
+        &self,
+        owner_user_id: impl Into<String>,
+        provider_home: PathBuf,
+    ) {
+        if let Ok(mut slot) = self.deferred_startup_defaults.lock() {
+            *slot = Some((owner_user_id.into(), provider_home));
+        }
+    }
+
+    pub fn try_reload_if_unreadable(&self) -> Result<(), DaemonError> {
+        if !self.unreadable.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.unreadable.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (loaded, changed) = match Self::load_document_from_disk(&self.path) {
+            Ok(res) => res,
+            Err(_) => {
+                return Err(registry_error(
+                    "read account profile registry",
+                    PROVIDER_ACCOUNTS_CLOSED_NOTICE,
+                ));
+            }
+        };
+        {
+            let mut document = self.document.write().map_err(|error| {
+                registry_error("write account profile registry", error.to_string())
+            })?;
+            *document = loaded;
+            self.auth_changes.observe(&document);
+            self.generation.fetch_add(1, Ordering::Release);
+            self.unreadable.store(false, Ordering::Release);
+        }
+        if let Err(error) = self.finish_open_reconciliation(changed) {
+            tracing::warn!(%error, "provider account reconciliation failed after reload");
+        }
+        let deferred = self
+            .deferred_startup_defaults
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some((owner_user_id, provider_home)) = deferred {
+            if let Err(error) = self.migrate_effective_defaults(&owner_user_id, &provider_home) {
+                tracing::warn!(%error, "deferred provider default migration failed after reload");
+            }
+        }
+        Ok(())
     }
 
     pub fn with_usage_sample_observer(
@@ -4642,6 +4755,7 @@ impl ProviderAccountProfileRegistry {
     fn read_document(
         &self,
     ) -> Result<std::sync::RwLockReadGuard<'_, RegistryDocument>, DaemonError> {
+        self.try_reload_if_unreadable()?;
         let document = self
             .document
             .read()
@@ -4656,12 +4770,19 @@ impl ProviderAccountProfileRegistry {
     pub fn write_document(
         &self,
     ) -> Result<std::sync::RwLockWriteGuard<'_, RegistryDocument>, DaemonError> {
+        self.try_reload_if_unreadable()?;
         self.document
             .write()
             .map_err(|error| registry_error("write account profile registry", error.to_string()))
     }
 
     pub fn persist_locked(&self, document: &RegistryDocument) -> Result<(), DaemonError> {
+        if self.unreadable.load(Ordering::Acquire) {
+            return Err(registry_error(
+                "write account profile registry",
+                PROVIDER_ACCOUNTS_CLOSED_NOTICE,
+            ));
+        }
         let bytes = serde_json::to_vec_pretty(document)
             .map_err(|error| registry_error("write account profile registry", error.to_string()))?;
         atomic_write_private_internal(&self.path, &bytes, true)?;

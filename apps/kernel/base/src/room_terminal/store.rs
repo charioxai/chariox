@@ -38,6 +38,18 @@ pub struct TerminalRecord {
     pub screen_text: String,
 }
 
+pub struct RecoveryReport {
+    pub records: Vec<TerminalRecord>,
+    pub skipped_files: usize,
+    pub root_unreadable: bool,
+}
+
+impl RecoveryReport {
+    pub fn is_degraded(&self) -> bool {
+        self.root_unreadable || self.skipped_files > 0
+    }
+}
+
 pub struct TerminalStore {
     root: PathBuf,
     writer: std::sync::Arc<writer::Writer>,
@@ -91,31 +103,77 @@ impl TerminalStore {
 
     /// Every stored record; a record that ran when the kernel stopped is
     /// rewritten as ended by the restart, unless a hot reload handed it over.
-    pub fn recover(
+    /// Any unreadable file, blocked save, or non-directory root is logged,
+    /// left untouched on disk, and skipped so startup continues with healthy records.
+    pub fn recover_resilient(
         &self,
         handed_over: &std::collections::BTreeSet<String>,
-    ) -> Result<Vec<TerminalRecord>, DaemonError> {
+    ) -> RecoveryReport {
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(store_error(&self.root, error)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return RecoveryReport {
+                    records: Vec::new(),
+                    skipped_files: 0,
+                    root_unreadable: false,
+                };
+            }
+            Err(error) => {
+                crate::logging::error_with_fields(
+                    "room_terminal.recover",
+                    "saved terminals folder could not be read; leaving it untouched on disk",
+                    serde_json::json!({ "reason": error.kind().to_string() }),
+                );
+                return RecoveryReport {
+                    records: Vec::new(),
+                    skipped_files: 0,
+                    root_unreadable: true,
+                };
+            }
         };
         let mut records = Vec::new();
+        let mut skipped_files = 0usize;
         for entry in entries {
-            let entry = entry.map_err(|error| store_error(&self.root, error))?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    skipped_files += 1;
+                    crate::logging::error_with_fields(
+                        "room_terminal.recover",
+                        "saved terminal entry could not be read; skipped",
+                        serde_json::json!({ "reason": error.kind().to_string() }),
+                    );
+                    continue;
+                }
+            };
             let path = entry.path();
-            if path.extension() != Some(OsStr::new("json"))
-                || !entry
-                    .file_type()
-                    .map_err(|error| store_error(&path, error))?
-                    .is_file()
-            {
+            if path.extension() != Some(OsStr::new("json")) {
+                continue;
+            }
+            let is_file = match entry.file_type() {
+                Ok(ft) => ft.is_file(),
+                Err(error) => {
+                    skipped_files += 1;
+                    crate::logging::error_with_fields(
+                        "room_terminal.recover",
+                        "saved terminal entry metadata could not be read; skipped",
+                        serde_json::json!({ "reason": error.kind().to_string() }),
+                    );
+                    continue;
+                }
+            };
+            if !is_file {
                 continue;
             }
             let (mut record, migrated) = match read_for_recovery(&path) {
                 Ok(record) => record,
                 Err(reason) => {
-                    self.quarantine(&path, &reason)?;
+                    skipped_files += 1;
+                    crate::logging::error_with_fields(
+                        "room_terminal.recover",
+                        "unreadable terminal record left untouched on disk",
+                        serde_json::json!({ "reason": reason }),
+                    );
                     continue;
                 }
             };
@@ -131,36 +189,23 @@ impl TerminalStore {
                 record.ended_at_ms = Some(file_write_time_ms(&path));
             }
             if migrated || ended_by_restart || undated {
-                self.save(&record)?;
+                if let Err(error) = self.save(&record) {
+                    skipped_files += 1;
+                    crate::logging::error_with_fields(
+                        "room_terminal.recover",
+                        "terminal record update could not be saved; left untouched on disk",
+                        serde_json::json!({ "reason": error.to_string() }),
+                    );
+                    continue;
+                }
             }
             records.push(record);
         }
-        Ok(records)
-    }
-
-    fn quarantine(&self, path: &Path, reason: &str) -> Result<(), DaemonError> {
-        let directory = self.root.join("unreadable");
-        fs::create_dir_all(&directory).map_err(|error| store_error(&directory, error))?;
-        let name = path.file_name().expect("path came from a directory entry");
-        let mut destination = directory.join(name);
-        if destination.symlink_metadata().is_ok() {
-            destination = directory.join(format!(
-                "{:032x}-{}",
-                rand::random::<u128>(),
-                name.to_string_lossy()
-            ));
+        RecoveryReport {
+            records,
+            skipped_files,
+            root_unreadable: false,
         }
-        fs::rename(path, &destination).map_err(|error| store_error(path, error))?;
-        crate::logging::error_with_fields(
-            "room_terminal.recover",
-            "unreadable terminal record moved aside",
-            serde_json::json!({
-                "file": path.display().to_string(),
-                "destination": destination.display().to_string(),
-                "reason": reason,
-            }),
-        );
-        Ok(())
     }
 }
 
@@ -221,13 +266,6 @@ fn open_private(path: &std::path::Path) -> std::io::Result<fs::File> {
     }
 }
 
-fn store_error(root: &std::path::Path, error: std::io::Error) -> DaemonError {
-    DaemonError::LocalTransport {
-        operation: "room terminal store",
-        message: format!("{}: {error}", root.display()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,7 +293,7 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let store = TerminalStore::new(root.path().to_path_buf()).unwrap();
 
-        let records = store.recover(&Default::default()).unwrap();
+        let records = store.recover_resilient(&Default::default()).records;
         let [record] = records.as_slice() else {
             panic!("the pre-L12 terminal was not recovered");
         };
@@ -268,37 +306,29 @@ mod tests {
         assert_eq!(stored["scope"], "room");
         assert_eq!(stored["session_id"], "room-old");
         assert_eq!(stored["ended"]["reason"], "kernel_restarted");
-        assert_eq!(store.recover(&Default::default()).unwrap().len(), 1);
+        assert_eq!(
+            store.recover_resilient(&Default::default()).records.len(),
+            1
+        );
     }
 
     #[test]
-    fn cutover_quarantines_unreadable_terminal_without_removing_its_bytes() {
+    fn cutover_leaves_unreadable_terminal_untouched_in_place() {
         let root = crate::test_support::TestWorktree::new("unreadable-room-terminal");
         let path = root.path().join("term-bad.json");
         let body = b"{\"terminal_id\": \"term-bad\", broken";
         fs::write(&path, body).unwrap();
 
         let store = TerminalStore::new(root.path().to_path_buf()).unwrap();
-        assert!(store.recover(&Default::default()).unwrap().is_empty());
-        assert!(!path.exists());
-        let quarantine = root.path().join("unreadable");
-        let first = quarantine.join("term-bad.json");
-        assert_eq!(fs::read(&first).unwrap(), body);
-
-        let another_body = b"another unreadable record with the same name";
-        fs::write(&path, another_body).unwrap();
-        assert!(store.recover(&Default::default()).unwrap().is_empty());
-        assert!(!path.exists());
-        assert_eq!(fs::read(&first).unwrap(), body);
-        let mut other_entries = fs::read_dir(quarantine)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|entry| entry != &first);
+        let report = store.recover_resilient(&Default::default());
+        assert!(report.records.is_empty());
+        assert_eq!(report.skipped_files, 1);
+        assert!(!report.root_unreadable);
         assert_eq!(
-            fs::read(other_entries.next().unwrap()).unwrap(),
-            another_body
+            fs::read(&path).unwrap(),
+            body,
+            "unreadable terminal record must stay untouched in place"
         );
-        assert!(other_entries.next().is_none());
-        assert!(store.recover(&Default::default()).unwrap().is_empty());
+        assert!(!root.path().join("unreadable").exists());
     }
 }

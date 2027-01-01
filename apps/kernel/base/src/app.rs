@@ -14,6 +14,8 @@ pub mod external_provider_session_discovery;
 mod restored_agent_names_tests;
 #[cfg(test)]
 mod room_environment_durability_tests;
+#[cfg(test)]
+mod start_blockers_b_tests;
 pub use external_provider_session_discovery::find_external_provider_prompt_recovery_match;
 pub mod agent_move_backing;
 #[cfg(unix)]
@@ -436,9 +438,9 @@ impl DaemonApp {
 
         let history_for_usage_samples = operational_history.clone();
         let provider_account_profiles =
-            crate::account_profile::ProviderAccountProfileRegistry::open(
+            crate::account_profile::ProviderAccountProfileRegistry::open_or_closed(
                 config.account_profile_registry_path(),
-            )?
+            )
             .with_usage_sample_observer(move |profile| {
                 if let Err(error) = history_for_usage_samples
                     .record_account_usage_snapshot(&profile.owner_user_id, &profile.usage)
@@ -452,20 +454,29 @@ impl DaemonApp {
                     );
                 }
             });
-        if let Err(error) = provider_account_profiles.finish_pending_account_removals(&config) {
-            tracing::warn!(%error, "A removed account still needs local cleanup");
-        }
-        crate::publication_provider_accounts::materialize_publication_provider_accounts(
-            &provider_account_profiles,
-            crate::session::DEFAULT_LOCAL_USER_ID,
-            &config,
-        )?;
         let provider_home = std::env::var_os("HOME")
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        provider_account_profiles
-            .migrate_effective_defaults(crate::session::DEFAULT_LOCAL_USER_ID, &provider_home)?;
+        if provider_account_profiles.is_unreadable() {
+            provider_account_profiles.defer_startup_default_migration(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                provider_home,
+            );
+        } else {
+            if let Err(error) = provider_account_profiles.finish_pending_account_removals(&config) {
+                tracing::warn!(%error, "A removed account still needs local cleanup");
+            }
+            crate::publication_provider_accounts::materialize_publication_provider_accounts(
+                &provider_account_profiles,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                &config,
+            )?;
+            provider_account_profiles.migrate_effective_defaults(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                &provider_home,
+            )?;
+        }
 
         let dictation = crate::dictation::DictationService::new(
             config.private_runtime_state_root().join("dictation"),
