@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { writeAppBuilderFixture } from './lib/app-builder-fixture.mjs';
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync, verify } from "node:crypto"
@@ -49,6 +50,7 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
   await writeFile(pem, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 })
   const executables = join(scratch, "executables"), output = join(scratch, "output")
   await mkdir(join(executables, "bin"), { recursive: true })
+  await writeAppBuilderFixture(executables, "linux-x64")
   for (const name of PLATFORMS["linux-x64"].bin) {
     await writeFile(join(executables, "bin", name), createMinimalLinuxElfFixture("linux-x64", "executable", name), { mode: 0o755 })
   }
@@ -108,6 +110,7 @@ test("Linux arm64 Setup is prepared, signed using only documents, then assembled
   await writeFile(pem, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 })
   const executables = join(scratch, "executables"), output = join(scratch, "output")
   await mkdir(join(executables, "bin"), { recursive: true })
+  await writeAppBuilderFixture(executables, "linux-arm64")
   for (const name of PLATFORMS["linux-arm64"].bin) {
     await writeFile(join(executables, "bin", name), createMinimalLinuxElfFixture("linux-arm64", "executable", name), { mode: 0o755 })
   }
@@ -152,6 +155,7 @@ test("a release's installer routes only the Linux platforms it provides, and fin
   const stage = async (platform, platforms) => {
     const executables = join(scratch, `executables-${platform}`), output = join(scratch, `output-${platform}-${platforms}`)
     await mkdir(join(executables, "bin"), { recursive: true })
+    await writeAppBuilderFixture(executables, platform)
     for (const name of PLATFORMS[platform].bin) await writeFile(join(executables, "bin", name), createMinimalLinuxElfFixture(platform, "executable", name), { mode: 0o755 })
     for (const rel of PLATFORMS[platform].lib) {
       await mkdir(join(executables, "lib", rel, ".."), { recursive: true })
@@ -216,6 +220,7 @@ test("Row 1476: multi-platform Setup release includes signed darwin-arm64, enfor
   const platforms = "linux-x64,darwin-arm64"
   const x64Exec = join(scratch, "exec-x64"), x64Out = join(scratch, "out-x64")
   await mkdir(join(x64Exec, "bin"), { recursive: true })
+  await writeAppBuilderFixture(x64Exec, "linux-x64")
   for (const name of PLATFORMS["linux-x64"].bin) await writeFile(join(x64Exec, "bin", name), createMinimalLinuxElfFixture("linux-x64", "executable", name), { mode: 0o755 })
   for (const rel of PLATFORMS["linux-x64"].lib) {
     await mkdir(join(x64Exec, "lib", dirname(rel)), { recursive: true })
@@ -247,6 +252,8 @@ test("Row 1476: multi-platform Setup release includes signed darwin-arm64, enfor
       verified: true,
     })
   }
+  const builder = await writeAppBuilderFixture(macExec, "darwin-arm64")
+  receiptFiles.push({ path: builder, role: "executable", sha256: sha256(await readFile(join(macExec, builder))) })
   const macReceipt = join(scratch, "macos-signing-receipt.json")
   await writeFile(macReceipt, JSON.stringify({
     schema: "chariox.macos-release-signing.v1",

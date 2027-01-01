@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { writeAppBuilderFixture } from './lib/app-builder-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
@@ -29,6 +30,7 @@ async function put(path, contents, mode = 0o644) {
 // Built executables, the repository files a bundle carries and a release key.
 async function bundleInputs(root, target) {
   const executables = join(root, 'executables');
+  await writeAppBuilderFixture(executables, target);
   for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'])
     await put(join(executables, 'bin', name), target.startsWith('linux-') ? createMinimalLinuxElfFixture(target, 'executable', name) : `#!/bin/sh\necho ${name}\n`, 0o755);
   if (target.startsWith('linux-')) {
@@ -115,6 +117,9 @@ test('a Linux bundle is assembled, signed and verified, and any change is refuse
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/FFMPEG-NOTICE.txt'));
   assert.ok(!manifest.files.some(file => /^(runtime|libexec)\//.test(file.path)));
   const mode = path => manifest.files.find(file => file.path === path).mode;
+  assert.equal(mode('share/chariox/app-builder/app-sdk-tools/node_modules/@esbuild/linux-x64/bin/esbuild'), '0755');
+  assert.equal(mode('share/chariox/app-builder/app-sdk-tools/build-node.mjs'), '0644');
+  assert.equal(mode('share/chariox/app-builder/app-sdk-js/src/node.js'), '0644');
   assert.equal(mode('bin/chariox-app-wasm-worker'), '0555');
   assert.equal(mode('lib/chariox/display-codecs/libavcodec.so.61'), '0644');
   assert.equal(mode('lib/chariox/display-codecs/libavutil.so.59'), '0644');
@@ -205,6 +210,8 @@ test('a macOS bundle carries only executables the signing receipt codesigned and
   const files = [];
   for (const path of ['bin/chariox', 'bin/chariox-app-node-worker', 'bin/chariox-app-package', 'bin/chariox-app-wasm-worker', 'bin/chariox-kernel', 'bin/chariox-relay'])
     files.push({ path, role: 'executable', sha256: sha256(await readFile(join(options.executables, path))) });
+  const builder = 'share/chariox/app-builder/app-sdk-tools/node_modules/@esbuild/darwin-arm64/bin/esbuild';
+  files.push({ path: builder, role: 'executable', sha256: sha256(await readFile(join(options.executables, builder))) });
   const receipt = { schema: 'chariox.macos-release-signing.v1', identity: 'Developer ID Application: Example (TEAM123456)', teamId: 'TEAM123456',
     files, notarization: { submissionId: 'submission-1', status: 'Accepted' } };
   const receiptPath = join(root, 'receipt.json');
@@ -217,6 +224,8 @@ test('a macOS bundle carries only executables the signing receipt codesigned and
   await write({ ...receipt, files: files.map(file => file.path === 'bin/chariox-kernel' ? { ...file, sha256: 'f'.repeat(64) } : file) });
   await assert.rejects(assemble({ ...options, macosSigningReceipt: receiptPath }), /bin\/chariox-kernel differs from the codesigned/);
 
+  await write({ ...receipt, files: files.filter(file => file.path !== builder) });
+  await assert.rejects(assemble({ ...options, macosSigningReceipt: receiptPath }), /esbuild is not in the macOS signing receipt/);
   await write(receipt);
   await assemble({ ...options, macosSigningReceipt: receiptPath });
   const manifest = JSON.parse(await readFile(join(options.output, 'manifest.json'), 'utf8'));
@@ -390,9 +399,11 @@ test('release-bundle workflow isolates package installs and esbuild from release
   const steps = workflow.split(/\n\s+- name: /);
   for (const step of steps) {
     const hasSecret = /secrets\.CHARIOX_RELEASE_KEY|secrets\.CHARIOX_BUILTIN_APP_KEY/.test(step);
-    const runsThirdPartyInstall = /pnpm install|npm --prefix apps\/mail ci|--bundle-only/.test(step);
+    const runsThirdPartyInstall = /pnpm install|npm --prefix apps\/mail ci|--bundle-only|stage-app-sdk-tools/.test(step);
     assert.equal(hasSecret && runsThirdPartyInstall, false, 'signing secrets must never share a step with package installs or esbuild');
   }
+  assert.equal((workflow.match(/stage-app-sdk-tools\.mjs --output "\$RUNNER_TEMP\/executables\/share\/chariox\/app-builder"/g) || []).length, 3);
+  assert.ok(workflow.lastIndexOf('stage-app-sdk-tools.mjs') < workflow.indexOf('node scripts/sign-macos-release.mjs'));
   assert.match(workflow, /--ignore-scripts/);
   assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/mail-bundle"/);
   assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/camera-bundle"/);
