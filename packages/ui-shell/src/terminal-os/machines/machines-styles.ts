@@ -6,7 +6,7 @@ import { machinesDialogStyles } from "./machines-dialog-styles.js"
 // Vault table visuals; Machines only arranges its tree and menus.
 export const machinesStyles = inventoryTableStyles + machinesDialogStyles + `
 .terminal-os .machines-tabs { display:flex; flex:0 0 auto; align-items:center; padding-bottom:0; border-bottom:var(--rule); }
-.terminal-os .machines-tablist { display:flex; flex:0 0 auto; align-items:center; gap:var(--density-pad-block); }
+.terminal-os .machines-tablist { display:flex; flex:0 0 auto; align-items:center; min-height:calc(var(--density-row-compact) + var(--density-pad-block) / 2); gap:var(--density-pad-block); }
 .terminal-os .machines-view:not(.center-view) [data-inventory-table] tbody td:not(:nth-child(2)):not(:last-child) { color:var(--muted); font-variant-numeric:tabular-nums; }
 .terminal-os .machines-view .window-action .icon { width:var(--nav-compact-icon-size); height:var(--nav-compact-icon-size); }
 .terminal-os .machines-identity { display:flex; align-items:flex-start; gap:var(--density-pad-block); font-weight:400; }
