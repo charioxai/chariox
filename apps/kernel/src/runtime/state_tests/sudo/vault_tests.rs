@@ -753,6 +753,7 @@ fn owner_credential(f: &Fixture, id: &str, hosts: &[&str], generated_in: Option<
                     created_at_ms: None,
                     updated_at_ms: None,
                     copied_from: None,
+                    requested_id: None,
                 }),
             },
             "a06-owner-fixture-value",

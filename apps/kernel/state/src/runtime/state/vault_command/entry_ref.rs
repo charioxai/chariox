@@ -9,11 +9,28 @@ use super::*;
 pub struct EntryName {
     pub id: String,
     pub description: Option<String>,
+    pub requested_id: Option<String>,
 }
 
 pub fn resolve_entry_ref(entries: &[EntryName], reference: &str) -> Result<String, DaemonError> {
     if entries.iter().any(|entry| entry.id == reference) {
         return Ok(reference.to_string());
+    }
+    let by_requested: Vec<&str> = entries
+        .iter()
+        .filter(|entry| entry.requested_id.as_deref() == Some(reference))
+        .map(|entry| entry.id.as_str())
+        .collect();
+    match by_requested.as_slice() {
+        [id] => return Ok((*id).to_string()),
+        [] => {}
+        ids => {
+            return Err(error(format!(
+                "more than one Vault entry matches requested id `{}`: {}; name one by credential_id",
+                reference.trim(),
+                ids.join(", ")
+            )));
+        }
     }
     let needle = reference.trim().to_lowercase();
     if needle.is_empty() {
@@ -50,6 +67,7 @@ pub fn entries_from_listing(payload: &serde_json::Value) -> Vec<EntryName> {
             Some(EntryName {
                 id: item["id"].as_str()?.to_string(),
                 description: item["description"].as_str().map(str::to_string),
+                requested_id: None,
             })
         })
         .collect()
@@ -63,6 +81,7 @@ pub fn without(entries: &[EntryName], id: &str) -> Vec<EntryName> {
         .map(|entry| EntryName {
             id: entry.id.clone(),
             description: entry.description.clone(),
+            requested_id: entry.requested_id.clone(),
         })
         .collect()
 }
@@ -100,6 +119,7 @@ impl KernelRuntimeState {
                 .map(|entry| EntryName {
                     id: entry.id,
                     description: entry.description,
+                    requested_id: entry.metadata.and_then(|m| m.requested_id),
                 })
                 .collect());
         };
@@ -122,6 +142,7 @@ mod tests {
         EntryName {
             id: id.into(),
             description: description.map(str::to_string),
+            requested_id: None,
         }
     }
 

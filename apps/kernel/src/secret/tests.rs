@@ -139,6 +139,7 @@ fn credential_handles_do_not_include_internal_vault_metadata() {
             created_at_ms: Some(1),
             updated_at_ms: Some(2),
             copied_from: None,
+            requested_id: None,
         }),
     }]);
 

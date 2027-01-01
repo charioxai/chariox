@@ -1428,6 +1428,7 @@ fn kernel_context_export_omits_unselected_claude_provider_credentials() {
             created_at_ms: Some(1),
             updated_at_ms: Some(1),
             copied_from: None,
+            requested_id: None,
         }),
     };
     registry

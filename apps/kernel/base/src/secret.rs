@@ -1548,7 +1548,6 @@ impl RuntimeSecretService {
         registry.validate_upsert(&credential)?;
 
         crate::config::validate_credentials(std::slice::from_ref(&credential))?;
-        let _ = registry.path_for(&credential.id)?;
         serde_yaml::to_string(&credential).map_err(|error| DaemonError::LocalTransport {
             operation: "credential_vault_upsert",
             message: format!(
@@ -1624,10 +1623,35 @@ impl RuntimeSecretService {
     }
 
     pub fn credential(&self, id: &str) -> Result<&UserCredentialConfig, DaemonError> {
-        self.credentials
+        if let Some(exact) = self
+            .credentials
             .iter()
             .find(|credential| credential.id == id)
-            .ok_or_else(|| secret_error("credential_lookup", format!("unknown credential `{id}`")))
+        {
+            return Ok(exact);
+        }
+        let mut by_requested = self.credentials.iter().filter(|credential| {
+            credential
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.requested_id.as_deref())
+                == Some(id)
+        });
+        if let Some(first) = by_requested.next() {
+            if by_requested.next().is_none() {
+                return Ok(first);
+            }
+            return Err(secret_error(
+                "credential_lookup",
+                format!(
+                    "multiple credentials match requested id `{id}`; use the stored credential_id instead"
+                ),
+            ));
+        }
+        Err(secret_error(
+            "credential_lookup",
+            format!("unknown credential `{id}`"),
+        ))
     }
 
     /// The registered entry and the revision of its saved payment-card value now.

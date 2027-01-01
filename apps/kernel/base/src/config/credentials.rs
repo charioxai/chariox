@@ -42,6 +42,11 @@ pub struct UserCredentialMetadataConfig {
     /// another entry is refused instead of answered with this copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copied_from: Option<String>,
+    /// Row 2989: when an agent asked for a non-registry id (e.g. `"maren-lind.example"` or a
+    /// colliding normalized name), records that original spelling so later fill/command lookups by
+    /// the old spelling still find this exact entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

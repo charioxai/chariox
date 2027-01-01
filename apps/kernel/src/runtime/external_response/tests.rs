@@ -776,6 +776,7 @@ fn row_623_credentials_listed_redacts_secrets_and_internal_metadata_across_all_a
         copied_from: None,
         created_at_ms: Some(1_700_000_000_000),
         updated_at_ms: Some(1_700_000_000_000),
+        requested_id: None,
     });
     let response = LocalDaemonResponse::CredentialsListed {
         credentials: vec![header_entry],

@@ -309,6 +309,7 @@ fn store_account_secret(
             created_at_ms: Some(created_at_ms),
             updated_at_ms: Some(effective_issued_ms),
             copied_from: None,
+            requested_id: None,
         }),
     };
     let service = crate::secret::RuntimeSecretService::with_vault_config(

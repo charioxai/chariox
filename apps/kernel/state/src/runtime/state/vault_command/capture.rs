@@ -508,6 +508,7 @@ impl KernelRuntimeState {
                 created_at_ms: Some(now),
                 updated_at_ms: Some(now),
                 copied_from: None,
+                requested_id: None,
             }),
         };
         let _mutation = self.vault_observation_mutation_guard().await;

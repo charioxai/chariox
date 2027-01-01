@@ -86,13 +86,22 @@ impl KernelRuntimeState {
                     operation: "runtime_tool_request_credential_secret",
                     message: format!("invalid tool arguments: {error}"),
                 })?;
-                let (credential, custom_choice) = prepare_secret_card_credential_and_choice(
+                let raw_credential_id = args.credential.id.clone();
+                let explicit_source = args.credential.source.is_some();
+                let (mut credential, custom_choice) = prepare_secret_card_credential_and_choice(
                     stamp_runtime_credential_metadata(
                         credential_from_runtime_input(args.credential)?,
                         provider_run,
                     ),
                     &args.prompt,
                 )?;
+                let existing_credentials = crate::credential::load_user_credentials()?;
+                resolve_runtime_credential_id_collisions(
+                    &raw_credential_id,
+                    explicit_source,
+                    &mut credential,
+                    &existing_credentials,
+                );
 
                 let vault_key = match &credential.source {
                     crate::config::UserCredentialSourceConfig::Vault { key } => key.clone(),
@@ -371,7 +380,6 @@ impl KernelRuntimeState {
                             .to_string(),
                     }
                 })?);
-                let mut credential = credential;
                 if !resolution.site_login {
                     if let Some(binding) = credential
                         .metadata
@@ -474,8 +482,9 @@ impl KernelRuntimeState {
                     None => service,
                 };
                 service.validate_http_request_target(&args.credential_id, &args.url)?;
+                let resolved_credential_id = service.credential(&args.credential_id)?.id.clone();
                 let attempt = service.begin_vault_use(
-                    &args.credential_id,
+                    &resolved_credential_id,
                     &format!(
                         "Use attempted over HTTP by {}",
                         provider_run.agent_instance_id().unwrap_or("agent")
@@ -1014,7 +1023,10 @@ impl KernelRuntimeState {
             operation: "runtime_tool_request_credential_secret",
             message: format!("invalid tool arguments: {error}"),
         })?;
-        let (credential, custom_choice) = prepare_secret_card_credential_and_choice(
+        let raw_credential_id = args.credential.id.clone();
+        let explicit_source = args.credential.source.is_some();
+        let existing_credentials = crate::credential::load_user_credentials()?;
+        let (mut credential, custom_choice) = prepare_secret_card_credential_and_choice(
             stamp_runtime_credential_metadata_for_agent(
                 credential_from_runtime_input(args.credential)?,
                 Some(agent.id()),
@@ -1024,6 +1036,12 @@ impl KernelRuntimeState {
             ),
             &args.prompt,
         )?;
+        resolve_runtime_credential_id_collisions(
+            &raw_credential_id,
+            explicit_source,
+            &mut credential,
+            &existing_credentials,
+        );
 
         let vault_key = match &credential.source {
             crate::config::UserCredentialSourceConfig::Vault { key } => key.clone(),
@@ -1208,7 +1226,6 @@ impl KernelRuntimeState {
                 message: "credential secret interaction resolved without a secret".to_string(),
             }
         })?);
-        let mut credential = credential;
         if !resolution.site_login {
             if let Some(binding) = credential
                 .metadata
