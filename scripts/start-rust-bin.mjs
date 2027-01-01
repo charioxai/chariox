@@ -31,16 +31,20 @@ export async function rustBuildInputs(binaryName = "chariox-kernel", root = repo
       ...await collectFiles(path.join(claudeHookDir, "src"), [".rs"]),
     ]
   }
+  const relayInputs = [
+    path.join(relayDir, "Cargo.toml"),
+    ...await collectFiles(path.join(relayDir, "src"), [".rs"]),
+  ]
   if (binaryName === "chariox-relay") {
     return [
       ...rootInputs,
-      path.join(relayDir, "Cargo.toml"),
-      ...await collectFiles(path.join(relayDir, "src"), [".rs"]),
+      ...relayInputs,
     ]
   }
   const kernelInputs = [
     ...rootInputs,
     path.join(kernelDir, "Cargo.toml"),
+    ...relayInputs,
     ...await collectFiles(path.join(kernelDir, "src"), [".rs", ".md"]),
     ...await collectFiles(path.join(kernelDir, "speech"), [".c", ".cmake"]),
   ]
@@ -61,20 +65,20 @@ export function delegatedCommand(binaryPath, args, { platform = process.platform
   return ["systemd-run", [...(uid === 0 ? [] : ["--user"]), "--scope", "--quiet", "-p", "Delegate=yes", binaryPath, ...args]]
 }
 
-export async function startRustBin(binaryName, { delegated = false } = {}) {
-  const binaryPath = rustBinaryPath(repoRoot, binaryName)
+export async function startRustBin(binaryName, { delegated = false, root = repoRoot } = {}) {
+  const binaryPath = rustBinaryPath(root, binaryName)
   const buildWithClaudeHook = binaryName === "chariox-kernel"
   const targets = buildWithClaudeHook
     ? [
-      [binaryPath, await rustBuildInputs("chariox-kernel", repoRoot)],
-      [rustBinaryPath(repoRoot, "chariox-claude-hook"), await rustBuildInputs("chariox-claude-hook", repoRoot)],
+      [binaryPath, await rustBuildInputs("chariox-kernel", root)],
+      [rustBinaryPath(root, "chariox-claude-hook"), await rustBuildInputs("chariox-claude-hook", root)],
     ]
-    : [[binaryPath, await rustBuildInputs(binaryName, repoRoot)]]
+    : [[binaryPath, await rustBuildInputs(binaryName, root)]]
   const cargoArgs = buildWithClaudeHook
     ? [
       "build",
       "--manifest-path",
-      path.join(repoRoot, "Cargo.toml"),
+      path.join(root, "Cargo.toml"),
       "-p",
       "chariox-kernel",
       "--bin",
@@ -84,7 +88,7 @@ export async function startRustBin(binaryName, { delegated = false } = {}) {
       "--bin",
       "chariox-claude-hook",
     ]
-    : ["build", "--manifest-path", rustManifestPath(repoRoot, binaryName), "--bin", binaryName]
+    : ["build", "--manifest-path", rustManifestPath(root, binaryName), "--bin", binaryName]
 
   let shouldBuild = false
   for (const [outputPath, inputPaths] of targets) {
@@ -95,20 +99,21 @@ export async function startRustBin(binaryName, { delegated = false } = {}) {
   }
 
   if (shouldBuild) {
+    const buildStartedAt = new Date()
     // stderr: stdout belongs to the command's own output, which agents parse.
     process.stderr.write(`Building ${binaryName} first: this takes about 5 minutes once; later runs start at once.\n`)
-    await run("cargo", cargoArgs, repoRoot)
+    await run("cargo", cargoArgs, root)
     // Cargo leaves unchanged binaries at their prior mtime when an unrelated workspace
-    // manifest/lockfile edit triggered the check; refresh mtime after a successful build so
-    // the next start does not re-enter cargo.
-    const now = new Date()
-    for (const [outputPath, inputPaths] of targets) {
-      if (await needsBuild(inputPaths, outputPath)) {
-        try {
-          await utimes(outputPath, now, now)
-        } catch {
-          // Missing binary will fail at spawn below.
+    // manifest/lockfile edit triggered the check; stamp with buildStartedAt so the next start
+    // does not re-enter cargo while any source saved during the build still triggers a rebuild.
+    for (const [outputPath] of targets) {
+      try {
+        const outputStat = await stat(outputPath)
+        if (outputStat.mtimeMs < buildStartedAt.getTime()) {
+          await utimes(outputPath, buildStartedAt, buildStartedAt)
         }
+      } catch {
+        // Missing binary will fail at spawn below.
       }
     }
   }
@@ -117,7 +122,7 @@ export async function startRustBin(binaryName, { delegated = false } = {}) {
     ? delegatedCommand(binaryPath, process.argv.slice(2))
     : [binaryPath, process.argv.slice(2)]
   const child = spawn(command, args, {
-    cwd: repoRoot,
+    cwd: root,
     stdio: "inherit",
     env: process.env,
   })

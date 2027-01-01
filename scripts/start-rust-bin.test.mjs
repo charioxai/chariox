@@ -135,3 +135,118 @@ exit 0
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+const startRustBinUrl = new URL("./start-rust-bin.mjs", import.meta.url).href
+
+function makeFixtureRepo(dir, mtime) {
+  mkdirSync(join(dir, "repo/.cargo"), { recursive: true })
+  mkdirSync(join(dir, "repo/apps/kernel/src"), { recursive: true })
+  mkdirSync(join(dir, "repo/apps/kernel/speech"), { recursive: true })
+  mkdirSync(join(dir, "repo/apps/relay/src"), { recursive: true })
+  mkdirSync(join(dir, "repo/packages/claude-hook/src"), { recursive: true })
+  for (const rel of [
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/config.toml",
+    "apps/kernel/Cargo.toml",
+    "apps/kernel/src/main.rs",
+    "apps/relay/Cargo.toml",
+    "apps/relay/src/lib.rs",
+    "packages/claude-hook/Cargo.toml",
+    "packages/claude-hook/src/lib.rs",
+  ]) {
+    const full = join(dir, "repo", rel)
+    writeFileSync(full, "// fixture\n")
+    utimesSync(full, mtime, mtime)
+  }
+}
+
+test("chariox-kernel and chariox-cli rebuild when apps/relay/src changes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chx-start-relay-"))
+  try {
+    const oldTime = new Date(Date.now() - 60_000)
+    const midTime = new Date(Date.now() - 30_000)
+    const newTime = new Date(Date.now() - 5_000)
+    makeFixtureRepo(dir, oldTime)
+    mkdirSync(join(dir, "bin"))
+    mkdirSync(join(dir, "target/debug"), { recursive: true })
+    writeFileSync(join(dir, "bin/cargo"), "#!/bin/sh\necho \"CARGO-RAN:$*\" >&2\nexit 1\n")
+    chmodSync(join(dir, "bin/cargo"), 0o755)
+
+    for (const bin of ["chariox-kernel", "chariox-cli", "chariox-claude-hook"]) {
+      const p = join(dir, "target/debug", bin)
+      writeFileSync(p, "#!/bin/sh\nexit 0\n")
+      chmodSync(p, 0o755)
+      utimesSync(p, midTime, midTime)
+    }
+    utimesSync(join(dir, "repo/apps/relay/src/lib.rs"), newTime, newTime)
+
+    const env = {
+      ...process.env,
+      PATH: `${join(dir, "bin")}:${process.env.PATH}`,
+      CARGO_TARGET_DIR: join(dir, "target"),
+    }
+    for (const bin of ["chariox-kernel", "chariox-cli"]) {
+      const run = spawnSync(
+        process.execPath,
+        ["--input-type=module", "-e", `import { startRustBin } from ${JSON.stringify(startRustBinUrl)}; await startRustBin(${JSON.stringify(bin)}, { root: ${JSON.stringify(join(dir, "repo"))} })`],
+        { encoding: "utf8", env },
+      )
+      assert.notEqual(run.status, 0, `${bin} should have rebuilt when apps/relay/src/lib.rs changed`)
+      assert.match(run.stderr, /CARGO-RAN:/, `${bin} stderr: ${run.stderr}`)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("source edited during a cargo run triggers a rebuild on the next start", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chx-start-kernel-mid-edit-"))
+  try {
+    const oldTime = new Date(Date.now() - 60_000)
+    makeFixtureRepo(dir, oldTime)
+    mkdirSync(join(dir, "bin"))
+    mkdirSync(join(dir, "target/debug"), { recursive: true })
+
+    const kernelBin = join(dir, "target/debug/chariox-kernel")
+    const hookBin = join(dir, "target/debug/chariox-claude-hook")
+    const hookSrc = join(dir, "repo/packages/claude-hook/src/lib.rs")
+    // Stand-in cargo edits a hook source file mid-build and leaves hookBin at its old mtime.
+    writeFileSync(
+      join(dir, "bin/cargo"),
+      `#!/bin/sh
+echo "CARGO-RAN" >&2
+sleep 0.05
+touch "${hookSrc}"
+printf '#!/bin/sh\\necho KERNEL-RAN >&2\\nexit 0\\n' > "${kernelBin}"
+chmod +x "${kernelBin}"
+exit 0
+`,
+    )
+    chmodSync(join(dir, "bin/cargo"), 0o755)
+    writeFileSync(hookBin, "hook")
+    chmodSync(hookBin, 0o755)
+    const stale = new Date(1_000)
+    utimesSync(hookBin, stale, stale)
+
+    const env = {
+      ...process.env,
+      PATH: `${join(dir, "bin")}:${process.env.PATH}`,
+      CARGO_TARGET_DIR: join(dir, "target"),
+    }
+    const invoke = () => spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", `import { startRustBin } from ${JSON.stringify(startRustBinUrl)}; await startRustBin("chariox-kernel", { root: ${JSON.stringify(join(dir, "repo"))} })`],
+      { encoding: "utf8", env },
+    )
+    const first = invoke()
+    assert.equal(first.status, 0, first.stderr)
+    assert.match(first.stderr, /CARGO-RAN/)
+
+    const second = invoke()
+    assert.equal(second.status, 0, second.stderr)
+    assert.match(second.stderr, /CARGO-RAN/, "source edited during first cargo run must trigger rebuild on next start")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
