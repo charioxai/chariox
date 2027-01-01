@@ -28,7 +28,7 @@ pub mod wake_word;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -211,6 +211,43 @@ struct Inner {
     own_voice_told: Option<String>,
 }
 
+/// One PCM audio chunk emitted by [`SpeakStream`].
+pub struct SpeakStreamChunk {
+    pub sample_rate_hz: u32,
+    pub pcm: Vec<u8>,
+}
+
+/// Active streaming speech synthesis handle; dropping it cancels in-flight HTTP or local synthesis.
+pub struct SpeakStream {
+    rx: tokio::sync::mpsc::Receiver<Result<SpeakStreamChunk, DaemonError>>,
+    cancelled: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SpeakStream {
+    pub async fn next_chunk(&mut self) -> Option<Result<SpeakStreamChunk, DaemonError>> {
+        self.rx.recv().await
+    }
+
+    pub fn try_next_chunk(
+        &mut self,
+    ) -> Result<Result<SpeakStreamChunk, DaemonError>, tokio::sync::mpsc::error::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+impl Drop for SpeakStream {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.task.abort();
+    }
+}
+
+/// Bounded in-memory queue for one streamed/prefetched sentence.
+const SPEAK_STREAM_CHANNEL_CAPACITY: usize = 256;
+/// Concurrent cloud TTS HTTP requests (active sentence + one N+1 prefetch).
+const CLOUD_SYNTH_CONCURRENCY: usize = 2;
+
 /// Kernel-owned text-to-speech service for local Piper and optional cloud voice providers.
 pub struct VoiceService {
     dir: PathBuf,
@@ -218,7 +255,8 @@ pub struct VoiceService {
     engine: Arc<dyn TtsEngine>,
     services: CloudVoiceServices,
     inner: Mutex<Inner>,
-    synthesizing: tokio::sync::Semaphore,
+    synthesizing: Arc<tokio::sync::Semaphore>,
+    cloud_synthesizing: Arc<tokio::sync::Semaphore>,
     model_use: Arc<AtomicU64>,
     rest: Arc<crate::speech_rest::ModelRest>,
     app_bindings: Arc<crate::voice_capabilities::AppVoiceBindings>,
@@ -292,7 +330,8 @@ impl VoiceService {
                 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
                 own_voice_told: None,
             }),
-            synthesizing: tokio::sync::Semaphore::new(1),
+            synthesizing: Arc::new(tokio::sync::Semaphore::new(1)),
+            cloud_synthesizing: Arc::new(tokio::sync::Semaphore::new(CLOUD_SYNTH_CONCURRENCY)),
             model_use: Arc::new(AtomicU64::new(0)),
             rest: Arc::default(),
             app_bindings,
@@ -315,6 +354,29 @@ impl VoiceService {
             self.status_without_vault(owner).model,
             VoiceModelState::Ready
         )
+    }
+
+    /// Expected PCM sample rate for the owner's active voice service, used to pre-start the
+    /// phone speaker at press time before the first sentence arrives.
+    pub fn expected_sample_rate_hz(&self, owner: &str) -> Option<u32> {
+        let (configured, provider, active_voice) = {
+            let inner = self.lock();
+            let provider = inner.settings.service;
+            let voice_override = inner.settings.voice_for(owner, VoiceProvider::Local);
+            let language = inner.settings.languages.get(owner).cloned();
+            let active_voice = self
+                .catalog
+                .resolve_voice(voice_override.as_deref(), language.as_deref());
+            (inner.settings.configured, provider, active_voice)
+        };
+        if configured == Some(false) {
+            return None;
+        }
+        if provider != VoiceProvider::Local {
+            return Some(remote::CLOUD_TTS_SAMPLE_RATE_HZ);
+        }
+        self.model_ready_for(&active_voice)
+            .then_some(active_voice.sample_rate_hz)
     }
 
     /// How long the local voice stays loaded.
@@ -926,6 +988,323 @@ impl VoiceService {
             sample_rate_hz: audio.sample_rate_hz,
             total_bytes,
             truncated: summary.truncated,
+        })
+    }
+
+    /// Starts streaming speech synthesis for one sentence using the owner's selected voice service.
+    ///
+    /// Cloud providers stream raw 24 kHz PCM chunks directly as they arrive over HTTP and allow
+    /// up to two concurrent requests so callers can prefetch sentence N+1 while sentence N plays.
+    /// Local Piper synthesis runs one sentence at a time and yields chunks once synthesized.
+    pub fn start_speak_stream(
+        self: &Arc<Self>,
+        owner: &str,
+        text: &str,
+        raw: bool,
+        vault: Option<UserCredentialVaultConfig>,
+    ) -> Result<SpeakStream, DaemonError> {
+        let provider = self.selected_service();
+        self.start_speak_stream_with_provider(
+            owner,
+            text,
+            raw,
+            vault,
+            provider,
+            Speaks::Chosen(None),
+        )
+    }
+
+    fn start_speak_stream_with_provider(
+        self: &Arc<Self>,
+        owner: &str,
+        text: &str,
+        raw: bool,
+        vault: Option<UserCredentialVaultConfig>,
+        provider: VoiceProvider,
+        speaks: Speaks,
+    ) -> Result<SpeakStream, DaemonError> {
+        let (instead, first_sound) = match speaks {
+            Speaks::Chosen(first_sound) => (false, first_sound),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            Speaks::InPlaceOfChosen => (true, None),
+        };
+        let (active_voice, voice_override, start_generation) = {
+            let inner = self.lock();
+            if inner.settings.configured == Some(false) {
+                return Err(refuse(
+                    "voice_not_configured",
+                    "No voice service is configured. Choose a voice service in Settings -> Voice, then try again.",
+                    false,
+                ));
+            }
+            if !instead && inner.settings.service != provider {
+                return Err(refuse(
+                    "voice_service_changed",
+                    "The voice service changed while waiting for the Vault. Try speaking again.",
+                    true,
+                ));
+            }
+            let voice_override = inner.settings.voice_for(owner, provider);
+            let language = inner.settings.languages.get(owner).cloned();
+            let active_voice = self
+                .catalog
+                .resolve_voice(voice_override.as_deref(), language.as_deref());
+            let generation = inner.cancel_generations.get(owner).copied().unwrap_or(0);
+            (active_voice, voice_override, generation)
+        };
+
+        let summary = if raw {
+            let trimmed = text.trim();
+            if trimmed.chars().count() > MAX_RAW_SPEAK_CHARS {
+                return Err(refuse(
+                    "voice_text_too_long",
+                    "The spoken text exceeds the maximum length. Shorten the text and try again.",
+                    false,
+                ));
+            }
+            spoken::SpokenSummary {
+                text: trimmed.to_string(),
+                truncated: false,
+            }
+        } else {
+            spoken::prepare_spoken_text(text, spoken::DEFAULT_MAX_SPOKEN_CHARS)
+        };
+        if summary.text.is_empty() {
+            return Err(refuse(
+                "voice_empty_text",
+                "There is no spoken text in that reply.",
+                false,
+            ));
+        }
+
+        if provider == VoiceProvider::Local && !self.model_ready_for(&active_voice) {
+            return Err(refuse(
+                "voice_model_missing",
+                "The local voice model is not downloaded. Download it, then try again.",
+                false,
+            ));
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(SPEAK_STREAM_CHANNEL_CAPACITY);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_bg = Arc::clone(&cancelled);
+        let service = Arc::clone(self);
+        let owner_owned = owner.to_owned();
+        let spoken_for_engine = summary.text;
+
+        let task = tokio::spawn(async move {
+            let permit = if provider == VoiceProvider::Local {
+                Arc::clone(&service.synthesizing).acquire_owned().await
+            } else {
+                Arc::clone(&service.cloud_synthesizing)
+                    .acquire_owned()
+                    .await
+            };
+            let permit = match permit {
+                Ok(permit) => permit,
+                Err(_) => {
+                    let _ = tx
+                        .send(Err(refuse(
+                            "voice_busy",
+                            "Voice synthesis is shutting down. Try again.",
+                            true,
+                        )))
+                        .await;
+                    return;
+                }
+            };
+
+            let check_live = |service: &VoiceService| -> Result<(), DaemonError> {
+                if cancelled_bg.load(Ordering::SeqCst) {
+                    return Err(refuse(
+                        "voice_cancelled",
+                        "Speech synthesis was cancelled.",
+                        false,
+                    ));
+                }
+                let inner = service.lock();
+                let current_generation = inner
+                    .cancel_generations
+                    .get(&owner_owned)
+                    .copied()
+                    .unwrap_or(0);
+                if current_generation != start_generation {
+                    return Err(refuse(
+                        "voice_cancelled",
+                        "Speech synthesis was cancelled.",
+                        false,
+                    ));
+                }
+                if (!instead && inner.settings.service != provider)
+                    || inner.settings.configured == Some(false)
+                {
+                    return Err(refuse(
+                        "voice_service_changed",
+                        "The voice service changed while speech synthesis was queued. Try speaking again.",
+                        true,
+                    ));
+                }
+                Ok(())
+            };
+
+            if let Err(err) = check_live(&service) {
+                let _ = tx.send(Err(err)).await;
+                return;
+            }
+
+            if provider == VoiceProvider::Local {
+                service.model_use.fetch_add(1, Ordering::SeqCst);
+                let synth_service = Arc::clone(&service);
+                // Keep the local Piper semaphore permit inside the blocking task so aborting the
+                // async wrapper can never overlap two CPU-heavy Piper syntheses.
+                let result = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    struct ReleaseOnDrop(Arc<VoiceService>);
+                    impl Drop for ReleaseOnDrop {
+                        fn drop(&mut self) {
+                            self.0.release_model_when_idle();
+                        }
+                    }
+                    let _release = ReleaseOnDrop(Arc::clone(&synth_service));
+                    synth_service.engine.synthesize(
+                        &synth_service.dir,
+                        &active_voice,
+                        &spoken_for_engine,
+                    )
+                })
+                .await;
+
+                let audio = match result {
+                    Ok(Ok(audio)) => audio,
+                    Ok(Err(err)) => {
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = tx
+                            .send(Err(refuse(
+                                "voice_synthesis_failed",
+                                "Voice synthesis stopped unexpectedly. Try again.",
+                                true,
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+                if let Err(err) = check_live(&service) {
+                    let _ = tx.send(Err(err)).await;
+                    return;
+                }
+                if let Some(first_sound) = first_sound {
+                    let _ = first_sound.send(());
+                }
+                for chunk in audio.pcm.chunks(VOICE_MAX_CHUNK_BYTES) {
+                    if cancelled_bg.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if tx
+                        .send(Ok(SpeakStreamChunk {
+                            sample_rate_hz: audio.sample_rate_hz,
+                            pcm: chunk.to_vec(),
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                return;
+            }
+
+            let _permit = permit;
+            let key_handle = vault_key(&owner_owned, provider);
+            let stream_service = Arc::clone(&service);
+            let stream_tx = tx.clone();
+            let stream_cancelled = Arc::clone(&cancelled_bg);
+            let stream_owner = owner_owned.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let is_cancelled = || {
+                    if stream_cancelled.load(Ordering::SeqCst) {
+                        return true;
+                    }
+                    let current_generation = stream_service
+                        .lock()
+                        .cancel_generations
+                        .get(&stream_owner)
+                        .copied()
+                        .unwrap_or(0);
+                    current_generation != start_generation
+                };
+                if is_cancelled() {
+                    return Err(refuse(
+                        "voice_cancelled",
+                        "Speech synthesis was cancelled.",
+                        false,
+                    ));
+                }
+                let key = read_key(
+                    vault.as_ref(),
+                    key_handle
+                        .as_deref()
+                        .expect("cloud voice provider has a Vault handle"),
+                )?;
+                if is_cancelled() {
+                    return Err(refuse(
+                        "voice_cancelled",
+                        "Speech synthesis was cancelled.",
+                        false,
+                    ));
+                }
+                stream_service.services.synthesize_streaming(
+                    provider,
+                    &key,
+                    &spoken_for_engine,
+                    voice_override.as_deref(),
+                    || {
+                        if let Some(first_sound) = first_sound {
+                            let _ = first_sound.send(());
+                        }
+                    },
+                    |pcm| {
+                        if is_cancelled() {
+                            return false;
+                        }
+                        stream_tx
+                            .blocking_send(Ok(SpeakStreamChunk {
+                                sample_rate_hz: remote::CLOUD_TTS_SAMPLE_RATE_HZ,
+                                pcm,
+                            }))
+                            .is_ok()
+                    },
+                )
+            })
+            .await;
+
+            match result {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    if !cancelled_bg.load(Ordering::SeqCst) {
+                        let _ = tx.send(Err(err)).await;
+                    }
+                }
+                Err(_) => {
+                    if !cancelled_bg.load(Ordering::SeqCst) {
+                        let _ = tx
+                            .send(Err(refuse(
+                                "voice_synthesis_failed",
+                                "Voice synthesis stopped unexpectedly. Try again.",
+                                true,
+                            )))
+                            .await;
+                    }
+                }
+            }
+        });
+
+        Ok(SpeakStream {
+            rx,
+            cancelled,
+            task,
         })
     }
 

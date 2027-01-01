@@ -241,7 +241,7 @@ pub(super) fn listening_result_reason(state: LockTalkState) -> &'static str {
     }
 }
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-use crate::voice::answer_voice::AnswerVoice;
+use crate::voice::answer_voice::{AnswerAudioOutput, AnswerVoice, PlayoutClock, PrefetchedCloud};
 use crate::voice::replies::{Piece, ReplyText, SentenceSplitter};
 use tokio::sync::broadcast;
 
@@ -905,6 +905,10 @@ impl KernelRuntimeState {
                 };
                 show(LockTalkState::Thinking, "");
                 let asked = std::time::Instant::now();
+                // Row 3205 step 3: open the speaker only after listening ended and the question
+                // was accepted so microphone capture, Bluetooth routing, music, and empty turns
+                // are untouched, while warming `pw-play` while the model thinks.
+                let prestarted_speaker = self.prestart_talk_speaker(owner);
                 let (sentences, to_say) = tokio::sync::mpsc::unbounded_channel();
                 let write = self.stream_local_reply_pieces(
                     &mut reply,
@@ -912,7 +916,10 @@ impl KernelRuntimeState {
                     sentences,
                     |answer| show(LockTalkState::Answering, answer),
                 );
-                let (answer, voice) = tokio::join!(write, self.say_sentences(owner, to_say, asked));
+                let (answer, voice) = tokio::join!(
+                    write,
+                    self.say_sentences_with_speaker(owner, to_say, asked, prestarted_speaker)
+                );
                 show(LockTalkState::Answered, &answer);
                 self.tell_own_voice(owner, &agent, &voice);
                 true
@@ -2676,27 +2683,73 @@ impl KernelRuntimeState {
         show(final_state);
     }
 
+    /// Pre-starts `pw-play` at the expected sample rate once a spoken question has been accepted,
+    /// hiding player startup latency behind model thinking without opening audio while recording.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(super) fn prestart_talk_speaker(
+        &self,
+        owner: &str,
+    ) -> Option<(crate::voice::press_to_talk::Speaker, u32)> {
+        let rate = self.owned.voice.expected_sample_rate_hz(owner)?;
+        let (player, runtime_dir) = self.device_services().sound_tool("pw-play")?;
+        let speaker =
+            crate::voice::press_to_talk::Speaker::start(&player, &runtime_dir, rate).ok()?;
+        Some((speaker, rate))
+    }
+
     /// Says each sentence with the person's voice service, or with the phone's own voice when that fails. Without any,
     /// the answer is only shown.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn say_sentences(
+    pub(super) async fn say_sentences(
+        &self,
+        owner: &str,
+        sentences: tokio::sync::mpsc::UnboundedReceiver<String>,
+        asked: std::time::Instant,
+    ) -> AnswerVoice {
+        self.say_sentences_with_speaker(owner, sentences, asked, None)
+            .await
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(super) async fn say_sentences_with_speaker(
         &self,
         owner: &str,
         mut sentences: tokio::sync::mpsc::UnboundedReceiver<String>,
         asked: std::time::Instant,
+        mut speaker: Option<(crate::voice::press_to_talk::Speaker, u32)>,
     ) -> AnswerVoice {
-        let mut speaker = None;
+        let mut clock = PlayoutClock::default();
         let mut voice = AnswerVoice::default();
-        while let Some(sentence) = sentences.recv().await {
-            let text_ready = asked.elapsed();
+        let mut logged_first_sound = false;
+        let mut pending = std::collections::VecDeque::<(String, std::time::Duration)>::new();
+        let mut prefetched: Option<PrefetchedCloud> = None;
+
+        while let Some((sentence, text_ready)) = match pending.pop_front() {
+            Some(queued) => Some(queued),
+            None => sentences
+                .recv()
+                .await
+                .map(|sentence| (sentence, asked.elapsed())),
+        } {
+            while let Ok(next) = sentences.try_recv() {
+                pending.push_back((next, asked.elapsed()));
+            }
+            let matched_prefetch = prefetched.take().filter(|item| item.sentence() == sentence);
+
             if let Err(error) = self
-                .say_sentence(
+                .say_sentence_streaming(
                     owner,
                     &sentence,
+                    matched_prefetch,
                     &mut voice,
                     &mut speaker,
+                    &mut clock,
                     asked,
                     text_ready,
+                    &mut logged_first_sound,
+                    &mut sentences,
+                    &mut pending,
+                    &mut prefetched,
                 )
                 .await
             {
@@ -2709,26 +2762,32 @@ impl KernelRuntimeState {
                 break;
             }
         }
+        drop(prefetched);
         if let Some((speaker, _)) = speaker {
-            speaker.finish().await;
+            if speaker.has_spoken() {
+                speaker.finish().await;
+            }
         }
         voice
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn say_sentence(
+    #[allow(clippy::too_many_arguments)]
+    async fn say_sentence_streaming(
         &self,
         owner: &str,
         sentence: &str,
+        prefetched_current: Option<PrefetchedCloud>,
         answer: &mut AnswerVoice,
         speaker: &mut Option<(crate::voice::press_to_talk::Speaker, u32)>,
+        clock: &mut PlayoutClock,
         asked: std::time::Instant,
         text_ready: std::time::Duration,
+        logged_first_sound: &mut bool,
+        sentences: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+        pending: &mut std::collections::VecDeque<(String, std::time::Duration)>,
+        prefetched_next: &mut Option<PrefetchedCloud>,
     ) -> Result<(), crate::error::DaemonError> {
-        use base64::Engine as _;
-        let failed = |error: std::io::Error| {
-            crate::voice::refuse("voice_playback_failed", &error.to_string(), true)
-        };
         let voice = &self.owned.voice;
         let vault = self
             .owned
@@ -2736,45 +2795,102 @@ impl KernelRuntimeState {
             .snapshot()
             .user_config
             .credential_vault;
-        let ready = answer.say(voice, owner, sentence, vault).await?;
-        let rate = ready.sample_rate_hz;
-        if speaker.as_ref().is_none_or(|(_, known)| *known != rate) {
-            if let Some((before, _)) = speaker.take() {
-                before.finish().await;
-            }
-            let (player, runtime_dir) = self
-                .device_services()
-                .sound_tool("pw-play")
-                .ok_or_else(|| failed(std::io::ErrorKind::NotFound.into()))?;
-            let new = crate::voice::press_to_talk::Speaker::start(&player, &runtime_dir, rate)
-                .map_err(failed)?;
-            *speaker = Some((new, rate));
-            let ms =
-                |time: std::time::Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
-            crate::logging::info_with_fields(
-                "voice.press_to_talk",
-                "the locked phone answers",
-                serde_json::json!({
-                    "first_sentence_ms": ms(text_ready),
-                    "first_sound_ms": ms(asked.elapsed()),
-                }),
-            );
+
+        struct PipeWireOutput<'a> {
+            runtime: &'a KernelRuntimeState,
+            speaker: &'a mut Option<(crate::voice::press_to_talk::Speaker, u32)>,
         }
-        let Some((speaker, _)) = speaker.as_mut() else {
-            return Ok(());
+        impl AnswerAudioOutput for PipeWireOutput<'_> {
+            type Sink = crate::voice::press_to_talk::Speaker;
+
+            fn sink_for_rate<'a>(
+                &'a mut self,
+                rate: u32,
+            ) -> crate::voice::answer_voice::AnswerSinkFuture<'a, Self::Sink> {
+                Box::pin(async move {
+                    let failed = |error: std::io::Error| {
+                        crate::voice::refuse("voice_playback_failed", &error.to_string(), true)
+                    };
+                    let changed = self
+                        .speaker
+                        .as_ref()
+                        .is_none_or(|(_, known)| *known != rate);
+                    if changed {
+                        if let Some((before, _)) = self.speaker.take() {
+                            if before.has_spoken() {
+                                before.finish().await;
+                            }
+                        }
+                        let (player, runtime_dir) = self
+                            .runtime
+                            .device_services()
+                            .sound_tool("pw-play")
+                            .ok_or_else(|| failed(std::io::ErrorKind::NotFound.into()))?;
+                        let new = crate::voice::press_to_talk::Speaker::start(
+                            &player,
+                            &runtime_dir,
+                            rate,
+                        )
+                        .map_err(failed)?;
+                        *self.speaker = Some((new, rate));
+                    }
+                    let (active, _) = self.speaker.as_mut().expect("speaker ensured");
+                    Ok((active, changed))
+                })
+            }
+        }
+
+        let mut output = PipeWireOutput {
+            runtime: self,
+            speaker,
         };
-        let mut offset = 0;
-        loop {
-            let chunk = voice.read_audio_chunk(owner, &ready.utterance_id, offset)?;
-            let sound = base64::engine::general_purpose::STANDARD
-                .decode(&chunk.pcm_base64)
-                .map_err(|error| failed(std::io::Error::other(error)))?;
-            offset += sound.len() as u64;
-            speaker.say(&sound).await.map_err(failed)?;
-            if chunk.eof {
-                return Ok(());
-            }
+        let interrupted = answer
+            .speak_sentence(
+                voice,
+                owner,
+                sentence,
+                vault.clone(),
+                prefetched_current,
+                &mut output,
+                clock,
+                || {
+                    if !*logged_first_sound {
+                        *logged_first_sound = true;
+                        let ms = |time: std::time::Duration| {
+                            u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+                        };
+                        let first_sentence_ms = ms(text_ready);
+                        let first_sound_ms = ms(asked.elapsed());
+                        crate::logging::info_with_fields(
+                            "voice.press_to_talk",
+                            "the locked phone answers",
+                            serde_json::json!({
+                                "first_sentence_ms": first_sentence_ms,
+                                "first_sound_ms": first_sound_ms,
+                                "sentence_to_first_sound_ms": first_sound_ms.saturating_sub(first_sentence_ms),
+                            }),
+                        );
+                    }
+                },
+                |can_prefetch| {
+                    while let Ok(next) = sentences.try_recv() {
+                        pending.push_back((next, asked.elapsed()));
+                    }
+                    if can_prefetch && prefetched_next.is_none() {
+                        if let Some((next_sentence, _)) = pending.front() {
+                            *prefetched_next =
+                                PrefetchedCloud::start(voice, owner, next_sentence, vault.clone());
+                        }
+                    }
+                },
+            )
+            .await?;
+        if interrupted {
+            // Drop any in-flight cloud prefetch for N+1; its text remains at `pending.front()`
+            // so the next iteration speaks it with the loaded local voice without losing it.
+            *prefetched_next = None;
         }
+        Ok(())
     }
 
     pub(super) fn follow_reply(&self, agent: &TalkAgent) -> Reply {
