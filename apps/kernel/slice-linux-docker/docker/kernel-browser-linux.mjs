@@ -74,8 +74,76 @@ export function hardwareVideoDecode(environment, fs = { accessSync, readdirSync,
     return drivers.some(directory => usable(directory, name => wanted.has(name)));
   });
 }
-export function videoDecodeArguments(environment, fs) {
-  return hardwareVideoDecode(environment, fs) ? ["--enable-features=AcceleratedVideoDecodeLinuxGL"] : [];
+// Row 2894: strict allowlist of Linux V4L2 M2M hardware video decoders under
+// /sys/class/video4linux/<node>/name so cameras and encoders never match.
+const V4L2_VIDEO_DECODER_NAMES = new Set([
+  "qcom-venus-decoder",
+  "qcom-iris-decoder",
+  "mtk-vcodec-dec",
+  "rkvdec",
+  "rk-vdec",
+  "hantro-vpu-dec",
+  "s5p-mfc-dec",
+  "meson-vdec",
+  "bcm2835-codec-decode",
+  "rpi-hevc-dec",
+  "amphion-vpu-decoder",
+]);
+const VIDEO_DECODE_FALLBACK_REASONS = new Set([
+  "v4l2_start_failed",
+  "v4l2_gpu_missing",
+  "v4l2_crashed",
+]);
+export function v4l2VideoDecoderNodes(fs = { accessSync, readdirSync, readFileSync }) {
+  if (typeof fs?.readFileSync !== "function") return [];
+  let entries = [];
+  try { entries = fs.readdirSync("/sys/class/video4linux"); } catch { return []; }
+  const nodes = entries
+    .filter(name => /^video\d+$/.test(name))
+    .sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)));
+  const decoders = [];
+  for (const name of nodes) {
+    let driverName;
+    try { driverName = String(fs.readFileSync(`/sys/class/video4linux/${name}/name`, "utf8")).trim().toLowerCase(); } catch { continue; }
+    if (!V4L2_VIDEO_DECODER_NAMES.has(driverName)) continue;
+    const devicePath = `/dev/${name}`;
+    try { fs.accessSync(devicePath, constants.R_OK | constants.W_OK); } catch { continue; }
+    decoders.push(devicePath);
+  }
+  return decoders;
+}
+export function v4l2VideoDecode(fs = { accessSync, readdirSync, readFileSync }) {
+  return usableRenderNodes(fs).length > 0 && v4l2VideoDecoderNodes(fs).length > 0;
+}
+export function chipVideoDeviceGroups(primaryGid, fs = { accessSync, readdirSync, readFileSync, statSync }) {
+  if (typeof fs?.statSync !== "function") return [];
+  const decoders = v4l2VideoDecoderNodes(fs);
+  if (!decoders.length) return [];
+  const renders = usableRenderNodes(fs).map(name => `/dev/dri/${name}`);
+  if (!renders.length) return [];
+  const gids = new Set();
+  for (const device of [...renders, ...decoders]) {
+    let info;
+    try { info = fs.statSync(device); } catch { continue; }
+    if (typeof info?.isCharacterDevice === "function" && !info.isCharacterDevice()) continue;
+    const gid = info?.gid;
+    if (Number.isSafeInteger(gid) && gid > 0 && gid !== primaryGid) gids.add(gid);
+  }
+  return [...gids].sort((a, b) => a - b);
+}
+export function videoDecodeLogLine(kind, reason) {
+  if (kind === "v4l2") return "CHARIOX-LOG browser_video_decode v4l2";
+  if (kind !== "software" || !VIDEO_DECODE_FALLBACK_REASONS.has(reason)) {
+    throw new Error("MP-11: unknown video decode reason");
+  }
+  return `CHARIOX-LOG browser_video_decode software reason=${reason}`;
+}
+export function videoDecodeArguments(environment, fs, { chipScreen = false, allowV4l2 = true } = {}) {
+  if (hardwareVideoDecode(environment, fs)) return ["--enable-features=AcceleratedVideoDecodeLinuxGL"];
+  if (chipScreen && allowV4l2 && v4l2VideoDecode(fs)) {
+    return ["--enable-features=AcceleratedVideoDecodeLinuxGL,PreferV4L2VideoAcceleration"];
+  }
+  return [];
 }
 export function disableFeatures() { return []; }
 export const headless = environment => environment.CHARIOX_KERNEL_BROWSER_HEADLESS === "1";
@@ -172,17 +240,19 @@ export function requireRootPolicyNamespace(user, run = spawnSync, launcher = nam
   if(/operation not permitted|permission denied/i.test(probe.stderr??''))throw browserConfinementFailure('namespaceCapability');
   throw browserUserFailure('probe');
 }
-export function rootPolicyLaunch(layer, temporary, binary, args, user, workspace, launcher = namespaceLauncher(), storage) {
+export function rootPolicyLaunch(layer, temporary, binary, args, user, workspace, launcher = namespaceLauncher(), storage, fs = { accessSync, readdirSync, readFileSync, statSync }) {
   requireStorageRoot(storage);
   requireMountPath(layer, "policy layer", { forbidOverlayDelimiters: true });
   requireMountPath(temporary, "temporary");
   requireMountPath(workspace, "workspace");
   requireBinaryPath(binary);
   if (![user?.uid,user?.gid].every(n=>Number.isSafeInteger(n)&&n>0)) throw new Error('MP-11: invalid browser user');
+  const deviceGroups = chipVideoDeviceGroups(user.gid, fs);
+  const groupFlag = deviceGroups.length > 0 ? `--groups=${deviceGroups.join(",")}` : "--clear-groups";
   const rootScript = script
     .replace('storage=$6; shift 6', 'storage=$6; workspace=$7; shift 7')
     .replaceAll('$temporary/.root', '$workspace/.root')
     .replace('exec "$launcher" --user --map-user="$uid" --map-group="$gid" -- "$@"',
-      'exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --inh-caps=-all --ambient-caps=-all -- "$@"');
+      `exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" ${groupFlag} --inh-caps=-all --ambient-caps=-all -- "$@"`);
   return {command:launcher,args:['--mount','--propagation','private','--','/bin/sh','-c',rootScript,'chariox-browser','unused',layer,temporary,String(user.uid),String(user.gid),storage,workspace,binary,...args]};
 }

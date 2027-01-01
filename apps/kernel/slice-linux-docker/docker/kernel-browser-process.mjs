@@ -134,7 +134,7 @@ export function ownedBrowserPid(processInfo, owned) {
 }
 
 export class HostChromium {
-  constructor(root, { environment = process.env, appStorageRoot, desktop, screen } = {}) {
+  constructor(root, { environment = process.env, appStorageRoot, desktop, screen, videoDecode, v4l2Refused = null, onV4l2Refuse = null } = {}) {
     this.root = root;
     this.appStorageRoot = appStorageRoot;
     this.environment = environment;
@@ -143,6 +143,9 @@ export class HostChromium {
     this.lastExit = null;
     this.activeLaunch = null;
     this.launchWindowSize = null;
+    this.v4l2Refused = v4l2Refused;
+    this.onV4l2Refuse = onV4l2Refuse;
+    this.videoDecode = videoDecode ?? null;
     // A resized browser window must remain inside its owned screen. Its page
     // renders at native density; screenshot DPR does not enlarge this desktop.
     // Headless Linux has no owned X11 desktop and keeps native displayGeometry.dpr (2x).
@@ -243,6 +246,7 @@ export class HostChromium {
     }
     let child;
     let chipScreen = false;
+    let v4l2Requested = false;
     try {
       const temporary = this.desktop?.runtime ?? (this.browserUser ? await this.browserUser.directory('temporary') : this.root);
       if (process.platform === 'linux' && !this.browserUser) {
@@ -259,9 +263,13 @@ export class HostChromium {
         ? boundedPage(windowLayout.width, windowLayout.height, headed ? pageBound.headed : pageBound.headless)
         : null;
       this.launchWindowSize = initialWindow;
+      const videoDecode = this.videoDecode
+        ? this.videoDecode(environment, { chipScreen, allowV4l2: !this.v4l2Refused })
+        : platformPolicy(process.platform).videoDecodeArguments(environment, undefined, { chipScreen, allowV4l2: !this.v4l2Refused });
+      v4l2Requested = videoDecode.some(arg => arg.includes("PreferV4L2VideoAcceleration"));
       const args = launchArguments(profile,
         headless, featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY",environment) || featureOn("CHARIOX_KERNEL_BROWSER_MIRROR",environment), ownedDesktop ? 1 : this.scale,
-        platformPolicy(process.platform).videoDecodeArguments(environment), identity, ownedDesktop, platformPolicy(process.platform).disableFeatures(), initialWindow, chipScreen);
+        videoDecode, identity, ownedDesktop, platformPolicy(process.platform).disableFeatures(), initialWindow, chipScreen);
       this.policy = (this.browserUser || process.platform === "linux" && linux.policyNamespaceAvailable()) ? "managed" : "unavailable";
       if (process.platform === "linux" && this.appStorageRoot && this.policy !== "managed") throw new Error("MP-11: browser isolation unavailable; run Chariox browser Setup to enable private namespaces");
       if (this.policy === "managed") linux.requirePivotRoot();
@@ -291,6 +299,7 @@ export class HostChromium {
     const launchState = {
       started: false,
       stopping: false,
+      v4l2Requested,
       stderr: '',
       observedCode: null,
       observedSignal: null,
@@ -307,6 +316,11 @@ export class HostChromium {
     };
     const recordUnexpectedExit = (code, signal) => {
       if (!launchState.started || launchState.stopping) return;
+      if (launchState.v4l2Requested && !this.v4l2Refused) {
+        this.v4l2Refused = 'v4l2_crashed';
+        this.onV4l2Refuse?.('v4l2_crashed');
+        process.stderr.write(`${linux.videoDecodeLogLine('software', 'v4l2_crashed')}\n`);
+      }
       const info = classifyBrowserExit({
         code,
         signal,
@@ -393,19 +407,35 @@ export class HostChromium {
     try {
       if (this.desktop?.binding()) await this.desktop.recordOwned(child, true);
       await connection.send('Browser.getVersion', {}, undefined, { timeoutMs: STARTUP_ANSWER_MS });
-      if (this.desktop?.binding()) {
-        const owned = await this.desktop.browserProcesses();
-        this.browserPid = ownedBrowserPid((await connection.send('SystemInfo.getProcessInfo')).processInfo, owned);
-        this.watchBrowserProcess(connection, owned.find(item => item.pid === this.browserPid));
+      if (this.desktop?.binding() || v4l2Requested) {
+        const processInfo = (await connection.send('SystemInfo.getProcessInfo')).processInfo;
+        if (v4l2Requested && !(Array.isArray(processInfo) && processInfo.some(item => item?.type === 'gpu'))) {
+          throw Object.assign(new Error('MD-2: V4L2 GPU process missing at startup'), { code: 'v4l2_gpu_missing' });
+        }
+        if (this.desktop?.binding()) {
+          const owned = await this.desktop.browserProcesses();
+          this.browserPid = ownedBrowserPid(processInfo, owned);
+          this.watchBrowserProcess(connection, owned.find(item => item.pid === this.browserPid));
+        } else this.browserPid = child.pid;
       } else this.browserPid = child.pid;
       launchState.started = true;
       startupStderr = '';
       this.lastExit = null;
+      if (v4l2Requested) process.stderr.write(`${linux.videoDecodeLogLine('v4l2')}\n`);
       readReports();
       return connection;
     }
     catch(startupError){
       launchState.stopping = true;
+      if (v4l2Requested && !this.v4l2Refused) {
+        const preserveChipDesktop = Boolean(this.desktop?.binding());
+        await this.stop(this.connection, { preserveDesktop: preserveChipDesktop });
+        const reason = startupError?.code === 'v4l2_gpu_missing' ? 'v4l2_gpu_missing' : 'v4l2_start_failed';
+        this.v4l2Refused = reason;
+        this.onV4l2Refuse?.(reason);
+        process.stderr.write(`${linux.videoDecodeLogLine('software', reason)}\n`);
+        return this.start({ preserveDesktop: preserveChipDesktop, windowLayout });
+      }
       if (chipScreen && this.desktop) {
         this.desktop.refuseChipScreen?.('browser_start_failed');
         await this.stop(this.connection, { preserveDesktop: false });
