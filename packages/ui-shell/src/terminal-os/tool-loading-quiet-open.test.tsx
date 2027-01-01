@@ -252,3 +252,84 @@ test("row 3236: ToolLoadingSettings runs supports and read in one RTT on protoco
   assert.equal(host.querySelector("[data-room-agent-tool-loading-choice] .nav-row-count")?.textContent, "Load as needed", "reopen paints remembered Room agent tools on Frame 1")
   assert.equal(supportsCalls, 1, "confirmed support is cached across reopen instead of re-querying schema")
 })
+
+test("row 3236: slow ToolLoadingSettings read (earlyRead and readOnce) from an earlier mount cannot overwrite a newer mount's read", async t => {
+  const store = createDataStore({ principal: "person-3236-seq", persistence: null })
+  const supportsGate = deferred<boolean>()
+  const slowEarlyRead = deferred<ToolLoadingValue>()
+  const slowSecondRead = deferred<ToolLoadingValue>()
+  let readCalls = 0
+  const service: KernelToolLoading = {
+    supports: () => supportsGate.promise,
+    read: () => {
+      readCalls += 1
+      if (readCalls === 1) return slowEarlyRead.promise
+      if (readCalls === 2) return Promise.resolve({ assistant: "on_demand", roomAgent: "upfront" })
+      if (readCalls === 3) return slowSecondRead.promise
+      return Promise.resolve({ assistant: "upfront", roomAgent: "upfront" })
+    },
+    write: async (_id, _target, mode) => mode,
+  }
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { store.close(); await act(async () => { root.unmount() }); host.remove() })
+
+  const machine = kernel("connected", 1100)
+  const renderOpen = () => root.render(
+    <DataProvider store={store}>
+      <SelectedMachineContext.Provider value={{ kernel: machine, select: () => {} }}>
+        <ToolLoadingSettings service={service} kernels={[machine]} />
+      </SelectedMachineContext.Provider>
+    </DataProvider>,
+  )
+
+  // 1. Mount #1 starts supports() + slow earlyRead (#1).
+  await act(async () => {
+    renderOpen()
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+  })
+  assert.equal(readCalls, 1, "earlyRead #1 started")
+
+  // 2. Close before earlyRead #1 resolves; supports() settles true, then Mount #2 opens and fast readOnce (#2) commits.
+  await act(async () => { root.render(<DataProvider store={store}><div /></DataProvider>) })
+  await act(async () => {
+    supportsGate.resolve(true)
+    await Promise.resolve(); await Promise.resolve()
+  })
+  await act(async () => {
+    renderOpen()
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+  })
+  assert.equal(host.querySelector("[data-assistant-tool-loading-choice] .nav-row-count")?.textContent, "Load as needed", "mount #2 shows newer assistant mode")
+  assert.equal(host.querySelector("[data-room-agent-tool-loading-choice] .nav-row-count")?.textContent, "Ready upfront", "mount #2 shows newer room agent mode")
+
+  // 3. Slow earlyRead #1 resolves late with stale values -> must be dropped.
+  await act(async () => {
+    slowEarlyRead.resolve({ assistant: "upfront", roomAgent: "on_demand" })
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+  })
+  assert.equal(host.querySelector("[data-assistant-tool-loading-choice] .nav-row-count")?.textContent, "Load as needed", "late earlyRead must not overwrite newer assistant mode")
+  assert.equal(host.querySelector("[data-room-agent-tool-loading-choice] .nav-row-count")?.textContent, "Ready upfront", "late earlyRead must not overwrite newer room agent mode")
+
+  // 4. Close + reopen -> slow readOnce #3 starts; close + reopen -> fast readOnce #4 commits; then slow readOnce #3 resolves late -> dropped.
+  await act(async () => { root.render(<DataProvider store={store}><div /></DataProvider>) })
+  await act(async () => {
+    renderOpen()
+    await Promise.resolve(); await Promise.resolve()
+  })
+  assert.equal(readCalls, 3, "slow readOnce #3 started")
+  await act(async () => { root.render(<DataProvider store={store}><div /></DataProvider>) })
+  await act(async () => {
+    renderOpen()
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+  })
+  assert.equal(host.querySelector("[data-assistant-tool-loading-choice] .nav-row-count")?.textContent, "Ready upfront", "mount #4 shows latest assistant mode")
+  await act(async () => {
+    slowSecondRead.resolve({ assistant: "on_demand", roomAgent: "on_demand" })
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+  })
+  assert.equal(host.querySelector("[data-assistant-tool-loading-choice] .nav-row-count")?.textContent, "Ready upfront", "late readOnce #3 must not overwrite newer assistant mode")
+  assert.equal(host.querySelector("[data-room-agent-tool-loading-choice] .nav-row-count")?.textContent, "Ready upfront", "late readOnce #3 must not overwrite newer room agent mode")
+})

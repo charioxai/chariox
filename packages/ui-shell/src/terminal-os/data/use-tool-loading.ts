@@ -17,6 +17,8 @@ interface ToolLoadingStoreBucket {
   epoch: number
   retired: boolean
   support: WeakMap<KernelToolLoading, Map<KernelId, boolean>>
+  readonly nextReadSeq: Map<KernelId, number>
+  readonly committedSeq: Map<KernelId, number>
 }
 
 const toolLoadingBuckets = new WeakMap<DataStore, ToolLoadingStoreBucket>()
@@ -24,19 +26,33 @@ const toolLoadingBuckets = new WeakMap<DataStore, ToolLoadingStoreBucket>()
 function toolLoadingBucketFor(store: DataStore): ToolLoadingStoreBucket {
   let bucket = toolLoadingBuckets.get(store)
   if (!bucket) {
-    bucket = { epoch: 0, retired: false, support: new WeakMap() }
+    bucket = { epoch: 0, retired: false, support: new WeakMap(), nextReadSeq: new Map(), committedSeq: new Map() }
     toolLoadingBuckets.set(store, bucket)
     store.onRetired(() => {
       const signedOut = typeof store.principal === "function" ? store.principal() === null : true
       bucket!.epoch += 1
       bucket!.retired = signedOut
       bucket!.support = new WeakMap()
+      bucket!.nextReadSeq.clear()
+      bucket!.committedSeq.clear()
     })
     store.onSettledAfterRetirement(() => {
       bucket!.retired = false
     })
   }
   return bucket
+}
+
+function takeReadSeq(bucket: ToolLoadingStoreBucket, kernelId: KernelId): number {
+  const next = (bucket.nextReadSeq.get(kernelId) ?? 0) + 1
+  bucket.nextReadSeq.set(kernelId, next)
+  return next
+}
+
+function advanceCommittedSeq(bucket: ToolLoadingStoreBucket, kernelId: KernelId): number {
+  const seq = takeReadSeq(bucket, kernelId)
+  bucket.committedSeq.set(kernelId, seq)
+  return seq
 }
 
 function readCachedSupport(bucket: ToolLoadingStoreBucket, service: KernelToolLoading, kernelId: KernelId): SupportState {
@@ -85,7 +101,12 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
     kernel: kernelId,
     params: undefined,
     predict: (_previous, mode: ToolLoadingMode) => mode,
-    send: (mode: ToolLoadingMode) => service.write(kernelId, "assistant", mode),
+    send: async (mode: ToolLoadingMode) => {
+      advanceCommittedSeq(bucket, kernelId)
+      const next = await service.write(kernelId, "assistant", mode)
+      advanceCommittedSeq(bucket, kernelId)
+      return next
+    },
     failureMessage: "Couldn’t update Assistant tool loading",
     failureDetails: previous => previous ? { revertedTo: modeLabel(previous) } : undefined,
   })
@@ -94,7 +115,12 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
     kernel: kernelId,
     params: undefined,
     predict: (_previous, mode: ToolLoadingMode) => mode,
-    send: (mode: ToolLoadingMode) => service.write(kernelId, "roomAgent", mode),
+    send: async (mode: ToolLoadingMode) => {
+      advanceCommittedSeq(bucket, kernelId)
+      const next = await service.write(kernelId, "roomAgent", mode)
+      advanceCommittedSeq(bucket, kernelId)
+      return next
+    },
     failureMessage: "Couldn’t update Room agent tool loading",
     failureDetails: previous => previous ? { revertedTo: modeLabel(previous) } : undefined,
   })
@@ -105,18 +131,21 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
     const startEpoch = bucket.epoch
     setFailed({ kernelId, value: false })
 
-    const commitRead = (value: ToolLoadingSettings, assistantFence: () => boolean, roomAgentFence: () => boolean) => {
+    const commitRead = (readSeq: number, value: ToolLoadingSettings, assistantFence: () => boolean, roomAgentFence: () => boolean) => {
       if (bucket.retired || bucket.epoch !== startEpoch) return
+      if (readSeq <= (bucket.committedSeq.get(kernelId) ?? 0)) return
+      bucket.committedSeq.set(kernelId, readSeq)
       if (assistantFence()) store.put(assistantToolLoadingResource, kernelId, undefined, value.assistant)
       if (roomAgentFence()) store.put(roomAgentToolLoadingResource, kernelId, undefined, value.roomAgent)
     }
 
     const readOnce = async () => {
+      const readSeq = takeReadSeq(bucket, kernelId)
       const assistantFence = assistantAction.fence()
       const roomAgentFence = roomAgentAction.fence()
       try {
         const value = await service.read(kernelId)
-        commitRead(value, assistantFence, roomAgentFence)
+        commitRead(readSeq, value, assistantFence, roomAgentFence)
         if (live) setFailed({ kernelId, value: false })
       } catch (err) {
         if (live) setFailed({ kernelId, value: true })
@@ -144,6 +173,7 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
     let supportsSettled = false
     let supportsFailed = false
     let earlyRead: {
+      readonly readSeq: number
       readonly promise: Promise<{ readonly ok: true; readonly value: ToolLoadingSettings } | { readonly ok: false; readonly error: unknown }>
       readonly assistantFence: () => boolean
       readonly roomAgentFence: () => boolean
@@ -165,6 +195,7 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
       // Issue GetUserConfig in the same RTT as GetUserConfigSchema unless supports() already settled/failed immediately.
       void Promise.resolve().then(() => Promise.resolve()).then(() => {
         if (!live || supportsSettled || supportsFailed || bucket.retired || bucket.epoch !== startEpoch) return
+        const readSeq = takeReadSeq(bucket, kernelId)
         const assistantFence = assistantAction.fence()
         const roomAgentFence = roomAgentAction.fence()
         const promise = Promise.resolve()
@@ -173,7 +204,7 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
             value => ({ ok: true as const, value }),
             error => ({ ok: false as const, error }),
           )
-        earlyRead = { promise, assistantFence, roomAgentFence }
+        earlyRead = { readSeq, promise, assistantFence, roomAgentFence }
       })
     }
 
@@ -189,7 +220,7 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
         const result = await earlyRead.promise
         if (bucket.retired || bucket.epoch !== startEpoch) return
         if (result.ok) {
-          commitRead(result.value, earlyRead.assistantFence, earlyRead.roomAgentFence)
+          commitRead(earlyRead.readSeq, result.value, earlyRead.assistantFence, earlyRead.roomAgentFence)
           if (live) setFailed({ kernelId, value: false })
         } else {
           if (live) setFailed({ kernelId, value: true })
@@ -214,7 +245,9 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
   const writeOn = async (id: KernelId, target: ToolLoadingTarget, mode: ToolLoadingMode): Promise<void> => {
     const known = readCachedSupport(bucket, service, id)
     if (known === "supported" || (known === "unknown" && await service.supports(id))) {
+      advanceCommittedSeq(bucket, id)
       await service.write(id, target, mode)
+      advanceCommittedSeq(bucket, id)
     }
   }
   // Remembered values stay visible across reconnects and reload while support is revalidated; a confirmed unsupported kernel hides the rows.

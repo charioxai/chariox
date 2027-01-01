@@ -39,7 +39,8 @@ const MAX_PASSKEY_FEED_RETRIES = 5
 interface AccessStoreBucket {
   epoch: number
   retired: boolean
-  readonly revokeEpoch: Map<KernelId, number>
+  readonly nextReadSeq: Map<KernelId, number>
+  readonly committedSeq: Map<KernelId, number>
 }
 
 const accessStoreBuckets = new WeakMap<DataStore, AccessStoreBucket>()
@@ -47,19 +48,32 @@ const accessStoreBuckets = new WeakMap<DataStore, AccessStoreBucket>()
 function accessBucketFor(store: DataStore): AccessStoreBucket {
   let bucket = accessStoreBuckets.get(store)
   if (!bucket) {
-    bucket = { epoch: 0, retired: false, revokeEpoch: new Map() }
+    bucket = { epoch: 0, retired: false, nextReadSeq: new Map(), committedSeq: new Map() }
     accessStoreBuckets.set(store, bucket)
     store.onRetired(() => {
       const signedOut = typeof store.principal === "function" ? store.principal() === null : true
       bucket!.epoch += 1
       bucket!.retired = signedOut
-      bucket!.revokeEpoch.clear()
+      bucket!.nextReadSeq.clear()
+      bucket!.committedSeq.clear()
     })
     store.onSettledAfterRetirement(() => {
       bucket!.retired = false
     })
   }
   return bucket
+}
+
+function takeReadSeq(bucket: AccessStoreBucket, kernelId: KernelId): number {
+  const next = (bucket.nextReadSeq.get(kernelId) ?? 0) + 1
+  bucket.nextReadSeq.set(kernelId, next)
+  return next
+}
+
+function advanceCommittedSeq(bucket: AccessStoreBucket, kernelId: KernelId): number {
+  const seq = takeReadSeq(bucket, kernelId)
+  bucket.committedSeq.set(kernelId, seq)
+  return seq
 }
 
 function grantAlreadyGone(error: unknown, grantId: string | null): boolean {
@@ -89,7 +103,6 @@ export function useAgentAccess(
   const [holdingReorder, setHoldingReorder] = useState(false)
   const latestKernels = useRef(kernels)
   latestKernels.current = kernels
-  const readEpoch = useRef(new Map<KernelId, number>())
   const mounted = useRef(true)
   const frozenGrantsRef = useRef<readonly DisplayedAgentAccessGrant[] | null>(null)
 
@@ -103,9 +116,6 @@ export function useAgentAccess(
     setRetired(bucket.retired)
     const stopRetired = store.onRetired(() => {
       const signedOut = typeof store.principal === "function" ? store.principal() === null : true
-      for (const id of [...readEpoch.current.keys()]) {
-        readEpoch.current.set(id, (readEpoch.current.get(id) ?? 0) + 1)
-      }
       setRetired(signedOut)
       setRetireEpoch(n => n + 1)
       frozenGrantsRef.current = null
@@ -118,17 +128,6 @@ export function useAgentAccess(
     const stopSub = store.subscribe(() => setStoreVersion(n => n + 1))
     return () => { stopRetired(); stopSettled(); stopSub() }
   }, [store, bucket])
-
-  const bumpEpoch = (kernelId: KernelId): number => {
-    const next = (readEpoch.current.get(kernelId) ?? 0) + 1
-    readEpoch.current.set(kernelId, next)
-    return next
-  }
-  const bumpRevokeEpoch = (kernelId: KernelId): number => {
-    const next = (bucket.revokeEpoch.get(kernelId) ?? 0) + 1
-    bucket.revokeEpoch.set(kernelId, next)
-    return next
-  }
 
   const eligible = useMemo(() => kernels.filter(kernelListsAccessGrants), [kernels])
   const eligibleIds = eligible.map(kernel => kernel.id).join("\u0000")
@@ -150,16 +149,15 @@ export function useAgentAccess(
       const targets = latestKernels.current.filter(kernelListsAccessGrants)
       let waitingForFeed = false
       await Promise.all(targets.map(async kernel => {
-        const epoch = bumpEpoch(kernel.id)
-        const startRevokeEpoch = bucket.revokeEpoch.get(kernel.id) ?? 0
+        const readSeq = takeReadSeq(bucket, kernel.id)
         try {
           const listed = await service.list(kernel.id)
           if (
             !bucket.retired
             && bucket.epoch === startStoreEpoch
-            && (bucket.revokeEpoch.get(kernel.id) ?? 0) === startRevokeEpoch
-            && readEpoch.current.get(kernel.id) === epoch
+            && readSeq > (bucket.committedSeq.get(kernel.id) ?? 0)
           ) {
+            bucket.committedSeq.set(kernel.id, readSeq)
             // Keep a clean read that finished after unmount so reopening Settings > Machines starts warm.
             store.put(kernelAccessGrantsResource, kernel.id, undefined, listed)
             if (live && mounted.current) {
@@ -178,10 +176,10 @@ export function useAgentAccess(
             live
             && !bucket.retired
             && bucket.epoch === startStoreEpoch
-            && (bucket.revokeEpoch.get(kernel.id) ?? 0) === startRevokeEpoch
-            && readEpoch.current.get(kernel.id) === epoch
+            && readSeq > (bucket.committedSeq.get(kernel.id) ?? 0)
           ) {
             if (isExplicitRefusalError(error)) {
+              bucket.committedSeq.set(kernel.id, readSeq)
               // Explicit refusal from the machine: drop any cached grants and surface the error instead of showing stale data as offline.
               store.forget(kernelAccessGrantsResource, kernel.id, undefined)
               if (mounted.current) {
@@ -236,10 +234,9 @@ export function useAgentAccess(
         } catch (error) {
           // If the grant was already revoked elsewhere, evict it quietly with no error banner.
           if (grantAlreadyGone(error, grantId)) {
-            const epoch = bumpEpoch(kernelId)
-            bumpRevokeEpoch(kernelId)
+            const seq = advanceCommittedSeq(bucket, kernelId)
             const current = store.view(kernelAccessGrantsResource, kernelId, undefined)
-            if (!bucket.retired && bucket.epoch === startStoreEpoch && readEpoch.current.get(kernelId) === epoch && current.state === "data") {
+            if (!bucket.retired && bucket.epoch === startStoreEpoch && bucket.committedSeq.get(kernelId) === seq && current.state === "data") {
               const next = grantId === null ? [] : current.data.filter(grant => grant.grantId !== grantId)
               store.put(kernelAccessGrantsResource, kernelId, undefined, next)
             }
@@ -248,18 +245,18 @@ export function useAgentAccess(
           if (mounted.current) setRevokeFailure(`Could not revoke ${label}. Try again.`)
           throw error
         }
-        const epoch = bumpEpoch(kernelId)
-        const revokeEpoch = bumpRevokeEpoch(kernelId)
+        const seq = advanceCommittedSeq(bucket, kernelId)
         try {
           const updated = await service.list(kernelId)
-          if (!bucket.retired && bucket.epoch === startStoreEpoch && bucket.revokeEpoch.get(kernelId) === revokeEpoch && readEpoch.current.get(kernelId) === epoch) {
+          if (!bucket.retired && bucket.epoch === startStoreEpoch && seq >= (bucket.committedSeq.get(kernelId) ?? 0)) {
+            bucket.committedSeq.set(kernelId, seq)
             store.put(kernelAccessGrantsResource, kernelId, undefined, updated)
           }
         } catch (error) {
           reportBackgroundReadError("agent-access.read", error)
           // The revocation succeeded on the kernel; reflect that confirmed change even if the follow-up read hit a transient error.
           const current = store.view(kernelAccessGrantsResource, kernelId, undefined)
-          if (!bucket.retired && bucket.epoch === startStoreEpoch && bucket.revokeEpoch.get(kernelId) === revokeEpoch && readEpoch.current.get(kernelId) === epoch && current.state === "data") {
+          if (!bucket.retired && bucket.epoch === startStoreEpoch && seq >= (bucket.committedSeq.get(kernelId) ?? 0) && current.state === "data") {
             const next = grantId === null ? [] : current.data.filter(grant => grant.grantId !== grantId)
             store.put(kernelAccessGrantsResource, kernelId, undefined, next)
           }

@@ -231,3 +231,55 @@ test("row 3236: SettingsAgentAccess caches an in-flight read that resolves after
   })
   assert.equal(store2.view(kernelAccessGrantsResource, k1, undefined).state, "never-loaded", "retired store must reject late access read")
 })
+
+test("row 3236: slow SettingsAgentAccess read from an earlier mount cannot overwrite a newer mount's list", async t => {
+  const store = createDataStore({ principal: "user-seq-access", persistence: null })
+  let calls = 0
+  let releaseSlowFirst: ((grants: readonly ExternalAgentAccessGrantRecord[]) => void) | null = null
+  const service: KernelAccessGrantsService = {
+    list() {
+      calls += 1
+      if (calls === 1) return new Promise(resolve => { releaseSlowFirst = resolve })
+      return Promise.resolve([grantOf("g-new", "/usr/bin/codex", 100)])
+    },
+    async revoke() {},
+  }
+  const el = document.createElement("div")
+  document.body.append(el)
+  const root = createRoot(el)
+  t.after(async () => { store.close(); await act(async () => root.unmount()); el.remove() })
+
+  // 1. Open Settings -> slow read #1 starts.
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <SettingsAgentAccess kernels={[kernelOf(k1, "studio")]} access={service} pollMs={0} />
+    </DataProvider>,
+  ))
+  assert.ok(releaseSlowFirst, "slow read #1 started")
+
+  // 2. Close Settings, then reopen -> fast read #2 resolves with newer grant.
+  await act(async () => root.render(<DataProvider store={store}><div /></DataProvider>))
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <SettingsAgentAccess kernels={[kernelOf(k1, "studio")]} access={service} pollMs={0} />
+    </DataProvider>,
+  ))
+  await act(async () => { await Promise.resolve(); await Promise.resolve() })
+  assert.deepEqual(
+    [...el.querySelectorAll("[data-agent-access-grant]")].map(node => node.getAttribute("data-agent-access-grant")),
+    ["g-new"],
+    "second mount shows newer grant",
+  )
+
+  // 3. Slow read #1 from the closed mount resolves late with stale grant -> must be dropped.
+  await act(async () => {
+    releaseSlowFirst!([grantOf("g-old", "/usr/bin/claude", 99)])
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  assert.deepEqual(
+    [...el.querySelectorAll("[data-agent-access-grant]")].map(node => node.getAttribute("data-agent-access-grant")),
+    ["g-new"],
+    "stale read from closed mount must not overwrite newer mount's list",
+  )
+})
