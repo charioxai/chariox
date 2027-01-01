@@ -73,6 +73,7 @@ pub mod private_directory;
 pub mod process_spawn;
 pub mod project_environment;
 pub mod prompt_assembly;
+pub mod prompt_attachment_storage;
 pub mod prompt_notes;
 pub mod prompt_transcript;
 pub mod provider;

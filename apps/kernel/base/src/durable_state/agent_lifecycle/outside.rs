@@ -197,6 +197,19 @@ fn append(
         .map_err(sql)?;
     if inserted > 0 {
         let sequence = tx.last_insert_rowid();
+        if crate::prompt_attachment_storage::json_may_reference_managed_attachment(row) {
+            let roots = crate::prompt_attachment_storage::ref_index::active_attachment_roots();
+            crate::prompt_attachment_storage::ref_index::index_refs_from_json(
+                tx,
+                crate::prompt_attachment_storage::ref_index::OWNER_AGENT_INBOX,
+                &sequence.to_string(),
+                (!room.is_empty()).then_some(room),
+                (!agent.is_empty()).then_some(agent),
+                row,
+                &roots,
+            )
+            .map_err(sql)?;
+        }
         part.latest = sequence
             .try_into()
             .map_err(|_| error("invalid inbox sequence"))?;

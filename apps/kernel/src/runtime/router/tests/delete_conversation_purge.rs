@@ -2578,3 +2578,262 @@ async fn restart_between_first_and_second_room_deletion_preserves_other_room_age
         "Room X public search must survive delete -> restart -> re-delete -> restart"
     );
 }
+
+#[tokio::test]
+async fn delete_session_reaps_managed_attachments_asynchronously_and_preserves_shared() {
+    let home = crate::test_support::TestTempDir::new("row3100-router-async-reap");
+    let config = test_config_in(&home);
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
+    let (session_a, agent_a) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-r3100-a", "wt-r3100-a"))
+        .unwrap();
+    let (session_b, agent_b) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-r3100-b", "wt-r3100-b"))
+        .unwrap();
+    let sid_a = session_a.id().to_string();
+    let aid_a = agent_a.id().to_string();
+    let sid_b = session_b.id().to_string();
+    let aid_b = agent_b.id().to_string();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 2);
+
+    let roots = chariox_kernel_base::prompt_attachment_storage::ManagedAttachmentRoots::new(
+        home.path()
+            .join("state")
+            .join(chariox_kernel_base::prompt_attachment_storage::INLINE_PROMPT_ATTACHMENT_DIR),
+        home.path()
+            .join("legacy-tmp")
+            .join(chariox_kernel_base::prompt_attachment_storage::INLINE_PROMPT_ATTACHMENT_DIR),
+        None,
+    );
+    router
+        .runtime_state
+        .owned
+        .operational_history_store
+        .set_attachment_roots_for_tests(roots.clone());
+    router
+        .runtime_state
+        .owned
+        .durable_state_store
+        .set_attachment_roots_for_tests(roots.clone());
+
+    let dir_a = roots.state_inline_root.join(&sid_a).join(&aid_a);
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let exclusive_file = dir_a.join("1-0-exclusive.txt");
+    let shared_file = dir_a.join("2-0-shared.txt");
+    std::fs::write(&exclusive_file, "exclusive").unwrap();
+    std::fs::write(&shared_file, "shared").unwrap();
+
+    let history = router.runtime_state.owned.operational_history_store.clone();
+    let entry_a = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
+        &sid_a,
+        "att-a",
+        &aid_a,
+        "room a prompt",
+        &[
+            crate::session::PromptAttachment::new(
+                format!("file://{}", exclusive_file.display()),
+                "text/plain",
+                Some("exclusive.txt".into()),
+            ),
+            crate::session::PromptAttachment::new(
+                format!("file://{}", shared_file.display()),
+                "text/plain",
+                Some("shared.txt".into()),
+            ),
+        ],
+    );
+    history
+        .append(&crate::history::HistoryEvent::transcript(
+            1,
+            &entry_a,
+            crate::history::HistoryEventTurnContext::default(),
+        ))
+        .unwrap();
+    let entry_b = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
+        &sid_b,
+        "att-b",
+        &aid_b,
+        "room b prompt",
+        &[crate::session::PromptAttachment::new(
+            format!("file://{}", shared_file.display()),
+            "text/plain",
+            Some("shared.txt".into()),
+        )],
+    );
+    history
+        .append(&crate::history::HistoryEvent::transcript(
+            2,
+            &entry_b,
+            crate::history::HistoryEventTurnContext::default(),
+        ))
+        .unwrap();
+
+    // Delete Room A: exclusive file goes once background cleanup drains; shared file stays.
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: sid_a.clone(),
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("delete room A should succeed");
+    router
+        .runtime_state
+        .drain_attachment_cleanup_for_tests()
+        .await
+        .expect("drain attachment cleanup after room A");
+    assert!(
+        !exclusive_file.exists(),
+        "exclusive file should be reaped after room A delete"
+    );
+    assert!(
+        shared_file.exists(),
+        "shared file must survive while room B still references it"
+    );
+
+    // Delete Room B: last reference gone, shared file is reaped.
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: sid_b.clone(),
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("delete room B should succeed");
+    router
+        .runtime_state
+        .drain_attachment_cleanup_for_tests()
+        .await
+        .expect("drain attachment cleanup after room B");
+    assert!(
+        !shared_file.exists(),
+        "shared file must be removed once last room referencing it is deleted"
+    );
+}
+
+#[tokio::test]
+async fn delete_session_reaper_preserves_pending_file_if_reused_before_reap() {
+    let home = crate::test_support::TestTempDir::new("row3100-router-reuse-pending");
+    let config = test_config_in(&home);
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
+    let (session_a, agent_a) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-r3100-ra", "wt-r3100-ra"))
+        .unwrap();
+    let (session_b, agent_b) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-r3100-rb", "wt-r3100-rb"))
+        .unwrap();
+    let sid_a = session_a.id().to_string();
+    let aid_a = agent_a.id().to_string();
+    let sid_b = session_b.id().to_string();
+    let aid_b = agent_b.id().to_string();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 2);
+
+    let roots = chariox_kernel_base::prompt_attachment_storage::ManagedAttachmentRoots::new(
+        home.path()
+            .join("state")
+            .join(chariox_kernel_base::prompt_attachment_storage::INLINE_PROMPT_ATTACHMENT_DIR),
+        home.path()
+            .join("legacy-tmp")
+            .join(chariox_kernel_base::prompt_attachment_storage::INLINE_PROMPT_ATTACHMENT_DIR),
+        None,
+    );
+    router
+        .runtime_state
+        .owned
+        .operational_history_store
+        .set_attachment_roots_for_tests(roots.clone());
+    router
+        .runtime_state
+        .owned
+        .durable_state_store
+        .set_attachment_roots_for_tests(roots.clone());
+
+    let dir_a = roots.state_inline_root.join(&sid_a).join(&aid_a);
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let reused_file = dir_a.join("1-0-reused.txt");
+    std::fs::write(&reused_file, "reused payload").unwrap();
+
+    let history = router.runtime_state.owned.operational_history_store.clone();
+    let entry_a = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
+        &sid_a,
+        "att-ra",
+        &aid_a,
+        "room a prompt",
+        &[crate::session::PromptAttachment::new(
+            format!("file://{}", reused_file.display()),
+            "text/plain",
+            Some("reused.txt".into()),
+        )],
+    );
+    history
+        .append(&crate::history::HistoryEvent::transcript(
+            1,
+            &entry_a,
+            crate::history::HistoryEventTurnContext::default(),
+        ))
+        .unwrap();
+
+    // Delete Room A: reused_file is queued in pending_managed_attachment_deletes with 0 refs.
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: sid_a.clone(),
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("delete room A should succeed");
+
+    // Before the reaper runs, Room B re-uses reused_file in a new prompt!
+    let entry_b = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
+        &sid_b,
+        "att-rb",
+        &aid_b,
+        "room b reused prompt",
+        &[crate::session::PromptAttachment::new(
+            format!("file://{}", reused_file.display()),
+            "text/plain",
+            Some("reused.txt".into()),
+        )],
+    );
+    history
+        .append(&crate::history::HistoryEvent::transcript(
+            2,
+            &entry_b,
+            crate::history::HistoryEventTurnContext::default(),
+        ))
+        .unwrap();
+
+    // Draining cleanup must preserve reused_file (still referenced by Room B).
+    router
+        .runtime_state
+        .drain_attachment_cleanup_for_tests()
+        .await
+        .expect("drain after reuse");
+    assert!(
+        reused_file.exists(),
+        "file re-referenced while pending deletion must not be removed"
+    );
+
+    // Deleting Room B finally removes reused_file.
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: sid_b.clone(),
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("delete room B should succeed");
+    router
+        .runtime_state
+        .drain_attachment_cleanup_for_tests()
+        .await
+        .expect("drain after room B delete");
+    assert!(
+        !reused_file.exists(),
+        "reused file must be removed once Room B is also deleted"
+    );
+}

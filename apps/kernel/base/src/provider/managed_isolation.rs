@@ -1254,6 +1254,8 @@ pub fn apply_managed_provider_isolation(
         }
         let program = rewrite_managed_program_path(&program, &provider_home, &account_bindings);
         let prompt_attachment_root = managed_prompt_attachment_root(request)?;
+        let shared_temp_prompt_attachment_root =
+            managed_shared_temp_prompt_attachment_root(request);
         let protected_namespace_roots = managed_protected_namespace_directories(&[])?;
         let protected_namespace_files = managed_protected_namespace_files()?;
         // The provider runs with the outer service user's uid in the user
@@ -1355,8 +1357,22 @@ pub fn apply_managed_provider_isolation(
         // Mask the parent prompt-attachments directory holding all Rooms/agents, then re-bind
         // only this agent's own `<room>/<agent>` subfolder read-only below.
         let prompt_attachment_base =
-            crate::boundary_helpers::prompt_attachment_materialization::inline_prompt_attachment_base();
+            crate::prompt_attachment_storage::inline_prompt_attachment_base_dir();
         if let Ok(canonical) = std::fs::canonicalize(&prompt_attachment_base) {
+            if canonical.is_dir() && canonical != Path::new("/") {
+                protected_directories.push(canonical);
+            }
+        }
+        // Protect the kernel's own state directory even when CHARIOX_HOME is unset
+        // (e.g. $XDG_STATE_HOME/chariox or ~/.local/state/chariox), so sibling provider
+        // runs never see other Rooms' or agents' prompt attachments before this run's
+        // single `<session>/<agent>` folder is re-exposed read-only below.
+        let kernel_state_dir = crate::config::default_state_dir();
+        if let Ok(validated) =
+            validate_boundary_directory(&kernel_state_dir, "kernel state directory")
+        {
+            protected_directories.push(validated);
+        } else if let Ok(canonical) = std::fs::canonicalize(&kernel_state_dir) {
             if canonical.is_dir() && canonical != Path::new("/") {
                 protected_directories.push(canonical);
             }
@@ -1427,13 +1443,22 @@ pub fn apply_managed_provider_isolation(
             );
         }
 
-        if let Some(root) = prompt_attachment_root.as_deref() {
-            append_read_only_bind(&mut args, root, root, &mut created_directories);
-        }
-
         if let Some(directory) = agent_temp {
             append_bind(&mut args, &directory, &directory, &mut created_directories);
         }
+        // Re-expose only this agent's own `<session>/<agent>` attachment folder read-only
+        // AFTER kernel state has been masked with `--tmpfs` above (plus any pre-change
+        // owned folder in the legacy temp store without ever creating it).
+        append_managed_prompt_attachment_bind(
+            &mut args,
+            prompt_attachment_root.as_deref(),
+            &mut created_directories,
+        );
+        append_managed_prompt_attachment_bind(
+            &mut args,
+            shared_temp_prompt_attachment_root.as_deref(),
+            &mut created_directories,
+        );
 
         // Runtime and late workspace binds must not re-expose the browser's
         // private NSS alias. Keep this mask after every filesystem rebind.
@@ -1949,9 +1974,33 @@ fn managed_namespace_args_with_process_temp_root(
         append_read_only_bind(&mut args, resolver, resolver, &mut created_directories);
     }
     if let Some(root) = prompt_attachment_root {
-        append_read_only_bind(&mut args, root, root, &mut created_directories);
+        append_managed_prompt_attachment_bind(&mut args, Some(root), &mut created_directories);
     }
     (args, created_directories)
+}
+
+#[cfg(any(target_os = "linux", any(test, feature = "test-support")))]
+fn append_managed_prompt_attachment_bind(
+    args: &mut Vec<String>,
+    prompt_attachment_root: Option<&Path>,
+    created_directories: &mut BTreeSet<PathBuf>,
+) {
+    if let Some(root) = prompt_attachment_root {
+        append_directory(args, root, created_directories);
+        append_read_only_bind(args, root, root, created_directories);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn managed_shared_temp_prompt_attachment_root(request: &LaunchProviderRequest) -> Option<PathBuf> {
+    if request.session_id == "provider-account" {
+        return None;
+    }
+    let agent_id = request.agent_id.as_deref()?;
+    crate::prompt_attachment_storage::existing_owned_shared_temp_prompt_attachment_root(
+        &request.session_id,
+        agent_id,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -6658,22 +6707,48 @@ printf 'managed account environment probe passed\n'
                 .expect("materialized attachment should use a file URL"),
         );
 
-        let (args, _) = managed_namespace_args(
-            None,
-            |path| path == Path::new("/tmp"),
+        let (mut args, mut created_directories) =
+            managed_namespace_args(None, |path| path == Path::new("/tmp"), None);
+        let protected = vec![global_root.clone()];
+        append_managed_protected_namespace_directories(
+            &mut args,
+            &protected,
+            &mut created_directories,
+        );
+        append_managed_prompt_attachment_bind(
+            &mut args,
             Some(&attachment_root),
+            &mut created_directories,
         );
 
         assert!(attachment_path.starts_with(&attachment_root));
-        assert!(args.windows(3).any(|window| {
-            window[0] == "--ro-bind"
-                && window[1] == attachment_root.to_string_lossy()
-                && window[2] == attachment_root.to_string_lossy()
-        }));
+        let tmpfs_pos = args
+            .windows(2)
+            .position(|window| window[0] == "--tmpfs" && window[1] == global_root.to_string_lossy())
+            .expect("prompt attachment base directory must be masked with --tmpfs");
+        let ro_bind_pos = args
+            .windows(3)
+            .position(|window| {
+                window[0] == "--ro-bind"
+                    && window[1] == attachment_root.to_string_lossy()
+                    && window[2] == attachment_root.to_string_lossy()
+            })
+            .expect("agent attachment root must be bound read-only");
+        assert!(
+            tmpfs_pos < ro_bind_pos,
+            "kernel state --tmpfs mask ({tmpfs_pos}) must precede agent attachment --ro-bind ({ro_bind_pos})"
+        );
         assert!(!args.windows(3).any(|window| {
             window[0] == "--ro-bind"
                 && window[1] == global_root.to_string_lossy()
                 && window[2] == global_root.to_string_lossy()
+        }));
+        let legacy_global_root = std::env::temp_dir()
+            .join(crate::prompt_attachment_storage::INLINE_PROMPT_ATTACHMENT_DIR);
+        assert!(!args.windows(3).any(|window| {
+            window[0] == "--ro-bind"
+                && window[1] == legacy_global_root.to_string_lossy()
+                && window[2] == legacy_global_root.to_string_lossy()
         }));
 
         // A symlinked agent attachment folder must be rejected.

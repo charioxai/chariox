@@ -13,12 +13,33 @@
 //!   requires positive proof via a durable `session.deleted` mark (compaction in
 //!   `durable_state.rs::write_entity_checkpoint` never deletes `session.deleted`).
 use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use super::{DurableKernelStateStore, DurableWriteOperation};
+use super::{
+    DurableKernelStateStore, DurableWriteOperation, DurableWriterCustomOp, DurableWriterHealth,
+};
 use crate::error::DaemonError;
+use crate::prompt_attachment_storage::ref_index::{
+    self, BackfillChunkProgress, PendingAttachmentDelete, OWNER_AGENT_INBOX, OWNER_AGENT_TASK,
+    OWNER_CHECKPOINT_ENTITY, OWNER_DURABLE_EVENT, OWNER_OWNER_CHECKPOINT,
+};
+use crate::prompt_attachment_storage::{
+    collect_managed_attachment_paths_from_json, ManagedAttachmentRoots,
+};
 use crate::session::RuntimeSession;
+
+const DURABLE_BACKFILL_STAGE_KEY: &str = "durable_backfill_stage";
+const DURABLE_BACKFILL_CURSOR_KEYS: [&str; 6] = [
+    "cursor_durable_events_rowid",
+    "cursor_owner_checkpoints_rowid",
+    "cursor_checkpoint_entities_rowid",
+    "cursor_snapshots_rowid",
+    "cursor_agent_tasks_rowid",
+    "cursor_agent_inbox_rowid",
+];
 
 fn table_exists(tx: &Transaction<'_>, name: &str) -> rusqlite::Result<bool> {
     tx.query_row(
@@ -718,6 +739,8 @@ fn scrub_session_from_snapshots(tx: &Transaction<'_>, session_id: &str) -> rusql
                 "UPDATE durable_state_snapshots SET payload_json = ?1 WHERE snapshot_id = ?2",
                 params![encoded, snapshot_id],
             )?;
+            let roots = ref_index::active_attachment_roots();
+            ref_index::replace_snapshot_refs_from_json(tx, snapshot_id, &encoded, &roots)?;
         }
     }
     Ok(updated)
@@ -730,16 +753,16 @@ fn scrub_session_deleted_tombstone_in(
     tx: &Transaction<'_>,
     session_id: &str,
 ) -> rusqlite::Result<(usize, Option<i64>)> {
-    let latest: Option<(i64, String)> = tx
+    let latest: Option<(i64, String, String)> = tx
         .query_row(
-            "SELECT sequence, payload_json FROM durable_state_events
+            "SELECT sequence, event_id, payload_json FROM durable_state_events
              WHERE kind = 'session.deleted' AND subject_id = ?1
              ORDER BY sequence DESC LIMIT 1",
             [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some((seq, payload_json)) = latest else {
+    let Some((seq, event_id, payload_json)) = latest else {
         return Ok((0, None));
     };
     let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
@@ -784,6 +807,9 @@ fn scrub_session_deleted_tombstone_in(
         "UPDATE durable_state_events SET payload_json = ?1 WHERE sequence = ?2",
         params![new_json, seq],
     )?;
+    if updated > 0 {
+        ref_index::delete_refs_for_owner(tx, OWNER_DURABLE_EVENT, &event_id)?;
+    }
     Ok((updated, Some(seq)))
 }
 
@@ -794,6 +820,16 @@ pub(crate) fn write_purge_deleted_session(
     agent_ids: &[String],
 ) -> rusqlite::Result<u64> {
     super::overwriting_deleted(tx, || {
+        // Durably record candidate managed attachment paths BEFORE deleting any rows so a
+        // crash or restart after commit still finishes unlinking unreferenced files.
+        let now_ms = crate::session::unix_epoch_ms();
+        ref_index::enqueue_session_pending_deletes_in(tx, session_id, agent_ids, now_ms)?;
+        if !ref_index::is_backfill_complete(tx)? {
+            let roots = ref_index::active_attachment_roots();
+            let preindex =
+                collect_preindex_durable_session_paths_in(tx, session_id, agent_ids, &roots)?;
+            ref_index::enqueue_pending_delete_paths(tx, &preindex, now_ms)?;
+        }
         let (scrubbed, keep_seq) = scrub_session_deleted_tombstone_in(tx, session_id)?;
         let removed = purge_session_rows_in(tx, owner_id, session_id, agent_ids, keep_seq)?;
         Ok((scrubbed + removed) as u64)
@@ -986,4 +1022,810 @@ impl DurableKernelStateStore {
             })?;
         Ok(count as usize)
     }
+
+    pub fn attachment_roots(&self) -> ManagedAttachmentRoots {
+        self.attachment_roots_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(ManagedAttachmentRoots::current)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_attachment_roots_for_tests(&self, roots: ManagedAttachmentRoots) {
+        *self
+            .attachment_roots_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(roots);
+    }
+
+    pub fn is_managed_attachment_index_ready(&self) -> Result<bool, DaemonError> {
+        let connection = self.lock_connection("durable_state.attachment_index_ready")?;
+        ref_index::is_backfill_complete(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.attachment_index_ready",
+            message: error.to_string(),
+        })
+    }
+
+    /// Single-key indexed lookup on `managed_attachment_refs(attachment_path, ...)`.
+    /// Runs on the read-only connection and never scans `durable_state_events`.
+    pub fn is_managed_attachment_referenced(&self, path: &Path) -> Result<bool, DaemonError> {
+        let connection = self.lock_connection("durable_state.is_attachment_referenced")?;
+        ref_index::is_attachment_referenced(&connection, path).map_err(|error| {
+            DaemonError::LocalTransport {
+                operation: "durable_state.is_attachment_referenced",
+                message: error.to_string(),
+            }
+        })
+    }
+
+    pub fn list_pending_managed_attachment_deletes(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PendingAttachmentDelete>, DaemonError> {
+        let connection = self.lock_connection("durable_state.list_pending_attachment_deletes")?;
+        ref_index::list_pending_delete_paths(&connection, limit).map_err(|error| {
+            DaemonError::LocalTransport {
+                operation: "durable_state.list_pending_attachment_deletes",
+                message: error.to_string(),
+            }
+        })
+    }
+
+    pub fn enqueue_pending_managed_attachment_deletes(
+        &self,
+        paths: &BTreeSet<PathBuf>,
+    ) -> Result<usize, DaemonError> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let paths_owned = paths.clone();
+        let now_ms = crate::session::unix_epoch_ms();
+        self.run_attachment_custom_write(
+            "durable_state.enqueue_pending_attachment_deletes",
+            move |conn| ref_index::enqueue_pending_delete_paths(conn, &paths_owned, now_ms),
+        )
+    }
+
+    pub fn clear_pending_managed_attachment_deletes(
+        &self,
+        entries: &[PendingAttachmentDelete],
+    ) -> Result<usize, DaemonError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let entries_owned = entries.to_vec();
+        self.run_attachment_custom_write(
+            "durable_state.clear_pending_attachment_deletes",
+            move |conn| ref_index::clear_pending_delete_paths(conn, &entries_owned),
+        )
+    }
+
+    fn run_attachment_custom_write<T, F>(
+        &self,
+        operation: &'static str,
+        f: F,
+    ) -> Result<T, DaemonError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        struct FnOp<T, F> {
+            f: Option<F>,
+            reply: mpsc::Sender<Result<T, String>>,
+        }
+        impl<T, F> std::fmt::Debug for FnOp<T, F> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("AttachmentRefCustomWrite")
+            }
+        }
+        impl<
+                T: Send + 'static,
+                F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+            > DurableWriterCustomOp for FnOp<T, F>
+        {
+            fn execute(
+                mut self: Box<Self>,
+                connection: &mut Connection,
+                _health: &DurableWriterHealth,
+            ) -> bool {
+                let Some(f) = self.f.take() else {
+                    return false;
+                };
+                let result = f(connection).map_err(|error| error.to_string());
+                let _ = self.reply.send(result);
+                false
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        self.enqueue_custom_write(Box::new(FnOp {
+            f: Some(f),
+            reply: tx,
+        }))
+        .map_err(|_| DaemonError::LocalTransport {
+            operation,
+            message: "durable state writer closed".to_string(),
+        })?;
+        rx.recv()
+            .map_err(|_| DaemonError::LocalTransport {
+                operation,
+                message: "durable state writer dropped response".to_string(),
+            })?
+            .map_err(|message| DaemonError::LocalTransport { operation, message })
+    }
+
+    /// Advances pre-index backfill by at most `chunk_size` rows on `state.db`, reading
+    /// on the read-only connection, parsing outside all SQLite locks, and committing the
+    /// indexed references and cursor through the serialized writer.
+    pub fn backfill_managed_attachment_refs_chunk(
+        &self,
+        chunk_size: usize,
+    ) -> Result<BackfillChunkProgress, DaemonError> {
+        let limit = chunk_size.clamp(1, 1000) as i64;
+        let (needle_a, needle_b) = ref_index::attachment_marker_needles();
+        let (stage, cursor) = {
+            let connection = self.lock_connection("durable_state.attachment_backfill_state")?;
+            let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+                operation: "durable_state.attachment_backfill_state",
+                message: error.to_string(),
+            };
+            if ref_index::is_backfill_complete(&connection).map_err(read_err)? {
+                return Ok(BackfillChunkProgress {
+                    complete: true,
+                    rows_scanned: 0,
+                    refs_indexed: 0,
+                });
+            }
+            let stage = ref_index::read_backfill_cursor(&connection, DURABLE_BACKFILL_STAGE_KEY)
+                .map_err(read_err)?
+                .clamp(0, (DURABLE_BACKFILL_CURSOR_KEYS.len() - 1) as i64)
+                as usize;
+            let cursor =
+                ref_index::read_backfill_cursor(&connection, DURABLE_BACKFILL_CURSOR_KEYS[stage])
+                    .map_err(read_err)?;
+            (stage, cursor)
+        };
+
+        enum BackfillSourceKey {
+            DurableEvent(String),
+            OwnerCheckpoint(String, String, String),
+            CheckpointEntity(String, String),
+            AgentTask(String),
+            AgentInbox(i64),
+        }
+        struct BackfillRefEntry {
+            source_key: BackfillSourceKey,
+            owner_id: String,
+            session_id: Option<String>,
+            agent_id: Option<String>,
+            scanned_payload: String,
+            paths: BTreeSet<PathBuf>,
+        }
+        type DurableEventBackfillRow = (i64, String, String, Option<String>, Option<String>);
+        let roots = self.attachment_roots();
+        enum ExtractedStage {
+            Standard {
+                owner_kind: &'static str,
+                rows_scanned: usize,
+                next_cursor: i64,
+                entries: Vec<BackfillRefEntry>,
+            },
+            Snapshots {
+                rows_scanned: usize,
+                next_cursor: i64,
+                snapshot_ids: Vec<i64>,
+            },
+        }
+
+        let extracted = match stage {
+            0 => {
+                // durable_state_events
+                let rows: Vec<DurableEventBackfillRow> = {
+                    let conn = self.lock_connection("durable_state.backfill_events")?;
+                    let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+                        operation: "durable_state.backfill_events",
+                        message: error.to_string(),
+                    };
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT rowid, event_id, kind, subject_id,
+                                    CASE
+                                      WHEN instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0
+                                      THEN payload_json ELSE NULL
+                                    END
+                             FROM durable_state_events
+                             WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?4",
+                        )
+                        .map_err(read_err)?;
+                    let mapped = stmt
+                        .query_map(params![cursor, needle_a, needle_b, limit], |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        })
+                        .map_err(read_err)?;
+                    mapped
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(read_err)?
+                };
+                let rows_scanned = rows.len();
+                let next_cursor = rows.last().map(|r| r.0).unwrap_or(cursor);
+                let mut entries = Vec::new();
+                for (_rowid, event_id, kind, subject_id, maybe_json) in rows {
+                    if let Some(json) = maybe_json {
+                        let mut paths = BTreeSet::new();
+                        collect_managed_attachment_paths_from_json(&json, &roots, &mut paths);
+                        if !paths.is_empty() {
+                            let (session_id, agent_id) = ref_index::extract_scope_from_durable_json(
+                                &kind,
+                                subject_id.as_deref(),
+                                &json,
+                            );
+                            entries.push(BackfillRefEntry {
+                                source_key: BackfillSourceKey::DurableEvent(event_id.clone()),
+                                owner_id: event_id,
+                                session_id,
+                                agent_id,
+                                scanned_payload: json,
+                                paths,
+                            });
+                        }
+                    }
+                }
+                ExtractedStage::Standard {
+                    owner_kind: OWNER_DURABLE_EVENT,
+                    rows_scanned,
+                    next_cursor,
+                    entries,
+                }
+            }
+            1 => {
+                // durable_state_owner_checkpoint_entities
+                let rows: Vec<(i64, String, String, String, Option<String>)> = {
+                    let conn = self.lock_connection("durable_state.backfill_owner_checkpoints")?;
+                    let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+                        operation: "durable_state.backfill_owner_checkpoints",
+                        message: error.to_string(),
+                    };
+                    if !connection_table_exists(&conn, "durable_state_owner_checkpoint_entities")
+                        .map_err(read_err)?
+                    {
+                        Vec::new()
+                    } else {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT rowid, owner_id, entity_kind, entity_id,
+                                        CASE
+                                          WHEN instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0
+                                          THEN payload_json ELSE NULL
+                                        END
+                                 FROM durable_state_owner_checkpoint_entities
+                                 WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?4",
+                            )
+                            .map_err(read_err)?;
+                        let mapped = stmt
+                            .query_map(params![cursor, needle_a, needle_b, limit], |row| {
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
+                                ))
+                            })
+                            .map_err(read_err)?;
+                        mapped
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                            .map_err(read_err)?
+                    }
+                };
+                let rows_scanned = rows.len();
+                let next_cursor = rows.last().map(|r| r.0).unwrap_or(cursor);
+                let mut entries = Vec::new();
+                for (_rowid, owner_id, entity_kind, entity_id, maybe_json) in rows {
+                    if let Some(json) = maybe_json {
+                        let mut paths = BTreeSet::new();
+                        collect_managed_attachment_paths_from_json(&json, &roots, &mut paths);
+                        if !paths.is_empty() {
+                            let (session_id, agent_id) = ref_index::extract_scope_from_durable_json(
+                                &entity_kind,
+                                Some(entity_id.as_str()),
+                                &json,
+                            );
+                            entries.push(BackfillRefEntry {
+                                owner_id: format!("{owner_id}:{entity_kind}:{entity_id}"),
+                                source_key: BackfillSourceKey::OwnerCheckpoint(
+                                    owner_id,
+                                    entity_kind,
+                                    entity_id,
+                                ),
+                                session_id,
+                                agent_id,
+                                scanned_payload: json,
+                                paths,
+                            });
+                        }
+                    }
+                }
+                ExtractedStage::Standard {
+                    owner_kind: OWNER_OWNER_CHECKPOINT,
+                    rows_scanned,
+                    next_cursor,
+                    entries,
+                }
+            }
+            2 => {
+                // durable_state_checkpoint_entities (legacy)
+                let rows: Vec<(i64, String, String, Option<String>)> = {
+                    let conn =
+                        self.lock_connection("durable_state.backfill_checkpoint_entities")?;
+                    let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+                        operation: "durable_state.backfill_checkpoint_entities",
+                        message: error.to_string(),
+                    };
+                    if !connection_table_exists(&conn, "durable_state_checkpoint_entities")
+                        .map_err(read_err)?
+                    {
+                        Vec::new()
+                    } else {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT rowid, entity_kind, entity_id,
+                                        CASE
+                                          WHEN instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0
+                                          THEN payload_json ELSE NULL
+                                        END
+                                 FROM durable_state_checkpoint_entities
+                                 WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?4",
+                            )
+                            .map_err(read_err)?;
+                        let mapped = stmt
+                            .query_map(params![cursor, needle_a, needle_b, limit], |row| {
+                                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                            })
+                            .map_err(read_err)?;
+                        mapped
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                            .map_err(read_err)?
+                    }
+                };
+                let rows_scanned = rows.len();
+                let next_cursor = rows.last().map(|r| r.0).unwrap_or(cursor);
+                let mut entries = Vec::new();
+                for (_rowid, entity_kind, entity_id, maybe_json) in rows {
+                    if let Some(json) = maybe_json {
+                        let mut paths = BTreeSet::new();
+                        collect_managed_attachment_paths_from_json(&json, &roots, &mut paths);
+                        if !paths.is_empty() {
+                            let (session_id, agent_id) = ref_index::extract_scope_from_durable_json(
+                                &entity_kind,
+                                Some(entity_id.as_str()),
+                                &json,
+                            );
+                            entries.push(BackfillRefEntry {
+                                owner_id: format!("{entity_kind}:{entity_id}"),
+                                source_key: BackfillSourceKey::CheckpointEntity(
+                                    entity_kind,
+                                    entity_id,
+                                ),
+                                session_id,
+                                agent_id,
+                                scanned_payload: json,
+                                paths,
+                            });
+                        }
+                    }
+                }
+                ExtractedStage::Standard {
+                    owner_kind: OWNER_CHECKPOINT_ENTITY,
+                    rows_scanned,
+                    next_cursor,
+                    entries,
+                }
+            }
+            3 => {
+                // durable_state_snapshots
+                let rows: Vec<(i64, i64, Option<String>)> = {
+                    let conn = self.lock_connection("durable_state.backfill_snapshots")?;
+                    let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+                        operation: "durable_state.backfill_snapshots",
+                        message: error.to_string(),
+                    };
+                    if !connection_table_exists(&conn, "durable_state_snapshots")
+                        .map_err(read_err)?
+                    {
+                        Vec::new()
+                    } else {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT rowid, snapshot_id,
+                                        CASE
+                                          WHEN instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0
+                                          THEN payload_json ELSE NULL
+                                        END
+                                 FROM durable_state_snapshots
+                                 WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?4",
+                            )
+                            .map_err(read_err)?;
+                        let mapped = stmt
+                            .query_map(params![cursor, needle_a, needle_b, limit], |row| {
+                                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                            })
+                            .map_err(read_err)?;
+                        mapped
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                            .map_err(read_err)?
+                    }
+                };
+                let rows_scanned = rows.len();
+                let next_cursor = rows.last().map(|r| r.0).unwrap_or(cursor);
+                let snapshot_ids = rows
+                    .into_iter()
+                    .filter_map(|(_rowid, sid, maybe_json)| maybe_json.map(|_| sid))
+                    .collect();
+                ExtractedStage::Snapshots {
+                    rows_scanned,
+                    next_cursor,
+                    snapshot_ids,
+                }
+            }
+            4 => {
+                // agent_tasks
+                let rows: Vec<(i64, String, String, String, Option<String>)> = {
+                    let conn = self.lock_connection("durable_state.backfill_agent_tasks")?;
+                    let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+                        operation: "durable_state.backfill_agent_tasks",
+                        message: error.to_string(),
+                    };
+                    if !connection_table_exists(&conn, "agent_tasks").map_err(read_err)? {
+                        Vec::new()
+                    } else {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT rowid, task_id, room_id, agent_id,
+                                        CASE
+                                          WHEN instr(payload, ?2) > 0 OR instr(payload, ?3) > 0
+                                          THEN payload ELSE NULL
+                                        END
+                                 FROM agent_tasks
+                                 WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?4",
+                            )
+                            .map_err(read_err)?;
+                        let mapped = stmt
+                            .query_map(params![cursor, needle_a, needle_b, limit], |row| {
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
+                                ))
+                            })
+                            .map_err(read_err)?;
+                        mapped
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                            .map_err(read_err)?
+                    }
+                };
+                let rows_scanned = rows.len();
+                let next_cursor = rows.last().map(|r| r.0).unwrap_or(cursor);
+                let mut entries = Vec::new();
+                for (_rowid, task_id, room_id, agent_id, maybe_json) in rows {
+                    if let Some(json) = maybe_json {
+                        let mut paths = BTreeSet::new();
+                        collect_managed_attachment_paths_from_json(&json, &roots, &mut paths);
+                        if !paths.is_empty() {
+                            entries.push(BackfillRefEntry {
+                                source_key: BackfillSourceKey::AgentTask(task_id.clone()),
+                                owner_id: task_id,
+                                session_id: (!room_id.is_empty()).then_some(room_id),
+                                agent_id: (!agent_id.is_empty()).then_some(agent_id),
+                                scanned_payload: json,
+                                paths,
+                            });
+                        }
+                    }
+                }
+                ExtractedStage::Standard {
+                    owner_kind: OWNER_AGENT_TASK,
+                    rows_scanned,
+                    next_cursor,
+                    entries,
+                }
+            }
+            _ => {
+                // agent_inbox
+                let rows: Vec<(i64, i64, String, String, Option<String>)> = {
+                    let conn = self.lock_connection("durable_state.backfill_agent_inbox")?;
+                    let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+                        operation: "durable_state.backfill_agent_inbox",
+                        message: error.to_string(),
+                    };
+                    if !connection_table_exists(&conn, "agent_inbox").map_err(read_err)? {
+                        Vec::new()
+                    } else {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT rowid, sequence, room_id, agent_id,
+                                        CASE
+                                          WHEN instr(payload, ?2) > 0 OR instr(payload, ?3) > 0
+                                          THEN payload ELSE NULL
+                                        END
+                                 FROM agent_inbox
+                                 WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?4",
+                            )
+                            .map_err(read_err)?;
+                        let mapped = stmt
+                            .query_map(params![cursor, needle_a, needle_b, limit], |row| {
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
+                                ))
+                            })
+                            .map_err(read_err)?;
+                        mapped
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                            .map_err(read_err)?
+                    }
+                };
+                let rows_scanned = rows.len();
+                let next_cursor = rows.last().map(|r| r.0).unwrap_or(cursor);
+                let mut entries = Vec::new();
+                for (_rowid, seq, room_id, agent_id, maybe_json) in rows {
+                    if let Some(json) = maybe_json {
+                        let mut paths = BTreeSet::new();
+                        collect_managed_attachment_paths_from_json(&json, &roots, &mut paths);
+                        if !paths.is_empty() {
+                            entries.push(BackfillRefEntry {
+                                source_key: BackfillSourceKey::AgentInbox(seq),
+                                owner_id: seq.to_string(),
+                                session_id: (!room_id.is_empty()).then_some(room_id),
+                                agent_id: (!agent_id.is_empty()).then_some(agent_id),
+                                scanned_payload: json,
+                                paths,
+                            });
+                        }
+                    }
+                }
+                ExtractedStage::Standard {
+                    owner_kind: OWNER_AGENT_INBOX,
+                    rows_scanned,
+                    next_cursor,
+                    entries,
+                }
+            }
+        };
+
+        let cursor_key = DURABLE_BACKFILL_CURSOR_KEYS[stage];
+        let is_last_stage = stage + 1 >= DURABLE_BACKFILL_CURSOR_KEYS.len();
+        self.run_attachment_custom_write(
+            "durable_state.commit_attachment_backfill_chunk",
+            move |conn| {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let (rows_scanned, next_cursor, refs_indexed) = match extracted {
+                    ExtractedStage::Standard {
+                        owner_kind,
+                        rows_scanned,
+                        next_cursor,
+                        entries,
+                    } => {
+                        let mut refs_indexed = 0usize;
+                        for entry in &entries {
+                            // Re-verify row existence and freshness inside the write tx so a
+                            // Room delete or in-place scrub between read and commit cannot
+                            // insert phantom refs.
+                            let current_payload: Option<String> = match &entry.source_key {
+                                BackfillSourceKey::DurableEvent(event_id) => tx
+                                    .query_row(
+                                        "SELECT payload_json FROM durable_state_events
+                                         WHERE event_id = ?1",
+                                        [event_id.as_str()],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?,
+                                BackfillSourceKey::OwnerCheckpoint(
+                                    owner_id,
+                                    entity_kind,
+                                    entity_id,
+                                ) => tx
+                                    .query_row(
+                                        "SELECT payload_json
+                                         FROM durable_state_owner_checkpoint_entities
+                                         WHERE owner_id = ?1 AND entity_kind = ?2 AND entity_id = ?3",
+                                        params![
+                                            owner_id.as_str(),
+                                            entity_kind.as_str(),
+                                            entity_id.as_str()
+                                        ],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?,
+                                BackfillSourceKey::CheckpointEntity(entity_kind, entity_id) => tx
+                                    .query_row(
+                                        "SELECT payload_json
+                                         FROM durable_state_checkpoint_entities
+                                         WHERE entity_kind = ?1 AND entity_id = ?2",
+                                        params![entity_kind.as_str(), entity_id.as_str()],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?,
+                                BackfillSourceKey::AgentTask(task_id) => tx
+                                    .query_row(
+                                        "SELECT payload FROM agent_tasks WHERE task_id = ?1",
+                                        [task_id.as_str()],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?,
+                                BackfillSourceKey::AgentInbox(sequence) => tx
+                                    .query_row(
+                                        "SELECT payload FROM agent_inbox WHERE sequence = ?1",
+                                        [*sequence],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?,
+                            };
+                            let Some(current_payload) = current_payload else {
+                                continue;
+                            };
+                            if current_payload == entry.scanned_payload {
+                                refs_indexed += ref_index::insert_refs_for_paths(
+                                    &tx,
+                                    owner_kind,
+                                    &entry.owner_id,
+                                    entry.session_id.as_deref(),
+                                    entry.agent_id.as_deref(),
+                                    &entry.paths,
+                                )?;
+                            } else {
+                                refs_indexed += ref_index::replace_refs_from_json(
+                                    &tx,
+                                    owner_kind,
+                                    &entry.owner_id,
+                                    entry.session_id.as_deref(),
+                                    entry.agent_id.as_deref(),
+                                    &current_payload,
+                                    &roots,
+                                )?;
+                            }
+                        }
+                        (rows_scanned, next_cursor, refs_indexed)
+                    }
+                    ExtractedStage::Snapshots {
+                        rows_scanned,
+                        next_cursor,
+                        snapshot_ids,
+                    } => {
+                        let mut refs_indexed = 0usize;
+                        for snapshot_id in &snapshot_ids {
+                            let current_json: Option<String> = tx
+                                .query_row(
+                                    "SELECT payload_json FROM durable_state_snapshots
+                                     WHERE snapshot_id = ?1",
+                                    [*snapshot_id],
+                                    |row| row.get(0),
+                                )
+                                .optional()?;
+                            let Some(current_json) = current_json else {
+                                continue;
+                            };
+                            refs_indexed += ref_index::replace_snapshot_refs_from_json(
+                                &tx,
+                                *snapshot_id,
+                                &current_json,
+                                &roots,
+                            )?;
+                        }
+                        (rows_scanned, next_cursor, refs_indexed)
+                    }
+                };
+                ref_index::write_backfill_cursor(&tx, cursor_key, next_cursor)?;
+                let stage_exhausted = (rows_scanned as i64) < limit;
+                let complete = stage_exhausted && is_last_stage;
+                if stage_exhausted {
+                    if is_last_stage {
+                        ref_index::mark_backfill_complete(&tx)?;
+                    } else {
+                        ref_index::write_backfill_cursor(
+                            &tx,
+                            DURABLE_BACKFILL_STAGE_KEY,
+                            (stage + 1) as i64,
+                        )?;
+                    }
+                }
+                tx.commit()?;
+                Ok(BackfillChunkProgress {
+                    complete,
+                    rows_scanned,
+                    refs_indexed,
+                })
+            },
+        )
+    }
+}
+
+/// Session-scoped pre-index fallback used ONLY if a Room is deleted before one-time
+/// background backfill completes on `state.db`.
+fn collect_preindex_durable_session_paths_in(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    all_agents: &[String],
+    roots: &ManagedAttachmentRoots,
+) -> rusqlite::Result<BTreeSet<PathBuf>> {
+    let mut out = BTreeSet::new();
+    let (needle_a, needle_b) = ref_index::attachment_marker_needles();
+    let collect_param =
+        |sql: &str, param: &str, out: &mut BTreeSet<PathBuf>| -> rusqlite::Result<()> {
+            let mut stmt = tx.prepare(sql)?;
+            let rows = stmt.query_map(params![param, needle_a, needle_b], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                collect_managed_attachment_paths_from_json(&row?, roots, out);
+            }
+            Ok(())
+        };
+    collect_param(
+        "SELECT payload_json FROM durable_state_events
+         WHERE subject_id = ?1
+           AND (instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0)",
+        session_id,
+        &mut out,
+    )?;
+    for agent_id in all_agents {
+        collect_param(
+            "SELECT payload_json FROM durable_state_events
+             WHERE subject_id = ?1 AND kind LIKE 'agent.%'
+               AND (instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0)",
+            agent_id,
+            &mut out,
+        )?;
+    }
+    for table in [
+        "durable_state_owner_checkpoint_entities",
+        "durable_state_checkpoint_entities",
+    ] {
+        if table_exists(tx, table)? {
+            collect_param(
+                &format!(
+                    "SELECT payload_json FROM {table}
+                     WHERE entity_kind = 'sessions' AND entity_id = ?1
+                       AND (instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0)"
+                ),
+                session_id,
+                &mut out,
+            )?;
+            for agent_id in all_agents {
+                collect_param(
+                    &format!(
+                        "SELECT payload_json FROM {table}
+                         WHERE entity_kind = 'agents' AND entity_id = ?1
+                           AND (instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0)"
+                    ),
+                    agent_id,
+                    &mut out,
+                )?;
+            }
+        }
+    }
+    for table in ["agent_tasks", "agent_inbox"] {
+        if table_exists(tx, table)? {
+            collect_param(
+                &format!(
+                    "SELECT payload FROM {table}
+                     WHERE room_id = ?1
+                       AND (instr(payload, ?2) > 0 OR instr(payload, ?3) > 0)"
+                ),
+                session_id,
+                &mut out,
+            )?;
+        }
+    }
+    Ok(out)
 }

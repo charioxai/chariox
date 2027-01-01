@@ -115,6 +115,17 @@ impl OperationalHistoryStore {
                     ],
                 )
                 .map_err(failed)?;
+            let roots = self.attachment_roots();
+            crate::prompt_attachment_storage::ref_index::replace_refs_from_json(
+                &transaction,
+                crate::prompt_attachment_storage::ref_index::OWNER_HISTORY_EVENT,
+                &event.event_id,
+                event.session_id.as_deref(),
+                event.agent_id.as_deref(),
+                &event_json,
+                &roots,
+            )
+            .map_err(failed)?;
             public_history::write_public_document(
                 &transaction,
                 &event,

@@ -86,6 +86,7 @@ pub mod app_event_delivery_owned_state;
 pub mod app_event_routing_runtime;
 pub mod app_sound_runtime;
 pub mod appearance_tools;
+pub mod attachment_cleanup;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub use app_event_routing_runtime::{
     Acting, ConnectionView, RouteSpec, RouteView, RoutingError, RoutingScope, TargetView,
@@ -665,6 +666,7 @@ pub struct KernelRuntimeOwnedState {
     pub provider_launch_failure_retries: ProviderLaunchFailureRetryStore,
     pub external_provider_sessions: ExternalProviderSessionIndexStore,
     pub external_history_wake: Arc<tokio::sync::Notify>,
+    pub attachment_cleanup: attachment_cleanup::AttachmentCleanupCoordinator,
     pub attached_provider_transcript_cursors: AttachedProviderTranscriptCursorStore,
     pub slice_store: crate::slice::SliceStore,
     pub kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
@@ -1812,6 +1814,7 @@ impl KernelRuntimeState {
                 provider_launch_failure_retries,
                 external_provider_sessions,
                 external_history_wake: Arc::new(tokio::sync::Notify::new()),
+                attachment_cleanup: attachment_cleanup::AttachmentCleanupCoordinator::new(),
                 attached_provider_transcript_cursors,
                 slice_store,
                 kernel_browser_host,

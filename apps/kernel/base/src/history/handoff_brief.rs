@@ -67,7 +67,8 @@ impl OperationalHistoryStore {
         agent_id: &str,
         brief: &AgentHandoffBrief,
     ) -> Result<(), DaemonError> {
-        let connection =
+        let roots = self.attachment_roots();
+        let mut connection =
             self.connection
                 .lock()
                 .map_err(|error| DaemonError::SessionHistoryFailed {
@@ -75,7 +76,10 @@ impl OperationalHistoryStore {
                     operation: "lock operational history store",
                     message: error.to_string(),
                 })?;
-        connection
+        let tx = connection
+            .transaction()
+            .map_err(|error| handoff_brief_error(session_id, "begin save handoff brief", error))?;
+        let changed = tx
             .execute(
                 "INSERT INTO history_agent_handoff_briefs
                      (session_id, agent_id, covered_through_sequence, brief, updated_at_ms)
@@ -93,8 +97,24 @@ impl OperationalHistoryStore {
                     unix_epoch_ms() as i64
                 ],
             )
-            .map(|_| ())
-            .map_err(|error| handoff_brief_error(session_id, "save handoff brief", error))
+            .map_err(|error| handoff_brief_error(session_id, "save handoff brief", error))?;
+        if changed > 0 {
+            let owner_id = format!("{session_id}:{agent_id}");
+            crate::prompt_attachment_storage::ref_index::replace_refs_from_text(
+                &tx,
+                crate::prompt_attachment_storage::ref_index::OWNER_HANDOFF_BRIEF,
+                &owner_id,
+                Some(session_id),
+                Some(agent_id),
+                &brief.brief,
+                &roots,
+            )
+            .map_err(|error| {
+                handoff_brief_error(session_id, "index handoff brief attachments", error)
+            })?;
+        }
+        tx.commit()
+            .map_err(|error| handoff_brief_error(session_id, "commit save handoff brief", error))
     }
 }
 

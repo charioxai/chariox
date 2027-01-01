@@ -598,6 +598,18 @@ pub fn write_workflow_runtime_transition(
         ],
     )?;
     let sequence = transaction.last_insert_rowid().max(0) as u64;
+    if crate::prompt_attachment_storage::json_may_reference_managed_attachment(write.payload_json) {
+        let roots = crate::prompt_attachment_storage::ref_index::active_attachment_roots();
+        crate::prompt_attachment_storage::ref_index::index_refs_from_json(
+            transaction,
+            crate::prompt_attachment_storage::ref_index::OWNER_DURABLE_EVENT,
+            write.event_id,
+            Some(write.session_id),
+            None,
+            write.payload_json,
+            &roots,
+        )?;
+    }
     super::app_event_maintenance::record_queue_removals_in(
         transaction,
         write.owner_id,
@@ -675,6 +687,27 @@ pub fn write_workflow_runtime_transition(
                 prompt_state_json,
             ],
         )?;
+        last_sequence = transaction.last_insert_rowid().max(0) as u64;
+        if crate::prompt_attachment_storage::json_may_reference_managed_attachment(
+            prompt_state_json,
+        ) {
+            let roots = crate::prompt_attachment_storage::ref_index::active_attachment_roots();
+            let (session_id, agent_id) =
+                crate::prompt_attachment_storage::ref_index::extract_scope_from_durable_json(
+                    crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND,
+                    Some(write.session_id),
+                    prompt_state_json,
+                );
+            crate::prompt_attachment_storage::ref_index::index_refs_from_json(
+                transaction,
+                crate::prompt_attachment_storage::ref_index::OWNER_DURABLE_EVENT,
+                &prompt_event_id,
+                session_id.as_deref(),
+                agent_id.as_deref(),
+                prompt_state_json,
+                &roots,
+            )?;
+        }
         let prompt_state =
             crate::durable_prompt_state::DurablePromptStateEventPayload::decode(prompt_state_json)
                 .map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -688,7 +721,6 @@ pub fn write_workflow_runtime_transition(
             &prompt_state,
         )?;
         super::app_event_maintenance::agent::record_prompt_state_in(transaction, &prompt_state)?;
-        last_sequence = transaction.last_insert_rowid().max(0) as u64;
     }
     Ok(last_sequence)
 }
@@ -1934,5 +1966,144 @@ mod tests {
         );
 
         drop(store);
+    }
+
+    #[test]
+    fn workflow_transition_with_attachment_after_plain_events_preserves_sequence_and_wakes_waiter()
+    {
+        use crate::prompt_attachment_storage::{
+            ManagedAttachmentRoots, INLINE_PROMPT_ATTACHMENT_DIR,
+        };
+        use crate::session::{PromptQueueItem, PromptStatus};
+
+        let (temp, store, _) = temp_store("workflow-runtime-attachment-sequence");
+        let state_inline_root = temp.path().join("state").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let legacy_inline_root = temp
+            .path()
+            .join("legacy")
+            .join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let roots =
+            ManagedAttachmentRoots::new(state_inline_root.clone(), legacy_inline_root, None);
+        let agent_dir = state_inline_root.join("session-1").join("agent-alpha");
+        std::fs::create_dir_all(&agent_dir).expect("attachment dir should create");
+        let attachment_file = agent_dir.join("1-0-wf.txt");
+        std::fs::write(&attachment_file, "wf").expect("attachment file should write");
+        let attachment_path = attachment_file.to_string_lossy().into_owned();
+        store.set_attachment_roots_for_tests(roots);
+
+        for index in 0..100 {
+            let plain = store
+                .append_event(
+                    "test.plain",
+                    Some("session-1".to_string()),
+                    serde_json::json!({ "index": index }),
+                )
+                .expect("plain event should append");
+            assert_eq!(plain.sequence, index + 1);
+        }
+        assert_eq!(store.committed_event_sequence(), 100);
+
+        let session = session_with_runs();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio runtime builds");
+        let store_for_waiter = store.clone();
+        let waiter = std::thread::spawn(move || {
+            runtime.block_on(async move {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    store_for_waiter.wait_for_event_written_after(100),
+                )
+                .await
+                .is_ok()
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // 1) Workflow transition whose primary event payload references a managed attachment.
+        let seq1 = store
+            .persist_workflow_runtime_event(
+                &session,
+                "workflow.runtime.updated",
+                serde_json::json!({
+                    "owner_id": session.host_daemon_id(),
+                    "session_id": session.id(),
+                    "reason": "with_attachment",
+                    "path": attachment_path,
+                }),
+                Vec::new(),
+                None,
+                None,
+            )
+            .expect("workflow transition with attachment should persist");
+        assert_eq!(
+            seq1, 101,
+            "workflow transition must return its durable_state_events sequence, not managed_attachment_refs rowid"
+        );
+        assert_eq!(store.committed_event_sequence(), 101);
+        assert!(
+            waiter.join().expect("waiter thread should finish"),
+            "wait_for_event_written_after(100) must wake after workflow transition 101"
+        );
+
+        // 2) Workflow transition with an accompanying prompt_state event referencing a managed attachment.
+        let prompt_item = PromptQueueItem::new(
+            "prompt-1",
+            "att-1",
+            "agent-alpha",
+            "read attached file",
+            PromptStatus::Queued,
+        )
+        .with_attachments(vec![crate::session::PromptAttachment::new(
+            attachment_path.clone(),
+            "text/plain",
+            Some("1-0-wf.txt".to_string()),
+        )]);
+        let prompt_state = crate::durable_prompt_state::DurablePromptStateEventPayload {
+            session_id: session.id().to_string(),
+            agent_id: "agent-alpha".to_string(),
+            active_prompt: Some(prompt_item),
+            queued_prompts: std::collections::VecDeque::new(),
+            private_states: Vec::new(),
+            last_prompt_sent_at_ms: Some(1_700_000_000_000),
+            last_activity_at_ms: 1_700_000_000_000,
+            ended_turn: None,
+            remote_settlement: None,
+            agent_state: None,
+            worker_run: None,
+        };
+        let prompt_state_json =
+            serde_json::to_string(&prompt_state).expect("prompt state should encode");
+        let seq2 = store
+            .persist_workflow_runtime_event(
+                &session,
+                "workflow.runtime.updated",
+                serde_json::json!({
+                    "owner_id": session.host_daemon_id(),
+                    "session_id": session.id(),
+                    "reason": "with_prompt_state",
+                }),
+                vec![prompt_state_json],
+                None,
+                None,
+            )
+            .expect("workflow prompt transition should persist");
+        let connection = store
+            .lock_connection("verify workflow sequence")
+            .expect("connection locks");
+        let max_seq: i64 = connection
+            .query_row(
+                "SELECT MAX(sequence) FROM durable_state_events",
+                [],
+                |row| row.get(0),
+            )
+            .expect("max sequence reads");
+        assert_eq!(
+            seq2, max_seq as u64,
+            "workflow prompt_state transition must return the prompt event's real sequence (103), not a side-table rowid"
+        );
+        assert_eq!(store.committed_event_sequence(), max_seq as u64);
+        assert_eq!(max_seq, 103);
     }
 }

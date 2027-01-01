@@ -796,6 +796,8 @@ pub struct OperationalHistoryStore {
     flushed_model_usage_alerts: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
     #[cfg(any(test, feature = "test-support"))]
     fail_next_model_usage_writes: Arc<AtomicU64>,
+    attachment_roots_override:
+        Arc<Mutex<Option<crate::prompt_attachment_storage::ManagedAttachmentRoots>>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -852,6 +854,11 @@ impl OperationalHistoryStore {
         connection
             .execute_batch(OPERATIONAL_HISTORY_SCHEMA)
             .map_err(|error| operational_history_error("migrate schema", error))?;
+        connection
+            .execute_batch(
+                crate::prompt_attachment_storage::ref_index::OPERATIONAL_ATTACHMENT_REF_SCHEMA,
+            )
+            .map_err(|error| operational_history_error("migrate attachment ref schema", error))?;
         ensure_operational_history_merge_key_index(&mut connection)?;
         public_history::initialize_public_history(&connection)?;
         ensure_operational_history_answered_sessions(&connection)?;
@@ -866,6 +873,24 @@ impl OperationalHistoryStore {
             )
             .map(|value| value.max(0) as u64)
             .map_err(|error| operational_history_error("load max sequence", error))?;
+        let has_existing_attachment_sources: bool = max_sequence > 0
+            || connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM history_events LIMIT 1)
+                         OR EXISTS(SELECT 1 FROM history_archive_outbox LIMIT 1)
+                         OR EXISTS(SELECT 1 FROM history_agent_handoff_briefs LIMIT 1)",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|error| {
+                    operational_history_error("inspect existing history rows", error)
+                })?
+                != 0;
+        crate::prompt_attachment_storage::ref_index::init_backfill_meta_if_absent(
+            &connection,
+            has_existing_attachment_sources,
+        )
+        .map_err(|error| operational_history_error("initialize attachment ref metadata", error))?;
         let read_connections = (0..OPERATIONAL_HISTORY_READ_CONNECTIONS)
             .map(|_| {
                 let read_connection =
@@ -902,6 +927,8 @@ impl OperationalHistoryStore {
         let committed_revision = Arc::<AtomicU64>::default();
         let worker_revision = Arc::clone(&committed_revision);
         let next_sequence = Arc::new(AtomicU64::new(max_sequence + 1));
+        let attachment_roots_override = Arc::new(Mutex::new(None));
+        let worker_attachment_roots = Arc::clone(&attachment_roots_override);
         let writer_worker = thread::Builder::new()
             .name("chariox-history-writer".to_string())
             // MP-08 / MP-10 / MP-11: joined messages are re-projected here.
@@ -913,6 +940,7 @@ impl OperationalHistoryStore {
                     worker_health,
                     worker_projector,
                     worker_revision,
+                    worker_attachment_roots,
                 )
             })
             .map_err(|error| DaemonError::SessionHistoryFailed {
@@ -946,6 +974,7 @@ impl OperationalHistoryStore {
             flushed_model_usage_alerts: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             fail_next_model_usage_writes: Arc::default(),
+            attachment_roots_override,
             writer: Arc::new(OperationalHistoryWriter {
                 sender: Mutex::new(Some(writer_sender)),
                 worker: Mutex::new(Some(writer_worker)),
@@ -1243,6 +1272,21 @@ impl OperationalHistoryStore {
             &self.public_history_projector,
         )
         .map_err(|error| operational_history_error("replace public history", error))?;
+        let roots = self.attachment_roots();
+        crate::prompt_attachment_storage::ref_index::replace_refs_from_json(
+            &transaction,
+            crate::prompt_attachment_storage::ref_index::OWNER_HISTORY_EVENT,
+            replacement.event_id.as_str(),
+            replacement.session_id.as_deref(),
+            replacement.agent_id.as_deref(),
+            &event_json,
+            &roots,
+        )
+        .map_err(|error| DaemonError::SessionHistoryFailed {
+            session_id: replacement.session_id.clone(),
+            operation: "index operational history replacement attachment refs",
+            message: error.to_string(),
+        })?;
         transaction
             .commit()
             .map_err(|error| operational_history_error("replace public history", error))?;
@@ -1496,6 +1540,27 @@ impl OperationalHistoryStore {
     pub fn flush_public_history_appends_locked(&self) -> Result<(), DaemonError> {
         self.await_history_write(self.enqueue_history_records(Vec::new())?)
     }
+
+    pub(crate) fn attachment_roots(
+        &self,
+    ) -> crate::prompt_attachment_storage::ManagedAttachmentRoots {
+        self.attachment_roots_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(crate::prompt_attachment_storage::ManagedAttachmentRoots::current)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_attachment_roots_for_tests(
+        &self,
+        roots: crate::prompt_attachment_storage::ManagedAttachmentRoots,
+    ) {
+        *self
+            .attachment_roots_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(roots);
+    }
 }
 
 fn history_writer_error(message: String) -> DaemonError {
@@ -1512,6 +1577,9 @@ fn run_operational_history_writer(
     health: Arc<OperationalHistoryWriterHealth>,
     projector: Arc<public_history::ProjectorSlot>,
     committed_revision: Arc<AtomicU64>,
+    attachment_roots_override: Arc<
+        Mutex<Option<crate::prompt_attachment_storage::ManagedAttachmentRoots>>,
+    >,
 ) {
     while let Ok(first) = receiver.recv() {
         let batch = collect_ready_history_batch(first, || receiver.try_recv().ok());
@@ -1521,6 +1589,7 @@ fn run_operational_history_writer(
             &health,
             &projector,
             &committed_revision,
+            &attachment_roots_override,
         );
     }
 }
@@ -1545,6 +1614,9 @@ fn commit_operational_history_batch(
     health: &OperationalHistoryWriterHealth,
     projector: &public_history::ProjectorSlot,
     committed_revision: &AtomicU64,
+    attachment_roots_override: &Mutex<
+        Option<crate::prompt_attachment_storage::ManagedAttachmentRoots>,
+    >,
 ) {
     let result = retry_while_busy(OPERATIONAL_HISTORY_BUSY_RETRY, &health.closing, || {
         // A flush only waits for the writes before it; it needs no lock of its own.
@@ -1559,6 +1631,8 @@ fn commit_operational_history_batch(
         let mut statement = transaction.prepare(OPERATIONAL_HISTORY_INSERT_SQL)?;
         let mut public_events = Vec::new();
         let mut answered = transaction.prepare(OPERATIONAL_HISTORY_ANSWERED_SESSION_SQL)?;
+        let mut cached_roots: Option<crate::prompt_attachment_storage::ManagedAttachmentRoots> =
+            None;
         for record in batch.iter().flat_map(|request| request.records.iter()) {
             let event = &record.event;
             if let (
@@ -1599,6 +1673,28 @@ fn commit_operational_history_batch(
                 record.event_json.as_str(),
             ])?;
             if inserted > 0 {
+                if crate::prompt_attachment_storage::json_may_reference_managed_attachment(
+                    record.event_json.as_str(),
+                ) {
+                    let roots = cached_roots.get_or_insert_with(|| {
+                        attachment_roots_override
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone()
+                            .unwrap_or_else(
+                                crate::prompt_attachment_storage::ManagedAttachmentRoots::current,
+                            )
+                    });
+                    crate::prompt_attachment_storage::ref_index::index_refs_from_json(
+                        &transaction,
+                        crate::prompt_attachment_storage::ref_index::OWNER_HISTORY_EVENT,
+                        event.event_id.as_str(),
+                        event.session_id.as_deref(),
+                        event.agent_id.as_deref(),
+                        record.event_json.as_str(),
+                        roots,
+                    )?;
+                }
                 public_events.push(event);
             }
         }

@@ -1520,6 +1520,18 @@ impl KernelRuntimeState {
         Ok(tombstone)
     }
 
+    /// Enqueues consumed upload-cache staging files (`~/.cache/chariox-prompt-attachments/...`)
+    /// for asynchronous background cleanup without blocking the sender.
+    pub async fn cleanup_staged_upload_cache_sources(&self, sources: Vec<std::path::PathBuf>) {
+        if sources.is_empty() {
+            return;
+        }
+        self.owned
+            .attachment_cleanup
+            .push_upload_cache_sources(sources);
+        self.start_attachment_cleanup_worker();
+    }
+
     async fn purge_deleted_session_storage(
         &self,
         session_id: &str,
@@ -1538,9 +1550,36 @@ impl KernelRuntimeState {
             .filter(|agent| agent.session_id() != session_id)
             .map(|agent| agent.id().to_owned())
             .collect();
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let mut remaining = Vec::new();
             let mut total_removed = 0usize;
+            let legacy_root = config.session_history_root();
+            if legacy_root.exists() {
+                let attachment_roots = durable.attachment_roots();
+                match crate::history::SessionHistoryStore::new(legacy_root.clone()).and_then(
+                    |store| {
+                        store.collect_session_managed_attachment_paths(
+                            &session_id_owned,
+                            &attachment_roots,
+                        )
+                    },
+                ) {
+                    Ok(paths) if !paths.is_empty() => {
+                        if let Err(error) = durable.enqueue_pending_managed_attachment_deletes(&paths)
+                        {
+                            remaining.push(format!(
+                                "enqueue legacy session attachment cleanup ({}): {error}",
+                                legacy_root.display()
+                            ));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => remaining.push(format!(
+                        "legacy session transcript attachment lookup ({}): {error}",
+                        legacy_root.display()
+                    )),
+                }
+            }
             // Decide the owned agent list ONCE across both live agent_store and durable state
             // before either store deletes anything, and pass the exact same list to both stores.
             let owned_agents = match durable.resolve_owned_session_agents(
@@ -1590,7 +1629,6 @@ impl KernelRuntimeState {
                     )),
                 }
             }
-            let legacy_root = config.session_history_root();
             if legacy_root.exists() {
                 match crate::history::SessionHistoryStore::new(legacy_root.clone())
                     .and_then(|store| store.delete_session_files(&session_id_owned))
@@ -1622,7 +1660,12 @@ impl KernelRuntimeState {
             message: format!(
                 "conversation purge task failed; stored history may remain, delete it again: {error}"
             ),
-        })?
+        })?;
+        // Wake the background attachment reaper (even on partial failure it checks remaining
+        // indexed references and only removes files with zero remaining references).
+        self.start_attachment_cleanup_worker();
+        self.owned.attachment_cleanup.notify();
+        result
     }
 
     pub async fn stop_managed_environment_for_session_lifecycle(&self, session_id: &str) {

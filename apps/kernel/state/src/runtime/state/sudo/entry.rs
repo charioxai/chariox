@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::external::remote_requester_projection;
 use super::*;
 use crate::runtime::kernel_access::SudoRequestFailure;
@@ -402,7 +404,10 @@ impl KernelRuntimeState {
                 .is_some_and(|run| {
                     crate::provider::provider_runtime_catalog_requires_reload(run.provider())
                 });
-        let attachments = crate::runtime::agent_actor::prompt_attachment_materialization::materialize_inline_prompt_attachments(&entry.session_id, &entry.agent_id, request.attachments.clone())?;
+        let materialized = crate::runtime::agent_actor::prompt_attachment_materialization::materialize_inline_prompt_attachments_tracked(&entry.session_id, &entry.agent_id, request.attachments.clone())?;
+        let attachments = materialized.attachments;
+        let mut attachment_guard = crate::runtime::agent_actor::prompt_attachment_materialization::StagedPromptAttachmentGuard::new(materialized.created_files);
+        let staged_upload_cache_sources = materialized.staged_upload_cache_sources;
         // A cold launch uses the normal provider path. No elevated authority is
         // usable until admission installs the exact prompt and run identity.
         // A leased agent launches on its worker through the leased dispatch.
@@ -512,6 +517,9 @@ impl KernelRuntimeState {
             }
             let submission = self.try_start_sudo(entry, request, prompt, &attachments, !reload)?;
             if let Some(mut submission) = submission {
+                attachment_guard.commit();
+                self.cleanup_staged_upload_cache_sources(staged_upload_cache_sources)
+                    .await;
                 if let Some(dispatch) = submission.remote_dispatch.take() {
                     self.spawn_remote_prompt_dispatch(dispatch);
                 }

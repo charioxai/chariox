@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! File transfers between machines as kernel-owned jobs. The kernel that is to hold the copy runs
 //! the job: it reads the source slice by slice (from this machine or over the relay), stages the
 //! copy beside its destination and publishes it only when it is whole and its digest matches.
@@ -460,7 +462,7 @@ impl Run {
             return Err(format!("`{name}` is not a name a file can have here"));
         }
         let folder = Machine::absolute(&request.destination_folder)?;
-        self.machine.guard().check(&folder.join(&name))?;
+        self.machine.guard().check_write(&folder.join(&name))?;
         // A job continued after a restart lands where it had settled to land.
         let kept = self.job.lock().expect("job state").destination.clone();
         let settled = if kept.is_empty() {

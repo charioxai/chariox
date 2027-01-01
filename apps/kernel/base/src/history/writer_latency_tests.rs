@@ -90,14 +90,23 @@ fn worker_progress_while_commit_is_held(force_blocked_worker: bool) -> bool {
         stalled.recv().unwrap();
         let projector = Arc::default();
         let revision = Arc::default();
+        let attachment_roots = Arc::new(Mutex::new(None));
         commit_operational_history_batch(
             &mut connection,
             vec![first],
             &observed,
             &projector,
             &revision,
+            &attachment_roots,
         );
-        run_operational_history_writer(connection, receiver, observed, projector, revision);
+        run_operational_history_writer(
+            connection,
+            receiver,
+            observed,
+            projector,
+            revision,
+            attachment_roots,
+        );
     });
     store.writer = Arc::new(OperationalHistoryWriter {
         sender: Mutex::new(Some(sender)),
