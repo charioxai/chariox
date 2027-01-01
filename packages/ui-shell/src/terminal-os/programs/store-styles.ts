@@ -294,6 +294,15 @@ const STORE_CSS = `
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.store-body > .view-tabs {
+  padding: 0;
+  margin-bottom: calc(var(--density-gap) * 1.5);
+}
+.store-feed-summary {
+  color: var(--muted);
+  min-height: 3lh;
+  overflow-wrap: anywhere;
+}
 .store-card-summary {
   color: var(--muted);
   display: -webkit-box;
