@@ -3940,7 +3940,19 @@ async fn row2628_open_history_during_disk_wait_reads_only_committed_rows() {
     check_refused_turn_settlement(Refusal::Outline).await;
 }
 
+#[tokio::test]
+async fn row2628_restart_full_waits_beyond_window_for_a_saved_answer() {
+    check_refused_turn_settlement(Refusal::RestartFull).await;
+}
+
+#[tokio::test]
+async fn row2628_restart_full_waits_beyond_window_for_an_incomplete_answer() {
+    check_refused_turn_settlement(Refusal::RestartFullIncomplete).await;
+}
+
 enum Refusal {
+    RestartFull,
+    RestartFullIncomplete,
     Outline,
     RestartAfterFailure,
     RestartAfterStop,
@@ -3954,15 +3966,18 @@ enum Refusal {
 
 async fn check_refused_turn_settlement(refusal: Refusal) {
     let history_full = !matches!(refusal, Refusal::Writer);
-    let mid_answer = matches!(refusal, Refusal::MidAnswer);
+    let incomplete = matches!(refusal, Refusal::RestartFullIncomplete);
+    let restart_full = incomplete || matches!(refusal, Refusal::RestartFull);
+    let mid_answer = incomplete || matches!(refusal, Refusal::MidAnswer);
     let failure = matches!(refusal, Refusal::Failed | Refusal::RestartAfterFailure);
-    let restart = matches!(
-        refusal,
-        Refusal::Restart
-            | Refusal::RestartAfterFailure
-            | Refusal::RestartAfterStop
-            | Refusal::RestartAfterCommit
-    );
+    let restart = restart_full
+        || matches!(
+            refusal,
+            Refusal::Restart
+                | Refusal::RestartAfterFailure
+                | Refusal::RestartAfterStop
+                | Refusal::RestartAfterCommit
+        );
     let stopped = matches!(refusal, Refusal::RestartAfterStop);
     use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
     let temp = crate::test_support::TestTempDir::new("refused-settlement");
@@ -4176,30 +4191,75 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
             }
             // Three completed turns left uncleared by a crash. The fourth
             // slot is the real active answer and must survive the same boot.
-            runtime.fill_stale_answer_slots_for_test();
+            if matches!(refusal, Refusal::Restart) {
+                runtime.fill_stale_answer_slots_for_test();
+            }
             drop(runtime);
             drop(app);
             let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
-            let restored = owned_runtime_state(&app).await;
-            restored.assert_stale_answer_slots_reclaimed_for_test();
+            let mut restored = owned_runtime_state(&app).await;
+            if matches!(refusal, Refusal::Restart) {
+                restored.assert_stale_answer_slots_reclaimed_for_test();
+            }
+            use crate::durable_state::storage_full::{tests as full, DurableWriterCondition};
+            if restart_full {
+                let store = &mut restored.owned.durable_state_store;
+                full::limit_writer_pages(store);
+                full::fill(store);
+                full::wait_for(store, DurableWriterCondition::StorageFull);
+            }
             let targets = restored.durable_restart_recovery_targets();
             assert!(
                 targets.contains(&(session.id().into(), agent.id().into(), prompt.id().into())),
                 "{targets:?}"
             );
-            let recovery = restored
-                .drive_durable_restart_recovery(
-                    &targets,
-                    &Default::default(),
-                    std::time::Duration::from_millis(100),
-                    std::time::Duration::from_millis(1),
-                )
-                .await;
+            let queued = Default::default();
+            let window = if restart_full {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(100)
+            };
+            let mut recovering = Box::pin(restored.drive_durable_restart_recovery(
+                &targets,
+                &queued,
+                window,
+                std::time::Duration::from_millis(10),
+            ));
+            if restart_full {
+                // Expiry must neither interrupt the saved answer nor leave a
+                // partly saved turn cancelling while the writer is blocked.
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(500), &mut recovering)
+                        .await
+                        .is_err(),
+                    "storage wait expired with the recovery window"
+                );
+                let snapshot = restored.owned.build_session_snapshot(session.id()).unwrap();
+                assert_ne!(
+                    snapshot
+                        .active_prompt_for_agent(agent.id())
+                        .unwrap()
+                        .status(),
+                    crate::session::PromptStatus::Cancelling
+                );
+                let store = &restored.owned.durable_state_store;
+                full::free(store);
+                full::wait_for(store, DurableWriterCondition::Writable);
+            }
+            let recovery = tokio::time::timeout(std::time::Duration::from_secs(10), recovering)
+                .await
+                .expect("settlement after space returned");
             assert_eq!(
                 recovery.finished_local_prompts_ended,
-                usize::from(!stopped),
+                usize::from(!stopped && !incomplete),
                 "{recovery:?}"
             );
+            if incomplete {
+                assert_eq!(
+                    recovery.unrecoverable_local_prompts_cancelled, 1,
+                    "{recovery:?}"
+                );
+            }
             assert_eq!(
                 recovery.accepted_local_redispatched
                     + recovery.uncertain_original_redispatched
