@@ -3935,7 +3935,13 @@ async fn row2628_restart_after_refused_failure_keeps_the_provider_reason() {
     check_refused_turn_settlement(Refusal::RestartAfterFailure).await;
 }
 
+#[tokio::test]
+async fn row2628_open_history_during_disk_wait_reads_only_committed_rows() {
+    check_refused_turn_settlement(Refusal::Outline).await;
+}
+
 enum Refusal {
+    Outline,
     RestartAfterFailure,
     RestartAfterStop,
     RestartAfterCommit,
@@ -4002,6 +4008,7 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
         Vec::new(),
     )
     .unwrap();
+    let history_store = app.history_store();
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
     drop(guard);
@@ -4128,6 +4135,29 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
                 .and_then(|wait| wait.resource.as_ref()),
             Some(crate::runtime::process_resources::WaitReason::Disk)
         ));
+        if matches!(refusal, Refusal::Outline) {
+            for _ in 0..2 {
+                crate::runtime::history_executor::execute_history_request(
+                    history_store.clone(),
+                    runtime.owned.operational_history_store.clone(),
+                    &runtime,
+                    &runtime.owned.config_projection,
+                    crate::local::LocalDaemonRequest::GetSessionHistoryOutline(
+                        crate::local::GetSessionHistoryOutlineRequest {
+                            session_id: session.id().into(),
+                            agent_ids: Some(vec![agent.id().into()]),
+                            latest_prompt_count: Some(4),
+                            cursor: None,
+                            after_sequence: None,
+                            include_prefetched_content: true,
+                        },
+                    ),
+                )
+                .await
+                .expect("history remains readable while the writer waits");
+                assert_eq!(copies(), 0, "a read must not retry a refused write");
+            }
+        }
         if restart {
             if stopped {
                 let cancelled = runtime
@@ -4144,10 +4174,14 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
                 runtime.flush_provider_history(run.id()).await.unwrap();
                 assert_eq!(copies(), 1);
             }
+            // Three completed turns left uncleared by a crash. The fourth
+            // slot is the real active answer and must survive the same boot.
+            runtime.fill_stale_answer_slots_for_test();
             drop(runtime);
             drop(app);
             let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
             let restored = owned_runtime_state(&app).await;
+            restored.assert_stale_answer_slots_reclaimed_for_test();
             let targets = restored.durable_restart_recovery_targets();
             assert!(
                 targets.contains(&(session.id().into(), agent.id().into(), prompt.id().into())),

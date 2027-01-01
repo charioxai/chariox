@@ -422,6 +422,39 @@ impl Recovery {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl KernelRuntimeState {
+    pub fn fill_stale_answer_slots_for_test(&self) {
+        for i in 1..SLOTS {
+            assert!(self
+                .owned
+                .provider_storage_waits
+                .records
+                .write([i as u8; 32], Some(&Recovery::default())));
+        }
+    }
+
+    pub fn assert_stale_answer_slots_reclaimed_for_test(&self) {
+        for i in 1..SLOTS {
+            assert!(
+                self.owned
+                    .provider_storage_waits
+                    .records
+                    .get(&[i as u8; 32])
+                    .is_none(),
+                "slot from a finished turn still occupied"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+impl RestartRecords {
+    pub(super) fn stall_writes(&self) -> impl Drop + '_ {
+        self.0.lock().unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

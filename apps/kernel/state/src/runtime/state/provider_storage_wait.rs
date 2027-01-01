@@ -184,3 +184,48 @@ impl KernelRuntimeOwnedState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row2628_stop_does_not_block_activity_while_saving_to_disk() {
+        let temp = crate::test_support::TestTempDir::new("disk-full-stop");
+        let storage = ProviderStorageWaits::open(&temp.path().join("state.db"));
+        storage.runs.lock().unwrap().insert(
+            "run".into(),
+            Wait {
+                key: Some([1; 32]),
+                saved: true,
+                prompt_id: Some("prompt".into()),
+                jobs: Vec::new(),
+                since_ms: 1,
+                after: Instant::now(),
+                delay: Duration::from_secs(1),
+                cancelled: false,
+            },
+        );
+        std::thread::scope(|scope| {
+            let stall = storage.records.stall_writes();
+            let stop = scope.spawn(|| storage.cancel("run", "prompt"));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let visible = loop {
+                if storage
+                    .runs
+                    .try_lock()
+                    .is_ok_and(|runs| runs["run"].cancelled)
+                {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            drop(stall);
+            assert!(stop.join().unwrap());
+            assert!(visible, "activity lock held while Stop waits for disk");
+        });
+    }
+}
