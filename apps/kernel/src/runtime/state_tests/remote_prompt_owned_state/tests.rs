@@ -2784,3 +2784,69 @@ async fn projected_remote_completion_waits_for_prompt_state_writes_so_stale_mirr
         stored.active_prompt
     );
 }
+
+#[tokio::test]
+async fn deadline_cleanup_cannot_be_overwritten_by_an_older_prompt_copy() {
+    let (runtime, room, agent, attachment, _) =
+        mp11_fixture(crate::DaemonConfig::for_tests()).await;
+    let owned = &runtime.owned;
+    let session = owned.session_store.get_session(&room).unwrap();
+    let prompts = &owned.prompt_state_owner;
+    let pending = PromptQueueItem::new(
+        "before-limit",
+        attachment,
+        &agent,
+        "waiting",
+        PromptStatus::Queued,
+    );
+    prompts
+        .submit_prepared_prompt(&session, pending, true)
+        .unwrap();
+
+    // Pause a normal writer after reading the queue but before its durable append.
+    let (ready, locked) = std::sync::mpsc::channel();
+    let (finished, cleanup) = std::sync::mpsc::channel();
+    let writer = {
+        let owned = owned.clone();
+        let agent = agent.clone();
+        std::thread::spawn(move || {
+            let writes = owned.prompt_state_owner.lock_prompt_state_writes();
+            let (active, queued) = owned.prompt_state_owner.state_parts(&session, &agent);
+            assert!(active.is_none());
+            assert_eq!(queued.len(), 1);
+            ready.send(()).unwrap();
+            // An unguarded deadline commits the empty queue here. A guarded
+            // deadline must wait for this older copy to be written first.
+            let overtook = cleanup
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .is_ok();
+            owned
+                .commit_prompt_state_copy(&writes, session.id(), &agent, active, queued)
+                .unwrap();
+            overtook
+        })
+    };
+    locked.recv().unwrap();
+    runtime
+        .stop_one_deadline_agent(&room, &agent)
+        .await
+        .unwrap();
+    let _ = finished.send(());
+    let overtook = writer.join().unwrap();
+    let stored = latest_stored_prompt_state(&runtime, &room, &agent).unwrap();
+    assert!(
+        stored.queued_prompts.is_empty(),
+        "the expired prompt came back on disk"
+    );
+    assert!(
+        !overtook,
+        "the deadline passed the writer holding the previous state"
+    );
+    assert_eq!(
+        prompts.queued_prompt_count_for_agent(
+            &owned.session_store.get_session(&room).unwrap(),
+            &agent
+        ),
+        0
+    );
+}
