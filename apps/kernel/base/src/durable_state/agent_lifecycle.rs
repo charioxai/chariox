@@ -595,7 +595,7 @@ impl DurableKernelStateStore {
                 response,
                 gate: None,
             })))?;
-        Ok(PendingLifecycleOutcome(receive, self.writer.health.clone()))
+        Ok(PendingLifecycleOutcome(receive, self.writer.clone()))
     }
     pub fn agent_tasks(
         &self,
@@ -3647,7 +3647,7 @@ pub fn finish_provider_event_submit(
 
 pub struct PendingLifecycleOutcome(
     mpsc::Receiver<Result<Outcome, DaemonError>>,
-    std::sync::Arc<super::DurableWriterHealth>,
+    std::sync::Arc<super::DurableStateWriter>,
 );
 impl PendingLifecycleOutcome {
     pub fn try_result(&self) -> Option<Result<(), DaemonError>> {

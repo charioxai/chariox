@@ -262,7 +262,14 @@ pub struct DurableStateWriter {
 pub struct DurableWriterHealth {
     #[cfg(test)]
     test_reply_limit: std::sync::OnceLock<Duration>,
+    #[cfg(test)]
+    test_recovery_restart: std::sync::OnceLock<writer_fence::RecoveryRestartHook>,
+    #[cfg(test)]
+    test_recovery_retry_delay: std::sync::OnceLock<Duration>,
     reply_timed_out: AtomicBool,
+    closing: AtomicBool,
+    writer_exited: AtomicBool,
+    recovery_restart_requested: AtomicBool,
     progress: AtomicU64,
     interrupt_rewrite_for_waiter: AtomicBool,
     fatal: AtomicBool,
@@ -2054,6 +2061,7 @@ impl DurableStateWriter {
                 // A late commit must finish and close its connection before
                 // another runtime can acquire this database, even after Drop.
                 let _owner = owner;
+                let exit_health = Arc::clone(&worker_health);
                 sync_timing::observe_writer(worker_health.clone());
                 run_durable_writer_with(
                     connection,
@@ -2063,7 +2071,9 @@ impl DurableStateWriter {
                     outside_followed,
                     event_writes,
                     deadline_clock,
-                )
+                );
+                drop(_owner);
+                exit_health.mark_writer_exited();
             })
             .map_err(|error| DaemonError::LocalTransport {
                 operation: "durable_state.spawn_writer",
@@ -2202,6 +2212,7 @@ fn configure_durable_write_sync(connection: &Connection) -> Result<(), DaemonErr
 
 impl Drop for DurableStateWriter {
     fn drop(&mut self) {
+        self.health.closing.store(true, Ordering::Release);
         self.sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2260,6 +2271,9 @@ fn run_durable_writer_with(
     let mut storage = storage_full::StorageProbe::new(&connection);
     let mut pending = None;
     loop {
+        if health.fatal.load(Ordering::Acquire) {
+            break;
+        }
         storage.after_request(&health);
         let Some(first) = pending.take().or_else(|| {
             let request = storage.next_request(&receiver, &mut connection, &health);

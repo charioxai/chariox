@@ -783,6 +783,17 @@ fn row2841_a_fence_or_a_reply_timeout_keeps_ownership_until_a_late_commit() {
         let (ready, entered) = mpsc::channel();
         let (release, held) = mpsc::channel();
         let (reply, result) = mpsc::channel();
+        let restart_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&restart_calls);
+        store
+            .writer
+            .health
+            .test_recovery_restart
+            .set(writer_fence::RecoveryRestartHook(Arc::new(move || {
+                counted.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            })))
+            .unwrap();
         store
             .writer
             .health
@@ -827,6 +838,11 @@ fn row2841_a_fence_or_a_reply_timeout_keeps_ownership_until_a_late_commit() {
             .query_row("SELECT COUNT(*) FROM late_commit", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
+        assert_eq!(
+            restart_calls.load(Ordering::Acquire),
+            0,
+            "an already-dropped store must not trigger an automatic recovery restart"
+        );
         drop(reopened);
     }
 }
@@ -861,4 +877,132 @@ fn row2841_large_rewrite_spreads_one_slow_sync_over_the_copy() {
         .append_event("after-slow-sync", None, serde_json::json!({}))
         .unwrap();
     store.require_writer_healthy().unwrap();
+}
+
+#[test]
+fn row2841_late_writer_exits_after_reply_timeout_and_restarts_to_resume_saving() {
+    use storage_full::DurableWriterCondition;
+
+    #[derive(Debug)]
+    struct HeldCommit {
+        ready: mpsc::Sender<()>,
+        release: Receiver<()>,
+        reply: mpsc::Sender<()>,
+    }
+    impl DurableWriterCustomOp for HeldCommit {
+        fn execute(self: Box<Self>, db: &mut Connection, _: &DurableWriterHealth) -> bool {
+            let tx = db.transaction().unwrap();
+            tx.execute_batch(
+                "CREATE TABLE late_auto_recovery (n INTEGER); INSERT INTO late_auto_recovery VALUES (1);",
+            )
+            .unwrap();
+            self.ready.send(()).unwrap();
+            let _ = self.release.recv_timeout(Duration::from_secs(5));
+            tx.commit().unwrap();
+            let _ = self.reply.send(());
+            false
+        }
+    }
+    let root = scratch("auto-recovery");
+    let path = root.0.join("kernel.db");
+    let store = DurableKernelStateStore::open_owned(path.clone()).unwrap();
+    let (ready, entered) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let (reply, result) = mpsc::channel();
+    let (restart_tx, restart_rx) = mpsc::channel::<()>();
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts_hook = Arc::clone(&attempts);
+    store
+        .writer
+        .health
+        .test_recovery_retry_delay
+        .set(Duration::from_millis(10))
+        .unwrap();
+    store
+        .writer
+        .health
+        .test_recovery_restart
+        .set(writer_fence::RecoveryRestartHook(Arc::new(move || {
+            let n = attempts_hook.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                // First try meets a busy turn; recovery must retry until accepted.
+                return Err(writer_fence::RecoveryRestartRefusal::Retry(
+                    "a turn is still running".into(),
+                ));
+            }
+            let _ = restart_tx.send(());
+            Ok(())
+        })))
+        .unwrap();
+    store
+        .writer
+        .health
+        .test_reply_limit
+        .set(Duration::from_millis(150))
+        .unwrap();
+    store
+        .enqueue_custom_write(Box::new(HeldCommit {
+            ready,
+            release: held,
+            reply,
+        }))
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(store.writer.await_response(result).is_err());
+    assert!(store.writer.health.reply_timed_out.load(Ordering::Acquire));
+    assert_eq!(store.writer_condition(), DurableWriterCondition::Stopped);
+    assert!(store
+        .append_event("while-stopped", None, serde_json::json!({}))
+        .is_err());
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        0,
+        "restart must not be requested while the late write is still running"
+    );
+
+    // Release the late commit while the store is still live (no manual fence/drop).
+    release.send(()).unwrap();
+    restart_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("late writer must exit and request recovery restart once its write finishes");
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        2,
+        "recovery must retry once after a transient refusal and then stop on Ok"
+    );
+
+    // Perform the restart the normal hot-reload path drives: drop the old store
+    // (joining the already-exited writer cleanly) and reopen owned state.
+    drop(store);
+    let reopened = DurableKernelStateStore::open_owned(path.clone()).unwrap();
+    assert_eq!(
+        reopened.writer_condition(),
+        DurableWriterCondition::Writable
+    );
+    reopened.require_writer_healthy().unwrap();
+    let late_count: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM late_auto_recovery", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        late_count, 1,
+        "the late commit must be present after restart"
+    );
+    reopened
+        .append_event("after-auto-recovery", None, serde_json::json!({}))
+        .unwrap();
+    let after_count: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM durable_state_events WHERE kind = 'after-auto-recovery'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        after_count, 1,
+        "the restarted kernel must save again without manual intervention"
+    );
 }
