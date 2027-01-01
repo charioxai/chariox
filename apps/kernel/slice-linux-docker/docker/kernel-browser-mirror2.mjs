@@ -206,7 +206,49 @@ async function pageWheelTargets(world) {
 }
 const MOVED = Symbol('document moved');
 // An idle viewer parks one credit this long: the answer to a quiet page is one heartbeat per wait.
-const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES = 4 * 1024 * 1024, TILE_REFRESH_MS = 1000, INPUT_TILE_SETTLE_MS = 24, POST_SCROLL_SHOT_GRACE_MS = 320;
+const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES = 4 * 1024 * 1024, TILE_REFRESH_MS = 1000, INPUT_TILE_SETTLE_MS = 24, POST_SCROLL_SHOT_GRACE_MS = TILE_REFRESH_MS;
+// Reject a masked video still whose unmasked pixels are just a flat background margin (e.g. a cookie notice covering
+// the video's content and leaving only an empty white top strip): marking such a blank panel as a real still would
+// hold back a clean unmasked capture once the video scrolls clear.
+export function hasVisiblePicturePixels(pixels, width, height) {
+  const total = width * height;
+  if (!total || !pixels || pixels.length < total * 4) return false;
+  const step = Math.max(1, Math.floor(Math.sqrt(total / 2048)));
+  const buckets = new Map();
+  let sampledUnmasked = 0;
+  let sampledTotal = 0;
+  for (let y = 0; y < height; y += step) {
+    const row = y * width;
+    for (let x = 0; x < width; x += step) {
+      sampledTotal++;
+      const off = (row + x) * 4;
+      if (pixels[off + 3] < 128) continue;
+      sampledUnmasked++;
+      const key = ((pixels[off] >> 4) << 8) | ((pixels[off + 1] >> 4) << 4) | (pixels[off + 2] >> 4);
+      buckets.set(key, (buckets.get(key) ?? 0) + 1);
+    }
+  }
+  if (!sampledTotal || sampledUnmasked < sampledTotal * 0.15) return false;
+  let domKey = 0, domCount = 0;
+  for (const [k, c] of buckets) {
+    if (c > domCount) { domCount = c; domKey = k; }
+  }
+  const dr0 = ((domKey >> 8) & 0xf) * 16 + 8;
+  const dg0 = ((domKey >> 4) & 0xf) * 16 + 8;
+  const db0 = (domKey & 0xf) * 16 + 8;
+  let nonBg = 0;
+  for (let y = 0; y < height; y += step) {
+    const row = y * width;
+    for (let x = 0; x < width; x += step) {
+      const off = (row + x) * 4;
+      if (pixels[off + 3] < 128) continue;
+      if (Math.abs(pixels[off] - dr0) > 24 || Math.abs(pixels[off + 1] - dg0) > 24 || Math.abs(pixels[off + 2] - db0) > 24) {
+        nonBg++;
+      }
+    }
+  }
+  return nonBg >= sampledUnmasked * 0.03;
+}
 // Stills (base64 PNG) in one packet; with its resources and body the packet stays under one relay reply (MAX_REPLY_BYTES,
 // 1 MiB): a larger reply is refused on every retry and the viewer stays on its old frame (vimeo, browserfidelity r3).
 const STILL_PACKET_BYTES = 512 * 1024;
@@ -3819,7 +3861,7 @@ export class Mirror2 {
             }
           }
         }
-        if (maskedPx >= sw * sh * 0.95) { stream.tilesPending = true; continue; }
+        if (maskedPx >= sw * sh * 0.85 || !hasVisiblePicturePixels(pixels, sw, sh)) { stream.tilesPending = true; continue; }
         still = { width: sw, height: sh, pixels };
       }
       while ((data = encodePng(still.width, still.height, still.pixels)).length > shotBudget && (still.width > 1 || still.height > 1)) still = halvePixels(still);

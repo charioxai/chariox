@@ -1075,8 +1075,23 @@ test('Mirror2.tiles() falls back to viewport screenshot crop for cross-origin dr
   assert.equal(stream.realStills.has('n2'), false, 'raced scroll must not mark video as having a real still');
 
   // Partial overlay mask erases covered pixels to transparent RGBA(0,0,0,0) while keeping free video pixels,
-  // upgrades to a full clean still once scrolled clear, and never downgrades an already-clean still.
-  let layerReply = { layers: [], exclude: [], mask: [[0, 60, 200, 60]] };
+  // rejects a masked still whose remaining unmasked pixels are a flat empty panel (e.g. blank white margin),
+  // upgrades a real masked still to a full clean still once scrolled clear, and never downgrades an already-clean still.
+  const patternedPngBytes = (w, h) => {
+    const pixels = Buffer.alloc(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const off = (y * w + x) * 4;
+        const isCard = x >= w * 0.25 && x < w * 0.75 && y >= 10 && y < h * 0.45;
+        pixels[off] = isCard ? 36 : 250;
+        pixels[off + 1] = isCard ? 110 : 250;
+        pixels[off + 2] = isCard ? 190 : 250;
+        pixels[off + 3] = 255;
+      }
+    }
+    return encodePng(w, h, pixels);
+  };
+  let layerReply = { layers: [], exclude: [], mask: [[0, 40, 200, 80]] };
   mirror.evaluate = async (_world, expr) => {
     if (expr.includes('.opaqueBoxes(')) return evaluatedBoxes;
     if (expr.includes('.elementPixels(')) return null;
@@ -1085,9 +1100,23 @@ test('Mirror2.tiles() falls back to viewport screenshot crop for cross-origin dr
     if (expr.includes('window.scrollX')) return [0, 1200];
     return null;
   };
+  // Planted flat-white masked video (overlay covers bottom 67%, top 33% is pure white margin): MUST be rejected
+  // so it never paints a blank panel or marks realStills/maskedVideoStills (which would delay unmasked capture on scroll clear).
   host.screenshot = async (_tab, clip) => {
     screenshotCalls += 1;
-    return { data_base64: pngBytes(clip.width, clip.height, 24, 96, 180) };
+    return { data_base64: pngBytes(clip.width, clip.height, 255, 255, 255) };
+  };
+  const outFlatMasked = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outFlatMasked.length, 0, 'flat empty masked video strip must be rejected instead of emitted as a real still');
+  assert.equal(stream.realStills.has('n2'), false, 'rejected flat masked strip must not set realStills');
+  assert.equal(stream.maskedVideoStills.has('n2'), false, 'rejected flat masked strip must not set maskedVideoStills');
+  assert.equal(stream.tilesPending, true, 'rejected flat masked strip stays pending for clean capture once clear');
+
+  // Real picture in unmasked region (top 50% contains distinct card pixels): emitted with covered bottom erased to alpha=0.
+  layerReply = { layers: [], exclude: [], mask: [[0, 60, 200, 60]] };
+  host.screenshot = async (_tab, clip) => {
+    screenshotCalls += 1;
+    return { data_base64: patternedPngBytes(clip.width, clip.height) };
   };
   const outMasked = await mirror.tiles(world, tab, stream, false, true, false, true);
   assert.equal(outMasked.length, 1, 'partial overlay mask emits a still of the free video region');
@@ -1211,15 +1240,15 @@ test('Mirror2.tiles() yields viewport-crop screenshots to queued region operatio
   assert.equal(screenshotCalls, 1, 'must not compete with new live display startup when still is already painted');
   assert.equal(stream.tilesPending, false, 'already-backed video does not schedule extra retry while display starts');
 
-  // 6. Right after scroll settles (160ms < 320ms grace window), an ALREADY-BACKED tile defers its screenshot refresh
-  //    so the viewer's region resolve() arrives first without queuing behind Page.captureScreenshot(), while an
-  //    UNBACKED tile (no still yet) captures immediately so the first picture is never delayed.
+  // 6. Right after scroll settles (< 1000ms grace window), an ALREADY-BACKED tile defers its screenshot refresh
+  //    so smooth-scroll deceleration + region resolve() arrives first without queuing behind Page.captureScreenshot(),
+  //    while an UNBACKED tile (no still yet) captures immediately so the first picture is never delayed.
   active.clear();
   presented.clear();
   stream.realStills.add('n2');
   stream.tileHashes.clear();
   stream.deferredVideoShots.clear();
-  stream.movedAt = Date.now() - 160;
+  stream.movedAt = Date.now() - 600;
   stream.tilesAt = 0;
   const outGrace = await mirror.tiles(world, tab, stream, false, true, false, true);
   assert.equal(outGrace.length, 0, 'post-scroll grace window must defer screenshot refresh for already-backed tile');
@@ -1227,11 +1256,11 @@ test('Mirror2.tiles() yields viewport-crop screenshots to queued region operatio
   assert.equal(stream.tilesPending, true, 'grace-deferred screenshot stays pending');
   assert.equal(mirror.tilesDue(stream), false, 'tilesDue must stay false until grace window expires (no spin)');
 
-  // A tile already backed by a masked still (maskedVideoStills) ALSO defers its clean-still upgrade during
-  // the 320ms post-scroll grace window so live video resolve() is not delayed after overlay dismissal.
+  // A tile already backed by a real masked still (maskedVideoStills) ALSO defers its clean-still upgrade during
+  // the 1000ms post-scroll grace window so live video resolve() is not delayed after scroll.
   stream.realStills.delete('n2');
   stream.maskedVideoStills.add('n2');
-  stream.movedAt = Date.now() - 160;
+  stream.movedAt = Date.now() - 600;
   stream.tilesAt = 0;
   const outMaskedGrace = await mirror.tiles(world, tab, stream, false, true, false, true);
   assert.equal(outMaskedGrace.length, 0, 'post-scroll grace window must also defer screenshot upgrade for masked-still-backed tile');
@@ -1239,11 +1268,11 @@ test('Mirror2.tiles() yields viewport-crop screenshots to queued region operatio
   assert.equal(stream.tilesPending, true, 'masked-still upgrade stays pending until grace expires');
   assert.equal(mirror.tilesDue(stream), false, 'tilesDue must stay false until grace window expires for masked still');
 
-  // An unbacked tile (!realStills.has && !maskedVideoStills.has) MUST NOT wait for the 320ms grace window so first picture is never delayed.
+  // An unbacked tile (!realStills.has && !maskedVideoStills.has) MUST NOT wait for the grace window so first picture is never delayed.
   stream.maskedVideoStills.delete('n2');
   stream.movedAt = Date.now() - 160;
   stream.tilesAt = 0;
   const outUnbacked = await mirror.tiles(world, tab, stream, false, true, false, true);
-  assert.equal(outUnbacked.length, 1, 'unbacked tile must capture first still immediately without 320ms grace delay');
+  assert.equal(outUnbacked.length, 1, 'unbacked tile must capture first still immediately without grace delay');
   assert.equal(screenshotCalls, 2);
 });
