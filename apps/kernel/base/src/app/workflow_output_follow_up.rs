@@ -1,5 +1,6 @@
 //! MP-08 / MP-09 / MP-10 / MP-11: one output reminder per workflow node attempt.
 
+use crate::agent::AgentServiceStore;
 use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
 use crate::runtime::prompt_state::PromptStateOwner;
@@ -19,11 +20,34 @@ pub enum ProofCheckFollowUpOutcome {
     /// No proof checks configured or all checks passed; step may complete normally.
     Passed,
     /// Proof failed and the step stays open with a reminder prompt dispatched to the same agent.
-    HoldAndRemind { prompt: PromptQueueItem },
+    HoldAndRemind {
+        prompt: PromptQueueItem,
+        summary: String,
+    },
     /// Proof failed after reaching the maximum non-improving rounds; step must fail with `reason`.
     Exhausted { reason: String },
     /// Run/node was already paused, stopped, or supervised by an active wait; do not remind or fail.
     Skip,
+}
+
+fn remote_proof_unsupported_state(
+    reason: String,
+    prompt_id: &str,
+) -> crate::session::WorkflowNodeProofCheckState {
+    crate::session::WorkflowNodeProofCheckState {
+        passed: false,
+        outcomes: vec![crate::session::WorkflowProofCheckOutcome {
+            label: "Proof checks".to_string(),
+            passed: false,
+            path: None,
+            reason: Some(reason),
+        }],
+        best_failed_count: 1,
+        stalled_rounds: crate::session::MAX_WORKFLOW_PROOF_STALLED_ROUNDS,
+        reminder_count: 0,
+        last_counted_prompt_id: Some(prompt_id.to_string()),
+        evaluated_at_ms: crate::session::unix_epoch_ms(),
+    }
 }
 
 fn strip_prior_proof_reminder(hidden_context: &str) -> &str {
@@ -36,6 +60,7 @@ fn strip_prior_proof_reminder(hidden_context: &str) -> &str {
 /// lock, returning `None` if no checks are configured or all pass, or `Some(reason)` if any fail.
 pub fn evaluate_proof_checks_read_only(
     sessions: &SessionStateStore,
+    agents: &AgentServiceStore,
     session_id: &str,
     prompt: &PromptQueueItem,
 ) -> Result<Option<String>, DaemonError> {
@@ -52,13 +77,31 @@ pub fn evaluate_proof_checks_read_only(
         let Some(node_run) = run.node_runs().iter().find(|node| node.id() == node_run_id) else {
             return Ok(None);
         };
-        let checks = session
+        let node = session
             .workflow(run.workflow_id())
-            .and_then(|workflow| workflow.node(node_run.node_id()))
+            .and_then(|workflow| workflow.node(node_run.node_id()));
+        let checks = node
             .map(|node| node.proof_checks().to_vec())
             .unwrap_or_default();
         if checks.is_empty() {
             return Ok(None);
+        }
+        let step_label = node.map(|node| node.public_label().to_string());
+        if agents
+            .get_agent(prompt.target_agent_id())
+            .ok()
+            .is_some_and(|agent| agent.remote_execution().is_some())
+        {
+            let reason =
+                crate::session::remote_proof_checks_unsupported_message(step_label.as_deref());
+            let state = remote_proof_unsupported_state(reason.clone(), prompt.id());
+            let _ = sessions.write().set_workflow_node_run_proof_check_state(
+                session_id,
+                run_id,
+                node_run_id,
+                Some(state),
+            );
+            return Ok(Some(reason));
         }
         let run_context = crate::session::WorkflowProofRunContext {
             run_id: run.id().to_string(),
@@ -83,6 +126,7 @@ pub fn evaluate_proof_checks_read_only(
 /// durable hold/remind or exhaustion decision through the same follow-up prompt path.
 pub fn prepare_proof_follow_up(
     sessions: &SessionStateStore,
+    agents: &AgentServiceStore,
     prompts: &PromptStateOwner,
     durable: &DurableKernelStateStore,
     session_id: &str,
@@ -118,13 +162,31 @@ pub fn prepare_proof_follow_up(
         }) else {
             return Ok(ProofCheckFollowUpOutcome::Skip);
         };
-        let checks = session
+        let node = session
             .workflow(run.workflow_id())
-            .and_then(|workflow| workflow.node(node_run.node_id()))
+            .and_then(|workflow| workflow.node(node_run.node_id()));
+        let checks = node
             .map(|node| node.proof_checks().to_vec())
             .unwrap_or_default();
         if checks.is_empty() {
             return Ok(ProofCheckFollowUpOutcome::Passed);
+        }
+        let step_label = node.map(|node| node.public_label().to_string());
+        if agents
+            .get_agent(previous.target_agent_id())
+            .ok()
+            .is_some_and(|agent| agent.remote_execution().is_some())
+        {
+            let reason =
+                crate::session::remote_proof_checks_unsupported_message(step_label.as_deref());
+            let state = remote_proof_unsupported_state(reason.clone(), previous.id());
+            let _ = sessions.write().set_workflow_node_run_proof_check_state(
+                session_id,
+                run_id,
+                node_run_id,
+                Some(state),
+            );
+            return Ok(ProofCheckFollowUpOutcome::Exhausted { reason });
         }
         let run_context = crate::session::WorkflowProofRunContext {
             run_id: run.id().to_string(),
@@ -306,7 +368,10 @@ pub fn prepare_proof_follow_up(
             )?;
             return Err(error);
         }
-        Ok(ProofCheckFollowUpOutcome::HoldAndRemind { prompt: next })
+        Ok(ProofCheckFollowUpOutcome::HoldAndRemind {
+            prompt: next,
+            summary,
+        })
     })
 }
 
@@ -616,30 +681,58 @@ impl crate::app::DaemonApp {
         provider_run_id: &str,
         previous: &PromptQueueItem,
     ) -> Result<ProofCheckFollowUpOutcome, DaemonError> {
-        if self
-            .provider_run_projection
-            .get(provider_run_id)
-            .is_some_and(|run| {
-                run.state() == crate::provider::ProviderRunState::Ended
-                    || run.terminal_diagnostic().is_some()
-            })
-        {
+        let run_projection = self.provider_run_projection.get(provider_run_id);
+        let has_terminal_diagnostic = run_projection
+            .as_ref()
+            .is_some_and(|run| run.terminal_diagnostic().is_some());
+        if has_terminal_diagnostic {
             return Ok(
-                match evaluate_proof_checks_read_only(&self.sessions, session_id, previous)? {
+                match evaluate_proof_checks_read_only(
+                    &self.sessions,
+                    &self.agents,
+                    session_id,
+                    previous,
+                )? {
                     Some(reason) => ProofCheckFollowUpOutcome::Exhausted { reason },
                     None => ProofCheckFollowUpOutcome::Passed,
                 },
             );
         }
+        let provider_ended_cleanly = run_projection
+            .as_ref()
+            .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended);
         let outcome = prepare_proof_follow_up(
             &self.sessions,
+            &self.agents,
             &self.prompt_state_owner,
             &self.durable_state_store(),
             session_id,
             previous,
         )?;
-        if let ProofCheckFollowUpOutcome::HoldAndRemind { ref prompt } = outcome {
-            self.dispatch_workflow_follow_up_prompt(session_id, provider_run_id, prompt)?;
+        if let ProofCheckFollowUpOutcome::HoldAndRemind {
+            ref prompt,
+            ref summary,
+        } = outcome
+        {
+            let target_run_id = if provider_ended_cleanly {
+                match crate::scheduler::runtime::ensure_workflow_provider_run_for_agent(
+                    self,
+                    session_id,
+                    prompt.target_agent_id(),
+                ) {
+                    Ok(new_run_id) => new_run_id,
+                    Err(error) => {
+                        return Ok(ProofCheckFollowUpOutcome::Exhausted {
+                            reason: format!(
+                                "{summary}\nCould not restart the step agent for a reminder: {error}"
+                            ),
+                        });
+                    }
+                }
+            } else {
+                provider_run_id.to_string()
+            };
+            self.dispatch_workflow_follow_up_prompt(session_id, &target_run_id, prompt)?;
         }
         Ok(outcome)
     }
@@ -1341,6 +1434,7 @@ mod tests {
         // Round 1: report.md missing -> holds on step and returns reminder prompt.
         let outcome1 = prepare_proof_follow_up(
             &app.sessions,
+            &app.agents,
             &app.prompt_state_owner,
             &app.durable_state_store(),
             &session,
@@ -1348,7 +1442,7 @@ mod tests {
         )
         .unwrap();
         let reminder = match outcome1 {
-            ProofCheckFollowUpOutcome::HoldAndRemind { prompt } => prompt,
+            ProofCheckFollowUpOutcome::HoldAndRemind { prompt, .. } => prompt,
             other => panic!("expected HoldAndRemind on missing proof, got {other:?}"),
         };
         assert!(crate::session::is_internal_prompt_echo_id(reminder.id()));
@@ -1362,6 +1456,7 @@ mod tests {
         .unwrap();
         let outcome2 = prepare_proof_follow_up(
             &app.sessions,
+            &app.agents,
             &app.prompt_state_owner,
             &app.durable_state_store(),
             &session,
@@ -1387,6 +1482,7 @@ mod tests {
         for round in 1..=3 {
             match prepare_proof_follow_up(
                 &app.sessions,
+                &app.agents,
                 &app.prompt_state_owner,
                 &app.durable_state_store(),
                 &session,
@@ -1394,7 +1490,7 @@ mod tests {
             )
             .unwrap()
             {
-                ProofCheckFollowUpOutcome::HoldAndRemind { prompt } => {
+                ProofCheckFollowUpOutcome::HoldAndRemind { prompt, .. } => {
                     assert!(prompt.hidden_system_context().contains("missing.log"));
                     current = prompt;
                 }
@@ -1403,6 +1499,7 @@ mod tests {
         }
         match prepare_proof_follow_up(
             &app.sessions,
+            &app.agents,
             &app.prompt_state_owner,
             &app.durable_state_store(),
             &session,
@@ -1431,6 +1528,7 @@ mod tests {
 
         let reminder = match prepare_proof_follow_up(
             &app.sessions,
+            &app.agents,
             &app.prompt_state_owner,
             &app.durable_state_store(),
             &session,
@@ -1438,13 +1536,14 @@ mod tests {
         )
         .unwrap()
         {
-            ProofCheckFollowUpOutcome::HoldAndRemind { prompt } => prompt,
+            ProofCheckFollowUpOutcome::HoldAndRemind { prompt, .. } => prompt,
             other => panic!("expected HoldAndRemind, got {other:?}"),
         };
 
         // Re-evaluating the same prompt (e.g., replay/restart recovery) must not count twice.
         let replay = prepare_proof_follow_up(
             &app.sessions,
+            &app.agents,
             &app.prompt_state_owner,
             &app.durable_state_store(),
             &session,
@@ -1470,6 +1569,7 @@ mod tests {
         // Next turn (reminder) ends with no improvement -> stalled_rounds becomes 1 (not 2).
         let _reminder2 = match prepare_proof_follow_up(
             &app.sessions,
+            &app.agents,
             &app.prompt_state_owner,
             &app.durable_state_store(),
             &session,
@@ -1477,7 +1577,7 @@ mod tests {
         )
         .unwrap()
         {
-            ProofCheckFollowUpOutcome::HoldAndRemind { prompt } => prompt,
+            ProofCheckFollowUpOutcome::HoldAndRemind { prompt, .. } => prompt,
             other => panic!("expected HoldAndRemind on reminder 2, got {other:?}"),
         };
         let state2 = app
@@ -1509,6 +1609,7 @@ mod tests {
         let (app, session, prompt, _worktree) = fixture_with_proof_checks(checks.clone());
         let reminder = match prepare_proof_follow_up(
             &app.sessions,
+            &app.agents,
             &app.prompt_state_owner,
             &app.durable_state_store(),
             &session,
@@ -1516,7 +1617,7 @@ mod tests {
         )
         .unwrap()
         {
-            ProofCheckFollowUpOutcome::HoldAndRemind { prompt } => prompt,
+            ProofCheckFollowUpOutcome::HoldAndRemind { prompt, .. } => prompt,
             other => panic!("expected HoldAndRemind, got {other:?}"),
         };
         app.sessions_mut()
@@ -1524,6 +1625,7 @@ mod tests {
             .unwrap();
         let after_pause = prepare_proof_follow_up(
             &app.sessions,
+            &app.agents,
             &app.prompt_state_owner,
             &app.durable_state_store(),
             &session,
@@ -1536,6 +1638,7 @@ mod tests {
         let (app2, session2, prompt2, _worktree2) = fixture_with_proof_checks(checks);
         let reminder2 = match prepare_proof_follow_up(
             &app2.sessions,
+            &app2.agents,
             &app2.prompt_state_owner,
             &app2.durable_state_store(),
             &session2,
@@ -1543,7 +1646,7 @@ mod tests {
         )
         .unwrap()
         {
-            ProofCheckFollowUpOutcome::HoldAndRemind { prompt } => prompt,
+            ProofCheckFollowUpOutcome::HoldAndRemind { prompt, .. } => prompt,
             other => panic!("expected HoldAndRemind, got {other:?}"),
         };
         app2.sessions_mut()
@@ -1558,6 +1661,7 @@ mod tests {
             .unwrap();
         let after_stop = prepare_proof_follow_up(
             &app2.sessions,
+            &app2.agents,
             &app2.prompt_state_owner,
             &app2.durable_state_store(),
             &session2,
@@ -1572,6 +1676,7 @@ mod tests {
         let (app, session, prompt, _worktree) = fixture();
         let outcome = prepare_proof_follow_up(
             &app.sessions,
+            &app.agents,
             &app.prompt_state_owner,
             &app.durable_state_store(),
             &session,
@@ -1579,5 +1684,64 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, ProofCheckFollowUpOutcome::Passed);
+    }
+
+    #[test]
+    fn workflow_proof_checks_reject_remote_agent_and_never_read_local_files() {
+        let checks = vec![crate::session::WorkflowProofCheck {
+            label: Some("Proof artifact".to_string()),
+            check: crate::session::WorkflowProofCheckKind::FileExists {
+                path: "proof.txt".to_string(),
+                require_fresh: false,
+                referenced_extensions: Vec::new(),
+            },
+        }];
+        let (mut app, session, prompt, worktree) = fixture_with_proof_checks(checks);
+        // Put a matching file on THIS machine: a remote agent check must NOT falsely pass from it.
+        std::fs::write(worktree.path().join("proof.txt"), "stale local file\n").unwrap();
+        bind_leased_agent(&mut app, &prompt);
+
+        let workflow = app
+            .sessions
+            .get_session(&session)
+            .unwrap()
+            .workflows()
+            .first()
+            .cloned()
+            .unwrap();
+        let launch_err =
+            crate::scheduler::runtime::validate_workflow_agents(&app, &session, &workflow)
+                .expect_err("launching a workflow with proof checks on a remote agent must fail");
+        assert!(
+            launch_err.to_string().contains("another machine"),
+            "expected plain remote-machine error, got {launch_err}"
+        );
+
+        match prepare_proof_follow_up(
+            &app.sessions,
+            &app.agents,
+            &app.prompt_state_owner,
+            &app.durable_state_store(),
+            &session,
+            &prompt,
+        )
+        .unwrap()
+        {
+            ProofCheckFollowUpOutcome::Exhausted { reason } => {
+                assert!(
+                    reason.contains("another machine"),
+                    "expected immediate plain remote-machine failure, got {reason}"
+                );
+            }
+            other => panic!(
+                "expected immediate Exhausted (no local file read, no wasted reminders), got {other:?}"
+            ),
+        }
+
+        let ro_reason =
+            evaluate_proof_checks_read_only(&app.sessions, &app.agents, &session, &prompt)
+                .unwrap()
+                .expect("read-only proof check must also refuse local disk for remote agent");
+        assert!(ro_reason.contains("another machine"));
     }
 }

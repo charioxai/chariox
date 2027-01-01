@@ -176,6 +176,15 @@ impl WorkflowProofEvaluation {
     }
 }
 
+pub fn remote_proof_checks_unsupported_message(step_label: Option<&str>) -> String {
+    match step_label.map(str::trim).filter(|label| !label.is_empty()) {
+        Some(label) => format!(
+            "Proof checks for step \"{label}\" inspect files on this machine and cannot run while the step agent runs on another machine. Move the agent to this machine or remove the proof checks."
+        ),
+        None => "Proof checks inspect files on this machine and cannot be set on a step whose agent runs on another machine. Move the agent to this machine or remove the proof checks.".to_string(),
+    }
+}
+
 pub fn validate_workflow_proof_checks(checks: &[WorkflowProofCheck]) -> Result<(), String> {
     if checks.len() > MAX_WORKFLOW_PROOF_CHECKS_PER_NODE {
         return Err(format!(

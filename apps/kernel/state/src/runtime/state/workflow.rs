@@ -730,6 +730,14 @@ impl KernelRuntimeOwnedState {
             let Some(agent) = agents.iter().find(|agent| agent.id() == node.agent_id()) else {
                 continue;
             };
+            if !node.proof_checks().is_empty() && agent.remote_execution().is_some() {
+                return Err(DaemonError::LocalTransport {
+                    operation: "workflow.proof_checks",
+                    message: crate::session::remote_proof_checks_unsupported_message(Some(
+                        node.public_label(),
+                    )),
+                });
+            }
             let capabilities = self
                 .provider_store
                 .get_run_for_agent(session_id, node.agent_id())

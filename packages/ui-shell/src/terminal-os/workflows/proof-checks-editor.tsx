@@ -87,20 +87,34 @@ function updateSelectorValue(
     : { kind: "key", key: value }
 }
 
-function sanitizeChecks(drafts: readonly WorkflowProofCheck[]): {
+type DraftEntry = {
+  readonly check: WorkflowProofCheck
+  readonly extensionsDraft: string
+}
+
+function toDraftEntry(check: WorkflowProofCheck): DraftEntry {
+  return {
+    check,
+    extensionsDraft: check.kind === "file_exists" ? (check.referenced_extensions ?? []).join(", ") : "",
+  }
+}
+
+function sanitizeChecks(drafts: readonly DraftEntry[]): {
   readonly checks: WorkflowProofCheck[]
   readonly error: string | null
 } {
   const checks: WorkflowProofCheck[] = []
   for (let i = 0; i < drafts.length; i += 1) {
-    const item = drafts[i]!
+    const entry = drafts[i]!
+    const item = entry.check
     const label = item.label?.trim() ? item.label.trim() : null
     const path = item.path.trim()
     if (!path) return { checks: [], error: `Check ${i + 1} needs a file path inside the Room folder.` }
     const require_fresh = item.require_fresh !== false
     switch (item.kind) {
       case "file_exists": {
-        const exts = (item.referenced_extensions ?? [])
+        const exts = entry.extensionsDraft
+          .split(",")
           .map(ext => ext.trim())
           .filter(Boolean)
         checks.push({
@@ -245,18 +259,22 @@ export const ProofChecksEditor = memo(function ProofChecksEditor({
   readonly busy: boolean
   readonly onSave: (next: readonly WorkflowProofCheck[]) => void
 }) {
-  const [drafts, setDrafts] = useState<WorkflowProofCheck[]>(() => [...(checks ?? [])])
+  const [drafts, setDrafts] = useState<DraftEntry[]>(() => (checks ?? []).map(toDraftEntry))
   const [validationError, setValidationError] = useState<string | null>(null)
   const serialized = JSON.stringify(checks ?? [])
 
   useEffect(() => {
-    setDrafts([...(checks ?? [])])
+    setDrafts((checks ?? []).map(toDraftEntry))
     setValidationError(null)
   }, [nodeId, serialized])
 
-  const updateAt = (index: number, next: WorkflowProofCheck) => {
+  const updateAt = (index: number, next: WorkflowProofCheck, extensionsDraft?: string) => {
     setValidationError(null)
-    setDrafts(current => current.map((item, i) => (i === index ? next : item)))
+    setDrafts(current => current.map((entry, i) => (
+      i === index
+        ? { check: next, extensionsDraft: extensionsDraft ?? entry.extensionsDraft }
+        : entry
+    )))
   }
 
   const removeAt = (index: number) => {
@@ -266,7 +284,7 @@ export const ProofChecksEditor = memo(function ProofChecksEditor({
 
   const addCheck = () => {
     setValidationError(null)
-    setDrafts(current => [...current, defaultCheck("file_exists")])
+    setDrafts(current => [...current, toDraftEntry(defaultCheck("file_exists"))])
   }
 
   const save = () => {
@@ -293,7 +311,9 @@ export const ProofChecksEditor = memo(function ProofChecksEditor({
       </ActionControl>
     </header>
     {drafts.length === 0 ? <p className="workflow-proof-empty">No proof checks yet. This step finishes as soon as its agent completes.</p> : <div className="workflow-proof-list">
-      {drafts.map((item, index) => <article key={index} className="workflow-proof-card" data-proof-check-index={index}>
+      {drafts.map((entry, index) => {
+        const item = entry.check
+        return <article key={index} className="workflow-proof-card" data-proof-check-index={index}>
         <header className="workflow-proof-card-header">
           <span>Check {index + 1}</span>
           <ActionControl action="workflow.node">
@@ -320,7 +340,7 @@ export const ProofChecksEditor = memo(function ProofChecksEditor({
             onChange={event => {
               const nextKind = event.target.value as ProofCheckKind
               const fresh = defaultCheck(nextKind)
-              updateAt(index, { ...fresh, label: item.label ?? "", path: item.path })
+              updateAt(index, { ...fresh, label: item.label ?? "", path: item.path }, "")
             }}
           >
             {CHECK_KIND_LABELS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -339,12 +359,9 @@ export const ProofChecksEditor = memo(function ProofChecksEditor({
           <span>Also check files named inside (optional extensions, comma-separated)</span>
           <input
             className="ui-input"
-            value={(item.referenced_extensions ?? []).join(", ")}
+            value={entry.extensionsDraft}
             placeholder="e.g. .png, .jpg"
-            onChange={event => updateAt(index, {
-              ...item,
-              referenced_extensions: event.target.value.split(",").map(part => part.trim()).filter(Boolean),
-            })}
+            onChange={event => updateAt(index, item, event.target.value)}
           />
         </label> : null}
         {item.kind === "file_contains" ? <label className="workflow-inspector-text">
@@ -446,7 +463,8 @@ export const ProofChecksEditor = memo(function ProofChecksEditor({
           />
           <span>Must be created or updated during this run</span>
         </label>
-      </article>)}
+      </article>
+      })}
     </div>}
     {validationError ? <p className="workflow-proof-error" role="alert">{validationError}</p> : null}
     <div className="workflow-node-field-actions">

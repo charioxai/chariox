@@ -132,13 +132,27 @@ impl KernelRuntimeOwnedState {
                             .node_runs()
                             .iter()
                             .find(|node| node.id() == context.workflow_node_run_id)?;
-                        let checks = session
+                        let node = session
                             .workflow(run.workflow_id())
-                            .and_then(|workflow| workflow.node(node_run.node_id()))
+                            .and_then(|workflow| workflow.node(node_run.node_id()));
+                        let checks = node
                             .map(|node| node.proof_checks().to_vec())
                             .unwrap_or_default();
                         if checks.is_empty() {
                             return None;
+                        }
+                        let step_label = node.map(|node| node.public_label().to_string());
+                        if self
+                            .agent_store
+                            .get_agent(node_run.agent_id())
+                            .ok()
+                            .is_some_and(|agent| agent.remote_execution().is_some())
+                        {
+                            return Some(Err(
+                                crate::session::remote_proof_checks_unsupported_message(
+                                    step_label.as_deref(),
+                                ),
+                            ));
                         }
                         let run_context = crate::session::WorkflowProofRunContext {
                             run_id: run.id().to_string(),
@@ -149,22 +163,28 @@ impl KernelRuntimeOwnedState {
                                 .publication_invocation()
                                 .map(|inv| inv.input.clone()),
                         };
-                        Some((
+                        Some(Ok((
                             std::path::PathBuf::from(session.worktree_id()),
                             run_context,
                             checks,
-                        ))
+                        )))
                     })
             };
-            if let Some((workspace_root, run_context, checks)) = proof_snapshot {
-                let evaluation = crate::session::evaluate_node_proof_checks(
-                    &workspace_root,
-                    &run_context,
-                    &checks,
-                );
-                if !evaluation.passed {
-                    warning = Some(evaluation.failure_summary());
+            match proof_snapshot {
+                Some(Err(remote_reason)) => {
+                    warning = Some(remote_reason);
                 }
+                Some(Ok((workspace_root, run_context, checks))) => {
+                    let evaluation = crate::session::evaluate_node_proof_checks(
+                        &workspace_root,
+                        &run_context,
+                        &checks,
+                    );
+                    if !evaluation.passed {
+                        warning = Some(evaluation.failure_summary());
+                    }
+                }
+                None => {}
             }
         }
         let workflow_output_json = args.workflow_output_json.clone();

@@ -99,3 +99,56 @@ test("ProofChecksEditor adds, configures, validates, and saves plain-language pr
     host.remove()
   }
 })
+
+test("ProofChecksEditor preserves comma and trailing space while typing extensions character-by-character", async () => {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  const saved: (readonly WorkflowProofCheck[])[] = []
+
+  try {
+    await act(async () => {
+      root.render(
+        <ProofChecksEditor
+          nodeId="node-2"
+          checks={[]}
+          busy={false}
+          onSave={checks => saved.push(checks)}
+        />,
+      )
+    })
+
+    const addButton = Array.from(host.querySelectorAll("button")).find(b => b.textContent?.includes("Add check"))
+    assert.ok(addButton)
+    await act(async () => { addButton.click() })
+
+    const card = host.querySelector('[data-proof-check-index="0"]')
+    assert.ok(card)
+    const inputs = Array.from(card.querySelectorAll("input"))
+    const pathInput = inputs[1]!
+    const extInput = inputs[2]!
+    await act(async () => { setInputValue(pathInput, "qa-runs/report.md") })
+
+    // Type ".png, .jpg" step-by-step and confirm the controlled input never eats the comma or space.
+    for (const partial of [".p", ".pn", ".png", ".png,", ".png, ", ".png, .", ".png, .j", ".png, .jp", ".png, .jpg"]) {
+      await act(async () => { setInputValue(extInput, partial) })
+      assert.equal(extInput.value, partial, `controlled extensions input must preserve "${partial}" while typing`)
+    }
+
+    const saveButton = Array.from(host.querySelectorAll("button")).find(b => b.textContent?.includes("Save proof checks"))
+    assert.ok(saveButton)
+    await act(async () => { saveButton.click() })
+    assert.equal(saved.length, 1)
+    assert.deepEqual(saved[0], [
+      {
+        kind: "file_exists",
+        path: "qa-runs/report.md",
+        require_fresh: true,
+        referenced_extensions: [".png", ".jpg"],
+      },
+    ])
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})

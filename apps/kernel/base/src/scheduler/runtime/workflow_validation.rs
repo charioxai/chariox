@@ -26,6 +26,14 @@ pub fn validate_workflow_agents(
         let Some(agent) = agents.iter().find(|agent| agent.id() == node.agent_id()) else {
             continue;
         };
+        if !node.proof_checks().is_empty() && agent.remote_execution().is_some() {
+            return Err(DaemonError::LocalTransport {
+                operation: "workflow.proof_checks",
+                message: crate::session::remote_proof_checks_unsupported_message(Some(
+                    node.public_label(),
+                )),
+            });
+        }
         let capabilities =
             workflow_node_control_capabilities(app, session_id, node.agent_id(), agent.provider());
         if !capabilities.supports_control_operation(ControlOperation::AckWorkflowTurn) {

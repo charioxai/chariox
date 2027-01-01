@@ -171,8 +171,9 @@ pub use workflow_instances::{
     WorkflowEndpointRuntimeInstance, WorkflowEndpointRuntimeInstanceStatus,
 };
 pub use workflow_proof_checks::{
-    evaluate_node_proof_checks, validate_workflow_proof_checks, WorkflowNodeProofCheckState,
-    WorkflowProofCheck, WorkflowProofCheckKind, WorkflowProofCheckOutcome, WorkflowProofEvaluation,
+    evaluate_node_proof_checks, remote_proof_checks_unsupported_message,
+    validate_workflow_proof_checks, WorkflowNodeProofCheckState, WorkflowProofCheck,
+    WorkflowProofCheckKind, WorkflowProofCheckOutcome, WorkflowProofEvaluation,
     WorkflowProofFieldSelector, WorkflowProofNumberComparison, WorkflowProofRunContext,
     WorkflowProofRunValue, MAX_WORKFLOW_PROOF_CHECKS_PER_NODE, MAX_WORKFLOW_PROOF_FILE_BYTES,
     MAX_WORKFLOW_PROOF_PATH_BYTES, MAX_WORKFLOW_PROOF_REFERENCED_FILES,
