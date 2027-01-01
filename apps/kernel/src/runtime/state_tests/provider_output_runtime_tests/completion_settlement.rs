@@ -3897,11 +3897,19 @@ async fn deleting_a_prompted_sub_agent_still_fails_its_delegated_work() {
 /// the agent busy for good.
 #[tokio::test]
 async fn g18_completed_turn_settles_after_a_refused_durable_write() {
+    check_refused_turn_settlement(false).await;
+}
+
+#[tokio::test]
+async fn row2628_history_full_while_writing_the_answer_keeps_it_exactly_once() {
+    check_refused_turn_settlement(true).await;
+}
+
+async fn check_refused_turn_settlement(history_full: bool) {
     use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
-    let faults =
-        std::env::temp_dir().join(format!("chariox-g18-faults-{:016x}", rand::random::<u64>()));
-    std::fs::create_dir_all(&faults).unwrap();
-    let guard = crate::durable_state::agent_lifecycle::faults::TestFaultDir::set(&faults);
+    let temp = crate::test_support::TestTempDir::new("refused-settlement");
+    let faults = temp.path();
+    let guard = crate::durable_state::agent_lifecycle::faults::TestFaultDir::set(faults);
     let worktree = crate::test_support::TestWorktree::new("g18-refused-settlement");
     let mut config = crate::config::DaemonConfig::for_tests();
     config.room_agent_tools = true;
@@ -3974,29 +3982,64 @@ async fn g18_completed_turn_settles_after_a_refused_durable_write() {
         .push_finished_structured_output_poll_for_test(
             run.id().to_string(),
             Ok(Some(crate::provider::ProviderPromptSignalBatch {
+                chunks: if history_full {
+                    vec![crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                        merge_key: Some("assistant-final".to_string()),
+                        bytes: b"final output".to_vec(),
+                    }]
+                } else {
+                    Vec::new()
+                },
                 prompt_completed: true,
                 ..crate::provider::ProviderPromptSignalBatch::default()
             })),
         );
-    std::fs::write(faults.join("writer-fail"), "").unwrap();
+    let history = &runtime.owned.operational_history_store;
+    let db = rusqlite::Connection::open(history.path()).unwrap();
+    let copies = || {
+        db.query_row(
+            "SELECT COUNT(*) FROM history_events WHERE session_id=?1 AND content='final output'",
+            [session.id()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    if history_full {
+        // Force new pages specifically in the transaction containing the answer.
+        db.execute_batch(
+            "CREATE TABLE answer_padding(payload BLOB);
+             CREATE TRIGGER require_answer_space AFTER INSERT ON history_events
+             WHEN NEW.content='final output'
+             BEGIN INSERT INTO answer_padding VALUES(zeroblob(524288)); END;",
+        )
+        .unwrap();
+        history.limit_next_output_pages_for_test();
+    } else {
+        std::fs::write(faults.join("writer-fail"), "").unwrap();
+    }
     let pumped = runtime
         .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(
-        crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 75,
-    ))
-    .await;
-    // Whether the refusal hits the signal itself or its deferred settlement,
-    // the completed turn must stay pending.
-    let deferred = runtime
-        .settle_owned_provider_prompt(session.id(), run.id(), false, false, false)
+    if history_full {
+        assert!(pumped.is_err(), "the refused answer must be reported");
+        assert_eq!(copies(), 0);
+    } else {
+        tokio::time::sleep(std::time::Duration::from_millis(
+            crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 75,
+        ))
         .await;
-    assert!(
-        pumped.is_err() || deferred.is_err(),
-        "the refused write is reported"
-    );
-    std::fs::remove_file(faults.join("writer-fail")).unwrap();
-
+        // Whether the refusal hits the signal itself or its deferred settlement,
+        // the completed turn must stay pending.
+        let deferred = runtime
+            .settle_owned_provider_prompt(session.id(), run.id(), false, false, false)
+            .await;
+        assert!(
+            pumped.is_err() || deferred.is_err(),
+            "the refused write is reported"
+        );
+        std::fs::remove_file(faults.join("writer-fail")).unwrap();
+    }
     // No new provider signal arrives: only the kernel's own retry can settle
     // it, through the ready-run pump the runtime loop drives.
     let active = |runtime: &KernelRuntimeState| {
@@ -4018,10 +4061,6 @@ async fn g18_completed_turn_settles_after_a_refused_durable_write() {
             runtime.pump_ready_provider_output_run(&ready).await;
         }
     }
-    assert!(
-        !active(&runtime),
-        "the completed turn settles once the writer recovers"
-    );
     let task = runtime
         .owned
         .durable_state_store
@@ -4030,8 +4069,23 @@ async fn g18_completed_turn_settles_after_a_refused_durable_write() {
         .into_iter()
         .find(|t| t.prompt_id == prompt.id())
         .unwrap();
+    if history_full {
+        runtime.flush_provider_history(run.id()).await.unwrap();
+        assert_eq!(
+            (
+                copies(),
+                active(&runtime),
+                task.state == ExecutionState::Working
+            ),
+            (1, false, false),
+            "expected one answer, no active prompt and no Working task after space returns"
+        );
+    }
+    assert!(
+        !active(&runtime),
+        "the completed turn settles once the writer recovers"
+    );
     assert_ne!(task.state, ExecutionState::Working, "{task:?}");
-    let _ = std::fs::remove_dir_all(&faults);
 }
 
 /// Row 1477 Blocker #1 (RC1.1): a mid-turn output batch while an MCP runtime tool call is in

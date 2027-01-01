@@ -712,6 +712,8 @@ struct OperationalHistoryWriter {
 
 #[derive(Debug, Default)]
 struct OperationalHistoryWriterHealth {
+    #[cfg(any(test, feature = "test-support"))]
+    limit_next_output: AtomicBool,
     committed_batches: AtomicU64,
     committed_records: AtomicU64,
     max_batch_records: AtomicU64,
@@ -1422,6 +1424,14 @@ impl OperationalHistoryStore {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn limit_next_output_pages_for_test(&self) {
+        self.writer
+            .health
+            .limit_next_output
+            .store(true, Ordering::Release);
+    }
+
     pub fn append_many(&self, events: &[HistoryEvent]) -> Result<(), DaemonError> {
         if events.is_empty() || !self.capture_enabled() {
             return Ok(());
@@ -1515,6 +1525,16 @@ fn run_operational_history_writer(
 ) {
     while let Ok(first) = receiver.recv() {
         let batch = collect_ready_history_batch(first, || receiver.try_recv().ok());
+        #[cfg(any(test, feature = "test-support"))]
+        let limited = batch
+            .iter()
+            .flat_map(|request| &request.records)
+            .any(|record| record.event.kind == HistoryEventKind::ProviderOutput)
+            && health.limit_next_output.swap(false, Ordering::AcqRel);
+        #[cfg(any(test, feature = "test-support"))]
+        if limited {
+            connection.execute_batch("PRAGMA max_page_count=1").unwrap();
+        }
         commit_operational_history_batch(
             &mut connection,
             batch,
@@ -1522,6 +1542,12 @@ fn run_operational_history_writer(
             &projector,
             &committed_revision,
         );
+        #[cfg(any(test, feature = "test-support"))]
+        if limited {
+            connection
+                .execute_batch("PRAGMA max_page_count=2147483646")
+                .unwrap();
+        }
     }
 }
 
