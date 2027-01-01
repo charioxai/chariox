@@ -405,3 +405,44 @@ fn a_peer_result_sent_by_message_is_not_a_second_wake() {
     let later = record(&f.store, finish("orchard", "send", true));
     assert_eq!(front(&f.store), Some(later));
 }
+
+#[test]
+fn the_person_can_ask_for_one_result_without_following_the_next_prompt() {
+    let f = tests::Fixture::new();
+    let mut selected = end("ash", "pick", json!({"notify":"results"}));
+    selected
+        .payload
+        .as_object_mut()
+        .unwrap()
+        .remove("assigned_by");
+    let result = record(&f.store, selected);
+    assert_eq!(front(&f.store), Some(result.clone()));
+    handled(&f.store, &result);
+    let mut ordinary = end("ash", "rest", json!({}));
+    ordinary
+        .payload
+        .as_object_mut()
+        .unwrap()
+        .remove("assigned_by");
+    let receipt = record(&f.store, ordinary);
+    assert!(receipt.quiet_notice());
+    assert!(front(&f.store).is_none());
+}
+
+#[test]
+fn a_persons_prompt_names_the_leader_notice_only_when_chosen() {
+    let mut request = json!({"session_id":"garden", "attachment_id":"desk",
+        "target_agent_id":"ash", "prompt":"Check the fruit", "attachments":[]});
+    let round_trip = |value: &Value| {
+        let prompt: crate::local::SubmitPromptRequest =
+            serde_json::from_value(value.clone()).unwrap();
+        serde_json::to_value(prompt).unwrap()
+    };
+    assert_eq!(round_trip(&request), request);
+    for mode in ["results", "every_turn"] {
+        request["notify"] = mode.into();
+        assert_eq!(round_trip(&request), request);
+    }
+    request["notify"] = "unknown".into();
+    assert!(serde_json::from_value::<crate::local::SubmitPromptRequest>(request).is_err());
+}
