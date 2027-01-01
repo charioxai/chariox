@@ -121,9 +121,11 @@ impl KernelRuntimeOwnedState {
         // Reconstruct an older-format summary from its protected source, rather
         // than preserving values that its old renderer already changed or lost.
         let stored = stored.filter(|stored| current_brief(&stored.brief));
+        let clear = history.load_agent_clear_boundary(session_id, agent_id)?;
         let after = stored
             .as_ref()
-            .map_or(0, |stored| stored.covered_through_sequence);
+            .map_or(0, |stored| stored.covered_through_sequence)
+            .max(clear.as_ref().map_or(0, |clear| clear.sequence));
         let mut events = match loaded {
             Some(loaded) => loaded
                 .iter()
@@ -139,6 +141,9 @@ impl KernelRuntimeOwnedState {
                 )?,
             ),
         };
+        if let Some(clear_prompt_id) = clear.as_ref().and_then(|clear| clear.prompt_id.as_deref()) {
+            events.retain(|event| event.prompt_id.as_deref() != Some(clear_prompt_id));
+        }
         // The dispatching prompt is the request itself, not history to brief.
         if let Some(end) = events
             .iter()
