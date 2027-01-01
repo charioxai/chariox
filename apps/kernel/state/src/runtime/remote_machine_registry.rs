@@ -100,7 +100,11 @@ pub async fn execute_approve_remote_machine_request(
                 }
             })
         {
-            runtime_state.remember_forgotten_remote_machine(entry);
+            runtime_state.remember_forgotten_remote_machine(entry.clone());
+            let _ = crate::config::DaemonConfig::remember_forgotten_remote_machine(
+                entry,
+                crate::session::unix_epoch_ms(),
+            );
             return Err(error);
         }
         invalidate_provider_catalog_caches(app, provider_catalog_projection).await;

@@ -75,13 +75,17 @@ pub use identity::{
 };
 pub use kernel_access::read_standing_holders;
 pub use kernel_access::{StandingHolder, UserKernelAccessConfig};
+pub use pairings::{
+    prune_forgotten_machines_in, record_forgotten_machine_in, FORGOTTEN_MACHINE_UNDO_WINDOW_MS,
+};
 #[cfg(test)]
 use persisted_daemon::PersistedDaemonConfig;
 pub use persisted_daemon::{load_managed_cloud_relay_profile, persist_managed_cloud_relay_profile};
 #[cfg(test)]
 use persisted_daemon::{upsert_client_pairing, upsert_machine_registration};
 pub use persisted_daemon::{
-    PersistedClientPairing, PersistedCloudRelayProfile, PersistedMachineRegistration,
+    PersistedClientPairing, PersistedCloudRelayProfile, PersistedForgottenMachine,
+    PersistedMachineRegistration,
 };
 pub use private_file::{write_private_file, PrivateFilePublication};
 pub use provider::{UserProviderConfig, WorkspaceLiveSyncConfig, WorkspaceLiveSyncMode};

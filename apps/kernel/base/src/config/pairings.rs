@@ -4,9 +4,71 @@ use super::{
         load_persisted_daemon_config, normalized_terminal_type, update_persisted_daemon_config,
         update_persisted_daemon_config_then, upsert_client_pairing, upsert_machine_registration,
     },
-    validate_non_empty, DaemonConfig, PersistedClientPairing, PersistedMachineRegistration,
+    validate_non_empty, DaemonConfig, PersistedClientPairing, PersistedForgottenMachine,
+    PersistedMachineRegistration,
 };
 use crate::error::DaemonError;
+use crate::session::unix_epoch_ms;
+
+/// Matches Cloud's 24-hour Undo window for owner kernel removal.
+pub const FORGOTTEN_MACHINE_UNDO_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Keeps only forgotten entries still inside the 24-hour Undo window and not already back in `machines`.
+pub fn prune_forgotten_machines_in(
+    forgotten: &mut Vec<PersistedForgottenMachine>,
+    machines: &[PersistedMachineRegistration],
+    now_ms: u64,
+) {
+    forgotten.retain(|item| {
+        now_ms.saturating_sub(item.forgotten_at_ms) <= FORGOTTEN_MACHINE_UNDO_WINDOW_MS
+            && !machines
+                .iter()
+                .any(|live| live.machine_id == item.entry.machine_id)
+    });
+}
+
+/// Records a forgotten machine entry for Undo within the 24-hour window, replacing any older entry
+/// for the same machine and pruning expired entries.
+pub fn record_forgotten_machine_in(
+    forgotten: &mut Vec<PersistedForgottenMachine>,
+    entry: PersistedMachineRegistration,
+    now_ms: u64,
+) {
+    forgotten.retain(|item| {
+        item.entry.machine_id != entry.machine_id
+            && now_ms.saturating_sub(item.forgotten_at_ms) <= FORGOTTEN_MACHINE_UNDO_WINDOW_MS
+    });
+    forgotten.push(PersistedForgottenMachine {
+        entry,
+        forgotten_at_ms: now_ms,
+    });
+}
+
+fn forgotten_machine_key(
+    forgotten: &[PersistedForgottenMachine],
+    machine_ref: &str,
+) -> Result<String, String> {
+    let needle = machine_ref.trim();
+    if forgotten.iter().any(|item| item.entry.machine_id == needle) {
+        return Ok(needle.to_owned());
+    }
+    let named: Vec<&str> = forgotten
+        .iter()
+        .filter(|item| item.entry.display_name.as_deref() == Some(needle))
+        .map(|item| item.entry.machine_id.as_str())
+        .collect();
+    match named.as_slice() {
+        [id] => Ok((*id).to_owned()),
+        [] => Err(format!(
+            "no machine named `{needle}` was forgotten on this kernel"
+        )),
+        ids => Err(format!(
+            "{} forgotten machines are named `{needle}`; name one by its id: {}",
+            ids.len(),
+            ids.join(", ")
+        )),
+    }
+}
 
 impl DaemonConfig {
     pub fn machine_registry_entries() -> Vec<PersistedMachineRegistration> {
@@ -29,6 +91,9 @@ impl DaemonConfig {
             persisted
                 .revoked_worker_machines
                 .retain(|revoked| revoked != &machine_id);
+            persisted
+                .forgotten_machines
+                .retain(|item| item.entry.machine_id != machine_id);
             Ok(saved)
         })
     }
@@ -52,6 +117,9 @@ impl DaemonConfig {
             persisted
                 .revoked_worker_machines
                 .retain(|revoked| revoked != &machine_id);
+            persisted
+                .forgotten_machines
+                .retain(|item| item.entry.machine_id != machine_id);
             Ok(saved)
         })
     }
@@ -140,6 +208,13 @@ impl DaemonConfig {
                     .iter()
                     .position(|entry| entry.machine_id == machine_id)
                     .map(|index| persisted.machines.remove(index));
+                if let Some(entry) = removed.clone() {
+                    record_forgotten_machine_in(
+                        &mut persisted.forgotten_machines,
+                        entry,
+                        unix_epoch_ms(),
+                    );
+                }
                 if !persisted.revoked_worker_machines.contains(&machine_id) {
                     persisted.revoked_worker_machines.push(machine_id);
                 }
@@ -171,10 +246,85 @@ impl DaemonConfig {
                 persisted
                     .revoked_worker_machines
                     .retain(|revoked| revoked != &entry.machine_id);
+                persisted
+                    .forgotten_machines
+                    .retain(|item| item.entry.machine_id != entry.machine_id);
                 Ok(entry)
             },
             |_| on_restored(&restored),
         )
+    }
+
+    /// Persists a forgotten remote machine entry for Undo within the 24-hour window.
+    pub fn remember_forgotten_remote_machine(
+        entry: PersistedMachineRegistration,
+        now_ms: u64,
+    ) -> Result<(), DaemonError> {
+        validate_non_empty("machine_id", &entry.machine_id)?;
+        update_persisted_daemon_config("remember forgotten machine", |persisted| {
+            record_forgotten_machine_in(&mut persisted.forgotten_machines, entry, now_ms);
+            Ok(())
+        })
+    }
+
+    /// Drops a persisted forgotten entry by machine id (for example when taken from memory).
+    pub fn drop_forgotten_remote_machine(machine_id: &str) -> Result<(), DaemonError> {
+        update_persisted_daemon_config("drop forgotten machine", |persisted| {
+            persisted
+                .forgotten_machines
+                .retain(|item| item.entry.machine_id != machine_id);
+            Ok(())
+        })
+    }
+
+    /// Atomically resolves and removes a persisted forgotten remote machine still inside the
+    /// 24-hour Undo window, by machine id or unambiguous display name.
+    pub fn take_forgotten_remote_machine_strict(
+        machine_ref: &str,
+        now_ms: u64,
+    ) -> Result<PersistedMachineRegistration, String> {
+        let mut taken: Result<PersistedMachineRegistration, String> = Err(format!(
+            "no machine named `{}` was forgotten on this kernel",
+            machine_ref.trim()
+        ));
+        update_persisted_daemon_config("take forgotten machine", |persisted| {
+            persisted.forgotten_machines.retain(|item| {
+                now_ms.saturating_sub(item.forgotten_at_ms) <= FORGOTTEN_MACHINE_UNDO_WINDOW_MS
+            });
+            match forgotten_machine_key(&persisted.forgotten_machines, machine_ref) {
+                Ok(key) => {
+                    if let Some(index) = persisted
+                        .forgotten_machines
+                        .iter()
+                        .position(|item| item.entry.machine_id == key)
+                    {
+                        taken = Ok(persisted.forgotten_machines.remove(index).entry);
+                    }
+                }
+                Err(message) => {
+                    taken = Err(message);
+                }
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+        taken
+    }
+
+    /// Lets `update` change the machine registry and persisted forgotten-machine Undo records
+    /// under one config lock, saving only when either changed.
+    pub fn update_machine_presence<T>(
+        update: impl FnOnce(
+            &mut Vec<PersistedMachineRegistration>,
+            &mut Vec<PersistedForgottenMachine>,
+        ) -> T,
+    ) -> Result<T, DaemonError> {
+        update_persisted_daemon_config("persist machine presence", |persisted| {
+            Ok(update(
+                &mut persisted.machines,
+                &mut persisted.forgotten_machines,
+            ))
+        })
     }
 
     /// The owner removed this machine and has not approved it again: its worker leases are revoked.

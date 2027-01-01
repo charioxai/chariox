@@ -398,7 +398,8 @@ impl KernelRuntimeState {
     }
 
     /// Atomically resolves and removes a forgotten remote machine by id or unambiguous display
-    /// name; refuses unknown or ambiguous names without disturbing any entry.
+    /// name (checking in-memory state first, then the 24-hour persisted Undo list on disk);
+    /// refuses unknown or ambiguous names without disturbing any entry.
     pub fn take_forgotten_remote_machine_strict(
         &self,
         machine_ref: &str,
@@ -408,13 +409,28 @@ impl KernelRuntimeState {
             .forgotten_remote_machines
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = forgotten_key(&map, machine_ref)?;
-        map.remove(&key).ok_or_else(|| {
-            format!(
-                "no machine named `{}` was forgotten on this kernel",
-                machine_ref.trim()
-            )
-        })
+        match forgotten_key(&map, machine_ref) {
+            Ok(key) => {
+                let entry = map.remove(&key).ok_or_else(|| {
+                    format!(
+                        "no machine named `{}` was forgotten on this kernel",
+                        machine_ref.trim()
+                    )
+                })?;
+                drop(map);
+                let _ =
+                    crate::config::DaemonConfig::drop_forgotten_remote_machine(&entry.machine_id);
+                Ok(entry)
+            }
+            Err(message) if message.contains("forgotten machines are named") => Err(message),
+            Err(_) => {
+                drop(map);
+                crate::config::DaemonConfig::take_forgotten_remote_machine_strict(
+                    machine_ref,
+                    crate::session::unix_epoch_ms(),
+                )
+            }
+        }
     }
 
     /// The id of the machine `machine_ref` names among those forgotten on this kernel: its id, or

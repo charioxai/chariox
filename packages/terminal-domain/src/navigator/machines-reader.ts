@@ -22,6 +22,8 @@ export interface MachinesReaderDeps {
 export interface MachinesReader {
   /** Reads the list now; a read already on its way is not repeated. */
   read(): void
+  /** Reads the list now; if a read is already in flight, discards its answer and reads again once it settles. */
+  refresh(): Promise<void>
   hear(event: KernelEventRecord): void
   stop(): void
 }
@@ -30,6 +32,7 @@ export interface MachinesReader {
 export function startMachinesReader(deps: MachinesReaderDeps): MachinesReader {
   const send = boundedSend(deps.link, deps.schedule)
   let reading = false
+  let inFlight: Promise<void> | null = null
   let failures = 0
   let cancelRetry: (() => void) | null = null
   /** Counts the changes the kernel announced; a read that began before the latest of them is older than it and is dropped. */
@@ -41,8 +44,9 @@ export function startMachinesReader(deps: MachinesReaderDeps): MachinesReader {
     cancelRetry?.(); cancelRetry = null
     reading = true
     const askedAt = announced
-    send<Record<string, unknown>>(listMachinesRequest()).then(answer => {
+    const current = send<Record<string, unknown>>(listMachinesRequest()).then(answer => {
       reading = false
+      if (inFlight === current) inFlight = null
       if (!deps.live()) return
       if (outdated) { outdated = false; read(); return }
       const machines = readMachines(variantPayload(answer, "RemoteMachinesListed"))
@@ -51,6 +55,7 @@ export function startMachinesReader(deps: MachinesReaderDeps): MachinesReader {
       if (announced === askedAt) deps.apply(machines)
     }).catch((error: unknown) => {
       reading = false
+      if (inFlight === current) inFlight = null
       if (!deps.live()) return
       if (outdated) { outdated = false; read(); return }
       // The link announces the unlock of the device's screen, and the list is read again then.
@@ -59,9 +64,21 @@ export function startMachinesReader(deps: MachinesReaderDeps): MachinesReader {
       const pause = deps.retryDelaysMs[Math.min(failures++, deps.retryDelaysMs.length - 1)] ?? 10_000
       cancelRetry = deps.schedule(() => { cancelRetry = null; read() }, pause)
     })
+    inFlight = current
+  }
+  const refresh = (): Promise<void> => {
+    if (!deps.live() || deps.link.status().state !== "ready") return Promise.resolve()
+    if (reading) {
+      outdated = true
+      const pending = inFlight ?? Promise.resolve()
+      return pending.then(() => inFlight ?? undefined)
+    }
+    read()
+    return inFlight ?? Promise.resolve()
   }
   return {
     read,
+    refresh,
     hear(event) {
       if (event.event === "remote_machines_changed") {
         const machines = readMachines(event)

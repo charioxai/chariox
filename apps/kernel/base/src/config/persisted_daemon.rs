@@ -27,6 +27,10 @@ pub struct PersistedDaemonConfig {
     /// no registry entry, so this is kept apart from `machines`; approving the machine again clears it.
     #[serde(default)]
     pub revoked_worker_machines: Vec<String>,
+    /// Machines forgotten within the 24-hour Undo window, persisted so Undo still restores an
+    /// offline machine after a kernel restart or directory-unlink refresh pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forgotten_machines: Vec<PersistedForgottenMachine>,
     #[serde(default)]
     pub clients: Vec<PersistedClientPairing>,
     #[serde(default)]
@@ -121,6 +125,13 @@ pub struct PersistedMachineRegistration {
     /// Only that directory's reads may forget it. A private pairing has no directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedForgottenMachine {
+    pub entry: PersistedMachineRegistration,
+    #[serde(default)]
+    pub forgotten_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

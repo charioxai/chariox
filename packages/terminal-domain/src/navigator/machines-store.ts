@@ -78,6 +78,8 @@ const EMPTY_PROTOCOLS: ReadonlyMap<KernelId, number | null> = new Map()
 
 export const listMachinesRequest = (): KernelRequest => ({ ListRemoteMachines: null })
 export const forgetMachineRequest = (machineId: string): KernelRequest => ({ ForgetRemoteMachine: { machine_ref: machineId } })
+export const approveMachineRequest = (machineId: string, options?: { readonly forgottenOnly?: boolean }): KernelRequest =>
+  ({ ApproveRemoteMachine: { machine_ref: machineId, ...(options?.forgottenOnly ? { forgotten_only: true } : {}) } })
 
 export interface MachinesPayload {
   readonly machines: readonly { readonly machine_id: string; readonly display_name?: string | null; readonly machine_alias?: string | null; readonly presence: ListedMachinePresence; readonly kernels?: readonly { readonly kernel_id: string; readonly local_protocol?: number | null }[]; readonly directory?: string | null }[]

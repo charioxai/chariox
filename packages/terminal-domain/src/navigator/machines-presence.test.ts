@@ -539,3 +539,187 @@ test("row 1881: ListRemoteMachines refused with device_locked recovers immediate
     assert.equal(permCalls, 1, "non-lock permanent refusal must not retry on unlock")
   } finally { await permNav.close() }
 })
+
+test("row 2325: undoing removal of an offline machine restores it on connected kernels and brings it back into offlineMachines, with or without removal.machineId", async () => {
+  for (const includeMachineId of [true, false]) {
+    const cloud = "https://cloud.test/account/realm"
+    const directory = new FakeDirectory()
+    const offlineEntry = entry("old", { machineId: "m-old", machineName: "old-mac", presence: "offline", lastSeenAt: 7 })
+    directory.entries = [
+      entry("home", { machineId: "m-home", machineName: "studio" }),
+      entry("sib", { machineId: "m-sib", machineName: "sibling" }),
+      offlineEntry,
+    ]
+    const links = new Map([
+      ["home", new FakeLink(kernelId("home"))],
+      ["sib", new FakeLink(kernelId("sib"))],
+      ["old", new FakeLink(kernelId("old"))],
+    ])
+    const remembered = { machine_id: "m-old", display_name: "old-mac", last_seen_ms: 7, directory: cloud }
+    let homeOffline = [remembered]
+    let homeForgotten: typeof remembered | null = null
+    links.get("home")!.machinesAnswer = request => {
+      if ("ListRemoteMachines" in request) return { RemoteMachinesListed: { directory: cloud, machines: [machine("m-sib")], offline_machines: homeOffline } }
+      if ("ForgetRemoteMachine" in request) {
+        const ref = (request.ForgetRemoteMachine as { machine_ref: string }).machine_ref
+        assert.equal(ref, "m-old")
+        homeForgotten = homeOffline.find(item => item.machine_id === ref) ?? null
+        homeOffline = homeOffline.filter(item => item.machine_id !== ref)
+        return { RemoteMachineForgotten: { machine_id: ref, display_name: "old-mac" } }
+      }
+      if ("ApproveRemoteMachine" in request) {
+        const { machine_ref, forgotten_only } = request.ApproveRemoteMachine as { machine_ref: string; forgotten_only?: boolean }
+        assert.equal(forgotten_only, true)
+        if (!homeForgotten || homeForgotten.machine_id !== machine_ref) {
+          return Object.assign(new Error(`no machine named \`${machine_ref}\` was forgotten on this kernel`), { code: "local_transport_error" })
+        }
+        homeOffline = [homeForgotten]
+        homeForgotten = null
+        return { RemoteMachineApproved: { machine: { machine_id: machine_ref, display_name: "old-mac", presence: "reconnecting", trust_status: "approved", pending: false } } }
+      }
+      return {}
+    }
+    // Sibling never knew m-old and refuses forgotten_only restore with the standard not-forgotten transport error.
+    links.get("sib")!.machinesAnswer = request => {
+      if ("ListRemoteMachines" in request) return { RemoteMachinesListed: { directory: cloud, machines: [machine("m-home")], offline_machines: [] } }
+      if ("ApproveRemoteMachine" in request) {
+        const { machine_ref } = request.ApproveRemoteMachine as { machine_ref: string }
+        return Object.assign(new Error(`no machine named \`${machine_ref}\` was forgotten on this kernel`), { code: "local_transport_error" })
+      }
+      return {}
+    }
+    const pending: { targetId: string; kernelName: string; removedAt: string; undoUntil: string; machineId?: string }[] = []
+    const navigator = startNavigator({
+      directory: {
+        list: () => directory.list(),
+        onChanged: listener => directory.onChanged(listener),
+        forget: async id => {
+          const item = directory.entries.find(e => e.kernelId === id)
+          directory.entries = directory.entries.filter(e => e.kernelId !== id)
+          pending.push({
+            targetId: `target-${id}`,
+            kernelName: item?.machineName ?? id,
+            removedAt: "2027-01-01T14:00:00.000Z",
+            undoUntil: "2027-01-02T14:00:00.000Z",
+            ...(includeMachineId ? { machineId: "m-old" } : {}),
+          })
+        },
+        listPendingRemovals: async () => pending.map(item => ({ ...item })),
+        undoRemoval: async removal => {
+          const idx = pending.findIndex(item => item.targetId === removal.targetId)
+          assert.notEqual(idx, -1)
+          pending.splice(idx, 1)
+          directory.entries = [...directory.entries, offlineEntry]
+        },
+      },
+      openKernelLink: id => links.get(id)!,
+    })
+    try {
+      await settle()
+      links.get("home")!.setStatus({ state: "ready", protocol: webMinimumKernelProtocol })
+      links.get("sib")!.setStatus({ state: "ready", protocol: webMinimumKernelProtocol })
+      await settle()
+      assert.deepEqual(offlineMachines(navigator.machines.get(), navigator.kernels.get()).map(m => m.machineId), ["m-old"])
+
+      assert.deepEqual(await navigator.forgetMachine("m-old"), { changed: true })
+      await settle()
+      assert.deepEqual(offlineMachines(navigator.machines.get(), navigator.kernels.get()), [])
+      assert.equal(pending.length, 1)
+
+      await navigator.undoKernelRemoval!(pending[0]!)
+      await settle()
+      assert.deepEqual(
+        links.get("home")!.requests.filter(request => "ApproveRemoteMachine" in request),
+        [{ ApproveRemoteMachine: { machine_ref: "m-old", forgotten_only: true } }],
+        `includeMachineId=${includeMachineId}: connected kernel must receive forgotten_only restore`,
+      )
+      assert.deepEqual(
+        offlineMachines(navigator.machines.get(), navigator.kernels.get()).map(m => m.machineId),
+        ["m-old"],
+        `includeMachineId=${includeMachineId}: Undo must bring the offline machine back into offlineMachines`,
+      )
+
+      // When the restored offline machine later comes back online, it transitions cleanly from Offline to Online.
+      links.get("home")!.emit({
+        event: "remote_machines_changed",
+        directory: cloud,
+        machines: [machine("m-sib"), machine("m-old")],
+        offline_machines: [],
+      } as never)
+      await settle()
+      assert.deepEqual(offlineMachines(navigator.machines.get(), navigator.kernels.get()), [])
+      assert.equal(machinePresence(navigator.machines.get(), "m-old"), "online")
+    } finally { await navigator.close() }
+  }
+})
+
+test("row 2325: undoing removal of an online or reconnecting machine never sends ApproveRemoteMachine", async () => {
+  const cloud = "https://cloud.test/account/realm"
+  const directory = new FakeDirectory()
+  const ghostEntry = entry("ghost", { machineId: "m-ghost", machineName: "ghost-mac", presence: "offline", lastSeenAt: 10 })
+  const liveEntry = entry("live", { machineId: "m-live", machineName: "live-mac", presence: "online", lastSeenAt: 10 })
+  directory.entries = [entry("home", { machineId: "m-home", machineName: "studio" }), ghostEntry, liveEntry]
+  const links = new Map([
+    ["home", new FakeLink(kernelId("home"))],
+    ["ghost", new FakeLink(kernelId("ghost"))],
+    ["live", new FakeLink(kernelId("live"))],
+  ])
+  links.get("home")!.machinesAnswer = () => ({
+    RemoteMachinesListed: {
+      directory: cloud,
+      machines: [machine("m-ghost", "reconnecting"), machine("m-live", "online")],
+      offline_machines: [],
+    },
+  })
+  const pending: { targetId: string; kernelName: string; removedAt: string; undoUntil: string; machineId?: string }[] = []
+  const restoredByTarget = new Map<string, ReturnType<typeof entry>>()
+  const navigator = startNavigator({
+    directory: {
+      list: () => directory.list(),
+      onChanged: listener => directory.onChanged(listener),
+      forget: async id => {
+        const item = directory.entries.find(e => e.kernelId === id)!
+        directory.entries = directory.entries.filter(e => e.kernelId !== id)
+        const targetId = `target-${id}`
+        restoredByTarget.set(targetId, item)
+        pending.push({
+          targetId,
+          kernelName: item.machineName ?? id,
+          removedAt: "2027-01-01T14:00:00.000Z",
+          undoUntil: "2027-01-02T14:00:00.000Z",
+          machineId: item.machineId ?? undefined,
+        })
+      },
+      listPendingRemovals: async () => pending.map(item => ({ ...item })),
+      undoRemoval: async removal => {
+        const idx = pending.findIndex(item => item.targetId === removal.targetId)
+        pending.splice(idx, 1)
+        const item = restoredByTarget.get(removal.targetId)
+        if (item) directory.entries = [...directory.entries, item]
+      },
+    },
+    openKernelLink: id => links.get(id)!,
+  })
+  try {
+    await settle()
+    links.get("home")!.setStatus({ state: "ready", protocol: webMinimumKernelProtocol })
+    links.get("live")!.setStatus({ state: "ready", protocol: webMinimumKernelProtocol })
+    await settle()
+
+    assert.deepEqual(await navigator.forgetKernel(kernelId("ghost")), { changed: true })
+    await settle()
+    await navigator.undoKernelRemoval!(pending[0]!)
+    await settle()
+
+    assert.deepEqual(await navigator.forgetKernel(kernelId("live")), { changed: true })
+    await settle()
+    await navigator.undoKernelRemoval!(pending[0]!)
+    await settle()
+
+    assert.deepEqual(
+      links.get("home")!.requests.filter(request => "ApproveRemoteMachine" in request),
+      [],
+      "online and reconnecting Undo must not send ApproveRemoteMachine",
+    )
+  } finally { await navigator.close() }
+})

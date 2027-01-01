@@ -61,7 +61,7 @@ import { agentStatusOnKernel } from "../agent-status.js"
 import { agentWorkingKey, applyVisibleWorkingAndOffline, shouldReleaseOnAssistantResult, shouldReleaseOnOpenRoomState, shouldReleaseOnRowDelta, shouldReleaseOnSnapshot, type AcceptedWorkingHold } from "./prompt-working-hold.js"
 import { advanceConnectivity, applyDirectory, applyLinkStatus, applyMachineNames, applyMachinePresence, applyObservedMachineName, applyRemoteProtocols, kernelCameBack, kernelConnectivity, kernelPresenceValue, lostRecently, noKernels, rememberedPresence, withRememberedStops, type KernelsState } from "./kernels-store.js"
 import { startMachinesReader, type MachinesReader } from "./machines-reader.js"
-import { applyMachines, carryMachine, expireCarried, forgetMachineRequest, listMachinesRequest, machineKernelProtocols, nextCarriedExpiry, noMachines, offlineMachines, onlineMachineIds, readMachines, withoutMachine, type MachinesPayload, type MachinesState } from "./machines-store.js"
+import { applyMachines, approveMachineRequest, carryMachine, expireCarried, forgetMachineRequest, listMachinesRequest, machineKernelProtocols, nextCarriedExpiry, noMachines, offlineMachines, onlineMachineIds, readMachines, withoutMachine, type MachinesPayload, type MachinesState } from "./machines-store.js"
 import { applySnapshot as applyRooms, forgetKernelRooms, markRoomListFailed, noRooms, pinnedOf, roomsOf, withPinned, type StarTarget, type RoomsState } from "./rooms-store.js"
 import { applyAccounts, forgetKernelAccounts, noAccountIdentities, type AccountIdentities } from "./account-identities.js"
 import type { DataStore } from "../data/store.js"
@@ -1574,8 +1574,41 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
         return pending
       },
       async undoKernelRemoval(removal: PendingKernelRemoval) {
+        const beforeKernelIds = new Set(kernels.get().order)
         await deps.directory.undoRemoval!(removal)
         await Promise.all([syncDirectory(), syncKernelRemovals()])
+        // Row 2325: removing an offline machine also asked connected kernels to forget it, so
+        // Undo restores that forgotten entry on connected kernels while leaving online and
+        // reconnecting Undo untouched.
+        const currentKernels = kernels.get()
+        const restoredMachineIds = new Set<string>()
+        if (typeof removal.machineId === "string" && removal.machineId.trim()) {
+          restoredMachineIds.add(removal.machineId.trim())
+        }
+        for (const id of currentKernels.order) {
+          if (beforeKernelIds.has(id)) continue
+          const machineId = currentKernels.byId[id]?.machineId
+          if (machineId) restoredMachineIds.add(machineId)
+        }
+        if (restoredMachineIds.size === 0) return
+        const currentMachines = machines.get()
+        const online = onlineMachineIds(currentKernels)
+        const offlineToRestore = [...restoredMachineIds].filter(machineId =>
+          !online.has(machineId) && !(currentMachines.phase === "known" && machineId in currentMachines.listed))
+        if (offlineToRestore.length === 0) return
+        const readyConnections = [...connections.entries()].filter(([id, connection]) =>
+          connection.link.status().state === "ready" && !machinesRefused.has(id))
+        if (readyConnections.length === 0) return
+        let restoredOnAny = false
+        for (const machineId of offlineToRestore) {
+          const request = approveMachineRequest(machineId, { forgottenOnly: true })
+          const notForgotten = (message: string, code?: string | null) =>
+            code === "local_transport_error" && message.includes("was forgotten on this kernel")
+          const results = await Promise.allSettled(readyConnections.map(([, { link }]) =>
+            link.send(request, { timeoutMs: answerWaitMs, expectedFailure: notForgotten })))
+          if (results.some(result => result.status === "fulfilled")) restoredOnAny = true
+        }
+        if (restoredOnAny && machinesFrom !== null) await connections.get(machinesFrom)?.machines.refresh()
       },
     } : {}),
     // The kernel usually has the agent idle by the time it has taken a Stop, so the Room list is read at once rather than when the next announcement arrives.

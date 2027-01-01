@@ -617,6 +617,9 @@ impl RemoteRelayInventoryProjectionStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.registry_revision += 1;
+        // Clear stale pre-undo directory reads so the next live pass cannot immediately re-forget
+        // the freshly restored machine before fresh post-undo directory reads arrive.
+        state.machine_directory_reads.clear();
         if state
             .remote_machines
             .iter()
@@ -631,6 +634,7 @@ impl RemoteRelayInventoryProjectionStore {
         state.offline_machines.sort_by_key(|machine| {
             (
                 std::cmp::Reverse(machine.last_seen_ms),
+                machine.display_name.to_ascii_lowercase(),
                 machine.machine_id.clone(),
             )
         });
