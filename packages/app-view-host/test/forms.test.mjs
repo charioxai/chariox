@@ -50,7 +50,8 @@ async function listen(t, handler) {
 
 test('App forms handle Enter and Save locally without sending data or navigating', async t => {
   const executablePath = process.env.CHARIOX_TEST_CHROME;
-  if (!executablePath) return t.skip('Set CHARIOX_TEST_CHROME to run the Chromium drill');
+  const linuxRunner = process.env.GITHUB_ACTIONS === 'true' && process.platform === 'linux';
+  if (!executablePath && !linuxRunner) return t.skip('Set CHARIOX_TEST_CHROME to run the Chromium drill');
   const received = [];
   const destination = await listen(t, (req, res) => {
     received.push(req.method);
@@ -82,7 +83,7 @@ test('App forms handle Enter and Save locally without sending data or navigating
     }
     res.end('<!doctype html><div id="mount" style="height:300px"></div>');
   });
-  const browser = await chromium.launch({ executablePath });
+  const browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'chrome' });
   t.after(() => browser.close());
   for (const [hostUrl, width] of [['/host.html', 1440], ['/trusted-host.html', 390]]) {
     const page = await browser.newPage({ viewport: { width, height: 800 } });
