@@ -8,7 +8,7 @@ import { fireEvent } from "@testing-library/react"
 import { mount } from "./shell-test-support.js"
 
 const menu = '[data-prompt-bar] [data-action="prompt-plus"]'
-const choice = '.prompt-plus-menu select[aria-label="Tell Orchard"]'
+const choice = '.prompt-plus-menu button[aria-label="Tell Orchard"]'
 
 for (const compact of [false, true]) {
   test(`one prompt can ask the leader for a notice on ${compact ? "phone" : "desktop"}`, async t => {
@@ -26,15 +26,20 @@ for (const compact of [false, true]) {
     await shell.openRoom()
     const open = async () => {
       await shell.click(menu)
-      const select = shell.doc.querySelector<HTMLSelectElement>(choice)
-      assert.ok(select, "the menu names the agent leading this task")
-      return select
+      const button = shell.doc.querySelector<HTMLButtonElement>(choice)
+      assert.ok(button, "the menu names the agent leading this task")
+      return button
     }
-    const select = await open()
-    assert.equal(select.value, "")
-    assert.deepEqual([...select.options].map(option => option.text), ["Not", "When there is a result", "After every turn"])
+    const button = await open()
+    assert.equal(button.dataset.value, "")
+    assert.equal(button.getAttribute("aria-haspopup"), "menu")
+    await shell.click(choice)
+    const choices = '[role="menu"][aria-label="Tell Orchard choices"] [role="menuitemradio"]'
+    const options = [...shell.doc.querySelectorAll(choices)]
+    assert.deepEqual(options.map(option => option.textContent), ["Not", "When there is a result", "After every turn"])
+    assert.deepEqual(options.map(option => option.getAttribute("aria-checked")), ["true", "false", "false"])
     const mode = compact ? "every_turn" : "results"
-    await shell.choose(choice, mode)
+    await shell.click(`${choices}[data-choice="${mode}"]`)
     const input = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
     await act(async () => {
       fireEvent.focus(input)
@@ -45,7 +50,7 @@ for (const compact of [false, true]) {
     const prompts = shell.kernel.requests.filter(request => "SubmitPrompt" in request)
     assert.equal(prompts.length, 1)
     assert.equal((prompts[0]!.SubmitPrompt as { notify?: string }).notify, mode)
-    assert.equal((await open()).value, "", "the next prompt starts with no follow")
+    assert.equal((await open()).dataset.value, "", "the next prompt starts with no follow")
   })
 }
 
@@ -55,5 +60,5 @@ test("a prompt without a leader has no audience choice", async t => {
   await shell.openRoom()
   await shell.click(menu)
   assert.ok(shell.doc.querySelector(".prompt-plus-menu"))
-  assert.equal(shell.doc.querySelector('.prompt-plus-menu select[aria-label^="Tell "]'), null)
+  assert.equal(shell.doc.querySelector('.prompt-plus-menu [aria-label^="Tell "]'), null)
 })
