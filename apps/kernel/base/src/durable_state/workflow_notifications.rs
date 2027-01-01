@@ -267,6 +267,10 @@ pub enum NotificationOperation {
         owner: String,
         hour: u64,
     },
+    AdvanceSoftwareArchive {
+        owner: String,
+        next_hour: u64,
+    },
     Register(SourceAdmission),
     EmitOwnerAction {
         source_id: String,
@@ -610,11 +614,19 @@ impl DurableKernelStateStore {
         Ok((sources, subscriptions, diagnostics))
     }
     pub fn announced_software_hour(&self, owner: &str) -> Result<Option<u64>, DaemonError> {
-        self.lock_connection("software_updates.announced_hour")?
+        self.software_hour(owner, "software_updates_announced_hour")
+    }
+
+    pub fn next_software_hour(&self, owner: &str) -> Result<Option<u64>, DaemonError> {
+        self.software_hour(owner, "software_updates_next_hour")
+    }
+
+    fn software_hour(&self, owner: &str, key: &str) -> Result<Option<u64>, DaemonError> {
+        self.lock_connection("software_updates.hour")?
             .query_row(
                 "SELECT metadata_value FROM durable_state_metadata
-             WHERE owner_id=?1 AND metadata_key='software_updates_announced_hour'",
-                [owner],
+             WHERE owner_id=?1 AND metadata_key=?2",
+                [owner, key],
                 |row| row.get::<_, String>(0),
             )
             .optional()
@@ -751,21 +763,40 @@ pub fn execute(db: &mut Connection, request: NotificationRequest) -> bool {
     let _ = request.response.send(result);
     uncertain
 }
+fn advance_hour(
+    tx: &Transaction<'_>,
+    owner: &str,
+    key: &str,
+    hour: u64,
+) -> Result<NotificationOutcome, DaemonError> {
+    let advanced = tx
+        .execute(
+            "INSERT INTO durable_state_metadata(owner_id,metadata_key,metadata_value,updated_at_ms)
+                 VALUES(?1,?4,?2,?3)
+                 ON CONFLICT(owner_id,metadata_key) DO UPDATE SET
+                 metadata_value=excluded.metadata_value,updated_at_ms=excluded.updated_at_ms
+                 WHERE CAST(metadata_value AS INTEGER) < CAST(excluded.metadata_value AS INTEGER)",
+            params![
+                owner,
+                hour.to_string(),
+                crate::session::unix_epoch_ms() as i64,
+                key
+            ],
+        )
+        .map_err(sql)?;
+    Ok(NotificationOutcome::Published(advanced != 0))
+}
+
 fn apply(
     tx: &Transaction<'_>,
     op: NotificationOperation,
 ) -> Result<NotificationOutcome, DaemonError> {
     match op {
         NotificationOperation::AnnounceSoftwareHour { owner, hour } => {
-            let advanced = tx.execute(
-                "INSERT INTO durable_state_metadata(owner_id,metadata_key,metadata_value,updated_at_ms)
-                 VALUES(?1,'software_updates_announced_hour',?2,?3)
-                 ON CONFLICT(owner_id,metadata_key) DO UPDATE SET
-                 metadata_value=excluded.metadata_value,updated_at_ms=excluded.updated_at_ms
-                 WHERE CAST(metadata_value AS INTEGER) < CAST(excluded.metadata_value AS INTEGER)",
-                params![owner, hour.to_string(), crate::session::unix_epoch_ms() as i64],
-            ).map_err(sql)?;
-            Ok(NotificationOutcome::Published(advanced != 0))
+            advance_hour(tx, &owner, "software_updates_announced_hour", hour)
+        }
+        NotificationOperation::AdvanceSoftwareArchive { owner, next_hour } => {
+            advance_hour(tx, &owner, "software_updates_next_hour", next_hour)
         }
         NotificationOperation::Watcher(operation) => watcher::apply(tx, operation),
         NotificationOperation::PublishOutgoingAppEvent {

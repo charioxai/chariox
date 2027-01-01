@@ -380,6 +380,7 @@ async fn connect_once(
                             "AEDS connection established",
                             serde_json::json!({"url": url}),
                         );
+                        runtime_state.owned.software_archive_refresh.store(true, std::sync::atomic::Ordering::Release);
                         record_connected();
                     }
                     AedsToKernelMessage::RoutesReconciled { conflicts, .. } => {

@@ -590,6 +590,7 @@ pub type DeadlineWarningsSent =
 
 #[derive(Clone)]
 pub struct KernelRuntimeOwnedState {
+    pub software_archive_refresh: Arc<std::sync::atomic::AtomicBool>,
     pub agent_deadline_edit: Arc<tokio::sync::Mutex<()>>,
     /// The person's cards that opened or ended, in order, until their source is told (row 1223).
     pub person_card_changes: person_card_notifications::PersonCardChanges,
@@ -1736,6 +1737,7 @@ impl KernelRuntimeState {
             job_wake_driver: None,
             managed_work_activity: None,
             owned: KernelRuntimeOwnedState {
+                software_archive_refresh: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 agent_deadline_edit: Arc::new(tokio::sync::Mutex::new(())),
                 person_card_changes: Default::default(),
                 agent_deadline_rearm: Arc::new(tokio::sync::Mutex::new(())),
