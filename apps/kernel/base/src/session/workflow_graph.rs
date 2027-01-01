@@ -128,6 +128,8 @@ pub struct WorkflowNodeDefinition {
     intermediate_output_schema_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proof_checks: Vec<super::workflow_proof_checks::WorkflowProofCheck>,
 }
 
 impl WorkflowNodeDefinition {
@@ -146,6 +148,7 @@ impl WorkflowNodeDefinition {
             wait_for_all_inputs: default_workflow_node_wait_for_all_inputs(),
             intermediate_output_schema_ref: None,
             max_turns: None,
+            proof_checks: Vec::new(),
         }
     }
 
@@ -231,6 +234,17 @@ impl WorkflowNodeDefinition {
 
     pub fn set_max_turns(&mut self, value: Option<u32>) {
         self.max_turns = value;
+    }
+
+    pub fn proof_checks(&self) -> &[super::workflow_proof_checks::WorkflowProofCheck] {
+        &self.proof_checks
+    }
+
+    pub fn set_proof_checks(
+        &mut self,
+        checks: Vec<super::workflow_proof_checks::WorkflowProofCheck>,
+    ) {
+        self.proof_checks = checks;
     }
 
     pub fn redacted_for_user(mut self, user_id: &str) -> Self {

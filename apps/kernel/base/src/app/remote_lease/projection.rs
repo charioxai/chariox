@@ -2040,6 +2040,110 @@ impl<'a> RemoteLeaseRuntime<'a> {
             }
             let settled_at_ms =
                 projected_settled_at_ms.unwrap_or_else(crate::session::unix_epoch_ms);
+            if !intentionally_cancelled
+                && projected_failure.is_none()
+                && projected_termination.is_none()
+                && active_prompt.workflow_run_id().is_some()
+                && active_prompt.workflow_node_run_id().is_some()
+            {
+                match self.app.evaluate_workflow_proof_checks_before_completion(
+                    session_id,
+                    &projected_provider_run_id,
+                    &active_prompt,
+                )? {
+                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed => {}
+                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::HoldAndRemind {
+                        ..
+                    }
+                    | crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip => {
+                        return Ok(outcome);
+                    }
+                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Exhausted {
+                        reason,
+                    } => {
+                        if let (Some(workflow_run_id), Some(workflow_node_run_id)) = (
+                            active_prompt.workflow_run_id(),
+                            active_prompt.workflow_node_run_id(),
+                        ) {
+                            let failure = crate::session::WorkflowFailureEvent::new(
+                                crate::session::WorkflowFailureKind::ProofCheckFailed,
+                                workflow_node_run_id,
+                                Vec::new(),
+                                reason.clone(),
+                            );
+                            let _ = self.app.sessions_mut().record_workflow_failure_event(
+                                session_id,
+                                workflow_run_id,
+                                failure,
+                            );
+                            self.app.sessions_mut().fail_workflow_node_run(
+                                session_id,
+                                workflow_run_id,
+                                workflow_node_run_id,
+                                None,
+                            )?;
+                            let _ = self.app.release_workflow_node_workspace_claim(
+                                session_id,
+                                workflow_run_id,
+                                workflow_node_run_id,
+                            );
+                            self.app.record_error_notice(
+                                session_id,
+                                Some(&projected_provider_run_id),
+                                self.app.attachments.list_session_attachment_ids(session_id),
+                                format!("The workflow stopped: {reason}"),
+                            );
+                        }
+                        if let Some(completed) =
+                            self.app.prompt_owner_commit_projected_remote_completion(
+                                crate::app::prompt_state_owner::ProjectedRemoteCompletion {
+                                    session_id,
+                                    agent_id,
+                                    expected_prompt_id: active_prompt.id(),
+                                    leased_agent_id: &leased_agent_id,
+                                    worker_provider_run_id: provider_run_id,
+                                    settled_at_ms,
+                                    provider_termination: None,
+                                    failure: Some(crate::provider::TurnOutcome::new(
+                                        crate::provider::TurnOutcomeKind::Other,
+                                        false,
+                                        &reason,
+                                    )),
+                                    projection_sequence,
+                                },
+                                |app, completed| {
+                                    record_projected_prompt_settlement_on(
+                                        app,
+                                        session_id,
+                                        agent_id,
+                                        completed,
+                                        &projected_provider_run_id,
+                                        settled_at_ms,
+                                        None,
+                                        Some(crate::provider::TurnOutcome::new(
+                                            crate::provider::TurnOutcomeKind::Other,
+                                            false,
+                                            &reason,
+                                        )),
+                                    );
+                                },
+                            )?
+                        {
+                            crate::transport::flow_control::clear_prompt_activity(
+                                self.app,
+                                &projected_provider_run_id,
+                            );
+                            let _ = crate::app::KernelSessionReadService::new(self.app)
+                                .session_snapshot(session_id);
+                            outcome.completions.push(PromptCompletion {
+                                completed,
+                                started_next: None,
+                            });
+                        }
+                        return Ok(outcome);
+                    }
+                }
+            }
             let projected_task_failure = projected_failure.clone().or_else(|| {
                 projected_termination.as_ref().map(|termination| {
                     crate::provider::TurnOutcome::new(

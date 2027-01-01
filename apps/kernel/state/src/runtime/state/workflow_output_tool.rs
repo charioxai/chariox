@@ -110,7 +110,7 @@ impl KernelRuntimeOwnedState {
         } else {
             context.workflow_intermediate_output_schema_ref.as_deref()
         };
-        let warning = schema_ref.and_then(|schema_ref| {
+        let mut warning = schema_ref.and_then(|schema_ref| {
             self.validate_workflow_runtime_schema_ref(
                 context,
                 schema_ref,
@@ -118,6 +118,55 @@ impl KernelRuntimeOwnedState {
             )
             .err()
         });
+        // Row 3019: Evaluate step proof checks outside sessions / prompt_state_owner locks before
+        // accepting final output or completing the run.
+        if is_final && warning.is_none() {
+            let proof_snapshot = {
+                let store = self.session_store.read();
+                store
+                    .get_session(&context.session_id)
+                    .ok()
+                    .and_then(|session| {
+                        let run = session.workflow_run(&workflow_run_id)?;
+                        let node_run = run
+                            .node_runs()
+                            .iter()
+                            .find(|node| node.id() == context.workflow_node_run_id)?;
+                        let checks = session
+                            .workflow(run.workflow_id())
+                            .and_then(|workflow| workflow.node(node_run.node_id()))
+                            .map(|node| node.proof_checks().to_vec())
+                            .unwrap_or_default();
+                        if checks.is_empty() {
+                            return None;
+                        }
+                        let run_context = crate::session::WorkflowProofRunContext {
+                            run_id: run.id().to_string(),
+                            workflow_id: run.workflow_id().to_string(),
+                            created_at_ms: run.created_at_ms(),
+                            invocation_prompt: run.invocation_prompt().map(str::to_string),
+                            publication_input: run
+                                .publication_invocation()
+                                .map(|inv| inv.input.clone()),
+                        };
+                        Some((
+                            std::path::PathBuf::from(session.worktree_id()),
+                            run_context,
+                            checks,
+                        ))
+                    })
+            };
+            if let Some((workspace_root, run_context, checks)) = proof_snapshot {
+                let evaluation = crate::session::evaluate_node_proof_checks(
+                    &workspace_root,
+                    &run_context,
+                    &checks,
+                );
+                if !evaluation.passed {
+                    warning = Some(evaluation.failure_summary());
+                }
+            }
+        }
         let workflow_output_json = args.workflow_output_json.clone();
         let output = crate::session::WorkflowOutputPayload::new(
             workflow_output_json.clone(),

@@ -2001,3 +2001,441 @@ async fn pty_quiet_settlement_reschedules_short_deadline_when_checked_early() {
         next_due.saturating_sub(before_ms),
     );
 }
+
+#[tokio::test]
+async fn workflow_proof_check_holds_next_step_until_repaired_in_round_2() {
+    let worktree = crate::test_support::TestWorktree::new("quiet-drain-workflow-proof-gate");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap should succeed");
+    let (session, agent_a) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let agent_b = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub").with_alias("reviewer"),
+        )
+        .expect("second agent should spawn");
+    let provider_run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "claude-code",
+                "default",
+                "sonnet",
+            )
+            .with_agent_id(agent_a.id()),
+        )
+        .expect("provider run should launch");
+    app.update_provider_run_projection(provider_run.clone());
+
+    let workflow = app
+        .sessions_mut()
+        .create_workflow(session.id(), Some("proof-gate-e2e".to_string()))
+        .expect("workflow should be created");
+    let node_a = app
+        .sessions_mut()
+        .add_workflow_node(session.id(), workflow.id(), agent_a.id())
+        .expect("node A should be added");
+    let node_b = app
+        .sessions_mut()
+        .add_workflow_node(session.id(), workflow.id(), agent_b.id())
+        .expect("node B should be added");
+    app.sessions_mut()
+        .apply_workflow_design_op(
+            session.id(),
+            crate::local::WorkflowDesignOp::NodeUpdate {
+                workflow_id: workflow.id().to_string(),
+                node_id: node_a.id().to_string(),
+                patch: crate::local::WorkflowDesignNodePatch {
+                    label: None,
+                    instructions: None,
+                    can_complete_workflow_run: None,
+                    can_emit_intermediate_run_output: None,
+                    wait_for_all_inputs: None,
+                    intermediate_output_schema_ref: None,
+                    max_turns: None,
+                    proof_checks: Some(vec![crate::session::WorkflowProofCheck {
+                        label: Some("Proof artifact".to_string()),
+                        check: crate::session::WorkflowProofCheckKind::FileContains {
+                            path: "proof.txt".to_string(),
+                            contains: vec!["VERIFIED".to_string()],
+                            require_fresh: false,
+                        },
+                    }]),
+                },
+            },
+            crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+        )
+        .expect("proof check should be saved on node A");
+    app.sessions_mut()
+        .add_workflow_edge(
+            session.id(),
+            workflow.id(),
+            node_a.id(),
+            node_b.id(),
+            None,
+            None,
+        )
+        .expect("edge A -> B should be added");
+    let endpoint = app
+        .sessions_mut()
+        .create_workflow_endpoint(
+            session.id(),
+            workflow.id(),
+            node_a.id(),
+            Some("entry".to_string()),
+        )
+        .expect("endpoint should be created");
+    let workflow_run = app
+        .sessions_mut()
+        .invoke_workflow_endpoint(
+            session.id(),
+            workflow.id(),
+            endpoint.id(),
+            Some("verify proof".to_string()),
+        )
+        .expect("workflow run should start");
+    let node_run_a = workflow_run.node_runs()[0].id().to_string();
+    app.sessions_mut()
+        .prepare_workflow_turn(
+            session.id(),
+            workflow_run.id(),
+            &node_run_a,
+            format!("workflow-ack:{node_run_a}"),
+            "run proof step".to_string(),
+            None,
+            None,
+        )
+        .expect("turn should prepare");
+    app.sessions_mut()
+        .start_workflow_node_run(session.id(), workflow_run.id(), &node_run_a)
+        .expect("node run A should start");
+
+    let prompt1 = crate::session::PromptQueueItem::new(
+        "proof-e2e-p1",
+        crate::scheduler::runtime::workflow_prompt_source_attachment_id(workflow_run.id()),
+        agent_a.id(),
+        "run proof step",
+        crate::session::PromptStatus::Running,
+    )
+    .with_workflow_context(workflow_run.id(), &node_run_a);
+    submit_delivered_prompt_fixture(&mut app, session.id(), agent_a.id(), &provider_run, prompt1);
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    // Round 1: agent replies valid workflow JSON `{"pass": true}` WITHOUT creating `proof.txt`.
+    let valid_workflow_output =
+        "```json\n{\"summary\":\"done\",\"output\":{\"message\":\"{\\\"pass\\\":true}\"}}\n```";
+    runtime
+        .apply_owned_structured_output_batch(
+            session.id(),
+            provider_run.id(),
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("proof-r1".to_string()),
+                    bytes: valid_workflow_output.as_bytes().to_vec(),
+                }],
+                completions: vec![crate::provider::ProviderAssistantCompletion {
+                    message_id: "proof-r1".to_string(),
+                    completed_at_ms: crate::session::unix_epoch_ms(),
+                }],
+                prompt_completed: true,
+                ..crate::provider::ProviderPromptSignalBatch::default()
+            },
+        )
+        .await
+        .expect("round 1 output should apply");
+    runtime
+        .settle_owned_provider_prompt(session.id(), provider_run.id(), true, false, false)
+        .await
+        .expect("round 1 should request settlement");
+    tokio::time::sleep(std::time::Duration::from_millis(
+        crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 75,
+    ))
+    .await;
+    runtime
+        .settle_owned_provider_prompt(session.id(), provider_run.id(), false, false, true)
+        .await
+        .expect("round 1 settlement should hold on missing proof");
+
+    let snap1 = runtime
+        .owned
+        .session_snapshot(session.id())
+        .expect("snapshot 1 should exist");
+    let run1 = snap1
+        .workflow_run(workflow_run.id())
+        .expect("run 1 should exist");
+    assert!(
+        matches!(
+            run1.status(),
+            crate::session::WorkflowRunStatus::Running | crate::session::WorkflowRunStatus::Waiting
+        ),
+        "run must stay active while proof is missing, got {:?}",
+        run1.status()
+    );
+    assert_eq!(
+        run1.node_runs().len(),
+        1,
+        "downstream node B must not start while proof is missing"
+    );
+    let reminder_prompt = runtime
+        .owned
+        .prompt_state_owner
+        .state_parts(&snap1, agent_a.id())
+        .0
+        .expect("reminder prompt should be active on node A");
+    assert!(reminder_prompt
+        .id()
+        .starts_with(crate::session::WORKFLOW_PROOF_FOLLOW_UP_PREFIX));
+    assert!(reminder_prompt
+        .hidden_system_context()
+        .contains("proof.txt"));
+
+    // Round 2: agent creates `proof.txt` and finishes the reminder turn.
+    std::fs::write(worktree.path().join("proof.txt"), "VERIFIED\n").unwrap();
+    runtime
+        .apply_owned_structured_output_batch(
+            session.id(),
+            provider_run.id(),
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("proof-r2".to_string()),
+                    bytes: valid_workflow_output.as_bytes().to_vec(),
+                }],
+                completions: vec![crate::provider::ProviderAssistantCompletion {
+                    message_id: "proof-r2".to_string(),
+                    completed_at_ms: crate::session::unix_epoch_ms(),
+                }],
+                prompt_completed: true,
+                ..crate::provider::ProviderPromptSignalBatch::default()
+            },
+        )
+        .await
+        .expect("round 2 output should apply");
+    runtime
+        .settle_owned_provider_prompt(session.id(), provider_run.id(), true, false, false)
+        .await
+        .expect("round 2 should request settlement");
+    tokio::time::sleep(std::time::Duration::from_millis(
+        crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 75,
+    ))
+    .await;
+    runtime
+        .settle_owned_provider_prompt(session.id(), provider_run.id(), false, false, true)
+        .await
+        .expect("round 2 settlement should pass proof check and unlock node B");
+
+    let snap2 = runtime
+        .owned
+        .session_snapshot(session.id())
+        .expect("snapshot 2 should exist");
+    let run2 = snap2
+        .workflow_run(workflow_run.id())
+        .expect("run 2 should exist");
+    assert_eq!(
+        run2.node_runs()[0].status(),
+        crate::session::WorkflowNodeRunStatus::Completed
+    );
+    assert!(run2.node_runs()[0]
+        .proof_check_state()
+        .is_some_and(|state| state.passed));
+    assert_eq!(
+        run2.node_runs().len(),
+        2,
+        "downstream node B must unlock once proof passes"
+    );
+}
+
+#[tokio::test]
+async fn workflow_proof_check_fails_when_provider_exited_with_missing_proof() {
+    let worktree = crate::test_support::TestWorktree::new("quiet-drain-workflow-proof-exited");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap should succeed");
+    let (session, agent_a) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let agent_b = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub").with_alias("reviewer"),
+        )
+        .expect("second agent should spawn");
+    let provider_run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "claude-code",
+                "default",
+                "sonnet",
+            )
+            .with_agent_id(agent_a.id()),
+        )
+        .expect("provider run should launch");
+    app.update_provider_run_projection(provider_run.clone());
+
+    let workflow = app
+        .sessions_mut()
+        .create_workflow(session.id(), Some("proof-exited-e2e".to_string()))
+        .expect("workflow should be created");
+    let node_a = app
+        .sessions_mut()
+        .add_workflow_node(session.id(), workflow.id(), agent_a.id())
+        .expect("node A should be added");
+    let node_b = app
+        .sessions_mut()
+        .add_workflow_node(session.id(), workflow.id(), agent_b.id())
+        .expect("node B should be added");
+    app.sessions_mut()
+        .apply_workflow_design_op(
+            session.id(),
+            crate::local::WorkflowDesignOp::NodeUpdate {
+                workflow_id: workflow.id().to_string(),
+                node_id: node_a.id().to_string(),
+                patch: crate::local::WorkflowDesignNodePatch {
+                    label: None,
+                    instructions: None,
+                    can_complete_workflow_run: None,
+                    can_emit_intermediate_run_output: None,
+                    wait_for_all_inputs: None,
+                    intermediate_output_schema_ref: None,
+                    max_turns: None,
+                    proof_checks: Some(vec![crate::session::WorkflowProofCheck {
+                        label: Some("Proof artifact".to_string()),
+                        check: crate::session::WorkflowProofCheckKind::FileExists {
+                            path: "proof.txt".to_string(),
+                            require_fresh: false,
+                            referenced_extensions: Vec::new(),
+                        },
+                    }]),
+                },
+            },
+            crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+        )
+        .expect("proof check should be saved on node A");
+    app.sessions_mut()
+        .add_workflow_edge(
+            session.id(),
+            workflow.id(),
+            node_a.id(),
+            node_b.id(),
+            None,
+            None,
+        )
+        .expect("edge A -> B should be added");
+    let endpoint = app
+        .sessions_mut()
+        .create_workflow_endpoint(
+            session.id(),
+            workflow.id(),
+            node_a.id(),
+            Some("entry".to_string()),
+        )
+        .expect("endpoint should be created");
+    let workflow_run = app
+        .sessions_mut()
+        .invoke_workflow_endpoint(
+            session.id(),
+            workflow.id(),
+            endpoint.id(),
+            Some("verify exited provider proof".to_string()),
+        )
+        .expect("workflow run should start");
+    let node_run_a = workflow_run.node_runs()[0].id().to_string();
+    app.sessions_mut()
+        .prepare_workflow_turn(
+            session.id(),
+            workflow_run.id(),
+            &node_run_a,
+            format!("workflow-ack:{node_run_a}"),
+            "run proof step".to_string(),
+            None,
+            None,
+        )
+        .expect("turn should prepare");
+    app.sessions_mut()
+        .start_workflow_node_run(session.id(), workflow_run.id(), &node_run_a)
+        .expect("node run A should start");
+
+    let prompt1 = crate::session::PromptQueueItem::new(
+        "proof-exited-p1",
+        crate::scheduler::runtime::workflow_prompt_source_attachment_id(workflow_run.id()),
+        agent_a.id(),
+        "run proof step",
+        crate::session::PromptStatus::Running,
+    )
+    .with_workflow_context(workflow_run.id(), &node_run_a);
+    submit_delivered_prompt_fixture(&mut app, session.id(), agent_a.id(), &provider_run, prompt1);
+
+    // Provider emits valid workflow output WITHOUT creating `proof.txt`, then exits before settlement.
+    let valid_workflow_output =
+        "```json\n{\"summary\":\"done\",\"output\":{\"message\":\"{\\\"pass\\\":true}\"}}\n```";
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    runtime
+        .apply_owned_structured_output_batch(
+            session.id(),
+            provider_run.id(),
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("proof-exited-r1".to_string()),
+                    bytes: valid_workflow_output.as_bytes().to_vec(),
+                }],
+                completions: vec![crate::provider::ProviderAssistantCompletion {
+                    message_id: "proof-exited-r1".to_string(),
+                    completed_at_ms: crate::session::unix_epoch_ms(),
+                }],
+                prompt_completed: true,
+                ..crate::provider::ProviderPromptSignalBatch::default()
+            },
+        )
+        .await
+        .expect("output should apply");
+    let ended = runtime
+        .owned
+        .provider_store
+        .terminate_run_provider_only(session.id(), provider_run.id())
+        .expect("provider run should terminate")
+        .into_run();
+    app.lock().await.update_provider_run_projection(ended);
+
+    runtime
+        .settle_owned_provider_prompt(session.id(), provider_run.id(), false, false, true)
+        .await
+        .expect("exited provider settlement should fail missing proof cleanly");
+
+    let resolved_run = runtime
+        .owned
+        .durable_state_store
+        .resolve_workflow_run(session.host_daemon_id(), session.id(), workflow_run.id())
+        .expect("durable workflow run should load")
+        .expect("failed workflow run should exist");
+    assert_eq!(
+        resolved_run.status(),
+        crate::session::WorkflowRunStatus::Failed
+    );
+    assert_eq!(
+        resolved_run.node_runs().len(),
+        1,
+        "downstream node B must not start when an exited provider has missing proof"
+    );
+    assert_eq!(
+        resolved_run.node_runs()[0].status(),
+        crate::session::WorkflowNodeRunStatus::Failed
+    );
+    assert!(
+        resolved_run.failure_events().iter().any(|event| {
+            event.kind() == crate::session::WorkflowFailureKind::ProofCheckFailed
+                && event.message().contains("proof.txt")
+        }),
+        "expected ProofCheckFailed naming proof.txt, got {:?}",
+        resolved_run.failure_events()
+    );
+}

@@ -37,6 +37,7 @@ pub fn set_before_workflow_activity_persistence_hook(hook: impl FnOnce() + 'stat
 pub struct EndedProviderTurn<'a> {
     pub provider_run_id: Option<&'a str>,
     pub output_follow_up_exhausted: bool,
+    pub proof_check_failure: Option<String>,
 }
 
 impl KernelRuntimeOwnedState {
@@ -296,6 +297,7 @@ impl KernelRuntimeOwnedState {
                 prompt,
                 provider_run_id,
             )?,
+            proof_check_failure: None,
         };
         let activity_mutation = self.begin_managed_activity_mutation();
         self.workflow_complete_prompt_with_activity_mutation_and_rollback(
@@ -342,6 +344,7 @@ impl KernelRuntimeOwnedState {
         let EndedProviderTurn {
             provider_run_id,
             output_follow_up_exhausted,
+            proof_check_failure,
         } = turn;
         let mut rollback_prompt = Some(rollback_prompt);
         let (Some(workflow_run_id), Some(workflow_node_run_id)) =
@@ -440,6 +443,60 @@ impl KernelRuntimeOwnedState {
             workflow_run_id,
             workflow_node_run_id,
         );
+        if let Some(reason) = proof_check_failure {
+            self.workflow_record_failure(
+                session_id,
+                workflow_run_id,
+                &crate::session::WorkflowFailureEvent::new(
+                    crate::session::WorkflowFailureKind::ProofCheckFailed,
+                    workflow_node_run_id,
+                    Vec::new(),
+                    reason.clone(),
+                ),
+            );
+            let failed = self.session_store.write().fail_workflow_node_run(
+                session_id,
+                workflow_run_id,
+                workflow_node_run_id,
+                ran_on,
+            );
+            if let Err(error) = failed {
+                self.restore_workflow_run_after_failed_transition(session_id, workflow_run_before);
+                rollback_prompt
+                    .take()
+                    .expect("provider prompt rollback should run once")();
+                return Err(error);
+            }
+            self.persist_workflow_runtime_session_with_prompt_and_rollback(
+                session_id,
+                "workflow_proof_check_failed",
+                prompt_agent_id,
+                activity_mutation,
+                || {
+                    self.restore_workflow_run_after_failed_transition(
+                        session_id,
+                        workflow_run_before.clone(),
+                    );
+                    rollback_prompt
+                        .take()
+                        .expect("provider prompt rollback should run once")();
+                },
+            )?;
+            let _ = self.release_workflow_node_workspace_claim(
+                session_id,
+                workflow_run_id,
+                workflow_node_run_id,
+            );
+            self.record_error_notice(
+                session_id,
+                provider_run_id,
+                self.attachment_store
+                    .list_session_attachment_ids(session_id),
+                format!("The workflow stopped: {reason}"),
+            );
+            self.workflow_maybe_start_next_queued_prompt(session_id);
+            return Ok(WorkflowPromptDispatches::default());
+        }
         if completion_snapshot.is_none() && !has_valid_pending_final_output {
             if let Some(provider_diagnostic) =
                 provider_run_id.and_then(|run_id| self.provider_run_terminal_diagnostic(run_id))

@@ -8,7 +8,10 @@ mod agent_triggers;
 mod internal_prompts;
 pub use internal_prompts::{
     is_agent_inbox_prompt_id, is_internal_prompt_echo_id, is_internal_prompt_turn,
-    is_usage_resume_prompt_id, WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX,
+    is_output_follow_up_prompt_id, is_usage_resume_prompt_id,
+    workflow_follow_up_previous_prompt_id, workflow_follow_up_root_prompt_id,
+    workflow_proof_follow_up_prompt_id, WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX,
+    WORKFLOW_PROOF_FOLLOW_UP_PREFIX,
 };
 mod metaagent_task;
 mod owner;
@@ -55,6 +58,7 @@ mod workflow_diagnostics;
 mod workflow_graph;
 mod workflow_instances;
 mod workflow_outputs;
+mod workflow_proof_checks;
 mod workflow_publication;
 mod workflow_responsible;
 mod workflow_run_records;
@@ -165,6 +169,14 @@ pub use workflow_graph::{
 };
 pub use workflow_instances::{
     WorkflowEndpointRuntimeInstance, WorkflowEndpointRuntimeInstanceStatus,
+};
+pub use workflow_proof_checks::{
+    evaluate_node_proof_checks, validate_workflow_proof_checks, WorkflowNodeProofCheckState,
+    WorkflowProofCheck, WorkflowProofCheckKind, WorkflowProofCheckOutcome, WorkflowProofEvaluation,
+    WorkflowProofFieldSelector, WorkflowProofNumberComparison, WorkflowProofRunContext,
+    WorkflowProofRunValue, MAX_WORKFLOW_PROOF_CHECKS_PER_NODE, MAX_WORKFLOW_PROOF_FILE_BYTES,
+    MAX_WORKFLOW_PROOF_PATH_BYTES, MAX_WORKFLOW_PROOF_REFERENCED_FILES,
+    MAX_WORKFLOW_PROOF_STALLED_ROUNDS,
 };
 pub use workflow_publication::{
     WorkflowEventDeliveryReceipt, WorkflowPublicationRuntimeMaterialization,

@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import type { WorkflowProofCheck } from "./runtime-types.js"
+
 /** What a person picks: the kernel fills in the label. */
 export type ResponsibleTarget =
   | { readonly kind: "person" }
@@ -195,6 +197,7 @@ export type WorkflowDesignNode = {
   readonly wait_for_all_inputs?: boolean | null
   readonly intermediate_output_schema_ref?: string | null
   readonly max_turns?: number | null
+  readonly proof_checks?: readonly WorkflowProofCheck[] | null
 }
 
 export type WorkflowDesignNodePatch = {
@@ -205,6 +208,7 @@ export type WorkflowDesignNodePatch = {
   readonly wait_for_all_inputs?: boolean | null
   readonly intermediate_output_schema_ref?: string | null
   readonly max_turns?: number | null
+  readonly proof_checks?: readonly WorkflowProofCheck[] | null
 }
 
 export type WorkflowDesignEdge = {

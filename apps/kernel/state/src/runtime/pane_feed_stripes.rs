@@ -659,6 +659,10 @@ fn attention_words(outcome: &WorkflowRunOutcome, agent: &AgentInstance) -> Optio
             WorkflowFailureKind::MissingAck | WorkflowFailureKind::MissingStructuredOutput => {
                 "failed: a step did not report back".into()
             }
+            WorkflowFailureKind::ProofCheckFailed if detail.is_empty() => {
+                "failed: required proof is missing".into()
+            }
+            WorkflowFailureKind::ProofCheckFailed => format!("failed: {detail}"),
         }),
         WorkflowRunOutcome::Waiting { on, .. } => Some(format!(
             "waiting on {}",

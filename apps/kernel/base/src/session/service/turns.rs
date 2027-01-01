@@ -682,6 +682,40 @@ impl SessionService {
         Ok(workflow_run.clone())
     }
 
+    pub fn set_workflow_node_run_proof_check_state(
+        &mut self,
+        session_id: &str,
+        workflow_run_id: &str,
+        workflow_node_run_id: &str,
+        state: Option<crate::session::WorkflowNodeProofCheckState>,
+    ) -> Result<WorkflowRun, DaemonError> {
+        let session =
+            self.store
+                .get_mut(session_id)
+                .ok_or_else(|| DaemonError::SessionNotFound {
+                    session_id: session_id.to_string(),
+                })?;
+        let workflow_run = session.workflow_run_mut(workflow_run_id).ok_or_else(|| {
+            DaemonError::WorkflowRunNotFound {
+                session_id: session_id.to_string(),
+                workflow_run_id: workflow_run_id.to_string(),
+            }
+        })?;
+        let workflow_id = workflow_run.workflow_id().to_string();
+        let node_run = workflow_run
+            .node_runs_mut()
+            .iter_mut()
+            .find(|node| node.id() == workflow_node_run_id)
+            .ok_or_else(|| DaemonError::InvalidWorkflowGraphReference {
+                session_id: session_id.to_string(),
+                workflow_id,
+                reference: workflow_node_run_id.to_string(),
+                message: "workflow node run was not found",
+            })?;
+        node_run.set_proof_check_state(state);
+        Ok(workflow_run.clone())
+    }
+
     pub fn read_workflow_console(
         &self,
         session_id: &str,

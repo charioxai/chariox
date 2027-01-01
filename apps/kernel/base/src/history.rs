@@ -1383,9 +1383,7 @@ impl OperationalHistoryStore {
         // both atomically, putting the original prompt first so the follow-up turn keeps the
         // higher sequence for latest-settlement readers.
         let mut events = Vec::with_capacity(2);
-        if let Some(source_prompt_id) = prompt_id
-            .strip_prefix(crate::session::WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX)
-            .filter(|id| !id.is_empty())
+        if let Some(source_prompt_id) = crate::session::workflow_follow_up_root_prompt_id(prompt_id)
         {
             events.push(settlement_event(source_prompt_id));
         }

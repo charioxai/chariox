@@ -17,6 +17,8 @@ pub enum WorkflowFailureKind {
     /// A step's agent could not go on without someone: it asked for a permission, an answer or
     /// the browser, or its task blocked. The message is the agent's own reason.
     StepNeedsHelp,
+    /// Required deterministic proof checks failed after exhausting hold rounds.
+    ProofCheckFailed,
 }
 
 impl WorkflowFailureKind {
@@ -33,6 +35,7 @@ impl WorkflowFailureKind {
             Self::TransportFailure => "transport_failure",
             Self::TurnStalled => "turn_stalled",
             Self::StepNeedsHelp => "step_needs_help",
+            Self::ProofCheckFailed => "proof_check_failed",
         }
     }
 }

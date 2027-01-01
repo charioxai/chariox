@@ -679,44 +679,91 @@ impl KernelRuntimeState {
                 }
             }
         }
-        if !force
-            && provider_run.state() == crate::provider::ProviderRunState::Running
-            && owned
-                .provider_run_terminal_diagnostic(provider_run_id)
-                .is_none()
-        {
-            if let (Some(workflow_run_id), Some(workflow_node_run_id)) = (
-                active_prompt.workflow_run_id(),
-                active_prompt.workflow_node_run_id(),
-            ) {
-                if !owned.workflow_prompt_has_completion_output(
+        let mut proof_check_failure: Option<String> = None;
+        if let (Some(workflow_run_id), Some(workflow_node_run_id)) = (
+            active_prompt.workflow_run_id(),
+            active_prompt.workflow_node_run_id(),
+        ) {
+            let provider_healthy = provider_run.state()
+                == crate::provider::ProviderRunState::Running
+                && owned
+                    .provider_run_terminal_diagnostic(provider_run_id)
+                    .is_none();
+            if !force
+                && provider_healthy
+                && !owned.workflow_prompt_has_completion_output(
                     session_id,
                     workflow_run_id,
                     workflow_node_run_id,
                     provider_run_id,
-                ) {
-                    if owned.config_projection.snapshot().room_agent_tools {
-                        owned.ensure_agent_task(
-                            session_id,
-                            &agent_id,
-                            &active_prompt,
-                            Some(provider_run_id),
-                        )?;
-                    }
-                    let activity = owned.begin_managed_activity_mutation();
-                    let follow_up = crate::app::workflow_output_follow_up::prepare_follow_up(
-                        &owned.session_store,
-                        &owned.prompt_state_owner,
-                        &owned.durable_state_store,
+                )
+            {
+                if owned.config_projection.snapshot().room_agent_tools {
+                    owned.ensure_agent_task(
                         session_id,
+                        &agent_id,
                         &active_prompt,
+                        Some(provider_run_id),
                     )?;
-                    if follow_up.is_some() {
-                        activity.record();
-                    } else {
+                }
+                let activity = owned.begin_managed_activity_mutation();
+                let follow_up = crate::app::workflow_output_follow_up::prepare_follow_up(
+                    &owned.session_store,
+                    &owned.prompt_state_owner,
+                    &owned.durable_state_store,
+                    session_id,
+                    &active_prompt,
+                )?;
+                if follow_up.is_some() {
+                    activity.record();
+                } else {
+                    drop(activity);
+                }
+                if let Some(prompt) = follow_up {
+                    owned.clear_prompt_activity(provider_run_id);
+                    let _ = owned.session_snapshot(session_id)?;
+                    self.spawn_prompt_dispatch(
+                        crate::app::workflow_output_follow_up::local_dispatch(
+                            session_id,
+                            provider_run_id,
+                            &prompt,
+                        ),
+                        self.provider_runtime_lanes.clone(),
+                    );
+                    return Ok(crate::app::ProviderRunExitSessionSummary {
+                        had_active_prompt: true,
+                        cancelled_prompt: false,
+                        started_next_prompt: false,
+                    });
+                }
+            }
+            // Row 3019: Always evaluate deterministic proof checks before completing a step,
+            // outside sessions / prompt_state_owner locks, regardless of output shape or `force`.
+            if provider_healthy {
+                if owned.config_projection.snapshot().room_agent_tools {
+                    owned.ensure_agent_task(
+                        session_id,
+                        &agent_id,
+                        &active_prompt,
+                        Some(provider_run_id),
+                    )?;
+                }
+                let activity = owned.begin_managed_activity_mutation();
+                let proof_outcome = crate::app::workflow_output_follow_up::prepare_proof_follow_up(
+                    &owned.session_store,
+                    &owned.prompt_state_owner,
+                    &owned.durable_state_store,
+                    session_id,
+                    &active_prompt,
+                )?;
+                match proof_outcome {
+                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed => {
                         drop(activity);
                     }
-                    if let Some(prompt) = follow_up {
+                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::HoldAndRemind {
+                        prompt,
+                    } => {
+                        activity.record();
                         owned.clear_prompt_activity(provider_run_id);
                         let _ = owned.session_snapshot(session_id)?;
                         self.spawn_prompt_dispatch(
@@ -733,7 +780,30 @@ impl KernelRuntimeState {
                             started_next_prompt: false,
                         });
                     }
+                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip => {
+                        drop(activity);
+                        owned.clear_prompt_activity(provider_run_id);
+                        return Ok(crate::app::ProviderRunExitSessionSummary {
+                            had_active_prompt: true,
+                            cancelled_prompt: false,
+                            started_next_prompt: false,
+                        });
+                    }
+                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Exhausted {
+                        reason,
+                    } => {
+                        drop(activity);
+                        proof_check_failure = Some(reason);
+                    }
                 }
+            } else {
+                // Provider already exited after producing output: never bypass proof checks.
+                proof_check_failure =
+                    crate::app::workflow_output_follow_up::evaluate_proof_checks_read_only(
+                        &owned.session_store,
+                        session_id,
+                        &active_prompt,
+                    )?;
             }
         }
         if owned
@@ -774,6 +844,14 @@ impl KernelRuntimeState {
                 provider_run_id,
                 crate::app::workflow_output_follow_up::EXHAUSTED_REASON,
             )?
+        } else if let Some(reason) = proof_check_failure.as_deref() {
+            owned.end_failed_agent_task_with_reason(
+                session_id,
+                &agent_id,
+                &active_prompt,
+                provider_run_id,
+                reason,
+            )?
         } else {
             owned.clear_unresponsive_turn_retries(&agent_id);
             let settled = owned.settle_agent_task(
@@ -789,6 +867,7 @@ impl KernelRuntimeState {
             settled
         };
         let workflow_task_pending = !output_follow_up_exhausted
+            && proof_check_failure.is_none()
             && task_settlement.as_ref().is_some_and(|(task, _)| {
                 !matches!(
                     task.state,
@@ -890,6 +969,7 @@ impl KernelRuntimeState {
                     super::workflow_completion_owned_state::EndedProviderTurn {
                         provider_run_id: Some(provider_run_id),
                         output_follow_up_exhausted,
+                        proof_check_failure,
                     },
                     Some(&agent_id),
                     activity_mutation,
