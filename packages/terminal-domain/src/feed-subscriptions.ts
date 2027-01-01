@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { attachWorkflowNotificationRequest, createAgentNotificationTriggerRequest, listWorkflowNotificationsRequest, listWorkflowPublicationsRequest } from "@chariox/kernel-client/notifications"
+import { attachWorkflowNotificationRequest, createAgentNotificationTriggerRequest, listWorkflowNotificationsRequest } from "@chariox/kernel-client/notifications"
+import { listWorkflowPublicationsRequest } from "@chariox/kernel-transport/workflow-requests"
 import type { KernelId, KernelRequest } from "./platform/kernel-link.js"
 import { records, record } from "./room/room-state.js"
 
