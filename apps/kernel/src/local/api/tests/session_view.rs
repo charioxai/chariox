@@ -406,7 +406,10 @@ fn row325_late_session_view_attach_receives_pre_existing_turnless_notices() {
     let LocalDaemonResponse::SessionViewAttached { history, .. } = response else {
         panic!("expected SessionViewAttached");
     };
-    let LocalDaemonResponse::SessionHistoryOutline { agents, notices } = *history else {
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents, notices, ..
+    } = *history
+    else {
         panic!("expected SessionHistoryOutline");
     };
     assert_eq!(agents.len(), 1);

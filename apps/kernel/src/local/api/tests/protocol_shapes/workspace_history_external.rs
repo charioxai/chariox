@@ -310,6 +310,7 @@ fn local_daemon_protocol_session_history_outline_shape_is_versioned() {
             notices: Vec::new(),
         }],
         notices: Vec::new(),
+        remaining_agent_ids: Vec::new(),
     };
     let blob_response = LocalDaemonResponse::SessionHistoryBlobContent {
         blob_id: "history:11:11".to_string(),

@@ -222,6 +222,7 @@ function outputAgents(raw: Record<string, unknown>): string[] {
 /** The kernel's attach brings the history of one group of this many agents, around the preferred agent (initial_view_agent_ids,
  *  kernel session_view.rs): a larger Room's other agents are read after it. */
 const attachGroupSize = 6
+const OUTLINE_AGENT_BATCH_SIZE = 24
 /** A follow-up read waits as long as the read before it took, so reads cannot queue up behind each other; this bounds the wait for a slow kernel. */
 const longestPauseMs = 1_000
 /** An unanswered stripe read must turn over while the pane is still open. */
@@ -688,9 +689,10 @@ export function startRoomSession(deps: {
     failures = 0; resetRetry(); readSucceeded(everything); set({ phase: "ready", error: null })
     // A Room larger than the attach's group, or an active/unread agent omitted from the attach's initial history, is owed until read so its pane is never taken as loaded and empty.
     const activityMap = record(record(record(payload?.state)?.SessionState)?.agent_activity)
+    const attachedRemaining = new Set(attachedHistory.remaining_agent_ids ?? [])
     const missing = wanted().filter(id => {
       if (!memberAgentIds.has(id) || brought.has(id)) return false
-      if (memberAgentIds.size > attachGroupSize) return true
+      if (attachedRemaining.has(id) || memberAgentIds.size > attachGroupSize) return true
       const entry = record(activityMap?.[id])
       return Boolean(entry && (entry.working === true || entry.unread_idle_output === true || Number(entry.active_prompt_count ?? 0) > 0 || entry.active_turn != null || entry.latest_turn_id != null))
     })
@@ -863,6 +865,53 @@ export function startRoomSession(deps: {
             await subscribing
             if (!watching) return
           } else if (!watching) { await active.watchSession(deps.roomId, attachmentId!); watching = true; staleReattachAttempts = 0 }
+          const loadOutlinePages = async (
+            agentIds: readonly string[],
+            options: {
+              readonly includePrefetchedContent: boolean
+              readonly useDeltaCursors: boolean
+              readonly fallbackWithoutPrefetch: boolean
+            },
+          ): Promise<boolean> => {
+            const pending = [...agentIds]
+            let firstBatch = true
+            while (firstBatch || pending.length > 0) {
+              firstBatch = false
+              const batch = pending.splice(0, OUTLINE_AGENT_BATCH_SIZE)
+              const afterSequence = options.useDeltaCursors
+                ? Object.fromEntries(batch.flatMap(agentId => {
+                    const cursor = latestOutlineBases.get(agentId)?.delta_cursor
+                    return cursor ? [[agentId, cursor]] : []
+                  }))
+                : {}
+              let response: Record<string, unknown>
+              let pageBlobs = !options.includePrefetchedContent
+              try {
+                response = await active.send<Record<string, unknown>>(
+                  getSessionHistoryOutlineRequest(deps.roomId, batch, 2, null, options.includePrefetchedContent, afterSequence),
+                )
+              } catch (error) {
+                if (!options.fallbackWithoutPrefetch || !current(epoch) || endedRefusal(error) || isKernelAwayMessage(reason(error))) throw error
+                response = await active.send<Record<string, unknown>>(
+                  getSessionHistoryOutlineRequest(deps.roomId, batch, 2, null, false, {}),
+                )
+                pageBlobs = true
+              }
+              if (!current(epoch)) return false
+              const outline = parseSessionHistoryOutlineResponse(response, options.useDeltaCursors ? latestOutlineBases : undefined)
+              const remaining = outline.remaining_agent_ids ?? []
+              const remainingSet = remaining.length > 0 ? new Set(remaining) : null
+              const pageAsked = remainingSet ? batch.filter(id => !remainingSet.has(id)) : batch
+              merge(outline, pageAsked, false, pageBlobs)
+              if (remaining.length > 0) {
+                if ((outline.agents?.length ?? 0) === 0 || (batch.length > 0 && remaining.length >= batch.length)) {
+                  throw new Error("The machine did not make progress loading Room history.")
+                }
+                pending.unshift(...remaining)
+              }
+            }
+            return true
+          }
           // The agents are known from the last read, so the history is asked for with the state instead of after it.
           const known = wanted()
           if (!what.state && known.length > 0) {
@@ -870,20 +919,16 @@ export function startRoomSession(deps: {
             const produced = what.agents ? known.filter(id => what.agents!.has(id)) : known
             const asked = produced.length > 0 ? produced : known
             // Two turns stay joined to the held transcript when the next prompt starts.
-            const afterSequence = Object.fromEntries(asked.flatMap(agentId => {
-              const cursor = latestOutlineBases.get(agentId)?.delta_cursor
-              return cursor ? [[agentId, cursor]] : []
-            }))
-            const response = await active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, asked, 2, null, false, afterSequence))
-            if (!current(epoch)) return
-            merge(parseSessionHistoryOutlineResponse(response, latestOutlineBases), asked, false, true)
+            if (!(await loadOutlinePages(asked, { includePrefetchedContent: false, useDeltaCursors: true, fallbackWithoutPrefetch: false }))) return
             // Scoped to the agents asked (every agent when it asked for all): a history read that succeeds ends only a history failure for
             // those agents, never a state failure.
             readSucceeded({ state: false, history: true, agents: what.agents && produced.length > 0 ? new Set(asked) : null })
             if (!failing) set({ phase: "ready", error: null })
             return
           }
-          const early = what.history && known.length > 0 ? active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, known, 2, null, true, {})) : null
+          const early = what.history && known.length > 0 && known.length <= OUTLINE_AGENT_BATCH_SIZE
+            ? active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, known, 2, null, true, {}))
+            : null
           const interactionsAtRead = interactionRevision
           const readOrder = nextRoomStateReadOrder()
           const [stateResult, earlyResult] = await Promise.allSettled([active.send({ GetSessionState: { session_id: deps.roomId } }), early])
@@ -895,23 +940,25 @@ export function startRoomSession(deps: {
           if (what.history) historyChanges()
           // A state that only changed the Room's own parts leaves the history as it was, unless it brought an agent the history does not know.
           if (what.history || ids.some(id => !known.includes(id))) {
-            let history: Record<string, unknown>
-            let pageBlobs = false
             const reuseEarly = early !== null && ids.length === known.length && ids.every(id => known.includes(id))
             if (reuseEarly && earlyResult.status === "fulfilled" && earlyResult.value !== null) {
-              history = earlyResult.value
-            } else {
-              try {
-                if (reuseEarly && earlyResult.status === "rejected") throw earlyResult.reason
-                history = await active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, ids, 2, null, true, {}))
-              } catch (error) {
-                if (!current(epoch) || endedRefusal(error) || isKernelAwayMessage(reason(error))) throw error
-                history = await active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, ids, 2, null, false, {}))
-                pageBlobs = true
+              const earlyOutline = parseSessionHistoryOutlineResponse(earlyResult.value)
+              const remaining = earlyOutline.remaining_agent_ids ?? []
+              const remainingSet = remaining.length > 0 ? new Set(remaining) : null
+              merge(earlyOutline, remainingSet ? ids.filter(id => !remainingSet.has(id)) : ids, false, false)
+              if (remaining.length > 0) {
+                if ((earlyOutline.agents?.length ?? 0) === 0 || (ids.length > 0 && remaining.length >= ids.length)) {
+                  throw new Error("The machine did not make progress loading Room history.")
+                }
+                if (!(await loadOutlinePages(remaining, { includePrefetchedContent: true, useDeltaCursors: false, fallbackWithoutPrefetch: true }))) return
               }
+            } else if (reuseEarly && earlyResult.status === "rejected") {
+              const error = earlyResult.reason
+              if (!current(epoch) || endedRefusal(error) || isKernelAwayMessage(reason(error))) throw error
+              if (!(await loadOutlinePages(ids, { includePrefetchedContent: false, useDeltaCursors: false, fallbackWithoutPrefetch: false }))) return
+            } else {
+              if (!(await loadOutlinePages(ids, { includePrefetchedContent: true, useDeltaCursors: false, fallbackWithoutPrefetch: true }))) return
             }
-            if (!current(epoch)) return
-            merge(parseSessionHistoryOutlineResponse(history), ids, false, pageBlobs)
           }
           readSucceeded({ state: true, history: what.history, agents: null })
           if (!failing) set({ phase: "ready", error: null })

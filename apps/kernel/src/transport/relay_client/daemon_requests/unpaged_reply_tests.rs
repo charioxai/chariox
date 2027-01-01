@@ -379,3 +379,344 @@ fn browser_and_computer_screenshots_above_the_reply_ceiling_are_sent() {
         );
     }
 }
+
+#[tokio::test]
+async fn outline_for_a_large_room_is_paged_under_the_reply_ceiling() {
+    const AGENTS: u32 = 2200;
+    let asker = Asker::new(AGENTS);
+    let session_id = asker.session_id.clone();
+    let all_ids: Vec<String> = (0..AGENTS).map(|i| format!("agent-{i}")).collect();
+
+    // Ask for the entire 2,200-agent Room outline at once over the relay (1 MiB ceiling).
+    // The kernel must bound each page cleanly under MAX_REPLY_BYTES and return remaining_agent_ids.
+    let mut pending = all_ids.clone();
+    let mut received = std::collections::BTreeSet::new();
+    let mut pages = 0usize;
+    while !pending.is_empty() {
+        pages += 1;
+        assert!(pages <= 200, "outline paging failed to make progress");
+        let (answer, size) = asker
+            .send(LocalDaemonRequest::GetSessionHistoryOutline(
+                crate::local::GetSessionHistoryOutlineRequest {
+                    session_id: session_id.clone(),
+                    agent_ids: Some(pending.clone()),
+                    latest_prompt_count: Some(2),
+                    cursor: None,
+                    after_sequence: None,
+                    include_prefetched_content: pages == 1,
+                },
+            ))
+            .await
+            .expect("paged outline must succeed under 1 MiB relay ceiling");
+        assert!(
+            size <= MAX_REPLY_BYTES,
+            "outline page {pages} exceeded MAX_REPLY_BYTES: {size} bytes"
+        );
+        let LocalDaemonResponse::SessionHistoryOutline {
+            agents,
+            remaining_agent_ids,
+            ..
+        } = answer
+        else {
+            panic!("expected SessionHistoryOutline");
+        };
+        assert!(
+            !agents.is_empty(),
+            "outline page {pages} returned no agents"
+        );
+        for agent in agents {
+            assert!(
+                received.insert(agent.agent_id.clone()),
+                "duplicate agent {} in paged outline",
+                agent.agent_id
+            );
+        }
+        assert!(
+            remaining_agent_ids.len() < pending.len(),
+            "remaining_agent_ids must strictly shrink each page"
+        );
+        pending = remaining_agent_ids;
+    }
+    assert!(
+        pages > 1,
+        "2,200 agents must be split across multiple outline pages"
+    );
+    assert_eq!(received.len(), AGENTS as usize);
+}
+
+#[tokio::test]
+async fn mutations_on_a_large_room_succeed_under_the_reply_ceiling() {
+    const AGENTS: u32 = 2200;
+    let asker = Asker::new(AGENTS);
+    let session_id = asker.session_id.clone();
+
+    // Confirm the fixture Room itself is over 1 MiB as a full SessionState snapshot.
+    let (_, full_size) = asker
+        .send(LocalDaemonRequest::GetSessionState(
+            crate::local::GetSessionStateRequest {
+                session_id: session_id.clone(),
+            },
+        ))
+        .await
+        .expect("large Room state snapshot");
+    assert!(full_size > MAX_REPLY_BYTES, "fixture must exceed 1 MiB");
+
+    let first_agent = format!("agent-{}", 0);
+    let second_agent = format!("agent-{}", 1);
+
+    // 1. HideAgent
+    let (resp, size) = asker
+        .send(LocalDaemonRequest::HideAgent(
+            crate::local::HideAgentRequest {
+                session_id: session_id.clone(),
+                agent_id: first_agent.clone(),
+                hidden: true,
+            },
+        ))
+        .await
+        .expect("HideAgent on >1 MiB Room must succeed under 1 MiB ceiling");
+    assert!(size <= MAX_REPLY_BYTES, "HideAgent reply too large: {size}");
+    let LocalDaemonResponse::AgentHidden { session, agent } = resp else {
+        panic!("expected AgentHidden");
+    };
+    assert_eq!(session.id(), session_id);
+    assert!(agent.hidden());
+
+    // 2. AliasAgent
+    let (resp, size) = asker
+        .send(LocalDaemonRequest::AliasAgent(
+            crate::local::AliasAgentRequest {
+                session_id: session_id.clone(),
+                agent_id: second_agent.clone(),
+                alias: "renamed-worker".into(),
+            },
+        ))
+        .await
+        .expect("AliasAgent on >1 MiB Room must succeed under 1 MiB ceiling");
+    assert!(
+        size <= MAX_REPLY_BYTES,
+        "AliasAgent reply too large: {size}"
+    );
+    let LocalDaemonResponse::AgentAliased { session, agent } = resp else {
+        panic!("expected AgentAliased");
+    };
+    assert_eq!(session.id(), session_id);
+    assert_eq!(agent.alias(), Some("renamed-worker"));
+
+    // 3. UpdateAgentConfig
+    let update_config_req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+        "UpdateAgentConfig": {
+            "session_id": session_id,
+            "agent_id": second_agent,
+            "instructions": "stay focused"
+        }
+    }))
+    .unwrap();
+    let (resp, size) = asker
+        .send(update_config_req)
+        .await
+        .expect("UpdateAgentConfig on >1 MiB Room must succeed under 1 MiB ceiling");
+    assert!(
+        size <= MAX_REPLY_BYTES,
+        "UpdateAgentConfig reply too large: {size}"
+    );
+    assert!(matches!(
+        resp,
+        LocalDaemonResponse::AgentConfigUpdated { .. }
+    ));
+
+    // 4. SetRoomPinned
+    let (resp, size) = asker
+        .send(LocalDaemonRequest::SetRoomPinned(
+            crate::local::SetRoomPinnedRequest {
+                session_id: session_id.clone(),
+                pinned: true,
+            },
+        ))
+        .await
+        .expect("SetRoomPinned on >1 MiB Room must succeed under 1 MiB ceiling");
+    assert!(
+        size <= MAX_REPLY_BYTES,
+        "SetRoomPinned reply too large: {size}"
+    );
+    let LocalDaemonResponse::RoomPinned { session } = resp else {
+        panic!("expected RoomPinned");
+    };
+    assert_eq!(session.id(), session_id);
+    assert!(session.pinned());
+
+    // 5. AliasSession
+    let (resp, size) = asker
+        .send(LocalDaemonRequest::AliasSession(
+            crate::local::AliasSessionRequest {
+                session_id: session_id.clone(),
+                alias: "large_room_renamed".into(),
+            },
+        ))
+        .await
+        .expect("AliasSession on >1 MiB Room must succeed under 1 MiB ceiling");
+    assert!(
+        size <= MAX_REPLY_BYTES,
+        "AliasSession reply too large: {size}"
+    );
+    let LocalDaemonResponse::SessionAliased { session } = resp else {
+        panic!("expected SessionAliased");
+    };
+    assert_eq!(session.alias(), Some("large_room_renamed"));
+
+    // 6. CreateSessionInvite + RevokeSessionInvite
+    let (resp, size) = asker
+        .send(LocalDaemonRequest::CreateSessionInvite(
+            crate::local::CreateSessionInviteRequest {
+                session_id: session_id.clone(),
+                expires_in_ms: None,
+                max_uses: Some(1),
+                collaboration_level: crate::session::CollaborationLevel::Transparent,
+            },
+        ))
+        .await
+        .expect("CreateSessionInvite on >1 MiB Room must succeed under 1 MiB ceiling");
+    assert!(
+        size <= MAX_REPLY_BYTES,
+        "CreateSessionInvite reply too large: {size}"
+    );
+    let LocalDaemonResponse::SessionInviteCreated { invite, session } = resp else {
+        panic!("expected SessionInviteCreated");
+    };
+    assert_eq!(session.id(), session_id);
+    let (_, size) = asker
+        .send(LocalDaemonRequest::RevokeSessionInvite(
+            crate::local::RevokeSessionInviteRequest {
+                session_id: session_id.clone(),
+                invite_ref: invite.invite.invite_id().to_string(),
+            },
+        ))
+        .await
+        .expect("RevokeSessionInvite on >1 MiB Room must succeed under 1 MiB ceiling");
+    assert!(
+        size <= MAX_REPLY_BYTES,
+        "RevokeSessionInvite reply too large: {size}"
+    );
+
+    // 7. CreateWorkflow (workflow mutations must carry workflows without the 2,200-agent roster!)
+    let (resp, size) = asker
+        .send(LocalDaemonRequest::CreateWorkflow(
+            crate::local::CreateWorkflowRequest {
+                session_id: session_id.clone(),
+                alias: Some("large-room-wf".into()),
+            },
+        ))
+        .await
+        .expect("CreateWorkflow on >1 MiB Room must succeed under 1 MiB ceiling");
+    assert!(
+        size <= MAX_REPLY_BYTES,
+        "CreateWorkflow reply too large: {size}"
+    );
+    let LocalDaemonResponse::WorkflowCreated { workflow, session } = resp else {
+        panic!("expected WorkflowCreated");
+    };
+    assert_eq!(session.id(), session_id);
+    assert!(
+        session
+            .workflows()
+            .iter()
+            .any(|wf| wf.id() == workflow.id()),
+        "workflow mutation reply must still carry the Room's workflows"
+    );
+
+    // 8. ResolveSession
+    let (resp, size) = asker
+        .send(LocalDaemonRequest::ResolveSession(
+            crate::local::ResolveSessionRequest {
+                session_ref: session_id.clone(),
+                workspace_id: None,
+            },
+        ))
+        .await
+        .expect("ResolveSession on >1 MiB Room must succeed under 1 MiB ceiling");
+    assert!(
+        size <= MAX_REPLY_BYTES,
+        "ResolveSession reply too large: {size}"
+    );
+    let LocalDaemonResponse::SessionResolved { session } = resp else {
+        panic!("expected SessionResolved");
+    };
+    assert_eq!(session.id(), session_id);
+
+    // 9. EndSession -> RestoreSession -> DeleteSession
+    let (resp, size) = asker
+        .send(LocalDaemonRequest::EndSession(
+            crate::local::EndSessionRequest {
+                session_id: session_id.clone(),
+            },
+        ))
+        .await
+        .expect("EndSession on >1 MiB Room must succeed under 1 MiB ceiling");
+    assert!(
+        size <= MAX_REPLY_BYTES,
+        "EndSession reply too large: {size}"
+    );
+    let LocalDaemonResponse::SessionEnded { session } = resp else {
+        panic!("expected SessionEnded");
+    };
+    assert_eq!(session.status(), crate::session::SessionStatus::Ended);
+
+    let (resp, size) = asker
+        .send(LocalDaemonRequest::RestoreSession(
+            crate::local::RestoreSessionRequest {
+                session_id: session_id.clone(),
+            },
+        ))
+        .await
+        .expect("RestoreSession on >1 MiB Room must succeed under 1 MiB ceiling");
+    assert!(
+        size <= MAX_REPLY_BYTES,
+        "RestoreSession reply too large: {size}"
+    );
+    let LocalDaemonResponse::SessionRestored { session } = resp else {
+        panic!("expected SessionRestored");
+    };
+    assert_eq!(session.id(), session_id);
+
+    let (resp, size) = asker
+        .send(LocalDaemonRequest::DeleteSession(
+            crate::local::DeleteSessionRequest {
+                session_ref: session_id.clone(),
+                workspace_id: None,
+            },
+        ))
+        .await
+        .expect("DeleteSession on >1 MiB Room must succeed under 1 MiB ceiling");
+    assert!(
+        size <= MAX_REPLY_BYTES,
+        "DeleteSession reply too large: {size}"
+    );
+    let LocalDaemonResponse::SessionDeleted { session } = resp else {
+        panic!("expected SessionDeleted");
+    };
+    assert_eq!(session.id(), session_id);
+}
+
+#[test]
+fn large_direct_browser_client_response_uses_event_lane() {
+    let small = chariox_relay::protocol::RelayEnvelope::ClientResponse {
+        request_id: "r-small".into(),
+        encrypted_response: Some(EncryptedRelayPayload {
+            sender_public_key: "pk".into(),
+            nonce: "n".into(),
+            ciphertext: "a".repeat(1024),
+        }),
+        error: None,
+    };
+    let large = chariox_relay::protocol::RelayEnvelope::ClientResponse {
+        request_id: "r-large".into(),
+        encrypted_response: Some(EncryptedRelayPayload {
+            sender_public_key: "pk".into(),
+            nonce: "n".into(),
+            ciphertext: "a".repeat(128 * 1024),
+        }),
+        error: None,
+    };
+    assert!(!super::super::relay_envelope_uses_event_lane(&small));
+    assert!(super::super::relay_envelope_uses_event_lane(&large));
+}

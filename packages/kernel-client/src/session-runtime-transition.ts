@@ -124,14 +124,16 @@ export const DEFAULT_CANCELLATION_REQUESTED_STATUS_LINE = "Cancellation requeste
 
 export function sessionFocusedAgentId<TAgent extends { id: string; visible_in_freeform?: boolean; archived?: boolean }>(
   session: {
-    readonly agents: readonly TAgent[]
+    readonly agents?: readonly TAgent[]
     readonly focused_agent_id?: string | null
   },
 ): string | null {
   const focusedAgentId = session.focused_agent_id?.trim()
   if (focusedAgentId) {
+    if (!Array.isArray(session.agents)) return focusedAgentId
     return session.agents.some((agent) => agent.id === focusedAgentId && agent.archived !== true) ? focusedAgentId : null
   }
+  if (!Array.isArray(session.agents)) return null
   // No focus this client can see. The kernel hides a focus agent the viewer
   // may not see (another member's agent, for a private collaborator), and
   // marks the agents it hides; such a viewer addresses its own first agent.

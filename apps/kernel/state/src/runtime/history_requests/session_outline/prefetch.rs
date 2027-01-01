@@ -9,8 +9,9 @@ pub fn prefetch_outline_blobs(
     session_id: &str,
     agents: &mut [SessionHistoryOutlineAgent],
     imports: &BTreeMap<String, ExternalProviderImportMetadata>,
+    max_bytes: usize,
 ) -> Result<(), DaemonError> {
-    let mut remaining_bytes = MAX_PREFETCH_BYTES;
+    let mut remaining_bytes = max_bytes.min(MAX_PREFETCH_BYTES);
     for agent in agents {
         let blobs = selected_blobs(agent);
         let mut pages = Vec::new();
