@@ -18,7 +18,7 @@ fn record(store: &DurableKernelStateStore, event: InboxEvent) -> InboxEvent {
 fn end(agent: &str, task: &str, extra: Value) -> InboxEvent {
     let mut payload = json!({
         "child_agent_id": agent, "child_alias": agent, "child_task_id": task,
-        "success": true, "assigned_by": LEAD, "public_answer": {"excerpt":"The same words."}
+        "success": true, "public_answer": {"excerpt":"The same words."}
     });
     payload
         .as_object_mut()
@@ -65,10 +65,15 @@ fn fifteen_finishes_from_two_agents_need_four_wakes_even_after_restart() {
                 7 => json!({"success": false}),
                 11 => json!({"deadline_reached": true, "success": false}),
                 2 | 9 => json!({"continues_in_task":"next"}),
-                5 | 12 => json!({"assigned_by":"other"}),
-                _ => json!({"background_work_still_running":["count apples"]}),
+                5 | 12 => json!({}),
+                _ => json!({"notify":"results","background_work_still_running":["count apples"]}),
             };
-            let row = record(&store, end(from, &n.to_string(), details));
+            let task = if matches!(n, 4 | 15) {
+                format!("spawn-prompt-{from}")
+            } else {
+                n.to_string()
+            };
+            let row = record(&store, end(from, &task, details));
             if let Some(first) = front(&store) {
                 assert_eq!(first.sequence, row.sequence);
                 wakes.push(n);
@@ -88,17 +93,17 @@ fn fifteen_finishes_from_two_agents_need_four_wakes_even_after_restart() {
 #[test]
 fn unrelated_inbox_work_is_not_the_parents_assignment() {
     let f = tests::Fixture::new();
-    for (id, sender) in [
-        ("note", json!("other")),
-        ("timer", Value::Null),
-        ("receipt", Value::Null),
-    ] {
-        record(&f.store, end("elm", id, json!({"assigned_by":sender})));
+    for id in ["note", "timer", "receipt"] {
+        record(&f.store, end("elm", id, json!({})));
     }
     assert!(front(&f.store).is_none());
     let own = record(
         &f.store,
-        end("elm", "own", json!({"other_tasks_unfinished":true})),
+        end(
+            "elm",
+            "spawn-prompt-elm",
+            json!({"other_tasks_unfinished":true}),
+        ),
     );
     assert_eq!(front(&f.store), Some(own));
 }
@@ -131,10 +136,10 @@ fn a_message_to_the_leader_and_the_same_turns_end_wake_only_once() {
     let first = front(&f.store).unwrap();
     assert_eq!(first.kind, "message");
     handled(&f.store, &first);
-    record(&f.store, end("elm", "pick", json!({})));
+    record(&f.store, end("elm", "pick", json!({"notify":"results"})));
     assert!(front(&f.store).is_none());
     assert_eq!(f.store.agent_inbox(ROOM, LEAD, 0).unwrap().len(), 2);
-    let next = record(&f.store, end("elm", "later", json!({})));
+    let next = record(&f.store, end("elm", "later", json!({"notify":"results"})));
     assert_eq!(front(&f.store), Some(next));
 }
 
@@ -192,7 +197,14 @@ fn an_open_assignment_without_work_or_a_question_needs_one_plain_notice() {
 #[test]
 fn worked_since_is_quiet_except_for_an_unseen_failure() {
     let f = tests::Fixture::new();
-    record(&f.store, end("ash", "old", json!({"worked_since":true})));
+    record(
+        &f.store,
+        end(
+            "ash",
+            "old",
+            json!({"worked_since":true,"notify":"every_turn"}),
+        ),
+    );
     let failed = record(
         &f.store,
         end(
@@ -265,16 +277,11 @@ fn the_accepted_brief_in_another_room_decides_which_finish_may_wake() {
             state: "accepted".into(),
             now: 3,
         });
-        let mut finish = end(
+        let finish = end(
             "elm",
             &id,
             json!({"child_room_id":"orchard","waiting":running}),
         );
-        finish
-            .payload
-            .as_object_mut()
-            .unwrap()
-            .remove("assigned_by");
         let row = record(&f.store, finish);
         assert_eq!(front(&f.store).is_some(), wakes, "{n}");
         if wakes {
@@ -286,7 +293,7 @@ fn the_accepted_brief_in_another_room_decides_which_finish_may_wake() {
 #[test]
 fn the_quiet_outcome_cannot_lead_or_block_an_urgent_delivery() {
     let f = tests::Fixture::new();
-    let mut progress = end("ash", "ongoing", json!({"waiting":true}));
+    let mut progress = end("ash", "ongoing", json!({"notify":"results","waiting":true}));
     progress.urgent = true;
     record(&f.store, progress);
     assert!(f
@@ -326,16 +333,11 @@ fn the_quiet_outcome_cannot_lead_or_block_an_urgent_delivery() {
 #[test]
 fn an_existing_spawn_brief_still_reports_its_result_by_default() {
     let f = tests::Fixture::new();
-    let mut finish = end(
+    let finish = end(
         "elm",
         "spawn-prompt-elm",
         json!({"child_room_id":"orchard"}),
     );
-    finish
-        .payload
-        .as_object_mut()
-        .unwrap()
-        .remove("assigned_by");
     let row = record(&f.store, finish);
     assert_eq!(front(&f.store), Some(row));
 }
@@ -409,21 +411,11 @@ fn a_peer_result_sent_by_message_is_not_a_second_wake() {
 #[test]
 fn the_person_can_ask_for_one_result_without_following_the_next_prompt() {
     let f = tests::Fixture::new();
-    let mut selected = end("ash", "pick", json!({"notify":"results"}));
-    selected
-        .payload
-        .as_object_mut()
-        .unwrap()
-        .remove("assigned_by");
+    let selected = end("ash", "pick", json!({"notify":"results"}));
     let result = record(&f.store, selected);
     assert_eq!(front(&f.store), Some(result.clone()));
     handled(&f.store, &result);
-    let mut ordinary = end("ash", "rest", json!({}));
-    ordinary
-        .payload
-        .as_object_mut()
-        .unwrap()
-        .remove("assigned_by");
+    let ordinary = end("ash", "rest", json!({}));
     let receipt = record(&f.store, ordinary);
     assert!(receipt.quiet_notice());
     assert!(front(&f.store).is_none());
