@@ -19,6 +19,9 @@ pub struct AttachWorkflowNotificationRequest {
     pub session_id: String,
     pub source_id: String,
     pub publication_ref: String,
+    /// Omit to keep the current settings. An explicit empty list selects everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<NotificationOptionValue>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

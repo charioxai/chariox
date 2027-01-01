@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useRef, useState } from "react"
-import { defaultAssistantOf, subscribeToUpdates, type FeedRecipient, type Navigator, type OutlineKernel, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { defaultAssistantOf, feedDeliveryLink, subscribeToUpdates, type FeedRecipient, type Navigator, type OutlineKernel, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { ActionButton } from "../../design-system/ActionButton.js"
 import { ChoiceRow } from "../choice-row.js"
 import { Overlay } from "../overlay.js"
@@ -58,15 +58,15 @@ export function FeedSubscribe({ navigator, kernels, machine, assistants = [], fr
   const sending = useRef(false)
   const [error, setError] = useState("")
   const receiver = kernels.find(item => item.id === recipient?.kernel)
-  const connected = receiver?.connectivity.state === "connected" && machine.connectivity.state === "connected"
+  const link = feedDeliveryLink(machine, receiver)
   const valid = recipient && projects.some(p => p.value === project)
   async function save() {
-    if (sending.current || !recipient || !valid || !connected || receiver?.connectivity.state !== "connected") return
+    if (sending.current || !recipient || !valid || !link) return
     sending.current = true
     setBusy(true)
     setError("")
     try {
-      await subscribeToUpdates(navigator.requestKernel, machine.id, project, recipient, level === "security", receiver.connectivity.protocol)
+      await subscribeToUpdates(navigator.requestKernel, machine.id, project, recipient, level === "security", link.protocol)
       saved()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Couldn’t subscribe. Check the connection and try again.")
@@ -75,7 +75,7 @@ export function FeedSubscribe({ navigator, kernels, machine, assistants = [], fr
     }
   }
   const hint = !projects.length ? "Open a project to follow its libraries." : !targets.length ? "Add an assistant, agent or workflow first."
-    : recipient && !connected ? "Connect the project and recipient machines to save this subscription."
+    : recipient && !link ? "Connect the project and recipient machines to save this subscription."
     : "Your list of libraries stays on the project machine."
   return <Overlay label="Software updates" className="app-popup work-editor-popup short-sheet" layer="app-popup-layer" onClose={() => { if (!sending.current) close() }}>
     <div className="app-popup-body feed-subscribe" data-feed-subscribe="">
@@ -96,7 +96,7 @@ export function FeedSubscribe({ navigator, kernels, machine, assistants = [], fr
       <small role="status">{error || hint}</small>
       <div className="feed-actions">
         <ActionButton kind="secondary" data-feed-cancel="" disabled={busy} onClick={close}>Cancel</ActionButton>
-        <ActionButton kind="inverted" disabled={busy || !valid || !connected} onClick={() => void save()}>Subscribe</ActionButton>
+        <ActionButton kind="inverted" disabled={busy || !valid || !link} onClick={() => void save()}>Subscribe</ActionButton>
       </div>
     </div>
   </Overlay>

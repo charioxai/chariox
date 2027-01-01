@@ -125,6 +125,7 @@ async fn pair(name: &str) -> Pair {
 impl Pair {
     fn attach(&self) -> LocalDaemonRequest {
         LocalDaemonRequest::AttachWorkflowNotification(AttachWorkflowNotificationRequest {
+            options: None,
             session_id: self.target.session.clone(),
             source_id: self.source_id.clone(),
             publication_ref: self.publication.clone(),

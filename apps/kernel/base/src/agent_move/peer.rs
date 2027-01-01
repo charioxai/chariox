@@ -154,7 +154,7 @@ mod tests {
         let bytes = include_bytes!("protocol-639-241.json");
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "20ae55a3555d3151eea2305bf0f2fb41228bca1736755e4dc0bb9a86f20d57c3"
+            "6ba97aaf334ca6d3feb3093c706a5983cc9fc593ed7320687b786a055a3e6814"
         );
         let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(

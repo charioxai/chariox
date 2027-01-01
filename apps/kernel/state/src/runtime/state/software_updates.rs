@@ -27,6 +27,26 @@ impl KernelRuntimeOwnedState {
         software_updates::register(&self.durable_state_store, &home, &project)
     }
 
+    /// Populate the owner's picker without opening a project folder. Discovery
+    /// shares the same project identity as matching, even after a rename.
+    pub fn ensure_project_feed_sources(
+        &self,
+        owner: &str,
+        stored: &[WorkflowNotificationSource],
+    ) -> Result<(), DaemonError> {
+        let home = self.config_projection.snapshot().daemon_id;
+        if !self.config_projection.is_kernel_owner(&home, owner) {
+            return Ok(());
+        }
+        for project in self.session_store.list_projects(owner, false) {
+            self.register_notification_source_if_changed(
+                stored,
+                software_updates::project_source(&home, &project),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Run off the request thread after the same public batch reaches every machine.
     /// No local lookup result becomes part of a remote subscription or a fetch.
     pub fn apply_software_updates(&self, owner: &str, facts: &[Value]) -> Result<(), DaemonError> {

@@ -39,8 +39,19 @@ pub fn register(
     if project.status() != RuntimeProjectStatus::Active {
         return Err(error("Open the project before subscribing"));
     }
+    let source = project_source(kernel, project);
+    match store.notify(NotificationOperation::Register(SourceAdmission {
+        source,
+        workflow_json: String::new(),
+    }))? {
+        NotificationOutcome::Source(s) => Ok(s),
+        _ => Err(error("Could not register the project's feed")),
+    }
+}
+
+pub fn project_source(kernel: &str, project: &RuntimeProject) -> WorkflowNotificationSource {
     let id = identity(kernel, project);
-    let source = WorkflowNotificationSource {
+    WorkflowNotificationSource {
         kind: NotificationSourceKind::Feed,
         source_id: id.clone(),
         owner_user_id: project.owner_user_id().into(),
@@ -59,13 +70,6 @@ pub fn register(
             label: "Security only".into(),
             kind: chariox_app_package::EventOptionType::Boolean,
         }],
-    };
-    match store.notify(NotificationOperation::Register(SourceAdmission {
-        source,
-        workflow_json: String::new(),
-    }))? {
-        NotificationOutcome::Source(s) => Ok(s),
-        _ => Err(error("Could not register the project's feed")),
     }
 }
 

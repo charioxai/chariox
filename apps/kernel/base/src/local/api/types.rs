@@ -1033,4 +1033,5 @@ pub use workspace::*;
 /// Local 1138 (Build 6 local trial; relay peer 494): joins Build 5 + local 1137 (provider table login_methods/reports_usage_meters) + row 2739 (durable ClearDefault) + peer 494 (row 3025 PeerAgentSubscribed.alias).
 /// Local 1144 (row 2924, relay peer unchanged): adds `prompt.hide` to the compiled shell UI catalogue so agents can hide and show the desktop prompt area.
 /// Local 1166 (relay peer 504) adds the feed notification source kind.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1166;
+/// Local 1168 allows a workflow to select notification options on its own kernel.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1168;

@@ -42,6 +42,7 @@ fn register(f: &Fixture, workflow: &str) -> LocalDaemonRequest {
 
 fn attach(f: &Fixture, source: &str, publication: &str) -> LocalDaemonRequest {
     LocalDaemonRequest::AttachWorkflowNotification(AttachWorkflowNotificationRequest {
+        options: None,
         session_id: f.session.clone(),
         source_id: source.into(),
         publication_ref: publication.into(),

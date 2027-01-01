@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { attachWorkflowNotificationRequest, createAgentNotificationTriggerRequest, listWorkflowNotificationsRequest } from "@chariox/kernel-client/notifications"
 import { listWorkflowPublicationsRequest } from "@chariox/kernel-transport/workflow-requests"
+import type { OutlineKernel } from "./navigator/outline.js"
 import type { KernelId, KernelRequest } from "./platform/kernel-link.js"
 import { records, record } from "./room/room-state.js"
 
@@ -11,6 +12,13 @@ export interface FeedRecipient {
   readonly kind: "assistant" | "agent" | "workflow"
   readonly id: string
   readonly name: string
+}
+
+type FeedMachine = Pick<OutlineKernel, "connectivity">
+
+export function feedDeliveryLink(project: FeedMachine, recipient: FeedMachine | undefined) {
+  const link = recipient?.connectivity
+  return project.connectivity.state === "connected" && link?.state === "connected" ? link : null
 }
 
 type Send = (kernel: KernelId, request: KernelRequest) => Promise<Record<string, unknown>>

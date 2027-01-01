@@ -121,6 +121,7 @@ async fn reconnect_drill() {
         .unwrap();
     let attach = || {
         LocalDaemonRequest::AttachWorkflowNotification(AttachWorkflowNotificationRequest {
+            options: None,
             session_id: target.session.clone(),
             source_id: source_record.source_id.clone(),
             publication_ref: bp.clone(),

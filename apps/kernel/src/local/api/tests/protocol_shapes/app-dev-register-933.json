@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1166,
+  "local_protocol": 1168,
   "requests": [
     {
       "BeginAppInstall": {

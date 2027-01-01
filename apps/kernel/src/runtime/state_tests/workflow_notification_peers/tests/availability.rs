@@ -505,9 +505,14 @@ async fn full_inventory_drill() {
             .collect::<Vec<_>>()
     };
     let listed = cached(&drill);
-    // Row 1223: the person's cards are the kernel's own source, outside the limit like the Room's.
+    // Kernel sources must not consume any of the 1,024 user slots.
+    let feeds = listed
+        .iter()
+        .filter(|s| s.kind == crate::local::NotificationSourceKind::Feed)
+        .count();
+    assert_eq!(feeds, 1);
     assert_eq!(
-        listed.len(),
+        listed.len() - feeds,
         1026,
         "1,024 sources, the Room's own and the person's cards"
     );

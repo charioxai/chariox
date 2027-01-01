@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import test from "node:test"
 import assert from "node:assert/strict"
-import { subscribeToUpdates, type FeedRecipient } from "./feed-subscriptions.js"
+import { feedDeliveryLink, subscribeToUpdates, type FeedRecipient } from "./feed-subscriptions.js"
 import type { KernelId, KernelRequest } from "./platform/kernel-link.js"
 
 const garden = "garden" as KernelId
@@ -48,4 +48,15 @@ test("a missing project or older workflow receiver never becomes an unfiltered s
   const { send, writes } = machine([{ ...source, available: false }])
   await assert.rejects(subscribeToUpdates(send, garden, "project", recipient, true, 1168), /project/)
   assert.equal(writes.length, 0)
+})
+
+test("a feed needs both machines and uses the recipient’s current protocol for choices", () => {
+  const local = { connectivity: { state: "connected", protocol: 1168 } } as const
+  const remote = { connectivity: { state: "connected", protocol: 1167 } } as const
+  const pending = { connectivity: { state: "connecting" } } as const
+  assert.equal(feedDeliveryLink(local, undefined), null)
+  assert.equal(feedDeliveryLink(local, pending), null)
+  assert.equal(feedDeliveryLink(pending, remote), null)
+  assert.equal(feedDeliveryLink(local, remote)?.protocol, 1167)
+  assert.equal(feedDeliveryLink(remote, local)?.protocol, 1168)
 })

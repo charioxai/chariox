@@ -103,6 +103,7 @@ fn r6_source_listeners_include_a_consumer_in_another_room() {
     runtime
         .execute_workflow_notification_request(
             LocalDaemonRequest::AttachWorkflowNotification(AttachWorkflowNotificationRequest {
+                options: None,
                 session_id: consumer_room.clone(),
                 source_id: source.source_id.clone(),
                 publication_ref: publication,
@@ -218,6 +219,7 @@ fn same_kernel_router_queues_ordinary_prompt_and_missing_source_is_visible() {
     };
     let attach =
         LocalDaemonRequest::AttachWorkflowNotification(AttachWorkflowNotificationRequest {
+            options: None,
             session_id: f.session.clone(),
             source_id: source.source_id,
             publication_ref: bp,
@@ -386,6 +388,7 @@ async fn external_grant_notification_subscription_ends_with_its_grant() {
         };
         let attach = |publication_ref: &str| {
             LocalDaemonRequest::AttachWorkflowNotification(AttachWorkflowNotificationRequest {
+                options: None,
                 session_id: f.session.clone(),
                 source_id: source.source_id.clone(),
                 publication_ref: publication_ref.into(),
@@ -499,6 +502,7 @@ async fn a_workflow_occurrence_held_by_a_pause_reads_as_delivered_after_resume()
     kernel
         .execute_workflow_notification_request(
             LocalDaemonRequest::AttachWorkflowNotification(AttachWorkflowNotificationRequest {
+                options: None,
                 session_id: f.session.clone(),
                 source_id: source.source_id,
                 publication_ref: bp,
@@ -613,6 +617,7 @@ async fn revoked_grant_fences_an_already_selected_accepted_notification() {
     };
     let external =
         LocalDaemonRequest::AttachWorkflowNotification(AttachWorkflowNotificationRequest {
+            options: None,
             session_id: f.session.clone(),
             source_id: source.source_id.clone(),
             publication_ref: granted,
@@ -954,5 +959,82 @@ fn a02_security_g11_workflow_child_binds_only_the_invoking_task() {
         "another parent invocation cannot consume this child result"
     );
     drop(runtime);
+    cleanup(f);
+}
+
+#[test]
+fn software_updates_workflow_attach_applies_security_only_from_the_first_delivery() {
+    use crate::session::{RuntimeProject, RuntimeProjectKind};
+    use serde_json::json;
+    let mut f = Fixture::new();
+    let (_, _, publication) = f.workflow("notify");
+    let state = runtime(&mut f);
+    let project = RuntimeProject::new(
+        "garden",
+        "local",
+        f.root.to_str().unwrap(),
+        "Garden",
+        RuntimeProjectKind::Named,
+    );
+    state.owned.session_store.restore_projects(vec![project]);
+    let source = state
+        .owned
+        .software_updates_source("local", "garden")
+        .unwrap();
+    let request = |security: serde_json::Value| {
+        serde_json::from_value::<LocalDaemonRequest>(json!({
+            "AttachWorkflowNotification": {
+                "session_id": f.session,
+                "source_id": source.source_id,
+                "publication_ref": publication,
+                "options": [{"name": "security", "value": security}]
+            }
+        }))
+        .expect("workflow attachments accept declared choices")
+    };
+    assert!(state
+        .execute_workflow_notification_request(request(json!("true")), "local")
+        .is_err());
+    assert!(f
+        .store
+        .notification_subscriptions("local")
+        .unwrap()
+        .is_empty());
+    let LocalDaemonResponse::WorkflowNotificationAttached { subscription } = state
+        .execute_workflow_notification_request(request(json!(true)), "local")
+        .unwrap()
+    else {
+        panic!("expected an attached workflow")
+    };
+    std::fs::write(
+        f.root.join("package.json"),
+        r#"{"dependencies":{"pine-kit":"2.4.0"}}"#,
+    )
+    .unwrap();
+    let release =
+        json!({"kind":"release","ecosystem":"npm","package":"pine-kit","versions":["2.4.1"]});
+    let warning = json!({"kind":"advisory","id":"DEMO-1","modified":"2027-01-01T10:00:00Z",
+        "affected":[{"package":{"ecosystem":"npm","name":"pine-kit"},"range":"< 2.4.1"}]});
+    state
+        .owned
+        .apply_software_updates("local", &[release, warning])
+        .unwrap();
+    let pending = f.candidates(false);
+    assert_eq!(pending.len(), 2);
+    for (sub, envelope) in pending {
+        assert_eq!(sub.subscription_id, subscription.subscription_id);
+        f.store
+            .notify(
+                crate::durable_state::workflow_notifications::NotificationOperation::Accept {
+                    subscription: sub,
+                    envelope,
+                },
+            )
+            .unwrap();
+    }
+    let deliveries = f.candidates(true);
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].1.output.data()["security"], true);
+    drop(state);
     cleanup(f);
 }

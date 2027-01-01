@@ -178,11 +178,23 @@ impl KernelRuntimeState {
             self.owned
                 .ensure_owner_action_notification_source(&session)?;
         }
-        if !self.is_room_member_listing(&request, owner) {
+        let room_member = self.is_room_member_listing(&request, owner);
+        if !room_member {
             self.ensure_notification_profile_owner(owner)?;
         }
         let shared_access = self.notification_grant().is_some();
         let home = self.owned.config_projection.snapshot().daemon_id;
+        if !shared_access
+            && self.room_provider_origin.is_none()
+            && matches!(&request, LocalDaemonRequest::ListWorkflowNotifications(_))
+            && !room_member
+        {
+            let (stored, _, _) = self
+                .owned
+                .durable_state_store
+                .notification_inventory(owner)?;
+            self.owned.ensure_project_feed_sources(owner, &stored)?;
+        }
         self.owned
             .durable_state_store
             .with_workflow_runtime_transition_lock(|| {
@@ -313,6 +325,15 @@ impl KernelRuntimeState {
                         } else {
                             NotificationOperation::AttachToRemoteSource { subscription }
                         };
+                        if let Some(picked) = &request.options {
+                            operation = NotificationOperation::AttachWithOptions {
+                                attach: Box::new(operation),
+                                options: subscription_settings::picked_options(
+                                    &source.options,
+                                    picked,
+                                )?,
+                            };
+                        }
                         if let Some(grant) = self.notification_grant() {
                             operation = NotificationOperation::Granted {
                                 grant,
