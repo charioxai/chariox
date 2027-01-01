@@ -127,24 +127,49 @@ function installLandscapeHarness(t: TestContext, options: { readonly compact?: b
 
   let failFetch = Boolean(options.failFetch)
   const fetchedUrls: string[] = []
+  const fetchCalls: { readonly url: string; readonly priority: string | undefined }[] = []
+  const fetchGates = new Map<string, Deferred<void>>()
   const decodes: { readonly src: string; readonly fetchPriority: string; readonly gate: Deferred<void> }[] = []
   let blobSeq = 0
   const blobUrls = new Map<string, Blob>()
+  const blobSources = new Map<string, string>()
 
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit & { readonly priority?: string }) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
     fetchedUrls.push(url)
+    fetchCalls.push({ url, priority: init?.priority })
+    for (const [pattern, gate] of fetchGates) {
+      if (url.includes(pattern)) {
+        await gate.promise
+        break
+      }
+    }
+    if (init?.signal?.aborted) throw new DOMException("Aborted", "AbortError")
     if (failFetch) throw new Error("offline")
-    const bytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50])
-    return new Response(bytes, { status: 200, headers: { "content-type": "image/webp" } })
+    const isPreview = url.includes("-preview.")
+    const bytes = new Uint8Array(isPreview
+      ? [0x52, 0x49, 0x46, 0x46, 0x01, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]
+      : [0x52, 0x49, 0x46, 0x46, 0x02, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50])
+    const tag = new Blob([bytes], { type: "image/webp" })
+    ;(tag as Blob & { __testSourceUrl?: string }).__testSourceUrl = url
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "image/webp" }),
+      blob: async () => tag,
+    } as unknown as Response
   }) as typeof fetch
 
   URL.createObjectURL = (blob: Blob | MediaSource) => {
     const url = `blob:test-landscape-${++blobSeq}`
-    if (blob instanceof Blob) blobUrls.set(url, blob)
+    if (blob instanceof Blob) {
+      blobUrls.set(url, blob)
+      const srcUrl = (blob as Blob & { __testSourceUrl?: string }).__testSourceUrl
+      if (srcUrl) blobSources.set(url, srcUrl)
+    }
     return url
   }
-  URL.revokeObjectURL = (url: string) => { blobUrls.delete(url) }
+  URL.revokeObjectURL = (url: string) => { blobUrls.delete(url); blobSources.delete(url) }
 
   class ControllableImage {
     src = ""
@@ -208,8 +233,19 @@ function installLandscapeHarness(t: TestContext, options: { readonly compact?: b
 
   return {
     fetchedUrls,
+    fetchCalls,
+    fetchGates,
     decodes,
     blobUrls,
+    blobSources,
+    wallSource(wallCssValue: string): string {
+      const m = /^url\("([^"]+)"\)$/.exec(wallCssValue)
+      const url = m?.[1] ?? ""
+      return blobSources.get(url) ?? url
+    },
+    decodeSource(entry: { readonly src: string }): string {
+      return blobSources.get(entry.src) ?? entry.src
+    },
     setCompact(next: boolean) {
       if (compact === next) return
       compact = next
@@ -274,12 +310,13 @@ test("Row 3061 (D1): a return visit opens the desk at once in the person's colou
   watch.observe(root, { attributes: true })
   t.after(() => watch.disconnect())
   await flush(30)
+  await until(() => harness.decodes.some(d => harness.decodeSource(d).includes("catppuccin-mocha-desktop.")), "full decode started")
   await act(async () => { harness.resolveAllDecodes() })
-  await until(() => wall() !== "", "the picture")
+  await until(() => harness.wallSource(wall()).includes("catppuccin-mocha-desktop."), "the sharp picture")
   await flush(20)
-  assert.equal(walls.length, 1, `one change: ${JSON.stringify(walls)}`)
-  assert.match(wall(), /catppuccin-mocha-desktop/)
-  assert.equal(harness.decodes.length, 1, "the picture was asked for once, without a preview")
+  assert.ok(walls.length >= 1 && walls.length <= 2, `preview then sharp picture: ${JSON.stringify(walls)}`)
+  assert.match(harness.wallSource(wall()), /catppuccin-mocha-desktop\./)
+  assert.equal(harness.fetchCalls.filter(c => /catppuccin-mocha-desktop\./.test(c.url)).length, 1, "the sharp picture was downloaded once")
 })
 
 test("Row 3061 (D2): without a line the desk opens in the look's colours over a plain wall, and the picture comes when the line is back", async t => {
@@ -396,20 +433,21 @@ for (const ownPicture of [false, true]) {
     t.after(() => watch.disconnect())
 
     await act(async () => { syncGate.resolve() })
-    await until(() => harness.decodes.length >= 1, "a decode of the dark picture")
+    await until(() => harness.decodes.some(d => ownPicture ? d.src.startsWith("blob:") : harness.decodeSource(d).includes("catppuccin-mocha-desktop.")), "a decode of the dark picture")
     assert.equal(changes.length, 1, `the colours do not wait for the picture: ${JSON.stringify(changes)}`)
     assert.equal(root.dataset.look, "catppuccin-mocha")
     assert.equal(picture(), "", "a plain wall until the picture can be drawn")
     await act(async () => { harness.resolveAllDecodes() })
-    await until(() => picture() !== "", "the picture")
+    await until(() => ownPicture ? picture() !== "" : harness.wallSource(picture()).includes("catppuccin-mocha-desktop."), "the picture")
     await flush(20)
 
-    assert.equal(changes.length, 2, `nothing else changes: ${JSON.stringify(changes)}`)
-    assert.equal(changes[1], changes[0] + picture(), "the second change is the picture alone")
+    const changeCount: number = changes.length
+    assert.ok(ownPicture ? changeCount === 2 : changeCount >= 2 && changeCount <= 3, `colours then preview/full only: ${JSON.stringify(changes)}`)
+    assert.equal(changes.at(-1), changes[0] + picture(), "the final change is the picture alone")
     assert.equal(root.dataset.look, "catppuccin-mocha")
     assert.equal(document.documentElement.dataset.theme, "dark")
-    assert.match(picture(), ownPicture ? /^url\("blob:test-landscape-/ : /catppuccin-mocha-desktop/)
-    assert.ok(harness.fetchedUrls.every(u => ownPicture ? u.startsWith("blob:") : u.includes("catppuccin-mocha-desktop")), "no other picture was asked for")
+    assert.match(ownPicture ? picture() : harness.wallSource(picture()), ownPicture ? /^url\("blob:test-landscape-/ : /catppuccin-mocha-desktop\./)
+    assert.ok(harness.fetchedUrls.every(u => u.startsWith("blob:") || (!ownPicture && u.includes("catppuccin-mocha-desktop"))), "no other picture was asked for")
     assert.equal(document.querySelector("[data-prompt-input]"), field, "the same prompt field")
     assert.equal(field.value, "typed before the look")
     assert.equal(document.activeElement, field, "still typing in it")
@@ -486,10 +524,10 @@ test("Row 3061 (D4): a late machine: the desk opens in the built-in look without
   await act(async () => { lateSync.resolve() })
   await until(() => root.dataset.look === "catppuccin-mocha", "the person's colours before their picture")
   assert.equal(root.style.getPropertyValue("--landscape"), "", "the built-in picture does not stay behind the other look's colours")
-  await until(() => { harness.resolveAllDecodes(); return root.style.getPropertyValue("--landscape") !== "" }, "the person's picture")
-  assert.match(root.style.getPropertyValue("--landscape"), /catppuccin-mocha-desktop/)
+  await until(() => { harness.resolveAllDecodes(); return harness.wallSource(root.style.getPropertyValue("--landscape")).includes("catppuccin-mocha-desktop.") }, "the person's sharp picture")
+  assert.match(harness.wallSource(root.style.getPropertyValue("--landscape")), /catppuccin-mocha-desktop\./)
   assert.equal(walls.at(-1), root.style.getPropertyValue("--landscape"))
-  assert.equal(walls.filter(wall => wall !== "" && wall !== originalBg).length, 1, "one new picture")
+  assert.ok(walls.filter(wall => wall !== "" && wall !== originalBg).every(wall => harness.wallSource(wall).includes("catppuccin-mocha-desktop")), "only the person's look picture (preview and full)")
 })
 
 test("Row 3061 (D5): a person-asset background file on a fresh browser: the desk opens with a plain wall, the file comes once, no built-in picture before it", async t => {
@@ -992,12 +1030,12 @@ test("Row 3061 (D13): on a first visit the picture has no limit: it is shown whe
   const page = firstVisit(t, "person-d13")
   await until(() => document.documentElement.dataset.terminalBoot === "ready", "the desk while the kernel has not answered")
   await act(async () => { page.answer() })
-  await until(() => harness.decodes.length >= 1, "a decode of the person's picture")
+  await until(() => harness.decodes.some(d => harness.decodeSource(d).includes("catppuccin-mocha-desktop.")), "a decode of the person's picture")
   await flush(120)
   assert.equal(page.wall(), "", "not there yet")
   await act(async () => { harness.resolveAllDecodes() })
-  await until(() => page.wall() !== "", "the picture, late")
-  assert.match(page.wall(), /catppuccin-mocha-desktop/)
+  await until(() => harness.wallSource(page.wall()).includes("catppuccin-mocha-desktop."), "the picture, late")
+  assert.match(harness.wallSource(page.wall()), /catppuccin-mocha-desktop\./)
 })
 
 test("Row 3061 (D14): an answer after the look's limit, the default picture still loading: that picture is never shown", async t => {
@@ -1007,18 +1045,17 @@ test("Row 3061 (D14): an answer after the look's limit, the default picture stil
   const page = firstVisit(t, "person-d14", { initialLookTimeoutMs: lookLimit })
   await until(() => document.documentElement.dataset.terminalBoot === "ready", "the desk while the kernel has not answered")
   const walls: string[] = []
-  const watch = new document.defaultView!.MutationObserver(() => { if (page.wall() && page.wall() !== walls.at(-1)) walls.push(page.wall()) })
+  const watch = new document.defaultView!.MutationObserver(() => { if (page.wall() && page.wall() !== walls.at(-1)) walls.push(harness.wallSource(page.wall())) })
   watch.observe(document.getElementById("app")!, { subtree: true, attributes: true })
   t.after(() => watch.disconnect())
   await limits.runOut(lookLimit)
   await until(() => harness.decodes.some(decode => decode.src.includes("original-desktop")), "a decode of the default picture")
   await act(async () => { page.answer() })
-  await until(() => harness.decodes.some(decode => decode.src.includes("catppuccin-mocha-desktop")), "a decode of the person's picture")
+  await until(() => harness.decodes.some(decode => harness.decodeSource(decode).includes("catppuccin-mocha-desktop.")), "a decode of the person's picture")
   await act(async () => { harness.resolveAllDecodes() })
-  await until(() => page.wall() !== "", "the picture")
+  await until(() => harness.wallSource(page.wall()).includes("catppuccin-mocha-desktop."), "the picture")
   await flush(20)
-  assert.equal(walls.length, 1, `one picture: ${JSON.stringify(walls)}`)
-  assert.match(walls[0]!, /catppuccin-mocha-desktop/)
+  assert.ok(walls.length >= 1 && walls.every(w => /catppuccin-mocha-desktop/.test(w)), `only the person's picture, never original: ${JSON.stringify(walls)}`)
 })
 
 /** A browser that knows the person's look, as on every visit after the first. */
@@ -1050,7 +1087,9 @@ test("Row 3061 (D15): on a return visit a picture that is decoded when the desk 
   setupAppContainer(t)
   const harness = installLandscapeHarness(t, { compact: false })
   preloadLandscape(document.defaultView, "catppuccin-mocha", false)
+  await until(() => harness.decodes.some(d => harness.decodeSource(d).includes("catppuccin-mocha-desktop.")), "preloaded decode started")
   await act(async () => { harness.resolveAllDecodes() })
+  await flush(15)
   let first: string | undefined
   const watch = new document.defaultView!.MutationObserver(() => {
     if (document.documentElement.dataset.terminalBoot === "ready") first ??= page.wall()
@@ -1059,25 +1098,25 @@ test("Row 3061 (D15): on a return visit a picture that is decoded when the desk 
   t.after(() => watch.disconnect())
   const page = returnVisit(t, "person-d15")
   await until(() => first !== undefined, "the desk")
-  assert.match(first!, /catppuccin-mocha-desktop/)
+  assert.match(harness.wallSource(first!), /catppuccin-mocha-desktop\./)
   assert.equal(harness.decodes.length, 1, "the picture was asked for once")
 })
 
-test("Row 3061 (D16): a theme picked later is painted at once, however slow its picture, which then comes in one change", async t => {
+test("Row 3061 (D16): a theme picked later is painted at once, however slow its picture, which then follows cleanly", async t => {
   setupAppContainer(t)
   const harness = installLandscapeHarness(t, { compact: false })
   const page = returnVisit(t, "person-d16")
-  await until(() => { harness.resolveAllDecodes(); return page.wall() !== "" }, "the desk with the first picture")
+  await until(() => { harness.resolveAllDecodes(); return harness.wallSource(page.wall()).includes("catppuccin-mocha-desktop.") }, "the desk with the first picture")
   const seen: string[] = []
-  const state = () => `${page.root.dataset.look} ${/(\w+)-desktop/.exec(page.wall())?.[1] ?? "plain"}`
+  const state = () => `${page.root.dataset.look} ${/(\w+)-desktop/.exec(harness.wallSource(page.wall()))?.[1] ?? "plain"}`
   const watch = new document.defaultView!.MutationObserver(() => { if (state() !== seen.at(-1)) seen.push(state()) })
   watch.observe(page.root, { attributes: true })
   t.after(() => watch.disconnect())
   await act(async () => { page.show(builtInLook("dracula")) })
   assert.equal(state(), "dracula plain", "the colours with the press")
-  await flush(30)
+  await until(() => harness.decodes.some(d => harness.decodeSource(d).includes("dracula-desktop.")), "dracula full decode started")
   await act(async () => { harness.resolveAllDecodes() })
-  await until(() => page.wall().includes("dracula-desktop"), "the new picture")
+  await until(() => harness.wallSource(page.wall()).includes("dracula-desktop."), "the new picture")
   await flush(20)
   assert.deepEqual(seen, ["dracula plain", "dracula dracula"])
 })
@@ -1161,27 +1200,27 @@ for (const order of ["desktop-first", "phone-first"] as const) {
     setupAppContainer(t)
     const harness = installLandscapeHarness(t, { compact: false })
     const page = returnVisit(t, `person-d22-${order}`)
-    await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop/.test(d.src)), "desktop decode started")
-    const desktop = harness.decodes.find(d => /catppuccin-mocha-desktop/.test(d.src))!
+    await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop\./.test(harness.decodeSource(d))), "desktop decode started")
+    const desktopDecodes = harness.decodes.filter(d => /catppuccin-mocha-desktop/.test(harness.decodeSource(d)))
 
     await act(async () => { harness.setCompact(true) })
-    await until(() => harness.decodes.some(d => /catppuccin-mocha-phone/.test(d.src)), "phone decode started after breakpoint change")
-    const phone = harness.decodes.find(d => /catppuccin-mocha-phone/.test(d.src))!
+    await until(() => harness.decodes.some(d => /catppuccin-mocha-phone\./.test(harness.decodeSource(d))), "phone decode started after breakpoint change")
+    const phone = harness.decodes.find(d => /catppuccin-mocha-phone\./.test(harness.decodeSource(d)))!
 
     if (order === "desktop-first") {
-      await act(async () => { desktop.gate.resolve() })
+      await act(async () => { for (const d of desktopDecodes) d.gate.resolve() })
       await flush(25)
       assert.equal(page.wall(), "", "stale desktop decode neither paints nor cancels the phone reload")
       await act(async () => { phone.gate.resolve() })
     } else {
       await act(async () => { phone.gate.resolve() })
-      await until(() => /catppuccin-mocha-phone/.test(page.wall()), "phone wallpaper committed")
-      await act(async () => { desktop.gate.resolve() })
+      await until(() => /catppuccin-mocha-phone\./.test(harness.wallSource(page.wall())), "phone wallpaper committed")
+      await act(async () => { for (const d of desktopDecodes) d.gate.resolve() })
       await flush(25)
     }
 
-    await until(() => /catppuccin-mocha-phone/.test(page.wall()), "final phone wallpaper")
-    assert.match(page.wall(), /catppuccin-mocha-phone/)
+    await until(() => /catppuccin-mocha-phone\./.test(harness.wallSource(page.wall())), "final phone wallpaper")
+    assert.match(harness.wallSource(page.wall()), /catppuccin-mocha-phone\./)
   })
 }
 
@@ -1189,12 +1228,12 @@ test("Row 3061 (D23): turning on reduced transparency while a wallpaper decode i
   setupAppContainer(t)
   const harness = installLandscapeHarness(t, { compact: false })
   const page = returnVisit(t, "person-d23")
-  await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop/.test(d.src)), "desktop decode started")
-  const desktop = harness.decodes.find(d => /catppuccin-mocha-desktop/.test(d.src))!
+  await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop\./.test(harness.decodeSource(d))), "desktop decode started")
+  const desktopDecodes = harness.decodes.filter(d => /catppuccin-mocha-desktop/.test(harness.decodeSource(d)))
 
   await act(async () => { harness.setReducedTransparency(true) })
   await flush(20)
-  await act(async () => { desktop.gate.resolve() })
+  await act(async () => { for (const d of desktopDecodes) d.gate.resolve() })
   await flush(30)
   assert.equal(page.wall(), "", "late desktop decode must not repaint after reduced transparency turns on")
 })
@@ -1254,7 +1293,7 @@ test("Row 3061 (D24): preloaded wallpaper sets --landscape before reveal, but ho
   })
 
   preloadLandscape(view, "catppuccin-mocha", false)
-  await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop/.test(d.src)), "preloaded desktop decode started")
+  await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop\./.test(harness.decodeSource(d))), "preloaded desktop decode started")
   await act(async () => { harness.resolveAllDecodes() })
   await flush(15)
 
@@ -1285,7 +1324,7 @@ test("Row 3061 (D24): preloaded wallpaper sets --landscape before reveal, but ho
   const root = document.querySelector<HTMLElement>(".terminal-os")!
   assert.notEqual(document.documentElement.dataset.terminalBoot, "ready", "still hidden while identity is pending")
   assert.equal(root.dataset.look, "catppuccin-mocha", "confirmed dark look painted before reveal")
-  assert.match(root.style.getPropertyValue("--landscape"), /catppuccin-mocha-desktop/, "preloaded wallpaper already set before reveal")
+  assert.match(harness.wallSource(root.style.getPropertyValue("--landscape")), /catppuccin-mocha-desktop\./, "preloaded wallpaper already set before reveal")
   assert.equal(canvasCalls, 0, "frost blur canvas must NOT run before first reveal")
   assert.equal(cacheOpenCalls, 0, "offline cache warm must NOT run before first reveal")
 
@@ -1364,7 +1403,7 @@ for (const hiddenAtReveal of [true, false] as const) {
     })
 
     preloadLandscape(view, "catppuccin-mocha", false)
-    await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop/.test(d.src)), "preloaded desktop decode started")
+    await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop\./.test(harness.decodeSource(d))), "preloaded desktop decode started")
     await act(async () => { harness.resolveAllDecodes() })
     await flush(15)
 
@@ -1621,12 +1660,12 @@ test("Row 3061 (D28): uncached wallpaper waits until after first reveal with low
 
   await act(async () => { principalGate.resolve("person-d28-empty") })
   await until(() => document.documentElement.dataset.terminalBoot === "ready", "shell revealed")
-  await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop/.test(d.src)), "network wallpaper decode starts after reveal")
-  const networkDecode = harness.decodes.find(d => /catppuccin-mocha-desktop/.test(d.src))!
-  assert.equal(networkDecode.fetchPriority, "low", "post-reveal network wallpaper uses low fetchPriority")
+  await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop\./.test(harness.decodeSource(d))), "network wallpaper decode starts after reveal")
+  const fullFetch = harness.fetchCalls.find(c => /catppuccin-mocha-desktop\./.test(c.url))!
+  assert.equal(fullFetch.priority, "low", "post-reveal network wallpaper uses low fetch priority")
   await act(async () => { harness.resolveAllDecodes() })
   const root = document.querySelector<HTMLElement>(".terminal-os")!
-  await until(() => /catppuccin-mocha-desktop/.test(root.style.getPropertyValue("--landscape")), "wallpaper committed after reveal")
+  await until(() => /catppuccin-mocha-desktop\./.test(harness.wallSource(root.style.getPropertyValue("--landscape"))), "wallpaper committed after reveal")
 
   await act(async () => dispose())
   await nav.navigator.close()
@@ -1761,12 +1800,12 @@ test("Row 3061 (D29): pre-reveal cache miss from width change or look change is 
 
   await act(async () => { widthGate.resolve("person-d29-width") })
   await until(() => document.documentElement.dataset.terminalBoot === "ready", "width-change shell revealed")
-  await until(() => widthHarness.decodes.some(d => /catppuccin-mocha-phone/.test(d.src)), "uncached phone crop fetched once after reveal")
-  const phoneDecodes = widthHarness.decodes.filter(d => /catppuccin-mocha-phone/.test(d.src))
-  assert.equal(phoneDecodes.length, 1, "phone crop fetched exactly once after reveal")
-  assert.equal(phoneDecodes[0]!.fetchPriority, "low", "post-reveal phone crop uses low fetchPriority")
+  await until(() => widthHarness.decodes.some(d => /catppuccin-mocha-phone\./.test(widthHarness.decodeSource(d))), "uncached phone crop fetched once after reveal")
+  const phoneFetches = widthHarness.fetchCalls.filter(c => /catppuccin-mocha-phone\./.test(c.url))
+  assert.equal(phoneFetches.length, 1, "phone crop fetched exactly once after reveal")
+  assert.equal(phoneFetches[0]!.priority, "low", "post-reveal phone crop uses low fetch priority")
   await act(async () => { widthHarness.resolveAllDecodes() })
-  await until(() => /catppuccin-mocha-phone/.test(widthRoot.style.getPropertyValue("--landscape")), "phone wallpaper painted after reveal")
+  await until(() => /catppuccin-mocha-phone\./.test(widthHarness.wallSource(widthRoot.style.getPropertyValue("--landscape"))), "phone wallpaper painted after reveal")
 
   await act(async () => disposeWidth())
   await widthNav.navigator.close()
@@ -1819,11 +1858,210 @@ test("Row 3061 (D29): pre-reveal cache miss from width change or look change is 
 
   await act(async () => { lookGate.resolve("person-d29-look") })
   await until(() => document.documentElement.dataset.terminalBoot === "ready", "look-change shell revealed")
-  await until(() => lookHarness.decodes.some(d => /dracula-phone/.test(d.src)), "dracula-phone fetched after reveal")
-  const networkDecodes = lookHarness.decodes.filter(d => !d.src.startsWith("blob:"))
-  assert.equal(networkDecodes.length, 1, "only the then-current picture (dracula-phone) is fetched once after reveal")
-  assert.match(networkDecodes[0]!.src, /dracula-phone/)
-  assert.equal(networkDecodes[0]!.fetchPriority, "low")
+  await until(() => lookHarness.decodes.some(d => /dracula-phone\./.test(lookHarness.decodeSource(d))), "dracula-phone fetched after reveal")
+  const fullFetches = lookHarness.fetchCalls.filter(c => !c.url.includes("-preview."))
+  assert.equal(fullFetches.length, 1, "only the then-current sharp picture (dracula-phone) is fetched once after reveal")
+  assert.match(fullFetches[0]!.url, /dracula-phone\./)
+  assert.equal(fullFetches[0]!.priority, "low")
   await act(async () => { lookHarness.resolveAllDecodes() })
-  await until(() => /dracula-phone/.test(lookRoot.style.getPropertyValue("--landscape")), "dracula-phone wallpaper painted after reveal")
+  await until(() => /dracula-phone\./.test(lookHarness.wallSource(lookRoot.style.getPropertyValue("--landscape"))), "dracula-phone wallpaper painted after reveal")
+})
+
+test("Row 3061 (D30): uncached look shows preview right after reveal then sharp full in ONE download, cached full skips preview, late preview never replaces sharp, and look/width change drops both", async t => {
+  const webpBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x02, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50])
+  const makeMemoryCache = (initial: Record<string, Blob> = {}) => {
+    const map = new Map<string, Blob>(Object.entries(initial))
+    const puts: string[] = []
+    return {
+      map,
+      puts,
+      caches: {
+        open: async (name: string) => ({
+          match: async (path: string) => {
+            if (name !== "chariox-landscapes-v1") return undefined
+            for (const [k, blob] of map) {
+              if (path === k || path.endsWith(k)) return { ok: true, blob: async () => blob }
+            }
+            return undefined
+          },
+          put: async (path: string, response: Response) => {
+            puts.push(path)
+            const blob = await response.blob()
+            map.set(path, blob)
+          },
+        }),
+      },
+    }
+  }
+
+  // (1) Preview after reveal + ONE download of sharp full (same bytes shown and stored in Cache Storage).
+  setupAppContainer(t)
+  const h1 = installLandscapeHarness(t, { compact: true })
+  const view = document.defaultView!
+  const mem1 = makeMemoryCache()
+  Object.defineProperty(view, "caches", { configurable: true, writable: true, value: mem1.caches })
+  const fullGate1 = deferred<void>()
+  h1.fetchGates.set("catppuccin-mocha-phone.", fullGate1)
+  const gate1 = deferred<string>()
+  const data1 = createDataStore({ principal: "person-d30-1", persistence: null })
+  const nav1 = makeNav("k-d30-1" as KernelId, data1)
+  const lookMocha: TerminalOsOptions["look"] = {
+    current: () => builtInLook("catppuccin-mocha"),
+    subscribe: () => () => {},
+    changeLayout: () => {},
+    reset: () => {},
+    document: () => new Promise(() => {}),
+    known: true,
+    settled: () => Promise.resolve(),
+  }
+  const dispose1 = startTerminalOs(document, {
+    identity: { principal: () => gate1.promise, lastPrincipal: () => "person-d30-1", userId: () => "person-d30-1" },
+    storage: memoryStorage() as unknown as ClientStorage,
+    navigator: nav1.navigator,
+    data: data1,
+    look: lookMocha,
+    ...outOfReach,
+  })
+  t.after(async () => { fullGate1.resolve(); gate1.resolve("person-d30-1"); await act(async () => dispose1()); await nav1.navigator.close() })
+
+  await flush(30)
+  assert.notEqual(document.documentElement.dataset.terminalBoot, "ready", "still pre-reveal")
+  assert.equal(h1.fetchCalls.length, 0, "zero network requests before reveal")
+  assert.equal(h1.decodes.length, 0, "zero decodes before reveal")
+
+  await act(async () => { gate1.resolve("person-d30-1") })
+  await until(() => document.documentElement.dataset.terminalBoot === "ready", "revealed")
+  await until(() => h1.decodes.some(d => h1.blobSources.get(d.src)?.includes("catppuccin-mocha-phone-preview.")), "preview decode starts right after reveal while full is still in flight")
+  await act(async () => { h1.resolveAllDecodes() })
+  const root1 = document.querySelector<HTMLElement>(".terminal-os")!
+  await until(() => h1.wallSource(root1.style.getPropertyValue("--landscape")).includes("catppuccin-mocha-phone-preview."), "preview paints right after reveal")
+
+  // Release full crop: sharp picture replaces preview, and full is downloaded ONCE (never re-fetched for cache).
+  await act(async () => { fullGate1.resolve() })
+  await until(() => h1.decodes.some(d => h1.blobSources.get(d.src)?.includes("catppuccin-mocha-phone.")), "full decode starts")
+  await act(async () => { h1.resolveAllDecodes() })
+  await until(() => h1.wallSource(root1.style.getPropertyValue("--landscape")).includes("catppuccin-mocha-phone."), "sharp picture replaces preview")
+  await flush(40)
+  const fullReqs1 = h1.fetchedUrls.filter(u => /catppuccin-mocha-phone\./.test(u))
+  assert.equal(fullReqs1.length, 1, `sharp picture must be downloaded exactly once (saw ${JSON.stringify(fullReqs1)})`)
+  assert.equal(h1.fetchCalls.find(c => /catppuccin-mocha-phone\./.test(c.url))?.priority, "low", "sharp picture uses low fetch priority")
+  assert.ok(mem1.puts.some(p => /catppuccin-mocha-phone\./.test(p)), "same downloaded bytes are stored in Cache Storage")
+  await act(async () => dispose1())
+  await nav1.navigator.close()
+
+  // (2) Stored full picture in Cache Storage: paints at once, NO preview requested or decoded.
+  setupAppContainer(t)
+  const h2 = installLandscapeHarness(t, { compact: true })
+  const storedBlob = new Blob([webpBytes], { type: "image/webp" })
+  ;(storedBlob as Blob & { __testSourceUrl?: string }).__testSourceUrl = "cached:catppuccin-mocha-phone"
+  const mem2 = makeMemoryCache({ "catppuccin-mocha-phone.f40a6859fe992053.webp": storedBlob })
+  Object.defineProperty(view, "caches", { configurable: true, writable: true, value: mem2.caches })
+  const gate2 = deferred<string>()
+  const data2 = createDataStore({ principal: "person-d30-2", persistence: null })
+  const nav2 = makeNav("k-d30-2" as KernelId, data2)
+  const dispose2 = startTerminalOs(document, {
+    identity: { principal: () => gate2.promise, lastPrincipal: () => "person-d30-2", userId: () => "person-d30-2" },
+    storage: memoryStorage() as unknown as ClientStorage,
+    navigator: nav2.navigator,
+    data: data2,
+    look: lookMocha,
+    ...outOfReach,
+  })
+  t.after(async () => { gate2.resolve("person-d30-2"); await act(async () => dispose2()); await nav2.navigator.close() })
+
+  await until(() => h2.decodes.some(d => d.src.startsWith("blob:")), "cached full decodes before reveal")
+  await act(async () => { h2.resolveAllDecodes() })
+  const root2 = document.querySelector<HTMLElement>(".terminal-os")!
+  await until(() => h2.wallSource(root2.style.getPropertyValue("--landscape")) === "cached:catppuccin-mocha-phone", "cached full painted before reveal")
+  await act(async () => { gate2.resolve("person-d30-2") })
+  await until(() => document.documentElement.dataset.terminalBoot === "ready", "cached shell revealed")
+  await flush(40)
+  assert.equal(h2.fetchCalls.length, 0, "stored full picture issues zero network requests")
+  assert.equal(h2.fetchedUrls.filter(u => u.includes("-preview.")).length, 0, "stored full picture never requests preview")
+  await act(async () => dispose2())
+  await nav2.navigator.close()
+
+  // (3) Late preview arriving AFTER sharp picture must NEVER replace the sharp picture.
+  setupAppContainer(t)
+  const h3 = installLandscapeHarness(t, { compact: true })
+  const mem3 = makeMemoryCache()
+  Object.defineProperty(view, "caches", { configurable: true, writable: true, value: mem3.caches })
+  const previewGate3 = deferred<void>()
+  h3.fetchGates.set("catppuccin-mocha-phone-preview.", previewGate3)
+  const data3 = createDataStore({ principal: "person-d30-3", persistence: null })
+  const nav3 = makeNav("k-d30-3" as KernelId, data3)
+  const dispose3 = startTerminalOs(document, {
+    identity: { principal: async () => "person-d30-3", lastPrincipal: () => "person-d30-3", userId: () => "person-d30-3" },
+    storage: memoryStorage() as unknown as ClientStorage,
+    navigator: nav3.navigator,
+    data: data3,
+    look: lookMocha,
+    ...outOfReach,
+  })
+  t.after(async () => { previewGate3.resolve(); await act(async () => dispose3()); await nav3.navigator.close() })
+
+  await until(() => document.documentElement.dataset.terminalBoot === "ready", "revealed")
+  await until(() => h3.decodes.some(d => h3.blobSources.get(d.src)?.includes("catppuccin-mocha-phone.")), "full finishes while preview is still held")
+  await act(async () => { h3.resolveAllDecodes() })
+  const root3 = document.querySelector<HTMLElement>(".terminal-os")!
+  await until(() => h3.wallSource(root3.style.getPropertyValue("--landscape")).includes("catppuccin-mocha-phone."), "sharp full painted first")
+  const sharpWall = root3.style.getPropertyValue("--landscape")
+
+  // Now release the late preview and resolve any decode it attempts: sharp wall MUST remain untouched!
+  await act(async () => { previewGate3.resolve() })
+  await flush(40)
+  await act(async () => { h3.resolveAllDecodes() })
+  await flush(40)
+  assert.equal(root3.style.getPropertyValue("--landscape"), sharpWall, "late preview must NEVER replace an already-shown sharp picture")
+  await act(async () => dispose3())
+  await nav3.navigator.close()
+
+  // (4) Look change or width change drops BOTH old preview and old sharp picture.
+  setupAppContainer(t)
+  const h4 = installLandscapeHarness(t, { compact: false })
+  const mem4 = makeMemoryCache()
+  Object.defineProperty(view, "caches", { configurable: true, writable: true, value: mem4.caches })
+  const oldPreviewGate = deferred<void>()
+  const oldFullGate = deferred<void>()
+  h4.fetchGates.set("catppuccin-mocha-desktop-preview.", oldPreviewGate)
+  h4.fetchGates.set("catppuccin-mocha-desktop.", oldFullGate)
+  let activeLook = builtInLook("catppuccin-mocha")
+  const lookListeners = new Set<(next: PersonLook) => void>()
+  const swLook: TerminalOsOptions["look"] = {
+    current: () => activeLook,
+    subscribe: fn => { lookListeners.add(fn); return () => { lookListeners.delete(fn) } },
+    changeLayout: () => {},
+    reset: () => {},
+    document: () => new Promise(() => {}),
+    known: true,
+    settled: () => Promise.resolve(),
+  }
+  const data4 = createDataStore({ principal: "person-d30-4", persistence: null })
+  const nav4 = makeNav("k-d30-4" as KernelId, data4)
+  const dispose4 = startTerminalOs(document, {
+    identity: { principal: async () => "person-d30-4", lastPrincipal: () => "person-d30-4", userId: () => "person-d30-4" },
+    storage: memoryStorage() as unknown as ClientStorage,
+    navigator: nav4.navigator,
+    data: data4,
+    look: swLook,
+    ...outOfReach,
+  })
+  t.after(async () => { oldPreviewGate.resolve(); oldFullGate.resolve(); await act(async () => dispose4()); await nav4.navigator.close() })
+
+  await until(() => document.documentElement.dataset.terminalBoot === "ready", "revealed")
+  await until(() => h4.fetchCalls.some(c => c.url.includes("catppuccin-mocha-desktop-preview.")), "old preview in flight")
+  await until(() => h4.fetchCalls.some(c => c.url.includes("catppuccin-mocha-desktop.")), "old full in flight")
+
+  // Switch look AND width while both old requests are still in flight.
+  await act(async () => {
+    activeLook = builtInLook("dracula")
+    for (const fn of lookListeners) fn(activeLook)
+    h4.setCompact(true)
+  })
+  await act(async () => { oldPreviewGate.resolve(); oldFullGate.resolve() })
+  await flush(30)
+  await act(async () => { h4.resolveAllDecodes() })
+  const root4 = document.querySelector<HTMLElement>(".terminal-os")!
+  await until(() => h4.wallSource(root4.style.getPropertyValue("--landscape")).includes("dracula-phone."), "new dracula-phone sharp picture painted")
+  assert.doesNotMatch(h4.wallSource(root4.style.getPropertyValue("--landscape")), /catppuccin-mocha/, "old look preview and full are both dropped")
 })

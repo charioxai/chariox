@@ -336,7 +336,18 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
     switchAbort?.abort()
     const abort = new AbortController()
     switchAbort = abort
-    void landscape.prepare(look, abort.signal, revealed ? undefined : { cacheOnly: true }).then(prepared => {
+    void landscape.prepare(
+      look,
+      abort.signal,
+      revealed
+        ? {
+            onPreview: preview => {
+              if (abort.signal.aborted) landscape.discard(preview)
+              else landscape.commit(preview, look)
+            },
+          }
+        : { cacheOnly: true },
+    ).then(prepared => {
       if (abort.signal.aborted) landscape.discard(prepared)
       else landscape.commit(prepared, look)
     })

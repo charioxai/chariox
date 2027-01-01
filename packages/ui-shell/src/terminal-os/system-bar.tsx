@@ -25,6 +25,8 @@ import { ActionControl } from "./action-control.js"
 import { WindowIcon } from "./window-icon.js"
 import { windowTitle } from "./window-title.js"
 
+const noopSubscribe = () => () => {}
+
 export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, isPoppedOut = () => false, navigator, storage, principal, kernels: outline, desk, onReveal, onClose, onDesks, onShortcuts, deskOverviewOpen, topBarAutoHide, onToggleTopBar, headersHidden, onToggleHeaders, fullscreen, onToggleFullscreen, dockHidden, onToggleDock, updateBadge, windowAudio, hiddenDeskAudio = false, topBarRight, topBarSlotContext }: {
   /** Row 989: the waiting Software Update count of a machine, shown on its row of the machine menu. */
   readonly updateBadge?: ((id: KernelId) => number) | undefined
@@ -105,7 +107,10 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
   const reveal = (frame: WindowFrame) => { setMenuOpen(false); onReveal(frame.id) }
   const [providerMenuOpen, setProviderMenuOpen] = useState(false)
   const providersPending = useProviderUsagePending(navigator, storage, principal)
-  const directoryState = useSyncExternalStore(navigator.directoryPhase.subscribe, () => navigator.directoryPhase.get().state)
+  const directoryState = useSyncExternalStore(
+    navigator.directoryPhase?.subscribe ?? noopSubscribe,
+    () => navigator.directoryPhase?.get().state ?? "ready",
+  )
   const directoryEmpty = directoryState === "ready" && outline.length === 0
   const [leftRevealed, setLeftRevealed] = useState(() => !providersPending || directoryEmpty)
   useEffect(() => {

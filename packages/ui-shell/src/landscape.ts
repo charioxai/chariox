@@ -6,12 +6,14 @@ import { landscapeAssets } from "./landscape-assets.js"
 declare const __CHARIOX_LANDSCAPE_BASE__: string
 const base = typeof __CHARIOX_LANDSCAPE_BASE__ === "string" ? __CHARIOX_LANDSCAPE_BASE__ : "/assets/landscapes/"
 
+type CacheWrite = { readonly path: string; readonly blob: Blob }
+
 type PreloadedResult = {
   readonly image: HTMLImageElement
   readonly src: string
   readonly file: Blob | undefined
   readonly revokeUrl: boolean
-  readonly fromCache: boolean
+  readonly cacheWrite?: CacheWrite
 }
 type PreloadedLandscape = {
   readonly url: string
@@ -25,6 +27,34 @@ const PRELOAD_KEY = "__charioxLandscapePreload"
 
 function setLowFetchPriority(image: HTMLImageElement): void {
   ;(image as HTMLImageElement & { fetchPriority?: string }).fetchPriority = "low"
+}
+
+async function fetchCropBlob(
+  url: string,
+  signal: AbortSignal | undefined,
+  priority?: "low",
+): Promise<Blob> {
+  const init: RequestInit & { priority?: "high" | "low" | "auto" } = {
+    credentials: "omit",
+    redirect: "error",
+    ...(signal ? { signal } : {}),
+    ...(priority ? { priority } : {}),
+  }
+  const response = await fetch(url, init)
+  if (!response.ok || !response.headers.get("content-type")?.startsWith("image/webp")) {
+    throw new Error("Cannot load landscape " + url)
+  }
+  return await response.blob()
+}
+
+async function saveCropCache(view: Window, path: string, blob: Blob): Promise<void> {
+  try {
+    const cache = await view.caches?.open("chariox-landscapes-v1")
+    if (!cache) return
+    await cache.put(path, new Response(blob, { headers: { "content-type": "image/webp" } }))
+  } catch {
+    // Background offline cache write is best-effort; never affects paint.
+  }
 }
 
 /**
@@ -73,7 +103,38 @@ export function preloadLandscape(
           entry.resolved = null
           return null
         }
-        const result: PreloadedResult = { image, src: blobUrl, file, revokeUrl: true, fromCache: true }
+        const result: PreloadedResult = { image, src: blobUrl, file, revokeUrl: true }
+        entry.resolved = result
+        return result
+      } catch {
+        if (blobUrl) URL.revokeObjectURL(blobUrl)
+        entry.resolved = null
+        return null
+      }
+    })()
+    holder[PRELOAD_KEY] = Object.assign(entry, { promise })
+    return
+  }
+  if (assets.preview) {
+    // On-demand crops are downloaded once via fetch so the same bytes are both displayed and cached offline.
+    const promise = (async (): Promise<PreloadedResult | null> => {
+      let blobUrl: string | undefined
+      try {
+        const file = await fetchCropBlob(url, undefined, "low")
+        if (entry.superseded && !entry.taken) {
+          entry.resolved = null
+          return null
+        }
+        blobUrl = URL.createObjectURL(file)
+        const image = new ctor()
+        image.src = blobUrl
+        await image.decode()
+        if (entry.superseded && !entry.taken) {
+          URL.revokeObjectURL(blobUrl)
+          entry.resolved = null
+          return null
+        }
+        const result: PreloadedResult = { image, src: blobUrl, file, revokeUrl: true, cacheWrite: { path: url, blob: file } }
         entry.resolved = result
         return result
       } catch {
@@ -90,7 +151,7 @@ export function preloadLandscape(
   image.src = url
   const promise = image.decode().then(
     (): PreloadedResult => {
-      const result: PreloadedResult = { image, src: url, file: undefined, revokeUrl: false, fromCache: false }
+      const result: PreloadedResult = { image, src: url, file: undefined, revokeUrl: false }
       entry.resolved = result
       return result
     },
@@ -122,18 +183,6 @@ async function cachedCrop(view: Window, path: string, signal: AbortSignal): Prom
   }
 }
 
-async function warmCropCache(view: Window, path: string): Promise<void> {
-  try {
-    const cache = await view.caches?.open("chariox-landscapes-v1")
-    if (!cache || await cache.match(path)) return
-    const response = await fetch(path, { credentials: "omit", redirect: "error" })
-    if (!response.ok || !response.headers.get("content-type")?.startsWith("image/webp")) return
-    await cache.put(path, response)
-  } catch {
-    // Background offline cache warm is best-effort; never affects paint.
-  }
-}
-
 /** The wallpaper on screen, with its file when that is not at the URL. A region capture embeds it and its frosted copy, and refuses every other image background. */
 export type ShownLandscape = { readonly url: string; readonly file: Blob | undefined; readonly type: string }
 let shown: ShownLandscape | undefined
@@ -144,7 +193,16 @@ export type PreparedLandscape =
   | { readonly kind: "none" }
   | { readonly kind: "deferred" }
   | { readonly kind: "failed" }
-  | { readonly kind: "ready"; readonly url: string; readonly file: Blob | undefined; readonly image: HTMLImageElement; readonly type: string; readonly revokeUrl: boolean; readonly cachePath?: string }
+  | {
+      readonly kind: "ready"
+      readonly quality: "preview" | "full"
+      readonly url: string
+      readonly file: Blob | undefined
+      readonly image: HTMLImageElement
+      readonly type: string
+      readonly revokeUrl: boolean
+      readonly cacheWrite?: CacheWrite
+    }
 
 export interface LandscapeController {
   /** True when this environment can decode landscape images (`Image.prototype.decode` + `matchMedia`). */
@@ -152,7 +210,14 @@ export interface LandscapeController {
   /** Returns an already-decoded preloaded background synchronously when available (0 ms wait), or null if async `prepare()` is needed. */
   takePreparedSync(look: Pick<PersonLook, "theme" | "background">): PreparedLandscape | null
   /** Fetches and decodes `look`'s full background (person-asset file or built-in crop) without touching the DOM yet. */
-  prepare(look: Pick<PersonLook, "theme" | "background">, signal: AbortSignal, options?: { readonly cacheOnly?: boolean }): Promise<PreparedLandscape>
+  prepare(
+    look: Pick<PersonLook, "theme" | "background">,
+    signal: AbortSignal,
+    options?: {
+      readonly cacheOnly?: boolean
+      readonly onPreview?: (prepared: PreparedLandscape) => void
+    },
+  ): Promise<PreparedLandscape>
   /** Commits a prepared background onto `host` synchronously (atomic with `paintLook`), revoking any prior object URL. */
   commit(prepared: PreparedLandscape, look: Pick<PersonLook, "theme" | "background">): void
   /** Starts deferred post-paint frost and offline cache work after the shell's first revealed frame has painted. */
@@ -183,7 +248,7 @@ export function createLandscape(
   host: HTMLElement,
   options: {
     readonly backgroundBlob?: (reference: PersonLookBackground) => Promise<Blob | null>
-    /** Hold offscreen frost canvas blur and offline cache warming until after `onRevealed()` paints the first visible frame. */
+    /** Hold offscreen frost canvas blur and offline cache writes until after `onRevealed()` paints the first visible frame. */
     readonly deferPostPaint?: boolean
   } = {},
 ): LandscapeController {
@@ -203,6 +268,7 @@ export function createLandscape(
   const phone = view.matchMedia(phoneMediaQuery)
   const reduced = view.matchMedia("(prefers-reduced-transparency: reduce)")
   let current: string | undefined
+  let currentQuality: "none" | "preview" | "full" = "none"
   let picture: HTMLImageElement | undefined
   let committedLook: Pick<PersonLook, "theme" | "background"> | null = null
   let mediaPending: AbortController | undefined
@@ -220,7 +286,7 @@ export function createLandscape(
   let pendingRevealReload = false
   let postPaintReady = !options.deferPostPaint
   let pendingFrost = false
-  let pendingCachePath: string | undefined
+  const pendingCacheWrites = new Map<string, Blob>()
   let postPaintRaf: number | undefined
   let postPaintTimer: number | undefined
   let postPaintFallback: number | undefined
@@ -281,11 +347,11 @@ export function createLandscape(
     cancelPostPaintTimers()
     if (disposed || postPaintReady) return
     postPaintReady = true
-    const cachePath = pendingCachePath
+    const writes = [...pendingCacheWrites.entries()]
     const runFrost = pendingFrost
-    pendingCachePath = undefined
+    pendingCacheWrites.clear()
     pendingFrost = false
-    if (cachePath) void warmCropCache(view!, cachePath)
+    for (const [path, blob] of writes) void saveCropCache(view!, path, blob)
     if (runFrost && picture) void frost()
   }
   function onRevealed() {
@@ -313,8 +379,8 @@ export function createLandscape(
   let currentRevokable = false
   function clearDisplayed() {
     picture = undefined
+    currentQuality = "none"
     pendingFrost = false
-    pendingCachePath = undefined
     clearFrost()
     host.style.removeProperty("--landscape")
     shown = undefined
@@ -337,18 +403,22 @@ export function createLandscape(
     const result = entry.resolved
     return stamp({
       kind: "ready",
+      quality: "full",
       url: result.src,
       file: result.file,
       image: result.image,
       type: "image/webp",
       revokeUrl: result.revokeUrl,
-      ...(!result.fromCache && assets.preview ? { cachePath: url } : {}),
+      ...(result.cacheWrite ? { cacheWrite: result.cacheWrite } : {}),
     }, epoch)
   }
   async function prepare(
     look: Pick<PersonLook, "theme" | "background">,
     signal: AbortSignal,
-    prepareOptions?: { readonly cacheOnly?: boolean },
+    prepareOptions?: {
+      readonly cacheOnly?: boolean
+      readonly onPreview?: (prepared: PreparedLandscape) => void
+    },
   ): Promise<PreparedLandscape> {
     const epoch = mediaEpoch
     if (reduced.matches) return stamp({ kind: "none" }, epoch)
@@ -373,7 +443,7 @@ export function createLandscape(
         image.src = blobUrl
         await image.decode()
         active.throwIfAborted()
-        return stamp({ kind: "ready", url: blobUrl, file, image, type: look.background.type, revokeUrl: true }, epoch)
+        return stamp({ kind: "ready", quality: "full", url: blobUrl, file, image, type: look.background.type, revokeUrl: true }, epoch)
       }
       const assets = landscapeAssets(look.theme, phone.matches)
       if (!assets) return stamp({ kind: "none" }, epoch)
@@ -388,50 +458,92 @@ export function createLandscape(
         if (result) {
           return stamp({
             kind: "ready",
+            quality: "full",
             url: result.src,
             file: result.file,
             image: result.image,
             type: "image/webp",
             revokeUrl: result.revokeUrl,
-            ...(!result.fromCache && assets.preview ? { cachePath: url } : {}),
+            ...(result.cacheWrite ? { cacheWrite: result.cacheWrite } : {}),
           }, epoch)
         }
       }
-      if (prepareOptions?.cacheOnly) {
-        if (!preloaded) {
-          const cached = await cachedCrop(view!, url, active)
-          if (cached) {
-            active.throwIfAborted()
-            blobUrl = URL.createObjectURL(cached)
-            const image = new view!.Image()
-            image.src = blobUrl
-            await image.decode()
-            active.throwIfAborted()
-            return stamp({ kind: "ready", url: blobUrl, file: cached, image, type: "image/webp", revokeUrl: true }, epoch)
-          }
+      // Full crop already stored in Cache Storage: decode locally at once with zero network requests and no preview.
+      if (!preloaded || !preloaded.cacheOnly) {
+        const cached = await cachedCrop(view!, url, active)
+        if (cached) {
+          active.throwIfAborted()
+          blobUrl = URL.createObjectURL(cached)
+          const image = new view!.Image()
+          image.src = blobUrl
+          await image.decode()
+          active.throwIfAborted()
+          return stamp({ kind: "ready", quality: "full", url: blobUrl, file: cached, image, type: "image/webp", revokeUrl: true }, epoch)
         }
+      }
+      if (prepareOptions?.cacheOnly) {
         return stamp({ kind: "deferred" }, epoch)
       }
-      try {
-        const image = new view!.Image()
-        setLowFetchPriority(image)
-        image.src = url
-        await image.decode()
+      if (assets.preview) {
+        let fullSettled = false
+        if (prepareOptions?.onPreview) {
+          const previewUrl = base + assets.preview
+          const onPreview = prepareOptions.onPreview
+          void (async () => {
+            let previewBlobUrl: string | undefined
+            try {
+              const cachedPreview = await cachedCrop(view!, previewUrl, active)
+              const previewBlob = cachedPreview ?? await fetchCropBlob(previewUrl, active)
+              if (active.aborted || fullSettled) return
+              previewBlobUrl = URL.createObjectURL(previewBlob)
+              const previewImage = new view!.Image()
+              previewImage.src = previewBlobUrl
+              await previewImage.decode()
+              if (active.aborted || fullSettled) {
+                URL.revokeObjectURL(previewBlobUrl)
+                return
+              }
+              onPreview(stamp({
+                kind: "ready",
+                quality: "preview",
+                url: previewBlobUrl,
+                file: previewBlob,
+                image: previewImage,
+                type: "image/webp",
+                revokeUrl: true,
+                ...(!cachedPreview ? { cacheWrite: { path: previewUrl, blob: previewBlob } } : {}),
+              }, epoch))
+            } catch {
+              if (previewBlobUrl) URL.revokeObjectURL(previewBlobUrl)
+            }
+          })()
+        }
+        // Single network download for the sharp full crop: the same bytes are both displayed and saved to Cache Storage.
+        const file = await fetchCropBlob(url, active, "low")
         active.throwIfAborted()
-        return stamp({ kind: "ready", url, file: undefined, image, type: "image/webp", revokeUrl: false, ...(assets.preview ? { cachePath: url } : {}) }, epoch)
-      } catch (directError) {
-        if (active.aborted) throw directError
-        // Offline fallback: if this built-in crop was cached earlier, decode from Cache Storage.
-        const cached = await cachedCrop(view!, url, active)
-        if (!cached) throw directError
-        active.throwIfAborted()
-        blobUrl = URL.createObjectURL(cached)
+        blobUrl = URL.createObjectURL(file)
         const image = new view!.Image()
         image.src = blobUrl
         await image.decode()
         active.throwIfAborted()
-        return stamp({ kind: "ready", url: blobUrl, file: cached, image, type: "image/webp", revokeUrl: true }, epoch)
+        fullSettled = true
+        return stamp({
+          kind: "ready",
+          quality: "full",
+          url: blobUrl,
+          file,
+          image,
+          type: "image/webp",
+          revokeUrl: true,
+          cacheWrite: { path: url, blob: file },
+        }, epoch)
       }
+      const image = new view!.Image()
+      setLowFetchPriority(image)
+      image.src = url
+      await image.decode()
+      active.throwIfAborted()
+      return stamp({ kind: "ready", quality: "full", url, file: undefined, image, type: "image/webp", revokeUrl: false }, epoch)
     } catch (error) {
       if (blobUrl) URL.revokeObjectURL(blobUrl)
       if (!active.aborted) console.warn("Cannot display landscape", error)
@@ -448,6 +560,28 @@ export function createLandscape(
     const epoch = preparedEpoch.get(prepared)
     if (epoch !== undefined && epoch !== mediaEpoch) {
       discard(prepared)
+      return
+    }
+    if (prepared.kind === "ready" && prepared.quality === "preview") {
+      // A late preview must never replace a sharp picture or another look.
+      if (committedLook !== look || currentQuality !== "none") {
+        discard(prepared)
+        return
+      }
+      clearFrost()
+      host.style.setProperty("--landscape", 'url("' + prepared.url + '")')
+      shown = { url: prepared.image.src, file: prepared.file, type: prepared.type }
+      current = prepared.url
+      currentRevokable = prepared.revokeUrl
+      currentQuality = "preview"
+      picture = prepared.image
+      if (postPaintReady) {
+        if (prepared.cacheWrite) void saveCropCache(view!, prepared.cacheWrite.path, prepared.cacheWrite.blob)
+        void frost()
+      } else {
+        if (prepared.cacheWrite) pendingCacheWrites.set(prepared.cacheWrite.path, prepared.cacheWrite.blob)
+        pendingFrost = true
+      }
       return
     }
     // A try that failed takes nothing from its own look: neither a picture that is there nor a newer try.
@@ -477,13 +611,14 @@ export function createLandscape(
     shown = { url: prepared.image.src, file: prepared.file, type: prepared.type }
     current = prepared.url
     currentRevokable = prepared.revokeUrl
+    currentQuality = "full"
     picture = prepared.image
     if (previous && previousRevokable && previous !== prepared.url) URL.revokeObjectURL(previous)
     if (postPaintReady) {
-      if (prepared.cachePath) void warmCropCache(view!, prepared.cachePath)
+      if (prepared.cacheWrite) void saveCropCache(view!, prepared.cacheWrite.path, prepared.cacheWrite.blob)
       void frost()
     } else {
-      pendingCachePath = prepared.cachePath
+      if (prepared.cacheWrite) pendingCacheWrites.set(prepared.cacheWrite.path, prepared.cacheWrite.blob)
       pendingFrost = true
     }
   }
@@ -493,7 +628,18 @@ export function createLandscape(
     mediaPending?.abort()
     const controller = new AbortController()
     mediaPending = controller
-    void prepare(target, controller.signal, revealed ? undefined : { cacheOnly: true }).then(prepared => {
+    void prepare(
+      target,
+      controller.signal,
+      revealed
+        ? {
+            onPreview: preview => {
+              if (controller.signal.aborted || committedLook !== target) discard(preview)
+              else commit(preview, target)
+            },
+          }
+        : { cacheOnly: true },
+    ).then(prepared => {
       if (controller.signal.aborted || committedLook !== target) { discard(prepared); return }
       if (prepared.kind === "ready" || prepared.kind === "none" || prepared.kind === "deferred") commit(prepared, target)
     })
@@ -502,6 +648,7 @@ export function createLandscape(
     mediaEpoch += 1
     mediaAbort.abort()
     mediaAbort = new AbortController()
+    clearDisplayed()
     reload()
   }
   let customFrost = ""
@@ -516,8 +663,8 @@ export function createLandscape(
   observer.observe(host, { attributes: true, attributeFilter: ["style"] })
   view.addEventListener("resize", resize)
   for (const media of [phone, reduced]) media.addEventListener("change", onMediaChange)
-  // A wall that stayed plain without a line gets its picture when the line is back.
-  const onOnline = () => { if (!picture) reload() }
+  // A wall that stayed plain or only showed a preview without a line gets its sharp picture when the line is back.
+  const onOnline = () => { if (currentQuality !== "full") reload() }
   view.addEventListener("online", onOnline)
   return {
     supported: true,
@@ -529,6 +676,7 @@ export function createLandscape(
     dispose() {
       disposed = true
       pendingRevealReload = false
+      pendingCacheWrites.clear()
       mediaEpoch += 1
       mediaAbort.abort()
       mediaPending?.abort()
@@ -553,7 +701,13 @@ export function mountLandscape(host: HTMLElement) {
     const abort = new AbortController()
     pending = abort
     const look = { theme: host.dataset.look ?? "" }
-    void controller.prepare(look, abort.signal).then(prepared => {
+    controller.commit({ kind: "none" }, look)
+    void controller.prepare(look, abort.signal, {
+      onPreview: preview => {
+        if (abort.signal.aborted) controller.discard(preview)
+        else controller.commit(preview, look)
+      },
+    }).then(prepared => {
       if (abort.signal.aborted) { controller.discard(prepared); return }
       controller.commit(prepared, look)
     })
