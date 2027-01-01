@@ -547,10 +547,14 @@ impl super::KernelRuntimeOwnedState {
             if let Ok(run) = providers.get_run_mut(run_id) {
                 let mut next_resume = run.resume_state().for_launch();
                 if let Some(stale) = pre_clear_session.as_deref() {
-                    if next_resume.required_native_session().is_none()
-                        && next_resume.provider_session_id(run.adapter_key()) == Some(stale)
-                    {
-                        next_resume = next_resume.without_provider_session_id(run.adapter_key());
+                    if next_resume.required_native_session().is_none() {
+                        if next_resume.provider_session_id(run.adapter_key()) == Some(stale) {
+                            next_resume =
+                                next_resume.without_provider_session_id(run.adapter_key());
+                        }
+                        if run.provider_session_id() == Some(stale) {
+                            run.set_provider_session_id(None);
+                        }
                     }
                 }
                 run.set_resume_state(next_resume);
@@ -2069,6 +2073,20 @@ mod tests {
             .unwrap();
         fixture.user(1, "pre-clear alpha 4791");
         fixture.output(2, "run-codex", "codex", Some("codex-pre-clear"), "done");
+        let mut live_run = fixture
+            .run("run-codex", "codex", Some("codex-pre-clear"))
+            .projected_for_home_agent_with_id(
+                "run-codex",
+                fixture.session_id.clone(),
+                fixture.agent_id.clone(),
+            );
+        live_run.set_provider_session_id(Some("codex-pre-clear".into()));
+        fixture
+            .runtime
+            .owned
+            .provider_store
+            .write()
+            .insert_run_for_test(live_run);
         fixture.user(3, "/clear");
         fixture.answer_of(4, "prompt-3", "cleared");
         fixture.runtime.owned.apply_completed_explicit_clear(
@@ -2076,7 +2094,23 @@ mod tests {
             &fixture.agent_id,
             "prompt-3",
             "/clear",
+            Some("run-codex"),
+        );
+        let cleared_run = fixture
+            .runtime
+            .owned
+            .provider_store
+            .get_run("run-codex")
+            .unwrap();
+        assert_eq!(
+            cleared_run.provider_session_id(),
             None,
+            "unrotated live run provider_session_id must be cleared so settings swaps cannot resurrect it"
+        );
+        assert_eq!(
+            native_session_id(&cleared_run),
+            None,
+            "native_session_id on unrotated live run must be None after /clear"
         );
         let agent = fixture
             .runtime
