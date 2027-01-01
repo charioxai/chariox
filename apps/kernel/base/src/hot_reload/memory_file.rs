@@ -47,6 +47,14 @@ mod shared_memory {
     const LENGTH_BYTES: usize = std::mem::size_of::<u64>();
 
     pub fn write(body: &[u8]) -> io::Result<OwnedFd> {
+        object(LENGTH_BYTES + body.len(), |object| {
+            object[..LENGTH_BYTES].copy_from_slice(&(body.len() as u64).to_be_bytes());
+            object[LENGTH_BYTES..].copy_from_slice(body);
+        })
+    }
+
+    /// A new object of `size` bytes that has no name any more, filled by `fill`.
+    pub(super) fn object(size: usize, fill: impl FnOnce(&mut [u8])) -> io::Result<OwnedFd> {
         let name = std::ffi::CString::new(format!("/cj{:024x}", rand::random::<u128>() >> 32))
             .expect("generated shared memory name");
         // shm_open leaves FD_CLOEXEC set; the reload passes only descriptors it owns.
@@ -62,7 +70,6 @@ mod shared_memory {
         }
         // SAFETY: the descriptor was just created here.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let size = LENGTH_BYTES + body.len();
         if unsafe { libc::shm_unlink(name.as_ptr()) } != 0
             || unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) } != 0
         {
@@ -70,9 +77,7 @@ mod shared_memory {
         }
         let mapping = Mapping::open(&fd, size, libc::PROT_READ | libc::PROT_WRITE)?;
         // SAFETY: the mapping is `size` bytes long and nothing else uses it.
-        let object = unsafe { std::slice::from_raw_parts_mut(mapping.address.cast::<u8>(), size) };
-        object[..LENGTH_BYTES].copy_from_slice(&(body.len() as u64).to_be_bytes());
-        object[LENGTH_BYTES..].copy_from_slice(body);
+        fill(unsafe { std::slice::from_raw_parts_mut(mapping.address.cast::<u8>(), size) });
         Ok(fd)
     }
 
@@ -93,6 +98,15 @@ mod shared_memory {
         let mapping = Mapping::open(&fd, size, libc::PROT_READ)?;
         // SAFETY: the mapping is `size` bytes long and only read.
         let object = unsafe { std::slice::from_raw_parts(mapping.address.cast::<u8>(), size) };
+        // Format 18 wrote a job's state, JSON, without its length: no length begins with a byte
+        // other than zero. Zeros fill its last memory page and JSON has none of its own.
+        if object.first().is_some_and(|first| *first != 0) {
+            let end = object
+                .iter()
+                .rposition(|byte| *byte != 0)
+                .map_or(0, |last| last + 1);
+            return Ok(Zeroizing::new(object[..end].to_vec()));
+        }
         let (length, rest) = object
             .split_first_chunk::<LENGTH_BYTES>()
             .ok_or_else(|| io::Error::other("the handed-over memory has no length"))?;
@@ -158,6 +172,19 @@ mod tests {
         let fd = shared_memory::write(b"{\"run\":{}}").unwrap();
         assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 16 << 10) }, 0);
         assert_eq!(shared_memory::read(fd).unwrap().as_slice(), b"{\"run\":{}}");
+    }
+
+    /// The previous release wrote a job's state from the object's first byte on, and macOS gave
+    /// the object whole memory pages.
+    #[test]
+    fn a_job_state_the_previous_release_left_in_memory_is_read() {
+        let body = b"{\"state\":{\"run\":{}},\"buffer\":[0,1]}";
+        for size in [body.len(), 16 << 10] {
+            let fd =
+                shared_memory::object(size, |object| object[..body.len()].copy_from_slice(body))
+                    .unwrap();
+            assert_eq!(shared_memory::read(fd).unwrap().as_slice(), body);
+        }
     }
 
     #[test]

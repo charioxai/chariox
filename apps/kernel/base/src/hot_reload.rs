@@ -816,12 +816,7 @@ pub fn tcp_listener(
 
 fn receive_credentials(fd: i32, providers: &mut [ProviderHandover]) {
     type Runs = BTreeMap<String, BTreeMap<String, String>>;
-    // The parser's own words could quote a credential.
-    let received = read_memory_file(fd).and_then(|body| {
-        serde_json::from_slice::<Runs>(&body)
-            .map_err(|_| std::io::Error::other("they are not in the form this release reads"))
-    });
-    let mut runs = match received {
+    let mut runs = match read_memory_document::<Runs>(fd) {
         Ok(runs) => runs,
         Err(error) => {
             note_for_log(
@@ -907,20 +902,13 @@ pub fn take_local_ui_sessions() -> BTreeMap<String, u64> {
 /// Reads the local UI sessions the previous program left and closes the
 /// descriptor: it is read once. Corrupt data is ignored safely.
 fn receive_local_ui_sessions(fd: i32) {
-    let restored = match read_memory_file(fd) {
-        Ok(body) => serde_json::from_slice::<BTreeMap<String, u64>>(&body)
-            .map(|sessions| {
-                *lock(&RECEIVED_LOCAL_UI_SESSIONS) = sessions;
-            })
-            .map_err(|error| error.to_string()),
-        Err(error) => Err(error.to_string()),
-    };
-    if let Err(error) = restored {
-        crate::logging::error_with_fields(
+    match read_memory_document(fd) {
+        Ok(sessions) => *lock(&RECEIVED_LOCAL_UI_SESSIONS) = sessions,
+        Err(error) => crate::logging::error_with_fields(
             "hot_reload.receive",
             "the local UI sessions could not be restored; open pages will sign in again",
-            serde_json::json!({ "error": error }),
-        );
+            serde_json::json!({ "error": error.to_string() }),
+        ),
     }
 }
 
@@ -968,6 +956,13 @@ fn memory_file_for_next_program(body: &[u8]) -> std::io::Result<i32> {
 fn read_memory_file(fd: i32) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
     // SAFETY: the previous program named this descriptor for this handover alone.
     memory_file::read(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Reads a JSON body the previous program left. Its error never quotes the body, as the parser's
+/// own words would: it holds credentials, sign-ins and raw output.
+pub fn read_memory_document<T: serde::de::DeserializeOwned>(fd: i32) -> std::io::Result<T> {
+    serde_json::from_slice(&read_memory_file(fd)?)
+        .map_err(|_| std::io::Error::other("it is not in the form this release reads"))
 }
 
 /// The launch credentials of the agent's handed-over turn: its launch needs no
@@ -1901,10 +1896,6 @@ pub fn discard_unclaimed_jobs() {
     }
 }
 
-pub fn read_job_state(fd: i32) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
-    read_memory_file(fd)
-}
-
 /// Keeps the users' focus and grants for the next program.
 pub fn hand_over_user_domain(access: LoadedHandover) {
     if let Some(prepared) = lock(&PREPARED).as_mut() {
@@ -2805,7 +2796,8 @@ async fn prepare(
         return Err(ReloadRefusal::HoldEnded);
     }
     verified?;
-    check_handover_can_be_written(handover_path, kernel_token_file(start).as_deref())?;
+    progress.stage("try the places of the handover", VERIFY_TIMEOUT);
+    check_handover_can_be_written(handover_path.to_path_buf(), kernel_token_file(start)).await?;
     loop {
         if hold_ended(hold) {
             return Err(ReloadRefusal::HoldEnded);
@@ -3123,8 +3115,17 @@ const HANDOVER_ROOM: usize = 16 << 20;
 
 /// What the kernel writes for its successor is written only after everything stopped, when a
 /// failure could no longer be refused but would end every running turn: each place has to take a
-/// trial of it now, while the kernel still runs on.
-fn check_handover_can_be_written(
+/// trial of it now, while the kernel still runs on. A slow disk holds up only the trial.
+async fn check_handover_can_be_written(
+    handover: PathBuf,
+    token_file: Option<PathBuf>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || try_handover_places(&handover, token_file.as_deref()))
+        .await
+        .map_err(|error| format!("the trial of the handover did not end: {error}"))?
+}
+
+fn try_handover_places(
     handover: &std::path::Path,
     token_file: Option<&std::path::Path>,
 ) -> Result<(), String> {
@@ -3195,6 +3196,46 @@ mod tests {
         create_chariox_encrypted_vault_for_test, unlock_existing_chariox_encrypted_vault,
         VaultUnlockLease,
     };
+
+    /// The body holds credentials, sign-ins and raw output; the log gets the error.
+    #[test]
+    fn the_error_of_an_unreadable_body_does_not_quote_it() {
+        let fd = memory_file_for_next_program(br#"{"run":"invented-secret"}"#).unwrap();
+        let error = read_memory_document::<BTreeMap<String, u64>>(fd).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "it is not in the form this release reads"
+        );
+    }
+
+    /// The trial writes megabytes to the disk while turns still run.
+    #[test]
+    fn a_disk_that_stalls_the_trial_of_the_handover_does_not_stall_the_kernel() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let temp = crate::test_temp_dir::TestTempDir::new("handover-trial");
+        let handover = temp.join("handover.json");
+        let partial = handover.with_extension("partial");
+        let fifo = std::ffi::CString::new(partial.as_os_str().as_bytes()).unwrap();
+        // The write waits until somebody reads, and only the kernel's other work below does.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let trial = runtime.block_on(async {
+                let other_work = async {
+                    std::thread::spawn(move || std::fs::read(partial));
+                };
+                tokio::join!(check_handover_can_be_written(handover, None), other_work).0
+            });
+            done.send(trial).unwrap();
+        });
+        ended
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the trial held up the kernel's other work")
+            .expect_err("a pipe is no place for the handover");
+    }
 
     async fn safe_point(
         busy: &(dyn Fn() -> Vec<String> + Sync),
