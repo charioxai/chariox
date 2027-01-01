@@ -36,6 +36,7 @@ export type NotificationSubscriber =
 export interface NotificationSubscriptionSource {
   /** The kernel's id of the source: what stays the same when a subscription is made again. The name is only what the person reads. */
   readonly sourceId: string
+  readonly feed?: { readonly id: string; readonly projectId: string; readonly securityOnly: boolean }
   readonly name: string
   readonly kind: string
   readonly kernelId: string
@@ -144,7 +145,9 @@ function readRow(value: Record<string, unknown>): NotificationSubscriptionRow | 
   if (!subscriptionId || !roomId || !target || !health || fired === null) return null
   const source = isRecord(value.source) ? value.source : null
   const sourceName = text(source?.display_name) ?? text(source?.name), kernelId = text(source?.kernel_id), sourceId = text(source?.source_id)
+  const projectId = text(source?.workflow_id), feedId = text(source?.exit_node_id)
   const declared = source?.options
+  let securityOnly = false
   // An option the source no longer declares reads in its own name.
   const filter: string[] = []
   if (Array.isArray(value.options)) {
@@ -152,12 +155,16 @@ function readRow(value: Record<string, unknown>): NotificationSubscriptionRow | 
       const option = value.options[i]
       if (!isRecord(option)) continue
       const name = text(option.name)
+      if (name === "security" && option.value === true) securityOnly = true
       if (name) filter.push(`${declaredOptionLabel(declared, name) ?? name} ${optionValue(option.value)}`)
     }
   }
   return {
     subscriptionId, roomId, target, subscriberName: text(value.subscriber_name) ?? null,
-    source: sourceName && kernelId && sourceId ? { sourceId, name: sourceName, kind: text(source?.kind) ?? "", kernelId } : null,
+    source: sourceName && kernelId && sourceId ? {
+      sourceId, name: sourceName, kind: text(source?.kind) ?? "", kernelId,
+      ...(source?.kind === "feed" && projectId && feedId ? { feed: { id: feedId, projectId, securityOnly } } : {}),
+    } : null,
     filter, prompt: text(value.prompt) ?? null, once: value.once === true, paused: value.paused === true, mode: deliveryMode(value.mode), fired, lastFiredAtMs: count(value.last_fired_at_ms),
     responsibleFor: text(value.responsible_for) ?? null, health,
   }
@@ -211,6 +218,8 @@ function rememberedRow(value: Record<string, unknown>): NotificationSubscription
   }
   const subscriptionId = text(value.subscriptionId), roomId = text(value.roomId), health = readSubscriptionHealth(value.health), fired = count(value.fired)
   if (!subscriptionId || !roomId || !subscriber || !health || fired === null || !Array.isArray(value.filter)) return null
+  const feed = isRecord(source?.feed) ? source.feed : null
+  const projectId = text(feed?.projectId), feedId = text(feed?.id)
   const sourceName = text(source?.name), kernelId = text(source?.kernelId), sourceId = text(source?.sourceId)
   const filter: string[] = []
   for (let i = 0; i < value.filter.length; i += 1) {
@@ -219,7 +228,10 @@ function rememberedRow(value: Record<string, unknown>): NotificationSubscription
   }
   return {
     subscriptionId, roomId, target: subscriber, subscriberName: text(value.subscriberName) ?? null,
-    source: sourceName && kernelId && sourceId ? { sourceId, name: sourceName, kind: text(source?.kind) ?? "", kernelId } : null,
+    source: sourceName && kernelId && sourceId ? {
+      sourceId, name: sourceName, kind: text(source?.kind) ?? "", kernelId,
+      ...(source?.kind === "feed" && projectId && feedId ? { feed: { id: feedId, projectId, securityOnly: feed?.securityOnly === true } } : {}),
+    } : null,
     filter, prompt: text(value.prompt) ?? null, once: value.once === true, paused: value.paused === true, mode: deliveryMode(value.mode),
     fired, lastFiredAtMs: count(value.lastFiredAtMs), responsibleFor: text(value.responsibleFor) ?? null, health,
   }

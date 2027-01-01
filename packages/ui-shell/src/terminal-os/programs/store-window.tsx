@@ -14,6 +14,7 @@ import { OptionChooser } from "../lazy-surfaces.js"
 import type { UninstallAppTarget, WatchReinstall } from "../uninstall-app-confirm.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { useStore } from "../use-store.js"
+import { StoreFeeds, type OpenFeedTurn } from "./store-feeds.js"
 import { ensureStoreStyles } from "./store-styles.js"
 import "../press-styles.js"
 
@@ -69,6 +70,7 @@ export const StoreWindow = memo(function StoreWindow({
   initialKernelId,
   compact,
   openApp,
+  openTurn,
   onAppUninstalled,
   uninstallRevision = 0,
 }: {
@@ -76,6 +78,7 @@ export const StoreWindow = memo(function StoreWindow({
   readonly kernels: readonly OutlineKernel[]
   readonly initialKernelId: KernelId | null
   readonly compact: boolean
+  readonly openTurn?: OpenFeedTurn
   readonly openApp: (kernelId: KernelId, installationId: string, name: string) => void
   readonly onAppUninstalled?: (target: UninstallAppTarget, watchReinstall: WatchReinstall) => void
   readonly uninstallRevision?: number
@@ -94,7 +97,7 @@ export const StoreWindow = memo(function StoreWindow({
   useFastTouchTap(
     windowRef,
     compact,
-    "[data-store-back], [data-store-filter], [data-store-card-action], [data-store-card], [data-store-action], [data-store-machine-picker]",
+    "[data-store-section], [data-store-back], [data-store-filter], [data-store-card-action], [data-store-card], [data-store-action], [data-store-machine-picker]",
     ".store-body",
   )
   const targetKernel = ownKernels.find(k => k.id === selectedKernelId) ?? null
@@ -102,6 +105,9 @@ export const StoreWindow = memo(function StoreWindow({
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<FilterTab>("all")
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null)
+  const [section, setSection] = useState<"apps" | "feeds">("apps")
+  const [feedDetail, setFeedDetail] = useState(false)
+  const inspecting = selectedAppId !== null || feedDetail
   const { apps, notConfigured, loading, locked, error, actionError, detail, detailLoading, installs, installing, uninstallingAppId, startInstall, startUninstall, retry } = useAppStore(
     navigator,
     selectedKernelId,
@@ -152,11 +158,11 @@ export const StoreWindow = memo(function StoreWindow({
 
   return (
     <div ref={windowRef} className="store-window" data-store-window data-compact={compact ? "true" : "false"}>
-      <header className="store-header" data-has-left={!compact || selectedAppId ? "true" : undefined}>
-        {!compact || selectedAppId ? (
+      <header className="store-header" data-has-left={!compact || inspecting ? "true" : undefined}>
+        {!compact || inspecting ? (
           <div className="store-header-left">
-            {selectedAppId ? (
-              <ActionButton kind="secondary" data-store-back onClick={() => setSelectedAppId(null)}>
+            {inspecting ? (
+              <ActionButton kind="secondary" data-store-back onClick={() => { setSelectedAppId(null); setFeedDetail(false) }}>
                 Back
               </ActionButton>
             ) : null}
@@ -169,7 +175,7 @@ export const StoreWindow = memo(function StoreWindow({
           </div>
         ) : null}
         <div className="store-controls">
-          {!selectedAppId ? (
+          {!inspecting ? (
             <div className="store-search">
               <Icon name="search" />
               <SearchInput
@@ -233,10 +239,28 @@ export const StoreWindow = memo(function StoreWindow({
       </header>
 
       <div className="store-body">
+        {!inspecting && (
+          <div className="view-tabs" role="tablist" aria-label="Store">
+            {(["apps", "feeds"] as const).map(item => (
+              <button key={item} type="button" className="view-tab" role="tab" data-store-section={item}
+                aria-selected={section === item} onClick={() => {
+                  if (section === item) return
+                  setSection(item)
+                  setQuery("")
+                  setFilter("all")
+                }}>
+                {item === "apps" ? "Apps" : "Feeds"}
+              </button>
+            ))}
+          </div>
+        )}
         {!targetKernel ? (
           <div className="store-empty" data-store-no-machine>
-            <p>Connect a machine to browse and install Apps from the Store.</p>
+            <p>{section === "feeds" ? "Connect a machine to browse Feeds." : "Connect a machine to browse and install Apps from the Store."}</p>
           </div>
+        ) : section === "feeds" ? (
+          <StoreFeeds navigator={navigator} kernels={ownKernels} machine={targetKernel}
+            query={query} detail={feedDetail} inspect={() => setFeedDetail(true)} openTurn={openTurn} />
         ) : selectedAppId ? (
           detailLoading && !detail ? (
             <div className="store-empty" data-deferred-loading="true"><p>Loading App details…</p></div>
