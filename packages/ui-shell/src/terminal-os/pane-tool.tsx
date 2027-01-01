@@ -52,7 +52,14 @@ function isToolScreenshot(raw: Record<string, unknown>): boolean {
 function isHousekeepingTool(raw: Record<string, unknown>): boolean {
   const tool = typeof raw.tool === "string" ? raw.tool.trim() : ""
   if (!tool) return false
-  if (/^(?:mcp__[^_]+__)?chariox[._]events[._]/i.test(tool)) return true
+  const mcp = tool.match(/^mcp__(.+?)__(.+)$/i)
+  if (mcp) {
+    const server = mcp[1]!.trim().toLowerCase()
+    const name = mcp[2]!.trim()
+    if (/^(?:chariox[._])?chariox[._]events[._]/i.test(name)) return true
+    return server === "chariox" && /^(?:chariox[._])?events[._]/i.test(name)
+  }
+  if (/^(?:mcp[._]chariox[._]|chariox[._])(?:chariox[._])?events[._]/i.test(tool)) return true
   const server = typeof raw.title === "string" ? raw.title.trim().toLowerCase() : ""
   return server === "chariox" && /^(?:chariox[._])?events[._]/i.test(tool)
 }
