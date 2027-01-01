@@ -269,6 +269,14 @@ test('layered video retiring while partially covered by a fixed cookie notice sk
   surface.close()
   assert.equal(video.style.getPropertyValue('background-image'), 'url("blob:clean-kernel-tile")', 'partially covered layered video must preserve clean kernel blob tile instead of freezing a lagging screen-cutout hold')
 
+  // Even a non-layered plain <video> (layered: false) retiring while covered by a fixed cookie notice must skip the JPEG
+  // retirement hold because region video frames come from the host compositor and already contain the notice.
+  video.style.removeProperty('background-image')
+  const surfacePlain = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
+  surfacePlain.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1 }, { snapshot: () => true } as any)
+  surfacePlain.close()
+  assert.equal(video.style.getPropertyValue('background-image'), '', 'covered non-layered video must not freeze a cookie notice into its in-place hold')
+
   // Once unobstructed (cookie notice gone / scrolled clear), layered video still captures its JPEG in-place hold cleanly.
   cookieNotice.remove()
   const surface2 = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
