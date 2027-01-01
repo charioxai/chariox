@@ -553,7 +553,7 @@ impl KernelRuntimeState {
                 .settle_owned_provider_prompt(session_id, provider_run_id, false, false, false)
                 .await?;
         }
-        owned.provider_storage_waits.clear(provider_run_id);
+        owned.clear_storage_wait(session_id, provider_run_id);
         Ok(records)
     }
 

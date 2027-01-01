@@ -21,20 +21,21 @@ struct Wait {
 }
 
 impl ProviderStorageWaits {
-    pub(super) fn waiting_since(&self, run: &str) -> Option<u64> {
+    pub(super) fn waiting_since(&self, run: &str, prompt: &str) -> Option<u64> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(run)
-            .filter(|wait| !wait.cancelled)
+            .filter(|wait| !wait.cancelled && wait.prompt_id.as_deref() == Some(prompt))
             .map(|wait| wait.since_ms)
     }
 
-    pub(super) fn clear(&self, run: &str) {
+    pub(super) fn clear(&self, run: &str) -> bool {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(run);
+            .remove(run)
+            .is_some()
     }
 
     pub(super) fn cancel(&self, run: &str, prompt: &str) -> bool {
@@ -121,13 +122,23 @@ impl KernelRuntimeState {
         wait.delay = (wait.delay * 2).min(Duration::from_secs(60));
         drop(waits);
         if first {
-            owned
-                .session_projection
-                .record_session_activity_change(session_id);
-            owned.runtime_projection_changes.record_change();
-            owned
-                .terminal_stream
-                .notify_terminal_projection_change(session_id);
+            owned.publish_storage_wait_change(session_id);
+        }
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    pub(super) fn publish_storage_wait_change(&self, session_id: &str) {
+        self.session_projection
+            .record_session_activity_change(session_id);
+        self.runtime_projection_changes.record_change();
+        self.terminal_stream
+            .notify_terminal_projection_change(session_id);
+    }
+
+    pub(super) fn clear_storage_wait(&self, session_id: &str, run: &str) {
+        if self.provider_storage_waits.clear(run) {
+            self.publish_storage_wait_change(session_id);
         }
     }
 }

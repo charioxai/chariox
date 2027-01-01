@@ -452,7 +452,11 @@ impl KernelRuntimeState {
                     .floor_provider_wait(self.owned.agent_wakes.started_at_ms, now_ms);
                 continue;
             };
-            if let Some(since_ms) = self.owned.provider_storage_waits.waiting_since(&run_id) {
+            if let Some(since_ms) = entry.active_turn.as_ref().and_then(|turn| {
+                self.owned
+                    .provider_storage_waits
+                    .waiting_since(&run_id, &turn.prompt_id)
+            }) {
                 entry.liveness.waiting_on = Some(crate::runtime::projection::AgentWaitingOn {
                     kind: crate::runtime::projection::AgentWaitKind::Provider,
                     detail: String::new(),

@@ -1304,7 +1304,7 @@ impl KernelRuntimeOwnedState {
         observed_at_ms: Option<u64>,
         activity_mutation: super::managed_activity_runtime_state::ManagedActivityMutation<'_>,
     ) -> bool {
-        self.provider_storage_waits.clear(provider_run_id);
+        let was_waiting = self.provider_storage_waits.clear(provider_run_id);
         self.provider_output_deadlines.clear(provider_run_id);
         self.structured_output_records
             .clear_lost_history_writes(provider_run_id);
@@ -1326,6 +1326,9 @@ impl KernelRuntimeOwnedState {
         // the reporter's barrier across that window, so publish a second change only after the
         // turn has been cleared by the completed settlement path.
         if let Some(turn) = active_turn.as_ref() {
+            if was_waiting {
+                self.publish_storage_wait_change(&turn.session_id);
+            }
             if let Err(error) = self.record_session_activity(
                 &turn.session_id,
                 observed_at_ms.unwrap_or_else(crate::session::unix_epoch_ms),

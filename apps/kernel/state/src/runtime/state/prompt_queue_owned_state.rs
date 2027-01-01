@@ -418,6 +418,7 @@ impl KernelRuntimeOwnedState {
                 .get_latest_run_for_agent(session_id, agent_id)
             {
                 if self.provider_storage_waits.cancel(run.id(), before.id()) {
+                    self.publish_storage_wait_change(session_id);
                     self.structured_output_records.stop_polling(run.id());
                     self.structured_output_records
                         .take_in_flight_prompt_id(run.id());
