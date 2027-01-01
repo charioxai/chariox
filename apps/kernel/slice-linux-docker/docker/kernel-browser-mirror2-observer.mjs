@@ -4457,15 +4457,26 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const point = request => {
       let node = live(request.node_id);
       if (node.nodeType !== 1) throw new Error('mirror2 element required');
-      let [bx, by, width, height] = hostBox(node), moved = false;
-      // A closed root's content can paint outside its host's box: the viewer's offset stays relative to the host.
-      const ink = closedInk(node, [bx, by, width, height]), [ix, iy] = ink ? [ink[0] - bx, ink[1] - by] : [0, 0];
-      if (ink) [bx, by, width, height] = ink;
-      for (let up = 0; !(width > 0 && height > 0) && up < 32; up++) { const next = flatAncestor(node); if (!next) break; node = next; [bx, by, width, height] = box(node); moved = true; }
-      if (!(width > 0 && height > 0)) throw new Error('mirror2 invisible node');
-      const ox = !moved && Number.isFinite(request.x) ? Math.min(Math.max(request.x - ix, 0.5), width - 0.5) : width / 2;
-      const oy = !moved && Number.isFinite(request.y) ? Math.min(Math.max(request.y - iy, 0.5), height - 0.5) : height / 2;
-      let x = bx + ox, y = by + oy;
+      let x, y;
+      const isRootWheel = request.wheel === true && (node === node.ownerDocument?.documentElement || node === node.ownerDocument?.body);
+      if (isRootWheel) {
+        // Root wheel targets carry document-viewport coordinates so a mirror copy scrolled ahead of the real page
+        // never shifts the wheel point by (copyScrollY - realScrollY).
+        const view = node.ownerDocument?.defaultView || window;
+        const vw = Math.max(1, view.innerWidth || 0), vh = Math.max(1, view.innerHeight || 0);
+        x = Number.isFinite(request.x) ? Math.min(Math.max(request.x, 0.5), vw - 0.5) : vw / 2;
+        y = Number.isFinite(request.y) ? Math.min(Math.max(request.y, 0.5), vh - 0.5) : vh / 2;
+      } else {
+        let [bx, by, width, height] = hostBox(node), moved = false;
+        // A closed root's content can paint outside its host's box: the viewer's offset stays relative to the host.
+        const ink = closedInk(node, [bx, by, width, height]), [ix, iy] = ink ? [ink[0] - bx, ink[1] - by] : [0, 0];
+        if (ink) [bx, by, width, height] = ink;
+        for (let up = 0; !(width > 0 && height > 0) && up < 32; up++) { const next = flatAncestor(node); if (!next) break; node = next; [bx, by, width, height] = box(node); moved = true; }
+        if (!(width > 0 && height > 0)) throw new Error('mirror2 invisible node');
+        const ox = !moved && Number.isFinite(request.x) ? Math.min(Math.max(request.x - ix, 0.5), width - 0.5) : width / 2;
+        const oy = !moved && Number.isFinite(request.y) ? Math.min(Math.max(request.y - iy, 0.5), height - 0.5) : height / 2;
+        x = bx + ox; y = by + oy;
+      }
       // A wheel step aimed at a node that moved or scrolled past stays at the mouse's viewport position inside
       // any still-visible enclosing clip/scroll pane and frame, never producing negative or offscreen coordinates.
       const at = clip(node, x, y, request.wheel === true, request.fallback ?? null, request.preferFallback === true);

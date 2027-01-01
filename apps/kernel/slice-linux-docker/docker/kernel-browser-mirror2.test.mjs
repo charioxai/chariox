@@ -11374,6 +11374,15 @@ test('Row 2652: observer clip() and hitCheck() keep wheel inside visible clip bo
     const pt = obs.point({ node_id: logoId, x: 50, y: 20, wheel: true, fallback: { x: 600, y: 300 } });
     assert.deepEqual({ x: pt.x, y: pt.y }, { x: 600, y: 300 });
 
+    // Root wheel target (body/html) carries document-viewport coords so a copy scrolled 600 px ahead
+    // never shifts the kernel wheel point by (copyScrollY - realScrollY).
+    const bodyId = obs.idOfNode.call(body);
+    const origBodyRect = body.getBoundingClientRect;
+    body.getBoundingClientRect = () => ({ x: 0, y: -400, left: 0, top: -400, width: 1280, height: 4000, right: 1280, bottom: 3600 });
+    const rootPt = obs.point({ node_id: bodyId, x: 220, y: 190, wheel: true });
+    body.getBoundingClientRect = origBodyRect;
+    assert.deepEqual({ x: rootPt.x, y: rootPt.y }, { x: 220, y: 190 });
+
     // Moving card is clipped by visible strip [100,1100)x[260,340), while stale fallback is outside strip (y=500):
     // x uses in-box fallback (600) while y stays clamped inside the visible clip box [260,340) (never jumping to y=500).
     cardLeft = -100;
@@ -11597,4 +11606,84 @@ test('Row 3231: cached nearStamp is busted when a waiting or provisional image s
   const second = await mirror.materialize(world, stream, null, 1);
   assert.equal(nearCalls, 2, 'body-ready waiting image must bust cached nearStamp even when loadedCount is unchanged');
   assert.equal(second.length, 1, 'body-ready waiting image must be delivered immediately');
+});
+
+test('Row 2652: stream reset and scroll_to clear stream.lastWheelPoint so reused node IDs never inherit stale wheel coords', async () => {
+  const { Mirror2 } = await import('./kernel-browser-mirror2.mjs');
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { id: 'F', loaderId: 'D1', url: tab.url } } }) };
+  const world = { connection, sessionId: 'S', ref: 'm', frame: { id: 'F', loaderId: 'D1' } };
+  const stream = {
+    wire: 2, tab_id: 't', world, issued: 1, acked: 1, resetAt: 1, document_id: 'D1', policy, fallback: null, copies: [],
+    resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(),
+    frameSlot: 0, tileKeys: '', hurry: 0, chain: Promise.resolve(),
+    lastPointer: null,
+    lastWheelPoint: { document_id: 'D1', node_id: 'n5', ox: 12, oy: 18, x: 120, y: 180 },
+    header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+  };
+  const host = {
+    protection: policy, generation: 1, pageSize, scales: new Map([['t', 1]]), tabs: new Map([['t', tab]]),
+    displayTarget: async () => tab, mirrorTarget: async () => tab,
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D1']]),
+      sessionsByTarget: new Map([['T', 'S']]),
+      inputCapture: { displayLeases: new Set() },
+    },
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.world = async () => world;
+  mirror.protectTargets = async () => {};
+  mirror.prefetchSheets = () => {};
+  mirror.syncScriptFonts = async () => {};
+  mirror.snapshotOnce = async () => ({
+    snapshot_complete: true, document_id: 'D1', url: tab.url, title: 'T', viewport: [800, 600],
+    scroll: [0, 0], focused: null, focus_visible: false, selection: null, fragment: null,
+    root: 'n1', nodes: [{ id: 'n1', parent: null, kind: 'document' }], resources: [], sheets: [], opaque: false,
+  });
+  mirror.frames = { attach: async () => ({ records: [], ops: [], resources: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+  mirror.encode = async (_s, packet) => packet;
+  const pointRequests = [];
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.snapshot(')) {
+      return {
+        snapshot_complete: true, document_id: 'D1', url: tab.url, title: 'T', viewport: [800, 600],
+        scroll: [0, 0], focused: null, focus_visible: false, selection: null, fragment: null,
+        root: 'n1', nodes: [{ id: 'n1', parent: null, kind: 'document' }], resources: [], sheets: [], opaque: false,
+      };
+    }
+    if (expr.includes('.point(')) {
+      const m = expr.match(/\.point\((.*)\)$/);
+      pointRequests.push(JSON.parse(m[1]));
+      return { x: 400, y: 300, visible: true };
+    }
+    if (expr.includes('.scrollTo(')) return [0, 200];
+    return null;
+  };
+
+  // 1. Same-document reset (after_sequence=0) must clear lastWheelPoint so reused node ID 'n5' does not get stale fallback.
+  const resetPacket = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 0, wait_ms: 50 }, 'scope');
+  assert.equal(stream.lastWheelPoint, null, 'same-document reset must clear stream.lastWheelPoint');
+
+  stream.identity = new Map();
+  const planAfterReset = await mirror.resolveInput(
+    stream, tab,
+    { subscription_id: 's', document_id: 'D1', sequence: resetPacket.sequence, action: { kind: 'scroll', node_id: 'n5', x: 12, y: 18, delta_x: 0, delta_y: 100 } },
+    'owner',
+  );
+  assert.ok(planAfterReset);
+  assert.equal(pointRequests.length, 1);
+  assert.equal(pointRequests[0].fallback, undefined, 'post-reset scroll on reused n5 must not pass stale wheel fallback');
+  assert.equal(pointRequests[0].preferFallback, undefined, 'post-reset scroll on reused n5 must not pass preferFallback');
+
+  // 2. scroll_to must also clear stream.lastWheelPoint.
+  stream.lastWheelPoint = { document_id: 'D1', node_id: 'n5', ox: 12, oy: 18, x: 400, y: 300 };
+  const scrollToPlan = await mirror.resolveInput(
+    stream, tab,
+    { subscription_id: 's', document_id: 'D1', sequence: resetPacket.sequence, action: { kind: 'scroll_to', node_id: null, x: 0, y: 200 } },
+    'owner',
+  );
+  await scrollToPlan.perform();
+  assert.equal(stream.lastWheelPoint, null, 'scroll_to must clear stream.lastWheelPoint');
 });

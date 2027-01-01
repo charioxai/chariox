@@ -1930,7 +1930,7 @@ export class Mirror2 {
       stream.scrollEpoch = 0; stream.imageLayoutSeq = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false; stream.inkStills = new Set(); stream.dormantInkStills = new Set(); stream.videoReadyGen = 0; stream.videoStills = new Set(); stream.unreadableStills = new Map();
       stream.deferredFrames?.clear(); stream.scrollDirY = 0; stream.scrollDirX = 0; stream.lastScrollPos = null; stream.lastElementScrollPos?.clear(); stream.scrollRebalancePending = false;
-      stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null;
+      stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null; stream.lastWheelPoint = null;
     }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
@@ -1970,6 +1970,7 @@ export class Mirror2 {
       await this.syncScriptFonts(world, tab);
       if (reset) {
         this.forgetAsked(world);
+        stream.lastWheelPoint = null;
         // A snapshot may reuse local ids. Refuse old inputs/region leases
         // before touching the observer, including resyncs found during drain.
         // If cancelled, resetAt > issued forces the next credit to rebuild.
@@ -4214,6 +4215,7 @@ export class Mirror2 {
       const entry = frameOf(action.node_id);
       return { fenced: true, visible: true, resumeFocus: false, perform: async () => {
         this.cancelPostScrollRehover(stream);
+        stream.lastWheelPoint = null;
         // Row 1106: below-the-fold opaque tiles are captured once this scroll settles; wake the long poll for them.
         if (stream.hasOpaque) { stream.movedAt = Math.max(stream.movedAt ?? 0, Date.now()); stream.scrollTilesPending = true; }
         const wakeTiles = () => { if (stream.hasOpaque && stream.world) void this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {}); };
