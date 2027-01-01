@@ -80,7 +80,6 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .send-button:disabled { border: var(--rule); background: color-mix(in srgb, var(--ink) 12%, var(--panel)); color: var(--muted); opacity: 1; }
 .terminal-os .prompt-bar .phone-model-trigger { max-width: 100%; min-width: 0; gap: var(--density-gap); height: var(--density-row); padding: 0 var(--density-pad-inline); border-radius: var(--radius-999); }
 .terminal-os .prompt-bar .phone-model-trigger-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .prompt-bar .phone-model-trigger-name[data-fit-scale] { text-overflow: clip; }
 .terminal-os .prompt-bar .phone-model-details { display: inline-flex; flex: 0 0 auto; align-items: center; gap: var(--density-gap); min-width: 0; max-width: 100%; }
 .terminal-os .prompt-bar .phone-model-effort { display: inline-flex; min-width: 0; }
 .terminal-os .prompt-bar .phone-model-summary { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: pre; flex: 0 1 auto; min-width: 0; }
@@ -160,7 +159,7 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .phone-model-trigger:not(:has(> .phone-model-details :is(.phone-model-variant, .prompt-speed-bolt))) { display: inline-flex; align-items: center; column-gap: var(--size-4); padding: 0 var(--size-4); min-height: var(--touch-target); }
 .terminal-os .prompt-bar .phone-model-trigger:not(:has(> .phone-model-details :is(.phone-model-variant, .prompt-speed-bolt))) > .phone-model-details { display: none; }
 }
-.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-trigger-name[data-wrap="true"]) > .phone-model-trigger-name[data-wrap="true"] { white-space: normal; overflow-wrap: normal; line-height: 1.04; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-trigger-name[data-wrap="true"]) > .phone-model-trigger-name[data-wrap="true"] { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: normal; overflow: hidden; text-overflow: ellipsis; line-height: 1.04; }
 .terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-trigger-name[data-wrap="true"]) > .phone-model-details { line-height: 1; }
 /* Wrapped long name on a 360px phone: give the two-line name the trigger's side padding so 29-char names stay on 2 lines inside 44px. */
 @container (max-width: 120px) {

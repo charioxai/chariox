@@ -520,6 +520,8 @@ test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter s
           "haiku": { id: "haiku", name: "Haiku 5.5", status: "active", variants: { high: {} } },
           "sonnet-ext": { id: "sonnet-ext", name: "Sonnet 5.5 Extended", status: "active", variants: { high: {} }, service_tiers: [{ id: "fast", name: "Fast" }] },
           "longest": { id: "longest", name: "DeepSeek V4.1 Flash 1214 Free", status: "active", variants: { high: {} } },
+          "hyphen": { id: "hyphen", name: "MiMo-V2.6-Flash", status: "active", variants: { high: {} }, service_tiers: [{ id: "fast", name: "Fast" }] },
+          "raw-id": { id: "raw-id", name: "claude_sonnet_5_5_20260101_raw", status: "active", variants: { high: {} }, service_tiers: [{ id: "fast", name: "Fast" }] },
         },
       }],
     }
@@ -598,13 +600,15 @@ test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter s
   for (const width of [390, 360]) {
     await tab.setViewportSize({ width, height: 700 })
     for (const surface of ["agent", "assistant", "newRoom"] as const) {
-      for (const [modelId, fastOn, expectsMainSize] of [
-        ["opus", true, true],
-        ["opus", false, true],
-        ["sonnet", false, true],
-        ["haiku", false, true],
-        ["sonnet-ext", true, false],
-        ["longest", false, false],
+      for (const [modelId, fastOn, expectsMainSize, allowsEllipsis] of [
+        ["opus", true, true, false],
+        ["opus", false, true, false],
+        ["sonnet", false, true, false],
+        ["haiku", false, true, false],
+        ["sonnet-ext", true, false, false],
+        ["longest", false, false, false],
+        ["hyphen", true, false, false],
+        ["raw-id", true, false, true],
       ] as const) {
         await tab.evaluate(([s, m, f]) => {
           (window as unknown as { Row2992PhoneLive: { mount: (s: string, m: string, f: boolean) => void } }).Row2992PhoneLive.mount(s, m, f)
@@ -644,6 +648,7 @@ test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter s
             btnH: br.height,
             nameFS: parseFloat(ncs.fontSize),
             nameFW: ncs.fontWeight,
+            nameTextOverflow: ncs.textOverflow,
             nameWrap: name.dataset.wrap === "true",
             nameLines,
             nameClientW: name.clientWidth,
@@ -686,7 +691,11 @@ test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter s
           assert.ok(r.nameFS <= 16 && r.nameFS >= 12 - 0.05, `long model name stays between 12px and 16px, ${ctx}`)
           assert.ok(r.nameLines >= 1 && r.nameLines <= 2, `long model name fits in at most 2 lines at >=12px, ${ctx}`)
         }
-        assert.ok(r.nameScrollW <= r.nameClientW + 1, `model name is never cut horizontally (scrollWidth <= clientWidth), ${ctx}`)
+        if (allowsEllipsis) {
+          assert.equal(r.nameTextOverflow, "ellipsis", `unbreakable raw id ends in ellipsis (never clip), ${ctx}`)
+        } else {
+          assert.ok(r.nameScrollW <= r.nameClientW + 1, `model name is never cut horizontally (scrollWidth <= clientWidth), ${ctx}`)
+        }
         assert.ok(r.nameScrollH <= r.nameClientH + 1, `model name is never cut vertically (scrollHeight <= clientHeight), ${ctx}`)
         assert.ok(r.nameTop >= r.btnTop - 1 && r.variBottom <= r.btnBottom + 1, `model name and effort/lightning fit vertically inside the 44px button, ${ctx}`)
         // 4. Touch targets & zero overlap (button height stays 44px).

@@ -41,7 +41,13 @@ export function PhoneModelName({ name }: { readonly name: string }) {
       }
       el.setAttribute("data-fit-scale", "true")
       el.style.setProperty("--phone-model-name-scale", String(minScale))
-      if (name.includes(" ")) el.setAttribute("data-wrap", "true")
+      if (/[ -]/.test(name)) {
+        el.setAttribute("data-wrap", "true")
+        // If even after breaking at spaces/hyphens a single token still overflows horizontally, fall back to single-line ellipsis (never half a letter).
+        if (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1) {
+          el.removeAttribute("data-wrap")
+        }
+      }
     }
     fit()
     const view = el.ownerDocument.defaultView
