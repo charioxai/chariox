@@ -12083,8 +12083,8 @@ test("row 2647: startup and startNow Keychain waits keep Chrome alive and dead C
       chromium.child.exitCode = 1;
       throw new BrowserControllerError("browser_cdp_timeout", "browser CDP method Target.getTargets timed out after 5000ms");
     }
-    if (method === "Target.getTargets" && blockKeepalive) {
-      throw new BrowserControllerError("browser_cdp_timeout", "browser CDP method Target.getTargets timed out after 5000ms");
+    if ((method === "Target.getTargets" || method === "Storage.getCookies") && blockKeepalive) {
+      throw new BrowserControllerError("browser_cdp_timeout", `browser CDP method ${method} timed out after 5000ms`);
     }
     return origSend(method, params, session, opts);
   };
@@ -12185,4 +12185,38 @@ test("row 2647: deferred foreground open with inline mirror arms Keychain watche
     if (prevMirrorEnv === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
     else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirrorEnv;
   }
+}, { realCdp: true }));
+
+test("row 2647: startup CDP timeout with open connection and lingering SecurityAgent is not misclassified as Keychain wait when cookie store responds", () => using(async ({ host, connection, chromium }) => {
+  host.machineName = () => "Miguel's Mac";
+  host.keychainCookieProbeTimeoutMs = 40;
+  const origStart = chromium.start.bind(chromium);
+  let open = true;
+  connection.isOpen = () => open;
+  host.keychainPromptWaiting = async () => true;
+  chromium.start = async (...args) => {
+    open = true;
+    const res = await origStart(...args);
+    chromium.connection = connection;
+    return res;
+  };
+  let cookieProbes = 0;
+  const origSend = connection.send;
+  connection.send = async (method, params, session, opts) => {
+    if (method === "Target.getTargets") {
+      throw new BrowserControllerError("browser_cdp_timeout", "browser CDP method Target.getTargets timed out after 5000ms");
+    }
+    if (method === "Storage.getCookies" || method === "Network.getCookies") {
+      cookieProbes++;
+      return { cookies: [] };
+    }
+    return origSend(method, params, session, opts);
+  };
+
+  const reply = await host.handle({ id: 840, method: "host.browser", params: { op: "open", url: "https://example.com/slow-start" } });
+  assert.equal(reply.ok, false);
+  assert.notEqual(reply.error.code, "browser_macos_keychain_waiting", "startup CDP timeout must not be misclassified as Keychain wait when cookie store responds");
+  assert.ok(cookieProbes >= 1, "startNow catch must probe the cookie store when CDP connection is open");
+  assert.equal(host.keychainWaitingError, null);
+  assert.equal(host.keychainPausedConnection, null);
 }, { realCdp: true }));

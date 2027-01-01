@@ -590,11 +590,14 @@ export class KernelBrowserHost {
   // Row 2647: on macOS, SecurityAgent can remain running in ps after earlier prompts even when Chrome is not blocked.
   // Confirm the cookie store itself is blocked (Network.getCookies / Storage.getCookies times out while Chrome stays live)
   // so a merely slow website never triggers a false Keychain wait notice.
-  async isKeychainCookieStoreBlocked(targetId = null, timeoutMs = this.keychainCookieProbeTimeoutMs) {
+  async isKeychainCookieStoreBlocked(targetId = null, timeoutMs = this.keychainCookieProbeTimeoutMs, explicitConnection = null) {
     const browser = this.browser;
-    const connection = browser?.connection;
-    if (!browser || !this.isBrowserLive(browser) || !connection?.isOpen?.()) return false;
-    const sessionId = targetId ? browser.sessionsByTarget?.get(targetId) : undefined;
+    const connection = explicitConnection ?? browser?.connection;
+    const isLive = () => browser && connection === browser.connection
+      ? this.isBrowserLive(browser)
+      : this.chromium?.child?.exitCode === null && this.chromium?.child?.signalCode === null && connection?.isOpen?.() === true;
+    if (!isLive()) return false;
+    const sessionId = targetId ? browser?.sessionsByTarget?.get(targetId) : undefined;
     const method = sessionId ? "Network.getCookies" : "Storage.getCookies";
     try {
       const result = await withinMs(
@@ -602,16 +605,16 @@ export class KernelBrowserHost {
         timeoutMs + 100,
       );
       if (result === "answered") return false;
-      if (result === null) return this.isBrowserLive(browser);
-      return result?.code === "browser_cdp_timeout" && this.isBrowserLive(browser);
+      if (result === null) return isLive();
+      return result?.code === "browser_cdp_timeout" && isLive();
     } catch {
       return false;
     }
   }
-  async classifyKeychainWaiting(error, live, { targetId = null, requireCookieBlock = false } = {}) {
+  async classifyKeychainWaiting(error, live, { targetId = null, requireCookieBlock = false, connection = null } = {}) {
     if (error?.code === "browser_macos_keychain_waiting") return this.makeKeychainWaitingError(error);
     if (error?.code === "browser_cdp_timeout" && live && await this.keychainPromptWaiting().catch(() => false)) {
-      if (!requireCookieBlock || await this.isKeychainCookieStoreBlocked(targetId)) {
+      if (!requireCookieBlock || await this.isKeychainCookieStoreBlocked(targetId, this.keychainCookieProbeTimeoutMs, connection)) {
         return this.makeKeychainWaitingError(error);
       }
     }
@@ -1067,7 +1070,10 @@ export class KernelBrowserHost {
       deferredTabGroups?.close?.();
       const liveConn = this.browser?.connection ?? (connection && typeof connection === "object" ? connection : null);
       const browserLive = this.chromium?.child?.exitCode === null && this.chromium?.child?.signalCode === null && liveConn?.isOpen?.() === true;
-      const classified = await this.classifyKeychainWaiting(error, browserLive);
+      const classified = await this.classifyKeychainWaiting(error, browserLive, {
+        requireCookieBlock: browserLive,
+        connection: liveConn,
+      });
       if (classified?.code === "browser_macos_keychain_waiting" && browserLive) {
         this.lockdownOff?.(); this.lockdownOff = null;
         this.tabGroups?.close?.(); this.tabGroups = null;
