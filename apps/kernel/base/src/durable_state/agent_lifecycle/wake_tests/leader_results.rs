@@ -44,6 +44,10 @@ fn wake(f: &Fixture, now: u64, prompt: &str) {
     let row = f.store.agent_delivery_front("room", "agent").unwrap().unwrap();
     assert_eq!(row.kind, "source_completed");
     deliver(f, &row, prompt, None);
+    f.apply(Operation::Begin {
+        room: "room".into(), agent: "agent".into(), owner: "owner".into(),
+        prompt: prompt.into(), run: Some("run".into()), now: now + 150,
+    });
     f.apply(Operation::Ack {
         room: "room".into(), agent: "agent".into(), sequence: row.sequence, handled: true,
         now: now + 200, reader: None,
