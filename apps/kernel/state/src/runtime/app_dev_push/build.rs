@@ -15,6 +15,8 @@ use chariox_app_package::{developer, Limits};
 use sha2::{Digest, Sha256};
 
 pub struct Build {
+    pub owner_turn_consent:
+        Option<crate::durable_state::app_installation_operations::OwnerTurnConsent>,
     pub app_id: String,
     pub bytes: Vec<u8>,
     pub digest: String,
@@ -24,12 +26,14 @@ pub(super) fn build(
     directory: &Path,
     scratch_parent: &Path,
     stopped: &AtomicBool,
+    private: Option<super::PrivateBuild>,
 ) -> Result<Build, super::Failure> {
     build_for_kernel(
         directory,
         scratch_parent,
         stopped,
         std::env::current_exe().ok().as_deref(),
+        private,
     )
 }
 
@@ -38,6 +42,7 @@ fn build_for_kernel(
     scratch_parent: &Path,
     stopped: &AtomicBool,
     executable: Option<&Path>,
+    private: Option<super::PrivateBuild>,
 ) -> Result<Build, super::Failure> {
     let root = fs::canonicalize(directory).map_err(|_| super::Failure { code: crate::local::AppDevPushFailureCode::SourceUnavailable, message: "App source directory is unavailable on this kernel. Restore this workspace path or use files put to place source there. A remote TUI can use /app dev on its client-side folder through package upload.".to_owned() })?;
     let limits = Limits::default();
@@ -54,6 +59,18 @@ fn build_for_kernel(
         .as_str()
         .ok_or("app.json needs appId.")?
         .to_owned();
+    // Check the exact manifest passed to the packer. The editable source
+    // may have changed since app_create returned the project.
+    if let Some(project) = &private {
+        if app_id != project.app_id || manifest["schema"] != "chariox.app.v2" {
+            return Err("Restore the private App's original appId and schema.".into());
+        }
+        let app: chariox_app_package::v2::ManifestV2 = serde_json::from_value(manifest.clone())
+            .map_err(|_| "Correct the private App manifest and try again.")?;
+        if app.capabilities != Default::default() {
+            return Err("This request covers only the App's own data. Remove additional capabilities and retry.".into());
+        }
+    }
     let mut files =
         developer::read_bundle(&root.join("bundle"), &limits).map_err(|error| error.message)?;
     if manifest["schema"] == "chariox.app.v2" {
@@ -187,7 +204,7 @@ fn build_for_kernel(
             }
         }
     }
-    pack(manifest, files, app_id, &limits).map_err(Into::into)
+    pack(manifest, files, app_id, &limits, private).map_err(Into::into)
 }
 
 fn pack(
@@ -195,11 +212,13 @@ fn pack(
     files: BTreeMap<String, Vec<u8>>,
     app_id: String,
     limits: &Limits,
+    private: Option<super::PrivateBuild>,
 ) -> Result<Build, String> {
     let (_, bytes) =
         developer::pack_dev_files(manifest, &files, limits).map_err(|error| error.message)?;
     let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
     Ok(Build {
+        owner_turn_consent: private.map(|project| project.consent),
         app_id,
         bytes,
         digest,
@@ -547,7 +566,7 @@ mod tests {
         )
         .unwrap();
         let stopped = AtomicBool::new(false);
-        let built = match build(&source, &scratch, &stopped) {
+        let built = match build(&source, &scratch, &stopped, None) {
             Ok(built) => built,
             Err(err) => panic!("node v2 dev build should succeed: {}", err.message),
         };
@@ -576,7 +595,7 @@ mod tests {
             serde_json::to_vec(&retired_manifest).unwrap(),
         )
         .unwrap();
-        let err = build(&source, &scratch, &stopped)
+        let err = build(&source, &scratch, &stopped, None)
             .err()
             .expect("retired QuickJS wasm build must fail");
         assert!(
@@ -654,7 +673,7 @@ mod tests {
         std::env::set_var("CHARIOX_NODE_BIN", &custom_node);
 
         let stopped = AtomicBool::new(false);
-        let built = match build(&source, &scratch, &stopped) {
+        let built = match build(&source, &scratch, &stopped, None) {
             Ok(built) => built,
             Err(err) => panic!(
                 "dev push with CHARIOX_NODE_BIN outside PATH failed: {}",
@@ -685,14 +704,14 @@ mod tests {
         std::env::set_var("CHARIOX_APP_SDK_TOOLS", release.join("missing"));
         assert!(node_builder(Some(&link)).is_err());
         std::env::remove_var("CHARIOX_APP_SDK_TOOLS");
-        build_for_kernel(&source, &scratch, &stopped, Some(&link))
+        build_for_kernel(&source, &scratch, &stopped, Some(&link), None)
             .unwrap_or_else(|err| panic!("installed builder failed: {}", err.message));
         assert_eq!(
             PathBuf::from(fs::read_to_string(&marker).unwrap()),
             fs::canonicalize(&installed).unwrap()
         );
         fs::remove_file(&installed).unwrap();
-        let err = build_for_kernel(&source, &scratch, &stopped, Some(&link))
+        let err = build_for_kernel(&source, &scratch, &stopped, Some(&link), None)
             .err()
             .expect("an incomplete release must fail before invoking Node");
         assert!(err.message.contains("reinstall"), "{}", err.message);
@@ -711,7 +730,7 @@ mod tests {
         .unwrap();
         fs::set_permissions(&trap_node, fs::Permissions::from_mode(0o777)).unwrap();
         std::env::set_var("CHARIOX_NODE_BIN", &trap_node);
-        let err = build(&source, &scratch, &stopped)
+        let err = build(&source, &scratch, &stopped, None)
             .err()
             .expect("world-writable CHARIOX_NODE_BIN must fail closed");
         assert!(
@@ -787,7 +806,7 @@ mod tests {
         });
 
         let started = Instant::now();
-        let err = build(&source, &scratch, &stopped)
+        let err = build(&source, &scratch, &stopped, None)
             .err()
             .expect("stalled Node probe must fail on cancellation");
         let elapsed = started.elapsed();

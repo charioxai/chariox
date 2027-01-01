@@ -31,7 +31,13 @@ impl KernelRuntimeState {
                 })??;
         let agents = self.list_agents();
         let mut failure = None;
-        for (owner, room, installation) in installations {
+        for crate::durable_state::apps::DevAppInstallation {
+            owner,
+            room,
+            installation,
+            ..
+        } in installations
+        {
             for agent in &agents {
                 if agent.owner_user_id() != owner || agent.session_id() != room {
                     continue;

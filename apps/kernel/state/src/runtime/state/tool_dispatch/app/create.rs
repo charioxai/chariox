@@ -7,18 +7,25 @@
 use super::{
     app_error, unavailable, DaemonError, KernelRuntimeState, RuntimeToolResult, RuntimeToolSpec,
 };
+use crate::runtime::app_dev_push::{PrivateBuild, PRIVATE_APP_PREFIX};
 use crate::session::{PromptOrigin, PromptStatus};
 use chariox_app_package::{v2::ManifestV2, Limits};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+};
 
 pub(super) const NAME: &str = "app_create";
 
-pub(super) fn spec() -> RuntimeToolSpec {
-    RuntimeToolSpec {
+pub(super) const BUILD: &str = "app_build";
+
+pub(super) fn specs() -> [RuntimeToolSpec; 2] {
+    [RuntimeToolSpec {
         name: NAME.into(),
-        description: "When the person asks to build a Chariox App, start its private project here instead of serving a web page. Pass the original request verbatim and choose a short name. Edit the returned SDK source in place. Repeating this call for the same request preserves your work.".into(),
+        description: "When the person asks to build a Chariox App, start its private project here instead of serving a web page. Pass the original request verbatim and choose a short name. Edit the returned SDK source in place, then call app_build. Repeating this call for the same request preserves your work.".into(),
         input_schema: json!({
             "type":"object",
             "properties":{
@@ -28,7 +35,25 @@ pub(super) fn spec() -> RuntimeToolSpec {
             "required":["name","request"],
             "additionalProperties":false
         }),
-    }
+    },
+    RuntimeToolSpec {
+        name: BUILD.into(),
+        description: "Build and install the private App started with app_create for this request. Pass the original request verbatim. Fix any reported errors in the project and call again.".into(),
+        input_schema: json!({"type":"object","properties":{"request":{"type":"string","minLength":1}},"required":["request"],"additionalProperties":false}),
+    }]
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildInput {
+    request: String,
+}
+
+struct Project {
+    id: String,
+    directory: PathBuf,
+    agent: crate::agent::AgentInstance,
+    turn_id: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -39,10 +64,10 @@ struct Input {
 }
 
 impl KernelRuntimeState {
-    pub(in crate::runtime::state::tool_dispatch) fn app_create_tool_spec(
+    pub(in crate::runtime::state::tool_dispatch) fn private_app_tool_specs(
         &self,
         runs: &[crate::provider::RuntimeProviderRun],
-    ) -> Option<RuntimeToolSpec> {
+    ) -> Option<[RuntimeToolSpec; 2]> {
         let [run] = runs else {
             return None;
         };
@@ -53,7 +78,7 @@ impl KernelRuntimeState {
             .get_session(agent.session_id())
             .ok()?;
         (!agent.answers_visitor() && self.acts_for_room_owner(&session, agent.owner_user_id()))
-            .then(spec)
+            .then(specs)
     }
 
     pub(super) async fn create_private_app(
@@ -75,6 +100,72 @@ impl KernelRuntimeState {
         run: &crate::provider::RuntimeProviderRun,
         input: Input,
     ) -> Result<RuntimeToolResult, DaemonError> {
+        let project = self.private_project(run, &input.request)?;
+        let Project { id, directory, .. } = project;
+        create_source(
+            directory.parent().ok_or_else(unavailable)?,
+            &directory,
+            &id,
+            input.name,
+        )?;
+        Ok(RuntimeToolResult {
+            ok: true,
+            payload: json!({"directory":directory, "app_id":id}),
+        })
+    }
+
+    pub(super) async fn build_private_app(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+        input: serde_json::Value,
+    ) -> Result<RuntimeToolResult, DaemonError> {
+        let input: BuildInput = serde_json::from_value(input)
+            .map_err(|_| app_error("Pass only the person's current App request."))?;
+        let state = self.clone();
+        let current = run.clone();
+        let (agent, directory, private) = tokio::task::spawn_blocking(move || {
+            let Project {
+                id,
+                directory,
+                agent,
+                turn_id,
+            } = state.private_project(&current, &input.request)?;
+            let consent = state
+                .owner_agent_install_consent_for_run(agent.session_id(), agent.id())
+                .filter(|consent| consent.turn_id == turn_id)
+                .ok_or_else(unavailable)?;
+            let root = directory.parent().ok_or_else(unavailable)?;
+            if !root.symlink_metadata().is_ok_and(|m| m.is_dir())
+                || !directory.symlink_metadata().is_ok_and(|m| m.is_dir())
+            {
+                return Err(app_error(
+                    "Start the App with app_create before building it.",
+                ));
+            }
+            let directory = directory
+                .into_os_string()
+                .into_string()
+                .map_err(|_| unavailable())?;
+            Ok((
+                agent,
+                directory,
+                PrivateBuild {
+                    app_id: id,
+                    consent,
+                },
+            ))
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        self.push_app_source(run, &agent, directory, None, Some(private))
+            .await
+    }
+
+    fn private_project(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+        request: &str,
+    ) -> Result<Project, DaemonError> {
         let agent = self.app_agent_for_provider_run(run)?;
         let session = self.owned.session_store.get_session(agent.session_id())?;
         let owner = agent.owner_user_id();
@@ -101,7 +192,7 @@ impl KernelRuntimeState {
         {
             return Err(unavailable());
         }
-        if input.request.trim().is_empty() || prompt.prompt() != input.request {
+        if request.trim().is_empty() || prompt.prompt() != request {
             return Err(app_error(
                 "Pass the owner's current App request exactly as written.",
             ));
@@ -110,7 +201,7 @@ impl KernelRuntimeState {
         // The title can change and two people can ask for identical Apps.
         // Neither the title nor the person's words belong in a file name.
         let key = serde_json::to_vec(&(owner, session.id(), prompt.id())).map_err(app_error)?;
-        let id = format!("local.private.a{:x}", Sha256::digest(key));
+        let id = format!("{PRIVATE_APP_PREFIX}{:x}", Sha256::digest(key));
         // A running provider already has its selected workspace. Its view of
         // the kernel database directory is intentionally empty and read-only.
         let workspace = run
@@ -119,10 +210,11 @@ impl KernelRuntimeState {
             .ok_or_else(|| app_error("Open a working folder for this App and retry."))?;
         let root = workspace.join(".chariox-apps");
         let directory = root.join(&id);
-        create_source(&root, &directory, &id, input.name)?;
-        Ok(RuntimeToolResult {
-            ok: true,
-            payload: json!({"directory":directory, "app_id":id}),
+        Ok(Project {
+            id,
+            directory,
+            agent,
+            turn_id: prompt.id().to_owned(),
         })
     }
 }

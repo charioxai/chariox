@@ -1072,6 +1072,7 @@ fn confined_app_editor(
 async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
     crate::test_support::isolated_env_test!();
     let fixture = Fixture::new();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
     let workspace = fixture.0.join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let mut config = DaemonConfig::for_tests();
@@ -1082,11 +1083,11 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
         .sessions_mut()
         .create_session(
             CreateSessionRequest::new(workspace.to_string_lossy(), workspace.to_string_lossy())
-                .with_owner_user_id("alice"),
+                .with_owner_user_id(owner),
         )
         .unwrap();
     let agent = crate::app::KernelSessionService::new(&mut app)
-        .spawn_agent(CreateAgentRequest::new(room.id(), "dev-stub").with_owner_user_id("alice"))
+        .spawn_agent(CreateAgentRequest::new(room.id(), "dev-stub").with_owner_user_id(owner))
         .unwrap();
     let run = launch_test_provider(
         &mut app,
@@ -1104,7 +1105,7 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
             room.id(),
             "desk",
             crate::attachment::ClientCapabilityLevel::FullTerminal,
-            "alice",
+            owner,
         ))
         .unwrap();
     let wish = "Build me an App to track my nutrition.";
@@ -1207,7 +1208,57 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
         .unwrap()
         .contains("runtime.entry"));
     assert!(!state.app_dev_push_available(&agent).unwrap());
+    for (field, value, reason) in [
+        (
+            "appId",
+            serde_json::json!("com.example.other"),
+            "original appId",
+        ),
+        (
+            "capabilities",
+            serde_json::json!({"clipboard":["read"]}),
+            "own data",
+        ),
+    ] {
+        let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        changed[field] = value;
+        std::fs::write(&file, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let reply = build(request.clone()).await.unwrap();
+        assert!(!reply.ok);
+        assert!(
+            reply.payload["AppDevPushFailed"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{:?}",
+            reply.payload
+        );
+    }
     std::fs::write(&file, original).unwrap();
+
+    // A prebuilt entry lets the real packer and reservation run without a
+    // checkout of the SDK tools or a Node installation on the test machine.
+    std::fs::create_dir_all(source.join("bundle/runtime")).unwrap();
+    std::fs::write(
+        source.join("bundle/runtime/index.mjs"),
+        "export const handlers = {};",
+    )
+    .unwrap();
+    let reply = build(request.clone()).await.unwrap();
+    let operation = &reply.payload["AppInstallOperationStatus"]["operation"];
+    let Some(id) = operation["request_id"].as_str() else {
+        panic!("expected an install reservation: {:?}", reply.payload)
+    };
+    let store = app.lock().await.durable_state_store();
+    let reserved = store.first_app_install_status(owner, id).unwrap();
+    let consent = reserved.input.unwrap().owner_turn_consent.unwrap();
+    assert_eq!(consent.agent_id, agent.id());
+    assert_eq!(consent.session_id, room.id());
+    assert_eq!(
+        Some(consent),
+        state.owner_agent_install_consent_for_run(room.id(), agent.id())
+    );
+    assert!(!state.app_dev_push_available(&agent).unwrap());
     app.lock()
         .await
         .prompt_owner_complete_active_prompt_only(room.id(), agent.id())

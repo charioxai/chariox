@@ -1,6 +1,14 @@
 //! One kernel development path: build, pack, upload, then the normal installer.
 //! No watcher or runtime-state reference is retained by a build job.
 mod build;
+pub(super) use build::Build;
+
+pub(super) const PRIVATE_APP_PREFIX: &str = "local.private.a";
+
+pub(super) struct PrivateBuild {
+    pub app_id: String,
+    pub consent: crate::durable_state::app_installation_operations::OwnerTurnConsent,
+}
 
 use super::{
     app_install_control::AppInstallControl,
@@ -27,6 +35,7 @@ use tokio::{sync::Semaphore, task::JoinSet};
 type Key = (String, String);
 type Entries = Arc<Mutex<BTreeMap<Key, Entry>>>;
 struct Entry {
+    developer_room: bool,
     session: String,
     directory: String,
     updated: Instant,
@@ -74,7 +83,9 @@ impl AppDevPushControl {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .any(|((entry_owner, _), entry)| entry_owner == owner && entry.session == session)
+            .any(|((entry_owner, _), entry)| {
+                entry.developer_room && entry_owner == owner && entry.session == session
+            })
     }
     pub fn new(
         store: DurableKernelStateStore,
@@ -141,6 +152,18 @@ impl AppDevPushControl {
         session: String,
         id: String,
         directory: Option<String>,
+    ) -> LocalDaemonResponse {
+        self.request_build(owner, session, id, directory, None)
+            .await
+    }
+
+    pub(super) async fn request_build(
+        &self,
+        owner: String,
+        session: String,
+        id: String,
+        directory: Option<String>,
+        private: Option<PrivateBuild>,
     ) -> LocalDaemonResponse {
         if !identity(&session)
             || !identity(&id)
@@ -243,6 +266,7 @@ impl AppDevPushControl {
             entries.insert(
                 key.clone(),
                 Entry {
+                    developer_room: private.is_none(),
                     session: session.clone(),
                     directory: directory.clone(),
                     updated: Instant::now(),
@@ -260,7 +284,7 @@ impl AppDevPushControl {
         let response_id = id.clone();
         jobs.spawn(async move {
             let _slot = slot;
-            let build = tokio::task::spawn_blocking(move || build::build(&PathBuf::from(directory), &scratch, &stopped)).await;
+            let build = tokio::task::spawn_blocking(move || build::build(&PathBuf::from(directory), &scratch, &stopped, private)).await;
             let result = match build {
                 Ok(Ok(build)) => stage(&owner, &session, &id, build, uploads, installs, admission).await.map_err(|message| Failure { code: AppDevPushFailureCode::InstallFailed, message }),
                 Ok(Err(error)) => Err(error),
@@ -322,7 +346,7 @@ async fn stage(
         for (index, bytes) in build.bytes.chunks(chariox_app_runtime::package_upload::MAX_UPLOAD_CHUNK_BYTES).enumerate() {
             upload(UploadCommand::Chunk { handle: handle.clone(), offset: (index * chariox_app_runtime::package_upload::MAX_UPLOAD_CHUNK_BYTES) as u64, data_base64: STANDARD.encode(bytes), chunk_sha256: format!("sha256:{:x}", Sha256::digest(bytes)) }).await?;
         }
-        installs.begin_built_dev_push(owner.to_owned(), session.to_owned(), id.to_owned(), handle.clone(), build.digest, build.app_id).await
+        installs.begin_built_dev_push(owner.to_owned(), session.to_owned(), id.to_owned(), handle.clone(), build).await
             .map_err(|code| format!("App installation could not start ({code:?}); the previous generation is unchanged. Save again to retry."))
     }.await;
     if result.is_err() {

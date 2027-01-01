@@ -326,7 +326,9 @@ impl KernelRuntimeState {
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         {
             // Starting the first App must work before the agent has an App binding.
-            specs.extend(self.app_create_tool_spec(&provider_runs));
+            if let Some(tools) = self.private_app_tool_specs(&provider_runs) {
+                specs.extend(tools);
+            }
             specs.extend(self.app_view_tool_specs(&provider_runs));
         }
         if matches!(provider_runs.as_slice(), [run]
