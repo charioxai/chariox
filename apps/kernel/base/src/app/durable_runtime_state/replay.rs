@@ -313,17 +313,11 @@ impl<'a> ReplayState<'a> {
                                     replayed_event_count += 1;
                                 }
                                 Ok(()) => {
-                                    if !is_known_non_replay_event_kind(&event.kind) {
-                                        let room_id =
-                                            crate::durable_state::startup_set_aside::extract_event_room_id(
-                                                &event.kind,
-                                                event.subject_id.as_deref(),
-                                                Some(&event.payload),
-                                            );
+                                    if !crate::durable_state::known_event_kinds::is_known_non_replay_event_kind(&event.kind) {
                                         durable_state.startup_set_aside().record(
                                             "durable_state_events",
                                             &event.kind,
-                                            room_id.as_deref(),
+                                            None,
                                             true,
                                             false,
                                             false,
@@ -389,9 +383,6 @@ impl<'a> ReplayState<'a> {
         }
         let replay_ms = replay_started.elapsed().as_millis();
         diagnostics.log_summary();
-        if resilient {
-            durable_state.startup_set_aside().log_summary();
-        }
 
         Ok(ReplayStats {
             replay_after_sequence,
@@ -543,6 +534,9 @@ impl<'a> ReplayState<'a> {
             ) {
                 if let Some(agent_id) = subject_id {
                     if let Ok(mut agent) = self.agents.get_agent(agent_id) {
+                        durable_state
+                            .startup_set_aside()
+                            .record_preserved_agent_permissions(&agent);
                         agent.restrict_permissions_for_set_aside_record(ext_kind);
                         self.agents.restore_agent(agent);
                     }
@@ -553,6 +547,9 @@ impl<'a> ReplayState<'a> {
             if let Some(sid) = room_id.as_deref() {
                 if self.sessions.has_session(sid) {
                     if let Ok(mut session) = self.sessions.get_session(sid) {
+                        durable_state
+                            .startup_set_aside()
+                            .record_preserved_room_access(&session);
                         session.close_extra_access_for_set_aside_record();
                         self.sessions.restore_session(session);
                     }
@@ -1458,42 +1455,6 @@ fn decode_snapshot_vec_resilient<T: serde::de::DeserializeOwned>(
         }
     }
     decoded
-}
-
-fn is_known_non_replay_event_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        crate::durable_state::QUIESCENCE_STATE_SNAPSHOT_KIND
-            | "managed_kernel.quiescence.audit"
-            | crate::durable_state::worker_prompt_receipts::EVENT_KIND
-            | crate::durable_state::worker_steer_receipts::EVENT_KIND
-            | crate::durable_state::remote_prompt_settlements::FINISHED_EVENT_KIND
-            | crate::durable_state::steered_prompts::EVENT_KIND
-            | "workflow.run.started"
-            | "workflow.run.updated"
-            | "workflow.run.completed"
-            | "workflow.run.failed"
-            | "workflow.run.stopped"
-            | "workflow_code.applied"
-            | "owner.enrolled"
-            | "account.joined"
-            | "session.owner_changed"
-            | "app.user.updated"
-            | "provider.prompt.background_notifications"
-            | "provider.run.updated"
-            | "provider_account.materialized"
-            | "home_extension.grant.created"
-            | "agent.worker_cleanup.already_absent"
-            | "slice.audit"
-    ) || kind.starts_with("skills.v2.")
-        || kind.starts_with("agent_release_notes.")
-        || kind.starts_with("person_inbox.")
-        || kind.starts_with("goal.")
-        || kind.starts_with("room.obligation.")
-        || kind.starts_with("event_connection.")
-        || kind.starts_with("workspace_live_sync.")
-        || kind.starts_with("app.binding.")
-        || kind.starts_with("workflow.gate.")
 }
 
 #[cfg(test)]

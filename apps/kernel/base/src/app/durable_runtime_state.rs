@@ -245,6 +245,7 @@ impl DaemonApp {
             self.save_durable_state_snapshot()?;
         }
         self.record_startup_set_aside_room_notices();
+        self.durable_state.log_startup_set_aside_summary();
         crate::logging::info_with_fields(
             "durable_state.restore",
             "restored durable kernel state",
@@ -293,9 +294,6 @@ impl DaemonApp {
     fn reconcile_restored_usage_limit_stops(&mut self) -> Result<(), DaemonError> {
         let mut updated_rooms = BTreeSet::new();
         for agent in self.agents.list_agents() {
-            if self.durable_state.is_room_set_aside(agent.session_id()) {
-                continue;
-            }
             let Some(stop) = agent.usage_limit_stop() else {
                 continue;
             };
@@ -605,7 +603,6 @@ impl DaemonApp {
             .agents
             .list_agents()
             .into_iter()
-            .filter(|agent| !self.durable_state.is_room_set_aside(agent.session_id()))
             .filter_map(|agent| {
                 let remote = agent.remote_execution()?;
                 let slice = crate::slice::recorded_slice_for_worker(
@@ -863,9 +860,6 @@ impl DaemonApp {
             })
             .collect::<BTreeSet<_>>();
         for mut session in sessions {
-            if self.durable_state.is_room_set_aside(session.id()) {
-                continue;
-            }
             // Queue admission persists a run and its entry intent before provider
             // preparation can persist the first prompt. The ordinary queue pump
             // owns these entries after startup; they are not lost provider turns.

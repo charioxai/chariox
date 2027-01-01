@@ -948,3 +948,349 @@ fn interleaved_agent_rename_survives_recovered_prior_profile_update() {
         Some("{truncated-profile-after-rename")
     );
 }
+
+#[test]
+fn answered_interaction_and_unknown_kind_do_not_mark_room_or_stop_checkpoints() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, future_evt_seq) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, _) = svc
+            .create_session(CreateSessionRequest::new("answered-room", "answered-room"))
+            .unwrap();
+        // Daily non-replay event kind written by main (`interaction.answered`).
+        store
+            .append_event(
+                "interaction.answered",
+                Some(room.id().to_string()),
+                json!({ "session_id": room.id(), "interaction_id": "ix-1" }),
+            )
+            .unwrap();
+        let checkpoint_seq = store.latest_event_sequence().unwrap();
+        store
+            .save_entity_checkpoint(
+                &config.daemon_id,
+                checkpoint_seq,
+                vec![
+                    DurableCheckpointEntity {
+                        kind: "sessions".into(),
+                        id: room.id().to_string(),
+                        payload_json: serde_json::to_string(&room).unwrap(),
+                    },
+                    DurableCheckpointEntity {
+                        kind: "future_widgets".into(),
+                        id: "widget-1".into(),
+                        payload_json: json!({ "v": 99 }).to_string(),
+                    },
+                ],
+            )
+            .unwrap();
+        // Also append another `interaction.answered` plus a genuinely unknown future event kind
+        // AFTER the checkpoint.
+        store
+            .append_event(
+                "interaction.answered",
+                Some(room.id().to_string()),
+                json!({ "session_id": room.id(), "interaction_id": "ix-2" }),
+            )
+            .unwrap();
+        let future_evt = store
+            .append_event(
+                "future.version.unknown_event",
+                Some(room.id().to_string()),
+                json!({ "session_id": room.id(), "v": 2 }),
+            )
+            .unwrap();
+        (room.id().to_string(), future_evt.sequence)
+    };
+
+    let app = DaemonApp::bootstrap(config.clone()).expect("restart succeeds cleanly");
+    let store = app.durable_state_store();
+    assert!(
+        !store.has_startup_set_aside_records(),
+        "ordinary non-replay events and unknown newer-version kinds must not pause checkpoints"
+    );
+    assert!(
+        !store.is_room_set_aside(&room_id),
+        "unknown or non-replay kinds must never mark a Room"
+    );
+    let snap = store.startup_set_aside().snapshot();
+    assert_eq!(snap.damaged_total, 0, "{snap:?}");
+    // Exactly 2 unknown records: `future_widgets` in checkpoint + `future.version.unknown_event`;
+    // `interaction.answered` must NOT be counted as unknown.
+    assert_eq!(snap.unknown_kind_total, 2, "{snap:?}");
+
+    // Write another ordinary Room update and verify a checkpoint is actually written.
+    let mut updated = app.sessions().get_session(&room_id).unwrap();
+    updated.set_pinned(true);
+    store
+        .append_event(
+            "session.updated",
+            Some(room_id.clone()),
+            json!({ "session": updated, "reason": "pin_after_restart" }),
+        )
+        .unwrap();
+    let scheduler = DurableSnapshotScheduler::new(
+        config.daemon_id.clone(),
+        DurableSnapshotSources {
+            durable_state: app.durable_state_store(),
+            sessions: app.session_state_store(),
+            agents: app.agents.clone(),
+            slices: app.slices(),
+            metaagent_events: app.metaagent_events.clone(),
+            prompts: app.prompt_state_owner.clone(),
+        },
+        1,
+    );
+    let tick = scheduler.tick_once().unwrap();
+    assert!(
+        tick.wrote_snapshot,
+        "checkpoints must keep running after ordinary and unknown-kind events"
+    );
+
+    // Both the unknown event row and the unknown checkpoint entity row must remain on disk.
+    assert!(raw_event_payload(&config.durable_state_path(), future_evt_seq).is_some());
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let widget_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM durable_state_owner_checkpoint_entities
+             WHERE owner_id = ?1 AND entity_kind = 'future_widgets' AND entity_id = 'widget-1'",
+            rusqlite::params![&config.daemon_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        widget_count, 1,
+        "writing a new checkpoint must keep unknown newer-version checkpoint entities on disk"
+    );
+}
+
+#[test]
+fn marked_room_still_reconciles_running_turn_on_restart() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, bad_seq) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, _) = svc
+            .create_session(CreateSessionRequest::new(
+                "reconcile-room",
+                "reconcile-room",
+            ))
+            .unwrap();
+        let wf = app
+            .sessions_mut()
+            .create_workflow(room.id(), Some("reconcile-wf".into()))
+            .unwrap();
+        let mut running_session = app.sessions().get_session(room.id()).unwrap();
+        running_session.set_active_provider_run(Some("provider-run-before-crash".into()));
+        let mut run = crate::session::WorkflowRun::new(
+            "run-orphaned-on-crash",
+            wf.id(),
+            "endpoint-1",
+            "node-1",
+            Some("running when kernel crashed".into()),
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        run.set_status(crate::session::WorkflowRunStatus::Running);
+        running_session.create_workflow_run(run);
+        store
+            .append_event(
+                "session.updated",
+                Some(room.id().to_string()),
+                json!({ "session": &running_session, "reason": "provider_turn_started" }),
+            )
+            .unwrap();
+        store
+            .persist_workflow_runtime_transition(&running_session, "workflow_run_started")
+            .unwrap();
+
+        // Mark this Room with one damaged event so startup sets it aside.
+        let bad = store
+            .append_event(
+                "session.activity.updated",
+                Some(room.id().to_string()),
+                json!({}),
+            )
+            .unwrap();
+        (room.id().to_string(), bad.sequence)
+    };
+    corrupt_event_payload(&config.durable_state_path(), bad_seq, "{corrupt-activity");
+
+    let app = DaemonApp::bootstrap(config.clone())
+        .expect("startup succeeds and reconciles marked Room's running turn");
+    assert!(app.durable_state_store().is_room_set_aside(&room_id));
+    let session = app.sessions().get_session(&room_id).unwrap();
+    assert!(
+        session.active_provider_run_id().is_none(),
+        "an active provider run in a marked Room must be reconciled on restart, not left running forever"
+    );
+    let reconciled_run = session
+        .workflow_runs()
+        .iter()
+        .find(|r| r.id() == "run-orphaned-on-crash")
+        .expect("orphaned workflow run must remain visible after reconciliation");
+    assert_eq!(
+        reconciled_run.status(),
+        crate::session::WorkflowRunStatus::Stopped,
+        "an orphaned running workflow run in a marked Room must be settled on restart"
+    );
+    assert_eq!(
+        raw_event_payload(&config.durable_state_path(), bad_seq).as_deref(),
+        Some("{corrupt-activity")
+    );
+}
+
+#[test]
+fn ordinary_update_on_access_closed_room_preserves_members_invites_and_permissions_on_disk() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, agent_id, revoke_seq, revoke_orig, share_seq, share_orig) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, mut agent) = svc
+            .create_session(CreateSessionRequest::new(
+                "keep-disk-access",
+                "keep-disk-access",
+            ))
+            .unwrap();
+        let mut shared = app.sessions().get_session(room.id()).unwrap();
+        shared.add_member(
+            "guest-user",
+            Some(shared.owner_user_id().to_string()),
+            CollaborationLevel::Full,
+        );
+        shared.add_invite(SessionInvite::new(
+            "invite-1",
+            room.id(),
+            shared.owner_user_id(),
+            100,
+            None,
+            None,
+            CollaborationLevel::Full,
+        ));
+        store
+            .append_event(
+                "session.updated",
+                Some(room.id().to_string()),
+                json!({ "session": shared, "reason": "share_room" }),
+            )
+            .unwrap();
+
+        agent.grant_mcp("calendar-mcp");
+        agent.set_permission_level_override(Some(AgentPermissionLevel::Yolo));
+        store
+            .append_event(
+                "agent.updated",
+                Some(agent.id().to_string()),
+                json!({ "agent": agent, "source": "grant_mcp" }),
+            )
+            .unwrap();
+
+        let revoke = store
+            .append_event(
+                "agent.mcp_revoked",
+                Some(agent.id().to_string()),
+                json!({ "agent": agent, "mcp": "unrelated-mcp" }),
+            )
+            .unwrap();
+        let share = store
+            .append_event(
+                "session.updated",
+                Some(room.id().to_string()),
+                json!({ "session": shared, "reason": "later_touch" }),
+            )
+            .unwrap();
+        let revoke_orig = raw_event_payload(&config.durable_state_path(), revoke.sequence).unwrap();
+        let share_orig = raw_event_payload(&config.durable_state_path(), share.sequence).unwrap();
+        (
+            room.id().to_string(),
+            agent.id().to_string(),
+            revoke.sequence,
+            revoke_orig,
+            share.sequence,
+            share_orig,
+        )
+    };
+    corrupt_event_payload(&config.durable_state_path(), revoke_seq, "{bad-revoke");
+    corrupt_event_payload(&config.durable_state_path(), share_seq, "{bad-share");
+
+    // Degraded Start 1: closed in memory, then perform ordinary Room & agent updates.
+    {
+        let app = DaemonApp::bootstrap(config.clone()).expect("degraded start succeeds");
+        let mut room = app.sessions().get_session(&room_id).unwrap();
+        let mut agent = app.agents.get_agent(&agent_id).unwrap();
+        assert!(!room.has_member("guest-user"));
+        assert!(room.invites().is_empty());
+        assert!(agent.mcp_grants().is_empty());
+
+        room.set_alias(Some("renamed-while-degraded".into()));
+        room.set_pinned(true);
+        app.durable_state_store()
+            .append_event(
+                "session.updated",
+                Some(room_id.clone()),
+                json!({ "session": room, "reason": "rename_room" }),
+            )
+            .unwrap();
+
+        agent.set_alias(Some("agent-renamed-while-degraded".into()));
+        app.durable_state_store()
+            .append_event(
+                "agent.updated",
+                Some(agent_id.clone()),
+                json!({ "agent": agent, "source": "alias_agent" }),
+            )
+            .unwrap();
+
+        // In-memory state remains closed after the ordinary updates.
+        assert!(!app
+            .sessions()
+            .get_session(&room_id)
+            .unwrap()
+            .has_member("guest-user"));
+        assert!(app
+            .agents
+            .get_agent(&agent_id)
+            .unwrap()
+            .mcp_grants()
+            .is_empty());
+    }
+
+    // Repair the two corrupted records on disk and restart cleanly.
+    corrupt_event_payload(&config.durable_state_path(), revoke_seq, &revoke_orig);
+    corrupt_event_payload(&config.durable_state_path(), share_seq, &share_orig);
+
+    let repaired = DaemonApp::bootstrap(config).expect("repaired start succeeds");
+    assert!(!repaired
+        .durable_state_store()
+        .has_startup_set_aside_records());
+    let room = repaired.sessions().get_session(&room_id).unwrap();
+    assert_eq!(room.alias(), Some("renamed-while-degraded"));
+    assert!(room.pinned());
+    assert!(
+        room.has_member("guest-user"),
+        "ordinary update on an access-closed Room must not wipe stored members on disk"
+    );
+    assert_eq!(
+        room.invites().len(),
+        1,
+        "ordinary update on an access-closed Room must not wipe stored invites on disk"
+    );
+
+    let agent = repaired.agents.get_agent(&agent_id).unwrap();
+    assert_eq!(agent.alias(), Some("agent-renamed-while-degraded"));
+    assert!(
+        agent.mcp_grants().iter().any(|g| g == "calendar-mcp"),
+        "ordinary update on a restricted agent must not wipe stored MCP grants on disk: {:?}",
+        agent.mcp_grants()
+    );
+    assert_eq!(
+        agent.permission_level_override(),
+        Some(AgentPermissionLevel::Yolo),
+        "ordinary update on a restricted agent must not wipe stored permission override on disk"
+    );
+}

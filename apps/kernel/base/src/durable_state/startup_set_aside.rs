@@ -70,30 +70,189 @@ impl StartupSetAsideSnapshot {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PreservedRoomAccess {
+    pub members_json: serde_json::Value,
+    pub invites_json: serde_json::Value,
+    pub workflow_publications_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreservedAgentPermissions {
+    pub extension_grants_json: serde_json::Value,
+    pub permission_level_override_json: Option<serde_json::Value>,
+    pub parent_limit_waived: bool,
+}
+
 #[derive(Debug, Default)]
 struct StartupSetAsideInner {
     snapshot: StartupSetAsideSnapshot,
+    preserved_room_access: BTreeMap<String, PreservedRoomAccess>,
+    preserved_agent_permissions: BTreeMap<String, PreservedAgentPermissions>,
 }
 
 /// Shared, lock-free-checked state held on `DurableKernelStateStore`.
 #[derive(Debug, Default)]
 pub struct StartupSetAsideStore {
-    any: AtomicBool,
+    /// True only when at least one damaged/unreadable record was set aside at startup.
+    /// Unknown record kinds from a newer version never set this flag.
+    damaged: AtomicBool,
+    /// True when at least one unrecognized (newer-version) record kind was skipped at startup.
+    unknown: AtomicBool,
+    /// True when any in-memory fail-closed restriction needs preserved disk fields restored on write.
+    preserved: AtomicBool,
     inner: RwLock<StartupSetAsideInner>,
 }
 
 impl StartupSetAsideStore {
+    /// Returns true only when startup set aside at least one genuinely damaged/unreadable record.
+    /// Unrecognized newer-version record kinds are counted and logged without pausing checkpoints
+    /// or marking Rooms.
     pub fn has_any(&self) -> bool {
-        self.any.load(Ordering::Acquire)
+        self.damaged.load(Ordering::Acquire)
+    }
+
+    pub fn has_unknown(&self) -> bool {
+        self.unknown.load(Ordering::Acquire)
+    }
+
+    pub fn has_preserved(&self) -> bool {
+        self.preserved.load(Ordering::Acquire)
     }
 
     pub fn reset(&self) {
-        self.any.store(false, Ordering::Release);
+        self.damaged.store(false, Ordering::Release);
+        self.unknown.store(false, Ordering::Release);
+        self.preserved.store(false, Ordering::Release);
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.snapshot = StartupSetAsideSnapshot::default();
+        guard.preserved_room_access.clear();
+        guard.preserved_agent_permissions.clear();
+    }
+
+    /// Snapshots a Room's pre-restriction members, invites, and workflow publications before
+    /// closing extra access in memory, so ordinary Room updates keep the stored fields untouched
+    /// on disk until repaired.
+    pub fn record_preserved_room_access(&self, session: &crate::session::RuntimeSession) {
+        let Ok(value) = serde_json::to_value(session) else {
+            return;
+        };
+        let members_json = value
+            .get("members")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        let invites_json = value
+            .get("invites")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        let workflow_publications_json = value
+            .get("workflow_publications")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_room_access
+            .entry(session.id().to_string())
+            .or_insert(PreservedRoomAccess {
+                members_json,
+                invites_json,
+                workflow_publications_json,
+            });
+        self.preserved.store(true, Ordering::Release);
+    }
+
+    /// Snapshots an agent's pre-restriction grants and permission overrides before restricting
+    /// them in memory, so ordinary agent updates keep the stored fields untouched on disk.
+    pub fn record_preserved_agent_permissions(&self, agent: &crate::agent::AgentInstance) {
+        let Ok(value) = serde_json::to_value(agent) else {
+            return;
+        };
+        let extension_grants_json = value
+            .get("extension_grants")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        let permission_level_override_json = value.get("permission_level_override").cloned();
+        let parent_limit_waived = value
+            .get("parent_limit_waived")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_agent_permissions
+            .entry(agent.id().to_string())
+            .or_insert(PreservedAgentPermissions {
+                extension_grants_json,
+                permission_level_override_json,
+                parent_limit_waived,
+            });
+        self.preserved.store(true, Ordering::Release);
+    }
+
+    /// Restores pre-restriction access/permission fields into the serialized disk payload of an
+    /// ordinary Room or agent update so in-memory fail-closed guards never strip stored data on
+    /// disk. No-op with a single atomic load on healthy startups.
+    pub fn restore_preserved_fields_for_durable_event(
+        &self,
+        kind: &str,
+        payload: &mut serde_json::Value,
+    ) {
+        if !self.has_preserved() {
+            return;
+        }
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match kind {
+            "session.updated" => {
+                if let Some(session_obj) = payload
+                    .get_mut("session")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    restore_preserved_session_object(session_obj, &guard.preserved_room_access);
+                }
+            }
+            "sessions.updated" => {
+                if let Some(sessions) = payload
+                    .get_mut("sessions")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for item in sessions {
+                        if let Some(session_obj) = item.as_object_mut() {
+                            restore_preserved_session_object(
+                                session_obj,
+                                &guard.preserved_room_access,
+                            );
+                        }
+                    }
+                }
+            }
+            "agent.updated"
+            | "agent.runtime_profile_updated"
+            | "agent.mcp_granted"
+            | "agent.mcp_revoked"
+            | "agent.skill_granted"
+            | "agent.skill_revoked"
+            | "agent.extension_granted"
+            | "agent.extension_revoked" => {
+                if let Some(agent_obj) = payload
+                    .get_mut("agent")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    restore_preserved_agent_object(agent_obj, &guard.preserved_agent_permissions);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn is_room_affected(&self, session_id: &str) -> bool {
@@ -121,30 +280,27 @@ impl StartupSetAsideStore {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let snap = &mut guard.snapshot;
-        if is_unknown_kind {
-            snap.unknown_kind_total += 1;
-        } else {
-            snap.damaged_total += 1;
-        }
         *snap
             .counts
             .entry((store.to_string(), kind.to_string()))
             .or_insert(0) += 1;
+        if is_unknown_kind {
+            snap.unknown_kind_total += 1;
+            self.unknown.store(true, Ordering::Release);
+            return;
+        }
+        snap.damaged_total += 1;
         if let Some(room_id) = room_id.filter(|id| !id.trim().is_empty()) {
             let entry = snap.affected_rooms.entry(room_id.to_string()).or_default();
-            if is_unknown_kind {
-                entry.unknown_count += 1;
-            } else {
-                entry.damaged_count += 1;
-            }
+            entry.damaged_count += 1;
             entry.missed_closure |= missed_closure;
             entry.missed_access_change |= missed_access_change;
         }
-        self.any.store(true, Ordering::Release);
+        self.damaged.store(true, Ordering::Release);
     }
 
     pub fn snapshot(&self) -> StartupSetAsideSnapshot {
-        if !self.has_any() {
+        if !self.has_any() && !self.has_unknown() {
             return StartupSetAsideSnapshot::default();
         }
         self.inner
@@ -154,9 +310,15 @@ impl StartupSetAsideStore {
             .clone()
     }
 
-    /// Logs store, kind, and count only (never Room names, Room IDs, or record text).
-    pub fn log_summary(&self) {
-        if !self.has_any() {
+    /// Logs store, kind, count, and event-log size only (never Room names, Room IDs, agent names,
+    /// or record text).
+    pub fn log_summary_with_event_log_stats(
+        &self,
+        event_log_entries: u64,
+        event_log_payload_bytes: u64,
+        database_file_bytes: u64,
+    ) {
+        if !self.has_any() && !self.has_unknown() {
             return;
         }
         let snap = self.snapshot();
@@ -167,17 +329,124 @@ impl StartupSetAsideStore {
                 .or_default()
                 .insert(kind.clone(), *count);
         }
-        crate::logging::warn_with_fields(
-            "durable_state.startup_set_aside",
-            "set aside unreadable or unrecognized stored records during startup",
-            serde_json::json!({
-                "total": snap.total(),
-                "damaged": snap.damaged_total,
-                "unknown_kind": snap.unknown_kind_total,
-                "affected_rooms": snap.affected_rooms.len(),
-                "counts": by_store,
-            }),
+        if snap.damaged_total > 0 {
+            crate::logging::warn_with_fields(
+                "durable_state.startup_set_aside",
+                format!(
+                    "automatic checkpoints are paused because {} stored record{} could not be read at startup; the event log holds {} entries ({} payload bytes, database file {} bytes) and will keep growing until the damaged records are repaired",
+                    snap.damaged_total,
+                    if snap.damaged_total == 1 { "" } else { "s" },
+                    event_log_entries,
+                    event_log_payload_bytes,
+                    database_file_bytes,
+                ),
+                serde_json::json!({
+                    "checkpoints_paused": true,
+                    "damaged_records": snap.damaged_total,
+                    "unknown_kind_records": snap.unknown_kind_total,
+                    "affected_rooms": snap.affected_rooms.len(),
+                    "event_log_entries": event_log_entries,
+                    "event_log_payload_bytes": event_log_payload_bytes,
+                    "database_file_bytes": database_file_bytes,
+                    "counts": by_store,
+                }),
+            );
+        } else if snap.unknown_kind_total > 0 {
+            crate::logging::info_with_fields(
+                "durable_state.startup_set_aside",
+                format!(
+                    "skipped {} unrecognized stored record{} from a newer version during startup; checkpoints remain active",
+                    snap.unknown_kind_total,
+                    if snap.unknown_kind_total == 1 { "" } else { "s" },
+                ),
+                serde_json::json!({
+                    "checkpoints_paused": false,
+                    "unknown_kind_records": snap.unknown_kind_total,
+                    "counts": by_store,
+                }),
+            );
+        }
+    }
+
+    /// Logs store, kind, and count only (never Room names, Room IDs, or record text).
+    pub fn log_summary(&self) {
+        self.log_summary_with_event_log_stats(0, 0, 0);
+    }
+}
+
+fn restore_preserved_session_object(
+    session_obj: &mut serde_json::Map<String, serde_json::Value>,
+    preserved: &BTreeMap<String, PreservedRoomAccess>,
+) {
+    let Some(id) = session_obj
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let Some(access) = preserved.get(&id) else {
+        return;
+    };
+    session_obj.insert("members".to_string(), access.members_json.clone());
+    if access
+        .invites_json
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+    {
+        session_obj.insert("invites".to_string(), access.invites_json.clone());
+    }
+    if access
+        .workflow_publications_json
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+    {
+        session_obj.insert(
+            "workflow_publications".to_string(),
+            access.workflow_publications_json.clone(),
         );
+    }
+}
+
+fn restore_preserved_agent_object(
+    agent_obj: &mut serde_json::Map<String, serde_json::Value>,
+    preserved: &BTreeMap<String, PreservedAgentPermissions>,
+) {
+    let Some(id) = agent_obj
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let Some(perms) = preserved.get(&id) else {
+        return;
+    };
+    if perms
+        .extension_grants_json
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+    {
+        agent_obj.insert(
+            "extension_grants".to_string(),
+            perms.extension_grants_json.clone(),
+        );
+    }
+    match &perms.permission_level_override_json {
+        Some(value) => {
+            agent_obj.insert("permission_level_override".to_string(), value.clone());
+        }
+        None => {
+            agent_obj.remove("permission_level_override");
+        }
+    }
+    if perms.parent_limit_waived {
+        agent_obj.insert(
+            "parent_limit_waived".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    } else {
+        agent_obj.remove("parent_limit_waived");
     }
 }
 

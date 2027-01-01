@@ -4,6 +4,7 @@
 // cross-cutting API change, so keep these storage-boundary results explicit here.
 #![allow(clippy::result_large_err)]
 
+pub mod known_event_kinds;
 pub mod replay_error;
 pub use replay_error::ReplayFailure;
 pub mod session_purge;
@@ -973,6 +974,39 @@ impl DurableKernelStateStore {
         self.startup_set_aside.is_room_affected(session_id)
     }
 
+    /// Logs startup set-aside counts together with event-log entry count and size when any
+    /// damaged or unrecognized records were seen at startup.
+    pub fn log_startup_set_aside_summary(&self) {
+        if !self.startup_set_aside.has_any() && !self.startup_set_aside.has_unknown() {
+            return;
+        }
+        let (event_log_entries, event_log_payload_bytes) = self
+            .lock_connection("durable_state.event_log_size_for_set_aside")
+            .ok()
+            .and_then(|connection| {
+                connection
+                    .query_row(
+                        "SELECT COUNT(*), COALESCE(SUM(LENGTH(payload_json)), 0)
+                         FROM durable_state_events",
+                        [],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?.max(0) as u64,
+                                row.get::<_, i64>(1)?.max(0) as u64,
+                            ))
+                        },
+                    )
+                    .ok()
+            })
+            .unwrap_or((0, 0));
+        let database_file_bytes = fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+        self.startup_set_aside.log_summary_with_event_log_stats(
+            event_log_entries,
+            event_log_payload_bytes,
+            database_file_bytes,
+        );
+    }
+
     pub fn committed_event_sequence(&self) -> u64 {
         self.event_writes.latest_sequence()
     }
@@ -1013,11 +1047,18 @@ impl DurableKernelStateStore {
         let timestamp_ms = unix_epoch_ms();
         let event_id = format!("state_evt_{timestamp_ms}_{}", rand_suffix());
         let kind = kind.into();
-        let payload_json =
-            serde_json::to_string(&payload).map_err(|error| DaemonError::LocalTransport {
-                operation: "durable_state.encode_event",
-                message: error.to_string(),
-            })?;
+        let payload_json = if self.startup_set_aside.has_preserved() {
+            let mut disk_payload = payload.clone();
+            self.startup_set_aside
+                .restore_preserved_fields_for_durable_event(&kind, &mut disk_payload);
+            serde_json::to_string(&disk_payload)
+        } else {
+            serde_json::to_string(&payload)
+        }
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.encode_event",
+            message: error.to_string(),
+        })?;
         let sequence = self.writer.execute(DurableWriteOperation::Event {
             event_id: event_id.clone(),
             kind: kind.clone(),
@@ -1045,9 +1086,14 @@ impl DurableKernelStateStore {
         &self,
         kind: impl Into<String>,
         subject_id: Option<String>,
-        payload: serde_json::Value,
+        mut payload: serde_json::Value,
     ) -> Result<(), DaemonError> {
         let timestamp_ms = unix_epoch_ms();
+        let kind = kind.into();
+        if self.startup_set_aside.has_preserved() {
+            self.startup_set_aside
+                .restore_preserved_fields_for_durable_event(&kind, &mut payload);
+        }
         let payload_json =
             serde_json::to_string(&payload).map_err(|error| DaemonError::LocalTransport {
                 operation: "durable_state.encode_event",
@@ -1059,7 +1105,7 @@ impl DurableKernelStateStore {
                 observation: None,
                 operation: DurableWriteOperation::Event {
                     event_id: format!("state_evt_{timestamp_ms}_{}", rand_suffix()),
-                    kind: kind.into(),
+                    kind,
                     subject_id,
                     timestamp_ms,
                     payload_json,
@@ -3360,7 +3406,17 @@ fn write_entity_checkpoint(
     }
     transaction.execute(
         "DELETE FROM durable_state_owner_checkpoint_entities
-         WHERE owner_id = ?1 AND NOT EXISTS (
+         WHERE owner_id = ?1
+           AND entity_kind IN (
+             'projects',
+             'sessions',
+             'prompt_private_states',
+             'ended_turns',
+             'agents',
+             'slices',
+             'metaagent_event_subscriptions'
+           )
+           AND NOT EXISTS (
             SELECT 1 FROM durable_checkpoint_current_keys current
             WHERE current.entity_kind = durable_state_owner_checkpoint_entities.entity_kind
               AND current.entity_id = durable_state_owner_checkpoint_entities.entity_id
