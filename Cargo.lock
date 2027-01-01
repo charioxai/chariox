@@ -691,6 +691,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chariox-claude-hook"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "chariox-device-interface"
 version = "0.1.0"
 dependencies = [
@@ -807,6 +817,7 @@ dependencies = [
  "chariox-app-package",
  "chariox-app-runtime",
  "chariox-app-wasm-worker",
+ "chariox-claude-hook",
  "chariox-device-interface",
  "chariox-event-protocol",
  "chariox-relay",

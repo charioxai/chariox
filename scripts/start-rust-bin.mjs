@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { spawn } from "node:child_process"
-import { access, readdir, stat } from "node:fs/promises"
+import { access, readdir, stat, utimes } from "node:fs/promises"
 import path from "node:path"
 import process from "node:process"
 import { fileURLToPath } from "node:url"
@@ -13,8 +13,50 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, "..")
-const kernelDir = path.join(repoRoot, "apps/kernel")
-const relayDir = path.join(repoRoot, "apps/relay")
+
+export async function rustBuildInputs(binaryName = "chariox-kernel", root = repoRoot) {
+  const rootInputs = [
+    path.join(root, "Cargo.toml"),
+    path.join(root, "Cargo.lock"),
+    path.join(root, ".cargo/config.toml"),
+  ]
+  const kernelDir = path.join(root, "apps/kernel")
+  const claudeHookDir = path.join(root, "packages/claude-hook")
+  const relayDir = path.join(root, "apps/relay")
+
+  if (binaryName === "chariox-claude-hook") {
+    return [
+      ...rootInputs,
+      path.join(claudeHookDir, "Cargo.toml"),
+      ...await collectFiles(path.join(claudeHookDir, "src"), [".rs"]),
+    ]
+  }
+  const relayInputs = [
+    path.join(relayDir, "Cargo.toml"),
+    ...await collectFiles(path.join(relayDir, "src"), [".rs"]),
+  ]
+  if (binaryName === "chariox-relay") {
+    return [
+      ...rootInputs,
+      ...relayInputs,
+    ]
+  }
+  const kernelInputs = [
+    ...rootInputs,
+    path.join(kernelDir, "Cargo.toml"),
+    ...relayInputs,
+    ...await collectFiles(path.join(kernelDir, "src"), [".rs", ".md"]),
+    ...await collectFiles(path.join(kernelDir, "speech"), [".c", ".cmake"]),
+  ]
+  if (binaryName === "chariox-kernel") {
+    return [
+      ...kernelInputs,
+      path.join(claudeHookDir, "Cargo.toml"),
+      ...await collectFiles(path.join(claudeHookDir, "src"), [".rs"]),
+    ]
+  }
+  return kernelInputs
+}
 
 /** On Linux the kernel contains every provider process in a cgroup of its
  * own, which systemd delegates to a transient scope; elsewhere it runs as is. */
@@ -23,30 +65,64 @@ export function delegatedCommand(binaryPath, args, { platform = process.platform
   return ["systemd-run", [...(uid === 0 ? [] : ["--user"]), "--scope", "--quiet", "-p", "Delegate=yes", binaryPath, ...args]]
 }
 
-export async function startRustBin(binaryName, { delegated = false } = {}) {
-  const binaryPath = rustBinaryPath(repoRoot, binaryName)
-  const inputs = [
-    path.join(repoRoot, "Cargo.toml"),
-    path.join(repoRoot, "Cargo.lock"),
-    path.join(repoRoot, ".cargo/config.toml"),
-    path.join(kernelDir, "Cargo.toml"),
-    path.join(relayDir, "Cargo.toml"),
-    ...await collectFiles(path.join(kernelDir, "src"), [".rs", ".md"]),
-    ...await collectFiles(path.join(kernelDir, "speech"), [".c", ".cmake"]),
-    ...await collectFiles(path.join(relayDir, "src"), [".rs"]),
-  ]
+export async function startRustBin(binaryName, { delegated = false, root = repoRoot } = {}) {
+  const binaryPath = rustBinaryPath(root, binaryName)
+  const buildWithClaudeHook = binaryName === "chariox-kernel"
+  const targets = buildWithClaudeHook
+    ? [
+      [binaryPath, await rustBuildInputs("chariox-kernel", root)],
+      [rustBinaryPath(root, "chariox-claude-hook"), await rustBuildInputs("chariox-claude-hook", root)],
+    ]
+    : [[binaryPath, await rustBuildInputs(binaryName, root)]]
+  const cargoArgs = buildWithClaudeHook
+    ? [
+      "build",
+      "--manifest-path",
+      path.join(root, "Cargo.toml"),
+      "-p",
+      "chariox-kernel",
+      "--bin",
+      "chariox-kernel",
+      "-p",
+      "chariox-claude-hook",
+      "--bin",
+      "chariox-claude-hook",
+    ]
+    : ["build", "--manifest-path", rustManifestPath(root, binaryName), "--bin", binaryName]
 
-  if (await needsBuild(inputs, [binaryPath])) {
+  let shouldBuild = false
+  for (const [outputPath, inputPaths] of targets) {
+    if (await needsBuild(inputPaths, outputPath)) {
+      shouldBuild = true
+      break
+    }
+  }
+
+  if (shouldBuild) {
+    const buildStartedAt = new Date()
     // stderr: stdout belongs to the command's own output, which agents parse.
     process.stderr.write(`Building ${binaryName} first: this takes about 5 minutes once; later runs start at once.\n`)
-    await run("cargo", ["build", "--manifest-path", rustManifestPath(repoRoot, binaryName), "--bin", binaryName], repoRoot)
+    await run("cargo", cargoArgs, root)
+    // Cargo leaves unchanged binaries at their prior mtime when an unrelated workspace
+    // manifest/lockfile edit triggered the check; stamp with buildStartedAt so the next start
+    // does not re-enter cargo while any source saved during the build still triggers a rebuild.
+    for (const [outputPath] of targets) {
+      try {
+        const outputStat = await stat(outputPath)
+        if (outputStat.mtimeMs < buildStartedAt.getTime()) {
+          await utimes(outputPath, buildStartedAt, buildStartedAt)
+        }
+      } catch {
+        // Missing binary will fail at spawn below.
+      }
+    }
   }
 
   const [command, args] = delegated
     ? delegatedCommand(binaryPath, process.argv.slice(2))
     : [binaryPath, process.argv.slice(2)]
   const child = spawn(command, args, {
-    cwd: repoRoot,
+    cwd: root,
     stdio: "inherit",
     env: process.env,
   })
@@ -60,17 +136,16 @@ export async function startRustBin(binaryName, { delegated = false } = {}) {
   })
 }
 
-async function needsBuild(inputPaths, outputPaths) {
-  for (const outputPath of outputPaths) {
-    try {
-      await access(outputPath)
-    } catch {
-      return true
-    }
+async function needsBuild(inputPaths, outputPath) {
+  let outputStat
+  try {
+    await access(outputPath)
+    outputStat = await stat(outputPath)
+  } catch {
+    return true
   }
   const newestInput = await newestModifiedTime(inputPaths)
-  const oldestOutput = await oldestModifiedTime(outputPaths)
-  return newestInput > oldestOutput
+  return newestInput > outputStat.mtimeMs
 }
 
 async function newestModifiedTime(paths) {
@@ -80,15 +155,6 @@ async function newestModifiedTime(paths) {
     newest = Math.max(newest, mtimeMs)
   }
   return newest
-}
-
-async function oldestModifiedTime(paths) {
-  let oldest = Number.POSITIVE_INFINITY
-  for (const filePath of paths) {
-    const { mtimeMs } = await stat(filePath)
-    oldest = Math.min(oldest, mtimeMs)
-  }
-  return oldest
 }
 
 async function collectFiles(root, extensions) {

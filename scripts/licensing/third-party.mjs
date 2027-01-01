@@ -20,7 +20,7 @@ import { licenceTexts, npmPackage, renderNotices } from './licence-texts.mjs'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const output = join(root, 'THIRD_PARTY_LICENSES.md')
 const targets = ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin']
-const shippedCrates = ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker']
+const shippedCrates = ['chariox-kernel', 'chariox-claude-hook', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker']
 const shippedPackages = ['@chariox/cli', '@chariox/ui']
 const maxBuffer = 1 << 30
 

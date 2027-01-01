@@ -29,7 +29,7 @@ async function put(path, contents, mode = 0o644) {
 // Built executables, the repository files a bundle carries and a release key.
 async function bundleInputs(root, target) {
   const executables = join(root, 'executables');
-  for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'])
+  for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'chariox-claude-hook'])
     await put(join(executables, 'bin', name), target.startsWith('linux-') ? createMinimalLinuxElfFixture(target, 'executable', name) : `#!/bin/sh\necho ${name}\n`, 0o755);
   if (target.startsWith('linux-')) {
     for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt'])
@@ -203,7 +203,7 @@ test('a macOS bundle carries only executables the signing receipt codesigned and
   const { root, options, releaseKeyPath, releasePublic } = await fixture(context, { target: 'darwin-arm64' });
   await assert.rejects(assemble(options), /needs --macos-signing-receipt/);
   const files = [];
-  for (const path of ['bin/chariox', 'bin/chariox-app-node-worker', 'bin/chariox-app-package', 'bin/chariox-app-wasm-worker', 'bin/chariox-kernel', 'bin/chariox-relay'])
+  for (const path of ['bin/chariox', 'bin/chariox-app-node-worker', 'bin/chariox-app-package', 'bin/chariox-app-wasm-worker', 'bin/chariox-claude-hook', 'bin/chariox-kernel', 'bin/chariox-relay'])
     files.push({ path, role: 'executable', sha256: sha256(await readFile(join(options.executables, path))) });
   const receipt = { schema: 'chariox.macos-release-signing.v1', identity: 'Developer ID Application: Example (TEAM123456)', teamId: 'TEAM123456',
     files, notarization: { submissionId: 'submission-1', status: 'Accepted' } };

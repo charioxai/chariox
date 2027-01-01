@@ -144,7 +144,7 @@ test('build-macos-release builds all 7 executables, runs processor check, and wr
       assert.equal(opts.env.CHARIOX_SOURCE_COMMIT, COMMIT);
       assert.equal(opts.env.CARGO_TARGET_DIR, customCargoTarget);
       assert.ok(!args.includes('--features'), 'macOS kernel stays featureless');
-      for (const name of ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker']) {
+      for (const name of ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'chariox-claude-hook']) {
         execFileSync('sh', ['-c', `printf '#!/bin/sh\\necho ${name}\\n' > "$1" && chmod 0755 "$1"`, '--', join(customCargoTarget, 'release', name)]);
       }
       return '';
@@ -167,7 +167,7 @@ test('build-macos-release builds all 7 executables, runs processor check, and wr
     }
     if (cmd.endsWith('/chariox-setup') && args[0] === '--version') return `Chariox Setup ${VERSION}\n`;
     if (cmd === process.execPath && args[0].endsWith('check-program-processor.mjs')) {
-      assert.equal(args.slice(1).length, MACOS_RELEASE_BINARIES.length, 'processor check inspects all 7 executables');
+      assert.equal(args.slice(1).length, MACOS_RELEASE_BINARIES.length, 'processor check inspects all release executables');
       return '';
     }
     if (cmd === 'tar') {
@@ -185,7 +185,7 @@ test('build-macos-release builds all 7 executables, runs processor check, and wr
   );
 
   assert.equal(built.manifest.commit, COMMIT);
-  assert.equal(built.manifest.files.length, 7);
+  assert.equal(built.manifest.files.length, MACOS_RELEASE_BINARIES.length);
   const sums = await readFile(join(outDir, SUMS_NAME), 'utf8');
   assert.match(sums, new RegExp(`^${built.manifest.archive.sha256}  ${ARCHIVE_NAME}$`, 'm'));
   assert.ok(calls.some(([cmd, arg0]) => cmd === process.execPath && arg0.endsWith('check-program-processor.mjs')));
@@ -197,7 +197,7 @@ test('build-macos-release builds all 7 executables, runs processor check, and wr
     commit: COMMIT,
     extract: join(root, 'extracted'),
   });
-  assert.equal(verified.files, 7);
+  assert.equal(verified.files, MACOS_RELEASE_BINARIES.length);
   assert.equal(verified.commit, COMMIT);
 });
 

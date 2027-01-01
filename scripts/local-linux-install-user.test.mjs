@@ -203,6 +203,33 @@ test("the user install puts the WASM App worker beside the installed kernel, rea
   assert.equal(existsSync(nodeWorker), false)
 })
 
+test("the standalone Claude hook follows release switches and leaves no dangling link", async t => {
+  const { home, bundle, run } = await harness(t)
+  const hook = join(bundle, "chariox-claude-hook")
+  const installed = join(home, ".local/bin/chariox-claude-hook")
+  const current = join(home, ".local/lib/chariox/current")
+  const install = () => {
+    const result = run("install", "--kernel", join(bundle, "chariox-kernel"))
+    assert.equal(result.status, 0, result.stderr)
+  }
+  await writeFile(hook, "#!/bin/sh\necho first\n", { mode: 0o755 })
+  install()
+  const first = await readlink(current)
+  assert.equal(await readlink(installed), "../lib/chariox/current/bin/chariox-claude-hook")
+  assert.equal(await mode(installed), 0o755)
+  install()
+  assert.equal(await readlink(current), first)
+
+  await writeFile(hook, "#!/bin/sh\necho second\n")
+  install()
+  assert.notEqual(await readlink(current), first)
+  assert.equal(await readFile(installed, "utf8"), await readFile(hook, "utf8"))
+
+  await rm(hook)
+  install()
+  await assert.rejects(lstat(installed), { code: "ENOENT" })
+})
+
 test("the user install refuses a kernel without its worker beside it and changes nothing", async t => {
   const { home, bundle, run } = await harness(t)
   await rm(join(bundle, "chariox-app-wasm-worker"))
@@ -499,6 +526,9 @@ test("rollback preserves pre-existing symlinks and reports restore errors to std
   await writeFile(customCliTarget, "#!/bin/sh\necho custom-cli\n")
   await chmod(customCliTarget, 0o755)
   await symlink(customCliTarget, cliPath)
+  const hookPath = join(binDir, "chariox-claude-hook")
+  const hookTarget = "../lib/chariox/current/bin/chariox-claude-hook"
+  await symlink(hookTarget, hookPath)
 
   const mvStub = join(stubs, "mv")
   await writeFile(
@@ -518,6 +548,7 @@ exec /usr/bin/env PATH="${process.env.PATH}" mv "$@"
   assert.notEqual(failedFirst.status, 0)
   assert.equal((await lstat(cliPath)).isSymbolicLink(), true, "pre-existing symlink must be restored on rollback")
   assert.equal(await readlink(cliPath), customCliTarget)
+  assert.equal(await readlink(hookPath), hookTarget)
   assert.equal(existsSync(kernelInstalled), false, "newly installed kernel must be removed on rollback")
 
   // 2. Complete a normal v1 install, then fail both final publish and restoring the current symlink:
