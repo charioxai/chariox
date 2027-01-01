@@ -3500,7 +3500,7 @@ mod tests {
         let idle_prompt = PromptQueueItem::new(
             "idle-without-run",
             "attachment-1",
-            "agent-1",
+            "target-agent",
             "hello",
             PromptStatus::Queued,
         );
@@ -3516,8 +3516,13 @@ mod tests {
                 .unwrap(),
             PromptAdmissionOutcome::NeedsProviderRun
         );
-        assert!(owner.active_prompt_for_agent(&session, "agent-1").is_none());
-        assert_eq!(owner.queued_prompt_count_for_agent(&session, "agent-1"), 0);
+        assert!(owner
+            .active_prompt_for_agent(&session, "target-agent")
+            .is_none());
+        assert_eq!(
+            owner.queued_prompt_count_for_agent(&session, "target-agent"),
+            0
+        );
 
         assert_eq!(
             owner
@@ -3525,12 +3530,14 @@ mod tests {
                 .unwrap(),
             PromptAdmissionOutcome::NeedsProviderRun
         );
-        assert!(owner.active_prompt_for_agent(&session, "agent-1").is_none());
+        assert!(owner
+            .active_prompt_for_agent(&session, "target-agent")
+            .is_none());
 
         let forced = PromptQueueItem::new(
             "forced-without-run",
             "attachment-1",
-            "agent-1",
+            "target-agent",
             "wait in queue",
             PromptStatus::Queued,
         );
@@ -3542,17 +3549,25 @@ mod tests {
         else {
             panic!("forced queue must queue even without a provider run");
         };
-        assert!(owner.active_prompt_for_agent(&session, "agent-1").is_none());
-        assert_eq!(owner.queued_prompt_count_for_agent(&session, "agent-1"), 1);
         assert!(owner
-            .remove_queued_prompt(&session, "agent-1", forced_queued.id())
+            .active_prompt_for_agent(&session, "target-agent")
+            .is_none());
+        assert_eq!(
+            owner.queued_prompt_count_for_agent(&session, "target-agent"),
+            1
+        );
+        assert!(owner
+            .remove_queued_prompt(&session, "target-agent", forced_queued.id())
             .is_some());
-        assert_eq!(owner.queued_prompt_count_for_agent(&session, "agent-1"), 0);
+        assert_eq!(
+            owner.queued_prompt_count_for_agent(&session, "target-agent"),
+            0
+        );
 
         let active = PromptQueueItem::new(
             "active-durable",
             "attachment-1",
-            "agent-1",
+            "target-agent",
             "active work",
             PromptStatus::Queued,
         )
@@ -3573,7 +3588,7 @@ mod tests {
         let concurrent = PromptQueueItem::new(
             "concurrent-no-run",
             "attachment-1",
-            "agent-1",
+            "target-agent",
             "while active",
             PromptStatus::Queued,
         );
@@ -3586,7 +3601,10 @@ mod tests {
                 false
             )
             .is_err());
-        assert_eq!(owner.queued_prompt_count_for_agent(&session, "agent-1"), 0);
+        assert_eq!(
+            owner.queued_prompt_count_for_agent(&session, "target-agent"),
+            0
+        );
 
         assert!(matches!(
             owner
@@ -3597,7 +3615,7 @@ mod tests {
         ));
         assert_eq!(
             owner
-                .active_prompt_for_agent(&session, "agent-1")
+                .active_prompt_for_agent(&session, "target-agent")
                 .unwrap()
                 .id(),
             "active-durable"
@@ -3609,7 +3627,10 @@ mod tests {
                 .unwrap(),
             PromptAdmissionOutcome::Queued { .. }
         ));
-        assert_eq!(owner.queued_prompt_count_for_agent(&session, "agent-1"), 1);
+        assert_eq!(
+            owner.queued_prompt_count_for_agent(&session, "target-agent"),
+            1
+        );
     }
 
     #[test]
