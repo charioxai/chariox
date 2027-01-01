@@ -297,7 +297,6 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   // A browser that does not know the person yet takes their colours from the kernel's first answer, in the same step as the places
   // of the dock and the agents panel.
   let lookKnown = false
-  let pendingNetworkPicture = false
   let appliedLook: PersonLook = options.look.current()
   let switchAbort: AbortController | undefined
   let revealNotify: (() => void) | null = null
@@ -325,39 +324,21 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
     document.querySelector("[data-terminal-loading-delay]")?.remove()
     revealNotify?.()
     landscape.onRevealed()
-    if (pendingNetworkPicture && lookKnown && !disposed) {
-      pendingNetworkPicture = false
-      hangPicture()
-    }
   }
   const onLayoutPrepared = () => {
     layoutPrepared = true
     commitReveal()
   }
-  /** Leaves the wall plain and hangs the applied look's picture whenever it arrives. Before reveal, only browser-stored pictures decode so wallpaper fetches never contend with boot JS chunks. */
+  /** Leaves the wall plain and hangs the applied look's picture whenever it arrives. Before reveal, only browser-stored pictures decode so wallpaper fetches never contend with boot JS chunks; a cache miss is retried once after reveal by `landscape`. */
   const hangPicture = () => {
     const look = appliedLook
-    pendingNetworkPicture = false
     landscape.commit({ kind: "none" }, look)
     switchAbort?.abort()
     const abort = new AbortController()
     switchAbort = abort
-    const cacheOnly = !revealed
-    void landscape.prepare(look, abort.signal, cacheOnly ? { cacheOnly: true } : undefined).then(prepared => {
-      if (abort.signal.aborted) {
-        landscape.discard(prepared)
-        return
-      }
-      if (cacheOnly && prepared.kind === "none") {
-        if (!revealed) {
-          pendingNetworkPicture = true
-          return
-        }
-        // Revealed while the cache-only lookup was in flight: start the low-priority network fetch now.
-        if (!disposed && lookKnown && appliedLook === look) hangPicture()
-        return
-      }
-      landscape.commit(prepared, look)
+    void landscape.prepare(look, abort.signal, revealed ? undefined : { cacheOnly: true }).then(prepared => {
+      if (abort.signal.aborted) landscape.discard(prepared)
+      else landscape.commit(prepared, look)
     })
   }
   /** Paints a look at once, in the same step as places that came with it, and never over another look's picture; its own follows. */

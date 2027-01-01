@@ -1709,3 +1709,121 @@ test("Row 3061 (D28): uncached wallpaper waits until after first reveal with low
   await act(async () => { syncGate.resolve("person-d28-sync") })
   await until(() => document.documentElement.dataset.terminalBoot === "ready", "sync shell revealed")
 })
+
+test("Row 3061 (D29): pre-reveal cache miss from width change or look change is remembered and fetched once right after reveal", async t => {
+  const webpBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50])
+  const desktopOnlyCache = {
+    open: async (name: string) => ({
+      match: async (path: string) => name === "chariox-landscapes-v1" && /catppuccin-mocha-desktop/.test(path)
+        ? { ok: true, blob: async () => new Blob([webpBytes], { type: "image/webp" }) }
+        : undefined,
+      put: async () => {},
+    }),
+  }
+
+  // 1. Width change before reveal: desktop crop in cache, narrowed to phone before reveal, phone crop not in cache.
+  setupAppContainer(t)
+  const widthHarness = installLandscapeHarness(t, { compact: false })
+  const view = document.defaultView!
+  Object.defineProperty(view, "caches", { configurable: true, writable: true, value: desktopOnlyCache })
+  const widthGate = deferred<string>()
+  const widthData = createDataStore({ principal: "person-d29-width", persistence: null })
+  const widthNav = makeNav("k-d29-width" as KernelId, widthData)
+  const widthLook: TerminalOsOptions["look"] = {
+    current: () => builtInLook("catppuccin-mocha"),
+    subscribe: () => () => {},
+    changeLayout: () => {},
+    reset: () => {},
+    document: () => new Promise(() => {}),
+    known: true,
+    settled: () => Promise.resolve(),
+  }
+  const disposeWidth = startTerminalOs(document, {
+    identity: { principal: () => widthGate.promise, lastPrincipal: () => "person-d29-width", userId: () => "person-d29-width" },
+    storage: memoryStorage() as unknown as ClientStorage,
+    navigator: widthNav.navigator,
+    data: widthData,
+    look: widthLook,
+    ...outOfReach,
+  })
+  t.after(async () => { widthGate.resolve("person-d29-width"); await act(async () => disposeWidth()); await widthNav.navigator.close() })
+
+  await until(() => widthHarness.decodes.some(d => d.src.startsWith("blob:")), "desktop crop decoded from cache pre-reveal")
+  await act(async () => { widthHarness.resolveAllDecodes() })
+  const widthRoot = document.querySelector<HTMLElement>(".terminal-os")!
+  await until(() => widthRoot.style.getPropertyValue("--landscape").includes("blob:test-landscape-"), "desktop crop painted pre-reveal")
+  assert.notEqual(document.documentElement.dataset.terminalBoot, "ready", "still pre-reveal")
+
+  await act(async () => { widthHarness.setCompact(true) })
+  await flush(30)
+  assert.equal(widthRoot.style.getPropertyValue("--landscape"), "", "desktop crop cleared on phone width before reveal")
+  assert.ok(widthHarness.fetchedUrls.every(u => u.startsWith("blob:")), "no network fetch for uncached phone crop before reveal")
+
+  await act(async () => { widthGate.resolve("person-d29-width") })
+  await until(() => document.documentElement.dataset.terminalBoot === "ready", "width-change shell revealed")
+  await until(() => widthHarness.decodes.some(d => /catppuccin-mocha-phone/.test(d.src)), "uncached phone crop fetched once after reveal")
+  const phoneDecodes = widthHarness.decodes.filter(d => /catppuccin-mocha-phone/.test(d.src))
+  assert.equal(phoneDecodes.length, 1, "phone crop fetched exactly once after reveal")
+  assert.equal(phoneDecodes[0]!.fetchPriority, "low", "post-reveal phone crop uses low fetchPriority")
+  await act(async () => { widthHarness.resolveAllDecodes() })
+  await until(() => /catppuccin-mocha-phone/.test(widthRoot.style.getPropertyValue("--landscape")), "phone wallpaper painted after reveal")
+
+  await act(async () => disposeWidth())
+  await widthNav.navigator.close()
+
+  // 2. Changed look (+ width change) before reveal: cached desktop -> uncached dracula -> narrowed to phone -> reveal fetches only dracula-phone once.
+  setupAppContainer(t)
+  const lookHarness = installLandscapeHarness(t, { compact: false })
+  Object.defineProperty(view, "caches", { configurable: true, writable: true, value: desktopOnlyCache })
+  const lookGate = deferred<string>()
+  const lookData = createDataStore({ principal: "person-d29-look", persistence: null })
+  const lookNav = makeNav("k-d29-look" as KernelId, lookData)
+  let currentLook = builtInLook("catppuccin-mocha")
+  const listeners = new Set<(next: PersonLook) => void>()
+  const switchLook: TerminalOsOptions["look"] = {
+    current: () => currentLook,
+    subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+    changeLayout: () => {},
+    reset: () => {},
+    document: () => new Promise(() => {}),
+    known: true,
+    settled: () => Promise.resolve(),
+  }
+  const disposeLook = startTerminalOs(document, {
+    identity: { principal: () => lookGate.promise, lastPrincipal: () => "person-d29-look", userId: () => "person-d29-look" },
+    storage: memoryStorage() as unknown as ClientStorage,
+    navigator: lookNav.navigator,
+    data: lookData,
+    look: switchLook,
+    ...outOfReach,
+  })
+  t.after(async () => { lookGate.resolve("person-d29-look"); await act(async () => disposeLook()); await lookNav.navigator.close() })
+
+  await until(() => lookHarness.decodes.some(d => d.src.startsWith("blob:")), "initial cached desktop crop decoded pre-reveal")
+  await act(async () => { lookHarness.resolveAllDecodes() })
+  const lookRoot = document.querySelector<HTMLElement>(".terminal-os")!
+  await until(() => lookRoot.style.getPropertyValue("--landscape").includes("blob:test-landscape-"), "initial cached desktop crop painted pre-reveal")
+
+  await act(async () => {
+    currentLook = builtInLook("dracula")
+    for (const listener of listeners) listener(currentLook)
+  })
+  await flush(25)
+  assert.equal(lookRoot.dataset.look, "dracula", "switched theme tokens painted immediately pre-reveal")
+  assert.equal(lookRoot.style.getPropertyValue("--landscape"), "", "old cached wall cleared on uncached theme switch pre-reveal")
+  assert.ok(lookHarness.fetchedUrls.every(u => u.startsWith("blob:")), "no network fetch for uncached switched theme before reveal")
+
+  await act(async () => { lookHarness.setCompact(true) })
+  await flush(25)
+  assert.ok(lookHarness.fetchedUrls.every(u => u.startsWith("blob:")), "no network fetch after pre-reveal look + width change")
+
+  await act(async () => { lookGate.resolve("person-d29-look") })
+  await until(() => document.documentElement.dataset.terminalBoot === "ready", "look-change shell revealed")
+  await until(() => lookHarness.decodes.some(d => /dracula-phone/.test(d.src)), "dracula-phone fetched after reveal")
+  const networkDecodes = lookHarness.decodes.filter(d => !d.src.startsWith("blob:"))
+  assert.equal(networkDecodes.length, 1, "only the then-current picture (dracula-phone) is fetched once after reveal")
+  assert.match(networkDecodes[0]!.src, /dracula-phone/)
+  assert.equal(networkDecodes[0]!.fetchPriority, "low")
+  await act(async () => { lookHarness.resolveAllDecodes() })
+  await until(() => /dracula-phone/.test(lookRoot.style.getPropertyValue("--landscape")), "dracula-phone wallpaper painted after reveal")
+})

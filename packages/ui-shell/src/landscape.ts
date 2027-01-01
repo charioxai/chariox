@@ -142,6 +142,7 @@ export const shownLandscapes = () => [shown, frosted].filter(picture => picture 
 
 export type PreparedLandscape =
   | { readonly kind: "none" }
+  | { readonly kind: "deferred" }
   | { readonly kind: "failed" }
   | { readonly kind: "ready"; readonly url: string; readonly file: Blob | undefined; readonly image: HTMLImageElement; readonly type: string; readonly revokeUrl: boolean; readonly cachePath?: string }
 
@@ -216,6 +217,7 @@ export function createLandscape(
   let resized: number | undefined
   let disposed = false
   let revealed = !options.deferPostPaint
+  let pendingRevealReload = false
   let postPaintReady = !options.deferPostPaint
   let pendingFrost = false
   let pendingCachePath: string | undefined
@@ -288,6 +290,10 @@ export function createLandscape(
   }
   function onRevealed() {
     revealed = true
+    if (pendingRevealReload && !disposed) {
+      pendingRevealReload = false
+      reload()
+    }
     if (disposed || postPaintReady || postPaintRaf !== undefined || postPaintTimer !== undefined || postPaintFallback !== undefined) return
     // A window opened in the background receives no animation frames; flush immediately via timer so the frosted
     // wallpaper is already ready before the person switches to it. When visible, wait one paint frame with a
@@ -404,7 +410,7 @@ export function createLandscape(
             return stamp({ kind: "ready", url: blobUrl, file: cached, image, type: "image/webp", revokeUrl: true }, epoch)
           }
         }
-        return stamp({ kind: "none" }, epoch)
+        return stamp({ kind: "deferred" }, epoch)
       }
       try {
         const image = new view!.Image()
@@ -449,6 +455,17 @@ export function createLandscape(
     mediaPending?.abort()
     mediaPending = undefined
     committedLook = look
+    if (prepared.kind === "deferred") {
+      clearDisplayed()
+      if (revealed) {
+        pendingRevealReload = false
+        reload()
+      } else {
+        pendingRevealReload = true
+      }
+      return
+    }
+    pendingRevealReload = false
     if (prepared.kind !== "ready") {
       clearDisplayed()
       return
@@ -478,7 +495,7 @@ export function createLandscape(
     mediaPending = controller
     void prepare(target, controller.signal, revealed ? undefined : { cacheOnly: true }).then(prepared => {
       if (controller.signal.aborted || committedLook !== target) { discard(prepared); return }
-      if (prepared.kind === "ready" || prepared.kind === "none") commit(prepared, target)
+      if (prepared.kind === "ready" || prepared.kind === "none" || prepared.kind === "deferred") commit(prepared, target)
     })
   }
   function onMediaChange() {
@@ -511,6 +528,7 @@ export function createLandscape(
     discard,
     dispose() {
       disposed = true
+      pendingRevealReload = false
       mediaEpoch += 1
       mediaAbort.abort()
       mediaPending?.abort()
