@@ -18,10 +18,17 @@ fn row2793_open_the_room_while_deleting_finished_agents() {
     run_async_with_large_test_stack("delete-finished", || check(Delete::Finished));
 }
 
+#[test]
+fn row2793_a_refused_child_cleanup_leaves_the_whole_tree_open() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("refused-parent", || check(Delete::RefusedParent));
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Delete {
     Borrowed,
     Parent,
+    RefusedParent,
     Finished,
 }
 
@@ -64,6 +71,27 @@ async fn check(kind: Delete) {
     let delete = request(serde_json::json!({command: {
         "session_id": room.id(), "agent_id": target,
     }}));
+    if matches!(kind, Delete::RefusedParent) {
+        home.app.lock().await.config.relay_request_timeout_ms = 1_000;
+        let result = tokio::time::timeout(Duration::from_secs(20), home.send("delete", delete))
+            .await
+            .expect("the worker wait ends");
+        drop(busy);
+        assert!(
+            matches!(result, Err(DaemonError::AgentWorkerCleanup { .. })),
+            "{result:?}"
+        );
+        let state = home.router.runtime_state();
+        state.end_orphaned_sub_agents().await;
+        for id in [target.as_str(), far.id()] {
+            assert!(state.list_agents().iter().any(|a| a.id() == id));
+            assert!(!state
+                .prompt_state_owner_for_test()
+                .is_fenced_for_deletion(id));
+        }
+        connected.stop().await;
+        return;
+    }
     let waited = {
         let deleting = home.send("delete", delete);
         tokio::pin!(deleting);
@@ -84,6 +112,16 @@ async fn check(kind: Delete) {
                     .is_fenced_for_deletion(far.id()),
                 "the borrowed agent must refuse new work while deletion waits"
             );
+            assert!(state
+                .prompt_state_owner_for_test()
+                .is_fenced_for_deletion(&target));
+            if matches!(kind, Delete::Parent) {
+                let fork = request(serde_json::json!({"ForkAgent": {
+                    "session_id": room.id(), "source_agent_ref": "near",
+                }}));
+                let refused = home.send("fork", fork).await.unwrap_err();
+                assert!(refused.to_string().contains("being deleted"), "{refused}");
+            }
             let reparent = request(serde_json::json!({"SetAgentParent": {
                 "session_id": room.id(), "agent_id": far.id(), "parent_agent_id": lead.id(),
             }}));
