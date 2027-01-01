@@ -128,7 +128,7 @@ pub async fn execute_event_catalog_request_with_client(
                 aeds_url: config.event_delivery_url.clone(),
                 last_connected_at_ms: health.last_connected_at_ms,
                 last_error: health.last_error,
-                active_route_count: runtime_state.active_app_route_count(),
+                active_route_count: runtime_state.active_event_route_count(),
             },
         });
     }

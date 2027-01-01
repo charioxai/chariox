@@ -1038,3 +1038,206 @@ fn software_updates_workflow_attach_applies_security_only_from_the_first_deliver
     drop(state);
     cleanup(f);
 }
+
+#[test]
+fn software_updates_routes_follow_the_owner_and_last_subscription() {
+    use crate::durable_state::workflow_notifications::NotificationOperation;
+    use crate::session::{RuntimeProject, RuntimeProjectKind};
+    use chariox_event_protocol::{
+        AegsConnectionStatus, AegsConnectionSummary, EventDeliveryEnvelope,
+    };
+    use serde_json::json;
+
+    let mut f = Fixture::new();
+    let (_, _, publication) = f.workflow("notify");
+    let state = runtime(&mut f);
+    let home = "test-kernel";
+    let env = "default";
+    let generator = "dev.chariox.upstream-watch";
+    let routes = |kernel: &str, environment: &str| {
+        state
+            .event_delivery_resumes(kernel, environment)
+            .unwrap()
+            .remove(0)
+            .routes
+    };
+    let connect = |user: &str, id: &str, generator_id: &str| {
+        state
+            .event_connection_registry()
+            .upsert(
+                user,
+                id,
+                AegsConnectionSummary {
+                    generator_id: generator_id.into(),
+                    connection_id: id.into(),
+                    status: AegsConnectionStatus::Ready,
+                    metadata: json!({}),
+                    expires_at_ms: None,
+                    updated_at_ms: 1,
+                },
+            )
+            .unwrap();
+    };
+    connect("guest", "foreign", generator);
+    connect("local", "other", "dev.chariox.other");
+    let project = RuntimeProject::new(
+        "garden",
+        "local",
+        f.root.to_str().unwrap(),
+        "Garden",
+        RuntimeProjectKind::Named,
+    );
+    state.owned.session_store.restore_projects(vec![project]);
+    let source = state
+        .owned
+        .software_updates_source("local", "garden")
+        .unwrap();
+    assert!(routes(home, env).is_empty());
+    let request = serde_json::from_value::<LocalDaemonRequest>(json!({
+        "AttachWorkflowNotification": {
+            "session_id": f.session, "source_id": source.source_id, "publication_ref": publication,
+            "options": [{"name": "security", "value": true}]
+        }
+    }))
+    .unwrap();
+    let LocalDaemonResponse::WorkflowNotificationAttached { subscription } = state
+        .execute_workflow_notification_request(request, "local")
+        .unwrap()
+    else {
+        panic!("expected an attached workflow")
+    };
+    assert!(
+        routes(home, env).is_empty(),
+        "no connection of the right owner and generator"
+    );
+    connect("local", "public-owner", generator);
+    let sets = state
+        .event_generator_subscription_claims(home, env)
+        .unwrap();
+    let claims = |owner: &str| sets.iter().find(|(k, _)| k.owner_id == owner).unwrap().1;
+    assert!(claims("foreign").is_empty());
+    assert!(claims("other").is_empty());
+    let mut names: Vec<_> = claims("public-owner")
+        .iter()
+        .map(|c| c.event_type.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["advisory.published", "advisory.updated", "updates.hour"]
+    );
+    let active = routes(home, env);
+    assert_eq!(active.len(), 3);
+    for claim in claims("public-owner") {
+        assert_eq!(claim.generator_id, generator);
+        assert_eq!(claim.connection_id, "public-owner");
+        assert_eq!(claim.connection_scope, "public-upstreams");
+        assert_eq!(claim.event_type_version, 2);
+        assert_eq!(claim.filter, json!({}));
+        assert!(claim.active);
+        claim.validate().unwrap();
+        assert!(active.iter().any(|r| r.binding_id == claim.binding_id
+            && r.event_interest_key == claim.event_interest_key));
+        for other in [routes("other", env), routes(home, "another")] {
+            assert!(other.iter().all(|r| r.binding_id != claim.binding_id));
+        }
+    }
+    std::fs::write(
+        f.root.join("package.json"),
+        r#"{"dependencies":{"pine-kit":"2.4.0"}}"#,
+    )
+    .unwrap();
+    assert_eq!(state.active_event_route_count(), 3);
+    let alert = claims("public-owner")
+        .iter()
+        .find(|c| c.event_type == "advisory.published")
+        .unwrap();
+    let warning = EventDeliveryEnvelope {
+        delivery_id: "one".into(),
+        binding_id: alert.binding_id.clone(),
+        event_type: alert.event_type.clone(),
+        event_type_version: 2,
+        occurrence_id: "warning:demo".into(),
+        occurred_at: "2027-01-01T10:00:00Z".into(),
+        prompt: "Software updates".into(),
+        data: Some(
+            json!({"kind":"advisory","id":"DEMO-1","modified":"2027-01-01T10:00:00Z",
+            "source":"ghsa","revision":"r1","occurrence_id":"warning:demo","occurred_at":"2027-01-01T10:00:00Z",
+            "packages":["pine-kit"],"ecosystems":["npm"],"repositories":[],
+            "affected":[{"package":{"ecosystem":"npm","name":"pine-kit"},"range":"< 2.4.1"}]}),
+        ),
+        artifacts: vec![],
+        metadata: json!({}),
+        reply_context: None,
+        expires_at_ms: crate::session::unix_epoch_ms() + 60_000,
+    };
+    let hourly = claims("public-owner")
+        .iter()
+        .find(|c| c.event_type == "updates.hour")
+        .unwrap();
+    let mut notice = warning.clone();
+    notice.binding_id = hourly.binding_id.clone();
+    notice.event_type = hourly.event_type.clone();
+    state
+        .accept_event_delivery(notice.clone(), home, env)
+        .unwrap();
+    assert_eq!(f.store.announced_software_hour("local").unwrap(), None);
+    for hour in [100, 102, 101, 102] {
+        notice.occurrence_id = format!("hour:{hour}");
+        notice.data = Some(json!({"hour":hour,"count":3,"sha256":"a".repeat(64)}));
+        state
+            .accept_event_delivery(notice.clone(), home, env)
+            .unwrap();
+    }
+    assert_eq!(f.store.announced_software_hour("local").unwrap(), Some(102));
+    assert_eq!(f.store.announced_software_hour("guest").unwrap(), None);
+    let mut wrong_type = warning.clone();
+    wrong_type.event_type = "advisory.updated".into();
+    let mut wrong_version = warning.clone();
+    wrong_version.event_type_version = 1;
+    for delivery in [wrong_type, wrong_version] {
+        state.accept_event_delivery(delivery, home, env).unwrap();
+    }
+    state
+        .accept_event_delivery(warning.clone(), "other", env)
+        .unwrap();
+    assert!(f.candidates(false).is_empty());
+    for _ in 0..2 {
+        state
+            .accept_event_delivery(warning.clone(), home, env)
+            .unwrap();
+    }
+    assert_eq!(f.candidates(false).len(), 1);
+    state
+        .event_connection_registry()
+        .mark_status(
+            "local",
+            "public-owner",
+            crate::local::EventConnectionStatus::Revoked,
+        )
+        .unwrap();
+    assert!(routes(home, env).is_empty());
+    notice.occurrence_id = "hour:103".into();
+    notice.data = Some(json!({"hour":103,"count":1,"sha256":"b".repeat(64)}));
+    state.accept_event_delivery(notice, home, env).unwrap();
+    assert_eq!(f.store.announced_software_hour("local").unwrap(), Some(102));
+    connect("local", "new-public-owner", generator);
+    assert_eq!(routes(home, env).len(), 3);
+    f.store
+        .notify(NotificationOperation::Detach {
+            subscription_id: subscription.subscription_id,
+            owner: subscription.owner_user_id,
+            kernel: subscription.target_kernel_id,
+        })
+        .unwrap();
+    assert!(routes(home, env).is_empty());
+    assert!(state
+        .event_generator_subscription_claims(home, env)
+        .unwrap()
+        .values()
+        .all(Vec::is_empty));
+    drop(state);
+    cleanup(f);
+}
+
+mod feed_connection;

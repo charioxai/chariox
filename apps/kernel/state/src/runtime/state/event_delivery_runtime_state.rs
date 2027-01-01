@@ -1,5 +1,7 @@
 use super::*;
 
+mod feeds;
+
 /// What one AEGS reconciliation claims: a generator's subscriptions under one
 /// event owner, named by the connection records that carry that owner.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,6 +48,9 @@ impl KernelRuntimeState {
             .or_default()
             .push(claim);
         }
+        for (set, claim) in self.feed_claims(kernel_id, environment_id)? {
+            sets.entry(set).or_default().push(claim);
+        }
         for claims in sets.values_mut() {
             claims.sort_by(|left, right| left.binding_id.cmp(&right.binding_id));
         }
@@ -88,6 +93,18 @@ impl KernelRuntimeState {
             }
         }
         Ok(bound)
+    }
+
+    pub fn active_event_route_count(&self) -> usize {
+        let feed = self.feed_connection().unwrap_or_else(|error| {
+            crate::logging::warn_with_fields(
+                "daemon.event_delivery",
+                "Feed routes could not be read for the delivery status",
+                serde_json::json!({ "error": error }),
+            );
+            None
+        });
+        self.active_app_route_count() + feed.map_or(0, |_| feeds::EVENTS.len())
     }
 
     /// Active App inbox routes fed by an event generator; 0, with a warning,
@@ -159,20 +176,32 @@ impl KernelRuntimeState {
         Ok(dependencies)
     }
 
-    /// App routes deliver in the kernel's default environment, the only one
-    /// this kernel resumes.
+    /// App and feed deliveries share the default environment.
     pub fn event_delivery_resumes(
         &self,
         kernel_id: &str,
         default_environment_id: &str,
     ) -> Result<Vec<chariox_event_protocol::KernelEnvironmentResume>, String> {
-        let routes = self
+        let mut routes: Vec<_> = self
             .bound_app_event_routes()?
             .iter()
             .filter_map(|(route, event_owner_id)| {
                 app_route_claim(route, event_owner_id, kernel_id, default_environment_id)
             })
             .collect();
+        for (_, claim) in self.feed_claims(kernel_id, default_environment_id)? {
+            routes.push(chariox_event_protocol::EnvironmentRouteClaim {
+                environment_id: default_environment_id.into(),
+                event_interest_key: claim.event_interest_key,
+                kernel_id: kernel_id.into(),
+                publication_id: claim.generator_id,
+                binding_id: claim.binding_id,
+                endpoint_id: claim.event_type,
+                queue_ref: None,
+                binding_revision: claim.revision,
+                active: true,
+            });
+        }
         Ok(vec![chariox_event_protocol::KernelEnvironmentResume {
             environment_id: default_environment_id.to_owned(),
             last_accepted_delivery_id: None,
@@ -195,9 +224,7 @@ impl KernelRuntimeState {
         }
     }
 
-    /// An AEDS delivery for an App inbox route. Protocol 365 retired direct
-    /// workflow event bindings: a delivery for any other route can never land,
-    /// so it is logged and acknowledged rather than retried.
+    /// Each route family validates its own live binding before accepting data.
     pub fn accept_event_delivery(
         &self,
         delivery: chariox_event_protocol::EventDeliveryEnvelope,
@@ -206,6 +233,9 @@ impl KernelRuntimeState {
     ) -> Result<(), String> {
         if delivery.binding_id.starts_with("app-route-") {
             return self.accept_app_event_delivery(delivery, kernel_id, environment_id);
+        }
+        if delivery.binding_id.starts_with("feed-route-") {
+            return self.accept_feed_delivery(delivery, kernel_id, environment_id);
         }
         refused(&delivery, "direct workflow event bindings are retired")
     }

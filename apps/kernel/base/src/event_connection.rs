@@ -210,6 +210,34 @@ impl EventConnectionRegistry {
             .map(|record| record.event_owner_id.clone()))
     }
 
+    /// Select a single ready public connection in stable record order. Read
+    /// its generator, status and event owner together so that replacing the
+    /// record cannot combine one connection's scope with another's owner.
+    pub fn ready_public_connection(
+        &self,
+        user: &str,
+        generator: &str,
+    ) -> Result<Option<(String, String)>, DaemonError> {
+        let now = unix_epoch_ms();
+        Ok(self
+            .lock_state()?
+            .connections
+            .values()
+            .find(|record| {
+                let c = &record.connection;
+                record.owner_user_id == user
+                    && c.generator_id == generator
+                    && c.status == crate::local::EventConnectionStatus::Ready
+                    && c.expires_at_ms.is_none_or(|expires| expires > now)
+            })
+            .map(|record| {
+                (
+                    record.event_owner_id.clone(),
+                    record.connection.connection_id.clone(),
+                )
+            }))
+    }
+
     /// The generator and event owner of every record that is not revoked:
     /// one claim set per pair, empty when no route uses the connection.
     pub fn claimable_generator_owners(&self) -> Result<Vec<(String, String)>, DaemonError> {
