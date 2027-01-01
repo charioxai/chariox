@@ -946,6 +946,7 @@ impl KernelRuntimeState {
                     let payload = self
                         .send_agent_message_to_kernel(
                             sender,
+                            &args.origin_prompt_id,
                             kernel,
                             args.room.as_deref(),
                             &agent_ref,
@@ -1048,6 +1049,7 @@ impl KernelRuntimeState {
             match self
                 .send_agent_message_to_kernel(
                     sender,
+                    &args.origin_prompt_id,
                     kernel,
                     args.room.as_deref(),
                     trimmed,
@@ -1593,6 +1595,7 @@ impl KernelRuntimeState {
     async fn send_agent_message_to_kernel(
         &self,
         sender: &crate::agent::AgentInstance,
+        sender_prompt: &str,
         kernel: &str,
         room: Option<&str>,
         target_agent: &str,
@@ -1621,6 +1624,7 @@ impl KernelRuntimeState {
                 room,
                 target_agent,
                 super::peer_agent_outbound::PeerAgentCall::Message {
+                    sender_prompt_id: Some(sender_prompt.into()),
                     message: message.to_owned(),
                     urgent,
                     reply_requested,

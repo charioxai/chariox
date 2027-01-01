@@ -178,6 +178,7 @@ mod shapes {
                 message: "parser.rs is mine".into(),
                 urgent: true,
                 reply_requested: false,
+                sender_prompt_id: None,
                 notify: None,
                 caller_authority: authority,
             },

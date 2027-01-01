@@ -648,6 +648,7 @@ impl KernelRuntimeState {
                 room,
                 agent,
                 super::peer_agent_outbound::PeerAgentCall::Message {
+                    sender_prompt_id: None,
                     message: String::new(),
                     urgent: true,
                     reply_requested: false,

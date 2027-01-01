@@ -83,6 +83,7 @@ impl KernelRuntimeState {
                 message,
                 urgent,
                 reply_requested,
+                sender_prompt_id,
                 notify,
                 caller_authority,
             } => {
@@ -104,6 +105,7 @@ impl KernelRuntimeState {
                         message,
                         urgent,
                         reply_requested,
+                        sender_prompt_id,
                         notify,
                     )
                     .await;
@@ -377,6 +379,7 @@ impl KernelRuntimeState {
         message: String,
         urgent: bool,
         reply_requested: bool,
+        sender_prompt_id: Option<String>,
         notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     ) -> Result<RelayPeerResponse, DaemonError> {
         if request_id.trim().is_empty() || request_id.len() > 128 {
@@ -413,6 +416,9 @@ impl KernelRuntimeState {
             "message",
             serde_json::json!({"message":message,"sender_agent_id":sender.agent_id,"sender_room_id":sender.room_id,"sender_kernel_id":kernel,"no_reply":!reply_requested,"attachments":[]}),
         );
+        if let Some(origin) = sender_prompt_id {
+            event.payload["sender_prompt_id"] = origin.into();
+        }
         if let Some(notify) = notify {
             event.payload["notify"] = serde_json::json!(notify);
         }

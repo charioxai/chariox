@@ -49,6 +49,7 @@ fn message_as(
         message: "parser.rs is mine for the next hour".into(),
         urgent,
         reply_requested: false,
+        sender_prompt_id: None,
         notify: None,
         caller_authority: authority(AgentExecutionMode::Build, level),
     }

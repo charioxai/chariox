@@ -169,6 +169,7 @@ pub enum PeerAgentCall {
         message: String,
         urgent: bool,
         reply_requested: bool,
+        sender_prompt_id: Option<String>,
         notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     },
     Cancel,
@@ -365,6 +366,7 @@ impl KernelRuntimeState {
                 message,
                 urgent,
                 reply_requested,
+                sender_prompt_id,
                 notify,
             } => RelayPeerRequest::PeerAgentMessage {
                 protocol_version: PEER_AGENT_PROTOCOL_VERSION,
@@ -374,6 +376,7 @@ impl KernelRuntimeState {
                 message,
                 urgent,
                 reply_requested,
+                sender_prompt_id,
                 notify,
                 caller_authority: caller.authority,
             },

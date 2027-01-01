@@ -1124,6 +1124,8 @@ pub enum RelayPeerRequest {
         urgent: bool,
         reply_requested: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_prompt_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
         caller_authority: PeerCallerAuthority,
     },

@@ -46,6 +46,35 @@ pub(super) fn retain_decision(previous: &InboxEvent, incoming: &mut InboxEvent) 
 }
 
 fn already_sent(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
+    if e.kind == "peer_event" {
+        let mut parts = e.source_id.splitn(3, '/');
+        let (Some(kernel), Some(room), Some(agent), Some(prompt)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            e.payload["turn"]["turn_ref"].as_str(),
+        ) else {
+            return Ok(false);
+        };
+        return tx
+            .query_row(
+                "SELECT EXISTS(
+            SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3
+            AND json_valid(payload) AND json_extract(payload,'$.kind')='message'
+            AND json_extract(payload,'$.payload.sender_room_id')=?4
+            AND json_extract(payload,'$.payload.sender_prompt_id')=?5
+            AND json_extract(payload,'$.state') NOT IN ('failed','expired'))",
+                params![
+                    e.room_id,
+                    e.agent_id,
+                    format!("peer:{kernel}:{agent}"),
+                    room,
+                    prompt
+                ],
+                |r| r.get(0),
+            )
+            .map_err(sql);
+    }
     let Some(task) = e.payload["child_task_id"].as_str() else {
         return Ok(false);
     };

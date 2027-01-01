@@ -1180,6 +1180,8 @@ pub fn source_end(
             .and_then(|answer| Some((answer.get("agent_id")?, answer.get("prompt_id")?)))
         {
             payload["turn"] = serde_json::json!({"agent_id":turn.0,"turn_ref":turn.1});
+        } else if let (Some(notice), Some((_, agent))) = (notice, source.rsplit_once('/')) {
+            payload["turn"] = serde_json::json!({"agent_id":agent,"turn_ref":notice.prompt});
         }
         return occurrence(
             &task.room_id,
