@@ -125,7 +125,8 @@ impl<T> WriteSlot<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*guard, SlotState::Waiting) {
             *guard = SlotState::Completed(result);
-            self.cvar.notify_all();
+            drop(guard);
+            self.cvar.notify_one();
         }
     }
 
@@ -138,7 +139,8 @@ impl<T> WriteSlot<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*guard, SlotState::Waiting) {
             *guard = SlotState::Completed(result);
-            self.cvar.notify_all();
+            drop(guard);
+            self.cvar.notify_one();
             true
         } else {
             false
@@ -301,6 +303,9 @@ pub(super) struct WriterQueueState {
     pending_upsert_identities: HashMap<UpsertIdentityKey, (String, u64)>,
     pending_records: usize,
     pending_bytes: usize,
+    in_flight: bool,
+    worker_waiting: bool,
+    drain_waiters: usize,
     busy_backlogged: bool,
     busy_warned: bool,
     hard_error: Option<(String, Instant)>,
@@ -327,6 +332,9 @@ impl Default for WriterQueueState {
             pending_upsert_identities: HashMap::new(),
             pending_records: 0,
             pending_bytes: 0,
+            in_flight: false,
+            worker_waiting: false,
+            drain_waiters: 0,
             busy_backlogged: false,
             busy_warned: false,
             hard_error: None,
@@ -604,7 +612,11 @@ impl OperationalHistoryWriter {
             guard.pending_upsert_identities.entry(key).or_insert(value);
         }
         guard.queue.push_back(op);
-        self.shared.cvar.notify_all();
+        let should_wake = guard.worker_waiting;
+        drop(guard);
+        if should_wake {
+            self.shared.cvar.notify_one();
+        }
         Ok(wait)
     }
 
@@ -617,28 +629,14 @@ impl OperationalHistoryWriter {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.drain_waiters = guard.drain_waiters.saturating_add(1);
         self.shared.cvar.notify_all();
-        while !guard.queue.is_empty() && !guard.closing {
+        let mut timed_out_counts: Option<(usize, usize)> = None;
+        while (!guard.queue.is_empty() || guard.in_flight) && !guard.closing {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let pending = guard.pending_records;
-                let bytes = guard.pending_bytes;
-                crate::logging::error_with_fields(
-                    "daemon.history_writer",
-                    "operational history writes could not finish before shutdown",
-                    serde_json::json!({
-                        "pending_records": pending,
-                        "pending_bytes": bytes,
-                        "timeout_ms": timeout.as_millis() as u64,
-                    }),
-                );
-                return Err(DaemonError::SessionHistoryFailed {
-                    session_id: None,
-                    operation: "flush operational history on shutdown",
-                    message: format!(
-                        "Operational history still had {pending} unwritten record(s) when shutdown timed out while the history file remained busy."
-                    ),
-                });
+                timed_out_counts = Some((guard.pending_records, guard.pending_bytes));
+                break;
             }
             let (next, _) = self
                 .shared
@@ -647,8 +645,29 @@ impl OperationalHistoryWriter {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard = next;
         }
-        if let Some((error, _)) = &guard.hard_error {
-            return Err(history_writer_error(error.clone()));
+        guard.drain_waiters = guard.drain_waiters.saturating_sub(1);
+        let hard_err = guard.hard_error.as_ref().map(|(error, _)| error.clone());
+        drop(guard);
+        if let Some((pending, bytes)) = timed_out_counts {
+            crate::logging::error_with_fields(
+                "daemon.history_writer",
+                "operational history writes could not finish before shutdown",
+                serde_json::json!({
+                    "pending_records": pending,
+                    "pending_bytes": bytes,
+                    "timeout_ms": timeout.as_millis() as u64,
+                }),
+            );
+            return Err(DaemonError::SessionHistoryFailed {
+                session_id: None,
+                operation: "flush operational history on shutdown",
+                message: format!(
+                    "Operational history still had {pending} unwritten record(s) when shutdown timed out while the history file remained busy."
+                ),
+            });
+        }
+        if let Some(error) = hard_err {
+            return Err(history_writer_error(error));
         }
         Ok(())
     }
@@ -764,9 +783,9 @@ impl Drop for OperationalHistoryWriter {
             // Dropping without `flush_for_shutdown` stops after the in-flight attempt
             // so teardown never hangs indefinitely on an external lock.
             guard.shutdown_deadline.get_or_insert_with(Instant::now);
-            self.shared.cvar.notify_all();
-            self.shared.drained_cvar.notify_all();
         }
+        self.shared.cvar.notify_all();
+        self.shared.drained_cvar.notify_all();
         if let Some(worker) = self
             .worker
             .get_mut()
@@ -845,16 +864,18 @@ fn run_operational_history_writer(
     range_cache: Arc<range_cache::RangeCache>,
 ) {
     loop {
-        let work_kind = {
+        let moved_work = {
             let mut guard = shared
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             while guard.queue.is_empty() && !guard.closing {
+                guard.worker_waiting = true;
                 guard = shared
                     .cvar
                     .wait(guard)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.worker_waiting = false;
             }
             if guard.queue.is_empty() && guard.closing {
                 return;
@@ -862,184 +883,180 @@ fn run_operational_history_writer(
             match guard.queue.front() {
                 Some(WriterOp::Flush(_)) => {
                     if let Some(WriterOp::Flush(slot)) = guard.queue.pop_front() {
-                        if guard.queue.is_empty() {
+                        let notify_drained = if guard.queue.is_empty() {
                             guard.busy_backlogged = false;
                             guard.busy_warned = false;
+                            guard.drain_waiters > 0
+                        } else {
+                            false
+                        };
+                        drop(guard);
+                        if notify_drained {
                             shared.drained_cvar.notify_all();
                         }
-                        drop(guard);
                         slot.complete(Ok(()));
                     }
                     continue;
                 }
                 Some(WriterOp::Append(_)) => {
-                    // Snapshot up to BATCH_LIMIT contiguous Append ops without removing them
-                    // from the queue until commit succeeds so memory accounting stays exact.
-                    let mut op_count = 0usize;
+                    // Move contiguous Append ops out of the queue without cloning while
+                    // keeping them accounted for in `pending_records`/`pending_bytes` and
+                    // `in_flight` until commit settles.
+                    let mut ops = Vec::with_capacity(guard.queue.len().min(32));
                     let mut record_count = 0usize;
-                    let mut records_snapshot = Vec::new();
-                    for op in guard.queue.iter() {
-                        let WriterOp::Append(req) = op else { break };
-                        if op_count > 0
-                            && record_count.saturating_add(req.records.len())
+                    let mut total_bytes = 0usize;
+                    while let Some(WriterOp::Append(front)) = guard.queue.front() {
+                        let next_records = front.records.len();
+                        if !ops.is_empty()
+                            && record_count.saturating_add(next_records)
                                 > OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT
                         {
                             break;
                         }
-                        op_count += 1;
-                        record_count = record_count.saturating_add(req.records.len());
-                        records_snapshot.extend(req.records.iter().cloned());
-                        if record_count >= OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT {
-                            break;
+                        if let Some(WriterOp::Append(req)) = guard.queue.pop_front() {
+                            record_count = record_count.saturating_add(req.records.len());
+                            total_bytes = total_bytes.saturating_add(req.bytes);
+                            ops.push(req);
+                            if record_count >= OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT {
+                                break;
+                            }
                         }
                     }
+                    guard.in_flight = true;
                     let injected = guard.injected_hard_error.clone();
                     #[cfg(test)]
                     let stall = guard.commit_stall.take();
-                    WorkBatch::Append {
-                        op_count,
-                        records: records_snapshot,
+                    MovedWork::Append {
+                        ops,
+                        record_count,
+                        total_bytes,
                         injected,
                         #[cfg(test)]
                         stall,
                     }
                 }
-                Some(WriterOp::UpsertTranscript(req)) => {
+                Some(WriterOp::UpsertTranscript(_)) => {
+                    let Some(WriterOp::UpsertTranscript(op)) = guard.queue.pop_front() else {
+                        continue;
+                    };
+                    guard.in_flight = true;
                     let injected = guard.injected_hard_error.clone();
-                    WorkBatch::Upsert(Box::new(UpsertWorkBatch {
-                        session_id: req.session_id.clone(),
-                        agent_id: req.agent_id.clone(),
-                        merge_key: req.merge_key.clone(),
-                        entry: req.entry.clone(),
-                        context: req.context.clone(),
-                        newest: req.newest,
-                        append_if_missing: req.append_if_missing.clone(),
-                        injected,
-                    }))
+                    MovedWork::Upsert { op, injected }
                 }
-                Some(WriterOp::EnqueueArchive(req)) => {
+                Some(WriterOp::EnqueueArchive(_)) => {
+                    let Some(WriterOp::EnqueueArchive(op)) = guard.queue.pop_front() else {
+                        continue;
+                    };
+                    guard.in_flight = true;
                     let injected = guard.injected_hard_error.clone();
-                    WorkBatch::Archive {
-                        items: req.items.clone(),
-                        injected,
-                    }
+                    MovedWork::Archive { op, injected }
                 }
-                Some(WriterOp::DirectSql(req)) => {
+                Some(WriterOp::DirectSql(_)) => {
+                    let Some(WriterOp::DirectSql(op)) = guard.queue.pop_front() else {
+                        continue;
+                    };
+                    guard.in_flight = true;
                     let injected = guard.injected_hard_error.clone();
-                    WorkBatch::DirectSql {
-                        work: Arc::clone(&req.work),
-                        injected,
-                    }
+                    MovedWork::DirectSql { op, injected }
                 }
                 None => continue,
             }
         };
 
-        let attempt_result = match work_kind {
-            WorkBatch::Append {
-                op_count,
-                records,
+        let attempt_result = match &moved_work {
+            MovedWork::Append {
+                ops,
+                record_count,
                 injected,
                 #[cfg(test)]
                 stall,
+                ..
             } => {
                 #[cfg(test)]
                 if let Some((entered, release)) = stall {
                     let _ = entered.send(());
                     let _ = release.recv();
                 }
-                let res = if let Some(msg) = injected {
-                    Err(AttemptError::Hard(msg))
+                if let Some(msg) = injected {
+                    Err(AttemptError::Hard(msg.clone()))
                 } else {
-                    commit_append_records(&mut connection, &records, &projector)
+                    commit_append_batch(&mut connection, ops, *record_count, &projector)
                         .map(|()| AttemptOutcome::Appended {
-                            record_count: records.len() as u64,
+                            record_count: *record_count as u64,
                         })
                         .map_err(AttemptError::from_sqlite)
-                };
-                (op_count, res)
+                }
             }
-            WorkBatch::Upsert(batch) => {
-                let UpsertWorkBatch {
-                    session_id,
-                    agent_id,
-                    merge_key,
-                    entry,
-                    context,
-                    newest,
-                    append_if_missing,
-                    injected,
-                } = *batch;
-                let res = if let Some(msg) = injected {
-                    Err(AttemptError::Hard(msg))
+            MovedWork::Upsert { op, injected } => {
+                if let Some(msg) = injected {
+                    Err(AttemptError::Hard(msg.clone()))
                 } else {
                     commit_upsert_transcript(
                         &mut connection,
-                        &session_id,
-                        agent_id.as_deref(),
-                        &merge_key,
-                        &entry,
-                        context,
-                        newest,
-                        append_if_missing.as_ref(),
+                        &op.session_id,
+                        op.agent_id.as_deref(),
+                        &op.merge_key,
+                        &op.entry,
+                        &op.context,
+                        op.newest,
+                        op.append_if_missing.as_ref(),
                         &projector,
                     )
                     .map(|event| AttemptOutcome::Upserted(event.map(Box::new)))
                     .map_err(AttemptError::from_sqlite)
-                };
-                (1, res)
+                }
             }
-            WorkBatch::Archive { items, injected } => {
-                let res = if let Some(msg) = injected {
-                    Err(AttemptError::Hard(msg))
+            MovedWork::Archive { op, injected } => {
+                if let Some(msg) = injected {
+                    Err(AttemptError::Hard(msg.clone()))
                 } else {
-                    commit_archive_items(&mut connection, &items)
+                    commit_archive_items(&mut connection, &op.items)
                         .map(|()| AttemptOutcome::Archived)
                         .map_err(AttemptError::from_sqlite)
-                };
-                (1, res)
+                }
             }
-            WorkBatch::DirectSql { work, injected } => {
-                let res = if let Some(msg) = injected {
-                    Err(AttemptError::Hard(msg))
+            MovedWork::DirectSql { op, injected } => {
+                if let Some(msg) = injected {
+                    Err(AttemptError::Hard(msg.clone()))
                 } else {
-                    (work)(&mut connection)
+                    (op.work)(&mut connection)
                         .map(|()| AttemptOutcome::DirectSqlCommitted)
                         .map_err(AttemptError::from_sqlite)
-                };
-                (1, res)
+                }
             }
         };
 
-        let (op_count, result) = attempt_result;
-        match result {
+        match attempt_result {
             Ok(outcome) => {
-                let mut completed_ops = Vec::with_capacity(op_count);
-                {
+                let (committed_records, committed_bytes) = moved_work.accounted_counts();
+                let notify_drained = {
                     let mut guard = shared
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for _ in 0..op_count {
-                        if let Some(op) = guard.queue.pop_front() {
-                            guard.pending_records =
-                                guard.pending_records.saturating_sub(op.record_count());
-                            guard.pending_bytes =
-                                guard.pending_bytes.saturating_sub(op.memory_bytes());
-                            completed_ops.push(op);
-                        }
+                    guard.in_flight = false;
+                    guard.pending_records = guard.pending_records.saturating_sub(committed_records);
+                    guard.pending_bytes = guard.pending_bytes.saturating_sub(committed_bytes);
+                    if guard.hard_error.is_some() {
+                        guard.hard_error = None;
+                        guard.hard_error_warned = false;
                     }
-                    guard.hard_error = None;
-                    guard.hard_error_warned = false;
                     if guard.queue.is_empty() {
                         guard.busy_backlogged = false;
                         guard.busy_warned = false;
-                        guard.pending_upsert_identities.clear();
-                        shared.drained_cvar.notify_all();
+                        if !guard.pending_upsert_identities.is_empty() {
+                            guard.pending_upsert_identities.clear();
+                        }
+                        guard.drain_waiters > 0
+                    } else {
+                        false
                     }
+                };
+                if notify_drained {
+                    shared.drained_cvar.notify_all();
                 }
-                match outcome {
-                    AttemptOutcome::Appended { record_count } => {
+                match (outcome, moved_work) {
+                    (AttemptOutcome::Appended { record_count }, MovedWork::Append { ops, .. }) => {
                         shared
                             .health
                             .committed_batches
@@ -1055,71 +1072,78 @@ fn run_operational_history_writer(
                         if record_count > 0 {
                             committed_revision.fetch_add(1, Ordering::AcqRel);
                         }
-                        for op in completed_ops {
-                            if let WriterOp::Append(req) = op {
-                                req.response.complete(Ok(()));
-                            }
+                        for req in ops {
+                            req.response.complete(Ok(()));
                         }
                     }
-                    AttemptOutcome::Upserted(event) => {
+                    (AttemptOutcome::Upserted(event), MovedWork::Upsert { op, .. }) => {
                         let event = event.map(|boxed| *boxed);
                         if event.is_some() {
                             range_cache.invalidate();
                             committed_revision.fetch_add(1, Ordering::AcqRel);
                         }
-                        for op in completed_ops {
-                            if let WriterOp::UpsertTranscript(req) = op {
-                                req.response.complete(Ok(event.clone()));
-                            }
-                        }
+                        op.response.complete(Ok(event));
                     }
-                    AttemptOutcome::Archived => {
-                        for op in completed_ops {
-                            if let WriterOp::EnqueueArchive(req) = op {
-                                req.response.complete(Ok(()));
-                            }
-                        }
+                    (AttemptOutcome::Archived, MovedWork::Archive { op, .. }) => {
+                        op.response.complete(Ok(()));
                     }
-                    AttemptOutcome::DirectSqlCommitted => {
-                        for op in completed_ops {
-                            if let WriterOp::DirectSql(req) = op {
-                                req.response.complete(Ok(()));
-                            }
-                        }
+                    (AttemptOutcome::DirectSqlCommitted, MovedWork::DirectSql { op, .. }) => {
+                        op.response.complete(Ok(()));
                     }
+                    _ => {}
                 }
             }
             Err(AttemptError::Busy(detail)) => {
-                // NEVER drop a batch because the file is busy: keep it at the front of the
-                // queue in exact order and retry after a short pause unless shutdown timed out.
-                let mut guard = shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.busy_backlogged = true;
-                if !std::mem::replace(&mut guard.busy_warned, true) {
+                // NEVER drop a batch because the file is busy: move it back to the front of
+                // the queue in exact order and retry after a short pause unless shutdown timed out.
+                let returned_ops = moved_work.into_ops();
+                let (warn_counts, shutdown_drain) = {
+                    let mut guard = shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.in_flight = false;
+                    for op in returned_ops.into_iter().rev() {
+                        guard.queue.push_front(op);
+                    }
+                    guard.busy_backlogged = true;
+                    let warn_counts = if !std::mem::replace(&mut guard.busy_warned, true) {
+                        Some((guard.pending_records, guard.pending_bytes))
+                    } else {
+                        None
+                    };
+                    if guard.closing
+                        && guard
+                            .shutdown_deadline
+                            .is_none_or(|deadline| Instant::now() >= deadline)
+                    {
+                        let unwritten = guard.pending_records;
+                        let drain: Vec<WriterOp> = guard.queue.drain(..).collect();
+                        guard.pending_records = 0;
+                        guard.pending_bytes = 0;
+                        guard.busy_backlogged = false;
+                        guard.pending_upsert_identities.clear();
+                        let notify_drained = guard.drain_waiters > 0;
+                        (warn_counts, Some((unwritten, drain, notify_drained)))
+                    } else {
+                        (warn_counts, None)
+                    }
+                };
+                if let Some((pending_records, pending_bytes)) = warn_counts {
                     crate::logging::warn_with_fields(
                         "daemon.history_writer",
                         "the history file is busy; writes are kept in memory in order until the file is free",
                         serde_json::json!({
                             "error": detail,
-                            "pending_records": guard.pending_records,
-                            "pending_bytes": guard.pending_bytes,
+                            "pending_records": pending_records,
+                            "pending_bytes": pending_bytes,
                         }),
                     );
                 }
-                if guard.closing
-                    && guard
-                        .shutdown_deadline
-                        .is_none_or(|deadline| Instant::now() >= deadline)
-                {
-                    let unwritten = guard.pending_records;
-                    let drain: Vec<WriterOp> = guard.queue.drain(..).collect();
-                    guard.pending_records = 0;
-                    guard.pending_bytes = 0;
-                    guard.busy_backlogged = false;
-                    shared.drained_cvar.notify_all();
-                    drop(guard);
+                if let Some((unwritten, drain, notify_drained)) = shutdown_drain {
+                    if notify_drained {
+                        shared.drained_cvar.notify_all();
+                    }
                     let message = format!(
                         "operational history writer stopped while history file remained busy ({unwritten} records unwritten)"
                     );
@@ -1138,9 +1162,15 @@ fn run_operational_history_writer(
                     }
                     return;
                 }
-                let _ = shared
-                    .cvar
-                    .wait_timeout(guard, OPERATIONAL_HISTORY_BUSY_PAUSE);
+                let guard = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !guard.closing {
+                    let _ = shared
+                        .cvar
+                        .wait_timeout(guard, OPERATIONAL_HISTORY_BUSY_PAUSE);
+                }
             }
             Err(AttemptError::Hard(detail)) => {
                 #[cfg(test)]
@@ -1158,31 +1188,30 @@ fn run_operational_history_writer(
                     }
                 }
                 let message = format!("{HISTORY_HARD_ERROR_MESSAGE} ({detail})");
+                let returned_ops = moved_work.into_ops();
                 let mut failed_count = 0usize;
                 let mut retained_accepted = 0usize;
-                let (should_warn, shutdown_unwritten, shutdown_drain) = {
+                let (should_warn, notify_drained, shutdown_unwritten, shutdown_drain) = {
                     let mut guard = shared
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.in_flight = false;
                     // Resolve timeout acceptance vs. hard-error rejection atomically
                     // under each response slot's mutex. If the caller is still waiting,
                     // fail it right now so it cannot return `KeptPending`; if timeout
                     // already won, retain the op at the front of the queue in order.
                     let mut kept = Vec::new();
-                    for _ in 0..op_count {
-                        if let Some(op) = guard.queue.pop_front() {
-                            if op.try_fail_if_waiting(message.clone()) {
-                                guard.pending_records =
-                                    guard.pending_records.saturating_sub(op.record_count());
-                                guard.pending_bytes =
-                                    guard.pending_bytes.saturating_sub(op.memory_bytes());
-                                failed_count = failed_count.saturating_add(1);
-                            } else {
-                                retained_accepted =
-                                    retained_accepted.saturating_add(op.record_count());
-                                kept.push(op);
-                            }
+                    for op in returned_ops {
+                        if op.try_fail_if_waiting(message.clone()) {
+                            guard.pending_records =
+                                guard.pending_records.saturating_sub(op.record_count());
+                            guard.pending_bytes =
+                                guard.pending_bytes.saturating_sub(op.memory_bytes());
+                            failed_count = failed_count.saturating_add(1);
+                        } else {
+                            retained_accepted = retained_accepted.saturating_add(op.record_count());
+                            kept.push(op);
                         }
                     }
                     for op in kept.into_iter().rev() {
@@ -1192,9 +1221,10 @@ fn run_operational_history_writer(
                     let first_warning = !std::mem::replace(&mut guard.hard_error_warned, true);
                     if guard.queue.is_empty() {
                         guard.busy_backlogged = false;
-                        guard.pending_upsert_identities.clear();
-                        shared.drained_cvar.notify_all();
-                        (first_warning, 0usize, Vec::new())
+                        if !guard.pending_upsert_identities.is_empty() {
+                            guard.pending_upsert_identities.clear();
+                        }
+                        (first_warning, guard.drain_waiters > 0, 0usize, Vec::new())
                     } else if guard.closing
                         && guard
                             .shutdown_deadline
@@ -1206,12 +1236,14 @@ fn run_operational_history_writer(
                         guard.pending_bytes = 0;
                         guard.busy_backlogged = false;
                         guard.pending_upsert_identities.clear();
-                        shared.drained_cvar.notify_all();
-                        (first_warning, unwritten, drain)
+                        (first_warning, guard.drain_waiters > 0, unwritten, drain)
                     } else {
-                        (first_warning, 0usize, Vec::new())
+                        (first_warning, false, 0usize, Vec::new())
                     }
                 };
+                if notify_drained {
+                    shared.drained_cvar.notify_all();
+                }
                 if should_warn {
                     shared
                         .health
@@ -1241,43 +1273,62 @@ fn run_operational_history_writer(
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let _ = shared
-                        .cvar
-                        .wait_timeout(guard, OPERATIONAL_HISTORY_HARD_ERROR_RETRY_PAUSE);
+                    if !guard.closing {
+                        let _ = shared
+                            .cvar
+                            .wait_timeout(guard, OPERATIONAL_HISTORY_HARD_ERROR_RETRY_PAUSE);
+                    }
                 }
             }
         }
     }
 }
 
-struct UpsertWorkBatch {
-    session_id: String,
-    agent_id: Option<String>,
-    merge_key: String,
-    entry: SessionHistoryEntry,
-    context: HistoryEventTurnContext,
-    newest: bool,
-    append_if_missing: Option<OperationalHistoryWriteRecord>,
-    injected: Option<String>,
-}
-
-enum WorkBatch {
+enum MovedWork {
     Append {
-        op_count: usize,
-        records: Vec<OperationalHistoryWriteRecord>,
+        ops: Vec<AppendRequest>,
+        record_count: usize,
+        total_bytes: usize,
         injected: Option<String>,
         #[cfg(test)]
         stall: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     },
-    Upsert(Box<UpsertWorkBatch>),
+    Upsert {
+        op: Box<UpsertTranscriptRequest>,
+        injected: Option<String>,
+    },
     Archive {
-        items: Vec<(String, String, Option<String>)>,
+        op: ArchiveEnqueueRequest,
         injected: Option<String>,
     },
     DirectSql {
-        work: DirectSqlWork,
+        op: DirectSqlRequest,
         injected: Option<String>,
     },
+}
+
+impl MovedWork {
+    fn accounted_counts(&self) -> (usize, usize) {
+        match self {
+            Self::Append {
+                record_count,
+                total_bytes,
+                ..
+            } => (*record_count, *total_bytes),
+            Self::Upsert { op, .. } => (1, op.bytes),
+            Self::Archive { op, .. } => (op.items.len(), op.bytes),
+            Self::DirectSql { op, .. } => (1, op.bytes),
+        }
+    }
+
+    fn into_ops(self) -> Vec<WriterOp> {
+        match self {
+            Self::Append { ops, .. } => ops.into_iter().map(WriterOp::Append).collect(),
+            Self::Upsert { op, .. } => vec![WriterOp::UpsertTranscript(op)],
+            Self::Archive { op, .. } => vec![WriterOp::EnqueueArchive(op)],
+            Self::DirectSql { op, .. } => vec![WriterOp::DirectSql(op)],
+        }
+    }
 }
 
 enum AttemptOutcome {
@@ -1302,22 +1353,23 @@ impl AttemptError {
     }
 }
 
-fn commit_append_records(
+fn commit_append_batch(
     connection: &mut Connection,
-    records: &[OperationalHistoryWriteRecord],
+    ops: &[AppendRequest],
+    record_count: usize,
     projector: &public_history::ProjectorSlot,
 ) -> rusqlite::Result<()> {
-    if records.is_empty() {
+    if record_count == 0 {
         return Ok(());
     }
     // Take the write lock first so preparing FTS triggers never upgrades a read
     // transaction into a write transaction (which fails immediately under contention).
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut statement = transaction.prepare(OPERATIONAL_HISTORY_INSERT_SQL)?;
-    let mut public_events = Vec::new();
-    let mut answered = transaction.prepare(OPERATIONAL_HISTORY_ANSWERED_SESSION_SQL)?;
-    for record in records {
+    let mut statement = transaction.prepare_cached(OPERATIONAL_HISTORY_INSERT_SQL)?;
+    let mut public_events = Vec::with_capacity(record_count);
+    let mut answered = transaction.prepare_cached(OPERATIONAL_HISTORY_ANSWERED_SESSION_SQL)?;
+    for record in ops.iter().flat_map(|req| req.records.iter()) {
         let event = &record.event;
         if let (
             HistoryEventKind::ProviderOutput,
@@ -1376,7 +1428,7 @@ fn commit_upsert_transcript(
     agent_id: Option<&str>,
     merge_key: &str,
     entry: &SessionHistoryEntry,
-    context: HistoryEventTurnContext,
+    context: &HistoryEventTurnContext,
     newest: bool,
     append_if_missing: Option<&OperationalHistoryWriteRecord>,
     projector: &public_history::ProjectorSlot,
@@ -1460,7 +1512,7 @@ fn commit_upsert_transcript(
     let existing: HistoryEvent = serde_json::from_str(&existing_json).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     })?;
-    let mut replacement = HistoryEvent::transcript(existing.sequence, entry, context);
+    let mut replacement = HistoryEvent::transcript(existing.sequence, entry, context.clone());
     replacement.event_id = existing.event_id.clone();
     replacement.sequence = existing.sequence;
     if newest {
