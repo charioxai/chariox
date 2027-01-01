@@ -1599,43 +1599,6 @@ fn commit_operational_history_batch(
                 record.event_json.as_str(),
             ])?;
             if inserted > 0 {
-                if let (
-                    HistoryEventKind::UserPrompt,
-                    Some(session_id),
-                    Some(agent_id),
-                    Some(content),
-                ) = (
-                    event.kind,
-                    event.session_id.as_deref(),
-                    event.agent_id.as_deref(),
-                    event.content.as_deref(),
-                ) {
-                    if is_explicit_clear_prompt(content) {
-                        transaction.execute(
-                            OPERATIONAL_HISTORY_CLEAR_BOUNDARY_SQL,
-                            params![
-                                session_id,
-                                agent_id,
-                                event.sequence as i64,
-                                event.prompt_id.as_deref(),
-                                unix_epoch_ms() as i64,
-                            ],
-                        )?;
-                        transaction.execute(
-                            "DELETE FROM history_agent_handoff_briefs
-                             WHERE session_id = ?1 AND agent_id = ?2
-                               AND covered_through_sequence <= ?3",
-                            params![session_id, agent_id, event.sequence as i64],
-                        )?;
-                        transaction.execute(
-                            "UPDATE history_agent_compaction_boundaries
-                             SET delivered_revision = revision
-                             WHERE session_id = ?1 AND agent_id = ?2
-                               AND revision > delivered_revision",
-                            params![session_id, agent_id],
-                        )?;
-                    }
-                }
                 public_events.push(event);
             }
         }
@@ -1745,19 +1708,6 @@ const OPERATIONAL_HISTORY_ANSWERED_SESSION_SQL: &str =
         agent_id,
         provider_session_id
     ) VALUES (?1, ?2, ?3)";
-
-const OPERATIONAL_HISTORY_CLEAR_BOUNDARY_SQL: &str = "INSERT INTO history_agent_clear_boundaries (
-        session_id,
-        agent_id,
-        clear_sequence,
-        clear_prompt_id,
-        updated_at_ms
-    ) VALUES (?1, ?2, ?3, ?4, ?5)
-    ON CONFLICT (session_id, agent_id) DO UPDATE SET
-        clear_sequence = excluded.clear_sequence,
-        clear_prompt_id = excluded.clear_prompt_id,
-        updated_at_ms = excluded.updated_at_ms
-    WHERE excluded.clear_sequence >= clear_sequence";
 
 /// Standalone `/clear` command submitted by the user to start a fresh provider context without
 /// deleting stored conversation history. Ordinary prompts that merely mention `/clear` stay false.

@@ -453,7 +453,7 @@ impl super::KernelRuntimeOwnedState {
         }
     }
 
-    fn agent_clear_boundary(
+    pub(super) fn agent_clear_boundary(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -473,6 +473,90 @@ impl super::KernelRuntimeOwnedState {
             })
             .ok()
             .flatten()
+    }
+
+    /// Commits the explicit `/clear` boundary once a non-steering `/clear` prompt
+    /// settles cleanly: wipes cached handoffs, remembered native sessions, and any
+    /// unrotated pre-`/clear` native session ID while leaving stored history intact.
+    pub fn apply_completed_explicit_clear(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        prompt_text: &str,
+        provider_run_id: Option<&str>,
+    ) {
+        if !crate::history::is_explicit_clear_prompt(prompt_text) {
+            return;
+        }
+        let pre_clear_session = self
+            .operational_history_store
+            .latest_provider_session_before_prompt(session_id, agent_id, prompt_id)
+            .ok()
+            .flatten();
+        if let Err(error) = self
+            .operational_history_store
+            .record_agent_clear_boundary(session_id, agent_id, prompt_id)
+        {
+            crate::logging::warn_with_fields(
+                "daemon.provider_context_handoff",
+                "failed to record the agent's explicit /clear boundary",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": prompt_id,
+                    "error": error.to_string(),
+                }),
+            );
+            return;
+        }
+        self.pending_agent_context_handoffs
+            .clear(session_id, agent_id);
+        let agent_provider =
+            self.agent_store.get_agent(agent_id).ok().map(|agent| {
+                crate::provider::adapter_key_for_provider(agent.provider()).to_string()
+            });
+        let stale_provider_session = agent_provider.as_deref().zip(pre_clear_session.as_deref());
+        if let Err(error) = self
+            .agent_store
+            .clear_provider_resume_after_explicit_clear_durably(
+                &self.durable_state_store,
+                agent_id,
+                stale_provider_session,
+                provider_run_id,
+            )
+        {
+            crate::logging::warn_with_fields(
+                "daemon.provider_context_handoff",
+                "failed to clear remembered native sessions after /clear",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": prompt_id,
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        let live_run_id = provider_run_id.map(str::to_string).or_else(|| {
+            self.provider_store
+                .get_run_for_agent(session_id, agent_id)
+                .map(|run| run.id().to_string())
+        });
+        if let Some(run_id) = live_run_id.as_deref() {
+            let mut providers = self.provider_store.write();
+            if let Ok(run) = providers.get_run_mut(run_id) {
+                let mut next_resume = run.resume_state().for_launch();
+                if let Some(stale) = pre_clear_session.as_deref() {
+                    if next_resume.required_native_session().is_none()
+                        && next_resume.provider_session_id(run.adapter_key()) == Some(stale)
+                    {
+                        next_resume = next_resume.without_provider_session_id(run.adapter_key());
+                    }
+                }
+                run.set_resume_state(next_resume);
+                run.set_usage(crate::provider::ProviderRunTokenUsage::default());
+            }
+        }
     }
 
     fn agent_conversation(
@@ -609,6 +693,13 @@ impl super::KernelRuntimeOwnedState {
         steering: bool,
     ) -> Result<Option<PendingAgentContextHandoff>, DaemonError> {
         if steering {
+            return Ok(None);
+        }
+        if self
+            .operational_history_store
+            .is_non_steering_clear_prompt(session_id, agent_id, prompt_id)
+            .unwrap_or(false)
+        {
             return Ok(None);
         }
         let started = std::time::Instant::now();
@@ -886,8 +977,23 @@ impl super::KernelRuntimeOwnedState {
                     && event.prompt_id.as_deref() == Some(task.prompt_id.as_str())
             })
             .and_then(|event| event.content.as_deref())
-            .unwrap_or_default();
-        let mut prior = AgentConversation::from_events(&events).before_prompt(&task.prompt_id);
+            .unwrap_or_default()
+            .to_string();
+        let prior_events = match self.agent_clear_boundary(&task.room_id, &task.agent_id) {
+            Some(boundary) => events
+                .into_iter()
+                .filter(|event| {
+                    event.sequence > boundary.sequence
+                        && boundary
+                            .prompt_id
+                            .as_deref()
+                            .is_none_or(|clear_id| event.prompt_id.as_deref() != Some(clear_id))
+                })
+                .collect(),
+            None => events,
+        };
+        let mut prior =
+            AgentConversation::from_events(&prior_events).before_prompt(&task.prompt_id);
         prior.brief = self
             .protected_stored_handoff_brief(&task.room_id, &task.agent_id)?
             .map(|stored| stored.brief);
@@ -898,7 +1004,7 @@ impl super::KernelRuntimeOwnedState {
                 .as_str(),
             4_000,
         );
-        let request = builder::truncate_bytes(request, 1_600);
+        let request = builder::truncate_bytes(&request, 1_600);
         protection.scrub(&task.room_id, format!(
             "Continue the work using this brief from the previous agent. Check existing work before repeating it.\n\n{brief}\n\nLatest request (excerpt):\n{request}"
         ))
@@ -1835,6 +1941,13 @@ mod tests {
             "prompt-3",
             "<local-command-stdout>Cleared</local-command-stdout>",
         );
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "/clear",
+            None,
+        );
         let cleared = fixture.run("run-native", "claude", Some("session-cleared"));
         assert!(
             fixture.dispatch(&cleared, 5).is_none(),
@@ -1868,6 +1981,13 @@ mod tests {
         fixture.output(2, "run-native", "claude", Some("session-old"), "old reply");
         fixture.user(3, "  /clear  ");
         fixture.answer_of(4, "prompt-3", "cleared");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "  /clear  ",
+            None,
+        );
         fixture.user(5, "post-clear fresh topic mango");
         fixture.output(
             6,
@@ -1903,12 +2023,227 @@ mod tests {
         fixture.output(2, "run-native", "claude", Some("session-old"), "kept");
         fixture.user(3, "Please explain what /clear does");
         fixture.output(4, "run-native", "claude", Some("session-old"), "It resets.");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "Please explain what /clear does",
+            None,
+        );
 
         let reset = fixture.run("run-native", "claude", Some("session-reset"));
         let handoff = fixture
             .dispatch(&reset, 5)
             .expect("unintended native reset without standalone /clear must still recover");
         assert!(handoff.contains("keep this context 8812"), "{handoff}");
+    }
+
+    #[tokio::test]
+    async fn row_3349_clear_wipes_remembered_native_sessions_and_unrotated_session() {
+        let fixture = DerivedHandoffFixture::new().await;
+        let claude_resume =
+            crate::provider::ProviderResumeState::from_claude_session_id("claude-pre-clear");
+        let switched_to_codex = claude_resume.after_profile_change(
+            "claude",
+            "default",
+            Some("sonnet"),
+            "codex",
+            "default",
+            Some("gpt-5.5"),
+        );
+        let mut codex_with_remembered = switched_to_codex.clone();
+        let _ = codex_with_remembered.set_provider_session_id("codex", "codex-pre-clear");
+        fixture
+            .runtime
+            .owned
+            .agent_store
+            .write()
+            .set_agent_runtime_profile_with_account_profile(
+                &fixture.agent_id,
+                "codex",
+                Some("gpt-5.5".into()),
+                None,
+                Some("default".into()),
+                codex_with_remembered,
+            )
+            .unwrap();
+        fixture.user(1, "pre-clear alpha 4791");
+        fixture.output(2, "run-codex", "codex", Some("codex-pre-clear"), "done");
+        fixture.user(3, "/clear");
+        fixture.answer_of(4, "prompt-3", "cleared");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "/clear",
+            None,
+        );
+        let agent = fixture
+            .runtime
+            .owned
+            .agent_store
+            .get_agent(&fixture.agent_id)
+            .unwrap();
+        assert_eq!(
+            agent
+                .provider_resume_state()
+                .remembered_session_id("claude", "default"),
+            None,
+            "remembered pre-clear Claude session must be wiped so switching back cannot resurrect it"
+        );
+        assert_eq!(
+            agent.provider_resume_state().provider_session_id("codex"),
+            None,
+            "unrotated pre-clear native session must be cleared"
+        );
+        let back_to_claude = agent.provider_resume_state().after_profile_change(
+            "codex",
+            "default",
+            Some("gpt-5.5"),
+            "claude",
+            "default",
+            Some("sonnet"),
+        );
+        assert_eq!(back_to_claude.provider_session_id("claude"), None);
+    }
+
+    #[tokio::test]
+    async fn row_3349_fresh_agent_switch_brief_excludes_pre_clear_history() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "pre-clear secret 4791");
+        fixture.output(2, "run-native", "claude", Some("session-old"), "old reply");
+        fixture.user(3, "/clear");
+        fixture.answer_of(4, "prompt-3", "cleared");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "/clear",
+            None,
+        );
+        fixture.user(5, "fresh post-clear task banana");
+        let task = crate::durable_state::agent_lifecycle::AgentTaskExecution {
+            goal: None,
+            task_id: "w1".into(),
+            room_id: fixture.session_id.clone(),
+            owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            agent_id: fixture.agent_id.clone(),
+            prompt_id: "prompt-5".into(),
+            provider_run_id: Some("run-native".into()),
+            revision: 1,
+            blocked_revision: 0,
+            state: crate::durable_state::agent_lifecycle::ExecutionState::Working,
+            reason: String::new(),
+            owner_action: None,
+            question_reply: None,
+            unblock: None,
+            obligations: Vec::new(),
+            wait: None,
+            last_progress_at_ms: 0,
+            correction_used: false,
+            pending_prompt_id: None,
+            for_a_guest: false,
+        };
+        let brief = fixture
+            .runtime
+            .owned
+            .fresh_agent_switch_brief(&task)
+            .unwrap();
+        assert!(
+            !brief.contains("4791"),
+            "fresh_agent_switch_brief leaked pre-clear history: {brief}"
+        );
+        assert!(brief.contains("fresh post-clear task banana"), "{brief}");
+    }
+
+    #[tokio::test]
+    async fn row_3349_recreated_remote_lease_excludes_pre_clear_history() {
+        let fixture = DerivedHandoffFixture::new().await;
+        let binding = crate::agent::RemoteAgentBinding {
+            worker_kernel_id: "worker-1".into(),
+            worker_machine_id: "machine-1".into(),
+            execution_lease_id: "exec-1".into(),
+            leased_agent_id: "lease-1".into(),
+            active_worker_provider_run_id: None,
+            relay_url: None,
+            relay_token: None,
+            relay_peer_protocol_version: None,
+            worker_worktree_id: None,
+        };
+        fixture.user(1, "pre-clear remote secret 4791");
+        fixture.output(2, "run-remote", "claude", Some("session-old"), "old reply");
+        fixture.user(3, "/clear");
+        fixture.answer_of(4, "prompt-3", "cleared");
+        fixture.runtime.owned.apply_completed_explicit_clear(
+            &fixture.session_id,
+            &fixture.agent_id,
+            "prompt-3",
+            "/clear",
+            None,
+        );
+        fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .mark_remote_lease_context_pending(&fixture.session_id, &fixture.agent_id, &binding)
+            .unwrap();
+        let mut agent = fixture
+            .runtime
+            .owned
+            .agent_store
+            .get_agent(&fixture.agent_id)
+            .unwrap();
+        agent.set_remote_execution(Some(binding));
+        let hidden = fixture
+            .runtime
+            .owned
+            .remote_prompt_hidden_context(&agent, "lease-1", "prompt-5", "", false, true)
+            .unwrap();
+        assert!(
+            !hidden.contains("4791"),
+            "recreated remote lease leaked pre-clear history: {hidden}"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_3349_steered_or_failed_clear_does_not_stamp_clear_boundary() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "active conversation fact 9931");
+        fixture.output(2, "run-native", "claude", Some("session-old"), "noted 9931");
+        // A steered /clear written while a turn is running (or a failed /clear that never
+        // completes cleanly) must NOT stamp a clear boundary.
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert(
+            "merge_key".to_string(),
+            serde_json::Value::String(crate::history::steering_prompt_merge_key("steer-clear")),
+        );
+        fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .append_operational_event(
+                crate::history::HistoryEventKind::UserPrompt,
+                Some(crate::history::HistoryEventRole::User),
+                Some("/clear".to_string()),
+                metadata,
+                crate::history::HistoryEventTurnContext {
+                    session_id: Some(fixture.session_id.clone()),
+                    agent_id: Some(fixture.agent_id.clone()),
+                    prompt_id: Some("prompt-1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // A non-steering /clear that fails before settling also leaves no boundary.
+        fixture.user(4, "/clear");
+        let reset = fixture.run("run-native", "claude", Some("session-reset"));
+        let handoff = fixture
+            .dispatch(&reset, 5)
+            .expect("uncompleted or steered /clear must not wipe prior conversation recovery");
+        assert!(
+            handoff.contains("active conversation fact 9931"),
+            "{handoff}"
+        );
     }
 
     #[tokio::test]

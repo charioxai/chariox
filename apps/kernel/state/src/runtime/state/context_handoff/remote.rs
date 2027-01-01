@@ -83,12 +83,21 @@ impl super::super::KernelRuntimeOwnedState {
         {
             return existing();
         }
-        let Ok(events) = self
+        let Ok(mut events) = self
             .operational_history_store
             .load_session_events(agent.session_id(), Some(agent.id()))
         else {
             return existing();
         };
+        if let Some(boundary) = self.agent_clear_boundary(agent.session_id(), agent.id()) {
+            events.retain(|event| {
+                event.sequence > boundary.sequence
+                    && boundary
+                        .prompt_id
+                        .as_deref()
+                        .is_none_or(|clear_id| event.prompt_id.as_deref() != Some(clear_id))
+            });
+        }
         let room = if native_provider_run
             && crate::provider::adapter_key_for_provider(agent.provider()) == "claude"
         {

@@ -817,6 +817,17 @@ impl KernelRuntimeOwnedState {
         // Recording activity samples session state: never under the session write lock.
         drop(sessions);
         drop(_writes);
+        if !settlement.failed()
+            && settlement.prompt.status() == crate::session::PromptStatus::Completed
+        {
+            self.apply_completed_explicit_clear(
+                session_id,
+                agent_id,
+                settlement.prompt.id(),
+                settlement.prompt.prompt(),
+                None,
+            );
+        }
         activity_mutation.record();
         Ok(settlement)
     }
