@@ -227,3 +227,19 @@ pub fn canonical_agent_messaging_tool_name(tool_name: &str) -> Option<&'static s
         _ => None,
     }
 }
+
+#[test]
+fn message_wake_choice_round_trips_and_rejects_unknown_values() {
+    for mode in ["results", "every_turn", "inbox_only", "unknown"] {
+        let wire = serde_json::json!({"origin_prompt_id":"plan","agent":"Tree","message":"Pick fruit","notify":mode});
+        let parsed = serde_json::from_value::<SendAgentMessageArgs>(wire);
+        if mode == "unknown" {
+            assert!(parsed.is_err());
+        } else {
+            assert_eq!(
+                serde_json::to_value(parsed.unwrap()).unwrap()["notify"],
+                mode
+            );
+        }
+    }
+}

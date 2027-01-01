@@ -322,3 +322,20 @@ fn the_quiet_outcome_cannot_lead_or_block_an_urgent_delivery() {
         through: 0,
     });
 }
+
+#[test]
+fn an_existing_spawn_brief_still_reports_its_result_by_default() {
+    let f = tests::Fixture::new();
+    let mut finish = end(
+        "elm",
+        "spawn-prompt-elm",
+        json!({"child_room_id":"orchard"}),
+    );
+    finish
+        .payload
+        .as_object_mut()
+        .unwrap()
+        .remove("assigned_by");
+    let row = record(&f.store, finish);
+    assert_eq!(front(&f.store), Some(row));
+}
