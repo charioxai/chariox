@@ -25,6 +25,12 @@ approval, health checking and generation commit. Registered installations and
 other Rooms keep their own copies. A failed build or declined expansion leaves
 the active generation usable. Open DEV views use the existing generation reload.
 
+For Node Apps, a release kernel uses the builder under
+`share/chariox/app-builder/app-sdk-tools` in its own installation. To use a
+development checkout, set `CHARIOX_APP_SDK_TOOLS` to the directory containing
+`build-node.mjs`. An explicit setting takes precedence. A pre-bundled
+`runtime.entry` needs no builder.
+
 For WASM builds, install L1's pinned SDK tooling as described in
 [the SDK build guide](../packages/app-sdk-tools/README.md). The kernel needs
 `CHARIOX_APP_SDK_TOOLS` pointing to that tools directory and the same
