@@ -30,7 +30,7 @@ export const tabArrangementStyles = `
 .terminal-os .custom-grid-stepper .icon { width: var(--ap-small); height: var(--ap-small); }
 .terminal-os .custom-grid-stepper { display: flex; align-items: center; border: var(--rule); border-radius: var(--density-radius); }
 .terminal-os .custom-grid-stepper output { min-width: calc(var(--ap-kind) * 2); font-weight: 600; text-align: center; }
-.terminal-os .arrangement-start { display: grid; min-height: calc(var(--room-panel-w) + var(--density-gap) * 5); align-content: center; justify-items: center; gap: var(--density-pad-block); padding: calc(var(--density-gap) * 3); color: var(--muted); text-align: center; }
+.terminal-os .arrangement-start { display: grid; min-height: calc(var(--room-panel-w) + var(--density-row) * 2 + var(--ap-kind)); align-content: center; justify-items: center; gap: var(--density-pad-block); padding: calc(var(--density-gap) * 3); color: var(--muted); text-align: center; }
 .terminal-os .arrangement-start strong { color: var(--ink); }
 .terminal-os .arrangement-start span { max-width: calc(var(--density-row) * 10); }
 .terminal-os .arrangement-board { display: grid; min-height: calc(var(--room-panel-w) + var(--density-row) * 2 + var(--ap-kind)); grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--tooltip-pad-inline); padding: var(--density-pad-inline); background: var(--desktop); }
@@ -45,7 +45,7 @@ export const tabArrangementStyles = `
 .terminal-os .arrangement-window-title .icon { width: var(--ap-icon); height: var(--ap-icon); flex: 0 0 auto; }
 .terminal-os .arrangement-window-title .icon:last-child:not(:first-child) { width: var(--ap-chrome-small); height: var(--ap-chrome-small); margin-left: auto; }
 .terminal-os .arrangement-window-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .arrangement-tray { display: grid; min-height: calc(var(--density-gap) * 9); grid-template-columns: max-content minmax(0, 1fr); gap: var(--ap-gap); align-items: stretch; padding: var(--density-pad-inline); border-top: var(--rule); }
+.terminal-os .arrangement-tray { display: grid; min-height: calc(var(--density-row) * 2 - var(--density-pad-block) / 2 + var(--density-pad-inline) * 2 + var(--px)); grid-template-columns: max-content minmax(0, 1fr); gap: var(--ap-gap); align-items: stretch; padding: var(--density-pad-inline); border-top: var(--rule); }
 .terminal-os .arrangement-tray-label { align-self: center; color: var(--muted); font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
 .terminal-os .arrangement-tray > div { display: grid; grid-template-columns: repeat(auto-fill, minmax(calc(var(--density-row) * 4), 1fr)); gap: calc(var(--density-pad-block) * 1.5); }
 .terminal-os .arrangement-tray .arrangement-window { height: calc(var(--density-row) * 2 - var(--density-pad-block) / 2); }
