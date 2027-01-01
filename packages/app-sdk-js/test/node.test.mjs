@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import * as moduleApi from 'node:module';
 
@@ -142,9 +143,11 @@ function installMockBrokerModules() {
   return { registered, kv };
 }
 
+const testBroker = typeof moduleApi.registerHooks === 'function' ? installMockBrokerModules() : null;
+
 test('native Node LTS SDK entrypoint wires defineApp, fetch, state, and 1.1.0 virtual modules', async () => {
   if (typeof moduleApi.registerHooks !== 'function') return;
-  const { registered } = installMockBrokerModules();
+  const { registered } = testBroker;
   const sdk = await import('../src/node.js');
   const { eventRouting } = await import('../src/event-routing.js');
   const { workspace } = await import('../src/workspace.js');
@@ -213,4 +216,54 @@ test('native Node LTS SDK entrypoint wires defineApp, fetch, state, and 1.1.0 vi
     folderEntries: [{ name: 'a.txt', kind: 'file', size: 3 }],
     harnessExit: 0,
   });
+});
+
+test('the private App guide uses the SDK and the actual starter contract', async () => {
+  const read = file => readFileSync(new URL('../template/' + file, import.meta.url), 'utf8');
+  const guide = read('APP_GUIDE.md');
+  const manifest = JSON.parse(read('app.json'));
+  const { tools } = JSON.parse(read('bundle/' + manifest.tools));
+  const view = read('view.js');
+  const styles = read('view.css');
+  const fields = new Set([
+    ...Object.keys(manifest), ...manifest.agentActions.flatMap(Object.keys),
+    ...tools.flatMap(Object.keys), ...tools.flatMap(t => Object.keys(t.inputSchema.properties ?? {})),
+  ]);
+  // Every code span must resolve to a real starter field, file, action or SDK reference.
+  const refs = new Set([...guide.matchAll(/`([^`\n]+)`/g)].map(m => m[1]));
+  for (const field of ['displayName', 'icon', 'appId', 'agentActions', 'actions', 'description', 'inputSchema', 'title']) {
+    assert.ok(refs.has(field) && fields.has(field), field);
+  }
+  for (const ref of fields) refs.delete(ref);
+  for (const file of ['app.ts', 'app.json', 'bundle/schemas/tools.json', 'bundle/ui/view.js', 'bundle/ui/view.css']) {
+    assert.ok(read(file.replace(/^bundle\/ui\//, '')).length && refs.delete(file), file);
+  }
+  for (const token of ['--chariox-ink', '--chariox-paper']) {
+    assert.ok(styles.includes('var(' + token + ')') && refs.delete(token), token);
+  }
+  assert.ok(view.includes('window.chariox.call(') && refs.delete('window.chariox.call'));
+  assert.ok(view.includes("type = 'button'") && refs.delete('type="button"'));
+  for (const { name, description } of tools) {
+    assert.ok(description.trim() && refs.delete("'" + name + "'"), name);
+    assert.equal(manifest.agentActions.filter(g => g.actions.includes(name)).length, 1);
+  }
+  const sdk = await import('../src/node.js');
+  for (const name of ['defineApp', 'state.get', 'state.transact']) {
+    assert.equal(typeof name.split('.').reduce((value, key) => value[key], sdk), 'function');
+    assert.ok(read('app.ts').includes(name + '(') && refs.delete(name), name);
+  }
+  assert.deepEqual([...refs], [], 'unknown references in the guide');
+  const { handlers } = await import('../template/app.ts');
+  const offset = testBroker.registered.tools.length;
+  handlers.register();
+  assert.deepEqual(testBroker.registered.tools.slice(offset), tools.map(t => t.name));
+  const call = async (name, args) => {
+    let finish;
+    const cancel = { read: () => new Promise(resolve => { finish = resolve; }), cancelRead: () => finish(), drop() {} };
+    return JSON.parse(await handlers.callTool(name, JSON.stringify(args), { deadlineMs: BigInt(Date.now() + 5000) }, cancel));
+  };
+  assert.deepEqual(await call('list', {}), []);
+  const item = { title: 'Apple' };
+  assert.deepEqual(await call('add', item), [item]);
+  assert.deepEqual(await call('list', {}), [item]);
 });
