@@ -763,21 +763,24 @@ async fn spawned_background_work_wakes_the_leader_once_at_settlement() {
             .unwrap();
     }
     assert!(f.store().agent_task_terminal_recorded(&ended).unwrap());
+    // Delivery can finish while the second publication checks for a duplicate.
+    // Read the front first so a racing dispatch is visible in the inbox below.
+    let front = f.store().agent_delivery_front(&f.room, parent).unwrap();
     let notices = inbox();
-    let wakes: Vec<_> = notices
-        .iter()
-        .filter(|e| !e.quiet_notice() && e.state != "handled")
-        .collect();
+    let wakes: Vec<_> = notices.iter().filter(|e| !e.quiet_notice()).collect();
     assert_eq!(
         wakes.len(),
         1,
         "the assigned result was lost or repeated: {notices:?}"
     );
-    assert_eq!(wakes[0].payload["child_task_id"], task.task_id);
-    assert!(wakes[0]
-        .payload
-        .get("background_work_still_running")
-        .is_none());
+    let result = wakes[0];
+    assert_eq!(result.payload["child_task_id"], task.task_id);
+    assert!(result.payload.get("background_work_still_running").is_none());
+    if let Some(event) = front {
+        assert_eq!(event.sequence, result.sequence);
+    } else {
+        assert_eq!(result.prompt_id, Some(result.transport_prompt_id(false)));
+    }
     assert_eq!(notices.iter().filter(|e| e.quiet_notice()).count(), 1);
 }
 
