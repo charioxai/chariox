@@ -39,6 +39,11 @@ export interface AppNavigationRequest {
   readonly route: string
   readonly params: Readonly<Record<string, string>>
   readonly nonce: string | number
+  /** When true, the action runs once and is never replayed on reload, remount, or another browser page. */
+  readonly oneTime?: boolean
+  /** Durable route saved in the tab after a one-time action so reloads stay on the intended view (for example a chosen day). */
+  readonly persistRoute?: string
+  readonly persistParams?: Readonly<Record<string, string>>
 }
 
 const allowedSchemes = new Set(["chariox-app:", "https:"])

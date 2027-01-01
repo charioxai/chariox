@@ -24,10 +24,18 @@ function pad2(value: number) {
 /** Local midnight ISO timestamp parsed by apps/calendar's displayDay() into the chosen civil day. */
 export function calendarDateNavigation(date: Date, options?: { readonly create?: boolean }): AppNavigationRequest {
   const startMs = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T00:00:00`
+  const nonce = `${Date.now()}-${++calendarNavNonce}`
   if (options?.create) {
-    return { route: "/calendar/new", params: { startMs, create: "1" }, nonce: ++calendarNavNonce }
+    return {
+      route: "/calendar/new",
+      params: { startMs, create: "1" },
+      nonce,
+      oneTime: true,
+      persistRoute: "/calendar/day",
+      persistParams: { startMs },
+    }
   }
-  return { route: "/calendar/day", params: { startMs }, nonce: ++calendarNavNonce }
+  return { route: "/calendar/day", params: { startMs }, nonce }
 }
 
 const barDateFormatCache = new Map<string, Intl.DateTimeFormat>()

@@ -2417,3 +2417,119 @@ test('row 1447: hiding End repeat (Repeat Never, calendar without repeat support
   assert.deepEqual(errors, []);
   await context.close();
 });
+
+test('row 1447: New entry counts once across reload after save, cancel, open with typed words, second page, and repeated presses in light and dark', async (t) => {
+  const fixedNow = '2026-12-31T19:04:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  const uiDir = new URL('../ui/', import.meta.url);
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  t.after(() => browser.close());
+
+  for (const colorScheme of ['light', 'dark']) {
+    const context = await browser.newContext({
+      timezoneId: 'Europe/Madrid',
+      locale: 'es-ES',
+      colorScheme,
+      viewport: { width: 1060, height: 660 },
+    });
+    const errors = [];
+    let pendingOneTime = null;
+    let persistedNav = null;
+    const triggerNewEntry = (startMs) => {
+      pendingOneTime = { route: '/calendar/new', params: { startMs, create: '1' } };
+      persistedNav = { route: '/calendar/day', params: { startMs } };
+    };
+    const nextNavForLoad = () => {
+      if (pendingOneTime) {
+        const nav = pendingOneTime;
+        pendingOneTime = null;
+        return nav;
+      }
+      return persistedNav;
+    };
+
+    const mountPage = async () => {
+      const page = await context.newPage();
+      await page.clock.setFixedTime(new Date(fixedNow));
+      page.setDefaultTimeout(3000);
+      page.on('pageerror', (err) => errors.push(err.message));
+      await page.exposeFunction('invoke', async (name, input) => app.tools[name](input));
+      await page.exposeFunction('takeInitialNav', () => nextNavForLoad());
+      await page.route('https://calendar.test/**', (route) => {
+        const pathname = new URL(route.request().url()).pathname;
+        const file = pathname === '/' ? 'index.html' : pathname.slice(1);
+        const contentType = file.endsWith('.css')
+          ? 'text/css; charset=utf-8'
+          : file.endsWith('.mjs')
+            ? 'text/javascript; charset=utf-8'
+            : 'text/html; charset=utf-8';
+        return route.fulfill({ contentType, body: readFileSync(new URL(file, uiDir), 'utf8') });
+      });
+      await page.addInitScript(() => {
+        let listener = null;
+        window.__dispatchNav = (nav) => listener?.(nav);
+        window.chariox = {
+          call: (...args) => window.invoke(...args),
+          onNavigate: (fn) => {
+            listener = fn;
+            void window.takeInitialNav().then((nav) => { if (nav) fn(nav); });
+          },
+        };
+      });
+      await page.goto('https://calendar.test/');
+      return page;
+    };
+
+    const dayIso = colorScheme === 'light' ? '2026-12-15T00:00:00' : '2026-12-16T00:00:00';
+    const titleSaved = `Saved once (${colorScheme})`;
+
+    // 1. Open via New entry -> save -> reload: stays on that day, dialog does NOT reopen.
+    triggerNewEntry(dayIso);
+    const page1 = await mountPage();
+    await page1.locator('#editor[open]').waitFor();
+    await page1.fill('#title', titleSaved);
+    await page1.click('#save');
+    await page1.locator('#editor[open]').waitFor({ state: 'detached' });
+    await page1.reload();
+    await page1.getByText(titleSaved, { exact: false }).first().waitFor();
+    assert.equal(await page1.locator('#editor[open]').count(), 0, `${colorScheme}: reload after save must not reopen New entry`);
+
+    // 2. Press New entry again for the exact same day -> cancel -> reload: dialog does NOT reopen.
+    triggerNewEntry(dayIso);
+    await page1.evaluate((nav) => window.__dispatchNav(nav), nextNavForLoad());
+    await page1.locator('#editor[open]').waitFor();
+    await page1.click('#cancel');
+    await page1.locator('#editor[open]').waitFor({ state: 'detached' });
+    await page1.reload();
+    await page1.getByText(titleSaved, { exact: false }).first().waitFor();
+    assert.equal(await page1.locator('#editor[open]').count(), 0, `${colorScheme}: reload after cancel must not reopen New entry`);
+
+    // 3. Press New entry again for the same day -> type unsaved words -> reload:
+    // matches main (dialog closes, unsaved words are discarded, Calendar stays on that day).
+    triggerNewEntry(dayIso);
+    await page1.evaluate((nav) => window.__dispatchNav(nav), nextNavForLoad());
+    await page1.locator('#editor[open]').waitFor();
+    await page1.fill('#title', 'Unsaved draft words');
+    await page1.reload();
+    await page1.getByText(titleSaved, { exact: false }).first().waitFor();
+    assert.equal(await page1.locator('#editor[open]').count(), 0, `${colorScheme}: reload with typed words closes dialog like main`);
+
+    // 4. Second open page sees the persisted Calendar tab on that day with NO New entry dialog.
+    const page2 = await mountPage();
+    await page2.getByText(titleSaved, { exact: false }).first().waitFor();
+    assert.equal(await page2.locator('#editor[open]').count(), 0, `${colorScheme}: second open page must not open New entry`);
+
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+});

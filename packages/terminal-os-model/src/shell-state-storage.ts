@@ -44,29 +44,53 @@ export function saveShellState(storage: ClientStorage, principal: ShellPrincipal
 }
 
 const hasRevealLine = (tab: WindowTab): boolean => (tab.revealHit as { line?: unknown } | undefined)?.line !== undefined
+const hasOneTimeAppNav = (tab: WindowTab): boolean => tab.appNavOneTime === true
+const hasTransientTabData = (tab: WindowTab): boolean => hasRevealLine(tab) || hasOneTimeAppNav(tab)
 
 function frameHasRevealLine(frame: WindowFrame): boolean {
   if (frame.tabs) {
     for (let i = 0; i < frame.tabs.length; i += 1) {
-      if (hasRevealLine(frame.tabs[i]!)) return true
+      if (hasTransientTabData(frame.tabs[i]!)) return true
     }
-  } else if (hasRevealLine(frame)) {
+  } else if (hasTransientTabData(frame)) {
     return true
   }
   const requests = (frame.popout as { requests?: unknown } | undefined)?.requests
   if (Array.isArray(requests)) {
     for (let i = 0; i < requests.length; i += 1) {
       const tab = (requests[i] as { action?: { tab?: unknown } } | null)?.action?.tab
-      if (tab && typeof tab === "object" && hasRevealLine(tab as WindowTab)) return true
+      if (tab && typeof tab === "object" && hasTransientTabData(tab as WindowTab)) return true
     }
   }
   return false
 }
 
 function stripTabRevealLine(tab: WindowTab): WindowTab {
-  if (!hasRevealLine(tab)) return tab
-  const { line: _, ...restHit } = tab.revealHit as Record<string, unknown>
-  return { ...tab, revealHit: restHit }
+  if (!hasTransientTabData(tab)) return tab
+  const next: Record<string, unknown> = { ...tab }
+  if (hasRevealLine(tab)) {
+    const { line: _, ...restHit } = tab.revealHit as Record<string, unknown>
+    next.revealHit = restHit
+  }
+  if (hasOneTimeAppNav(tab)) {
+    const persistRoute = typeof tab.appPersistRoute === "string" && tab.appPersistRoute.length > 0 ? tab.appPersistRoute : undefined
+    const persistParams = tab.appPersistParams && typeof tab.appPersistParams === "object" && !Array.isArray(tab.appPersistParams)
+      ? tab.appPersistParams
+      : undefined
+    delete next.appNavOneTime
+    delete next.appPersistRoute
+    delete next.appPersistParams
+    if (persistRoute) {
+      next.appRoute = persistRoute
+      if (persistParams) next.appParams = persistParams
+      else delete next.appParams
+    } else {
+      delete next.appRoute
+      delete next.appParams
+      delete next.appNavNonce
+    }
+  }
+  return next as WindowTab
 }
 
 function stripFrameRevealLines(frame: WindowFrame): WindowFrame {
@@ -83,7 +107,7 @@ function stripFrameRevealLines(frame: WindowFrame): WindowFrame {
       }
     }
     if (tabs) nextFrame = { ...nextFrame, tabs }
-  } else if (hasRevealLine(frame)) {
+  } else if (hasTransientTabData(frame)) {
     nextFrame = stripTabRevealLine(frame) as WindowFrame
   }
   const popout = frame.popout as { requests?: unknown } | undefined
@@ -93,7 +117,7 @@ function stripFrameRevealLines(frame: WindowFrame): WindowFrame {
     for (let i = 0; i < requests.length; i += 1) {
       const entry = requests[i] as { action?: { tab?: unknown } } | null
       const tab = entry?.action?.tab
-      if (tab && typeof tab === "object" && hasRevealLine(tab as WindowTab)) {
+      if (tab && typeof tab === "object" && hasTransientTabData(tab as WindowTab)) {
         if (!nextRequests) nextRequests = [...requests]
         nextRequests[i] = { ...entry, action: { ...entry!.action, tab: stripTabRevealLine(tab as WindowTab) } }
       }
