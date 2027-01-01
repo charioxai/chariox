@@ -373,12 +373,14 @@ impl KernelRuntimeState {
         let Some(parent) = self.living_ancestor(&child) else {
             return Ok(());
         };
+        // The helper may work in a different Room from the ancestor receiving the notice.
+        let room = parent.session_id();
         let source = format!("deadline:{}", deadline.agent_id);
         let occurrence_id = format!("{}:ended", deadline.deadline_ms);
         let already_told = self
             .owned
             .durable_state_store
-            .agent_inbox_occurrence(&deadline.session_id, parent.id(), &occurrence_id)?
+            .agent_inbox_occurrence(room, parent.id(), &occurrence_id)?
             .into_iter()
             .any(|event| event.source_id == source);
         if !already_told {
@@ -388,7 +390,7 @@ impl KernelRuntimeState {
                 clock(deadline.deadline_ms),
             );
             let event = urgent(occurrence(
-                &deadline.session_id,
+                room,
                 parent.id(),
                 &source,
                 &occurrence_id,
@@ -405,7 +407,7 @@ impl KernelRuntimeState {
         }
         // Boxed: the delivery of this notice can itself be refused by the parent's own ended
         // limit, which walks further up instead of recursing here.
-        Box::pin(self.deliver_agent_inbox(&deadline.session_id, parent.id())).await?;
+        Box::pin(self.deliver_agent_inbox(room, parent.id())).await?;
         Ok(())
     }
 
