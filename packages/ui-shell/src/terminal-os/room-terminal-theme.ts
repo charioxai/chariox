@@ -73,3 +73,45 @@ export function terminalFontSize(style: CSSStyleDeclaration): number {
   const size = Number.parseFloat(style.fontSize)
   return Number.isFinite(size) && size > 0 ? size : 14
 }
+
+export type UnderscoreLineMetrics = {
+  readonly fontBoundingBoxAscent: number
+  readonly fontBoundingBoxDescent: number
+  readonly actualBoundingBoxDescent: number
+}
+
+/**
+ * Returns a tightened CSS `line-height` (in CSS px) when the active monospace font's underscore glyph
+ * extends past xterm.js's `overflow: hidden` row box (for example Linux DejaVu / Bitstream Vera Sans Mono
+ * at 14px, where `actualBoundingBoxDescent` exceeds `fontBoundingBoxDescent`). Returns `null` when the
+ * underscore already fits cleanly so unaffected fonts and sizes keep xterm.js's inline `line-height`.
+ */
+export function terminalRowLineHeight(
+  cellHeight: number,
+  scale: number,
+  metricsAtPhysicalSize: UnderscoreLineMetrics,
+): number | null {
+  if (!(cellHeight > 0) || !(scale > 0)) return null
+  const { fontBoundingBoxAscent, fontBoundingBoxDescent, actualBoundingBoxDescent } = metricsAtPhysicalSize
+  if (
+    !Number.isFinite(fontBoundingBoxAscent) ||
+    !Number.isFinite(fontBoundingBoxDescent) ||
+    !Number.isFinite(actualBoundingBoxDescent)
+  ) return null
+  const fAsc = fontBoundingBoxAscent / scale
+  const fDesc = fontBoundingBoxDescent / scale
+  const uDesc = actualBoundingBoxDescent / scale
+  // CSS inline layout centers the font box (fAsc + fDesc) inside line-height === cellHeight.
+  const underscoreBottom = (cellHeight + fAsc - fDesc) / 2 + uDesc
+  const overshootDev = (underscoreBottom - cellHeight) * scale
+  // When xterm rounds css.canvas.height up (deviceCell slightly above an integer), later rows drift down by
+  // that positive remainder while their clip box snaps to the integer pixel, clipping a flush underscore.
+  const deviceCell = cellHeight * scale
+  const positiveDrift = deviceCell - Math.round(deviceCell)
+  const flushClipped = positiveDrift > 0.01 && underscoreBottom * scale >= Math.floor(deviceCell) - 0.05
+  if (overshootDev < 0.25 && !flushClipped) return null
+  // Lowering line-height by 2 * shift moves the CSS baseline up by shift without altering row height or grid cols/rows.
+  const rawShift = overshootDev >= 0.25 ? Math.ceil(overshootDev) / scale : 0.5 / scale
+  const shift = Math.min(rawShift, 2)
+  return Math.max(1, cellHeight - 2 * shift)
+}
