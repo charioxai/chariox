@@ -744,3 +744,54 @@ test("row 2924 (R8h): if an early Enter send is refused by the kernel, both the 
   const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
   assert.equal(input.value, "early-send-msg-fix\n\nfollowup-draft-fix")
 })
+
+test("row 2924 (R8i): early Enter without follow-up restores cursor focus on a shown prompt bar, while keeping a hidden bar closed", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const shownStorage = memoryStorage()
+  const agentRef = { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }
+  shownStorage.write(focusKey("person-1"), { kind: "room", agent: agentRef })
+
+  const shown = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: false,
+    storage: shownStorage,
+    beforeStart: ({ doc }) => {
+      startEarlyPromptTyping(doc, { expectedPrincipal: "person-1" })
+      browserType(doc, "quick-enter-only")
+      browserKey(doc, "Enter")
+    },
+  })
+  await until(() => shown.doc.documentElement.dataset.terminalBoot === "ready", "shown shell revealed")
+  await shown.resolvePrincipal("person-1")
+  await until(() => shown.kernel.requests.some(r => "SubmitPrompt" in r), "early Enter sent on shown bar")
+  await new Promise(resolve => setTimeout(resolve, 60))
+  const shownInput = shown.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(shownInput.value, "", "box cleared after early Enter send")
+  assert.ok(shown.doc.activeElement === shownInput, `shown prompt bar restores cursor focus after early Enter without follow-up (got ${shown.doc.activeElement?.tagName ?? "null"})`)
+  await shown.dispose()
+
+  resetFloatingPromptRuntimeForTests()
+  const hiddenStorage = memoryStorage()
+  hiddenStorage.write(focusKey("person-1"), { kind: "room", agent: agentRef })
+  const hidden = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: true,
+    storage: hiddenStorage,
+    beforeStart: ({ doc }) => {
+      startEarlyPromptTyping(doc, { expectedPrincipal: "person-1" })
+      browserType(doc, "hidden-enter-only")
+      browserKey(doc, "Enter")
+    },
+  })
+  await until(() => hidden.doc.documentElement.dataset.terminalBoot === "ready", "hidden shell revealed")
+  await hidden.resolvePrincipal("person-1")
+  await until(() => hidden.kernel.requests.some(r => "SubmitPrompt" in r), "early Enter sent on hidden bar")
+  await new Promise(resolve => setTimeout(resolve, 60))
+  const hiddenBar = hidden.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const hiddenInput = hidden.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(hiddenInput.value, "", "hidden bar box cleared after early Enter send")
+  assert.notEqual(hiddenBar.dataset.desktopFloating, "true", "hidden desktop bar stays closed after early Enter without follow-up")
+  assert.ok(hidden.doc.activeElement !== hiddenInput, "hidden desktop bar does not focus hidden input")
+})

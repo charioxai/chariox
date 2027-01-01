@@ -1718,7 +1718,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }, [])
   const pendingEarlyFocusRef = useRef<{ readonly id: string; readonly start: number; readonly end: number; readonly focus: boolean } | null>(null)
   const [earlyFocusSeq, setEarlyFocusSeq] = useState(0)
-  const pendingEarlyEnterRef = useRef<{ readonly expectedRecipient: string | null; draftId: string; text: string; readonly followUp: string; readonly followUpStart: number; readonly followUpEnd: number; readonly initialPicks: number } | null>(null)
+  const pendingEarlyEnterRef = useRef<{ readonly expectedRecipient: string | null; draftId: string; text: string; readonly followUp: string; readonly followUpStart: number; readonly followUpEnd: number; readonly hadFocus: boolean; readonly initialPicks: number } | null>(null)
   const [earlyEnterSeq, setEarlyEnterSeq] = useState(0)
   const earlyUnresolvedDraftRef = useRef<{ readonly fromId: string; readonly earlyText: string; readonly initialPicks: number } | null>(null)
   const revealPromptForEarlyTyping = () => {
@@ -1748,6 +1748,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           followUp: handoff.text,
           followUpStart: handoff.selectionStart,
           followUpEnd: handoff.selectionEnd,
+          hadFocus: handoff.hadFocus,
           initialPicks: shellPerson.current.picks,
         }
         setEarlyEnterSeq(n => n + 1)
@@ -1834,8 +1835,27 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         if (input.current && latest.current.id === pending.draftId) input.current.value = pending.text
         let followUpRestored = false
         const restoreFollowUp = () => {
-          if (followUpRestored || !pending.followUp) return
+          if (followUpRestored) return
           followUpRestored = true
+          if (!pending.followUp) {
+            if (
+              pending.hadFocus
+              && latest.current.id === pending.draftId
+              && !desktopHiddenPendingRef.current
+              && !desktopHiddenRef.current
+              && !(phoneRouteRef.current.active && phoneRouteRef.current.folded)
+            ) {
+              const doc = phoneRouteRef.current.bar.current?.ownerDocument
+              const active = doc?.activeElement
+              if (!active || active === doc?.body || active === doc?.documentElement || active === input.current) {
+                const after = drafts.current.get(pending.draftId) ?? readPromptDraft(storage, principal, pending.draftId)
+                const caret = after.text.length
+                pendingEarlyFocusRef.current = { id: pending.draftId, start: caret, end: caret, focus: true }
+                setEarlyFocusSeq(n => n + 1)
+              }
+            }
+            return
+          }
           const after = drafts.current.get(pending.draftId) ?? readPromptDraft(storage, principal, pending.draftId)
           const prefix = after.text ? `${after.text}\n` : ""
           put(pending.draftId, { ...after, text: prefix + pending.followUp })
