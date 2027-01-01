@@ -946,9 +946,19 @@ test('a transparent shadow player keeps the still and only its painted controls 
     host.shadowRoot = {
       mode: 'open', host,
       querySelectorAll: () => [...hugeTransparent, opaqueCoverEl],
-      elementsFromPoint: () => [opaqueCoverEl],
+      elementsFromPoint: () => [opaqueCoverEl, video, body, doc.documentElement],
     };
     assert.equal(obs.videoLayers(id), null, 'opaque cover inside huge shadow tree must still block fallback still');
+
+    // Light-DOM poster/backdrop painted BEHIND the film also appears in shadowRoot.elementsFromPoint() after video:
+    // it must be ignored so a transparent shadow control layer over a film with a full-size poster behind it keeps a clean still.
+    const behindPoster = makeNode('img', body, { ...rect });
+    host.shadowRoot = {
+      mode: 'open', host,
+      querySelectorAll: () => [makeNode('div', null, { ...rect })],
+      elementsFromPoint: () => [host, video, behindPoster, body, doc.documentElement],
+    };
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'poster/background behind video in shadow elementsFromPoint must not count as a cover');
   } finally {
     obs.dispose();
   }

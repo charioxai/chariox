@@ -3492,7 +3492,7 @@ export class Mirror2 {
     if (reset || !stream.maskedVideoStills) stream.maskedVideoStills = new Set();
     if (reset || !stream.deferredVideoShots) stream.deferredVideoShots = new Set();
     if (reset || !stream.failedVideoLeaseAt) stream.failedVideoLeaseAt = new Map();
-    if (reset) stream.regionYieldSince = 0;
+    if (reset || !((stream.regionWaiting ?? 0) > 0)) stream.regionYieldSince = 0;
     // Closed-root hosts whose viewer currently draws an external ink still (`b.ink`) and hosts cleared once their modal closed.
     if (reset || !stream.inkStills) stream.inkStills = new Set();
     if (reset || !stream.dormantInkStills) stream.dormantInkStills = new Set();

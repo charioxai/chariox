@@ -4210,9 +4210,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             if (hostOp > 0.01 && hasPaintedText(root, styleAt(host), hostOp)) covers.add(host);
             // Sample points directly inside the shadow root so an opaque/painted cover over the video
             // is caught in O(1) even inside a very large (>512 element) shadow tree.
+            // Cut at the video (or paintsBehind) so light-DOM posters/backgrounds behind the film are never treated as covers.
             if (typeof root.elementsFromPoint === 'function') {
               for (const [fx, fy] of samplePts) {
-                for (const hit of root.elementsFromPoint(left + (right - left) * fx, top + (bottom - top) * fy)) {
+                const hits = root.elementsFromPoint(left + (right - left) * fx, top + (bottom - top) * fy);
+                const atVideo = hits.indexOf(node);
+                const above = atVideo >= 0
+                  ? hits.slice(0, atVideo)
+                  : hits.filter(e => e && e !== node && !e.contains(node) && !node.contains(e) && (e.getRootNode?.() === root || paintsBehind(node, e)));
+                for (const hit of above) {
                   if (!hit || hit === host || hit.contains(node) || node.contains(hit)) continue;
                   if (hit.shadowRoot && !seenRoots.has(hit.shadowRoot)) roots.push(hit.shadowRoot);
                   if (visibleCover(hit, true) && overlapsVideo(hit)) covers.add(hit);

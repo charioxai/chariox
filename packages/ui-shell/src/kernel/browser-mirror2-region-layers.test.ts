@@ -336,13 +336,23 @@ test('layered video retiring while partially covered by a fixed cookie notice sk
     hugeTransparent.push(n)
   }
   const hugeOpaque = makeEl('div', null, rect(40, 200, 500, 500), { backgroundColor: 'rgb(255, 255, 255)' })
-  controller.shadowRoot = { host: controller, querySelectorAll: () => [...hugeTransparent, hugeOpaque], elementsFromPoint: () => [hugeOpaque] }
+  controller.shadowRoot = { host: controller, querySelectorAll: () => [...hugeTransparent, hugeOpaque], elementsFromPoint: () => [hugeOpaque, video, body, doc.documentElement] }
   for (const n of hugeTransparent) n.getRootNode = () => controller.shadowRoot
   hugeOpaque.getRootNode = () => controller.shadowRoot
   const hugeCovered = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
   hugeCovered.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
   hugeCovered.close()
   assert.equal(video.style.getPropertyValue('background-image'), '', 'opaque cover inside huge shadow tree prevents retirement hold')
+
+  // Light-DOM poster/backdrop painted BEHIND the film also appears in shadowRoot.elementsFromPoint() after video:
+  // it must be ignored so a transparent shadow control layer keeps its retirement hold.
+  video.style.removeProperty('background-image')
+  const behindPoster = makeEl('img', body, rect(40, 200, 500, 500))
+  controller.shadowRoot = { host: controller, querySelectorAll: () => [makeEl('div', null, rect(40, 200, 500, 500))], elementsFromPoint: () => [controller, video, behindPoster, body, doc.documentElement] }
+  const behindOk = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
+  behindOk.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
+  behindOk.close()
+  assert.match(video.style.getPropertyValue('background-image'), /^url\("data:image\/jpeg/, 'poster/background behind video in shadow elementsFromPoint must not block retirement hold')
 
   doc.elementsFromPoint = () => [video, body, doc.documentElement]
   const surface2 = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})

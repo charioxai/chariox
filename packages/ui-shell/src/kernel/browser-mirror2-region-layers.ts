@@ -158,7 +158,10 @@ export function hasOverlayOver(video: Element): boolean {
       if (hostOp > 0.01 && hasDirectText(shadow) && hasPaintedText({ childNodes: shadow.childNodes } as unknown as Element, styleOf(host), hostOp)) return true
       if (typeof shadow.elementsFromPoint === 'function') {
         for (const [fx, fy] of points) {
-          for (const hit of shadow.elementsFromPoint(left + (right - left) * fx, top + (bottom - top) * fy)) {
+          const hits = shadow.elementsFromPoint(left + (right - left) * fx, top + (bottom - top) * fy)
+          const idx = hits.indexOf(video)
+          const above = idx >= 0 ? hits.slice(0, idx) : hits.filter(e => e && e.getRootNode?.() === shadow)
+          for (const hit of above) {
             if (!hit || hit === host || hit.contains(video) || video.contains(hit)) continue
             if (hit.shadowRoot && !seenRoots.has(hit.shadowRoot)) roots.push(hit.shadowRoot)
             if (coverKind(hit, true) && overlapsVideo(hit)) return true
