@@ -526,7 +526,7 @@ esac
 exit 0
 `, 0o755);
   await put(join(userStubs, 'systemd-run'), '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do case "$1" in -p|--property) shift 2 ;; -*) shift ;; *) break ;; esac; done\nexec env -i HOME="$HOME" PATH="$PATH" "$@"\n', 0o755);
-  const userInstall = spawnSync(
+  const runUserInstall = () => spawnSync(
     'bash',
     [join(options.output, 'deploy/local-linux/install-user.sh'), 'install', '--kernel', join(options.output, 'bin/chariox-kernel')],
     {
@@ -538,6 +538,7 @@ exit 0
       },
     },
   );
+  const userInstall = runUserInstall();
   assert.equal(userInstall.status, 0, `${userInstall.stdout}\n${userInstall.stderr}`);
   assert.equal((await stat(join(userHome, '.local/bin/chariox-kernel'))).mode & 0o777, 0o755);
   assert.equal((await stat(join(userHome, '.local/bin/chariox'))).mode & 0o777, 0o755);
@@ -546,6 +547,26 @@ exit 0
   assert.equal((await stat(join(userHome, '.local/lib/chariox/start-kernel.sh'))).mode & 0o777, 0o755);
   assert.ok(await stat(join(userHome, '.config/systemd/user/chariox-kernel.service')));
   assert.ok(await stat(join(userHome, '.local/lib/chariox/display-codecs/libavcodec.so.61')));
+  const current = join(userHome, '.local/lib/chariox/current');
+  const first = await realpath(current);
+  const builder = 'share/chariox/app-builder';
+  const native = join(builder, 'app-sdk-tools/node_modules/@esbuild/linux-x64/bin/esbuild');
+  const source = join(builder, 'app-sdk-js/src/node.js');
+  assert.equal((await stat(join(first, native))).mode & 0o777, 0o755);
+  assert.deepEqual(await readFile(join(first, source)), await readFile(join(options.output, source)));
+  assert.equal(runUserInstall().status, 0);
+  assert.equal(await realpath(current), first);
+
+  // The SDK alone can change between builds of the same kernel.
+  await writeFile(join(options.output, source), 'updated SDK');
+  const update = runUserInstall();
+  assert.equal(update.status, 0, update.stderr);
+  assert.notEqual(await realpath(current), first);
+  assert.equal(await readFile(join(current, source), 'utf8'), 'updated SDK');
+  await rm(join(options.output, native));
+  const incomplete = runUserInstall();
+  assert.notEqual(incomplete.status, 0);
+  assert.match(incomplete.stderr, /incomplete App builder/);
 });
 
 test('Row 2306: a bundle with this repository\'s real slice build context has room in the Update button\'s limits', async (context) => {
