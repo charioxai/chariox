@@ -291,6 +291,7 @@ impl KernelRuntimeOwnedState {
         Ok((task_blocked, dispatches))
     }
 
+    /// A run that is no longer in the Room has ended with all its nodes.
     fn remote_prompt_workflow_node_ended(
         &self,
         session_id: &str,
@@ -301,14 +302,16 @@ impl KernelRuntimeOwnedState {
             .session_store
             .get_session(session_id)?
             .workflow_run(run_id)
-            .and_then(|run| run.node_runs().iter().find(|node| node.id() == node_run_id))
-            .is_some_and(|node| {
-                matches!(
-                    node.status(),
-                    crate::session::WorkflowNodeRunStatus::Completed
-                        | crate::session::WorkflowNodeRunStatus::Failed
-                        | crate::session::WorkflowNodeRunStatus::Stopped
-                )
+            .is_none_or(|run| {
+                run.node_runs().iter().any(|node| {
+                    node.id() == node_run_id
+                        && matches!(
+                            node.status(),
+                            crate::session::WorkflowNodeRunStatus::Completed
+                                | crate::session::WorkflowNodeRunStatus::Failed
+                                | crate::session::WorkflowNodeRunStatus::Stopped
+                        )
+                })
             }))
     }
 

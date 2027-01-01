@@ -24,6 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
 
+mod ending_of_an_archived_run;
 mod harvest_route;
 mod rejection_settlement_tests;
 mod successor_acknowledgement;
