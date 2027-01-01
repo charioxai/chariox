@@ -262,6 +262,11 @@ pub struct SourceAdmission {
     pub workflow_json: String,
 }
 pub enum NotificationOperation {
+    /// A durable high-water mark, separate from the last fully processed hour.
+    AnnounceSoftwareHour {
+        owner: String,
+        hour: u64,
+    },
     Register(SourceAdmission),
     EmitOwnerAction {
         source_id: String,
@@ -604,6 +609,24 @@ impl DurableKernelStateStore {
             .map_err(sql)?;
         Ok((sources, subscriptions, diagnostics))
     }
+    pub fn announced_software_hour(&self, owner: &str) -> Result<Option<u64>, DaemonError> {
+        self.lock_connection("software_updates.announced_hour")?
+            .query_row(
+                "SELECT metadata_value FROM durable_state_metadata
+             WHERE owner_id=?1 AND metadata_key='software_updates_announced_hour'",
+                [owner],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql)?
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| error("Invalid saved Software updates hour"))
+            })
+            .transpose()
+    }
+
     /// The subscriptions of `notification_inventory` alone, for the maintenance pass, which asks every few seconds.
     pub fn notification_subscriptions(
         &self,
@@ -733,6 +756,17 @@ fn apply(
     op: NotificationOperation,
 ) -> Result<NotificationOutcome, DaemonError> {
     match op {
+        NotificationOperation::AnnounceSoftwareHour { owner, hour } => {
+            let advanced = tx.execute(
+                "INSERT INTO durable_state_metadata(owner_id,metadata_key,metadata_value,updated_at_ms)
+                 VALUES(?1,'software_updates_announced_hour',?2,?3)
+                 ON CONFLICT(owner_id,metadata_key) DO UPDATE SET
+                 metadata_value=excluded.metadata_value,updated_at_ms=excluded.updated_at_ms
+                 WHERE CAST(metadata_value AS INTEGER) < CAST(excluded.metadata_value AS INTEGER)",
+                params![owner, hour.to_string(), crate::session::unix_epoch_ms() as i64],
+            ).map_err(sql)?;
+            Ok(NotificationOutcome::Published(advanced != 0))
+        }
         NotificationOperation::Watcher(operation) => watcher::apply(tx, operation),
         NotificationOperation::PublishOutgoingAppEvent {
             owner_id,

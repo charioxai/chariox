@@ -47,9 +47,10 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
-    /// Run off the request thread after the same public batch reaches every machine.
-    /// No local lookup result becomes part of a remote subscription or a fetch.
-    pub fn apply_software_updates(&self, owner: &str, facts: &[Value]) -> Result<(), DaemonError> {
+    pub(super) fn followed_software_projects(
+        &self,
+        owner: &str,
+    ) -> Result<Vec<crate::session::RuntimeProject>, DaemonError> {
         let home = self.config_projection.snapshot().daemon_id;
         if !self.config_projection.is_kernel_owner(&home, owner) {
             return Err(error("Software updates belong to the machine owner"));
@@ -57,18 +58,37 @@ impl KernelRuntimeOwnedState {
         let (sources, subscriptions, _) = self.durable_state_store.notification_inventory(owner)?;
         let followed: std::collections::BTreeSet<_> =
             subscriptions.iter().map(|s| &s.source_id).collect();
-        for source in sources {
-            if source.kind != NotificationSourceKind::Feed
-                || source.kernel_id != home
-                || !source.enabled
-                || !followed.contains(&source.source_id)
-            {
-                continue;
-            }
-            let project = self.session_store.get_project(&source.workflow_id)?;
-            if project.owner_user_id() == owner {
-                software_updates::apply_batch(&self.durable_state_store, &home, &project, facts)?;
-            }
+        let active: std::collections::BTreeSet<_> = sources
+            .iter()
+            .filter(|s| {
+                s.kind == NotificationSourceKind::Feed
+                    && s.kernel_id == home
+                    && s.owner_user_id == owner
+                    && s.exit_node_id == "software_updates"
+                    && s.enabled
+                    && followed.contains(&s.source_id)
+            })
+            .map(|s| &s.source_id)
+            .collect();
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .session_store
+            .list_projects(owner, false)
+            .into_iter()
+            .filter(|project| {
+                active.contains(&software_updates::project_source(&home, project).source_id)
+            })
+            .collect())
+    }
+
+    /// Run off the request thread after the same public batch reaches every machine.
+    /// No local lookup result becomes part of a remote subscription or a fetch.
+    pub fn apply_software_updates(&self, owner: &str, facts: &[Value]) -> Result<(), DaemonError> {
+        let home = self.config_projection.snapshot().daemon_id;
+        for project in self.followed_software_projects(owner)? {
+            software_updates::apply_batch(&self.durable_state_store, &home, &project, facts)?;
         }
         Ok(())
     }

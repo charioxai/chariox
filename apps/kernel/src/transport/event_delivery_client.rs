@@ -18,6 +18,8 @@ use crate::runtime::projection::DaemonConfigProjectionStore;
 use crate::runtime::state::KernelRuntimeState;
 use crate::transport::gateway_identity::GatewayIdentity;
 
+const AEGS_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(30);
+
 #[derive(Clone)]
 pub(crate) struct EventDeliveryClientConfig {
     pub url: Option<String>,
@@ -172,7 +174,25 @@ pub(crate) async fn run_event_delivery_connector(
         config.kernel_id(),
         config.environment_id.clone(),
     );
-    run_event_delivery_connector_with_queue(runtime_state, config, shutdown, delivery_queue).await;
+    let enabled = config.url.is_some();
+    let feeds = runtime_state.clone();
+    // Discovery may wait on the catalog. Keep it off the socket and the App
+    // reconciliation path. Dropping this connector also cancels discovery.
+    tokio::select! {
+        _ = run_event_delivery_connector_with_queue(runtime_state, config, shutdown, delivery_queue) => {}
+        _ = async {
+            loop {
+                if let Err(error) = feeds.ensure_software_updates_connection().await {
+                    crate::logging::warn_with_fields(
+                        "daemon.event_generation",
+                        "Software updates connection could not be prepared",
+                        serde_json::json!({"error": error}),
+                    );
+                }
+                tokio::time::sleep(AEGS_RECONCILIATION_INTERVAL).await;
+            }
+        }, if enabled => {}
+    }
 }
 
 async fn run_event_delivery_connector_with_queue(
@@ -197,7 +217,7 @@ async fn run_event_delivery_connector_with_queue(
     // This worker is deliberately owned by the connector, not by an individual
     // WebSocket connection. A reconnect must not create a second acceptance
     // worker that can race receipt persistence for the same delivery.
-    let mut aegs_reconciliation = tokio::time::interval(Duration::from_secs(30));
+    let mut aegs_reconciliation = tokio::time::interval(AEGS_RECONCILIATION_INTERVAL);
     aegs_reconciliation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if *shutdown.borrow() {
@@ -281,7 +301,7 @@ async fn connect_once(
     .await?;
     let mut reconciliation = tokio::time::interval(Duration::from_secs(5));
     reconciliation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut aegs_reconciliation = tokio::time::interval(Duration::from_secs(30));
+    let mut aegs_reconciliation = tokio::time::interval(AEGS_RECONCILIATION_INTERVAL);
     aegs_reconciliation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut kernel_heartbeat = tokio::time::interval(Duration::from_secs(5));
     kernel_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
