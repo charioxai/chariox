@@ -232,7 +232,16 @@ fn retain_provisional_pcm(pcm: &[u8]) -> (Vec<u8>, bool) {
 /// (`prev_raw`) when the previous clause exceeded `3.5 s` and only its trailing `2.0 s` was
 /// re-decoded, preserving early words intact while letting updated right-context wording/punctuation
 /// win cleanly with zero doubled words at the seam.
-pub(crate) fn stitch_context_tail(prev_raw: &str, overlap_text: &str) -> String {
+///
+/// Searches `overlap_text` forward from index 0 bounded to the leading overlap prefix (`ws <= 4`)
+/// so a repeated phrase later in a new clause or Stop tail can never delete intervening words.
+/// When `overlap_only` is true (the caller already split off post-cut tail words), failing to find
+/// an anchor keeps `prev_raw` intact instead of duplicating the 2 s overlap.
+pub(crate) fn stitch_context_tail(
+    prev_raw: &str,
+    overlap_text: &str,
+    overlap_only: bool,
+) -> String {
     let prev_words: Vec<&str> = prev_raw.split_whitespace().collect();
     let win_words: Vec<&str> = overlap_text.split_whitespace().collect();
     if prev_words.is_empty() {
@@ -255,9 +264,10 @@ pub(crate) fn stitch_context_tail(prev_raw: &str, overlap_text: &str) -> String 
             } else {
                 (pn.len() - ov).min(6)
             };
+            let max_ws = (wn.len() - ov).min(4);
             for disc in 0..=max_disc {
                 let anc = pn.len() - ov - disc;
-                for ws in (0..=(wn.len() - ov)).rev() {
+                for ws in 0..=max_ws {
                     if pn[anc..anc + ov] == wn[ws..ws + ov] {
                         best = Some((anc, ws));
                         break 'search;
@@ -274,28 +284,30 @@ pub(crate) fn stitch_context_tail(prev_raw: &str, overlap_text: &str) -> String 
         out.extend_from_slice(&prev_words[..anc]);
         out.extend_from_slice(&win_words[ws..]);
         out.join(" ")
+    } else if overlap_only {
+        prev_words.join(" ")
     } else {
         join_transcript_parts(prev_raw, overlap_text)
     }
 }
 
-struct ContextSplit {
-    left: String,
-    right: String,
+pub(crate) struct ContextSplit {
+    pub(crate) left: String,
+    pub(crate) right: String,
     /// When the first word kept provisional in `right` started inside `ctx_pcm` (a word whose
     /// content tokens span the acoustic cut, e.g. `"1.5."` with `"1"` before `cut_s` and `"5"`
     /// after), the even byte offset inside `ctx_pcm` from which provisional audio must be
     /// retained so the next pause or Stop hears the full cross-cut word without duplicating or
     /// dropping either half. `None` when all `right` words started at or after `cut_s`.
-    right_ctx_start_byte: Option<usize>,
+    pub(crate) right_ctx_start_byte: Option<usize>,
 }
 
 /// Splits a combined `[context + new_piece]` decode into confirmed left text and provisional
 /// right text. Uses word content spans (`end_secs < cut_s`) when timestamps are available so
 /// trailing punctuation emitted inside the silence gap never strands a completed word while a
-/// word whose content tokens span `cut_s` stays provisional, falling back to prefix alignment for
-/// engines without word timestamps.
-fn split_context_decode(
+/// word whose content tokens span `cut_s` stays provisional, falling back to suffix/prefix
+/// alignment for engines without word timestamps.
+pub(crate) fn split_context_decode(
     ctx_bytes: usize,
     prev_raw: &str,
     heard_raw: &str,
@@ -341,7 +353,7 @@ fn split_context_decode(
     }
     let prev_words: Vec<&str> = prev_raw.split_whitespace().collect();
     let win_words: Vec<&str> = heard_raw.split_whitespace().collect();
-    if prev_words.is_empty() || win_words.len() <= prev_words.len() {
+    if prev_words.is_empty() || win_words.is_empty() {
         return ContextSplit {
             left: String::new(),
             right: win_words.join(" "),
@@ -353,28 +365,73 @@ fn split_context_decode(
         .map(|w| normalize_match_token(w))
         .collect();
     let wn: Vec<String> = win_words.iter().map(|w| normalize_match_token(w)).collect();
-    if wn.starts_with(&pn) {
+    if wn.len() > pn.len() && wn.starts_with(&pn) {
         return ContextSplit {
             left: win_words[..pn.len()].join(" "),
             right: win_words[pn.len()..].join(" "),
             right_ctx_start_byte: None,
         };
     }
-    // Tolerate a 1-word inflection/punctuation revision near the end of `prev_raw`.
-    if pn.len() >= 2 {
-        for ov in (2..=pn.len()).rev() {
-            for ws in 0..=(wn.len() - ov) {
-                if pn[..ov] == wn[ws..ws + ov] {
-                    let split = (ws + pn.len()).min(win_words.len());
-                    if split < win_words.len() {
-                        return ContextSplit {
-                            left: win_words[..split].join(" "),
-                            right: win_words[split..].join(" "),
-                            right_ctx_start_byte: None,
-                        };
+    // Align the suffix of `prev_raw` near the expected boundary (`pn.len() +/- 2`) so a
+    // contraction/expansion inside `prev_raw` (e.g. "I will" -> "I'll", "don't" -> "do not")
+    // places the split right after the actual final word of `prev_raw` rather than at `ws + pn.len()`.
+    let min_end = pn.len().saturating_sub(2).max(1);
+    let max_end = (pn.len() + 2).min(wn.len().saturating_sub(1));
+    if min_end <= max_end {
+        let max_suf = pn.len().min(max_end);
+        for suf in (2..=max_suf).rev() {
+            let p_suf = &pn[pn.len() - suf..];
+            let mut best_end: Option<usize> = None;
+            for end in min_end..=max_end {
+                if end >= suf && wn[end - suf..end] == *p_suf {
+                    let dist = end.abs_diff(pn.len());
+                    if best_end.is_none_or(|b| dist < b.abs_diff(pn.len())) {
+                        best_end = Some(end);
                     }
                 }
             }
+            if let Some(end) = best_end {
+                return ContextSplit {
+                    left: win_words[..end].join(" "),
+                    right: win_words[end..].join(" "),
+                    right_ctx_start_byte: None,
+                };
+            }
+        }
+        // Single-word suffix match if prefix also anchors `prev_raw` (including contractions/expansions
+        // like "I will" -> "I'll" or "we are" -> "we're" where the first token shares a prefix).
+        let p_last = &pn[pn.len() - 1];
+        let prefix_compatible = !pn[0].is_empty()
+            && !wn[0].is_empty()
+            && (wn[0] == pn[0] || wn[0].starts_with(&pn[0]) || pn[0].starts_with(&wn[0]));
+        if !p_last.is_empty() && pn.len() >= 2 && prefix_compatible {
+            let mut best_end: Option<usize> = None;
+            for end in min_end..=max_end {
+                if wn[end - 1] == *p_last {
+                    let dist = end.abs_diff(pn.len());
+                    if best_end.is_none_or(|b| dist < b.abs_diff(pn.len())) {
+                        best_end = Some(end);
+                    }
+                }
+            }
+            if let Some(end) = best_end {
+                return ContextSplit {
+                    left: win_words[..end].join(" "),
+                    right: win_words[end..].join(" "),
+                    right_ctx_start_byte: None,
+                };
+            }
+        }
+    }
+    // Fallback: tolerate a 1-word revision at the very end of `prev_raw` when prefix matches at index 0.
+    if pn.len() >= 2 && wn.len() > pn.len() {
+        let ov = pn.len() - 1;
+        if pn[..ov] == wn[..ov] {
+            return ContextSplit {
+                left: win_words[..pn.len()].join(" "),
+                right: win_words[pn.len()..].join(" "),
+                right_ctx_start_byte: None,
+            };
         }
     }
     ContextSplit {
@@ -396,6 +453,7 @@ struct PartialState {
     provisional_raw_text: String,
     committed_text: String,
     owner_matched: bool,
+    finalizing: bool,
     previous_text: String,
     stable_prefix: String,
     language: String,
@@ -674,6 +732,7 @@ impl StreamingPartialTracker {
                 provisional_raw_text: String::new(),
                 committed_text: String::new(),
                 owner_matched: false,
+                finalizing: false,
                 previous_text: normalized.clone(),
                 stable_prefix: stable_prefix.clone(),
                 language: language.to_string(),
@@ -771,6 +830,7 @@ impl StreamingPartialTracker {
                 provisional_raw_text: String::new(),
                 committed_text: String::new(),
                 owner_matched: true,
+                finalizing: false,
                 previous_text: String::new(),
                 stable_prefix: String::new(),
                 language: String::new(),
@@ -778,6 +838,58 @@ impl StreamingPartialTracker {
                 touched: now,
             },
         );
+    }
+
+    /// Freezes `committed_bytes` for `(owner, upload_id, generation)` when Stop begins
+    /// final owner-voice filtering, so in-flight partials can never advance `committed_bytes`
+    /// while async filtering awaits. Returns the frozen `committed_bytes`.
+    pub fn begin_finalizing(&mut self, owner: &str, upload_id: &str, generation: u64) -> u64 {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let key = (owner.to_string(), upload_id.to_string());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.generation == generation {
+                entry.finalizing = true;
+                entry.touched = now;
+                return entry.committed_bytes;
+            }
+            if generation < entry.generation {
+                return entry.committed_bytes;
+            }
+            self.entries.remove(&key);
+        }
+        if self.entries.len() >= MAX_UPLOADS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            PartialState {
+                generation,
+                last_processed_bytes: 0,
+                window_start_bytes: 0,
+                committed_bytes: 0,
+                confirmed_raw_text: String::new(),
+                provisional_pcm: Vec::new(),
+                provisional_pcm_sliced: false,
+                provisional_raw_text: String::new(),
+                committed_text: String::new(),
+                owner_matched: false,
+                finalizing: true,
+                previous_text: String::new(),
+                stable_prefix: String::new(),
+                language: String::new(),
+                slow: false,
+                touched: now,
+            },
+        );
+        0
     }
 
     /// Advances the scan watermark when uncommitted audio has no `>= 450 ms` pause yet,
@@ -795,7 +907,9 @@ impl StreamingPartialTracker {
         let key = (owner.to_string(), upload_id.to_string());
         if let Some(entry) = self.entries.get_mut(&key) {
             if entry.generation == generation {
-                entry.last_processed_bytes = entry.last_processed_bytes.max(scanned_bytes);
+                if !entry.finalizing {
+                    entry.last_processed_bytes = entry.last_processed_bytes.max(scanned_bytes);
+                }
                 entry.touched = now;
                 let lang = if entry.language.is_empty() {
                     fallback_language.to_string()
@@ -842,6 +956,7 @@ impl StreamingPartialTracker {
                 provisional_raw_text: String::new(),
                 committed_text: String::new(),
                 owner_matched: false,
+                finalizing: false,
                 previous_text: String::new(),
                 stable_prefix: String::new(),
                 language: fallback_language.to_string(),
@@ -858,21 +973,21 @@ impl StreamingPartialTracker {
     }
 
     /// Records one pause-ended local piece decoded together with the previous provisional
-    /// audio context (`ctx_bytes`). Words whose start timestamp precedes `ctx_bytes` now have
+    /// audio context (`ctx_bytes`). Words whose content end timestamp precedes `ctx_bytes` now have
     /// context on both sides and become final (`confirmed_raw_text`); the newly ended piece stays
     /// provisional (`provisional_pcm`/`provisional_raw_text`) with any tentative trailing `.`
     /// withheld while still listening.
     ///
-    /// When `piece_dropped` is true (owner-voice filter dropped a non-owner segment), only
-    /// `committed_bytes` advances past the dropped segment; the owner's previous `provisional_pcm`
-    /// and `provisional_raw_text` stay intact so owner speech before and after an interruption is
-    /// still heard together with context and without leaking stranger words.
+    /// Requires `entry.committed_bytes == expected_committed_start` and `!entry.finalizing` so a
+    /// concurrent partial snapshotted before an earlier partial committed (or after Stop began
+    /// finalizing) can never double words or shift the finalization offset.
     #[allow(clippy::too_many_arguments)]
     pub fn record_context_piece<F>(
         &mut self,
         owner: &str,
         upload_id: &str,
         generation: u64,
+        expected_committed_start: u64,
         new_committed_bytes: u64,
         scanned_bytes: u64,
         ctx_bytes: usize,
@@ -905,6 +1020,15 @@ impl StreamingPartialTracker {
                 };
             }
             if entry.generation == generation {
+                if entry.finalizing || entry.committed_bytes != expected_committed_start {
+                    entry.touched = now;
+                    return PartialHypothesis {
+                        text: entry.committed_text.clone(),
+                        stable_prefix: entry.stable_prefix.clone(),
+                        language: entry.language.clone(),
+                        processed_bytes: entry.committed_bytes,
+                    };
+                }
                 if new_committed_bytes > entry.committed_bytes {
                     if !piece_dropped && !raw.is_empty() {
                         if ctx_bytes > 0 {
@@ -915,13 +1039,16 @@ impl StreamingPartialTracker {
                                 heard_words,
                             );
                             if !split.left.is_empty() {
-                                let confirmed_chunk = if ctx_was_sliced
-                                    && !entry.provisional_raw_text.is_empty()
-                                {
-                                    stitch_context_tail(&entry.provisional_raw_text, &split.left)
-                                } else {
-                                    split.left
-                                };
+                                let confirmed_chunk =
+                                    if ctx_was_sliced && !entry.provisional_raw_text.is_empty() {
+                                        stitch_context_tail(
+                                            &entry.provisional_raw_text,
+                                            &split.left,
+                                            true,
+                                        )
+                                    } else {
+                                        split.left
+                                    };
                                 entry.confirmed_raw_text = join_transcript_parts(
                                     &entry.confirmed_raw_text,
                                     &confirmed_chunk,
@@ -946,12 +1073,13 @@ impl StreamingPartialTracker {
                             } else {
                                 // Phrase fused across the pause (e.g. "425" spanning pause):
                                 // keep the combined phrase provisional until the next pause or Stop.
-                                entry.provisional_raw_text =
-                                    if ctx_was_sliced && !entry.provisional_raw_text.is_empty() {
-                                        stitch_context_tail(&entry.provisional_raw_text, &raw)
-                                    } else {
-                                        raw
-                                    };
+                                entry.provisional_raw_text = if ctx_was_sliced
+                                    && !entry.provisional_raw_text.is_empty()
+                                {
+                                    stitch_context_tail(&entry.provisional_raw_text, &raw, false)
+                                } else {
+                                    raw
+                                };
                                 let mut combined_pcm = Vec::with_capacity(
                                     entry.provisional_pcm.len() + new_piece_pcm.len(),
                                 );
@@ -1000,6 +1128,14 @@ impl StreamingPartialTracker {
             self.entries.remove(&key);
         }
 
+        if expected_committed_start != 0 {
+            return PartialHypothesis {
+                text: String::new(),
+                stable_prefix: String::new(),
+                language: language.to_string(),
+                processed_bytes: 0,
+            };
+        }
         if self.entries.len() >= MAX_UPLOADS {
             if let Some(oldest_key) = self
                 .entries
@@ -1037,6 +1173,7 @@ impl StreamingPartialTracker {
                 provisional_raw_text,
                 committed_text: formatted.clone(),
                 owner_matched: false,
+                finalizing: false,
                 previous_text: formatted.clone(),
                 stable_prefix: formatted.clone(),
                 language: language.to_string(),

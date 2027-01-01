@@ -13,8 +13,6 @@ pub const PRODUCT_NAME: &str = "Chariox";
 /// Upper bound on hinted names and total character length so the combined OpenAI prompt
 /// stays well below Whisper's 224-token and GPT-transcribe's 1,024-token caps.
 const MAX_HINT_NAMES: usize = 24;
-/// Upper bound on local-only post-decode name hints kept strictly in kernel memory.
-const MAX_LOCAL_HINT_NAMES: usize = 300;
 const MAX_OPENAI_HINT_CHARS: usize = 320;
 const MAX_WHISPER_HINT_CHARS: usize = 220;
 const MAX_NAME_CHARS: usize = 40;
@@ -41,17 +39,6 @@ pub fn collect_names(sources: DictationNameSources) -> Vec<String> {
         .chain(sources.rooms.iter().map(String::as_str))
         .chain(sources.contacts.iter().map(String::as_str));
     bound_names_with_cap(candidates, MAX_HINT_NAMES, MAX_OPENAI_HINT_CHARS)
-}
-
-/// Collects up to 300 sanitized local machine names strictly for on-device post-decode
-/// name rescue (never sent to any remote service and never logged).
-pub fn collect_local_names(sources: DictationNameSources) -> Vec<String> {
-    let candidates = std::iter::once(PRODUCT_NAME)
-        .chain(sources.apps.iter().map(String::as_str))
-        .chain(sources.agents.iter().map(String::as_str))
-        .chain(sources.rooms.iter().map(String::as_str))
-        .chain(sources.contacts.iter().map(String::as_str));
-    bound_names_with_cap(candidates, MAX_LOCAL_HINT_NAMES, usize::MAX)
 }
 
 /// Formats the OpenAI `prompt` field.

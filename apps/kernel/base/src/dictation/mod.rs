@@ -7,13 +7,11 @@
 //! authenticated user’s Vault key. The local model downloads only on first use.
 pub mod audio;
 pub mod catalog;
-pub mod digits;
 mod download;
 pub mod engine;
 pub mod hints;
 pub mod languages;
 pub mod models;
-pub mod name_rescue;
 pub mod parakeet;
 pub mod remote;
 pub mod streaming;
@@ -117,10 +115,12 @@ pub struct Inner {
 pub struct LocalPausePiece {
     pub generation: u64,
     pub total_bytes: u64,
-    /// Exact byte offset in the original upload (`committed_start + cut_rel`), or `None`
+    /// Exact `committed_bytes` watermark at the moment this piece was snapshotted.
+    pub committed_start_bytes: u64,
+    /// Exact byte offset in the original upload (`committed_start_bytes + cut_rel`), or `None`
     /// if no `>= 450 ms` pause has occurred yet in the uncommitted audio.
     pub cut_abs_bytes: Option<u64>,
-    /// Raw PCM slice `committed_start..cut_abs_bytes` ready for optional owner-voice filtering.
+    /// Raw PCM slice `committed_start_bytes..cut_abs_bytes` ready for optional owner-voice filtering.
     pub piece_pcm: Vec<u8>,
 }
 
@@ -131,6 +131,9 @@ pub struct LocalPausePiece {
 pub struct FilteredPartialWindow {
     pub generation: u64,
     pub total_bytes: u64,
+    /// Exact `committed_bytes` watermark at snapshot time for local pause-cut pieces, so a
+    /// concurrent partial snapshotted before an earlier partial commits can never double words.
+    pub local_pause_start_bytes: Option<u64>,
     /// When `Some`, local pause detection already ran on raw uncommitted PCM before filtering:
     /// `Some(Some(cut_abs))` carries the exact original-upload commit byte offset for `pcm`,
     /// and `Some(None)` means no `>= 450 ms` pause occurred yet (skip decode).
@@ -756,12 +759,14 @@ impl DictationService {
             Some(cut) => Some(LocalPausePiece {
                 generation: snap_gen,
                 total_bytes: snap_total as u64,
+                committed_start_bytes: committed_start,
                 cut_abs_bytes: Some(committed_start + cut as u64),
                 piece_pcm: uncommitted[..cut].to_vec(),
             }),
             None => Some(LocalPausePiece {
                 generation: snap_gen,
                 total_bytes: snap_total as u64,
+                committed_start_bytes: committed_start,
                 cut_abs_bytes: None,
                 piece_pcm: Vec::new(),
             }),
@@ -770,6 +775,8 @@ impl DictationService {
 
     /// Snapshots only the raw uncommitted tail (from `committed_bytes`) for local `Transcribe`
     /// so device-screen owner-voice filtering runs only on the tail rather than the whole upload.
+    /// Freezes `committed_bytes` via `begin_finalizing` so in-flight partials cannot advance the
+    /// watermark while async owner-voice filtering awaits.
     pub fn snapshot_local_uncommitted_tail(
         &self,
         owner: &str,
@@ -777,7 +784,9 @@ impl DictationService {
     ) -> Option<(u64, u64, Vec<u8>)> {
         let mut inner = self.lock();
         let (generation, _) = inner.uploads.meta(owner, upload_id)?;
-        let committed_start = inner.partials.committed_bytes(owner, upload_id, generation);
+        let committed_start = inner
+            .partials
+            .begin_finalizing(owner, upload_id, generation);
         let (snap_gen, _, tail) =
             inner
                 .uploads
@@ -1033,7 +1042,8 @@ impl DictationService {
                     )
                 }
                 Some(state) => {
-                    let offset = (state.committed_bytes as usize).min(raw_pcm.len()) & !1;
+                    // Fail closed: never fall back to unfiltered raw_pcm when a filtered
+                    // FinalTail override does not match the frozen committed watermark.
                     (
                         state.confirmed_raw_text,
                         state.provisional_pcm,
@@ -1041,7 +1051,7 @@ impl DictationService {
                         state.provisional_raw_text,
                         state.committed_text,
                         state.language,
-                        raw_pcm[offset..].to_vec(),
+                        Vec::new(),
                     )
                 }
                 None if snap_gen == upload_generation && snap_committed == 0 => (
@@ -1060,7 +1070,7 @@ impl DictationService {
                     String::new(),
                     String::new(),
                     String::new(),
-                    raw_pcm,
+                    Vec::new(),
                 ),
             },
             (DictationProvider::Local, None) => {
@@ -1119,14 +1129,14 @@ impl DictationService {
         let pcm_bytes = pcm.len();
         let duration_ms = (pcm_bytes as u64 * 1000) / (DICTATION_SAMPLE_RATE_HZ as u64 * 2);
         let rms_dbfs = (pcm16_rms_dbfs(&pcm) * 10.0).round() / 10.0;
-        let finalize_without_stop_decode = |hints_for_finalize: &[String]| -> String {
+        let finalize_without_stop_decode = || -> String {
             if provider == DictationProvider::Local {
                 let raw_all =
                     streaming::join_transcript_parts(&confirmed_raw_text, &provisional_raw_text);
                 if raw_all.is_empty() {
                     committed_text.trim().to_owned()
                 } else {
-                    format_local_transcript(&raw_all, hints_for_finalize)
+                    format_local_transcript(&raw_all)
                 }
             } else {
                 committed_text.trim().to_owned()
@@ -1135,7 +1145,7 @@ impl DictationService {
         let tail_silent_for_local = provider == DictationProvider::Local
             && (pcm.len() < MIN_SPEECH_BYTES || !engine::has_local_speech_pcm(&pcm));
         if pcm.len() < MIN_SPEECH_BYTES || tail_silent_for_local {
-            let final_text = finalize_without_stop_decode(&hints);
+            let final_text = finalize_without_stop_decode();
             let final_lang = if committed_lang.is_empty() {
                 language.label()
             } else {
@@ -1182,6 +1192,11 @@ impl DictationService {
         // provisional audio context so boundary words, numbers, and final punctuation have full
         // context on both sides.
         let stop_ctx_used = provider == DictationProvider::Local && !provisional_pcm.is_empty();
+        let stop_ctx_bytes = if stop_ctx_used {
+            provisional_pcm.len()
+        } else {
+            0
+        };
         let decode_pcm = if provider == DictationProvider::Local {
             if stop_ctx_used {
                 let mut combined = Vec::with_capacity(provisional_pcm.len() + pcm.len());
@@ -1196,7 +1211,6 @@ impl DictationService {
         };
         let service = self.clone();
         let owner_owned = owner.to_owned();
-        let hints_for_format = hints.clone();
         let local_attempted_inner = local_attempted.clone();
         let fallback_reason_inner = fallback_reason_slot.clone();
         let attempt = tokio::task::spawn_blocking(move || {
@@ -1212,10 +1226,7 @@ impl DictationService {
                         &hints,
                     )
                     .map_err(|message| refuse("dictation_transcription_failed", &message, true))?;
-                return Ok(Transcription {
-                    text: heard.text,
-                    language: heard.language,
-                });
+                return Ok(heard);
             }
             let key = read_provider_key(&owner_owned, provider, vault.as_ref())?;
             match service.services.transcribe_with_hints(
@@ -1225,9 +1236,10 @@ impl DictationService {
                 &language,
                 &hints,
             ) {
-                Ok(text) => Ok(Transcription {
+                Ok(text) => Ok(engine::TimedTranscription {
                     text,
                     language: language.label(),
+                    words: Vec::new(),
                 }),
                 Err(remote_err)
                     if service.model_ready() && fallback_error_code(&remote_err).is_some() =>
@@ -1239,9 +1251,10 @@ impl DictationService {
                     local_attempted_inner.store(true, Ordering::SeqCst);
                     service.model_use.fetch_add(1, Ordering::SeqCst);
                     if !engine::has_local_speech_pcm(&decode_pcm) {
-                        return Ok(Transcription {
+                        return Ok(engine::TimedTranscription {
                             text: String::new(),
                             language: language.label(),
+                            words: Vec::new(),
                         });
                     }
                     let model = service.model();
@@ -1257,10 +1270,7 @@ impl DictationService {
                         .map_err(|message| {
                             refuse("dictation_transcription_failed", &message, true)
                         })?;
-                    Ok(Transcription {
-                        text: heard.text,
-                        language: heard.language,
-                    })
+                    Ok(heard)
                 }
                 Err(remote_err) => Err(remote_err),
             }
@@ -1286,7 +1296,30 @@ impl DictationService {
                         && provisional_pcm_sliced
                         && !provisional_raw_text.is_empty()
                     {
-                        streaming::stitch_context_tail(&provisional_raw_text, &heard.text)
+                        if !heard.words.is_empty() {
+                            let split = streaming::split_context_decode(
+                                stop_ctx_bytes,
+                                &provisional_raw_text,
+                                &heard.text,
+                                &heard.words,
+                            );
+                            let stitched_left = if split.left.is_empty() {
+                                provisional_raw_text.clone()
+                            } else {
+                                streaming::stitch_context_tail(
+                                    &provisional_raw_text,
+                                    &split.left,
+                                    true,
+                                )
+                            };
+                            streaming::join_transcript_parts(&stitched_left, &split.right)
+                        } else {
+                            streaming::stitch_context_tail(
+                                &provisional_raw_text,
+                                &heard.text,
+                                false,
+                            )
+                        }
                     } else if heard.text.trim().is_empty() && !provisional_raw_text.is_empty() {
                         provisional_raw_text
                     } else {
@@ -1297,7 +1330,7 @@ impl DictationService {
                     if combined_raw.is_empty() {
                         String::new()
                     } else {
-                        format_local_transcript(&combined_raw, &hints_for_format)
+                        format_local_transcript(&combined_raw)
                     }
                 } else {
                     streaming::join_transcript_parts(&committed_text, &heard.text)
@@ -1503,7 +1536,15 @@ impl DictationService {
                 ));
             }
         };
-        let (generation, total_bytes, prov_ctx, window_pcm, precomputed_cut_abs, language) = {
+        let (
+            generation,
+            total_bytes,
+            prov_ctx,
+            window_pcm,
+            precomputed_start_bytes,
+            precomputed_cut_abs,
+            language,
+        ) = {
             let mut inner = self.lock();
             let (current_gen, current_total_bytes) = inner
                 .uploads
@@ -1526,6 +1567,16 @@ impl DictationService {
                 if current_gen != window.generation {
                     return Err(audio_refusal(AudioError::Unknown));
                 }
+                if let Some(start_bytes) = window.local_pause_start_bytes {
+                    if start_bytes != prov_ctx.committed_bytes {
+                        let mut existing =
+                            inner.partials.latest(owner, upload_id, window.generation);
+                        if existing.language.is_empty() {
+                            existing.language = language.label();
+                        }
+                        return Ok(existing);
+                    }
+                }
                 if let Some(mut hypothesis) = inner.partials.cached_if_fresh_with_delta(
                     owner,
                     upload_id,
@@ -1543,6 +1594,7 @@ impl DictationService {
                     window.total_bytes,
                     prov_ctx,
                     window.pcm,
+                    window.local_pause_start_bytes,
                     window.local_pause_cut_abs,
                     language,
                 )
@@ -1570,6 +1622,7 @@ impl DictationService {
                         prov_ctx,
                         uncommitted_pcm,
                         None,
+                        None,
                         language,
                     )
                 } else {
@@ -1583,12 +1636,13 @@ impl DictationService {
                         prov_ctx,
                         raw_window_pcm,
                         None,
+                        None,
                         language,
                     )
                 }
             }
         };
-        let committed_start_bytes = prov_ctx.committed_bytes;
+        let committed_start_bytes = precomputed_start_bytes.unwrap_or(prov_ctx.committed_bytes);
         // Local streaming cuts ONLY at a real pause (never by clock or mid-word).
         // When the runtime pre-cut raw uncommitted PCM before owner-voice filtering, trust that
         // exact original-upload coordinate instead of re-scanning foreground-trimmed audio.
@@ -1604,6 +1658,7 @@ impl DictationService {
                             owner,
                             upload_id,
                             generation,
+                            committed_start_bytes,
                             cut_abs,
                             total_bytes,
                             0,
@@ -1613,7 +1668,7 @@ impl DictationService {
                             &[],
                             true,
                             &language.label(),
-                            |raw| format_local_transcript(raw, &hints),
+                            format_local_transcript,
                         ));
                     }
                     (window_pcm, Some(cut_abs))
@@ -1655,6 +1710,7 @@ impl DictationService {
                     owner,
                     upload_id,
                     generation,
+                    committed_start_bytes,
                     cut_abs,
                     total_bytes,
                     0,
@@ -1664,7 +1720,7 @@ impl DictationService {
                     &[],
                     true,
                     &language.label(),
-                    |raw| format_local_transcript(raw, &hints),
+                    format_local_transcript,
                 ));
             }
             let mut existing = inner.partials.latest(owner, upload_id, generation);
@@ -1701,7 +1757,6 @@ impl DictationService {
         let started = std::time::Instant::now();
         let window_bytes = decode_pcm.len();
         let service = self.clone();
-        let hints_for_format = hints.clone();
         let model_language = language.clone();
         let attempt = tokio::task::spawn_blocking(move || {
             if let Some(key) = remote_key {
@@ -1780,6 +1835,7 @@ impl DictationService {
                     owner,
                     upload_id,
                     generation,
+                    committed_start_bytes,
                     new_committed_bytes,
                     total_bytes,
                     ctx_bytes,
@@ -1789,7 +1845,7 @@ impl DictationService {
                     &heard.words,
                     false,
                     &heard.language,
-                    |raw| format_local_transcript(raw, &hints_for_format),
+                    format_local_transcript,
                 );
                 if is_slow {
                     inner.partials.mark_slow(owner, upload_id, generation);
@@ -1797,7 +1853,7 @@ impl DictationService {
                 return Ok(hypothesis);
             }
             let cleaned = if used_local {
-                format_local_transcript(&heard.text, &hints_for_format)
+                format_local_transcript(&heard.text)
             } else {
                 heard.text
             };
@@ -1824,7 +1880,7 @@ impl DictationService {
             Ok(hypothesis)
         } else {
             let cleaned = if used_local {
-                format_local_transcript(&heard.text, &hints_for_format)
+                format_local_transcript(&heard.text)
             } else {
                 heard.text
             };
@@ -2006,12 +2062,9 @@ fn read_key(
         .ok_or_else(missing)
 }
 
-/// Single entry point for local post-decode text formatting over cumulative raw words.
-/// Downstream local text steps (`#5007` digits, `#5009` local name rescue) hook in here and
-/// nowhere else; callers always pass raw words rather than previously formatted output.
-pub(crate) fn format_local_transcript(raw: &str, hints: &[String]) -> String {
-    let cleaned = spoken_text(raw);
-    name_rescue::rescue_local_names(&cleaned, hints)
+/// Single entry point for local post-decode text cleanup over cumulative raw words.
+pub(crate) fn format_local_transcript(raw: &str) -> String {
+    spoken_text(raw)
 }
 
 /// Drops whisper's non-speech annotations such as `[BLANK_AUDIO]` and `(music)`.
@@ -2033,8 +2086,7 @@ pub fn spoken_text(raw: &str) -> String {
         }
     }
     text.push_str(rest);
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    digits::format_spoken_digits(&collapsed)
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn audio_refusal(error: AudioError) -> DaemonError {
@@ -2049,14 +2101,10 @@ fn audio_refusal(error: AudioError) -> DaemonError {
 }
 
 #[cfg(test)]
-mod digits_tests;
-#[cfg(test)]
 mod hints_tests;
 #[cfg(test)]
 mod latency_tests;
 #[cfg(test)]
 mod live_dictation_tests;
-#[cfg(test)]
-mod name_rescue_tests;
 #[cfg(test)]
 mod streaming_tests;

@@ -111,10 +111,12 @@ impl KernelRuntimeState {
             .snapshot()
             .user_config
             .credential_vault;
-        let hints = if needs_resolution && provider == crate::local::DictationProvider::Openai {
+        let hints = if needs_resolution
+            && (provider == crate::local::DictationProvider::Openai
+                || (provider == crate::local::DictationProvider::Local
+                    && self.owned.dictation.model_ready()))
+        {
             self.dictation_name_hints(owner).await
-        } else if needs_resolution && self.owned.dictation.model_ready() {
-            self.dictation_local_name_hints(owner).await
         } else {
             Vec::new()
         };
@@ -241,6 +243,7 @@ impl KernelRuntimeState {
                                 crate::dictation::FilteredPartialWindow {
                                     generation: piece.generation,
                                     total_bytes: piece.total_bytes,
+                                    local_pause_start_bytes: Some(piece.committed_start_bytes),
                                     local_pause_cut_abs: Some(piece.cut_abs_bytes),
                                     pcm,
                                 },
@@ -263,6 +266,7 @@ impl KernelRuntimeState {
                             crate::dictation::FilteredPartialWindow {
                                 generation,
                                 total_bytes,
+                                local_pause_start_bytes: None,
                                 local_pause_cut_abs: None,
                                 pcm: filtered.pcm,
                             },
@@ -301,12 +305,6 @@ impl KernelRuntimeState {
     /// (names only; never numbers, mail addresses or logs).
     pub async fn dictation_name_hints(&self, owner: &str) -> Vec<String> {
         crate::dictation::hints::collect_names(self.dictation_name_sources(owner).await)
-    }
-
-    /// Collects up to 300 sanitized local machine names strictly for on-device post-decode
-    /// name rescue (kept in kernel memory only; never logged or sent to a remote service).
-    pub async fn dictation_local_name_hints(&self, owner: &str) -> Vec<String> {
-        crate::dictation::hints::collect_local_names(self.dictation_name_sources(owner).await)
     }
 
     async fn dictation_name_sources(
@@ -840,6 +838,7 @@ mod row_2557_open_phone_mic_tests {
                     crate::dictation::FilteredPartialWindow {
                         generation: piece.generation,
                         total_bytes: piece.total_bytes,
+                        local_pause_start_bytes: Some(piece.committed_start_bytes),
                         local_pause_cut_abs: Some(Some(first_cut)),
                         pcm: filtered.pcm,
                     },
@@ -1450,6 +1449,52 @@ mod row_2557_open_phone_mic_tests {
         assert!(
             !final_text.is_empty() && final_text != t1,
             "final transcript must reflect both owner pieces before and after dropped stranger: t1={t1:?} final={final_text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agy3_stop_freezes_watermark_and_fails_closed_against_unfiltered_fallback() {
+        let (_dir, state, stt_calls, seen, _state_root) = build_open_phone_runtime();
+        let owner = "owner-failclosed";
+        let p1 = owner_voice_fixture::speech(1, false);
+        upload_pcm(&state, owner, "stop-fc", &p1).await;
+
+        // Snapshot tail freezes finalizing; a deliberately mismatched FinalTail override
+        // must fail closed (never fall back to unfiltered raw_pcm).
+        let (generation, committed, _tail) = state
+            .owned
+            .dictation
+            .snapshot_local_uncommitted_tail(owner, "stop-fc")
+            .expect("tail snapshot");
+        assert_eq!(committed, 0);
+        let res = state
+            .owned
+            .dictation
+            .handle_with_provider_hints_and_pcm(
+                owner,
+                DictationCommand::Transcribe {
+                    upload_id: "stop-fc".into(),
+                    context: None,
+                },
+                None,
+                crate::local::DictationProvider::Local,
+                true,
+                Vec::new(),
+                Some(crate::dictation::DictationPcmOverride::FinalTail {
+                    generation,
+                    committed_bytes: committed + 16_000,
+                    pcm: Vec::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        let DictationResult::Transcript { text, .. } = res else {
+            panic!("expected transcript");
+        };
+        assert!(
+            text.is_empty() && stt_calls.load(Ordering::SeqCst) == 0 && seen.lock().unwrap().is_empty(),
+            "mismatched FinalTail override must fail closed instead of transcribing unfiltered raw_pcm (text={text:?}, seen={:?})",
+            seen.lock().unwrap()
         );
     }
 }

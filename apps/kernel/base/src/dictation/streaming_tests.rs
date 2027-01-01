@@ -2806,6 +2806,7 @@ fn part3a_confirmed_words_never_change_and_word_start_timestamp_keeps_trailing_p
         OWNER,
         "timed-confirm",
         1,
+        0,
         p1_pcm.len() as u64,
         p1_pcm.len() as u64,
         0,
@@ -2851,6 +2852,7 @@ fn part3a_confirmed_words_never_change_and_word_start_timestamp_keeps_trailing_p
         OWNER,
         "timed-confirm",
         1,
+        p1_pcm.len() as u64,
         (p1_pcm.len() + p2_pcm.len()) as u64,
         (p1_pcm.len() + p2_pcm.len()) as u64,
         p1_pcm.len(),
@@ -2925,6 +2927,7 @@ fn part3a_confirmed_words_never_change_and_word_start_timestamp_keeps_trailing_p
         OWNER,
         "timed-confirm",
         1,
+        (p1_pcm.len() + p2_pcm.len()) as u64,
         (p1_pcm.len() + p2_pcm.len() + p3_pcm.len()) as u64,
         (p1_pcm.len() + p2_pcm.len() + p3_pcm.len()) as u64,
         p2_pcm.len(),
@@ -3021,6 +3024,7 @@ fn part3a_long_clause_overlap_stitch_bounds_memory_and_never_doubles_words_at_se
         OWNER,
         "long-seam",
         1,
+        0,
         long_pcm.len() as u64,
         long_pcm.len() as u64,
         0,
@@ -3050,6 +3054,7 @@ fn part3a_long_clause_overlap_stitch_bounds_memory_and_never_doubles_words_at_se
         OWNER,
         "long-seam",
         1,
+        long_pcm.len() as u64,
         (long_pcm.len() + p2_pcm.len()) as u64,
         (long_pcm.len() + p2_pcm.len()) as u64,
         ctx.pcm.len(),
@@ -3108,6 +3113,7 @@ fn part3a_dropped_stranger_piece_preserves_owner_provisional_context_and_text() 
         OWNER,
         "owner-drop-ctx",
         1,
+        0,
         owner1_pcm.len() as u64,
         owner1_pcm.len() as u64,
         0,
@@ -3126,6 +3132,7 @@ fn part3a_dropped_stranger_piece_preserves_owner_provisional_context_and_text() 
         OWNER,
         "owner-drop-ctx",
         1,
+        owner1_pcm.len() as u64,
         (owner1_pcm.len() * 2) as u64,
         (owner1_pcm.len() * 2) as u64,
         0,
@@ -3149,6 +3156,7 @@ fn part3a_dropped_stranger_piece_preserves_owner_provisional_context_and_text() 
         OWNER,
         "owner-drop-ctx",
         1,
+        (owner1_pcm.len() * 2) as u64,
         (owner1_pcm.len() * 2 + owner2_pcm.len()) as u64,
         (owner1_pcm.len() * 2 + owner2_pcm.len()) as u64,
         ctx.pcm.len(),
@@ -3165,19 +3173,183 @@ fn part3a_dropped_stranger_piece_preserves_owner_provisional_context_and_text() 
 }
 
 #[test]
-fn part3a_format_local_transcript_is_idempotent() {
+fn part3a_format_local_transcript_is_idempotent_and_preserves_everyday_sentences() {
     let samples = [
         "  Hello   [BLANK_AUDIO]  world.  ",
         "Check (music) two, three, four.",
-        "I need four hundred. Twenty five people came.",
-        "That is a good point to do later.",
+        "At one point two people arrived.",
+        "Eso es un punto un poco raro.",
+        "Puse una coma una vez.",
+        "Look at 2025 and tell me what changed.",
+        "From twenty twenty to twenty twenty five.",
+        "By twenty thirty we want net zero.",
+        "The price dropped from 19.50 to 14.25.",
+        "Versions 1.00, 1.15, 2.30, and 3.45.",
+        "There were around two hundred guests.",
+        "Read all terms and contracts before signing.",
+        "A movie with chariots and horses.",
+        "Necesito ayuda de contacto directo.",
+        "En verano hace calor y terminan tarde.",
+        "Step in to do first aid.",
+        "I am open to do tomorrow.",
+        "Una tarde clara, bella y fresca.",
     ];
     for raw in samples {
-        let once = super::format_local_transcript(raw, &[]);
-        let twice = super::format_local_transcript(&once, &[]);
+        let once = super::format_local_transcript(raw);
+        let twice = super::format_local_transcript(&once);
         assert_eq!(
             once, twice,
             "format_local_transcript must be idempotent for {raw:?}"
         );
+        if !raw.contains('[') && !raw.contains('(') {
+            assert_eq!(
+                once,
+                raw.trim(),
+                "everyday sentence must pass through unmodified: {raw:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn agy3_stitch_context_tail_never_deletes_intervening_words_or_doubles_unanchored_overlap() {
+    // Repeated 2-word phrase ("we need") later in the new clause must NOT match the later
+    // occurrence and delete "the updated budget and".
+    let prev = "Before we finalize the checklist we need four hundred.";
+    let overlap_plus_tail =
+        "we need four hundred. Then review the updated budget and we need approval.";
+    let stitched = super::streaming::stitch_context_tail(prev, overlap_plus_tail, false);
+    assert_eq!(
+        stitched,
+        "Before we finalize the checklist we need four hundred. Then review the updated budget and we need approval."
+    );
+
+    // When overlap_only=true (e.g. split.left from timestamped split) and no 2-word match
+    // survives, keep prev_raw intact instead of doubling the 2 s overlap.
+    let unanchored = super::streaming::stitch_context_tail(
+        "Long opening clause ending with alpha beta.",
+        "completely revised gamma delta.",
+        true,
+    );
+    assert_eq!(unanchored, "Long opening clause ending with alpha beta.");
+}
+
+#[test]
+fn agy3_concurrent_partial_with_stale_committed_start_never_doubles_piece_one() {
+    let mut tracker = StreamingPartialTracker::new();
+    let p1 = vec![1u8; 16_000 * 2 * 2];
+    let p1_and_p2 = vec![2u8; 16_000 * 2 * 4];
+
+    // Partial A snapshotted at committed_start=0 commits 0..cut1.
+    let h1 = tracker.record_context_piece(
+        OWNER,
+        "race-upload",
+        1,
+        0,
+        p1.len() as u64,
+        p1.len() as u64,
+        0,
+        false,
+        &p1,
+        "First piece spoken.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h1.text, "First piece spoken");
+
+    // Partial B was ALSO snapshotted at committed_start=0 before A committed (0..cut2):
+    // it must be ignored rather than concatenating piece1 + piece1 + piece2.
+    let h_stale = tracker.record_context_piece(
+        OWNER,
+        "race-upload",
+        1,
+        0,
+        p1_and_p2.len() as u64,
+        p1_and_p2.len() as u64,
+        p1.len(),
+        false,
+        &p1_and_p2,
+        "First piece spoken. Second piece spoken.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h_stale.text, "First piece spoken");
+    assert_eq!(h_stale.processed_bytes, p1.len() as u64);
+}
+
+#[test]
+fn agy3_non_timestamped_split_context_decode_handles_contraction_and_expansion() {
+    // Contraction: "I will finish" (3 words) -> "I'll finish" (2 words) + "the report today."
+    let c = super::streaming::split_context_decode(
+        64_000,
+        "I will finish",
+        "I'll finish the report today.",
+        &[],
+    );
+    assert_eq!(c.left, "I'll finish");
+    assert_eq!(c.right, "the report today.");
+
+    // Expansion: "don't stop" (2 words) -> "do not stop" (3 words) + "until Friday."
+    let e = super::streaming::split_context_decode(
+        64_000,
+        "Please don't stop now.",
+        "Please do not stop now. Until Friday.",
+        &[],
+    );
+    assert_eq!(e.left, "Please do not stop now.");
+    assert_eq!(e.right, "Until Friday.");
+}
+
+#[test]
+fn agy3_begin_finalizing_blocks_inflight_partial_from_advancing_committed_bytes() {
+    let mut tracker = StreamingPartialTracker::new();
+    let p1 = vec![1u8; 16_000 * 2 * 2];
+    let p2 = vec![2u8; 16_000 * 2 * 2];
+
+    let _ = tracker.record_context_piece(
+        OWNER,
+        "stop-race",
+        1,
+        0,
+        p1.len() as u64,
+        p1.len() as u64,
+        0,
+        false,
+        &p1,
+        "First part.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+
+    // Stop freezes committed_bytes before awaiting owner-voice filter.
+    let frozen = tracker.begin_finalizing(OWNER, "stop-race", 1);
+    assert_eq!(frozen, p1.len() as u64);
+
+    // An in-flight partial arriving while Stop filters must NOT advance committed_bytes.
+    let h_late = tracker.record_context_piece(
+        OWNER,
+        "stop-race",
+        1,
+        frozen,
+        (p1.len() + p2.len()) as u64,
+        (p1.len() + p2.len()) as u64,
+        p1.len(),
+        false,
+        &p2,
+        "First part. Stranger interruption.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h_late.processed_bytes, frozen);
+    assert_eq!(h_late.text, "First part");
+    let taken = tracker.take_committed(OWNER, "stop-race", 1).unwrap();
+    assert_eq!(taken.committed_bytes, frozen);
 }
