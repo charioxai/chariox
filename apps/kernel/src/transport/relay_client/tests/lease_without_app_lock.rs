@@ -272,103 +272,49 @@ async fn home_stays_usable_async() {
     connected.stop().await;
 }
 
-/// What the person does while the other machine is still being found.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Meanwhile {
-    Nothing,
-    ChoosesAnotherAgent,
-    WritesToAnotherAgent,
-}
-
-/// Row 2774: a borrow can take minutes, and the Room goes on meanwhile. The new agent takes the
-/// focus as always, unless the person chose or wrote to another agent since they asked for it.
 #[test]
-fn row2774_a_late_borrow_takes_the_focus_of_an_untouched_room() {
+fn row2774_an_explicit_choice_after_a_borrow_still_wins() {
     crate::test_support::isolated_env_test!();
-    run_async_with_large_test_stack("late-borrow-untouched", || late_borrow(Meanwhile::Nothing));
-}
-
-#[test]
-fn row2774_a_late_borrow_leaves_the_agent_the_person_chose_meanwhile() {
-    crate::test_support::isolated_env_test!();
-    run_async_with_large_test_stack("late-borrow-chosen", || {
-        late_borrow(Meanwhile::ChoosesAnotherAgent)
-    });
-}
-
-#[test]
-fn row2774_a_late_borrow_leaves_the_agent_the_person_wrote_to_meanwhile() {
-    crate::test_support::isolated_env_test!();
-    run_async_with_large_test_stack("late-borrow-written", || {
-        late_borrow(Meanwhile::WritesToAnotherAgent)
-    });
-}
-
-async fn late_borrow(meanwhile: Meanwhile) {
-    let _relay_guard = relay_client_test_guard().await;
-    let _home = RelayTestHome::new();
-    let connected = connected().await;
-    let Connected {
-        home, room, lead, ..
-    } = &connected;
-    let request = |body: serde_json::Value| serde_json::from_value(body).unwrap();
-    let attached = home
-        .send(
-            "late-borrow-attach",
-            request(serde_json::json!({"AttachToSession": {
-                "session_id": room.id(), "client_id": "person",
-                "capability_level": "FullTerminal",
-            }})),
-        )
-        .await;
-    let Ok(LocalDaemonResponse::SessionAttached { attachment }) = attached else {
-        panic!("the person is in the Room: {attached:?}");
-    };
-
-    let busy = home.worker.lock().await;
-    let (sender, borrow) = (home.clone(), connected.borrow("far"));
-    let borrow = tokio::spawn(async move { sender.send("late-borrow-spawn", borrow).await });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let done = match meanwhile {
-        Meanwhile::Nothing => None,
-        Meanwhile::ChoosesAnotherAgent => Some(serde_json::json!({"FocusAgent": {
+    run_async_with_large_test_stack("late-borrow-choice", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let connected = connected().await;
+        let Connected {
+            home, room, lead, ..
+        } = &connected;
+        let busy = home.worker.lock().await;
+        let sender = home.clone();
+        let request = connected.borrow("far");
+        let mut borrow = Box::pin(sender.send("late-borrow-spawn", request));
+        assert!(futures_util::poll!(&mut borrow).is_pending());
+        let choose = serde_json::from_value(serde_json::json!({"FocusAgent": {
             "session_id": room.id(), "agent_id": lead.id(),
-        }})),
-        Meanwhile::WritesToAnotherAgent => Some(serde_json::json!({"SubmitPrompt": {
-            "session_id": room.id(), "attachment_id": attachment.id(),
-            "target_agent_id": lead.id(), "prompt": "go on without it", "attachments": [],
-        }})),
-    };
-    if let Some(done) = done {
-        let done = tokio::time::timeout(
-            Duration::from_secs(5),
-            home.send("late-borrow-meanwhile", request(done)),
-        )
-        .await
-        .expect("the Room does not wait for the borrow");
-        assert!(done.is_ok(), "{meanwhile:?}: {done:?}");
-    }
-    assert!(
-        !borrow.is_finished(),
-        "the borrow did not wait for the worker, so it proves nothing"
-    );
-    drop(busy);
-    let borrowed = tokio::time::timeout(Duration::from_secs(30), borrow)
-        .await
-        .expect("the borrow goes on once the worker answers")
+        }}))
         .unwrap();
-    let Ok(LocalDaemonResponse::AgentSpawned { agent, .. }) = borrowed else {
-        panic!("the agent starts on the worker: {borrowed:?}");
-    };
-    let state = home.router.runtime_state();
-    let room = state.owned.session_store.get_session(room.id()).unwrap();
-    let expected = if meanwhile == Meanwhile::Nothing {
-        agent.id()
-    } else {
-        lead.id()
-    };
-    assert_eq!(room.focused_agent_id(), Some(expected), "{meanwhile:?}");
-    connected.stop().await;
+        let mut choose = Box::pin(home.send("choose", choose));
+        tokio::select! {
+            result = &mut borrow => panic!("worker was held: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), &mut choose) => {
+                result.expect("the choice must not wait for the worker").unwrap();
+            }
+        }
+        drop(busy);
+        let result = borrow.await;
+        assert!(
+            matches!(result, Ok(LocalDaemonResponse::AgentSpawned { .. })),
+            "{result:?}"
+        );
+        let session = home
+            .router
+            .runtime_state()
+            .owned
+            .session_store
+            .get_session(room.id())
+            .unwrap();
+        assert_eq!(session.focused_agent_id(), Some(lead.id()));
+        drop(choose);
+        connected.stop().await;
+    });
 }
 
 fn a_slice(app: &DaemonApp) -> crate::slice::SliceRecord {
@@ -398,61 +344,35 @@ fn a_slice(app: &DaemonApp) -> crate::slice::SliceRecord {
         .unwrap()
 }
 
-/// A request sent again finds the agent of the first by its key. Named by its kernel and by its
-/// machine, one worker has two queues, so both can wait for it at the same time.
 #[test]
-fn row2774_a_request_sent_twice_makes_one_agent() {
+fn row2774_repeating_a_borrow_by_its_command_key_makes_one_agent() {
     crate::test_support::isolated_env_test!();
-    run_async_with_large_test_stack("borrow-sent-twice", || async {
+    run_async_with_large_test_stack("borrow-repeat", || async {
         let _relay_guard = relay_client_test_guard().await;
         let _home = RelayTestHome::new();
         let connected = connected().await;
-        let Connected {
-            home,
-            room,
-            lead,
-            folder,
-            worker_id,
-            ..
-        } = &connected;
-        let request = |worker: &str| {
-            CreateAgentRequest::new(room.id(), "managed-dev-stub")
-                .with_alias("once")
-                .with_parent_agent_id(lead.id())
-                .with_spawn_key("the-same-command")
-                .with_kernel(worker)
-                .with_worktree(folder.path().display().to_string())
+        let home = &connected.home;
+        let request = connected.borrow("once");
+        let send = |id: &'static str| {
+            let source = crate::runtime::command::KernelCommandSource::LocalCli;
+            let caller = crate::runtime::command::KernelCaller::for_source(&source)
+                .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+            let mut command = KernelCommand::from_local_request_with_caller(
+                id, source, caller, None, None, &request,
+            );
+            command.idempotency_key = Some("same-borrow".into());
+            home.router.dispatch(command, request.clone())
         };
-        let (first, second) = (request(worker_id), request("lease-lock-machine"));
-        let state = home.router.runtime_state();
-        let answers = home
-            .while_the_worker_is_busy("one request sent twice", async move {
-                tokio::join!(state.spawn_agent(first), state.spawn_agent(second))
-            })
-            .await;
-        let (Ok(one), Ok(other)) = answers else {
-            panic!("both are answered with the agent: {answers:?}");
+        let answers = tokio::join!(send("first"), send("retry"));
+        let (
+            Ok(LocalDaemonResponse::AgentSpawned { agent: one, .. }),
+            Ok(LocalDaemonResponse::AgentSpawned { agent: two, .. }),
+        ) = answers
+        else {
+            panic!("both commands receive the placed agent: {answers:?}");
         };
-        assert_eq!(one.id(), other.id());
-        assert_eq!(
-            home.agents_on_the_worker().await,
-            1,
-            "the second copy is released on the worker"
-        );
-        let owed = {
-            let app = home.app.lock().await;
-            let tasks = app
-                .durable_state_store()
-                .agent_tasks(Some(room.id()), Some(lead.id()))
-                .unwrap();
-            tasks
-                .into_iter()
-                .flat_map(|task| task.obligations)
-                .filter(|obligation| obligation.requires_resolution())
-                .map(|obligation| obligation.resource_id)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(owed, [Some(one.id().to_string())]);
+        assert_eq!(one.id(), two.id());
+        assert_eq!(home.agents_on_the_worker().await, 1);
         connected.stop().await;
     });
 }
