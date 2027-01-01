@@ -121,19 +121,27 @@ impl OperationalHistoryStore {
             return Ok(());
         }
         let now = unix_epoch_ms() as i64;
-        self.retry_direct_sqlite_write(None, "mark history archive outbox accepted", |connection| {
-            let tx =
-                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            for event_id in event_ids {
-                tx.execute(
-                    "UPDATE history_archive_outbox
-                         SET archived_at_ms = ?2, updated_at_ms = ?2, last_error = NULL
-                         WHERE event_id = ?1",
-                    params![event_id.as_str(), now],
-                )?;
-            }
-            tx.commit()
-        })
+        let ids: Vec<String> = event_ids.to_vec();
+        let bytes: usize = ids.iter().map(String::len).sum();
+        self.enqueue_direct_sqlite_write(
+            None,
+            "mark history archive outbox accepted",
+            bytes,
+            move |connection| {
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                for event_id in &ids {
+                    tx.execute(
+                        "UPDATE history_archive_outbox
+                             SET archived_at_ms = ?2, updated_at_ms = ?2, last_error = NULL
+                             WHERE event_id = ?1",
+                        params![event_id.as_str(), now],
+                    )?;
+                }
+                tx.commit()
+            },
+        )
+        .map(|_| ())
     }
 
     pub fn mark_archive_events_failed(
@@ -145,18 +153,31 @@ impl OperationalHistoryStore {
             return Ok(());
         }
         let now = unix_epoch_ms() as i64;
-        self.retry_direct_sqlite_write(None, "mark history archive outbox failed", |connection| {
-            let tx =
-                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            for event_id in event_ids {
-                tx.execute(
-                    "UPDATE history_archive_outbox
-                         SET attempts = attempts + 1, last_error = ?2, updated_at_ms = ?3
-                         WHERE event_id = ?1 AND archived_at_ms IS NULL",
-                    params![event_id.as_str(), message, now],
-                )?;
-            }
-            tx.commit()
-        })
+        let ids: Vec<String> = event_ids.to_vec();
+        let msg = message.to_string();
+        let bytes: usize = ids
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+            .saturating_add(msg.len());
+        self.enqueue_direct_sqlite_write(
+            None,
+            "mark history archive outbox failed",
+            bytes,
+            move |connection| {
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                for event_id in &ids {
+                    tx.execute(
+                        "UPDATE history_archive_outbox
+                             SET attempts = attempts + 1, last_error = ?2, updated_at_ms = ?3
+                             WHERE event_id = ?1 AND archived_at_ms IS NULL",
+                        params![event_id.as_str(), msg.as_str(), now],
+                    )?;
+                }
+                tx.commit()
+            },
+        )
+        .map(|_| ())
     }
 }

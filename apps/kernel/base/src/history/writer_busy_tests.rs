@@ -36,7 +36,7 @@ fn hold_write_lock(path: &Path) -> (mpsc::Sender<()>, thread::JoinHandle<()>) {
             .unwrap();
         transaction
             .execute(
-                "UPDATE history_commit_counter SET value = value + 1 WHERE id = 1",
+                "CREATE TABLE IF NOT EXISTS _row3170_lock_probe (id INTEGER PRIMARY KEY)",
                 [],
             )
             .unwrap();
@@ -271,6 +271,7 @@ fn memory_limit_refuses_new_writes_with_plain_sentence_and_recovers_after_drain(
 fn hard_error_refuses_writes_immediately_instead_of_keeping_pending() {
     let root = TestTempDir::new("history-writer-hard-error");
     let store = reopened_store(&root);
+    store.set_writer_hard_error_cooldown_for_test(Duration::from_millis(50));
     store.set_writer_hard_error_for_test(Some("database or disk is full".into()));
     let err = store
         .append_outcome(&make_notice_event(&store, "must-fail"))
@@ -280,8 +281,10 @@ fn hard_error_refuses_writes_immediately_instead_of_keeping_pending() {
             || err.to_string().contains("database or disk is full"),
         "unexpected error: {err}"
     );
+    assert_eq!(store.writer_hard_error_notice_count_for_test(), 1);
     assert!(store.ensure_writable_for_admission().is_err());
     store.set_writer_hard_error_for_test(None);
+    thread::sleep(Duration::from_millis(70));
     store.ensure_writable_for_admission().unwrap();
     assert_eq!(
         store
@@ -290,6 +293,198 @@ fn hard_error_refuses_writes_immediately_instead_of_keeping_pending() {
         HistoryWriteOutcome::Committed
     );
     assert_eq!(stored_words(&store), ["after-recovery"]);
+}
+
+#[test]
+fn hard_error_cooldown_emits_once_over_repeated_probes_and_recovers_without_restart() {
+    let root = TestTempDir::new("history-writer-hard-error-cooldown");
+    let store = reopened_store(&root);
+    // Use a 40ms cooldown across 25 intervals to simulate 25x5s (~2 minutes) of disk full.
+    store.set_writer_hard_error_cooldown_for_test(Duration::from_millis(40));
+    store.set_writer_hard_error_for_test(Some("database or disk is full".into()));
+
+    // First failure emits the hard-error notice once.
+    let first = store
+        .append_outcome(&make_notice_event(&store, "blocked-0"))
+        .expect_err("first write must fail when disk is full");
+    assert!(first.to_string().contains(HISTORY_HARD_ERROR_MESSAGE));
+    assert_eq!(store.writer_hard_error_notice_count_for_test(), 1);
+
+    // Within cooldown: refused immediately without touching writer.
+    assert!(store.ensure_writable_for_admission().is_err());
+
+    // Across 24 more cooldown windows (equivalent to 2 minutes at 5s cooldown),
+    // every probe fails honestly AND the notice count remains 1 (not repeated every 5s).
+    for idx in 1..=24 {
+        thread::sleep(Duration::from_millis(45));
+        store
+            .ensure_writable_for_admission()
+            .expect("cooldown elapsed allows one probe");
+        let err = store
+            .append_outcome(&make_notice_event(&store, &format!("blocked-{idx}")))
+            .expect_err("write must still fail while disk is full");
+        assert!(err.to_string().contains(HISTORY_HARD_ERROR_MESSAGE));
+        assert_eq!(
+            store.writer_hard_error_notice_count_for_test(),
+            1,
+            "hard-error warning must not repeat on interval {idx}"
+        );
+    }
+
+    // Disk becomes free without restarting the store: after one cooldown, writes succeed.
+    store.set_writer_hard_error_for_test(None);
+    thread::sleep(Duration::from_millis(45));
+    store
+        .ensure_writable_for_admission()
+        .expect("writable again once disk is free");
+    assert_eq!(
+        store
+            .append_outcome(&make_notice_event(&store, "accepted-after-free-1"))
+            .unwrap(),
+        HistoryWriteOutcome::Committed
+    );
+    assert_eq!(
+        store
+            .append_outcome(&make_notice_event(&store, "accepted-after-free-2"))
+            .unwrap(),
+        HistoryWriteOutcome::Committed
+    );
+    assert_eq!(
+        stored_words(&store),
+        ["accepted-after-free-1", "accepted-after-free-2"]
+    );
+}
+
+#[test]
+fn order_across_answer_renewed_transcript_settlement_and_next_prompt_survives_restart() {
+    let root = TestTempDir::new("history-writer-order-across-kinds");
+    let path = root.path().join("history.db");
+    let store = OperationalHistoryStore::open(path.clone()).unwrap();
+    store.set_writer_caller_wait_for_test(Duration::from_millis(80));
+
+    let (release, holder) = hold_write_lock(store.path());
+
+    let p1 = HistoryEvent::transcript(
+        store.reserve_sequence(),
+        &SessionHistoryEntry::user_prompt("session-1", "att-1", "agent-1", "first prompt"),
+        HistoryEventTurnContext {
+            session_id: Some("session-1".into()),
+            agent_id: Some("agent-1".into()),
+            prompt_id: Some("p-1".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        store.append_outcome(&p1).unwrap(),
+        HistoryWriteOutcome::KeptPending
+    );
+
+    let mut answer = SessionHistoryEntry::provider_output(
+        "session-1",
+        "run-1",
+        Some("agent-1"),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        Some("answer-merge:1".into()),
+        "initial answer",
+    );
+    let answer_ctx = HistoryEventTurnContext {
+        session_id: Some("session-1".into()),
+        agent_id: Some("agent-1".into()),
+        prompt_id: Some("p-1".into()),
+        ..Default::default()
+    };
+    let _ = store
+        .upsert_transcript_by_merge_key(
+            "session-1",
+            Some("agent-1"),
+            "answer-merge:1",
+            &answer,
+            answer_ctx.clone(),
+            true,
+        )
+        .unwrap();
+
+    // Renew the transcript entry in place via the same writer while still queued.
+    answer.text = "renewed answer".into();
+    let _ = store
+        .upsert_transcript_by_merge_key(
+            "session-1",
+            Some("agent-1"),
+            "answer-merge:1",
+            &answer,
+            answer_ctx,
+            true,
+        )
+        .unwrap();
+
+    // Settlement for p-1.
+    store
+        .append_prompt_settlement(
+            false,
+            "session-1",
+            "agent-1",
+            "p-1",
+            Some("run-1"),
+            10_000,
+            "completed",
+            None,
+        )
+        .unwrap();
+
+    // Next prompt p-2.
+    let p2 = HistoryEvent::transcript(
+        store.reserve_sequence(),
+        &SessionHistoryEntry::user_prompt("session-1", "att-1", "agent-1", "second prompt"),
+        HistoryEventTurnContext {
+            session_id: Some("session-1".into()),
+            agent_id: Some("agent-1".into()),
+            prompt_id: Some("p-2".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        store.append_outcome(&p2).unwrap(),
+        HistoryWriteOutcome::KeptPending
+    );
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    store.flush_for_shutdown().unwrap();
+    drop(store);
+
+    // Reopen fresh store (restart) and assert exact kind + content + sequence order.
+    let reopened = OperationalHistoryStore::open(path).unwrap();
+    let events = reopened
+        .load_session_events("session-1", Some("agent-1"))
+        .unwrap();
+    let summary: Vec<(HistoryEventKind, Option<&str>)> = events
+        .iter()
+        .map(|e| {
+            let label = e.content.as_deref().map(str::trim_end).or_else(|| {
+                e.metadata
+                    .get(PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+                    .and_then(|value| value.as_str())
+            });
+            (e.kind, label)
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (HistoryEventKind::UserPrompt, Some("first prompt")),
+            (HistoryEventKind::ProviderOutput, Some("renewed answer")),
+            (HistoryEventKind::ProviderStatus, Some("completed")),
+            (HistoryEventKind::UserPrompt, Some("second prompt")),
+        ]
+    );
+    for pair in events.windows(2) {
+        assert!(
+            pair[0].sequence < pair[1].sequence,
+            "sequences must stay strictly monotonic across kinds after restart: {} vs {}",
+            pair[0].sequence,
+            pair[1].sequence
+        );
+    }
 }
 
 #[test]
@@ -362,7 +557,55 @@ fn upsert_and_archive_writes_share_ordered_writer_when_file_is_busy() {
         .unwrap()
         .expect("upsert returns event even when kept pending");
     first_entry.text = "hello world".into();
-    let _updated = store
+    let updated = store
+        .upsert_transcript_by_merge_key(
+            "session-1",
+            Some("agent-1"),
+            "voice-caption:1",
+            &first_entry,
+            ctx.clone(),
+            true,
+        )
+        .unwrap()
+        .expect("repeated busy upsert must return real event identity");
+    assert_eq!(
+        inserted.event_id, updated.event_id,
+        "repeated busy upsert must preserve event_id instead of inventing a phantom identity"
+    );
+    assert_eq!(
+        inserted.sequence, updated.sequence,
+        "repeated busy upsert must preserve sequence"
+    );
+    store
+        .enqueue_archive_events(&[inserted.clone(), updated.clone()])
+        .unwrap();
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    store.flush_pending_writes(Duration::from_secs(5)).unwrap();
+    assert_eq!(stored_words(&store), ["hello world"]);
+
+    // Verify history_archive_outbox has exactly one row matching the real event_id.
+    let conn = Connection::open(store.path()).unwrap();
+    let outbox_ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT event_id FROM history_archive_outbox ORDER BY event_id ASC")
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        outbox_ids,
+        vec![inserted.event_id.clone()],
+        "archive outbox must contain only the real event_id with no phantom duplicate"
+    );
+
+    // Also verify updating an already-committed merge-key row while busy preserves its real identity.
+    let (release2, holder2) = hold_write_lock(store.path());
+    first_entry.text = "hello world final".into();
+    let updated_committed = store
         .upsert_transcript_by_merge_key(
             "session-1",
             Some("agent-1"),
@@ -371,13 +614,149 @@ fn upsert_and_archive_writes_share_ordered_writer_when_file_is_busy() {
             ctx,
             true,
         )
-        .unwrap();
-    store.enqueue_archive_events(&[inserted]).unwrap();
+        .unwrap()
+        .expect("busy update of committed merge key returns existing event identity");
+    assert_eq!(updated_committed.event_id, inserted.event_id);
+    assert_eq!(updated_committed.sequence, inserted.sequence);
+    store.enqueue_archive_events(&[updated_committed]).unwrap();
+    release2.send(()).unwrap();
+    holder2.join().unwrap();
+    store.flush_pending_writes(Duration::from_secs(5)).unwrap();
+    assert_eq!(stored_words(&store), ["hello world final"]);
+    let outbox_ids_after: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT event_id FROM history_archive_outbox ORDER BY event_id ASC")
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(outbox_ids_after, vec![inserted.event_id]);
+}
+
+#[test]
+fn busy_kept_pending_survives_subsequent_hard_error_and_commits_on_recovery() {
+    let root = TestTempDir::new("history-writer-kept-pending-hard-error");
+    let store = reopened_store(&root);
+    store.set_writer_caller_wait_for_test(Duration::from_millis(80));
+    store.set_writer_hard_error_cooldown_for_test(Duration::from_millis(80));
+
+    // 1. Hold write lock so an accepted record times out caller wait and becomes KeptPending.
+    let (release, holder) = hold_write_lock(store.path());
+    assert_eq!(
+        store
+            .append_outcome(&make_notice_event(&store, "accepted-before-disk-full"))
+            .unwrap(),
+        HistoryWriteOutcome::KeptPending
+    );
+
+    // 2. While that accepted record is still pending (lock still held so the first
+    // busy attempt cannot commit before the hard error is injected), disk fills up.
+    store.set_writer_hard_error_for_test(Some("database or disk is full".into()));
+    thread::sleep(Duration::from_millis(400));
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    thread::sleep(Duration::from_millis(200));
+
+    // New writes are refused honestly, while the already-accepted record remains retained.
+    let err = store
+        .append_outcome(&make_notice_event(&store, "refused-during-disk-full"))
+        .expect_err("new writes must be refused during hard error");
+    assert!(err.to_string().contains(HISTORY_HARD_ERROR_MESSAGE));
+    assert_eq!(
+        store.pending_write_counts().0,
+        1,
+        "already-accepted record must stay queued across hard errors instead of being discarded"
+    );
+    assert!(
+        stored_words(&store).is_empty(),
+        "record must still be pending in memory while disk is full"
+    );
+
+    // 3. Disk frees up without restart -> retained accepted record commits automatically.
+    store.set_writer_hard_error_for_test(None);
+    store.flush_pending_writes(Duration::from_secs(5)).unwrap();
+    assert_eq!(store.pending_write_counts().0, 0);
+    assert_eq!(stored_words(&store), ["accepted-before-disk-full"]);
+}
+
+#[test]
+fn handoff_brief_and_compaction_boundary_do_not_stall_caller_when_file_is_busy() {
+    let root = TestTempDir::new("history-writer-direct-sql-nonblocking");
+    let store = reopened_store(&root);
+    store.set_writer_caller_wait_for_test(Duration::from_millis(80));
+
+    let (release, holder) = hold_write_lock(store.path());
+    let started = Instant::now();
+    store
+        .save_agent_handoff_brief(
+            "session-1",
+            "agent-1",
+            &handoff_brief::AgentHandoffBrief {
+                brief: "context handoff summary".into(),
+                covered_through_sequence: 42,
+            },
+        )
+        .expect("save_agent_handoff_brief must keep pending without stalling");
+    let rev1 = store
+        .record_agent_compaction_boundary(
+            "session-1",
+            "agent-1",
+            "codex",
+            "gpt-5",
+            "default",
+            Some("native-1"),
+        )
+        .expect("record_agent_compaction_boundary must keep pending without stalling");
+    let rev2 = store
+        .record_agent_compaction_boundary(
+            "session-1",
+            "agent-1",
+            "codex",
+            "gpt-5",
+            "default",
+            Some("native-2"),
+        )
+        .expect("second compaction boundary must return strictly monotonic revision");
+    assert!(
+        rev2 > rev1,
+        "back-to-back busy compaction revisions must stay monotonic: {rev1} vs {rev2}"
+    );
+    store
+        .record_agent_compaction_reload("session-1", "agent-1", rev2, "skill-a", "digest-1")
+        .expect("record_agent_compaction_reload must keep pending without stalling");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "direct-SQL writes stalled caller for {:?} while file was locked",
+        started.elapsed()
+    );
 
     release.send(()).unwrap();
     holder.join().unwrap();
     store.flush_pending_writes(Duration::from_secs(5)).unwrap();
-    assert_eq!(stored_words(&store), ["hello world"]);
+
+    let brief = store
+        .load_agent_handoff_brief("session-1", "agent-1")
+        .unwrap()
+        .expect("handoff brief must commit once lock clears");
+    assert_eq!(brief.brief, "context handoff summary");
+    assert_eq!(brief.covered_through_sequence, 42);
+    let boundary = store
+        .load_agent_compaction_boundary(
+            "session-1",
+            "agent-1",
+            "codex",
+            "default",
+            Some("native-2"),
+        )
+        .unwrap()
+        .expect("compaction boundary must commit once lock clears");
+    assert_eq!(boundary.revision, rev2);
+    let reloads = store
+        .agent_compaction_reloads("session-1", "agent-1", rev2)
+        .unwrap();
+    assert!(reloads.contains(&("skill-a".to_string(), "digest-1".to_string())));
 }
 
 #[test]

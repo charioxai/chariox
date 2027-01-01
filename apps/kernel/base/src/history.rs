@@ -53,7 +53,7 @@ pub use session_log::{
 #[cfg(test)]
 use writer::OperationalHistoryWriterHealthSnapshot;
 use writer::{
-    block_on_wait, history_writer_error, log_kept_pending, retry_direct_write_while_busy,
+    block_on_wait, history_writer_error, log_kept_pending, DirectSqlWork,
     OperationalHistoryWriteRecord, OperationalHistoryWriter, UpsertTranscriptRequest, WriteSlot,
     OPERATIONAL_HISTORY_WRITER_BUSY_TIMEOUT,
 };
@@ -727,6 +727,7 @@ pub struct OperationalHistoryStore {
     agent_history_loads: Arc<AtomicU64>,
     capture_enabled: Arc<AtomicBool>,
     writer: Arc<OperationalHistoryWriter>,
+    pending_compaction_revisions: Arc<Mutex<std::collections::HashMap<(String, String), u64>>>,
     pending_model_usage: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
     flushed_model_usage_alerts: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -863,6 +864,7 @@ impl OperationalHistoryStore {
             #[cfg(any(test, feature = "test-support"))]
             agent_history_loads: Arc::default(),
             capture_enabled: Arc::new(AtomicBool::new(true)),
+            pending_compaction_revisions: Arc::default(),
             pending_model_usage: Arc::default(),
             flushed_model_usage_alerts: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -1042,7 +1044,50 @@ impl OperationalHistoryStore {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn resolve_existing_transcript_identity(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        merge_key: &str,
+        newest: bool,
+    ) -> Result<Option<(String, u64)>, DaemonError> {
+        if let Some(pending) = self
+            .writer
+            .pending_upsert_identity(session_id, agent_id, merge_key)
+        {
+            return Ok(Some(pending));
+        }
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let sql = if newest {
+            "SELECT event_id, sequence
+             FROM history_events
+             WHERE session_id = ?1 AND agent_id IS ?2 AND merge_key = ?3
+             ORDER BY sequence DESC
+             LIMIT 1"
+        } else {
+            "SELECT event_id, sequence
+             FROM history_events
+             WHERE session_id = ?1 AND agent_id IS ?2 AND merge_key = ?3
+             ORDER BY sequence ASC
+             LIMIT 1"
+        };
+        let row: Option<(String, i64)> = connection
+            .query_row(sql, params![session_id, agent_id, merge_key], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "resolve existing transcript identity",
+                message: error.to_string(),
+            })?;
+        Ok(row.map(|(event_id, seq)| (event_id, seq.max(0) as u64)))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserves explicit session, agent, merge_key, and upsert policy arguments."
+    )]
     fn upsert_transcript_row(
         &self,
         session_id: &str,
@@ -1058,14 +1103,28 @@ impl OperationalHistoryStore {
         }
         entry.validate_for_history_append("replace operational history transcript")?;
         let _public_guard = self.lock_public_history()?;
-        let fallback_record = if append_when_missing {
-            let sequence = self.reserve_sequence();
-            let event = HistoryEvent::transcript(sequence, entry, context.clone());
-            Some(OperationalHistoryWriteRecord::from_event(&event)?)
-        } else {
-            None
+        let existing_identity =
+            self.resolve_existing_transcript_identity(session_id, agent_id, merge_key, newest)?;
+        let (fallback_record, pending_event) = match existing_identity {
+            Some((existing_event_id, existing_sequence)) => {
+                let mut event = HistoryEvent::transcript(existing_sequence, entry, context.clone());
+                event.event_id = existing_event_id;
+                event.sequence = existing_sequence;
+                let record = if append_when_missing {
+                    Some(OperationalHistoryWriteRecord::from_event(&event)?)
+                } else {
+                    None
+                };
+                (record, Some(event))
+            }
+            None if append_when_missing => {
+                let sequence = self.reserve_sequence();
+                let event = HistoryEvent::transcript(sequence, entry, context.clone());
+                let record = OperationalHistoryWriteRecord::from_event(&event)?;
+                (Some(record), Some(event))
+            }
+            None => (None, None),
         };
-        let fallback_event = fallback_record.as_ref().map(|record| record.event.clone());
         let bytes = fallback_record
             .as_ref()
             .map_or(entry.text.len().saturating_add(512), |r| r.memory_bytes());
@@ -1096,7 +1155,7 @@ impl OperationalHistoryStore {
                     pending_records,
                     pending_bytes,
                 );
-                Ok(fallback_event)
+                Ok(pending_event)
             }
         }
     }
@@ -1327,26 +1386,76 @@ impl OperationalHistoryStore {
         self.writer.set_injected_hard_error_for_test(message);
     }
 
-    pub(super) fn retry_direct_sqlite_write<T>(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_writer_hard_error_cooldown_for_test(&self, cooldown: Duration) {
+        self.writer.set_hard_error_cooldown_for_test(cooldown);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn writer_hard_error_notice_count_for_test(&self) -> u64 {
+        self.writer.hard_error_notice_count_for_test()
+    }
+
+    pub(super) fn enqueue_direct_sqlite_write(
         &self,
         session_id: Option<&str>,
         operation: &'static str,
-        mut work: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
-    ) -> Result<T, DaemonError> {
-        let mut connection =
-            self.connection
-                .lock()
-                .map_err(|error| DaemonError::SessionHistoryFailed {
-                    session_id: session_id.map(str::to_string),
-                    operation: "lock operational history store",
-                    message: error.to_string(),
-                })?;
-        retry_direct_write_while_busy(&self.writer.shared.health.closing, || work(&mut connection))
-            .map_err(|error| DaemonError::SessionHistoryFailed {
+        bytes: usize,
+        work: impl Fn(&mut Connection) -> rusqlite::Result<()> + Send + Sync + 'static,
+    ) -> Result<HistoryWriteOutcome, DaemonError> {
+        let work: DirectSqlWork = Arc::new(work);
+        let (slot, wait) = self.writer.enqueue_direct_sql(operation, bytes, work)?;
+        match block_on_wait(|| slot.wait_timeout(wait)) {
+            Some(Ok(())) => Ok(HistoryWriteOutcome::Committed),
+            Some(Err(message)) => Err(DaemonError::SessionHistoryFailed {
                 session_id: session_id.map(str::to_string),
                 operation,
-                message: error.to_string(),
-            })
+                message,
+            }),
+            None => {
+                let (pending_records, pending_bytes) = self.writer.pending_counts();
+                log_kept_pending(
+                    session_id,
+                    None,
+                    operation,
+                    1,
+                    pending_records,
+                    pending_bytes,
+                );
+                Ok(HistoryWriteOutcome::KeptPending)
+            }
+        }
+    }
+
+    pub(super) fn reserve_compaction_revision(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<u64, DaemonError> {
+        let db_max: u64 = {
+            let connection = self.lock_read_connection(Some(session_id))?;
+            connection
+                .query_row(
+                    "SELECT COALESCE(MAX(revision), 0) FROM history_agent_compaction_boundaries
+                     WHERE session_id = ?1 AND agent_id = ?2",
+                    params![session_id, agent_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|value| value.max(0) as u64)
+                .map_err(|error| DaemonError::SessionHistoryFailed {
+                    session_id: Some(session_id.to_string()),
+                    operation: "reserve compaction boundary revision",
+                    message: error.to_string(),
+                })?
+        };
+        let mut guard = self
+            .pending_compaction_revisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (session_id.to_string(), agent_id.to_string());
+        let next = guard.get(&key).copied().unwrap_or(0).max(db_max) + 1;
+        guard.insert(key, next);
+        Ok(next)
     }
 
     pub fn append(&self, event: &HistoryEvent) -> Result<(), DaemonError> {

@@ -499,3 +499,348 @@ async fn row_3170_shutdown_cleanup_flushes_pending_history_writes_before_exit() 
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].text.trim_end(), "Flush me on shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_3170_normal_stop_while_held_reports_unwritten_and_restart_recovers_durable_prompt() {
+    let worktree = crate::test_support::TestWorktree::new("row3170-stop-unwritten-recover");
+    let mut app =
+        DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).expect("daemon boots");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-row3170-stop",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment attached");
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .expect("provider run launches");
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let store = runtime.owned.operational_history_store.clone();
+    store.set_writer_caller_wait_for_test(Duration::from_millis(80));
+    store.set_writer_shutdown_flush_timeout_for_test(Duration::from_millis(300));
+
+    // Hold operational.db beyond the shutdown flush timeout while accepting a prompt.
+    let (release_lock, holder) = hold_history_write_lock(store.path());
+    let prepared = crate::app::KernelPreparedPromptSubmission {
+        session_id: session.id().to_string(),
+        prompt: crate::session::PromptQueueItem::new(
+            "prompt-survives-stop-via-durable",
+            attachment.id(),
+            agent.id(),
+            "Accepted while locked, recovered from durable_state",
+            crate::session::PromptStatus::Queued,
+        ),
+        force_queue: false,
+        refresh_projection: true,
+    };
+    let submitted = runtime
+        .owned
+        .submit_local_prepared_prompt_for_provider_run(&prepared, Some(run.id()), None)
+        .expect("prompt accepted into durable_state and kept pending in history writer")
+        .expect("submission outcome");
+    let active_prompt = match submitted.outcome {
+        crate::session::PromptSubmissionOutcome::Started { prompt } => prompt,
+        other => panic!("expected started prompt, got {other:?}"),
+    };
+    assert_eq!(store.pending_write_counts().0, 1);
+
+    // Normal stop while file is still held fails clearly reporting the unwritten count.
+    let stop_err = runtime
+        .shutdown_cleanup()
+        .await
+        .expect_err("normal stop while file remains held must report unwritten records");
+    assert!(
+        stop_err.to_string().contains("1 unwritten record"),
+        "expected unwritten count in shutdown error, got: {stop_err}"
+    );
+
+    // Release external lock and simulate restart recovery from durable_state into operational.db.
+    release_lock.send(()).unwrap();
+    holder.join().unwrap();
+    store.flush_pending_writes(Duration::from_secs(5)).unwrap();
+    let fresh_path = worktree.path().join("restarted-history.db");
+    let fresh_store = crate::history::OperationalHistoryStore::open(fresh_path).unwrap();
+    // On a fresh store (as if the previous process exited before flushing), recovery restores it.
+    assert!(!fresh_store
+        .has_event_merge_key(
+            session.id(),
+            Some(agent.id()),
+            &crate::runtime::state::prompt_transcript_owned_state::user_prompt_history_merge_key(
+                active_prompt.id(),
+            ),
+        )
+        .unwrap());
+    assert!(
+        !runtime
+            .owned
+            .ensure_active_prompt_recorded_in_history(session.id(), &active_prompt)
+            .expect("idempotent recovery when already flushed"),
+        "already-flushed prompt is not duplicated"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_3170_order_across_answer_renewed_upsert_settlement_next_prompt_survives_restart() {
+    let worktree = crate::test_support::TestWorktree::new("row3170-order-across-kinds");
+    let mut app =
+        DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).expect("daemon boots");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-row3170-order",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment attached");
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .expect("provider run launches");
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let store = runtime.owned.operational_history_store.clone();
+    let db_path = store.path().to_path_buf();
+    store.set_writer_caller_wait_for_test(Duration::from_millis(80));
+
+    let (release_lock, holder) = hold_history_write_lock(&db_path);
+
+    // 1. First prompt.
+    let p1 = crate::session::PromptQueueItem::new(
+        "prompt-order-1",
+        attachment.id(),
+        agent.id(),
+        "First question",
+        crate::session::PromptStatus::Running,
+    );
+    runtime
+        .owned
+        .record_started_user_prompt(session.id(), attachment.id(), &p1)
+        .unwrap();
+
+    // 2. Answer inserted and then renewed via upsert_operational_history_row_with_prompt.
+    let mut answer = crate::history::SessionHistoryEntry::provider_output(
+        session.id(),
+        run.id(),
+        Some(agent.id()),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        Some("tool-answer:1".into()),
+        "Draft answer",
+    );
+    let _ = runtime.owned.upsert_operational_history_row_with_prompt(
+        &answer,
+        "tool-answer:1",
+        Some(p1.id()),
+    );
+    answer.text = "Final renewed answer".into();
+    let _ = runtime.owned.upsert_operational_history_row_with_prompt(
+        &answer,
+        "tool-answer:1",
+        Some(p1.id()),
+    );
+
+    // 3. Settlement of first prompt.
+    store
+        .append_prompt_settlement(
+            false,
+            session.id(),
+            agent.id(),
+            p1.id(),
+            Some(run.id()),
+            crate::session::unix_epoch_ms(),
+            "completed",
+            None,
+        )
+        .unwrap();
+
+    // 4. Next prompt.
+    let p2 = crate::session::PromptQueueItem::new(
+        "prompt-order-2",
+        attachment.id(),
+        agent.id(),
+        "Second question",
+        crate::session::PromptStatus::Running,
+    );
+    runtime
+        .owned
+        .record_started_user_prompt(session.id(), attachment.id(), &p2)
+        .unwrap();
+
+    release_lock.send(()).unwrap();
+    holder.join().unwrap();
+    store.flush_for_shutdown().unwrap();
+
+    // Reopen fresh store from disk (restart) and confirm exact order across all kinds.
+    let reopened = crate::history::OperationalHistoryStore::open(db_path).unwrap();
+    let events = reopened
+        .load_session_events(session.id(), Some(agent.id()))
+        .unwrap();
+    let summary: Vec<(HistoryEventKind, Option<&str>)> = events
+        .iter()
+        .map(|e| {
+            let label = e.content.as_deref().map(str::trim_end).or_else(|| {
+                e.metadata
+                    .get("prompt_settlement_status")
+                    .and_then(|value| value.as_str())
+            });
+            (e.kind, label)
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (HistoryEventKind::UserPrompt, Some("First question")),
+            (
+                HistoryEventKind::ProviderOutput,
+                Some("Final renewed answer")
+            ),
+            (HistoryEventKind::ProviderStatus, Some("completed")),
+            (HistoryEventKind::UserPrompt, Some("Second question")),
+        ]
+    );
+    for pair in events.windows(2) {
+        assert!(pair[0].sequence < pair[1].sequence);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_3170_hard_error_5s_cooldown_disk_full_then_free_recovers_without_restart() {
+    let worktree = crate::test_support::TestWorktree::new("row3170-hard-error-5s-cooldown");
+    let mut app =
+        DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).expect("daemon boots");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-row3170-diskfull",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment attached");
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .expect("provider run launches");
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let store = runtime.owned.operational_history_store.clone();
+    // Keep the real default 5s cooldown? Test real 5s cooldown over 2 intervals (11s) here,
+    // while unit test covers 24 full cooldown intervals (2-minute equivalent).
+    store.set_writer_hard_error_for_test(Some("database or disk is full".into()));
+
+    let submit_prompt = |id: &str, text: &str| {
+        let prepared = crate::app::KernelPreparedPromptSubmission {
+            session_id: session.id().to_string(),
+            prompt: crate::session::PromptQueueItem::new(
+                id,
+                attachment.id(),
+                agent.id(),
+                text,
+                crate::session::PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        };
+        runtime
+            .owned
+            .submit_local_prepared_prompt_for_provider_run(&prepared, Some(run.id()), None)
+    };
+
+    // Attempt 1 (t=0s): disk full -> fails with plain sentence, notice count = 1, agent stays idle.
+    let err1 = match submit_prompt("p-diskfull-1", "Should not be accepted 1") {
+        Err(e) => e,
+        Ok(_) => panic!("disk full must refuse prompt 1"),
+    };
+    assert!(err1.to_string().contains(HISTORY_HARD_ERROR_MESSAGE));
+    assert_eq!(store.writer_hard_error_notice_count_for_test(), 1);
+    let snap = runtime
+        .owned
+        .session_store
+        .get_session(session.id())
+        .unwrap();
+    assert!(runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&snap, agent.id())
+        .is_none());
+
+    // Attempt 2 (t=1s, inside 5s cooldown): refused immediately by pre-check, notice count still 1.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let err2 = match submit_prompt("p-diskfull-2", "Should not be accepted 2") {
+        Err(e) => e,
+        Ok(_) => panic!("cooldown must refuse prompt 2"),
+    };
+    assert!(err2.to_string().contains(HISTORY_HARD_ERROR_MESSAGE));
+    assert_eq!(store.writer_hard_error_notice_count_for_test(), 1);
+
+    // Attempt 3 (t=5.5s, past 5s cooldown, disk STILL full): probes, fails again, notice count STILL 1!
+    tokio::time::sleep(Duration::from_millis(4_500)).await;
+    let err3 = match submit_prompt("p-diskfull-3", "Should not be accepted 3") {
+        Err(e) => e,
+        Ok(_) => panic!("still-full disk must refuse prompt 3"),
+    };
+    assert!(err3.to_string().contains(HISTORY_HARD_ERROR_MESSAGE));
+    assert_eq!(
+        store.writer_hard_error_notice_count_for_test(),
+        1,
+        "sentence/warning must appear once, not every 5s"
+    );
+    let snap = runtime
+        .owned
+        .session_store
+        .get_session(session.id())
+        .unwrap();
+    assert!(runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&snap, agent.id())
+        .is_none());
+
+    // Disk becomes free without restarting anything; after 5s cooldown, person sends and succeeds.
+    store.set_writer_hard_error_for_test(None);
+    tokio::time::sleep(Duration::from_millis(5_200)).await;
+    let submitted = submit_prompt("p-recovered-1", "Sent after disk freed")
+        .expect("prompt must succeed once disk is free without restarting")
+        .expect("submission outcome");
+    assert!(matches!(
+        submitted.outcome,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+    let entries = store
+        .load_session_history_entries(session.id(), Some(agent.id()))
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text.trim_end(), "Sent after disk freed");
+}

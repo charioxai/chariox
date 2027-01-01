@@ -84,10 +84,13 @@ impl OperationalHistoryStore {
 
     pub fn mark_legacy_fallback_disabled(&self, session_id: &str) -> Result<(), DaemonError> {
         let now = super::unix_epoch_ms() as i64;
-        self.retry_direct_sqlite_write(
+        let session_owned = session_id.to_string();
+        let bytes = session_owned.len();
+        self.enqueue_direct_sqlite_write(
             Some(session_id),
             "mark legacy history fallback disabled",
-            |connection| {
+            bytes,
+            move |connection| {
                 connection
                     .execute(
                         "INSERT INTO history_session_markers (
@@ -96,11 +99,12 @@ impl OperationalHistoryStore {
                          ) VALUES (?1, ?2)
                          ON CONFLICT(session_id) DO UPDATE SET
                             legacy_fallback_disabled_at_ms = excluded.legacy_fallback_disabled_at_ms",
-                        params![session_id, now],
+                        params![session_owned, now],
                     )
                     .map(|_| ())
             },
         )
+        .map(|_| ())
     }
 
     pub fn list_session_history_agent_ids(

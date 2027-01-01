@@ -2248,6 +2248,22 @@ pub fn watch_busy_turns(probe: impl Fn() -> Vec<String> + Send + Sync + 'static)
     let _ = BUSY_TURNS.set(Box::new(probe));
 }
 
+/// Unwritten operational history records still held in memory because `operational.db`
+/// is busy. A hot reload must not stop and exec the next kernel while unwritten records
+/// remain in memory; it waits up to `HISTORY_FLUSH_RELOAD_PATIENCE` and refuses with
+/// the unwritten count if the file is still held, leaving the old kernel running.
+type PendingHistory = Box<dyn Fn() -> usize + Send + Sync>;
+static PENDING_HISTORY: Mutex<Option<PendingHistory>> = Mutex::new(None);
+const HISTORY_FLUSH_RELOAD_PATIENCE: Duration = Duration::from_secs(15);
+
+pub fn watch_pending_history(probe: impl Fn() -> usize + Send + Sync + 'static) {
+    *lock(&PENDING_HISTORY) = Some(Box::new(probe));
+}
+
+fn pending_history_count() -> usize {
+    lock(&PENDING_HISTORY).as_ref().map_or(0, |probe| probe())
+}
+
 const SAFE_POINT_POLL: Duration = Duration::from_millis(100);
 const SAFE_POINT_STAGE: &str = "wait for running turns to reach a safe point";
 
@@ -2526,12 +2542,30 @@ enum SafePointCommit {
 ///
 /// A reload requested for one `hold` commits on that same hold: the commit runs while the hold
 /// cannot end (`Hold::while_stands`), so no check is ever stale by the time it acts.
+#[cfg(test)]
 fn commit_safe_point_into(
     gate: &std::sync::RwLock<bool>,
     late: &std::sync::atomic::AtomicUsize,
     committed: &std::sync::atomic::AtomicBool,
     held: &Mutex<Vec<HeldForReload>>,
     busy: &(dyn Fn() -> Vec<String> + Sync),
+    deadline: Option<Instant>,
+    hold: Option<Hold>,
+) -> SafePointCommit {
+    commit_safe_point_with_history(gate, late, committed, held, busy, &|| 0, deadline, hold)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keeps the reload safe-point gate, probes, deadline, and hold explicit for unit testing."
+)]
+fn commit_safe_point_with_history(
+    gate: &std::sync::RwLock<bool>,
+    late: &std::sync::atomic::AtomicUsize,
+    committed: &std::sync::atomic::AtomicBool,
+    held: &Mutex<Vec<HeldForReload>>,
+    busy: &(dyn Fn() -> Vec<String> + Sync),
+    pending_history: &(dyn Fn() -> usize + Sync),
     deadline: Option<Instant>,
     hold: Option<Hold>,
 ) -> SafePointCommit {
@@ -2542,6 +2576,7 @@ fn commit_safe_point_into(
     // used it up, and a reload that commits after it would start after the caller's rollback.
     let spoiled = late.swap(0, std::sync::atomic::Ordering::SeqCst) > 0
         || !busy().is_empty()
+        || pending_history() > 0
         || deadline.is_some_and(|deadline| Instant::now() >= deadline);
     if spoiled {
         *closed = false;
@@ -2578,9 +2613,39 @@ fn hold_ended(hold: Option<Hold>) -> bool {
 /// Each completed poll is progress on `progress`: a planned reload without a deadline (systemd's
 /// `ExecReload` sends SIGUSR2) may wait as long as turns stay busy and is never taken for a wedged
 /// kernel, while a poll that stops returning still ages.
+#[cfg(test)]
 async fn wait_for_safe_point(
     busy: &(dyn Fn() -> Vec<String> + Sync),
     deadline: Option<Instant>,
+    hold: Option<Hold>,
+    poll: Duration,
+    close_admission: &(dyn Fn() + Sync),
+    open_admission: &(dyn Fn() + Sync),
+    progress: &crate::runtime::stall_watchdog::Watch,
+) -> Result<(), ReloadRefusal> {
+    wait_for_safe_point_with_history(
+        busy,
+        &|| 0,
+        deadline,
+        None,
+        hold,
+        poll,
+        close_admission,
+        open_admission,
+        progress,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keeps busy-turn and pending-history safe-point probes and deadlines explicit."
+)]
+async fn wait_for_safe_point_with_history(
+    busy: &(dyn Fn() -> Vec<String> + Sync),
+    pending_history: &(dyn Fn() -> usize + Sync),
+    deadline: Option<Instant>,
+    history_deadline: Option<Instant>,
     hold: Option<Hold>,
     poll: Duration,
     close_admission: &(dyn Fn() + Sync),
@@ -2591,9 +2656,12 @@ async fn wait_for_safe_point(
         if hold_ended(hold) {
             return Err(ReloadRefusal::HoldEnded);
         }
-        let mut expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        let now = Instant::now();
+        let mut expired = deadline.is_some_and(|deadline| now >= deadline);
+        let mut history_expired = history_deadline.is_some_and(|deadline| now >= deadline);
         let mut turns = busy();
-        if turns.is_empty() && !expired {
+        let mut unwritten = pending_history();
+        if turns.is_empty() && unwritten == 0 && !expired {
             if hold_ended(hold) {
                 return Err(ReloadRefusal::HoldEnded);
             }
@@ -2603,17 +2671,32 @@ async fn wait_for_safe_point(
                 return Err(ReloadRefusal::HoldEnded);
             }
             turns = busy();
+            unwritten = pending_history();
             if hold_ended(hold) {
                 open_admission();
                 return Err(ReloadRefusal::HoldEnded);
             }
-            if turns.is_empty() && !deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if turns.is_empty()
+                && unwritten == 0
+                && !deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
                 return Ok(());
             }
             // Spoiled by work admitted before the close, or the deadline passed while
             // the kernel was acquiring the safe point: admission opens again.
             open_admission();
-            expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+            let now = Instant::now();
+            expired = deadline.is_some_and(|deadline| now >= deadline);
+            history_expired = history_deadline.is_some_and(|deadline| now >= deadline);
+        }
+        if unwritten > 0 && (expired || history_expired) {
+            if hold_ended(hold) {
+                return Err(ReloadRefusal::HoldEnded);
+            }
+            return Err(format!(
+                "the history file is busy with {unwritten} unwritten record(s) in memory; hot reload refused so nothing is lost and the kernel keeps running"
+            )
+            .into());
         }
         if expired {
             if hold_ended(hold) {
@@ -2851,27 +2934,31 @@ async fn prepare(
         return Err(ReloadRefusal::HoldEnded);
     }
     verified?;
+    let history_deadline = Instant::now() + HISTORY_FLUSH_RELOAD_PATIENCE;
     loop {
         if hold_ended(hold) {
             return Err(ReloadRefusal::HoldEnded);
         }
         progress.stage(SAFE_POINT_STAGE, requested_reload_patience());
-        if let Some(busy) = BUSY_TURNS.get() {
-            wait_for_safe_point(
-                busy.as_ref(),
-                deadline,
-                hold,
-                SAFE_POINT_POLL,
-                &|| set_admission_closed(true),
-                &|| set_admission_closed(false),
-                &progress,
-            )
-            .await?;
-        }
+        let no_busy = || Vec::new();
+        let busy_probe: &(dyn Fn() -> Vec<String> + Sync) = match BUSY_TURNS.get() {
+            Some(busy) => busy.as_ref(),
+            None => &no_busy,
+        };
+        wait_for_safe_point_with_history(
+            busy_probe,
+            &pending_history_count,
+            deadline,
+            Some(history_deadline),
+            hold,
+            SAFE_POINT_POLL,
+            &|| set_admission_closed(true),
+            &|| set_admission_closed(false),
+            &progress,
+        )
+        .await?;
         if hold_ended(hold) {
-            if BUSY_TURNS.get().is_some() {
-                set_admission_closed(false);
-            }
+            set_admission_closed(false);
             return Err(ReloadRefusal::HoldEnded);
         }
         progress.stage("hand over running terminals", VERIFY_TIMEOUT);
@@ -2897,23 +2984,16 @@ async fn prepare(
                 });
             }
         };
-        let commit = match BUSY_TURNS.get() {
-            Some(busy) => commit_safe_point_into(
-                &ADMISSION_CLOSED,
-                &LATE_ABORTS,
-                &COMMITTED,
-                &HELD_FOR_RELOAD,
-                busy.as_ref(),
-                deadline,
-                hold,
-            ),
-            None => match hold {
-                Some(hold) if hold.while_stands(|| ()).is_none() => {
-                    SafePointCommit::HoldEnded(Vec::new())
-                }
-                _ => SafePointCommit::Committed,
-            },
-        };
+        let commit = commit_safe_point_with_history(
+            &ADMISSION_CLOSED,
+            &LATE_ABORTS,
+            &COMMITTED,
+            &HELD_FOR_RELOAD,
+            busy_probe,
+            &pending_history_count,
+            deadline,
+            hold,
+        );
         let held = match commit {
             SafePointCommit::Committed => return Ok(handed),
             SafePointCommit::HoldEnded(held) => {
@@ -2924,14 +3004,21 @@ async fn prepare(
             }
             SafePointCommit::Spoiled(held) => held,
         };
-        // An abort (or other work) landed during terminal preparation: that safe point is
-        // spoiled. Nothing was committed; prepare again within the caller's deadline. What
-        // the closed admission held starts once the terminals run on here.
+        // An abort, history write, or other work landed during terminal preparation:
+        // that safe point is spoiled. Nothing was committed; prepare again within the
+        // deadline. What the closed admission held starts once the terminals run on here.
         terminals.release_handover();
         drop(handed);
         start_held(held);
         if hold_ended(hold) {
             return Err(ReloadRefusal::HoldEnded);
+        }
+        let unwritten = pending_history_count();
+        if unwritten > 0 && Instant::now() >= history_deadline {
+            return Err(format!(
+                "the history file is busy with {unwritten} unwritten record(s) in memory; hot reload refused so nothing is lost and the kernel keeps running"
+            )
+            .into());
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("the reload's deadline passed before the kernel reached a safe point; nothing was changed and every agent keeps running".into());
@@ -3589,6 +3676,135 @@ mod tests {
             lock(&holds).is_empty(),
             "the reopen hands back what it held"
         );
+    }
+
+    #[tokio::test]
+    async fn hot_reload_refuses_when_history_is_busy_even_with_full_queue_and_spoils_late_writes() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let root = crate::test_support::TestTempDir::new("hot-reload-busy-history");
+        let store = crate::history::OperationalHistoryStore::open(root.path().join("history.db"))
+            .expect("open history");
+        store.set_writer_caller_wait_for_test(Duration::from_millis(80));
+        store
+            .set_writer_limits_for_test(2, crate::history::OPERATIONAL_HISTORY_PENDING_BYTES_LIMIT);
+
+        // External writer holds operational.db so history stays queued up to a full queue.
+        let mut other = rusqlite::Connection::open(store.path()).unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let tx = other
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS _row3170_lock_probe (id INTEGER PRIMARY KEY)",
+                [],
+            )
+            .unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            tx.commit().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        for text in ["kept-1", "kept-2"] {
+            let ev = crate::history::HistoryEvent::operational(
+                store.reserve_sequence(),
+                crate::history::HistoryEventKind::Notice,
+                Some(crate::history::HistoryEventRole::System),
+                Some(text.into()),
+                Default::default(),
+                crate::history::HistoryEventTurnContext {
+                    session_id: Some("s1".into()),
+                    agent_id: Some("a1".into()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                store.append_outcome(&ev).unwrap(),
+                crate::history::HistoryWriteOutcome::KeptPending
+            );
+        }
+        // Queue is now full (2/2).
+        assert!(store.ensure_writable_for_admission().is_err());
+
+        // 1. wait_for_safe_point_with_history refuses with the unwritten count and leaves admission open.
+        let closed = AtomicBool::new(false);
+        let history_deadline = Instant::now() + Duration::from_millis(120);
+        let err = wait_for_safe_point_with_history(
+            &|| Vec::new(),
+            &|| store.pending_write_counts().0,
+            None,
+            Some(history_deadline),
+            None,
+            Duration::from_millis(20),
+            &|| closed.store(true, Ordering::SeqCst),
+            &|| closed.store(false, Ordering::SeqCst),
+            &test_progress(),
+        )
+        .await
+        .expect_err("hot reload must be refused while unwritten records remain in memory");
+        assert!(
+            err.to_string().contains("2 unwritten record"),
+            "refusal must name unwritten count, got: {err}"
+        );
+        assert!(
+            !closed.load(Ordering::SeqCst),
+            "admission must remain open when reload is refused"
+        );
+        assert_eq!(
+            store.pending_write_counts().0,
+            2,
+            "old kernel must retain every pending record in memory after refusal"
+        );
+
+        // 2. Even if a write lands after safe point during terminal handover, commit is spoiled.
+        let gate = std::sync::RwLock::new(true);
+        let late = AtomicUsize::new(0);
+        let committed = AtomicBool::new(false);
+        let holds = Mutex::new(vec![held("agent-a")]);
+        assert_eq!(
+            commit_safe_point_with_history(
+                &gate,
+                &late,
+                &committed,
+                &holds,
+                &|| Vec::new(),
+                &|| store.pending_write_counts().0,
+                None,
+                None,
+            ),
+            SafePointCommit::Spoiled(vec![held("agent-a")])
+        );
+        assert!(!*gate.read().unwrap(), "spoiled commit reopens admission");
+        assert!(
+            !committed.load(Ordering::SeqCst),
+            "handover must not commit"
+        );
+
+        // 3. Once the external lock clears, every retained record commits cleanly with zero loss,
+        // and the next safe point succeeds.
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        store.flush_pending_writes(Duration::from_secs(5)).unwrap();
+        assert_eq!(store.pending_write_counts().0, 0);
+        let events = store.load_session_events("s1", Some("a1")).unwrap();
+        let texts: Vec<_> = events.iter().filter_map(|e| e.content.as_deref()).collect();
+        assert_eq!(texts, ["kept-1", "kept-2"]);
+
+        wait_for_safe_point_with_history(
+            &|| Vec::new(),
+            &|| store.pending_write_counts().0,
+            None,
+            Some(Instant::now() + Duration::from_secs(1)),
+            None,
+            Duration::from_millis(20),
+            &|| closed.store(true, Ordering::SeqCst),
+            &|| closed.store(false, Ordering::SeqCst),
+            &test_progress(),
+        )
+        .await
+        .expect("safe point succeeds once pending history is flushed");
     }
 
     #[test]

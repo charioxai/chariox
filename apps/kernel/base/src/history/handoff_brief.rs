@@ -21,18 +21,23 @@ impl OperationalHistoryStore {
         session_id: &str,
         agent_id: &str,
     ) -> Result<(), DaemonError> {
-        self.retry_direct_sqlite_write(
+        let session_owned = session_id.to_string();
+        let agent_owned = agent_id.to_string();
+        let bytes = session_owned.len().saturating_add(agent_owned.len());
+        self.enqueue_direct_sqlite_write(
             Some(session_id),
             "invalidate handoff brief",
-            |connection| {
+            bytes,
+            move |connection| {
                 connection
                     .execute(
                         "DELETE FROM history_agent_handoff_briefs WHERE session_id = ?1 AND agent_id = ?2",
-                        params![session_id, agent_id],
+                        params![session_owned, agent_owned],
                     )
                     .map(|_| ())
             },
         )
+        .map(|_| ())
     }
 
     pub fn load_agent_handoff_brief(
@@ -65,27 +70,35 @@ impl OperationalHistoryStore {
         brief: &AgentHandoffBrief,
     ) -> Result<(), DaemonError> {
         let now = unix_epoch_ms() as i64;
-        self.retry_direct_sqlite_write(Some(session_id), "save handoff brief", |connection| {
-            connection
-                .execute(
-                    "INSERT INTO history_agent_handoff_briefs
-                         (session_id, agent_id, covered_through_sequence, brief, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT (session_id, agent_id) DO UPDATE SET
-                         covered_through_sequence = excluded.covered_through_sequence,
-                         brief = excluded.brief,
-                         updated_at_ms = excluded.updated_at_ms
-                     WHERE excluded.covered_through_sequence >= covered_through_sequence",
-                    params![
-                        session_id,
-                        agent_id,
-                        brief.covered_through_sequence as i64,
-                        brief.brief,
-                        now
-                    ],
-                )
-                .map(|_| ())
-        })
+        let session_owned = session_id.to_string();
+        let agent_owned = agent_id.to_string();
+        let covered = brief.covered_through_sequence as i64;
+        let brief_text = brief.brief.clone();
+        let bytes = session_owned
+            .len()
+            .saturating_add(agent_owned.len())
+            .saturating_add(brief_text.len());
+        self.enqueue_direct_sqlite_write(
+            Some(session_id),
+            "save handoff brief",
+            bytes,
+            move |connection| {
+                connection
+                    .execute(
+                        "INSERT INTO history_agent_handoff_briefs
+                             (session_id, agent_id, covered_through_sequence, brief, updated_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT (session_id, agent_id) DO UPDATE SET
+                             covered_through_sequence = excluded.covered_through_sequence,
+                             brief = excluded.brief,
+                             updated_at_ms = excluded.updated_at_ms
+                         WHERE excluded.covered_through_sequence >= covered_through_sequence",
+                        params![session_owned, agent_owned, covered, brief_text, now],
+                    )
+                    .map(|_| ())
+            },
+        )
+        .map(|_| ())
     }
 }
 

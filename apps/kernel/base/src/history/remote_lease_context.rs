@@ -38,10 +38,21 @@ impl OperationalHistoryStore {
         agent_id: &str,
         binding: &RemoteAgentBinding,
     ) -> Result<(), DaemonError> {
-        self.retry_direct_sqlite_write(
+        let session_owned = session_id.to_string();
+        let agent_owned = agent_id.to_string();
+        let worker_kernel_id = binding.worker_kernel_id.clone();
+        let execution_lease_id = binding.execution_lease_id.clone();
+        let leased_agent_id = binding.leased_agent_id.clone();
+        let bytes = session_owned.len()
+            + agent_owned.len()
+            + worker_kernel_id.len()
+            + execution_lease_id.len()
+            + leased_agent_id.len();
+        self.enqueue_direct_sqlite_write(
             Some(session_id),
             "mark remote lease context",
-            |connection| {
+            bytes,
+            move |connection| {
                 let tx = connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 tx.execute(
@@ -51,11 +62,11 @@ impl OperationalHistoryStore {
             execution_lease_id = excluded.execution_lease_id,
             leased_agent_id = excluded.leased_agent_id, replay_prompt_id = NULL",
                     params![
-                        session_id,
-                        agent_id,
-                        binding.worker_kernel_id,
-                        binding.execution_lease_id,
-                        binding.leased_agent_id
+                        session_owned,
+                        agent_owned,
+                        worker_kernel_id,
+                        execution_lease_id,
+                        leased_agent_id
                     ],
                 )?;
                 tx.execute(
@@ -65,16 +76,17 @@ impl OperationalHistoryStore {
             execution_lease_id = excluded.execution_lease_id,
             leased_agent_id = excluded.leased_agent_id",
                     params![
-                        session_id,
-                        agent_id,
-                        binding.worker_kernel_id,
-                        binding.execution_lease_id,
-                        binding.leased_agent_id
+                        session_owned,
+                        agent_owned,
+                        worker_kernel_id,
+                        execution_lease_id,
+                        leased_agent_id
                     ],
                 )?;
                 tx.commit()
             },
         )
+        .map(|_| ())
     }
 
     /// A recreated lease's worker history starts at its recreation, so every
@@ -85,10 +97,21 @@ impl OperationalHistoryStore {
         agent_id: &str,
         binding: &RemoteAgentBinding,
     ) -> Result<(), DaemonError> {
-        self.retry_direct_sqlite_write(
+        let session_owned = session_id.to_string();
+        let agent_owned = agent_id.to_string();
+        let worker_kernel_id = binding.worker_kernel_id.clone();
+        let execution_lease_id = binding.execution_lease_id.clone();
+        let leased_agent_id = binding.leased_agent_id.clone();
+        let bytes = session_owned.len()
+            + agent_owned.len()
+            + worker_kernel_id.len()
+            + execution_lease_id.len()
+            + leased_agent_id.len();
+        self.enqueue_direct_sqlite_write(
             Some(session_id),
             "rearm remote lease context",
-            |connection| {
+            bytes,
+            move |connection| {
                 connection
                     .execute(
                         "INSERT INTO remote_lease_context_pending (session_id, agent_id, worker_kernel_id, execution_lease_id, leased_agent_id)
@@ -97,16 +120,17 @@ impl OperationalHistoryStore {
             AND execution_lease_id = ?4 AND leased_agent_id = ?5
             ON CONFLICT (session_id, agent_id) DO UPDATE SET replay_prompt_id = NULL",
                         params![
-                            session_id,
-                            agent_id,
-                            binding.worker_kernel_id,
-                            binding.execution_lease_id,
-                            binding.leased_agent_id
+                            session_owned,
+                            agent_owned,
+                            worker_kernel_id,
+                            execution_lease_id,
+                            leased_agent_id
                         ],
                     )
                     .map(|_| ())
             },
         )
+        .map(|_| ())
     }
 
     pub fn remote_lease_context_pending(
@@ -142,26 +166,40 @@ impl OperationalHistoryStore {
         binding: &RemoteAgentBinding,
         prompt_id: Option<&str>,
     ) -> Result<(), DaemonError> {
-        self.retry_direct_sqlite_write(
+        let session_owned = session_id.to_string();
+        let agent_owned = agent_id.to_string();
+        let worker_kernel_id = binding.worker_kernel_id.clone();
+        let execution_lease_id = binding.execution_lease_id.clone();
+        let leased_agent_id = binding.leased_agent_id.clone();
+        let prompt_owned = prompt_id.map(str::to_string);
+        let bytes = session_owned.len()
+            + agent_owned.len()
+            + worker_kernel_id.len()
+            + execution_lease_id.len()
+            + leased_agent_id.len()
+            + prompt_owned.as_ref().map_or(0, String::len);
+        self.enqueue_direct_sqlite_write(
             Some(session_id),
             "record remote lease replay",
-            |connection| {
+            bytes,
+            move |connection| {
                 connection
                     .execute(
                         "UPDATE remote_lease_context_pending SET replay_prompt_id = ?6
             WHERE session_id = ?1 AND agent_id = ?2 AND worker_kernel_id = ?3 AND execution_lease_id = ?4 AND leased_agent_id = ?5",
                         params![
-                            session_id,
-                            agent_id,
-                            binding.worker_kernel_id,
-                            binding.execution_lease_id,
-                            binding.leased_agent_id,
-                            prompt_id
+                            session_owned,
+                            agent_owned,
+                            worker_kernel_id,
+                            execution_lease_id,
+                            leased_agent_id,
+                            prompt_owned
                         ],
                     )
                     .map(|_| ())
             },
         )
+        .map(|_| ())
     }
 
     pub fn clear_remote_lease_context_if_replayed(
@@ -172,19 +210,31 @@ impl OperationalHistoryStore {
         leased_agent_id: &str,
         prompt_id: &str,
     ) -> Result<(), DaemonError> {
-        self.retry_direct_sqlite_write(
+        let session_owned = session_id.to_string();
+        let agent_owned = agent_id.to_string();
+        let worker_owned = worker_kernel_id.to_string();
+        let leased_owned = leased_agent_id.to_string();
+        let prompt_owned = prompt_id.to_string();
+        let bytes = session_owned.len()
+            + agent_owned.len()
+            + worker_owned.len()
+            + leased_owned.len()
+            + prompt_owned.len();
+        self.enqueue_direct_sqlite_write(
             Some(session_id),
             "clear accepted remote lease replay",
-            |connection| {
+            bytes,
+            move |connection| {
                 connection
                     .execute(
                         "DELETE FROM remote_lease_context_pending
             WHERE session_id = ?1 AND agent_id = ?2 AND worker_kernel_id = ?3 AND leased_agent_id = ?4 AND replay_prompt_id = ?5",
-                        params![session_id, agent_id, worker_kernel_id, leased_agent_id, prompt_id],
+                        params![session_owned, agent_owned, worker_owned, leased_owned, prompt_owned],
                     )
                     .map(|_| ())
             },
         )
+        .map(|_| ())
     }
 
     #[cfg(any(test, feature = "test-support"))]
