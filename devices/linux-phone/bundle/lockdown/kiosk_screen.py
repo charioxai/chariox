@@ -710,6 +710,10 @@ class ScreenController:
         self._page_lock_is_old = self._page_lock_is_old and self.page_lock
         if self.page_call:
             self._end_talk()
+        if not self.page_reports and reported and self._talk_started_unlocked:
+            # Page crashed or closed mid-talk: clear local kiosk talk state + talk_pressed_ms
+            # (kernel ignores bare talk_pressed_ms=None without talk_stop_ms) so Power once blanks & locks.
+            self._end_talk()
         if not self.locked:
             return None
         if self.page_lock and not self._page_lock_is_old:
@@ -749,12 +753,10 @@ class ScreenController:
         if listens and self.talking and self._talk_started_unlocked:
             self._saw_page_listens = True
         elif not listens and self.talking and self._talk_started_unlocked and self._saw_page_listens:
-            # Row 3370: the page losing its listening sign is not the person pressing Power.
-            # Clear local kiosk state so a later Power press locks cleanly if talk ended,
-            # without writing talk_pressed_ms=None or talk_stop_ms to stop kernel talk.
-            self.talking = False
-            self._talk_started_unlocked = False
-            self._saw_page_listens = False
+            # Row 3370: clear local kiosk state + talk_pressed_ms without writing talk_stop_ms
+            # (Power). The kernel ignores bare talk_pressed_ms=None while Talk keeps running,
+            # and a later Power press blanks (DarkScreen) to stop Talk and lock cleanly.
+            self._end_talk()
         if self.locked and not self.screen_off:
             self._arm_idle(now)
 
