@@ -1841,7 +1841,7 @@ export class Mirror2 {
       this.cancelPostScrollRehover(stream);
       // Observer copy numbers start at a random value in each document.
       stream.snapshotCopy = undefined;
-      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.domBulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
+      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.domBulkSeq = 0; stream.inViewPending = false; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false; stream.inkStills = new Set(); stream.dormantInkStills = new Set(); stream.videoReadyGen = 0; stream.videoStills = new Set(); stream.unreadableStills = new Map();
@@ -2618,10 +2618,11 @@ export class Mirror2 {
   // A packet's resource budget; smaller within a second of viewer input.
   // Resource bytes ride a packet without DOM changes, a streaming viewport-first rest, or (P9) any packet without recent
   // input: a settling document's images then follow its DOM in the same packets, and an echo never queues behind them.
-  // Right after a scroll, keep active continuation packets free of large resource batches so deferred
-  // viewport sections clear immediately instead of waiting behind 128 KB image slices.
+  // Right after a scroll while in-viewport deferred DOM is still waiting, keep active continuation
+  // packets free of large resource batches so visible sections clear immediately; once visible sections
+  // finish, offscreen continuations and non-scroll loads ride resources as usual.
   resourcesRide(stream, source) {
-    if ((Date.now() - (stream.scrollInputAt ?? 0)) < 2000 && source?.ops?.some(op => op.continued)) return false;
+    if (Date.now() - (stream.scrollInputAt ?? 0) < QUIET_MS && (stream.inViewPending === true || source?.in_view_pending === true) && source?.ops?.some(op => op.continued)) return false;
     return this.empty(stream, source) || this.streamingRest(stream, source) || !this.recentInput(stream);
   }
   // DOM mutations that can introduce elements or selector states whose rules were pruned from first-paint CSS.
@@ -2736,12 +2737,16 @@ export class Mirror2 {
     if (tilesBytes >= BULK_PACKET_BYTES) return true;
     const domBytes = (packet.ops?.length ? Buffer.byteLength(JSON.stringify(packet.ops)) : 0)
       + (packet.sheets?.length ? Buffer.byteLength(JSON.stringify(packet.sheets)) : 0);
-    return domBytes >= BULK_PACKET_BYTES * 3;
+    return domBytes >= BULK_PACKET_BYTES;
+  }
+  inViewScrollWindow(stream) {
+    return stream.header?.snapshot_complete === 'false' && stream.inViewPending === true && Date.now() - (stream.scrollInputAt ?? 0) < QUIET_MS;
   }
   resourcesReady(stream) {
-    // Do not pipeline new image batches behind an unacknowledged post-reset DOM bulk packet,
-    // otherwise images fill the WAN pipe ahead of the next in-viewport continuation chunk.
-    if (!this.domBulkReady(stream) && (stream.domBulkSeq ?? 0) > (stream.resetAt ?? 0)) return false;
+    // Only pause image pipelining behind an unacknowledged post-reset DOM bulk packet during a recent
+    // scroll while in-viewport deferred DOM is still pending; non-scroll loads and settled/offscreen
+    // views keep main's full resourcePipelineBytes pipelining.
+    if (!this.domBulkReady(stream) && (stream.domBulkSeq ?? 0) > (stream.resetAt ?? 0) && this.inViewScrollWindow(stream)) return false;
     return this.recentInput(stream) ? this.bulkReady(stream) : this.inflightBulkBytes(stream) < this.resourcePipelineBytes(stream);
   }
   sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
@@ -2775,6 +2780,7 @@ export class Mirror2 {
   // Resource bytes are kept by the renderer for the document's lifetime: a
   // same-document reset (lost base) does not send them again.
   register(stream, source) {
+    if (source && 'snapshot_complete' in source) stream.inViewPending = source.in_view_pending === true;
     for (const descriptor of source?.resources ?? []) if (!stream.resources.has(descriptor.key)) stream.resources.set(descriptor.key, { ...descriptor, state: 'new', tries: 0, sent: false });
     if (opsMayNeedFontGlyphs(source?.ops)) stream.fontsDirty = true;
   }
@@ -2987,10 +2993,11 @@ export class Mirror2 {
     let near = null, moving = false, stamp = null;
     const stampKey = viewportOnly ? 'shownStamp' : 'nearStamp';
     if (!slot && stream && due.some(entry => entry.kind !== 'font')) {
-      // While sections are still arriving, keep offscreen images out of the scroll path.
-      // Include the margin in the cache key so backfill resumes even without a new packet.
-      const scrolling = stream.header?.snapshot_complete === 'false' && Date.now() - (stream.scrollInputAt ?? 0) < QUIET_MS;
-      const margin = viewportOnly || scrolling ? 0 : NEAR_PX;
+      // Defer offscreen NEAR_PX image lookahead only while an in-viewport section is actively pending
+      // right after a scroll; as soon as visible sections finish, resume NEAR_PX lookahead immediately
+      // so near-bottom photos are fetched before reaching the bottom.
+      const deferOffscreen = this.inViewScrollWindow(stream);
+      const margin = viewportOnly || deferOffscreen ? 0 : NEAR_PX;
       const expiredPending = due.some(entry => entry.state === 'waiting' && entry.pendingUntil > 0 && Date.now() >= entry.pendingUntil);
       stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${expiredPending}|${margin}`;
       if (stamp === stream[stampKey]) return [];

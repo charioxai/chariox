@@ -3140,7 +3140,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         return count;
       };
-      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: viewportComplete } : {}), ...(blockingSheets ? { blocking_sheets: true } : {}), ...(pendingImports ? { pending_imports: true } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, opaque_count: activeOpaqueCount(), closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying, ...(videoReadyGen ? { video_ready_gen: videoReadyGen } : {}) };
+      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: viewportComplete } : {}), ...(continuation && deferral?.walked && continuation.hasInView?.() ? { in_view_pending: true } : {}), ...(blockingSheets ? { blocking_sheets: true } : {}), ...(pendingImports ? { pending_imports: true } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, opaque_count: activeOpaqueCount(), closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying, ...(videoReadyGen ? { video_ready_gen: videoReadyGen } : {}) };
     };
     // The next pruned sheet's full text, while its node still has that text (a changed sheet already sent its own).
     const fullSheet = () => { for (const [id, text] of fullSheets) { fullSheets.delete(id); if (styleNodes.get(id)?.text === text) return { id, css: text }; } return null; };

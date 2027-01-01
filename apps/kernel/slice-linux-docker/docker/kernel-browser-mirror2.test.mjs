@@ -3153,7 +3153,7 @@ test('holdBulk bounds child frame drain and pending fonts while still delivering
   browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]), whenDocumentMoves: () => ({ promise: new Promise(() => {}), cancel() {} }) },
  };
  const stream = {
-  id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 1, bulkSeq: 2, document_id: 'D1', policy, fallback: null,
+  id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 1, bulkSeq: 2, domBulkSeq: 2, document_id: 'D1', policy, fallback: null,
   header: {}, resources: new Map([['r1', { key: 'r1', kind: 'font', state: 'new', url: 'https://example.com/a.woff2' }]]),
   attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
   tileKeys: '', chain: Promise.resolve(), world, deferredSheets: [], deferredAt: 0, loadedCount: 1, inputAt: 0,
@@ -3241,7 +3241,7 @@ test('actual MirrorFrames.drain holds child stylesheets while bulkSeq is unacked
  };
  const childEntry = { slot: 1, owner: 'n5', child: childWorld, loaderId: 'C1', hostSlot: 0, depth: 1, documentId: 'n1000000001', scroll: '[0,0]', fragment: null, focus: { focused: null, focus_visible: false, selection: null }, playing: false, pendingSheets: [] };
  const stream = {
-  id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 1, bulkSeq: 2, document_id: 'D1', policy, fallback: null,
+  id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 1, bulkSeq: 2, domBulkSeq: 2, document_id: 'D1', policy, fallback: null,
   header: {}, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(),
   frames: new Map([['n5', childEntry]]), frameSlots: new Map([[1, childEntry]]), frameSlot: 1,
   tileKeys: '', chain: Promise.resolve(), world, deferredSheets: [], deferredAt: 0, loadedCount: 1, inputAt: 0,
