@@ -6,12 +6,10 @@ import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
 import test from "node:test"
 import { act } from "react"
-import type { AgentRef, KernelId, Navigator } from "@chariox/terminal-domain"
-import { clearProviderRegistry, createStore, registeredProviders, setProviderRegistry } from "@chariox/terminal-domain"
+import type { KernelId } from "@chariox/terminal-domain"
 import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
 import { appears } from "./appears-test-support.js"
-import { PromptSettings } from "./prompt-settings.js"
 import { type FakeKernel, mount } from "./shell-test-support.js"
 import { phonePromptStyles } from "./phone-prompt-styles.js"
 import { promptBarStyles } from "./prompt-bar-styles.js"
@@ -260,132 +258,158 @@ test("row 2992: choosing Speed = Fast in the New Room popup immediately shows th
   )
 })
 
-test("row 2992: folded Room bar shortens machine first, keeps main and drill whole while space permits, and leaves zero empty gap when a word hides", async t => {
-  const browser = await chrome(t)
-  if (!browser) return
+test("row 2992: FitName shares one observer per host and avoids subtree characterData observation on .system-bar", async t => {
   const dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chariox.test/" })
-  Object.defineProperty(dom.window.HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 300 })
-  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetWidth", { configurable: true, get: () => 900 })
+  let resizeInstances = 0
+  let mutationInstances = 0
+  const mutationOptions: MutationObserverInit[] = []
+  class FakeResizeObserver {
+    constructor(_cb: ResizeObserverCallback) { resizeInstances += 1 }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  class FakeMutationObserver {
+    constructor(_cb: MutationCallback) { mutationInstances += 1 }
+    observe(_target: Node, opts?: MutationObserverInit) { if (opts) mutationOptions.push(opts) }
+    disconnect() {}
+    takeRecords() { return [] }
+  }
+  Object.defineProperty(dom.window, "ResizeObserver", { configurable: true, writable: true, value: FakeResizeObserver })
+  Object.defineProperty(dom.window, "MutationObserver", { configurable: true, writable: true, value: FakeMutationObserver })
   const values: Record<string, unknown> = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true }
   const before = new Map(Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
   for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
-  const previousRegistry = registeredProviders()
-  setProviderRegistry([{ id: "codex", display_name: "Codex", hosts_third_party_models: false, backends: [{ id: "codex", label: "Codex" }] }])
   const host = dom.window.document.body.appendChild(dom.window.document.createElement("div"))
   const root = createRoot(host)
   t.after(async () => {
     await act(async () => { root.unmount() })
-    if (previousRegistry.length > 0) setProviderRegistry(previousRegistry)
-    else clearProviderRegistry()
     for (const [key, old] of before) {
       if (old) Object.defineProperty(globalThis, key, old)
       else delete (globalThis as Record<string, unknown>)[key]
     }
     dom.window.close()
   })
-  const catalog = {
-    connected: ["codex"],
-    default: { codex: "sonnet-ext" },
-    all: [{
-      id: "codex",
-      name: "Codex",
-      models: {
-        "sonnet-ext": { id: "sonnet-ext", name: "Sonnet 5.5 Extended", status: "active", variants: { high: {} }, service_tiers: [{ id: "priority", name: "Fast" }] },
-      },
-    }],
-  }
-  const account = { owner_user_id: "u", provider: "codex", profile_id: "drill", label: "drill", origin: "default", is_default: true, auth_state: "authenticated" }
-  const config = { provider: "codex", accountProfile: "drill", model: "sonnet-ext", effort: "high", serviceTier: "priority", mode: "build", permission: "yolo", worktree: "/tmp/work", workspaceId: "/tmp/work" }
-  const empty = createStore(new Map())
-  const navigator = {
-    launch: createStore({ byKernel: { k1: { catalog: { catalog, accounts: [account], revisions: null } } } }),
-    kernels: createStore({ byId: { k1: { id: "k1", name: "studio-worker-eu-west (20A7)", link: { state: "ready", protocol: 9999 }, connectivity: { state: "connected", protocol: 9999 } } }, order: ["k1"] }),
-    warmLaunch: () => {},
-    rememberAgentConfiguration: () => {},
-    prompts: {
-      configurationSnapshot: () => config,
-      configuration: async () => config,
-      withPendingSettings: (_agent: AgentRef, value: unknown) => value,
-      pendingSettings: empty,
-      afterTurn: empty,
-      configurationChanges: createStore(null),
-      appliesAfterTurn: () => false,
-    },
-  } as unknown as Navigator
-  const agent: AgentRef = { kernelId: "k1" as KernelId, sessionId: "r1", agentId: "a1" }
+  const { FitName } = await import("./fit-name.js")
   await act(async () => {
     root.render(
-      <div className="terminal-os">
-        <div className="shell">
-          <div className="prompt-bar">
-            <div className="prompt-controls">
-              <div className="prompt-controls-settings">
-                <PromptSettings navigator={navigator} agent={agent} kernelName="studio-worker-eu-west (20A7)" workspaceLocation={{ kind: "branch", label: "main" }} working={false} />
-              </div>
-            </div>
-          </div>
-        </div>
+      <div className="system-bar">
+        <button type="button"><FitName>work</FitName></button>
+        <button type="button"><FitName>main</FitName></button>
+        <button type="button"><FitName>drill</FitName></button>
       </div>,
     )
   })
-  assert.ok(host.querySelector('.prompt-settings-collapsed [data-prompt-config-field="account"]'), "folded Room line includes account chip")
-  assert.ok(host.querySelector('.prompt-settings-collapsed [data-prompt-config-field="worktree"]'), "folded Room line includes branch chip")
-  assert.ok(host.querySelector('.prompt-settings-collapsed [data-prompt-config-field="workspace"]'), "folded Room line includes folder chip")
-  assert.ok(host.querySelector('.prompt-settings-collapsed .machine-name-split'), "folded Room line includes split machine chip")
-  const html = `<!doctype html><html data-theme="light"><head><style>${stylesheet}${terminalOsStyles}${prototypeStyles}${promptBarStyles}${phonePromptStyles}</style></head><body>${host.innerHTML}</body></html>`
+  assert.equal(resizeInstances, 1, "multiple FitName instances in one host share a single ResizeObserver")
+  assert.equal(mutationInstances, 1, "multiple FitName instances in one host share a single MutationObserver")
+  assert.equal(mutationOptions.length, 1)
+  assert.equal(Boolean(mutationOptions[0]!.subtree), false, "host MutationObserver must not enable subtree observation on .system-bar")
+  assert.equal(Boolean(mutationOptions[0]!.characterData), false, "host MutationObserver must not enable characterData observation on .system-bar")
+})
 
+test("row 2992: mounted folded Room bar shortens machine first, keeps main and drill whole while space permits, and leaves zero empty gap when any word or machine base hides", async t => {
+  const browser = await chrome(t)
+  if (!browser) return
+  const { build } = await import("esbuild")
+  const { fileURLToPath } = await import("node:url")
+  const distDir = fileURLToPath(new URL(".", import.meta.url))
+  const liveSrc = `
+    import { createElement } from "react"
+    import { createRoot } from "react-dom/client"
+    import { flushSync } from "react-dom"
+    import { createStore, setProviderRegistry } from "@chariox/terminal-domain"
+    import { builtInLook } from "@chariox/terminal-os-model"
+    import { paintLook } from "./theme-paint.js"
+    import { PromptSettings } from "./prompt-settings.js"
+    setProviderRegistry([{ id: "codex", display_name: "Codex", hosts_third_party_models: false, backends: [{ id: "codex", label: "Codex" }] }])
+    const catalog = {
+      connected: ["codex"],
+      default: { codex: "sonnet-ext" },
+      all: [{
+        id: "codex",
+        name: "Codex",
+        models: {
+          "sonnet-ext": { id: "sonnet-ext", name: "Sonnet 5.5 Extended", status: "active", variants: { high: {} }, service_tiers: [{ id: "priority", name: "Fast" }] },
+        },
+      }],
+    }
+    const account = { owner_user_id: "u", provider: "codex", profile_id: "drill", label: "drill", origin: "default", is_default: true, auth_state: "authenticated" }
+    const config = { provider: "codex", accountProfile: "drill", model: "sonnet-ext", effort: "high", serviceTier: "priority", mode: "build", permission: "yolo", worktree: "/tmp/work", workspaceId: "/tmp/work" }
+    const empty = createStore(new Map())
+    const navigator = {
+      launch: createStore({ byKernel: { k1: { catalog: { catalog, accounts: [account], revisions: null } } } }),
+      kernels: createStore({ byId: { k1: { id: "k1", name: "studio-worker-eu-west (20A7)", link: { state: "ready", protocol: 9999 }, connectivity: { state: "connected", protocol: 9999 } } }, order: ["k1"] }),
+      warmLaunch: () => {},
+      rememberAgentConfiguration: () => {},
+      prompts: {
+        configurationSnapshot: () => config,
+        configuration: async () => config,
+        withPendingSettings: (_agent, value) => value,
+        pendingSettings: empty,
+        afterTurn: empty,
+        configurationChanges: createStore(null),
+        appliesAfterTurn: () => false,
+      },
+    }
+    const agent = { kernelId: "k1", sessionId: "r1", agentId: "a1" }
+    export function mount() {
+      const root = createRoot(document.querySelector("#mount"))
+      flushSync(() => {
+        root.render(createElement("div", { className: "terminal-os" },
+          createElement("div", { className: "shell" },
+            createElement("div", { className: "prompt-bar" },
+              createElement("div", { className: "prompt-controls" },
+                createElement("div", { className: "prompt-controls-settings", style: { flex: "0 0 auto", width: "620px" } },
+                  createElement(PromptSettings, { navigator, agent, kernelName: "studio-worker-eu-west (20A7)", workspaceLocation: { kind: "branch", label: "main" }, working: false }),
+                ),
+              ),
+            ),
+          ),
+        ))
+      })
+      paintLook(document.querySelector(".terminal-os"), builtInLook("original"))
+    }
+  `
+  const bundled = await build({ stdin: { contents: liveSrc, resolveDir: distDir }, bundle: true, write: false, format: "iife", globalName: "liveFoldedPrompt", platform: "browser", define: { "process.env.NODE_ENV": '"production"' }, logLevel: "silent" })
   const tab = await browser.newPage({ viewport: { width: 1200, height: 800 } })
-  await tab.setContent(html)
-  // Run across viewport-equivalent settings widths (820..1000 step 20 => ~430..610px settings row) plus narrower widths where account/branch hide.
+  await tab.setContent(`<!doctype html><html data-theme="light"><head><style>${stylesheet}${terminalOsStyles}${prototypeStyles}${promptBarStyles}${phonePromptStyles}</style></head><body><div id="mount"></div></body></html>`)
+  await tab.addScriptTag({ content: bundled.outputFiles[0]!.text })
+  await tab.evaluate(() => document.fonts.ready)
+  await tab.evaluate(() => { (globalThis as unknown as { liveFoldedPrompt: { mount(): void } }).liveFoldedPrompt.mount() })
+  await tab.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+
+  // Run across viewport-equivalent settings widths (820..1000 step 20 => ~430..610px settings row) plus narrower widths where machine becomes suffix-only and account/branch hide.
   let sawMachineShortened = false
+  let sawMachineSuffixOnly = false
   let sawHiddenWithZeroGap = false
   for (let rowW = 620; rowW >= 300; rowW -= 20) {
-    const measured = await tab.evaluate(width => {
+    await tab.evaluate(width => {
       const row = document.querySelector<HTMLElement>(".prompt-bar .prompt-controls-settings")!
-      row.style.flex = "0 0 auto"
       row.style.width = `${width}px`
-      const line = row.querySelector<HTMLElement>(".prompt-settings-collapsed")!
-      // Mirror FitName and SplitMachineName runtime sync passes so hidden words collapse their empty box.
-      for (const split of line.querySelectorAll<HTMLElement>(".machine-name-split")) delete split.dataset.suffixOnly
-      for (const fit of line.querySelectorAll<HTMLElement>(".prompt-fit")) delete fit.dataset.hidden
-      const flexItemOf = (el: HTMLElement): HTMLElement => {
-        let cur: HTMLElement | null = el
-        while (cur && cur.parentElement && cur.parentElement !== line) cur = cur.parentElement
-        return cur ?? el
-      }
-      const shrinkOf = (el: HTMLElement) => {
-        const v = Number.parseFloat(getComputedStyle(flexItemOf(el)).flexShrink)
-        return Number.isFinite(v) ? v : 0
-      }
-      const orderedFits = [...line.querySelectorAll<HTMLElement>(".prompt-fit")].sort((a, b) => shrinkOf(b) - shrinkOf(a))
-      for (let pass = 0; pass < 3; pass += 1) {
-        for (const split of line.querySelectorAll<HTMLElement>(".machine-name-split")) {
-          const base = split.querySelector<HTMLElement>(".machine-name-base")
-          if (!base) continue
-          const sb = split.getBoundingClientRect(), bb = base.getBoundingClientRect()
-          if (sb.width > 0 && sb.height > 0 && bb.height > 0 && bb.top >= sb.bottom - 1) split.dataset.suffixOnly = "true"
-        }
-        for (const fit of orderedFits) {
-          const textEl = fit.firstElementChild as HTMLElement | null
-          const pb = fit.parentElement?.getBoundingClientRect()
-          if (!textEl || !pb || pb.width <= 0) continue
-          const fb = fit.getBoundingClientRect(), tb = textEl.getBoundingClientRect()
-          if (fb.height > 0 && tb.height > 0 && (fb.width <= 1 || tb.top >= fb.bottom - 1)) fit.dataset.hidden = "true"
-        }
-      }
+    }, rowW)
+    await tab.evaluate(() => new Promise<void>(r => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(() => r())), 25)))
+    const measured = await tab.evaluate(() => {
+      const line = document.querySelector<HTMLElement>(".prompt-settings-collapsed")!
       const measureChip = (sel: string, textSel: string) => {
         const btn = line.querySelector<HTMLElement>(sel)
         if (!btn) return null
         const br = btn.getBoundingClientRect()
         const cs = getComputedStyle(btn)
         const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight)
+        const gap = parseFloat(cs.columnGap || cs.gap || "0") || 0
         const icon = btn.querySelector<HTMLElement>(":scope > .icon, :scope > .kernel-status-dot")
-        const iconW = icon ? icon.getBoundingClientRect().width : 0
+        const ics = icon ? getComputedStyle(icon) : null
+        const iconW = icon ? icon.getBoundingClientRect().width + (parseFloat(ics!.marginLeft) || 0) + (parseFloat(ics!.marginRight) || 0) : 0
         const fit = btn.querySelector<HTMLElement>(".prompt-fit")
+        const split = btn.querySelector<HTMLElement>(".machine-name-split")
+        const suffix = split?.querySelector<HTMLElement>(".machine-name-suffix")
         const textEl = btn.querySelector<HTMLElement>(textSel)
-        const hiddenByAttr = fit?.dataset.hidden === "true" || textEl?.closest<HTMLElement>(".machine-name-split")?.dataset.suffixOnly === "true"
-        if (!textEl || hiddenByAttr) {
-          return { text: textEl?.textContent?.trim() ?? "", drawnW: 0, needsW: 0, truncated: false, gapPx: Math.round((br.width - (iconW + padX)) * 10) / 10 }
+        if (split?.dataset.suffixOnly === "true") {
+          const suffixW = suffix ? suffix.getBoundingClientRect().width : 0
+          return { text: textEl?.textContent?.trim() ?? "", suffixOnly: true, drawnW: 0, needsW: 0, truncated: false, gapPx: Math.round((br.width - (iconW + (suffixW > 0 ? gap + suffixW : 0) + padX)) * 10) / 10 }
+        }
+        if (!textEl || fit?.dataset.hidden === "true") {
+          return { text: textEl?.textContent?.trim() ?? "", suffixOnly: false, drawnW: 0, needsW: 0, truncated: false, gapPx: Math.round((br.width - (iconW + padX)) * 10) / 10 }
         }
         const clip = (fit ?? textEl.parentElement ?? btn).getBoundingClientRect()
         const tr = textEl.getBoundingClientRect()
@@ -394,7 +418,7 @@ test("row 2992: folded Room bar shortens machine first, keeps main and drill who
         const needsW = Math.round(textEl.scrollWidth * 10) / 10
         const truncated = onLine1 && textEl.scrollWidth > textEl.clientWidth + 1
         const gapPx = drawnW === 0 ? Math.round((br.width - (iconW + padX)) * 10) / 10 : 0
-        return { text: textEl.textContent?.trim() ?? "", drawnW, needsW, truncated, gapPx }
+        return { text: textEl.textContent?.trim() ?? "", suffixOnly: false, drawnW, needsW, truncated, gapPx }
       }
       return {
         machine: measureChip('[data-prompt-config-field="kernel"]', ".machine-name-base, .prompt-fit > span"),
@@ -402,10 +426,11 @@ test("row 2992: folded Room bar shortens machine first, keeps main and drill who
         branch: measureChip('[data-prompt-config-field="worktree"]', ".prompt-fit > span"),
         account: measureChip('[data-prompt-config-field="account"]', ".prompt-fit > span"),
       }
-    }, rowW)
+    })
     const { machine, folder, branch, account } = measured
     assert.ok(machine && folder && branch && account, `all four chips present at rowW=${rowW}: ${JSON.stringify(measured)}`)
     if (machine.truncated && machine.drawnW > 0) sawMachineShortened = true
+    if (machine.suffixOnly) sawMachineSuffixOnly = true
     // Machine must shorten/yield before account or branch drop their words.
     if (machine.drawnW > 0 && !machine.truncated) {
       assert.ok(branch.drawnW >= branch.needsW - 1 && branch.drawnW > 0, `branch "${branch.text}" dropped while machine unshortened at rowW=${rowW}: ${JSON.stringify(measured)}`)
@@ -415,8 +440,8 @@ test("row 2992: folded Room bar shortens machine first, keeps main and drill who
     if (account.drawnW > 0) {
       assert.ok(branch.drawnW > 0, `branch dropped while account still shown at rowW=${rowW}: ${JSON.stringify(measured)}`)
     }
-    // Any sign standing without its word must leave zero empty gap (<= 2px).
-    for (const [name, chip] of [["folder", folder], ["branch", branch], ["account", account]] as const) {
+    // Any sign standing without its word (including suffix-only machine) must leave zero empty gap (<= 2px).
+    for (const [name, chip] of [["machine", machine], ["folder", folder], ["branch", branch], ["account", account]] as const) {
       if (chip.drawnW === 0) {
         sawHiddenWithZeroGap = true
         assert.ok(chip.gapPx <= 2, `${name} left ${chip.gapPx}px empty gap when hidden at rowW=${rowW}: ${JSON.stringify(measured)}`)
@@ -424,6 +449,7 @@ test("row 2992: folded Room bar shortens machine first, keeps main and drill who
     }
   }
   assert.ok(sawMachineShortened, "sweep observed machine base shortened with ellipsis")
+  assert.ok(sawMachineSuffixOnly, "sweep observed machine collapsed cleanly to suffix-only")
   assert.ok(sawHiddenWithZeroGap, "sweep observed hidden word with zero empty gap")
   await tab.close()
 })

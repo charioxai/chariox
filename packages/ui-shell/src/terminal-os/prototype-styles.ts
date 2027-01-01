@@ -720,7 +720,8 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label),
 .terminal-os .prompt-settings-collapsed .prompt-setting-kernel { flex: 0 1e24 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
 .terminal-os .prompt-settings-collapsed .prompt-setting-account { flex: 0 1e18 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); overflow: hidden; }
 .terminal-os .prompt-settings-collapsed .prompt-setting-worktree { flex: 0 1e12 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
-.terminal-os .prompt-settings-collapsed .prompt-setting-kernel:has(.machine-name-split) { min-width: calc(var(--nav-compact-icon-size) + var(--density-gap) + var(--density-pad-inline) * 2 + 3.6em); }
+.terminal-os .prompt-settings-collapsed .prompt-setting-kernel:has(.machine-name-split:not([data-suffix-only="true"])) { min-width: calc(var(--nav-compact-icon-size) + var(--density-gap) + var(--density-pad-inline) * 2 + 3.6em); }
+.terminal-os .prompt-settings-collapsed .prompt-setting-kernel:has(.machine-name-split[data-suffix-only="true"]) { flex: 0 0 auto; min-width: max-content; }
 .terminal-os .prompt-settings-collapsed .prompt-settings-compact { display: grid; flex: 0 1 auto; grid-auto-flow: column; grid-template-columns: auto minmax(0, max-content); }
 .terminal-os .prompt-settings-collapsed .prompt-compact-model { grid-column: 2; }
 .terminal-os .agent-inline-pending { background: var(--surface-hover); color: transparent; user-select: none; }
