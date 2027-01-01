@@ -3,6 +3,7 @@
 
 //! The public feed is identical on every machine. A project and its dependencies are
 //! only used here, before the existing notification writer fans out to subscribers.
+pub mod archive;
 mod inventory;
 mod ranges;
 #[cfg(test)]
