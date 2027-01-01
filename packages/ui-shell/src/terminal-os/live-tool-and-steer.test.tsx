@@ -65,6 +65,16 @@ test("row 1964: a question about a standing command stays in sight above the con
   assert.ok(question.compareDocumentPosition(pane.querySelector(".agent-terminal")!) & Node.DOCUMENT_POSITION_FOLLOWING, "it stands above the conversation")
 })
 
+test("row 2628: disk waits explain automatic saving until space returns", () => {
+  const turn = { turn_id: "open", lifecycle: "open", started_at_ms: Date.now() } as SessionHistoryOutlineTurn
+  const liveness = readLiveness({ waiting_on: { kind: "provider", resource: "disk", since_ms: Date.now() } })
+  const waiting = renderToStaticMarkup(<TurnClock turn={turn} step="Working" liveness={liveness} />)
+  assert.match(waiting, /This computer’s disk is full, so Chariox will keep the answer and save it automatically when space is available/)
+  assert.doesNotMatch(waiting, /Working/)
+  const resumed = renderToStaticMarkup(<TurnClock turn={turn} step="Working" />)
+  assert.doesNotMatch(resumed, /disk is full/)
+})
+
 test("row 1477: TurnClock and ActivityRow show live elapsed time and 33s no-output wait note for running tools", () => {
   const now = Date.now()
   const turn = { turn_id: "t-open", lifecycle: "open", started_at_ms: now - 40_000 } as unknown as SessionHistoryOutlineTurn

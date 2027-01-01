@@ -772,6 +772,7 @@ pub struct KernelRuntimeOwnedState {
     pub event_connection_registry: crate::event_connection::EventConnectionRegistry,
     pub prompt_state_owner: crate::runtime::prompt_state::PromptStateOwner,
     pub active_turns: ActiveTurnStore,
+    provider_storage_waits: Arc<provider_storage_wait::ProviderStorageWaits>,
     pub prompt_activity: PromptActivityStore,
     pub provider_output_deadlines: ProviderOutputDeadlineStore,
     pub provider_stalls: Arc<std::sync::Mutex<BTreeMap<String, provider_stall::PublishedStall>>>,
@@ -1077,6 +1078,7 @@ pub use provider_login_state::{
 };
 pub mod provider_history_runtime;
 pub mod provider_mcp_continuation_runtime;
+mod provider_storage_wait;
 pub use provider_mcp_continuation_runtime::arms_catalog_reload;
 pub mod claude_trust_card;
 pub mod provider_mcp_task_continuation_runtime;
@@ -1920,6 +1922,7 @@ impl KernelRuntimeState {
                 claude_token_checks: Arc::default(),
                 prompt_state_owner,
                 active_turns,
+                provider_storage_waits: Default::default(),
                 prompt_activity,
                 provider_output_deadlines: ProviderOutputDeadlineStore::default(),
                 provider_stalls: Arc::default(),

@@ -168,3 +168,24 @@ fn the_independent_watchdog_detects_a_blocked_runtime_worker() {
         "control must detect a blocked executor before releasing the commit"
     );
 }
+
+#[test]
+fn row2628_history_writer_reports_a_full_disk_without_losing_the_error_kind() {
+    let scratch = scratch("history-full");
+    let store = OperationalHistoryStore::open(scratch.0.join("history.db")).unwrap();
+    let mut connection = Connection::open(store.path()).unwrap();
+    connection.execute_batch("PRAGMA max_page_count=1").unwrap();
+    let mut item = request(1);
+    item.records[0].event_json = serde_json::json!({"content":"a".repeat(512 * 1024)}).to_string();
+    let (sender, receiver) = mpsc::channel();
+    item.response = sender;
+    commit_operational_history_batch(
+        &mut connection,
+        vec![item],
+        &OperationalHistoryWriterHealth::default(),
+        &public_history::ProjectorSlot::default(),
+        &AtomicU64::default(),
+    );
+    let error = store.await_history_write(receiver).unwrap_err();
+    assert!(matches!(error, DaemonError::StorageFull { .. }), "{error}");
+}

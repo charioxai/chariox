@@ -700,7 +700,7 @@ struct OperationalHistoryWriteRecord {
 #[derive(Debug)]
 struct OperationalHistoryWriteRequest {
     records: Vec<OperationalHistoryWriteRecord>,
-    response: mpsc::Sender<Result<(), String>>,
+    response: mpsc::Sender<Result<(), DaemonError>>,
 }
 
 #[derive(Debug)]
@@ -1477,7 +1477,7 @@ impl OperationalHistoryStore {
     fn enqueue_history_records(
         &self,
         records: Vec<OperationalHistoryWriteRecord>,
-    ) -> Result<Receiver<Result<(), String>>, DaemonError> {
+    ) -> Result<Receiver<Result<(), DaemonError>>, DaemonError> {
         let (response, receiver) = mpsc::channel();
         self.writer
             .sender
@@ -1492,7 +1492,7 @@ impl OperationalHistoryStore {
 
     fn await_history_write(
         &self,
-        response: Receiver<Result<(), String>>,
+        response: Receiver<Result<(), DaemonError>>,
     ) -> Result<(), DaemonError> {
         let await_commit = || response.recv();
         let reply = if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
@@ -1502,9 +1502,7 @@ impl OperationalHistoryStore {
         } else {
             await_commit()
         };
-        reply
-            .map_err(|error| history_writer_error(error.to_string()))?
-            .map_err(history_writer_error)
+        reply.map_err(|error| history_writer_error(error.to_string()))?
     }
 
     // Caller holds the projection mutex. Every previously queued record is
@@ -1666,7 +1664,7 @@ fn commit_operational_history_batch(
             if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
                 health.refused_full.store(true, Ordering::Release);
             }
-            send_operational_history_batch_error(batch, error.to_string());
+            send_operational_history_batch_error(batch, error);
         }
     }
 }
@@ -1707,10 +1705,15 @@ fn retry_while_busy(
 
 fn send_operational_history_batch_error(
     batch: Vec<OperationalHistoryWriteRequest>,
-    message: String,
+    error: rusqlite::Error,
 ) {
     for request in batch {
-        let _ = request.response.send(Err(message.clone()));
+        let failure = if crate::durable_state::storage_full::is_storage_full(&error) {
+            DaemonError::StorageFull { volume: None }
+        } else {
+            history_writer_error(error.to_string())
+        };
+        let _ = request.response.send(Err(failure));
     }
 }
 

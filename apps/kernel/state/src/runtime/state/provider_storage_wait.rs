@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A full disk is a wait on the writer, not a new provider poll. The run lane
+//! keeps its original publication claims until it can publish, or Stop wins.
+use super::*;
+use crate::durable_state::storage_full::DurableWriterCondition;
+use crate::provider::FinishedProviderOutputPollJob;
+use std::sync::{Mutex as StdMutex, PoisonError};
+use tokio::time::Instant;
+
+#[derive(Default)]
+pub(super) struct ProviderStorageWaits(StdMutex<BTreeMap<String, Wait>>);
+
+struct Wait {
+    prompt_id: Option<String>,
+    jobs: Vec<FinishedProviderOutputPollJob>,
+    since_ms: u64,
+    after: Instant,
+    delay: Duration,
+    cancelled: bool,
+}
+
+impl ProviderStorageWaits {
+    pub(super) fn waiting_since(&self, run: &str) -> Option<u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(run)
+            .filter(|wait| !wait.cancelled)
+            .map(|wait| wait.since_ms)
+    }
+
+    pub(super) fn clear(&self, run: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(run);
+    }
+
+    pub(super) fn cancel(&self, run: &str, prompt: &str) -> bool {
+        let mut waits = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(wait) = waits
+            .get_mut(run)
+            .filter(|w| w.prompt_id.as_deref() == Some(prompt))
+        else {
+            return false;
+        };
+        wait.jobs.clear();
+        wait.cancelled = true;
+        wait.after = Instant::now();
+        true
+    }
+
+    pub(super) fn ready_runs(
+        &self,
+        ready: &mut BTreeSet<String>,
+        condition: DurableWriterCondition,
+    ) {
+        let now = Instant::now();
+        for (run, wait) in self.0.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            if condition == DurableWriterCondition::Writable && wait.after <= now {
+                ready.insert(run.clone());
+            } else {
+                ready.remove(run);
+            }
+        }
+    }
+
+    pub(super) fn resume(
+        &self,
+        run: &str,
+        condition: DurableWriterCondition,
+    ) -> Option<Vec<FinishedProviderOutputPollJob>> {
+        let mut waits = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(wait) = waits.get_mut(run) else {
+            return Some(Vec::new());
+        };
+        if condition != DurableWriterCondition::Writable || wait.after > Instant::now() {
+            return None;
+        }
+        Some(std::mem::take(&mut wait.jobs))
+    }
+}
+
+impl KernelRuntimeState {
+    pub(super) fn defer_for_storage(
+        &self,
+        session_id: &str,
+        run: &str,
+        jobs: Vec<FinishedProviderOutputPollJob>,
+    ) {
+        let owned = &self.owned;
+        let provider = owned.provider_store.get_run(run).ok();
+        let agent = provider.as_ref().and_then(|r| r.agent_instance_id());
+        let prompt = agent.and_then(|id| {
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&owned.session_store.get_session(session_id).ok()?, id)
+        });
+        let prompt_id = prompt.as_ref().map(|p| p.id().to_owned());
+        let mut waits = owned
+            .provider_storage_waits
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let first = !waits.contains_key(run);
+        let wait = waits.entry(run.to_owned()).or_insert_with(|| Wait {
+            prompt_id,
+            jobs: Vec::new(),
+            since_ms: crate::session::unix_epoch_ms(),
+            after: Instant::now(),
+            delay: Duration::from_secs(1),
+            cancelled: false,
+        });
+        if !wait.cancelled {
+            wait.jobs.extend(jobs);
+        }
+        // The durable writer probes its own volume. A separately full history
+        // volume has no such signal, so back off its probes to once a minute.
+        wait.after = Instant::now() + wait.delay;
+        wait.delay = (wait.delay * 2).min(Duration::from_secs(60));
+        drop(waits);
+        if first {
+            owned
+                .terminal_stream
+                .notify_terminal_projection_change(session_id);
+        }
+    }
+}

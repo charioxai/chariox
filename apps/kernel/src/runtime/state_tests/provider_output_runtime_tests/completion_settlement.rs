@@ -3897,15 +3897,35 @@ async fn deleting_a_prompted_sub_agent_still_fails_its_delegated_work() {
 /// the agent busy for good.
 #[tokio::test]
 async fn g18_completed_turn_settles_after_a_refused_durable_write() {
-    check_refused_turn_settlement(false).await;
+    check_refused_turn_settlement(Refusal::Writer).await;
 }
 
 #[tokio::test]
 async fn row2628_history_full_while_writing_the_answer_keeps_it_exactly_once() {
-    check_refused_turn_settlement(true).await;
+    check_refused_turn_settlement(Refusal::History).await;
 }
 
-async fn check_refused_turn_settlement(history_full: bool) {
+#[tokio::test]
+async fn row2628_history_full_keeps_the_provider_failure() {
+    check_refused_turn_settlement(Refusal::Failed).await;
+}
+
+#[tokio::test]
+async fn row2628_history_full_for_an_hour_mid_answer_preserves_order() {
+    check_refused_turn_settlement(Refusal::MidAnswer).await;
+}
+
+enum Refusal {
+    Writer,
+    History,
+    Failed,
+    MidAnswer,
+}
+
+async fn check_refused_turn_settlement(refusal: Refusal) {
+    let history_full = !matches!(refusal, Refusal::Writer);
+    let mid_answer = matches!(refusal, Refusal::MidAnswer);
+    let failure = matches!(refusal, Refusal::Failed);
     use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
     let temp = crate::test_support::TestTempDir::new("refused-settlement");
     let faults = temp.path();
@@ -3991,7 +4011,10 @@ async fn check_refused_turn_settlement(history_full: bool) {
                 } else {
                     Vec::new()
                 },
-                prompt_completed: true,
+                prompt_completed: !mid_answer,
+                explicit_provider_error: failure,
+                terminal_failure: failure.then(|| "provider stopped unexpectedly".to_string()),
+
                 ..crate::provider::ProviderPromptSignalBatch::default()
             })),
         );
@@ -4022,10 +4045,73 @@ async fn check_refused_turn_settlement(history_full: bool) {
         .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
         .await;
     if history_full {
-        // A completed batch flushes before settlement. Observe SQLite itself,
-        // even when the pump handles the error internally.
+        if mid_answer {
+            pumped.unwrap();
+            // An outline read can consume the failed job before the next poll.
+            assert!(matches!(
+                runtime.flush_provider_history(run.id()).await,
+                Err(crate::error::DaemonError::StorageFull { .. })
+            ));
+            history.limit_next_output_pages_for_test();
+            let result = runtime
+                .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
+                .await;
+            assert!(matches!(
+                result,
+                Err(crate::error::DaemonError::StorageFull { .. })
+            ));
+        } else {
+            assert!(matches!(
+                pumped,
+                Err(crate::error::DaemonError::StorageFull { .. })
+            ));
+        }
         assert!(history.observed_full_for_test(), "expected SQLITE_FULL");
         assert_eq!(copies(), 0);
+        let visible = runtime.owned.build_session_snapshot(session.id()).unwrap();
+        let activity = runtime.agent_activity_for_session(&visible);
+        assert!(matches!(
+            activity[agent.id()]
+                .liveness
+                .waiting_on
+                .as_ref()
+                .and_then(|wait| wait.resource.as_ref()),
+            Some(crate::runtime::process_resources::WaitReason::Disk)
+        ));
+        if mid_answer {
+            tokio::time::pause();
+            for _ in 0..60 {
+                tokio::time::advance(std::time::Duration::from_secs(60)).await;
+                history.limit_next_output_pages_for_test();
+                let ready =
+                    runtime.take_ready_provider_output_run_ids(crate::session::unix_epoch_ms());
+                assert!(ready.contains(run.id()));
+                runtime.pump_ready_provider_output_run(run.id()).await;
+                assert_eq!(copies(), 0);
+            }
+            tokio::time::advance(std::time::Duration::from_secs(60)).await;
+            tokio::time::resume();
+            runtime
+                .owned
+                .structured_output_records
+                .mark_poll_enqueued(run.id(), Some(prompt.id().to_owned()));
+            runtime
+                .owned
+                .provider_store
+                .write()
+                .push_finished_structured_output_poll_for_test(
+                    run.id().to_string(),
+                    Ok(Some(crate::provider::ProviderPromptSignalBatch {
+                        chunks: vec![crate::provider::ProviderPromptChunk {
+                            kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                            merge_key: Some("assistant-end".to_string()),
+                            bytes: b"second fragment".to_vec(),
+                        }],
+                        prompt_completed: true,
+                        ..crate::provider::ProviderPromptSignalBatch::default()
+                    })),
+                );
+        }
     } else {
         tokio::time::sleep(std::time::Duration::from_millis(
             crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 75,
@@ -4082,6 +4168,22 @@ async fn check_refused_turn_settlement(history_full: bool) {
             (1, false, false),
             "expected one answer, no active prompt and no Working task after space returns"
         );
+    }
+    if mid_answer {
+        let fragments: Vec<String> = db.prepare("SELECT content FROM history_events WHERE session_id=?1 AND content IN ('final output','second fragment') ORDER BY sequence").unwrap()
+            .query_map([session.id()],|row| row.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+        assert_eq!(fragments, ["final output", "second fragment"]);
+    }
+    if failure {
+        let state = runtime.owned.session_snapshot(session.id()).unwrap();
+        let activity = runtime.agent_activity_for_session(&state);
+        let completed = activity[agent.id()].last_completed_turn.as_ref().unwrap();
+        assert_eq!(
+            completed.settlement_status,
+            crate::git_observer::CompletedTurnSettlementStatus::Failed
+        );
+        let termination = completed.provider_termination.as_ref().unwrap();
+        assert_eq!(termination.reason, "provider stopped unexpectedly");
     }
     assert!(
         !active(&runtime),

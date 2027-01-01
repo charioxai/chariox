@@ -71,10 +71,27 @@ impl KernelRuntimeState {
         }
         let mut records = owned.structured_output_records.take(provider_run_id);
         let now_ms = crate::session::unix_epoch_ms();
-        for finished in owned
-            .provider_store
-            .drain_finished_structured_output_poll_jobs_for_run(provider_run_id)
-        {
+        let Some(mut pending) = owned.provider_storage_waits.resume(
+            provider_run_id,
+            owned.durable_state_store.writer_condition(),
+        ) else {
+            return Ok(records);
+        };
+        if self.provider_history_appends.has_refusal(provider_run_id) {
+            if let Err(error) = self.flush_provider_history(provider_run_id).await {
+                if matches!(error, DaemonError::StorageFull { .. }) {
+                    self.defer_for_storage(session_id, provider_run_id, pending);
+                }
+                return Err(error);
+            }
+        }
+        pending.extend(
+            owned
+                .provider_store
+                .drain_finished_structured_output_poll_jobs_for_run(provider_run_id),
+        );
+        let mut pending = pending.into_iter();
+        while let Some(finished) = pending.next() {
             let mut publication = finished.publication;
             let settlement_retry_attempt = finished.settlement_retry_attempt;
             let finished_run_id = finished.provider_run_id.clone();
@@ -404,20 +421,27 @@ impl KernelRuntimeState {
                             .structured_output_records
                             .mark_poll_enqueued(&finished_run_id, polled_prompt_id.clone());
                     }
+                    let job = crate::provider::FinishedProviderOutputPollJob {
+                        prompt_identity,
+                        provider_run_id: finished_run_id.clone(),
+                        result: Ok(Some(retry_poll_result)),
+                        publication,
+                        settlement_retry_attempt,
+                    };
+                    if matches!(error, DaemonError::StorageFull { .. }) {
+                        self.defer_for_storage(
+                            &run_session_id,
+                            &finished_run_id,
+                            std::iter::once(job).chain(pending).collect(),
+                        );
+                        return Ok(records);
+                    }
                     owned
                         .provider_store
-                        .schedule_finished_structured_output_poll_retry(
-                            crate::provider::FinishedProviderOutputPollJob {
-                                prompt_identity,
-                                provider_run_id: finished_run_id.clone(),
-                                result: Ok(Some(retry_poll_result)),
-                                publication,
-                                settlement_retry_attempt,
-                            },
-                        );
+                        .schedule_finished_structured_output_poll_retry(job);
                     crate::logging::warn_with_fields(
                         "durable_state.recovery",
-                        "deferred structured output resume persistence after durable write failure",
+                        "deferred structured output after a storage write failure",
                         serde_json::json!({
                             "provider_run_id": &finished_run_id,
                             "settlement_retry_attempt": settlement_retry_attempt.saturating_add(1),
@@ -428,7 +452,7 @@ impl KernelRuntimeState {
                 }
                 Err(error) => return Err(error),
             };
-            let applied = self
+            let applied = match self
                 .publish_prepared_owned_structured_output_batch(
                     &run_session_id,
                     &finished_run_id,
@@ -437,7 +461,20 @@ impl KernelRuntimeState {
                     &mut publication,
                     true,
                 )
-                .await?;
+                .await
+            {
+                Ok(applied) => applied,
+                Err(error) => {
+                    if matches!(error, DaemonError::StorageFull { .. }) && pending.len() != 0 {
+                        self.defer_for_storage(
+                            &run_session_id,
+                            &finished_run_id,
+                            pending.collect(),
+                        );
+                    }
+                    return Err(error);
+                }
+            };
             if is_requested_run {
                 records.extend(applied);
             } else {
@@ -516,6 +553,7 @@ impl KernelRuntimeState {
                 .settle_owned_provider_prompt(session_id, provider_run_id, false, false, false)
                 .await?;
         }
+        owned.provider_storage_waits.clear(provider_run_id);
         Ok(records)
     }
 
@@ -836,6 +874,9 @@ impl KernelRuntimeState {
                 )?;
             }
         }
+        // Accounting can be the first history write to hit a full disk.
+        // Keep the entire batch eligible for retry until that write succeeds.
+        owned.record_provider_usage(session_id, provider_run_id, &poll_result)?;
         Ok(poll_result)
     }
 
@@ -1288,6 +1329,27 @@ impl KernelRuntimeState {
         {
             if let Err(error) = self.flush_provider_history(provider_run_id).await {
                 if matches!(error, DaemonError::StorageFull { .. }) {
+                    // The ordered writer owns these rows. Replaying the poll here
+                    // would publish them twice. Abort has its own flush loop.
+                    if !settle_prompt {
+                        return Ok(records);
+                    }
+                    self.defer_for_storage(session_id, provider_run_id, Vec::new());
+                    if let Some(message) = terminal_failure.as_ref() {
+                        owned.structured_output_records.retain_terminal_outcome(
+                            provider_run_id,
+                            prompt_metadata.prompt_id.clone(),
+                            message.clone(),
+                            provider_termination.clone(),
+                            failure.clone(),
+                            suppress_opencode_compaction_replay,
+                        );
+                    }
+                    if prompt_completed
+                        || (terminal_failure.is_some() && prompt_metadata.prompt_id.is_some())
+                    {
+                        owned.retry_failed_prompt_settlement(provider_run_id, true);
+                    }
                     return Err(error);
                 }
                 history_flush_failed = true;

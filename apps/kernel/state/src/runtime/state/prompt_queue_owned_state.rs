@@ -403,8 +403,8 @@ impl KernelRuntimeOwnedState {
         )
     }
 
-    /// Stores a stop that just marked the turn `before`. One that is not stored never happened: the
-    /// turn is as before, so the next Stop is a first one again and not taken for a repeated one.
+    /// A turn already waiting on storage can keep a Stop in memory until the
+    /// writer recovers. Other failed stops roll back to the prior turn.
     pub fn store_begun_cancellation(
         &self,
         session_id: &str,
@@ -412,6 +412,28 @@ impl KernelRuntimeOwnedState {
         before: &crate::session::PromptQueueItem,
     ) -> Result<(), DaemonError> {
         let stored = self.mirror_prompt_owner_agent_state(session_id, agent_id);
+        if stored.is_ok() || matches!(stored, Err(DaemonError::StorageFull { .. })) {
+            if let Some(run) = self
+                .provider_store
+                .get_latest_run_for_agent(session_id, agent_id)
+            {
+                if self.provider_storage_waits.cancel(run.id(), before.id()) {
+                    self.structured_output_records.stop_polling(run.id());
+                    self.structured_output_records
+                        .take_in_flight_prompt_id(run.id());
+                    self.retry_failed_prompt_settlement(run.id(), true);
+                    self.terminal_stream.record_notice(
+                        session_id,
+                        Some(run.id()),
+                        Some(agent_id),
+                        self.attachment_store
+                            .list_session_attachment_ids(session_id),
+                        "Stopped. The stop will be saved when disk space is available.",
+                    );
+                    return Ok(());
+                }
+            }
+        }
         if stored.is_err() {
             let _writes = self.prompt_state_owner.lock_prompt_state_writes();
             let session = self.session_store.get_session(session_id)?;

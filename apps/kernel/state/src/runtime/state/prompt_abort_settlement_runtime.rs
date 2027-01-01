@@ -402,6 +402,7 @@ impl KernelRuntimeState {
         dispatch: &crate::app::KernelPromptAbortDispatch,
         replace_run: bool,
     ) {
+        let mut storage_delay = Duration::from_secs(1);
         let cleanup_started = std::time::Instant::now();
         loop {
             match self.finish_owned_prompt_abort(dispatch, replace_run).await {
@@ -421,6 +422,11 @@ impl KernelRuntimeState {
                     {
                         self.prompt_abort_cleanup_notices.clear(dispatch);
                         break;
+                    }
+                    if matches!(error, DaemonError::StorageFull { .. }) {
+                        tokio::time::sleep(storage_delay).await;
+                        storage_delay = (storage_delay * 2).min(Duration::from_secs(60));
+                        continue;
                     }
                     // A stop, reap, or output handoff still in progress retries quietly and, once
                     // slow, says so once; a real failure is reported once, whenever it comes.
