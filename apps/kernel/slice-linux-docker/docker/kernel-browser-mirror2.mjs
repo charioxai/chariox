@@ -2790,6 +2790,9 @@ export class Mirror2 {
     if (typeof this.regions?.hasPresentedDisplay === 'function') return this.regions.hasPresentedDisplay(stream, id);
     return Boolean(this.regions?.hasActiveDisplay?.(stream, id));
   }
+  hasStartingRegion(stream, id) {
+    return Boolean(this.regions?.hasActiveDisplay?.(stream, id)) && !this.hasPresentedRegion(stream, id);
+  }
   scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SETTLE_MS; }
   scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
   tilesDue(stream) { return this.scrollTilesDue(stream) || (this.hasUnbackedTiles(stream) || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream); }
@@ -3444,6 +3447,7 @@ export class Mirror2 {
     // Regions whose viewer still is a real picture (not CLEAR_STILL): a clear readback replaces one only when proven (own.flat).
     if (reset || !stream.realStills) stream.realStills = new Set();
     if (reset || !stream.maskedVideoStills) stream.maskedVideoStills = new Set();
+    if (reset || !stream.deferredVideoShots) stream.deferredVideoShots = new Set();
     // Closed-root hosts whose viewer currently draws an external ink still (`b.ink`) and hosts cleared once their modal closed.
     if (reset || !stream.inkStills) stream.inkStills = new Set();
     if (reset || !stream.dormantInkStills) stream.dormantInkStills = new Set();
@@ -3454,6 +3458,7 @@ export class Mirror2 {
     // until their size, attributes, video decode gen, or discrete page input changes (or document resets).
     if (reset || !stream.unreadableStills) stream.unreadableStills = new Map();
     const visibleIds = new Set(boxes.map(b => b.id));
+    for (const id of stream.deferredVideoShots) if (!visibleIds.has(id)) stream.deferredVideoShots.delete(id);
     const missingInk = !reset && stream.inkStills.size ? [...stream.inkStills].filter(id => !visibleIds.has(id)) : [];
     const hasPendingVideoEvictions = !reset && (stream.videoStills?.size ?? 0) > MAX_NEAR_VIDEO_STILLS;
     if (!boxes.length && !nearVideos.length && !hasPendingVideoEvictions && !missingInk.length) {
@@ -3497,6 +3502,7 @@ export class Mirror2 {
       stream.tileHashes.delete(id);
       stream.realStills.delete(id);
       stream.maskedVideoStills.delete(id);
+      stream.deferredVideoShots.delete(id);
       stream.opaqueStills.delete(id);
       stream.unreadableStills.delete(id);
     };
@@ -3558,7 +3564,7 @@ export class Mirror2 {
       budget -= tile.data_base64.length;
       out.push({ node_id: id, ...tile });
       if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id);
-      if (tile.data_base64 === CLEAR_STILL) { stream.realStills.delete(id); stream.maskedVideoStills.delete(id); } else { stream.realStills.add(id); stream.unreadableStills.delete(id); }
+      if (tile.data_base64 === CLEAR_STILL) { stream.realStills.delete(id); stream.maskedVideoStills.delete(id); } else { stream.realStills.add(id); stream.unreadableStills.delete(id); stream.deferredVideoShots.delete(id); }
       return true;
     };
     if (missingInk.length) {
@@ -3590,7 +3596,7 @@ export class Mirror2 {
     // Row 448 + Row 2961: when unpresented regions exceed 60% of the viewport on a headed display, keep one compact
     // elementPixels start picture where a video or canvas gives its own pixels (!realStills.has(id)), and never
     // fall through to a whole-page Page.captureScreenshot (shots).
-    if (!reset) boxes = boxes.filter(b => !this.hasPresentedRegion(stream, b.id));
+    if (!reset) boxes = boxes.filter(b => !this.hasPresentedRegion(stream, b.id) || (b.video && !stream.realStills.has(b.id) && stream.deferredVideoShots.has(b.id)));
     const overBudget = this.host.h264 !== false && this.host.chromium?.display && regionOverBudget(boxes.filter(b => b.box[2] > 0 && b.box[3] > 0), viewport);
     if (overBudget) {
       boxes = boxes
@@ -3649,7 +3655,26 @@ export class Mirror2 {
     // capture the crop on the immediately following credit once the page copy is already painted.
     if (reset && this.host.h264 !== false && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     if (budget <= 0) return out;
-    boxes = shots;
+    // Never hold stream.chain inside a slow Page.captureScreenshot() ahead of a queued region lease resolve/validate.
+    if ((stream.regionWaiting ?? 0) > 0) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
+    // Never compete with an actively starting live region display (hasActiveDisplay && !hasPresentedDisplay):
+    // defer the fallback screenshot until the live display either presents (for one quiet backup still) or retires.
+    const startingShots = this.host.h264 !== false && this.host.chromium?.display
+      ? shots.filter(b => this.hasStartingRegion(stream, b.id))
+      : [];
+    if (startingShots.length) {
+      for (const b of startingShots) {
+        if (b.video && !stream.realStills.has(b.id)) {
+          stream.deferredVideoShots.add(b.id);
+          stream.tilesPending = true;
+        }
+      }
+      const startingIds = new Set(startingShots.map(b => b.id));
+      boxes = shots.filter(b => !startingIds.has(b.id));
+      if (!boxes.length) return out;
+    } else {
+      boxes = shots;
+    }
     const readVideoLayers = async b => {
       const slot = slotOf(b.id), owner = slot ? stream.frameSlots?.get(slot)?.child : world;
       if (!owner) return { layers: [], exclude: [], mask: [] };
@@ -3784,7 +3809,7 @@ export class Mirror2 {
       if (data.length <= budget) {
         const sent = send(id, { x: ox, y: oy, width: w / scale, height: h / scale, data_base64: data });
         if (sent && b.video) {
-          if (hasMask) { stream.maskedVideoStills.add(id); stream.tilesPending = true; }
+          if (hasMask) stream.maskedVideoStills.add(id);
           else stream.maskedVideoStills.delete(id);
           trackVideoStill(id);
         }

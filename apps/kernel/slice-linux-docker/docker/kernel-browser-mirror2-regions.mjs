@@ -329,10 +329,16 @@ export class Mirror2Regions {
       let retired=false,display=null;
       const retire=async(reason='close')=>{
         if(retired)return; retired=true;
+        const wasPresented = Boolean(display?.hasShownFrame === true || (display?.hasShownFrame === undefined && Number(display?.sequence) > 0));
         this.host.timing?.(`region_lease_retired ${reason}`, performance.timeOrigin + performance.now());
         if(this.leases.get(binding_id) === lease) this.leases.delete(binding_id);
         if(!display?.regionLease || display.regionLease === lease) display?.endLease?.();
         if(display && (!display.regionLease || display.regionLease === lease) && this.host.displays.get(display.subscription_id) === display) await this.host.removeDisplay(display.subscription_id);
+        if (!wasPresented && stream.deferredVideoShots?.has(request.region_id)) {
+          stream.tilesAt = 0;
+          stream.tilesPending = true;
+          this.mirror.wake?.(stream);
+        }
       };
       const aliveReason=()=>{
         try {

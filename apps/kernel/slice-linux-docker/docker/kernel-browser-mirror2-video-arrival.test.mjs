@@ -1092,7 +1092,7 @@ test('Mirror2.tiles() falls back to viewport screenshot crop for cross-origin dr
   const outMasked = await mirror.tiles(world, tab, stream, false, true, false, true);
   assert.equal(outMasked.length, 1, 'partial overlay mask emits a still of the free video region');
   assert.equal(stream.maskedVideoStills.has('n2'), true, 'masked video still is tracked for clean upgrade');
-  assert.equal(stream.tilesPending, true, 'masked video still schedules retry to upgrade once unobstructed');
+  assert.equal(stream.tilesPending, false, 'valid masked still must not spin tilesPending while video sits behind a notice');
   const decMasked = decodePng(outMasked[0].data_base64, 1);
   // Top free pixel (10, 10) keeps original video pixel alpha=255; bottom covered pixel (10, 90) is transparent alpha=0!
   assert.equal(decMasked.pixels[(10 * decMasked.width + 10) * 4 + 3], 255, 'free video pixel remains opaque');
@@ -1112,4 +1112,102 @@ test('Mirror2.tiles() falls back to viewport screenshot crop for cross-origin dr
   const outKept = await mirror.tiles(world, tab, stream, false, true, false, true);
   assert.equal(outKept.length, 0, 'already-clean video keeps its unmasked still when overlay later covers part of it');
   assert.equal(screenshotCalls, shotsBefore, 'keeping existing clean still avoids taking a degraded screenshot');
+});
+
+test('Mirror2.tiles() yields viewport-crop screenshots to queued region operations and starting live video displays', async () => {
+  const pngBytes = (w, h, r, g, b) => {
+    const pixels = Buffer.alloc(w * h * 4);
+    for (let i = 0; i < pixels.length; i += 4) {
+      pixels[i] = r; pixels[i + 1] = g; pixels[i + 2] = b; pixels[i + 3] = 255;
+    }
+    return encodePng(w, h, pixels);
+  };
+
+  let screenshotCalls = 0;
+  const host = {
+    h264: true,
+    chromium: { display: ':99' },
+    browser: {},
+    displays: new Map(),
+    scales: new Map([['t1', 1]]),
+    pageSize: () => ({ width: 1280, height: 800 }),
+    screenshot: async (_tab, clip) => {
+      screenshotCalls += 1;
+      return { data_base64: pngBytes(clip.width, clip.height, 40, 120, 200) };
+    },
+  };
+  const mirror = new Mirror2({ host, streams: new Map() });
+  const active = new Set();
+  const presented = new Set();
+  mirror.regions = {
+    hasActiveDisplay: (_stream, id) => active.has(id),
+    hasPresentedDisplay: (_stream, id) => presented.has(id),
+  };
+  const boxes = [
+    { id: 'n2', box: [40, 60, 200, 120], view: [1280, 800], distorted: 'drop_shadow_ancestor', tag: 'video', video: true },
+  ];
+  mirror.evaluate = async (_world, expr) => {
+    if (expr.includes('.opaqueBoxes(')) return boxes;
+    if (expr.includes('.elementPixels(')) return null;
+    if (expr.includes('.coveredBy(')) return {};
+    if (expr.includes('.videoLayers(')) return [];
+    if (expr.includes('window.scrollX')) return [0, 800];
+    return null;
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+
+  const world = { ref: '__obs', connection: null, sessionId: null };
+  const tab = { tab_id: 't1', document_id: 'd1' };
+  const stream = {
+    id: 'm-yield', tilesAt: 0, movedAt: 0, tileKeys: '', tilesPending: false,
+    scrollTilesPending: false, regionWaiting: 1, frames: new Map(), frameSlots: new Map(),
+    tileHashes: new Map(), opaqueStills: new Set(), realStills: new Set(),
+    videoStills: new Set(), unreadableStills: new Map(), inkStills: new Set(),
+    dormantInkStills: new Set(),
+    regionRecords: new Map([
+      ['n1', { parent: null, kind: 'document', foreign: false, children: new Set(['n2']) }],
+      ['n2', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() }],
+    ]),
+  };
+
+  // 1. Queued region operation (regionWaiting > 0) must preempt slow screenshot capture immediately.
+  const outWaiting = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outWaiting.length, 0, 'queued region operation must defer screenshot crop');
+  assert.equal(screenshotCalls, 0, 'must not call screenshot() while regionWaiting > 0');
+  assert.equal(stream.tilesPending, true, 'deferred screenshot remains pending for next credit');
+  assert.equal(stream.tilesAt, 0, 'regionWaiting yield resets tilesAt for immediate retry once region finishes');
+
+  // 2. Starting live display (active && !presented) defers screenshot without hot-looping (tilesAt kept > 0).
+  stream.regionWaiting = 0;
+  active.add('n2');
+  const outStarting = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outStarting.length, 0, 'starting live video display must not be blocked by screenshot crop');
+  assert.equal(screenshotCalls, 0, 'must not call screenshot() while live video display is starting');
+  assert.equal(stream.tilesPending, true, 'unbacked starting video schedules quiet backup still');
+  assert.ok(stream.tilesAt > 0, 'starting-display defer keeps tilesAt > 0 to avoid hot-looping');
+  assert.equal(stream.deferredVideoShots?.has('n2'), true, 'tracks deferred cross-origin video for one quiet backup still');
+
+  // 3. Once the live display has presented its first moving frame, one quiet backup still is captured and clears deferredVideoShots.
+  presented.add('n2');
+  stream.tilesAt = 0;
+  const outBackup = await mirror.tiles(world, tab, stream, false, true, false, false);
+  assert.equal(outBackup.length, 1, 'presented cross-origin video captures one quiet backup still after startup');
+  assert.equal(screenshotCalls, 1);
+  assert.equal(stream.realStills.has('n2'), true);
+  assert.equal(stream.deferredVideoShots?.has('n2'), false, 'backup still clears deferredVideoShots');
+  assert.equal(stream.tilesPending, false, 'backup still stops further refresh work');
+
+  // 4. Subsequent refresh while already presented + backed takes zero screenshots.
+  stream.tilesAt = 0;
+  const outSteady = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outSteady.length, 0);
+  assert.equal(screenshotCalls, 1, 'already-backed presented video takes no more screenshots');
+
+  // 5. Scrolling to a new stop where n2 already has a real still and a new live display is starting skips screenshot without pending retry.
+  presented.clear();
+  stream.tilesAt = 0;
+  const outReopen = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outReopen.length, 0, 'already-backed video skips screenshot while new live display starts');
+  assert.equal(screenshotCalls, 1, 'must not compete with new live display startup when still is already painted');
+  assert.equal(stream.tilesPending, false, 'already-backed video does not schedule extra retry while display starts');
 });
