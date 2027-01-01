@@ -351,6 +351,7 @@ mod tests {
 
         // In a fresh start with a damaged file, dismissing the notice keeps it dismissed for that start.
         std::fs::write(&bad_path, b"broken again").unwrap();
+        drop(runtime);
         let runtime2 = runtime_from_app(DaemonApp::bootstrap(config).unwrap());
         let cards2 = startup_recovery_cards(&runtime2, &owner);
         assert_eq!(cards2.len(), 1);
