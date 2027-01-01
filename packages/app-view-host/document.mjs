@@ -5,7 +5,8 @@ import { bootstrap, assemble } from './bootstrap.mjs';
 import { LINK_REPORTER_HASH } from './link-reporter.mjs';
 import { fontStylesheetHref, readThemePayload, themeStylesheetHref } from './call-bridge.mjs';
 
-export const SANDBOX = 'allow-scripts';
+// Let Apps handle native submit events. Both host and App policies forbid form destinations.
+export const SANDBOX = 'allow-scripts allow-forms';
 export const PERMISSIONS = "camera 'none'; microphone 'none'; geolocation 'none'; display-capture 'none'; payment 'none'; usb 'none'; serial 'none'; bluetooth 'none'; hid 'none'; fullscreen 'none'";
 // `origins` are the hosts a trusted App's window may reach (kernel-decided tier); an untrusted App gets none.
 const resourcesFor = origins => {

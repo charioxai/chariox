@@ -181,8 +181,10 @@ The private lifecycle exchange is:
 4. Client timeout/failure removes the host. `close` removes it and ends any
    pending readiness wait. A replacement uses a new host/window/port.
 
-The App iframe has `sandbox="allow-scripts"`, no same-origin, popup, top
-navigation, form or download grant, and no referrer. Permissions Policy denies
+The App iframe uses `sandbox="allow-scripts allow-forms"` so Enter and a submit
+button both reach the App's submit handler. The host and the App document each
+set `form-action 'none'` to block form navigation. The iframe has no same-origin,
+popup, top navigation or download grant, and no referrer. Permissions Policy denies
 camera, microphone, geolocation, display capture, payment and device APIs. Its
 origin is opaque. Before any publisher code, the trusted bootstrap installs
 non-configurable fences for WebRTC aliases, WebTransport and IndexedDB. It
@@ -237,7 +239,7 @@ over its existing link and the kernel refuses an unknown method or a wrong input
 
 ## Stage 1 Chrome, Deep-Link & Handoff Bridge (`window.chariox`)
 
-Over the same single private `MessagePort` (preserving `sandbox="allow-scripts"`,
+Over the same single private `MessagePort` (preserving `sandbox="allow-scripts allow-forms"`,
 opaque `origin === "null"`, strict AV1 CSP, zero `allow-same-origin`, zero external
 network, and zero App HTML in trusted chrome), `bootstrap.mjs` exposes frozen,
 non-configurable guest APIs validated at both the guest boundary and the trusted host

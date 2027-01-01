@@ -1,6 +1,6 @@
 # Chariox App Theme Contract
 
-Chariox renders App views inside sandboxed `<iframe>` documents (`sandbox="allow-scripts"`, `style-src data: blob:`). To let third-party Apps match Chariox's active light/dark mode and colour palette — without weakening the sandbox or changing Apps that do not opt in — the App View host exposes light/dark theme and palette colour tokens on mount and updates them live over the existing private `MessagePort`.
+Chariox renders App views inside sandboxed `<iframe>` documents (`sandbox="allow-scripts allow-forms"`, `style-src data: blob:`). To let third-party Apps match Chariox's active light/dark mode and colour palette — without weakening the sandbox or changing Apps that do not opt in — the App View host exposes light/dark theme and palette colour tokens on mount and updates them live over the existing private `MessagePort`.
 
 ## Delivery
 
