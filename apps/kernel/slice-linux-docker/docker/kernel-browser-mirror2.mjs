@@ -206,7 +206,7 @@ async function pageWheelTargets(world) {
 }
 const MOVED = Symbol('document moved');
 // An idle viewer parks one credit this long: the answer to a quiet page is one heartbeat per wait.
-const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES = 4 * 1024 * 1024, TILE_REFRESH_MS = 1000, INPUT_TILE_SETTLE_MS = 24;
+const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES = 4 * 1024 * 1024, TILE_REFRESH_MS = 1000, INPUT_TILE_SETTLE_MS = 24, POST_SCROLL_SHOT_GRACE_MS = 320;
 // Stills (base64 PNG) in one packet; with its resources and body the packet stays under one relay reply (MAX_REPLY_BYTES,
 // 1 MiB): a larger reply is refused on every retry and the viewer stays on its old frame (vimeo, browserfidelity r3).
 const STILL_PACKET_BYTES = 512 * 1024;
@@ -2166,7 +2166,8 @@ export class Mirror2 {
           if (!retriedSettled && (stream.responseSettledSeq ?? 0) > settledBefore) { retriedSettled = true; continue; }
         }
         retriedSettled = false;
-        const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
+        const tilesDueIn = stream.tilesPending && Number.isFinite(stream.tilesAt) ? Math.max(1, stream.tilesAt + TILE_REFRESH_MS - now) : 500;
+        const waitMs = Math.max(1, Math.min(500, refine, tilesDueIn, this.inputTilesWaitMs(stream), deadline - Date.now()));
         const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
         const drained = await waitDrain(moveWatch, holdContinuation ? `${waitMs},true` : `${waitMs}`);
         assertLiveStream();
@@ -3657,6 +3658,18 @@ export class Mirror2 {
     if (budget <= 0) return out;
     // Never hold stream.chain inside a slow Page.captureScreenshot() ahead of a queued region lease resolve/validate.
     if ((stream.regionWaiting ?? 0) > 0) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
+    // Give the viewer's post-scroll region resolve (SCROLL_SETTLE_MS + openSurface + RPC) a short grace window
+    // on headed H.264 hosts before taking a slow viewport screenshot crop, so live video startup is never queued
+    // behind Page.captureScreenshot().
+    if (this.host.h264 !== false && this.host.chromium?.display && stream.movedAt > 0) {
+      const graceUntil = stream.movedAt + POST_SCROLL_SHOT_GRACE_MS;
+      if (Date.now() < graceUntil) {
+        for (const b of shots) if (b.video && !stream.realStills.has(b.id)) stream.deferredVideoShots.add(b.id);
+        stream.tilesAt = Math.min(stream.tilesAt, graceUntil - TILE_REFRESH_MS);
+        stream.tilesPending = true;
+        return out;
+      }
+    }
     // Never compete with an actively starting live region display (hasActiveDisplay && !hasPresentedDisplay):
     // defer the fallback screenshot until the live display either presents (for one quiet backup still) or retires.
     const startingShots = this.host.h264 !== false && this.host.chromium?.display

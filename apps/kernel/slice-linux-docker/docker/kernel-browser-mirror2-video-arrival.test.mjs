@@ -1210,4 +1210,27 @@ test('Mirror2.tiles() yields viewport-crop screenshots to queued region operatio
   assert.equal(outReopen.length, 0, 'already-backed video skips screenshot while new live display starts');
   assert.equal(screenshotCalls, 1, 'must not compete with new live display startup when still is already painted');
   assert.equal(stream.tilesPending, false, 'already-backed video does not schedule extra retry while display starts');
+
+  // 6. Right after scroll settles (160ms < 320ms grace window), Mirror2.tiles() defers slow screenshot crops
+  //    so the viewer's region resolve() arrives first without queuing behind Page.captureScreenshot().
+  active.clear();
+  presented.clear();
+  stream.realStills.clear();
+  stream.tileHashes.clear();
+  stream.deferredVideoShots.clear();
+  stream.movedAt = Date.now() - 160;
+  stream.tilesAt = 0;
+  const outGrace = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outGrace.length, 0, 'post-scroll grace window must defer screenshot crop so viewer resolve() runs first');
+  assert.equal(screenshotCalls, 1, 'must not call screenshot() during post-scroll grace window');
+  assert.equal(stream.tilesPending, true, 'grace-deferred screenshot stays pending');
+  assert.equal(stream.deferredVideoShots.has('n2'), true, 'unbacked video deferred during grace window is tracked for quiet backup still');
+  assert.equal(mirror.tilesDue(stream), false, 'tilesDue must stay false until grace window expires (no spin)');
+
+  // Once the 320ms grace window has elapsed with no starting live display, screenshot fallback captures immediately.
+  stream.movedAt = Date.now() - 400;
+  stream.tilesAt = 0;
+  const outAfterGrace = await mirror.tiles(world, tab, stream, false, true, false, false);
+  assert.equal(outAfterGrace.length, 1, 'after grace window expires with no live display, screenshot fallback runs');
+  assert.equal(screenshotCalls, 2);
 });
