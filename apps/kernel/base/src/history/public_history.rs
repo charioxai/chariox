@@ -1191,11 +1191,18 @@ pub fn initialize_public_history(connection: &Connection) -> Result<(), DaemonEr
     tx.commit().map_err(public_error)?;
     if !index_existed {
         // A recreated derived index resumes from the existing sanitized source.
-        // Persist the reset before admitting writes/searches; raw history is never
-        // a recovery source, and new appends follow the bounded rebuild cursor.
-        connection
-            .execute_batch("UPDATE public_history_build SET cursor=0,complete=0,epoch=epoch+1;")
+        // Only mark the build incomplete when sanitized rows exist to replay;
+        // leaving complete=0 on an empty table disables the insert trigger.
+        let has_rows: bool = connection
+            .query_row("SELECT EXISTS(SELECT 1 FROM public_history)", [], |r| {
+                r.get(0)
+            })
             .map_err(public_error)?;
+        if has_rows {
+            connection
+                .execute_batch("UPDATE public_history_build SET cursor=0,complete=0,epoch=epoch+1;")
+                .map_err(public_error)?;
+        }
     }
     let version: u32 = connection
         .query_row("SELECT version FROM public_history_version", [], |r| {
@@ -1215,7 +1222,9 @@ pub fn initialize_public_history(connection: &Connection) -> Result<(), DaemonEr
         )
         .map_err(public_error)?;
         if !retire_only {
-            tx.execute_batch("DELETE FROM public_history; DELETE FROM public_history_member; UPDATE public_history_revision SET revision=revision+1; UPDATE public_history_build SET cursor=0,complete=0,epoch=epoch+1;").map_err(public_error)?;
+            // The source table is wiped clean here, so keep complete=1 so newly
+            // appended turns index immediately instead of waiting for a search.
+            tx.execute_batch("DELETE FROM public_history; DELETE FROM public_history_member; INSERT INTO public_history_fts(public_history_fts) VALUES('delete-all'); UPDATE public_history_revision SET revision=revision+1; UPDATE public_history_build SET cursor=0,complete=1,epoch=epoch+1;").map_err(public_error)?;
         }
         tx.execute(
             "UPDATE public_history_version SET version=?1",

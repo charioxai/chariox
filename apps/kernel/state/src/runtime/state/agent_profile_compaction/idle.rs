@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Let Claude's one-hour cache expire before spending a turn on shortening.
+//! Shorten long idle Assistant/phone conversations at 55 minutes while
+//! Claude's one-hour prompt cache is still warm, avoiding cold-cache cost.
 //! The regular process sweep also sees parked sessions, which resume on submit.
 use super::{
     KernelRuntimeState, ProviderRunState, ProviderUtilityExecutionPolicy, RuntimeProviderRun,
@@ -9,7 +10,7 @@ use super::{
 };
 use crate::provider::ProviderUtilityAdmission;
 
-const CACHE_MS: u64 = 3_600_000;
+const CACHE_MS: u64 = 3_300_000;
 const LONG_CONTEXT: u64 = 100_000;
 
 impl KernelRuntimeState {
@@ -105,10 +106,9 @@ impl KernelRuntimeState {
             && !self.owned.calls.call_open()
             && !self.owned.calls.agent_on_call()
             && self.owned.device.talk().is_none()
-            && self
+            && !self
                 .voice_conversations()
-                .list(run.owner_user_id())
-                .is_empty()
+                .has_live_conversation(run.owner_user_id())
             && self.owned.runtime_tool_call_activity.active_count(run.id()) == 0
             && self
                 .owned
