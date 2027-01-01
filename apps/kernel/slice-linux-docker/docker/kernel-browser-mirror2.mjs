@@ -3070,8 +3070,14 @@ export class Mirror2 {
       // continuous cosmetic/SVG animations do not walk the page's images every frame.
       const margin = viewportOnly ? 0 : NEAR_PX;
       const expiredPending = due.some(entry => entry.state === 'waiting' && entry.pendingUntil > 0 && Date.now() >= entry.pendingUntil);
+      const settled = this.host.browser?.responseBodies?.settled ?? 0;
+      let bodyReadyCount = 0;
+      for (const entry of due) {
+        if (entry.kind === 'font') continue;
+        if (entry.provisional === true && entry.provisionalSettled !== settled || entry.state === 'waiting' && typeof entry.url === 'string' && entry.url && this.hasResponseBody(world, entry.url)) bodyReadyCount++;
+      }
       const layoutSeq = stream.imageLayoutSeq ?? stream.issued;
-      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${layoutSeq}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${expiredPending}`;
+      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${layoutSeq}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${expiredPending}|${bodyReadyCount}`;
       if (stamp === stream[stampKey]) return [];
       const view = await this.evaluate(world, `${world.ref}.nearImages(${margin})`);
       const elements = new Set(view.all), sized = list => list.map(([key, width, height]) => [key, [width, height]]);

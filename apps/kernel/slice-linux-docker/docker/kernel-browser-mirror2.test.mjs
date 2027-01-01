@@ -11409,3 +11409,59 @@ test('Row 3231: materialize shares pageSources across passes and ignores unrelat
   assert.equal(loadedCalls, 1, 'unrelated responseBodies.settled must not re-probe unloaded waiting @font-face entries');
   assert.equal(treeCalls, 1, 'unrelated responseBodies.settled must not re-run Page.getResourceTree');
 });
+
+test('Row 3231: cached nearStamp is busted when a waiting or provisional image settles in responseBodies without changing loadedCount', async () => {
+  const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+  let hasBody = false;
+  const responseBodies = {
+    settled: 1,
+    read: async () => (hasBody ? svg : null),
+    pendingUntil: () => 0,
+    hasInFlight: () => !hasBody,
+    has: () => hasBody,
+  };
+  const connection = {
+    isOpen: () => true,
+    send: async method => {
+      if (method === 'Page.getResourceTree') return { frameTree: { frame: { id: 'F' }, resources: [] } };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const world = { connection, sessionId: 'S', ref: 'obs', frame: { id: 'F', loaderId: 'D1' } };
+  const host = {
+    browser: { responseBodies, documentIdsByTarget: new Map([['T', 'D1']]) },
+    tabs: new Map([['t', { target_id: 'T' }]]),
+    scales: new Map([['t', 1]]),
+  };
+  const mirror = new Mirror2({ host });
+  let nearCalls = 0;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.nearImages(')) {
+      nearCalls++;
+      // First pass: offscreen (so nearStamp is cached with empty due); second pass: visible.
+      return nearCalls === 1 ? { near: [], all: ['r1'] } : { near: [['r1', 10, 10, 100]], all: ['r1'] };
+    }
+    return 1;
+  };
+  const stream = {
+    wire: 2, tab_id: 't', document_id: 'D1', issued: 2, imageLayoutSeq: 2, movedAt: 0, loadedCount: 1, pageScroll: '0,0',
+    resources: new Map([
+      ['r1', { key: 'r1', url: 'https://example.test/photo.svg', kind: 'image', state: 'waiting', tries: 1, triedAt: 0, pendingUntil: 0, sent: false }],
+    ]),
+    frameSlots: new Map(),
+  };
+
+  // Pass 1 caches stream.nearStamp when photo is not yet ready in responseBodies.
+  const first = await mirror.materialize(world, stream, null, 1);
+  assert.equal(first.length, 0);
+  assert.equal(nearCalls, 1);
+  assert.ok(stream.nearStamp, 'pass 1 should cache nearStamp');
+
+  // Now the image finishes in BrowserResponseBodies WITHOUT changing stream.loadedCount (still 1).
+  hasBody = true;
+  responseBodies.settled = 2;
+  const second = await mirror.materialize(world, stream, null, 1);
+  assert.equal(nearCalls, 2, 'body-ready waiting image must bust cached nearStamp even when loadedCount is unchanged');
+  assert.equal(second.length, 1, 'body-ready waiting image must be delivered immediately');
+});
