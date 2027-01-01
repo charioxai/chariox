@@ -170,6 +170,8 @@ pub(super) fn record(tx: &Transaction<'_>, e: &mut InboxEvent) -> Result<(), Dae
     let p = &e.payload;
     let (quiet, label) = match e.kind.as_str() {
         MESSAGE_DELIVERED => (true, "message delivered"),
+        "child_blocked" if p["usage_stop"] == true => (false, "usage limit reached"),
+        "child_blocked" if p["work_pending"] == true => (false, "blocked with work pending"),
         "child_blocked" => (false, "task still open, nothing running or scheduled"),
         _ if p["replaced"] == true
             || p["continues_in_task"]
