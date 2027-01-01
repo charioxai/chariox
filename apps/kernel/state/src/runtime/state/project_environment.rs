@@ -731,9 +731,13 @@ impl KernelRuntimeState {
         } else {
             None
         };
+        let app_lock_timeout = super::prompt_dispatch::pre_start_app_lock_timeout();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            match self.with_authorized_app_side_effect(&mut operation).await {
+            match self
+                .with_authorized_app_side_effect_timeout(app_lock_timeout, &mut operation)
+                .await
+            {
                 Err(error)
                     if _vault.is_none() && crate::secret::is_chariox_vault_locked_error(&error) =>
                 {

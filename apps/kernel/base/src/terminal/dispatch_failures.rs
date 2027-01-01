@@ -90,6 +90,9 @@ fn operation_failure_summary(operation: &str) -> &'static str {
         "mcp_status" | "mcp_registration" | "mcp_connect" | "opencode_mcp_ready" => {
             "The provider's Chariox tool connection is unavailable."
         }
+        "codex_endpoint_unhealthy" => "Codex took too long to start.",
+        "codex_utility_timeout" => "Codex took too long to answer.",
+        "antigravity_utility_timeout" => "Antigravity took too long to answer.",
         _ => "The provider could not confirm the request.",
     }
 }
@@ -244,5 +247,24 @@ mod tests {
             public.contains("Cancel") || public.contains("stop"),
             "plain reason must name the recovery action: {public}"
         );
+    }
+
+    #[test]
+    fn row2784_codex_and_antigravity_timeout_operations_use_plain_words() {
+        for (operation, expected) in [
+            ("codex_endpoint_unhealthy", "Codex took too long to start."),
+            ("codex_utility_timeout", "Codex took too long to answer."),
+            (
+                "antigravity_utility_timeout",
+                "Antigravity took too long to answer.",
+            ),
+        ] {
+            let shown = user_facing_dispatch_failure(&DaemonError::ProviderProtocol {
+                provider_run_id: "private-run".into(),
+                operation,
+                message: "internal detail".into(),
+            });
+            assert_eq!(shown, expected);
+        }
     }
 }

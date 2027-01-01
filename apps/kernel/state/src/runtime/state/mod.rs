@@ -777,6 +777,8 @@ pub struct KernelRuntimeOwnedState {
     pub provider_stalls: Arc<std::sync::Mutex<BTreeMap<String, provider_stall::PublishedStall>>>,
     pub silenced_still_commands:
         Arc<std::sync::Mutex<BTreeSet<provider_stall::SilencedStillCommand>>>,
+    pub queued_start_timeouts:
+        Arc<std::sync::Mutex<project_prompt_promotion::QueuedStartTimeoutState>>,
     pub prompt_workspace_claims: PromptWorkspaceClaimStore,
     pub structured_output_records: crate::app::provider_output::StructuredOutputRecordStore,
     pub pty_output_signal: crate::pty::PtyOutputSignal,
@@ -1924,6 +1926,7 @@ impl KernelRuntimeState {
                 provider_output_deadlines: ProviderOutputDeadlineStore::default(),
                 provider_stalls: Arc::default(),
                 silenced_still_commands: Arc::default(),
+                queued_start_timeouts: Arc::default(),
                 prompt_workspace_claims,
                 structured_output_records,
                 pty_output_signal,
@@ -2126,6 +2129,39 @@ impl KernelRuntimeState {
         };
         self.spawn_deferred_workflow_remote_prompt_dispatches(dispatches);
         result
+    }
+
+    /// Bounded variant used by pre-start prompt preparation so a wedged app lock ends the start
+    /// instead of leaving the prompt stuck Working. Dropping the wait before the lock is acquired
+    /// guarantees `operation` never runs once the hold clears later.
+    pub async fn with_app_side_effect_timeout<R>(
+        &self,
+        timeout: Duration,
+        operation: impl FnOnce(&mut DaemonApp) -> R,
+    ) -> Result<R, DaemonError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(probe) = &self.app_lock_wait_probe {
+            probe.notify_one();
+        }
+        let holder = crate::runtime::app_lock::operation_name(&operation);
+        let (result, dispatches) = {
+            let mut app = tokio::time::timeout(
+                timeout,
+                crate::runtime::app_lock::lock_app_instrumented(&self.app, "kernel_runtime_state"),
+            )
+            .await
+            .map_err(|_| DaemonError::LocalTransport {
+                operation: prompt_dispatch::PRE_START_APP_LOCK_TIMEOUT_OP,
+                message: prompt_dispatch::PRE_START_APP_LOCK_TIMEOUT_REASON.to_string(),
+            })?;
+            let held = crate::runtime::app_lock::mark_holder(holder);
+            let result = operation(&mut app);
+            drop(held);
+            let dispatches = app.take_deferred_workflow_remote_prompt_dispatches();
+            (result, dispatches)
+        };
+        self.spawn_deferred_workflow_remote_prompt_dispatches(dispatches);
+        Ok(result)
     }
 
     pub async fn with_app_side_effect_blocking<R, F>(&self, operation: F) -> Result<R, DaemonError>

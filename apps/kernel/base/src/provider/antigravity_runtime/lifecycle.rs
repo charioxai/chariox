@@ -632,10 +632,7 @@ pub fn run_antigravity_utility_prompt(
     Err(DaemonError::ProviderProtocol {
         provider_run_id: run.id().to_string(),
         operation: "antigravity_utility_timeout",
-        message: format!(
-            "Antigravity utility did not complete within {} ms",
-            timeout.as_millis()
-        ),
+        message: "Antigravity took too long to answer this request.".to_string(),
     })
 }
 
@@ -1065,9 +1062,8 @@ fn wait_for_response(
             return Err(DaemonError::ProviderProtocol {
                 provider_run_id: provider_run_id.to_string(),
                 operation,
-                message: format!(
-                    "timed out waiting for Antigravity ACP response to request {expected_id}"
-                ),
+                message: "Antigravity took too long to answer while starting this turn."
+                    .to_string(),
             });
         };
         match state.output.receiver.recv_timeout(remaining) {

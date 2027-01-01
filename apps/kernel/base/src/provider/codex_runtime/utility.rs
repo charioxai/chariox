@@ -174,10 +174,7 @@ pub fn run_codex_utility_prompt_with_admission(
         return Err(DaemonError::ProviderProtocol {
             provider_run_id: run.id().to_string(),
             operation: "codex_utility_timeout",
-            message: format!(
-                "codex utility did not complete within {} ms",
-                timeout.as_millis()
-            ),
+            message: "Codex took too long to answer this request.".to_string(),
         });
     }
     let output = codex_utility_output(&output, policy);

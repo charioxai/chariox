@@ -678,6 +678,76 @@ impl KernelRuntimeState {
         Ok(submission)
     }
 
+    /// A prompt whose pre-start preparation timed out stays in the conversation as a failed turn
+    /// with a plain reason and a resumable blocked task so Resume sends it once after the hold clears.
+    pub fn settle_prompt_of_timed_out_start(
+        &self,
+        prepared: &crate::app::KernelPreparedPromptSubmission,
+        reason: &str,
+    ) -> Result<crate::app::KernelPromptSubmission, DaemonError> {
+        let mut submission = self.owned.admit_prompt_of_stopped_start(prepared)?;
+        if let crate::session::PromptSubmissionOutcome::Started { prompt } = &submission.outcome {
+            let session_id = prepared.session_id.as_str();
+            let agent_id = prompt.target_agent_id();
+            let outcome = crate::provider::TurnOutcome::new(
+                crate::provider::TurnOutcomeKind::Other,
+                true,
+                reason,
+            );
+            match self.owned.end_turn(
+                session_id,
+                agent_id,
+                Some(prompt.id()),
+                crate::runtime::prompt_state::TurnTake::Any,
+                super::prompt_cancellation_owned_state::TurnEnding {
+                    failure: Some(outcome),
+                    step_failure: Some(reason.to_string()),
+                    ..Default::default()
+                },
+            ) {
+                Ok(_) | Err(DaemonError::NoActivePrompt { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            if self.owned.config_projection.snapshot().room_agent_tools {
+                if let Some(task) = self.owned.durable_state_store.agent_turn_task(
+                    session_id,
+                    agent_id,
+                    prompt.id(),
+                )? {
+                    if task.state == crate::durable_state::agent_lifecycle::ExecutionState::Working
+                    {
+                        let crate::durable_state::agent_lifecycle::Outcome::Task(blocked) =
+                            self.owned.durable_state_store.agent_lifecycle(
+                                crate::durable_state::agent_lifecycle::Operation::BlockInterrupted {
+                                    task: task.task_id,
+                                    prompt: prompt.id().to_string(),
+                                    reason: reason.to_string(),
+                                },
+                            )?
+                        else {
+                            unreachable!()
+                        };
+                        let state = self.clone();
+                        tokio::spawn(async move {
+                            let _ = state.announce_blocked_task(&blocked).await;
+                        });
+                    }
+                }
+            }
+            self.owned.record_error_notice_for_agent(
+                session_id,
+                None,
+                Some(agent_id),
+                self.owned
+                    .attachment_store
+                    .list_session_attachment_ids(session_id),
+                reason,
+            );
+            submission.session = self.owned.session_snapshot(session_id)?;
+        }
+        Ok(submission)
+    }
+
     /// The same for the queued prompt `queue_id`. Whether the queue has another prompt to go on
     /// with, which is the caller's part: `false` when `queue_id` still heads it.
     pub fn settle_queued_prompt_of_stopped_start(
@@ -774,7 +844,9 @@ impl KernelRuntimeState {
     /// end of its old run may outlast the delivery window, also because the machine slept. The
     /// turn has its executor then, although no provider run shows it yet.
     pub fn prompt_start_is_prepared(&self, session_id: &str, agent_id: &str) -> bool {
-        self.preparing_prompt_start_without_active_prompt(session_id, agent_id)
+        self.owned
+            .provider_store
+            .preparing_prompt_start_id(session_id, agent_id)
             .is_some()
     }
 

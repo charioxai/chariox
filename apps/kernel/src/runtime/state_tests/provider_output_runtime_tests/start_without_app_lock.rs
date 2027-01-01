@@ -1430,3 +1430,747 @@ fn row2058_preparing_prompt_start_handoff_is_atomic() {
         crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
     ));
 }
+
+/// Row 2784 (1): when saving the old run's history hangs after a settings change, the new start
+/// hits its time limit, ends the turn with a plain sentence, cancels the late preparation so
+/// releasing the hold sends nothing to the provider, and lets Resume send the message once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2784_old_run_history_flush_timeout_ends_turn_and_resume_sends_once() {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let room = Room::with_config(1, config);
+    let agent = room.agents[0].as_str();
+
+    room.submit(agent, "first turn", false)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_run = room
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&room.session, agent)
+        .expect("initial run exists");
+    room.runtime
+        .settle_owned_provider_prompt(&room.session, old_run.id(), true, false, true)
+        .await
+        .unwrap();
+    assert_eq!(room.active(agent), None);
+    assert_eq!(room.run_states(agent), [ProviderRunState::Running]);
+
+    // Mark the idle run stale as a settings/account change would, then hold a pending history write
+    // on that old run beyond the pre-start flush limit.
+    {
+        let mut agents = room.runtime.owned.agent_store.write();
+        let mut updated = agents.get_agent(agent).unwrap();
+        updated.set_model(Some("row2784-updated-model".into()));
+        agents.restore_agent(updated);
+    }
+    room.runtime
+        .owned
+        .provider_store
+        .mark_run_settings_stale(old_run.id())
+        .unwrap();
+    let probe = room
+        .runtime
+        .observe_provider_history_write_for_test(old_run.id());
+    struct ReleaseWrite(Arc<tokio::sync::Notify>);
+    impl Drop for ReleaseWrite {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let _release_guard = ReleaseWrite(Arc::clone(&probe.resume));
+    room.runtime
+        .apply_owned_structured_output_batch(
+            &room.session,
+            old_run.id(),
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("row2784-held-history".into()),
+                    bytes: b"still saving".to_vec(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(PROMPT_ANSWER, probe.reached.notified())
+        .await
+        .expect("old run history write must reach hold probe");
+
+    let timeout_guard =
+        crate::runtime::state::prompt_dispatch::override_pre_start_history_flush_timeout_for_test(
+            Duration::from_millis(120),
+        );
+    let submitted = tokio::time::timeout(
+        PROMPT_ANSWER,
+        room.submit(agent, "after settings change", false),
+    )
+    .await
+    .expect("timed-out pre-start history flush must not hang Working")
+    .unwrap()
+    .expect("timed-out pre-start settles as an ended resumable turn");
+    drop(timeout_guard);
+
+    assert!(
+        submitted.dispatch.is_none(),
+        "timed-out start must not produce a provider dispatch"
+    );
+    let PromptSubmissionOutcome::Started { prompt } = &submitted.outcome else {
+        panic!("expected settled turn outcome, got {:?}", submitted.outcome);
+    };
+    assert_eq!(
+        settled_as(&room.runtime, &room.session, agent, prompt.id()).await,
+        "failed"
+    );
+    assert_eq!(room.active(agent), None);
+    assert!(
+        !room.runtime.prompt_start_is_prepared(&room.session, agent),
+        "preparation mark must clear when the pre-start times out"
+    );
+    let task = room
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_task(prompt.id())
+        .unwrap()
+        .expect("timed-out pre-start keeps its resumable blocked task");
+    assert_eq!(task.state, ExecutionState::Blocked);
+    assert_eq!(
+        task.reason,
+        crate::runtime::state::prompt_dispatch::PRE_START_HISTORY_FLUSH_TIMEOUT_REASON
+    );
+
+    // Releasing the hold afterwards must not retire the old run or send anything to the provider.
+    probe.resume.notify_one();
+    room.runtime
+        .flush_provider_history(old_run.id())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(room.active(agent), None);
+    assert!(room.queued(agent).is_empty());
+    assert_eq!(
+        room.run_states(agent),
+        [ProviderRunState::Running],
+        "releasing the hold after timeout must not run late preparation"
+    );
+
+    // Resume sends the message out exactly once on a fresh run.
+    let agent_instance = room.runtime.owned.agent_store.get_agent(agent).unwrap();
+    room.runtime
+        .resolve_blocked_task_command(
+            &agent_instance,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        )
+        .await
+        .unwrap();
+    until("resumed message becomes active", || {
+        room.active(agent).is_some()
+    })
+    .await;
+    assert!(room.queued(agent).is_empty(), "Resume must send once");
+    assert_eq!(
+        room.run_states(agent),
+        [ProviderRunState::Ended, ProviderRunState::Running]
+    );
+    let session = room
+        .runtime
+        .owned
+        .session_store
+        .get_session(&room.session)
+        .unwrap();
+    let resumed_prompt = room
+        .runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, agent)
+        .expect("resumed prompt active");
+    let recovery = room
+        .runtime
+        .owned
+        .agent_task_context_hint(&room.session, agent, resumed_prompt.id())
+        .unwrap()
+        .expect("resumed turn carries original message recovery");
+    assert!(
+        recovery.contains("after settings change"),
+        "resumed turn must carry original message: {recovery}"
+    );
+}
+
+/// Row 2784 (2): when the kernel's app lock is held beyond the pre-start limit, the turn ends with
+/// a plain sentence, releasing the app lock afterwards delivers nothing to the provider, and
+/// Resume sends the message exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2784_app_lock_timeout_ends_turn_and_resume_sends_once() {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+    let workspace = crate::test_support::TestWorktree::new("row2784-app-lock-timeout");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(workspace.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults {
+                provider: "dev-stub".into(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2784-app-lock-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::clone(&app),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let runtime = router.runtime_state();
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let attachment_id = attachment.id().to_string();
+
+    let timeout_guard =
+        crate::runtime::state::prompt_dispatch::override_pre_start_app_lock_timeout_for_test(
+            Duration::from_millis(120),
+        );
+    let held_app_lock = app.lock().await;
+    let prepared = crate::app::KernelPreparedPromptSubmission {
+        session_id: session_id.clone(),
+        prompt: crate::session::PromptQueueItem::new(
+            "row2784-app-lock-prompt",
+            &attachment_id,
+            &agent_id,
+            "while app lock held",
+            crate::session::PromptStatus::Queued,
+        ),
+        force_queue: false,
+        refresh_projection: true,
+    };
+    let submitted = tokio::time::timeout(PROMPT_ANSWER, runtime.submit_prepared_prompt(prepared))
+        .await
+        .expect("app lock hold beyond limit must end the start without waiting for release")
+        .expect("timed-out app lock start settles as an ended resumable turn");
+    drop(timeout_guard);
+
+    assert!(
+        submitted.dispatch.is_none(),
+        "timed-out start must not produce a provider dispatch"
+    );
+    let PromptSubmissionOutcome::Started { prompt } = &submitted.outcome else {
+        panic!("expected settled turn outcome, got {:?}", submitted.outcome);
+    };
+    assert_eq!(
+        settled_as(&runtime, &session_id, &agent_id, prompt.id()).await,
+        "failed"
+    );
+    assert!(
+        !runtime.prompt_start_is_prepared(&session_id, &agent_id),
+        "preparation mark must clear when the pre-start times out"
+    );
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_task(prompt.id())
+        .unwrap()
+        .expect("timed-out pre-start keeps its resumable blocked task");
+    assert_eq!(task.state, ExecutionState::Blocked);
+    assert_eq!(
+        task.reason,
+        crate::runtime::state::prompt_dispatch::PRE_START_APP_LOCK_TIMEOUT_REASON
+    );
+
+    // Releasing the app lock afterwards must deliver nothing to any provider.
+    drop(held_app_lock);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let snapshot = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    assert!(runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&snapshot, &agent_id)
+        .is_none());
+    assert!(runtime
+        .owned
+        .prompt_state_owner
+        .state_parts(&snapshot, &agent_id)
+        .1
+        .is_empty());
+    assert!(
+        runtime
+            .owned
+            .provider_store
+            .list_runs()
+            .into_iter()
+            .all(|run| run.agent_instance_id() != Some(agent_id.as_str())),
+        "releasing the app lock after timeout must not launch a provider run"
+    );
+
+    // Resume sends the message out exactly once.
+    let agent_instance = runtime.owned.agent_store.get_agent(&agent_id).unwrap();
+    runtime
+        .resolve_blocked_task_command(
+            &agent_instance,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        )
+        .await
+        .unwrap();
+    until("resumed message becomes active", || {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id)
+            .is_some()
+    })
+    .await;
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    let (active, queued) = runtime
+        .owned
+        .prompt_state_owner
+        .state_parts(&session, &agent_id);
+    assert!(queued.is_empty(), "Resume must send once");
+    let resumed_prompt = active.expect("resumed prompt active");
+    let recovery = runtime
+        .owned
+        .agent_task_context_hint(&session_id, &agent_id, resumed_prompt.id())
+        .unwrap()
+        .expect("resumed turn carries original message recovery");
+    assert!(
+        recovery.contains("while app lock held"),
+        "resumed turn must carry original message: {recovery}"
+    );
+}
+
+/// Row 2784 (3): when a queued message hits the app lock timeout while waiting to promote, it stays
+/// queued, tells the person once in plain words that it is still waiting (never "ended the start"
+/// or "Use Resume"), and starts by itself once the app lock clears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2784_queued_prompt_app_lock_timeout_notices_once_and_runs_after_release() {
+    let workspace = crate::test_support::TestWorktree::new("row2784-queued-app-lock-timeout");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(workspace.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults {
+                provider: "dev-stub".into(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2784-queued-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::clone(&app),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let runtime = router.runtime_state();
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let attachment_id = attachment.id().to_string();
+
+    let queued_submission = runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt: crate::session::PromptQueueItem::new(
+                "row2784-queued-prompt",
+                &attachment_id,
+                &agent_id,
+                "queued while app lock held",
+                crate::session::PromptStatus::Queued,
+            ),
+            force_queue: true,
+            refresh_projection: true,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        queued_submission.outcome,
+        PromptSubmissionOutcome::Queued { .. }
+    ));
+
+    let notices = || {
+        let (events, _) = runtime
+            .owned
+            .operational_history_store
+            .load_newest_agent_events(&session_id, &agent_id, 16 * 1024 * 1024)
+            .unwrap();
+        events
+            .into_iter()
+            .filter(|event| event.kind == crate::history::HistoryEventKind::Notice)
+            .filter_map(|event| event.content)
+            .collect::<Vec<_>>()
+    };
+    let notices_before = notices().len();
+
+    let timeout_guard =
+        crate::runtime::state::prompt_dispatch::override_pre_start_app_lock_timeout_for_test(
+            Duration::from_millis(120),
+        );
+    let held_app_lock = app.lock().await;
+
+    for _ in 0..2 {
+        let promoted = tokio::time::timeout(
+            PROMPT_ANSWER,
+            runtime.advance_project_queued_prompt_after_settlement(&session_id, &agent_id),
+        )
+        .await
+        .expect("queued prompt app lock wait must end promptly at the limit");
+        assert!(
+            promoted.is_none(),
+            "queued prompt must not start while app lock is held"
+        );
+    }
+
+    let snapshot = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    let (active, queued) = runtime
+        .owned
+        .prompt_state_owner
+        .state_parts(&snapshot, &agent_id);
+    assert!(active.is_none(), "no active turn while waiting");
+    assert_eq!(queued.len(), 1, "message stays queued");
+
+    until("queued wait notice is recorded", || {
+        notices().len() > notices_before
+    })
+    .await;
+    let recorded = notices()[notices_before..].to_vec();
+    assert_eq!(
+        recorded,
+        vec![
+            crate::runtime::state::prompt_dispatch::PRE_START_QUEUED_APP_LOCK_TIMEOUT_NOTICE
+                .to_string()
+        ],
+        "queued timeout must tell the person once without claiming the start ended: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .all(|text| !text.contains("ended the start") && !text.contains("Use Resume")),
+        "queued notice must not tell the person to use Resume: {recorded:?}"
+    );
+
+    drop(held_app_lock);
+    until(
+        "queued prompt starts by itself once app lock clears",
+        || {
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap();
+            runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+                .is_some()
+        },
+    )
+    .await;
+    drop(timeout_guard);
+
+    let snapshot = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    let (active, queued) = runtime
+        .owned
+        .prompt_state_owner
+        .state_parts(&snapshot, &agent_id);
+    assert!(queued.is_empty(), "queued message ran once");
+    assert_eq!(
+        active.as_ref().map(|prompt| prompt.prompt()),
+        Some("queued while app lock held")
+    );
+}
+
+/// Row 2784 (4): when an inbox wake hits the app lock timeout before starting, the inbox event
+/// returns to pending with its start failure recorded for automatic retry instead of staying in
+/// `submitting` or raising a human-blocked `Resume` task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2784_inbox_wake_app_lock_timeout_returns_pending_for_retry() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, InboxEvent, Operation, Outcome};
+    let workspace = crate::test_support::TestWorktree::new("row2784-inbox-app-lock-timeout");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, parent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(workspace.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults {
+                provider: "dev-stub".into(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let child = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(crate::agent::CreateAgentRequest::new(
+            session.id(),
+            "dev-stub",
+        ))
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::for_user(
+            session.id(),
+            "row2784-inbox-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+            session.owner_user_id(),
+        ))
+        .unwrap();
+    app.prompt_owner_submit_prepared_prompt(
+        session.id(),
+        crate::session::PromptQueueItem::new(
+            "row2784-parent-turn",
+            attachment.id(),
+            parent.id(),
+            "parent work",
+            crate::session::PromptStatus::Queued,
+        ),
+        false,
+    )
+    .unwrap();
+    let session_id = session.id().to_string();
+    let owner_id = session.owner_user_id().to_string();
+    let parent_id = parent.id().to_string();
+    let child_id = child.id().to_string();
+    let app = Arc::new(Mutex::new(app));
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::clone(&app),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let runtime = router.runtime_state();
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Begin {
+            owner: owner_id,
+            room: session_id.clone(),
+            agent: parent_id.clone(),
+            prompt: "row2784-parent-turn".into(),
+            run: None,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+
+    let send_urgent = |key: &str| {
+        let Outcome::Event(event) = runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Send {
+                task: "row2784-parent-turn".into(),
+                prompt: "row2784-parent-turn".into(),
+                event: InboxEvent {
+                    sequence: 0,
+                    room_id: session_id.clone(),
+                    agent_id: child_id.clone(),
+                    source_id: parent_id.clone(),
+                    occurrence_id: key.into(),
+                    kind: "message".into(),
+                    payload: serde_json::json!({"message": key}),
+                    urgent: true,
+                    reply_requested: false,
+                    state: "pending".into(),
+                    prompt_id: None,
+                    target_prompt_id: None,
+                    provider_run_id: None,
+                    arrived_at_ms: None,
+                    attempted_at_ms: None,
+                    submit_epoch: None,
+                    resumed_at_ms: None,
+                },
+            })
+            .unwrap()
+        else {
+            panic!("expected inbox event");
+        };
+        event
+    };
+
+    let first = send_urgent("wake-while-app-lock-held");
+    let timeout_guard =
+        crate::runtime::state::prompt_dispatch::override_pre_start_app_lock_timeout_for_test(
+            Duration::from_millis(120),
+        );
+    let held_app_lock = app.lock().await;
+    let error = tokio::time::timeout(
+        PROMPT_ANSWER,
+        runtime.deliver_agent_inbox(&session_id, &child_id),
+    )
+    .await
+    .expect("inbox delivery app lock timeout must end promptly")
+    .expect_err("inbox delivery must fail back for automatic retry instead of settling as Resume");
+    assert!(
+        matches!(
+            error,
+            DaemonError::LocalTransport {
+                operation: crate::runtime::state::prompt_dispatch::PRE_START_APP_LOCK_TIMEOUT_OP,
+                ..
+            }
+        ),
+        "expected pre-start app lock timeout error, got {error:?}"
+    );
+    assert!(
+        !error.to_string().contains("Use Resume"),
+        "inbox retry error must not tell anyone to use Resume: {error}"
+    );
+
+    let stored = runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&session_id, &child_id, 0)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.sequence == first.sequence)
+        .expect("inbox row must remain stored");
+    assert_eq!(
+        stored.state, "pending",
+        "timed-out inbox wake must return to pending instead of sticking in submitting"
+    );
+    assert!(
+        runtime
+            .owned
+            .durable_state_store
+            .agent_start_failure(first.sequence)
+            .unwrap()
+            .is_some(),
+        "timed-out inbox wake must record a start failure for automatic backoff retry"
+    );
+    let tasks = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&session_id), Some(&child_id))
+        .unwrap();
+    assert!(
+        tasks
+            .iter()
+            .all(|task| task.state != ExecutionState::Blocked),
+        "timed-out inbox wake must not leave a human-blocked task: {tasks:?}"
+    );
+
+    drop(held_app_lock);
+    drop(timeout_guard);
+    let next = send_urgent("wake-after-app-lock-released");
+    runtime
+        .deliver_agent_inbox(&session_id, &child_id)
+        .await
+        .expect("inbox delivery succeeds once app lock clears");
+    let delivered = runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&session_id, &child_id, 0)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.sequence == next.sequence)
+        .expect("next inbox row must exist");
+    assert_eq!(delivered.state, "acknowledged");
+}
+
+/// Row 2784 (5): account-refresh catalog invalidation runs synchronously when the app lock is free
+/// so the start sees the fresh model list, and falls back to the background if the lock stays held
+/// past the pre-start limit so the start still proceeds and clears the cache once the lock frees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2784_catalog_cache_invalidation_waits_when_free_and_defers_when_held() {
+    let config = crate::config::DaemonConfig::for_tests();
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::clone(&app),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let runtime = router.runtime_state();
+    let sample_catalog = || crate::provider::OpenCodeProviderCatalog {
+        all: vec![crate::provider::OpenCodeProviderInfo {
+            id: "codex".to_string(),
+            name: "Codex".to_string(),
+            remote_machine_aliases: Vec::new(),
+            models: std::collections::BTreeMap::from([(
+                "gpt-5".to_string(),
+                crate::provider::OpenCodeProviderModel {
+                    id: "gpt-5".to_string(),
+                    name: "GPT-5".to_string(),
+                    status: "available".to_string(),
+                    aliases: Vec::new(),
+                    limit: None,
+                    variants: std::collections::BTreeMap::new(),
+                    service_tiers: Vec::new(),
+                    default_service_tier: None,
+                },
+            )]),
+        }],
+        default: std::collections::BTreeMap::from([("codex".to_string(), "gpt-5".to_string())]),
+        connected: vec!["codex".to_string()],
+    };
+
+    // Normal case (lock free): cache is invalidated before the call returns.
+    app.lock().await.cache_provider_catalog(sample_catalog());
+    assert!(app.lock().await.cached_provider_catalog().is_some());
+    runtime
+        .invalidate_provider_catalog_cache_best_effort()
+        .await;
+    assert!(
+        app.lock().await.cached_provider_catalog().is_none(),
+        "free app lock must invalidate catalog cache before prompt start continues"
+    );
+
+    // Held app lock: returns promptly after the limit so the start proceeds, and clears later.
+    app.lock().await.cache_provider_catalog(sample_catalog());
+    let timeout_guard =
+        crate::runtime::state::prompt_dispatch::override_pre_start_app_lock_timeout_for_test(
+            Duration::from_millis(120),
+        );
+    let held_app_lock = app.lock().await;
+    tokio::time::timeout(
+        PROMPT_ANSWER,
+        runtime.invalidate_provider_catalog_cache_best_effort(),
+    )
+    .await
+    .expect("held app lock must defer catalog invalidation instead of blocking prompt start");
+    assert!(
+        held_app_lock.cached_provider_catalog().is_some(),
+        "cache stays intact while app lock is still held"
+    );
+    drop(held_app_lock);
+    drop(timeout_guard);
+
+    let deadline = std::time::Instant::now() + PROMPT_ANSWER;
+    loop {
+        if app.lock().await.cached_provider_catalog().is_none() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background invalidation must clear catalog cache once app lock clears"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}

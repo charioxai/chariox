@@ -3157,11 +3157,14 @@ impl KernelRuntimeState {
         {
             return Ok(None);
         }
-        let active = self
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, &task.agent_id)
-            .is_some()
+        // Check the preparation mark before the active prompt or Starting run so a handoff from
+        // pre-start preparation to Starting/active cannot slip between the two checks.
+        let active = self.prompt_start_is_prepared(&task.room_id, &task.agent_id)
+            || self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &task.agent_id)
+                .is_some()
             // Local completion clears the queue's active prompt before
             // writing its outcome. The exact active turn spans that gap.
             || (task.wait.is_some()
@@ -3174,7 +3177,6 @@ impl KernelRuntimeState {
                             && turn.agent_id == task.agent_id
                             && turn.prompt_id == task.prompt_id
                     }))
-            || self.prompt_start_is_prepared(&task.room_id, &task.agent_id)
             // The prompt waits for a provider that is still starting. OpenCode may install what
             // the person's own tools need first, which takes minutes (row 2144). The prompt goes out
             // a moment after the provider is ready, so its time to get there counts from then.

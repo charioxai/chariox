@@ -231,22 +231,38 @@ impl KernelRuntimeState {
         else {
             return Ok(());
         };
-        // Flush pending history rows before inspecting background tool calls. A non-storage-full
+        // Flush pending history rows before inspecting background tool calls, bounded so a stuck
+        // write from the old run never leaves the new start waiting forever. A non-storage-full
         // failure on the old run must not refuse the next turn with a raw database error.
-        if let Err(error) = self.flush_provider_history(run.id()).await {
-            if matches!(error, DaemonError::StorageFull { .. }) {
-                return Err(error);
+        match tokio::time::timeout(
+            super::prompt_dispatch::pre_start_history_flush_timeout(),
+            self.flush_provider_history(run.id()),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                if matches!(error, DaemonError::StorageFull { .. }) {
+                    return Err(error);
+                }
+                crate::logging::warn_with_fields(
+                    "daemon.provider",
+                    "old run history flush failed before retiring stale run; continuing",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "provider_run_id": run.id(),
+                        "error": error.to_string(),
+                    }),
+                );
             }
-            crate::logging::warn_with_fields(
-                "daemon.provider",
-                "old run history flush failed before retiring stale run; continuing",
-                serde_json::json!({
-                    "session_id": session_id,
-                    "agent_id": agent_id,
-                    "provider_run_id": run.id(),
-                    "error": error.to_string(),
-                }),
-            );
+            Err(_) => {
+                return Err(DaemonError::LocalTransport {
+                    operation: super::prompt_dispatch::PRE_START_HISTORY_FLUSH_TIMEOUT_OP,
+                    message: super::prompt_dispatch::PRE_START_HISTORY_FLUSH_TIMEOUT_REASON
+                        .to_string(),
+                });
+            }
         }
         if self
             .owned

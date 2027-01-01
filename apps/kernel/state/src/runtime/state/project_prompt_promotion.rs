@@ -5,6 +5,42 @@
 use super::owned::OwnedPromptCompletion;
 use super::*;
 
+#[derive(Default)]
+pub struct QueuedStartTimeoutState {
+    noticed_prompts: BTreeMap<(String, String), String>,
+    retry_scheduled: BTreeSet<(String, String)>,
+}
+
+impl QueuedStartTimeoutState {
+    fn mark_noticed(&mut self, session_id: &str, agent_id: &str, prompt_id: &str) -> bool {
+        let key = (session_id.to_string(), agent_id.to_string());
+        if self
+            .noticed_prompts
+            .get(&key)
+            .is_some_and(|seen| seen == prompt_id)
+        {
+            return false;
+        }
+        self.noticed_prompts.insert(key, prompt_id.to_string());
+        true
+    }
+
+    fn clear_agent(&mut self, session_id: &str, agent_id: &str) {
+        self.noticed_prompts
+            .remove(&(session_id.to_string(), agent_id.to_string()));
+    }
+
+    fn schedule_retry(&mut self, session_id: &str, agent_id: &str) -> bool {
+        self.retry_scheduled
+            .insert((session_id.to_string(), agent_id.to_string()))
+    }
+
+    fn finish_retry(&mut self, session_id: &str, agent_id: &str) {
+        self.retry_scheduled
+            .remove(&(session_id.to_string(), agent_id.to_string()));
+    }
+}
+
 impl KernelRuntimeOwnedState {
     pub fn project_prompt_provider_requires_resolution(
         &self,
@@ -168,6 +204,7 @@ impl KernelRuntimeState {
             let mut activated_head = false;
             let mut vault_refused_head = None;
             let mut stopped_head = None;
+            let mut head_prompt_id = None;
             let result: Result<Option<crate::session::PromptQueueItem>, DaemonError> = async {
                 loop {
                     let mut queue_cancels =
@@ -182,8 +219,14 @@ impl KernelRuntimeState {
                         .prompt_state_owner
                         .peek_next_queued_prompt(&session, agent_id)
                     else {
+                        self.owned
+                            .queued_start_timeouts
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clear_agent(session_id, agent_id);
                         return Ok(None);
                     };
+                    head_prompt_id = Some(queued.id().to_string());
                     if self
                         .owned
                         .hold_queued_provider_turn(&session, agent_id, &queued)?
@@ -292,6 +335,11 @@ impl KernelRuntimeState {
                         return Ok(None);
                     };
                     activated_head = true;
+                    self.owned
+                        .queued_start_timeouts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clear_agent(session_id, agent_id);
                     // Worker workflow context is indexed by the original queued id,
                     // before activation assigned the prompt its fresh mirror id.
                     self.with_app_side_effect(|app| {
@@ -436,6 +484,69 @@ impl KernelRuntimeState {
             return match result {
                 Ok(started) => started,
                 Err(error) => {
+                    if let Some(notice) =
+                        super::prompt_dispatch::queued_pre_start_timeout_notice(&error)
+                    {
+                        crate::logging::warn_with_fields(
+                            "daemon.prompt_queue",
+                            "queued prompt start waited past pre-start limit; keeping queued",
+                            serde_json::json!({
+                                "session_id": session_id,
+                                "agent_id": agent_id,
+                                "prompt_id": head_prompt_id,
+                                "error": error.to_string(),
+                            }),
+                        );
+                        let should_notice = head_prompt_id.as_deref().is_some_and(|prompt_id| {
+                            self.owned
+                                .queued_start_timeouts
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .mark_noticed(session_id, agent_id, prompt_id)
+                        });
+                        if should_notice {
+                            self.owned.record_notice_for_agent(
+                                session_id,
+                                None,
+                                Some(agent_id),
+                                self.owned
+                                    .attachment_store
+                                    .list_session_attachment_ids(session_id),
+                                notice,
+                            );
+                        }
+                        if !self.is_shutting_down()
+                            && self
+                                .owned
+                                .queued_start_timeouts
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .schedule_retry(session_id, agent_id)
+                        {
+                            let state = self.clone();
+                            let session_id = session_id.to_string();
+                            let agent_id = agent_id.to_string();
+                            let delay = super::prompt_dispatch::pre_start_app_lock_timeout()
+                                .min(super::prompt_dispatch::pre_start_history_flush_timeout())
+                                .min(Duration::from_secs(2));
+                            tokio::spawn(async move {
+                                tokio::time::sleep(delay).await;
+                                state
+                                    .owned
+                                    .queued_start_timeouts
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .finish_retry(&session_id, &agent_id);
+                                if !state.is_shutting_down() {
+                                    let _ = state.spawn_idle_local_prompt_queue_promotion(
+                                        &session_id,
+                                        &agent_id,
+                                    );
+                                }
+                            });
+                        }
+                        return None;
+                    }
                     self.owned.record_error_notice(
                         session_id,
                         None,

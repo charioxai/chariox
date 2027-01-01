@@ -38,9 +38,7 @@ pub fn initialize_codex_runtime(
             return Err(DaemonError::ProviderProtocol {
                 provider_run_id: run.id().to_string(),
                 operation: "codex_endpoint_unhealthy",
-                message: format!(
-                    "timed out waiting for Codex app-server to become healthy at `{endpoint}`"
-                ),
+                message: "Codex took too long to start.".to_string(),
             });
         }
         sleep(Duration::from_millis(100));

@@ -807,9 +807,8 @@ fn wait_for_acp_response(
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(DaemonError::LocalTransport {
                 operation: "antigravity_acp_probe_timeout",
-                message: format!(
-                    "timed out waiting for Antigravity ACP response to request {expected_id}"
-                ),
+                message: "Antigravity took too long to answer while checking your account and models. Send the request again."
+                    .to_string(),
             });
         };
         match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {

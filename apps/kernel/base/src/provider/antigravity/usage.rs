@@ -112,7 +112,9 @@ fn read_antigravity_account_usage_with_executable(
             let _ = stderr_reader.join();
             return Err(DaemonError::LocalTransport {
                 operation: "antigravity_account_usage",
-                message: "timed out waiting for `agy usage --json`".to_string(),
+                message:
+                    "Antigravity took too long to report account usage. Try again in a moment."
+                        .to_string(),
             });
         }
         Err(error) => {

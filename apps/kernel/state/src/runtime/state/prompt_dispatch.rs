@@ -10,6 +10,131 @@ use super::prompt_queue_owned_state::RemoteQueuedPromptSteerPreparation;
 use super::structured_prompt_dispatch::SteerReceipt;
 use super::*;
 
+pub const PRE_START_HISTORY_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PRE_START_APP_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PRE_START_HISTORY_FLUSH_TIMEOUT_OP: &str = "pre_start_history_flush_timeout";
+pub const PRE_START_APP_LOCK_TIMEOUT_OP: &str = "pre_start_app_lock_timeout";
+pub const PRE_START_HISTORY_FLUSH_TIMEOUT_REASON: &str =
+    "Starting this turn waited too long for the previous run's messages to finish saving, so Chariox ended the start. Use Resume to send the message once it clears.";
+pub const PRE_START_APP_LOCK_TIMEOUT_REASON: &str =
+    "Starting this turn waited too long for the kernel to become free, so Chariox ended the start. Use Resume to send the message once it clears.";
+pub const PRE_START_QUEUED_HISTORY_FLUSH_TIMEOUT_NOTICE: &str =
+    "This queued message is still waiting for the previous run's messages to finish saving and will start by itself once it clears.";
+pub const PRE_START_QUEUED_APP_LOCK_TIMEOUT_NOTICE: &str =
+    "This queued message is still waiting for the kernel to become free and will start by itself once it clears.";
+
+#[cfg(any(test, feature = "test-support"))]
+static PRE_START_HISTORY_FLUSH_TIMEOUT_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static PRE_START_APP_LOCK_TIMEOUT_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(test, feature = "test-support"))]
+pub struct PreStartTimeoutOverrideGuard {
+    slot: &'static AtomicU64,
+    previous: u64,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for PreStartTimeoutOverrideGuard {
+    fn drop(&mut self) {
+        self.slot.store(self.previous, Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn install_pre_start_timeout_override(
+    slot: &'static AtomicU64,
+    duration: Duration,
+) -> PreStartTimeoutOverrideGuard {
+    let millis = duration.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+    let previous = slot.swap(millis, Ordering::SeqCst);
+    PreStartTimeoutOverrideGuard { slot, previous }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn override_pre_start_history_flush_timeout_for_test(
+    duration: Duration,
+) -> PreStartTimeoutOverrideGuard {
+    install_pre_start_timeout_override(&PRE_START_HISTORY_FLUSH_TIMEOUT_OVERRIDE_MS, duration)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn override_pre_start_app_lock_timeout_for_test(
+    duration: Duration,
+) -> PreStartTimeoutOverrideGuard {
+    install_pre_start_timeout_override(&PRE_START_APP_LOCK_TIMEOUT_OVERRIDE_MS, duration)
+}
+
+pub(super) fn pre_start_history_flush_timeout() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let override_ms = PRE_START_HISTORY_FLUSH_TIMEOUT_OVERRIDE_MS.load(Ordering::SeqCst);
+        if override_ms > 0 {
+            return Duration::from_millis(override_ms);
+        }
+    }
+    PRE_START_HISTORY_FLUSH_TIMEOUT
+}
+
+pub(super) fn pre_start_app_lock_timeout() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let override_ms = PRE_START_APP_LOCK_TIMEOUT_OVERRIDE_MS.load(Ordering::SeqCst);
+        if override_ms > 0 {
+            return Duration::from_millis(override_ms);
+        }
+    }
+    PRE_START_APP_LOCK_TIMEOUT
+}
+
+fn pre_start_timeout_reason(error: &DaemonError) -> Option<&str> {
+    match error {
+        DaemonError::LocalTransport { operation, message }
+            if matches!(
+                *operation,
+                PRE_START_HISTORY_FLUSH_TIMEOUT_OP | PRE_START_APP_LOCK_TIMEOUT_OP
+            ) =>
+        {
+            Some(message.as_str())
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn queued_pre_start_timeout_notice(error: &DaemonError) -> Option<&'static str> {
+    match error {
+        DaemonError::LocalTransport { operation, .. } => match *operation {
+            PRE_START_HISTORY_FLUSH_TIMEOUT_OP => {
+                Some(PRE_START_QUEUED_HISTORY_FLUSH_TIMEOUT_NOTICE)
+            }
+            PRE_START_APP_LOCK_TIMEOUT_OP => Some(PRE_START_QUEUED_APP_LOCK_TIMEOUT_NOTICE),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn pre_start_timeout_without_resume_hint(error: DaemonError) -> DaemonError {
+    match error {
+        DaemonError::LocalTransport {
+            operation: PRE_START_HISTORY_FLUSH_TIMEOUT_OP,
+            ..
+        } => DaemonError::LocalTransport {
+            operation: PRE_START_HISTORY_FLUSH_TIMEOUT_OP,
+            message: "Starting this turn waited too long for the previous run's messages to finish saving."
+                .to_string(),
+        },
+        DaemonError::LocalTransport {
+            operation: PRE_START_APP_LOCK_TIMEOUT_OP,
+            ..
+        } => DaemonError::LocalTransport {
+            operation: PRE_START_APP_LOCK_TIMEOUT_OP,
+            message: "Starting this turn waited too long for the kernel to become free.".to_string(),
+        },
+        other => other,
+    }
+}
+
 /// Whether the provider confirmed a trigger's steer. `Unconfirmed` firings are
 /// consumed, never replayed, because the provider may already hold them.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -910,28 +1035,42 @@ impl KernelRuntimeState {
                     if stopped_start.is_some() {
                         false
                     } else {
-                        let refreshed = self
-                            .with_external_command_authority(authority)
-                            .refresh_project_prompt_provider(
-                                &prepared.session_id,
-                                prepared.prompt.target_agent_id(),
-                                vault_use,
-                            )
-                            .await;
-                        match refreshed {
-                            Err(error)
-                                if allow_queue
-                                    && super::runtime_vault_unlock_state::is_vault_unlock_card_open(
-                                        &error,
-                                    ) =>
-                            {
-                                true
-                            }
-                            refreshed => {
-                                if let Some(PromptProviderStart::Stopped(by)) = refreshed? {
-                                    stopped_start = Some(by);
+                        let start_authority = self.with_external_command_authority(authority);
+                        let refresh_future = start_authority.refresh_project_prompt_provider(
+                            &prepared.session_id,
+                            prepared.prompt.target_agent_id(),
+                            vault_use,
+                        );
+                        let refreshed = if let Some(cancel) = prep_cancel.as_ref() {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    stopped_start = prep_guard.as_ref().and_then(|guard| guard.stopped_by());
+                                    Ok(None)
                                 }
-                                false
+                                refreshed = refresh_future => refreshed,
+                            }
+                        } else {
+                            refresh_future.await
+                        };
+                        if stopped_start.is_some() {
+                            false
+                        } else {
+                            match refreshed {
+                                Err(error)
+                                    if allow_queue
+                                        && super::runtime_vault_unlock_state::is_vault_unlock_card_open(
+                                            &error,
+                                        ) =>
+                                {
+                                    true
+                                }
+                                refreshed => {
+                                    if let Some(PromptProviderStart::Stopped(by)) = refreshed? {
+                                        stopped_start = Some(by);
+                                    }
+                                    false
+                                }
                             }
                         }
                     }
@@ -985,8 +1124,26 @@ impl KernelRuntimeState {
                     && owned
                         .local_run_settings_stale_for_next_turn(&session_id, &target_agent_id)?
                 {
-                    self.retire_stale_local_run_for_next_turn(&session_id, &target_agent_id, false)
-                        .await?;
+                    let retire =
+                        self.retire_stale_local_run_for_next_turn(&session_id, &target_agent_id, false);
+                    if let Some(cancel) = prep_cancel.as_ref() {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                if let Some(stopped_by) =
+                                    prep_guard.as_ref().and_then(|guard| guard.stopped_by())
+                                {
+                                    authorize()?;
+                                    return self.settle_prompt_of_stopped_start(&prepared, stopped_by);
+                                }
+                            }
+                            result = retire => {
+                                result?;
+                            }
+                        }
+                    } else {
+                        retire.await?;
+                    }
                     has_active = owned
                         .prompt_state_owner
                         .active_prompt_for_agent(
@@ -1067,8 +1224,8 @@ impl KernelRuntimeState {
                             Started(Box<crate::app::PromptProviderRun>),
                             Stopped(crate::durable_state::agent_lifecycle::CancelInitiator),
                         }
-                        let started = self
-                            .with_project_prompt_environment(
+                        let (launch_cancelled, started) = {
+                            let launch_future = self.with_project_prompt_environment(
                                 &session_id,
                                 &target_agent_id,
                                 vault_use,
@@ -1106,8 +1263,36 @@ impl KernelRuntimeState {
                                     }
                                     Ok(ColdLaunchAttempt::Started(Box::new(run)))
                                 },
-                            )
-                            .await;
+                            );
+                            if let Some(cancel) = prep_cancel.as_ref() {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => (
+                                        true,
+                                        Ok(ColdLaunchAttempt::Stopped(
+                                            crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
+                                        )),
+                                    ),
+                                    started = launch_future => (false, started),
+                                }
+                            } else {
+                                (false, launch_future.await)
+                            }
+                        };
+                        let started = if launch_cancelled {
+                            if let Some(stopped_by) =
+                                prep_guard.as_ref().and_then(|guard| guard.stopped_by())
+                            {
+                                Ok(ColdLaunchAttempt::Stopped(stopped_by))
+                            } else {
+                                Err(DaemonError::LocalTransport {
+                                    operation: "submit prepared prompt",
+                                    message: "Chariox stopped while starting this turn. Send the message again once Chariox is back.".to_string(),
+                                })
+                            }
+                        } else {
+                            started
+                        };
                         match started {
                             Err(error)
                                 if allow_queue
@@ -1170,6 +1355,46 @@ impl KernelRuntimeState {
                 })
             })
             .await;
+            let submission = match submission {
+                Err(error) if pre_start_timeout_reason(&error).is_some() => {
+                    // Inbox wakes retry automatically on their own backoff, and worker hidden
+                    // backing rooms report the error back to their home kernel; neither should
+                    // settle as a human-blocked turn that asks for Resume.
+                    let is_inbox_delivery = self
+                        .owned
+                        .durable_state_store
+                        .agent_event_for_prompt(
+                            &prepared.session_id,
+                            prepared.prompt.target_agent_id(),
+                            prepared.prompt.id(),
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    let is_hidden_backing_room = self
+                        .owned
+                        .session_store
+                        .get_session(&prepared.session_id)
+                        .is_ok_and(|session| session.is_hidden());
+                    if is_inbox_delivery || is_hidden_backing_room {
+                        Err(pre_start_timeout_without_resume_hint(error))
+                    } else {
+                        let reason = pre_start_timeout_reason(&error)
+                            .expect("pre-start timeout reason checked above")
+                            .to_string();
+                        match authorize() {
+                            Ok(()) => {
+                                match self.settle_prompt_of_timed_out_start(&prepared, &reason) {
+                                    Ok(settled) => Ok(settled),
+                                    Err(_) => Err(error),
+                                }
+                            }
+                            Err(auth_error) => Err(auth_error),
+                        }
+                    }
+                }
+                other => other,
+            };
             // A02: a rejected submission must not leave a task that later
             // blocks on the owner for work that never started.
             // One that a Stop cancelled during the start stays cancelled.
