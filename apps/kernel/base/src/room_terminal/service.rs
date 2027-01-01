@@ -102,6 +102,78 @@ pub struct OpenRoomTerminal {
 /// (no file paths, no internal names). Clears automatically once recovery succeeds.
 pub const ROOM_TERMINALS_DEGRADED_NOTICE: &str = "Some saved terminals could not be read and were left untouched on disk. Restore or move the unreadable entry, and they will reappear automatically.";
 
+const RECOVERY_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PathMetaStamp {
+    is_dir: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecoveryWatchStamp {
+    root: Option<PathMetaStamp>,
+    skipped: Vec<(String, Option<PathMetaStamp>, Option<PathMetaStamp>)>,
+}
+
+fn path_meta_stamp(path: &std::path::Path) -> Option<PathMetaStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(PathMetaStamp {
+            is_dir: meta.is_dir(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            ino: meta.ino(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathMetaStamp {
+            is_dir: meta.is_dir(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+fn compute_watch_stamp(
+    root: &std::path::Path,
+    skipped_keys: &std::collections::BTreeSet<String>,
+) -> RecoveryWatchStamp {
+    let skipped = skipped_keys
+        .iter()
+        .filter(|key| !key.starts_with("__"))
+        .map(|key| {
+            let entry_stamp = path_meta_stamp(&root.join(key));
+            let tmp_stamp = path_meta_stamp(&root.join(format!("{key}.tmp")));
+            (key.clone(), entry_stamp, tmp_stamp)
+        })
+        .collect();
+    RecoveryWatchStamp {
+        root: path_meta_stamp(root),
+        skipped,
+    }
+}
+
+struct RecoveryRetryState {
+    last_attempt: Instant,
+    last_stamp: RecoveryWatchStamp,
+    logged_unreadable: std::collections::BTreeSet<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    scan_count: usize,
+}
+
 #[derive(Clone)]
 pub struct RoomTerminalService {
     inner: Arc<Inner>,
@@ -109,10 +181,11 @@ pub struct RoomTerminalService {
 
 struct Inner {
     state: Mutex<State>,
-    /// Serialize terminal creation with Room end and kernel shutdown.
+    /// Serialize terminal creation, recovery retries, Room end, and kernel shutdown.
     lifecycle: Mutex<()>,
     store: TerminalStore,
     recovery_pending: AtomicBool,
+    recovery_retry: Mutex<RecoveryRetryState>,
     events: BoundEvents,
     outside_events: std::sync::RwLock<Option<crate::durable_state::DurableKernelStateStore>>,
     shell_integration: ShellIntegration,
@@ -131,6 +204,7 @@ struct Inner {
 pub struct State {
     pub terminals: BTreeMap<String, Arc<TerminalOwner>>,
     pub shutdown: bool,
+    closed_during_recovery: std::collections::BTreeSet<String>,
 }
 
 impl RoomTerminalService {
@@ -169,32 +243,40 @@ impl RoomTerminalService {
     pub fn new(store_root: PathBuf) -> Result<Self, DaemonError> {
         let shell_integration = ShellIntegration::install(&store_root.with_extension("shell"));
         let store = TerminalStore::new(store_root)?;
+        let mut logged_unreadable = std::collections::BTreeSet::new();
         #[cfg(unix)]
-        let (terminals, recovery_pending) = {
+        let (terminals, recovery_pending, skipped_keys) = {
             let handovers: BTreeMap<_, _> = crate::hot_reload::take_terminals()
                 .into_iter()
                 .map(|handover| (handover.terminal_id.clone(), handover))
                 .collect();
-            let report = store.recover_resilient(&handovers.keys().cloned().collect());
+            let report = store
+                .recover_resilient(&handovers.keys().cloned().collect(), &mut logged_unreadable);
             let mut degraded = report.is_degraded();
+            let mut skipped_keys = report.skipped_keys;
             let (mut terminals, unadopted) = Self::adopt(report.records, handovers);
             for record in &unadopted {
                 if let Err(error) = store.save(record) {
                     degraded = true;
                     terminals.remove(&record.terminal_id);
-                    crate::logging::error_with_fields(
-                        "room_terminal.recover",
-                        "unadopted terminal update could not be saved; left untouched on disk",
-                        serde_json::json!({ "reason": error.to_string() }),
-                    );
+                    let key = format!("{}.json", record.terminal_id);
+                    skipped_keys.insert(key.clone());
+                    if logged_unreadable.insert(key) {
+                        crate::logging::error_with_fields(
+                            "room_terminal.recover",
+                            "unadopted terminal update could not be saved; left untouched on disk",
+                            serde_json::json!({ "reason": error.to_string() }),
+                        );
+                    }
                 }
             }
-            (terminals, degraded)
+            (terminals, degraded, skipped_keys)
         };
         #[cfg(not(unix))]
-        let (terminals, recovery_pending) = {
-            let report = store.recover_resilient(&Default::default());
+        let (terminals, recovery_pending, skipped_keys) = {
+            let report = store.recover_resilient(&Default::default(), &mut logged_unreadable);
             let degraded = report.is_degraded();
+            let skipped_keys = report.skipped_keys;
             let terminals = report
                 .records
                 .into_iter()
@@ -208,17 +290,26 @@ impl RoomTerminalService {
                     )
                 })
                 .collect();
-            (terminals, degraded)
+            (terminals, degraded, skipped_keys)
         };
+        let initial_stamp = compute_watch_stamp(store.root(), &skipped_keys);
         let service = Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State {
                     terminals,
                     shutdown: false,
+                    closed_during_recovery: std::collections::BTreeSet::new(),
                 }),
                 lifecycle: Mutex::new(()),
                 store,
                 recovery_pending: AtomicBool::new(recovery_pending),
+                recovery_retry: Mutex::new(RecoveryRetryState {
+                    last_attempt: Instant::now(),
+                    last_stamp: initial_stamp,
+                    logged_unreadable,
+                    #[cfg(any(test, feature = "test-support"))]
+                    scan_count: 1,
+                }),
                 events: BoundEvents::default(),
                 outside_events: std::sync::RwLock::new(None),
                 shell_integration,
@@ -260,24 +351,63 @@ impl RoomTerminalService {
 
     /// Re-scans the terminal store only when startup left unreadable or save-blocked
     /// records behind; a healthy kernel executes a single atomic load.
+    /// Holds `lifecycle` over the full scan so concurrent opens cannot be rewritten as
+    /// ended-by-restart, and throttles unchanged scans to at most once every 30 seconds.
     pub fn retry_pending_recovery(&self) {
         if !self.inner.recovery_pending.load(Ordering::Acquire) {
             return;
         }
-        let existing_ids: std::collections::BTreeSet<String> = {
+        let _lifecycle = self
+            .inner
+            .lifecycle
+            .lock()
+            .expect("terminal lifecycle poisoned");
+        if !self.inner.recovery_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let mut retry = self
+            .inner
+            .recovery_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current_stamp = compute_watch_stamp(self.inner.store.root(), &retry.logged_unreadable);
+        if retry.last_attempt.elapsed() < RECOVERY_RETRY_COOLDOWN
+            && current_stamp == retry.last_stamp
+        {
+            return;
+        }
+        let skip_ids: std::collections::BTreeSet<String> = {
             let state = self.lock();
             if state.shutdown {
                 return;
             }
-            state.terminals.keys().cloned().collect()
+            state
+                .terminals
+                .keys()
+                .chain(state.closed_during_recovery.iter())
+                .cloned()
+                .collect()
         };
-        let report = self.inner.store.recover_resilient(&existing_ids);
+        let report = self
+            .inner
+            .store
+            .recover_resilient(&skip_ids, &mut retry.logged_unreadable);
         let degraded = report.is_degraded();
+        let next_stamp = compute_watch_stamp(self.inner.store.root(), &report.skipped_keys);
+        retry.last_attempt = Instant::now();
+        retry.last_stamp = next_stamp;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            retry.scan_count += 1;
+        }
         let mut state = self.lock();
         if state.shutdown {
             return;
         }
         for record in report.records {
+            if state.closed_during_recovery.contains(&record.terminal_id) {
+                continue;
+            }
             state
                 .terminals
                 .entry(record.terminal_id.clone())
@@ -289,8 +419,18 @@ impl RoomTerminalService {
                 });
         }
         if !degraded {
+            state.closed_during_recovery.clear();
             self.inner.recovery_pending.store(false, Ordering::Release);
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recovery_scan_count(&self) -> usize {
+        self.inner
+            .recovery_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scan_count
     }
 
     pub fn open(&self, spec: OpenRoomTerminal) -> Result<RoomTerminalSummary, DaemonError> {
@@ -777,7 +917,13 @@ impl RoomTerminalService {
             // Reserve removal while ownership and the user-interaction bit
             // are stable; no registry operation waits on a terminal lock.
             state.removed = true;
-            self.lock().terminals.remove(terminal_id);
+            let mut registry = self.lock();
+            registry.terminals.remove(terminal_id);
+            if self.inner.recovery_pending.load(Ordering::Acquire) {
+                registry
+                    .closed_during_recovery
+                    .insert(terminal_id.to_owned());
+            }
         }
         self.finish_removal(&owner, terminal_id, true)
     }
@@ -818,6 +964,9 @@ impl RoomTerminalService {
                 .is_some_and(|held| Arc::ptr_eq(held, owner))
             {
                 registry.terminals.remove(&terminal_id);
+                if self.inner.recovery_pending.load(Ordering::Acquire) {
+                    registry.closed_during_recovery.insert(terminal_id.clone());
+                }
             }
         }
         if let Err(error) = self.finish_removal(owner, &terminal_id, false) {

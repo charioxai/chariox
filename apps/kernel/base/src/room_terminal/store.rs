@@ -42,6 +42,7 @@ pub struct RecoveryReport {
     pub records: Vec<TerminalRecord>,
     pub skipped_files: usize,
     pub root_unreadable: bool,
+    pub skipped_keys: std::collections::BTreeSet<String>,
 }
 
 impl RecoveryReport {
@@ -59,6 +60,10 @@ impl TerminalStore {
     pub fn new(root: PathBuf) -> Result<Self, DaemonError> {
         let writer = writer::Writer::new(root.clone())?;
         Ok(Self { root, writer })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -103,31 +108,41 @@ impl TerminalStore {
 
     /// Every stored record; a record that ran when the kernel stopped is
     /// rewritten as ended by the restart, unless a hot reload handed it over.
-    /// Any unreadable file, blocked save, or non-directory root is logged,
+    /// Any unreadable file, blocked save, or non-directory root is logged once,
     /// left untouched on disk, and skipped so startup continues with healthy records.
     pub fn recover_resilient(
         &self,
         handed_over: &std::collections::BTreeSet<String>,
+        logged: &mut std::collections::BTreeSet<String>,
     ) -> RecoveryReport {
+        let mut skipped_keys = std::collections::BTreeSet::new();
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                logged.clear();
                 return RecoveryReport {
                     records: Vec::new(),
                     skipped_files: 0,
                     root_unreadable: false,
+                    skipped_keys,
                 };
             }
             Err(error) => {
-                crate::logging::error_with_fields(
-                    "room_terminal.recover",
-                    "saved terminals folder could not be read; leaving it untouched on disk",
-                    serde_json::json!({ "reason": error.kind().to_string() }),
-                );
+                let key = "__root__".to_owned();
+                skipped_keys.insert(key.clone());
+                if logged.insert(key) {
+                    crate::logging::error_with_fields(
+                        "room_terminal.recover",
+                        "saved terminals folder could not be read; leaving it untouched on disk",
+                        serde_json::json!({ "reason": error.kind().to_string() }),
+                    );
+                }
+                logged.retain(|k| skipped_keys.contains(k));
                 return RecoveryReport {
                     records: Vec::new(),
                     skipped_files: 0,
                     root_unreadable: true,
+                    skipped_keys,
                 };
             }
         };
@@ -138,11 +153,15 @@ impl TerminalStore {
                 Ok(entry) => entry,
                 Err(error) => {
                     skipped_files += 1;
-                    crate::logging::error_with_fields(
-                        "room_terminal.recover",
-                        "saved terminal entry could not be read; skipped",
-                        serde_json::json!({ "reason": error.kind().to_string() }),
-                    );
+                    let key = "__entry__".to_owned();
+                    skipped_keys.insert(key.clone());
+                    if logged.insert(key) {
+                        crate::logging::error_with_fields(
+                            "room_terminal.recover",
+                            "saved terminal entry could not be read; skipped",
+                            serde_json::json!({ "reason": error.kind().to_string() }),
+                        );
+                    }
                     continue;
                 }
             };
@@ -150,15 +169,19 @@ impl TerminalStore {
             if path.extension() != Some(OsStr::new("json")) {
                 continue;
             }
+            let file_key = entry.file_name().to_string_lossy().into_owned();
             let is_file = match entry.file_type() {
                 Ok(ft) => ft.is_file(),
                 Err(error) => {
                     skipped_files += 1;
-                    crate::logging::error_with_fields(
-                        "room_terminal.recover",
-                        "saved terminal entry metadata could not be read; skipped",
-                        serde_json::json!({ "reason": error.kind().to_string() }),
-                    );
+                    skipped_keys.insert(file_key.clone());
+                    if logged.insert(file_key) {
+                        crate::logging::error_with_fields(
+                            "room_terminal.recover",
+                            "saved terminal entry metadata could not be read; skipped",
+                            serde_json::json!({ "reason": error.kind().to_string() }),
+                        );
+                    }
                     continue;
                 }
             };
@@ -169,11 +192,14 @@ impl TerminalStore {
                 Ok(record) => record,
                 Err(reason) => {
                     skipped_files += 1;
-                    crate::logging::error_with_fields(
-                        "room_terminal.recover",
-                        "unreadable terminal record left untouched on disk",
-                        serde_json::json!({ "reason": reason }),
-                    );
+                    skipped_keys.insert(file_key.clone());
+                    if logged.insert(file_key) {
+                        crate::logging::error_with_fields(
+                            "room_terminal.recover",
+                            "unreadable terminal record left untouched on disk",
+                            serde_json::json!({ "reason": reason }),
+                        );
+                    }
                     continue;
                 }
             };
@@ -191,20 +217,25 @@ impl TerminalStore {
             if migrated || ended_by_restart || undated {
                 if let Err(error) = self.save(&record) {
                     skipped_files += 1;
-                    crate::logging::error_with_fields(
-                        "room_terminal.recover",
-                        "terminal record update could not be saved; left untouched on disk",
-                        serde_json::json!({ "reason": error.to_string() }),
-                    );
+                    skipped_keys.insert(file_key.clone());
+                    if logged.insert(file_key) {
+                        crate::logging::error_with_fields(
+                            "room_terminal.recover",
+                            "terminal record update could not be saved; left untouched on disk",
+                            serde_json::json!({ "reason": error.to_string() }),
+                        );
+                    }
                     continue;
                 }
             }
             records.push(record);
         }
+        logged.retain(|k| skipped_keys.contains(k));
         RecoveryReport {
             records,
             skipped_files,
             root_unreadable: false,
+            skipped_keys,
         }
     }
 }
@@ -293,7 +324,9 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let store = TerminalStore::new(root.path().to_path_buf()).unwrap();
 
-        let records = store.recover_resilient(&Default::default()).records;
+        let records = store
+            .recover_resilient(&Default::default(), &mut Default::default())
+            .records;
         let [record] = records.as_slice() else {
             panic!("the pre-L12 terminal was not recovered");
         };
@@ -307,7 +340,10 @@ mod tests {
         assert_eq!(stored["session_id"], "room-old");
         assert_eq!(stored["ended"]["reason"], "kernel_restarted");
         assert_eq!(
-            store.recover_resilient(&Default::default()).records.len(),
+            store
+                .recover_resilient(&Default::default(), &mut Default::default())
+                .records
+                .len(),
             1
         );
     }
@@ -320,7 +356,7 @@ mod tests {
         fs::write(&path, body).unwrap();
 
         let store = TerminalStore::new(root.path().to_path_buf()).unwrap();
-        let report = store.recover_resilient(&Default::default());
+        let report = store.recover_resilient(&Default::default(), &mut Default::default());
         assert!(report.records.is_empty());
         assert_eq!(report.skipped_files, 1);
         assert!(!report.root_unreadable);

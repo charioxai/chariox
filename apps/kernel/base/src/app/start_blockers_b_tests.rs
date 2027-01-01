@@ -10,12 +10,16 @@
 
 use std::path::PathBuf;
 
-use crate::account_profile::ProviderAccountProfileRegistry;
+use crate::account_profile::{
+    ProviderAccountProfileRegistry, PROVIDER_ACCOUNTS_CLOSED_NOTICE,
+    PROVIDER_ACCOUNTS_UNREADABLE_CODE,
+};
 use crate::app::{DaemonApp, KernelSessionService};
 use crate::config::DaemonConfig;
-use crate::room_terminal::TerminalScope;
+use crate::room_terminal::{OpenRoomTerminal, TerminalActor, TerminalScope};
 use crate::session::DEFAULT_LOCAL_USER_ID;
 use crate::test_support::TestWorktree;
+use crate::transport::kernel_protocol::map_kernel_error;
 
 fn assert_plain_notice(notice: &str) {
     assert!(!notice.trim().is_empty(), "notice must not be empty");
@@ -267,11 +271,15 @@ fn row2906_unreadable_or_newer_account_profile_registry_does_not_block_start() {
             .expect("unreadable provider accounts must expose plain notice");
         assert_plain_notice(notice);
 
-        // Reads and writes must fail closed without touching the unreadable entry on disk.
+        // Reads and writes must fail closed without touching the unreadable entry on disk,
+        // and carry the bare sentence without any transport wrapper.
         let read_err = profiles
             .list_all()
             .expect_err("list_all must fail closed while unreadable");
-        assert_plain_notice(&read_err.to_string());
+        assert_eq!(read_err.to_string(), PROVIDER_ACCOUNTS_CLOSED_NOTICE);
+        let wire = map_kernel_error(&read_err);
+        assert_eq!(wire.code, PROVIDER_ACCOUNTS_UNREADABLE_CODE);
+        assert_eq!(wire.message, PROVIDER_ACCOUNTS_CLOSED_NOTICE);
         assert!(
             profiles
                 .migrate_effective_defaults(DEFAULT_LOCAL_USER_ID, root.path())
@@ -311,4 +319,156 @@ fn row2906_unreadable_or_newer_account_profile_registry_does_not_block_start() {
             "row 2906 ({tag}): recovered registry must serve profiles"
         );
     }
+}
+
+#[tokio::test]
+async fn row2904_unchanged_damaged_file_throttles_rescans_and_preserves_open_close() {
+    crate::test_support::isolated_env_test!();
+    let (root, config, room_id, terminals_root, _) =
+        prepare_kernel_with_room("r2904-throttle-open-close");
+    std::fs::create_dir_all(&terminals_root).unwrap();
+    let good_path = terminals_root.join("term-good.json");
+    std::fs::write(&good_path, valid_terminal_json("term-good", &room_id)).unwrap();
+    let bad_path = terminals_root.join("term-bad.json");
+    std::fs::write(&bad_path, b"{\"terminal_id\": \"term-bad\", broken").unwrap();
+
+    let app = DaemonApp::bootstrap(config).unwrap();
+    let terminals = app.room_terminals();
+    assert_eq!(terminals.recovery_scan_count(), 1);
+
+    // Repeated list calls while the damaged file is untouched must not re-scan the folder.
+    for _ in 0..5 {
+        let listed = terminals.list(TerminalScope::Room(room_id.clone()));
+        assert_eq!(listed.len(), 1);
+    }
+    assert_eq!(
+        terminals.recovery_scan_count(),
+        1,
+        "unchanged damaged folder must not re-scan on every list"
+    );
+
+    // Opening a live terminal and closing an existing terminal while recovery is pending
+    // must keep the live terminal running and prevent the closed terminal from coming back.
+    let opened = terminals
+        .open(OpenRoomTerminal {
+            scope: TerminalScope::Room(room_id.clone()),
+            working_directory: root.path().to_path_buf(),
+            cols: 80,
+            rows: 24,
+            title: Some("live-during-degraded".into()),
+            opened_by: TerminalActor::User,
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]),
+            stdin: None,
+            project_environment: Default::default(),
+        })
+        .unwrap();
+    terminals
+        .close(
+            TerminalScope::Room(room_id.clone()),
+            "term-good",
+            &TerminalActor::User,
+        )
+        .unwrap();
+
+    // Repairing the damaged file triggers immediate recovery without disturbing opened/closed.
+    let scans_before_repair = terminals.recovery_scan_count();
+    std::fs::write(&bad_path, valid_terminal_json("term-bad", &room_id)).unwrap();
+    let after = terminals.list(TerminalScope::Room(room_id.clone()));
+    assert_eq!(terminals.recovery_scan_count(), scans_before_repair + 1);
+    assert_eq!(terminals.recovery_notice(), None);
+    assert!(
+        after.iter().all(|t| t.terminal_id != "term-good"),
+        "closed terminal must not return on recovery"
+    );
+    let live = after
+        .iter()
+        .find(|t| t.terminal_id == opened.terminal_id)
+        .expect("opened terminal must stay present");
+    assert_eq!(
+        live.status,
+        crate::room_terminal::RoomTerminalStatus::Running,
+        "live terminal must not be marked ended"
+    );
+    assert!(
+        after.iter().any(|t| t.terminal_id == "term-bad"),
+        "repaired terminal must recover"
+    );
+    let _ = terminals.close(
+        TerminalScope::Room(room_id),
+        &opened.terminal_id,
+        &TerminalActor::User,
+    );
+}
+
+#[test]
+fn row2906_deferred_recovery_catches_up_removals_and_defaults() {
+    crate::test_support::isolated_env_test!();
+    let (root, config, _, _, accounts_path) = prepare_kernel_with_room("r2906-deferred-steps");
+    let backup_path = root.path().join("seed-accounts.json");
+    let seed_doc = serde_json::json!({
+        "version": 1,
+        "profiles": [],
+        "pending_account_removals": [{
+            "owner": DEFAULT_LOCAL_USER_ID,
+            "provider": "codex",
+            "profile_id": "removed-1",
+            "folder": null,
+            "descriptor": null
+        }]
+    });
+    std::fs::write(&backup_path, serde_json::to_vec(&seed_doc).unwrap()).unwrap();
+    std::fs::write(&accounts_path, b"corrupt json").unwrap();
+
+    let app = DaemonApp::bootstrap(config).unwrap();
+    let profiles = app.provider_account_profiles();
+    assert!(profiles.is_unreadable());
+
+    // Restoring the file runs deferred pending removals + publication + default migration.
+    std::fs::copy(&backup_path, &accounts_path).unwrap();
+    let listed = profiles.list(DEFAULT_LOCAL_USER_ID, None).unwrap();
+    assert!(!profiles.is_unreadable());
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&accounts_path).unwrap()).unwrap();
+    let remaining_removals = persisted
+        .get("pending_account_removals")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(
+        remaining_removals, 0,
+        "deferred recovery must finish pending account removals"
+    );
+    assert!(
+        !listed.is_empty(),
+        "deferred recovery must run default migration"
+    );
+}
+
+#[test]
+fn row2906_valid_file_with_failed_reconciliation_save_stays_open() {
+    crate::test_support::isolated_env_test!();
+    let root = TestWorktree::new("r2906-save-failed-open");
+    let dir = root.path().join("accounts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("provider-accounts.json");
+    // Valid registry whose automatic label migration tries to save back to disk during open.
+    let seed = ProviderAccountProfileRegistry::open(&path).unwrap();
+    seed.migrate_effective_defaults(DEFAULT_LOCAL_USER_ID, root.path())
+        .unwrap();
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    if let Some(first) = raw["profiles"].as_array_mut().and_then(|a| a.first_mut()) {
+        first["public"]["label"] = serde_json::json!("Default");
+    }
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+    // Inject a post-read save failure during open reconciliation (as on a full disk).
+    crate::account_profile::fail_next_registry_parent_sync();
+    let registry = ProviderAccountProfileRegistry::open_or_closed(&path);
+
+    assert!(
+        !registry.is_unreadable(),
+        "a readable file whose post-read save failed must not report unreadable"
+    );
+    assert_eq!(registry.unreadable_notice(), None);
+    assert!(!registry.list_all().unwrap().is_empty());
 }

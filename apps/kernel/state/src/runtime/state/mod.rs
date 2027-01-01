@@ -793,6 +793,8 @@ pub struct KernelRuntimeOwnedState {
     pub person_contacts: Arc<person_contacts::PersonContactsLive>,
     pub low_space_card: Arc<crate::runtime::person_inbox::low_space::LowSpaceCard>,
     pub saving_stopped_card: Arc<crate::runtime::person_inbox::saving_stopped::SavingStoppedCard>,
+    pub startup_recovery_cards:
+        Arc<crate::runtime::person_inbox::startup_recovery::StartupRecoveryCards>,
     pub person_doc: Arc<person_doc::PersonDocLive>,
     pub workflow_design_events: WorkflowDesignEventStore,
     pub workspace_coordinator: crate::runtime::workspace_coordinator::WorkspaceCoordinator,
@@ -1940,6 +1942,7 @@ impl KernelRuntimeState {
                 person_contacts: Arc::default(),
                 low_space_card: Arc::default(),
                 saving_stopped_card: Arc::default(),
+                startup_recovery_cards: Arc::default(),
                 person_doc: Arc::new(person_doc::PersonDocLive::new(
                     crate::person_assets::PersonAssetStore::new(config.person_asset_root()),
                 )),
@@ -2078,6 +2081,7 @@ impl KernelRuntimeState {
         }
         // Access grants are process-bound and never survive a kernel restart.
         runtime.retire_notification_grants_at_start();
+        runtime.observe_startup_recovery_notices();
         runtime
     }
 

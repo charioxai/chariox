@@ -286,6 +286,9 @@ pub async fn execute_provider_account_request(
                 .await?;
         }
     }
+    if response.is_ok() {
+        runtime_state.observe_startup_recovery_notices();
+    }
     response
 }
 

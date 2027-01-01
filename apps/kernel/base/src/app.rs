@@ -459,9 +459,10 @@ impl DaemonApp {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         if provider_account_profiles.is_unreadable() {
-            provider_account_profiles.defer_startup_default_migration(
+            provider_account_profiles.defer_startup_reconciliation(
                 crate::session::DEFAULT_LOCAL_USER_ID,
                 provider_home,
+                config.clone(),
             );
         } else {
             if let Err(error) = provider_account_profiles.finish_pending_account_removals(&config) {

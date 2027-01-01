@@ -112,6 +112,11 @@ pub fn fail_next_managed_context_rollback_cleanup() {
     FAIL_MANAGED_CONTEXT_ROLLBACK_CLEANUP_ONCE.with(|fail| fail.set(true));
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn fail_next_registry_parent_sync() {
+    FAIL_ACCOUNT_PROFILE_REGISTRY_PARENT_SYNC_ONCE.with(|fail| fail.set(true));
+}
+
 /// Provider accounts belong to the person operating the home kernel. Local
 /// clients identify that person as `local`, while the owner's Cloud clients
 /// use the configured Cloud user id. Only that configured id aliases the host
@@ -1446,6 +1451,15 @@ type UsageSampleObserver = Arc<dyn Fn(&ProviderAccountProfile) + Send + Sync>;
 /// (no file paths, no internal names). Clears automatically once the file is restored.
 pub const PROVIDER_ACCOUNTS_CLOSED_NOTICE: &str = "Saved provider accounts could not be read, so account access is closed while the file stays untouched. Restore or fix the file, and accounts will return automatically.";
 
+/// Wire error code for refusals while the provider accounts file is unreadable.
+pub const PROVIDER_ACCOUNTS_UNREADABLE_CODE: &str = "provider_accounts_unreadable";
+
+struct DeferredStartupReconciliation {
+    owner_user_id: String,
+    provider_home: PathBuf,
+    config: crate::config::DaemonConfig,
+}
+
 #[derive(Clone)]
 pub struct ProviderAccountProfileRegistry {
     path: PathBuf,
@@ -1458,7 +1472,7 @@ pub struct ProviderAccountProfileRegistry {
     /// without altering the file on disk until a reload succeeds.
     unreadable: Arc<std::sync::atomic::AtomicBool>,
     reload_lock: Arc<Mutex<()>>,
-    deferred_startup_defaults: Arc<Mutex<Option<(String, PathBuf)>>>,
+    deferred_startup_reconciliation: Arc<Mutex<Option<DeferredStartupReconciliation>>>,
     /// Profiles whose Vault login an import or its rollback is writing right now.
     vault_login_slots: vault_login::VaultLoginSlots,
     copy_logout_serial: copy_serial::CopyLogoutSerial,
@@ -1567,7 +1581,7 @@ impl ProviderAccountProfileRegistry {
             generation: Arc::new(AtomicU64::new(0)),
             unreadable: Arc::new(std::sync::atomic::AtomicBool::new(unreadable)),
             reload_lock: Arc::new(Mutex::new(())),
-            deferred_startup_defaults: Arc::new(Mutex::new(None)),
+            deferred_startup_reconciliation: Arc::new(Mutex::new(None)),
             vault_login_slots: vault_login::VaultLoginSlots::default(),
             copy_logout_serial: copy_serial::CopyLogoutSerial::default(),
             auth_changes,
@@ -1619,13 +1633,24 @@ impl ProviderAccountProfileRegistry {
         Ok(registry)
     }
 
-    /// Opens the registry for startup, falling back to a fail-closed state if the file on disk
-    /// cannot be read or parsed. The file stays untouched on disk and access resumes
-    /// automatically once it is restored.
+    /// Opens the registry for startup, falling back to a fail-closed state only if the file
+    /// on disk cannot be read or parsed. The file stays untouched on disk and access resumes
+    /// automatically once it is restored. If the file read cleanly and only post-read
+    /// reconciliation save failed (for example on a full disk), the loaded accounts remain open.
     pub fn open_or_closed(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        match Self::open(path.clone()) {
-            Ok(registry) => registry,
+        match Self::load_document_from_disk(&path) {
+            Ok((document, changed)) => {
+                let registry = Self::from_loaded(path, document, false);
+                if let Err(error) = registry.finish_open_reconciliation(changed) {
+                    crate::logging::warn_with_fields(
+                        "account_profile.open",
+                        "provider account startup reconciliation could not be saved; continuing with loaded accounts",
+                        serde_json::json!({ "reason": error.to_string() }),
+                    );
+                }
+                registry
+            }
             Err(error) => {
                 crate::logging::error_with_fields(
                     "account_profile.open",
@@ -1646,13 +1671,18 @@ impl ProviderAccountProfileRegistry {
             .then_some(PROVIDER_ACCOUNTS_CLOSED_NOTICE)
     }
 
-    pub fn defer_startup_default_migration(
+    pub fn defer_startup_reconciliation(
         &self,
         owner_user_id: impl Into<String>,
         provider_home: PathBuf,
+        config: crate::config::DaemonConfig,
     ) {
-        if let Ok(mut slot) = self.deferred_startup_defaults.lock() {
-            *slot = Some((owner_user_id.into(), provider_home));
+        if let Ok(mut slot) = self.deferred_startup_reconciliation.lock() {
+            *slot = Some(DeferredStartupReconciliation {
+                owner_user_id: owner_user_id.into(),
+                provider_home,
+                config,
+            });
         }
     }
 
@@ -1670,10 +1700,10 @@ impl ProviderAccountProfileRegistry {
         let (loaded, changed) = match Self::load_document_from_disk(&self.path) {
             Ok(res) => res,
             Err(_) => {
-                return Err(registry_error(
-                    "read account profile registry",
-                    PROVIDER_ACCOUNTS_CLOSED_NOTICE,
-                ));
+                return Err(DaemonError::MachineRequest {
+                    code: PROVIDER_ACCOUNTS_UNREADABLE_CODE.to_owned(),
+                    message: PROVIDER_ACCOUNTS_CLOSED_NOTICE.to_owned(),
+                });
             }
         };
         {
@@ -1689,12 +1719,26 @@ impl ProviderAccountProfileRegistry {
             tracing::warn!(%error, "provider account reconciliation failed after reload");
         }
         let deferred = self
-            .deferred_startup_defaults
+            .deferred_startup_reconciliation
             .lock()
             .ok()
             .and_then(|mut slot| slot.take());
-        if let Some((owner_user_id, provider_home)) = deferred {
-            if let Err(error) = self.migrate_effective_defaults(&owner_user_id, &provider_home) {
+        if let Some(deferred) = deferred {
+            if let Err(error) = self.finish_pending_account_removals(&deferred.config) {
+                tracing::warn!(%error, "deferred pending account removal cleanup failed after reload");
+            }
+            if let Err(error) =
+                crate::publication_provider_accounts::materialize_publication_provider_accounts(
+                    self,
+                    &deferred.owner_user_id,
+                    &deferred.config,
+                )
+            {
+                tracing::warn!(%error, "deferred publication provider account materialization failed after reload");
+            }
+            if let Err(error) =
+                self.migrate_effective_defaults(&deferred.owner_user_id, &deferred.provider_home)
+            {
                 tracing::warn!(%error, "deferred provider default migration failed after reload");
             }
         }
@@ -4778,10 +4822,10 @@ impl ProviderAccountProfileRegistry {
 
     pub fn persist_locked(&self, document: &RegistryDocument) -> Result<(), DaemonError> {
         if self.unreadable.load(Ordering::Acquire) {
-            return Err(registry_error(
-                "write account profile registry",
-                PROVIDER_ACCOUNTS_CLOSED_NOTICE,
-            ));
+            return Err(DaemonError::MachineRequest {
+                code: PROVIDER_ACCOUNTS_UNREADABLE_CODE.to_owned(),
+                message: PROVIDER_ACCOUNTS_CLOSED_NOTICE.to_owned(),
+            });
         }
         let bytes = serde_json::to_vec_pretty(document)
             .map_err(|error| registry_error("write account profile registry", error.to_string()))?;

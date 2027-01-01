@@ -38,6 +38,7 @@ pub mod low_space;
 pub mod saving_stopped;
 pub mod slice_updated;
 pub mod sms;
+pub mod startup_recovery;
 pub use sms::text_link_for_thread;
 
 /// What an agent sends with `chariox.notify_person`.
@@ -329,6 +330,10 @@ pub fn execute_set_inbox_card_state(
             || runtime_state
                 .owned
                 .low_space_card
+                .change(&card_id, &request.change, now)
+            || runtime_state
+                .owned
+                .startup_recovery_cards
                 .change(&card_id, &request.change, now)
         {
             continue;
@@ -634,6 +639,7 @@ impl OwnedInbox {
             }
         }
         state.app_rules.extend(authority_app_rules);
+        runtime_state.observe_startup_recovery_notices();
         if let Some(notice) = runtime_state.saving_stopped_notice(&account_owner) {
             state.notices.push(notice);
         } else {
@@ -642,6 +648,10 @@ impl OwnedInbox {
                 .low_space_card
                 .include(&account_owner, &mut state, now_ms);
         }
+        runtime_state
+            .owned
+            .startup_recovery_cards
+            .include(&account_owner, &mut state, now_ms);
         if cleared_stale {
             runtime_state.record_person_inbox_change();
         }
