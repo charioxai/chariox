@@ -968,52 +968,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     ? unlockedTalkProblemText(unlockedTalk.talk.state)
     : null
   const fileInput = useRef<HTMLInputElement | null>(null)
-  const phone = usePhonePrompt(storage, principal, unlockedTalkRunning || unlockedTalkProblem !== null)
   const focusWhenShown = useRef(false)
   const talkWhenShown = useRef(false)
   const startTalkRef = useRef<() => void>(() => {})
   const desktopHiddenPendingRef = useRef(false)
-  useEffect(() => {
-    const bar = phone.bar.current
-    if (!bar) return
-    const unfold = () => {
-      flushSync(() => {
-        phone.fold(false)
-        if (desktopHiddenPendingRef.current) markPromptUsedRef.current()
-      })
-      input.current?.focus()
-    }
-    const startTalk = () => {
-      if (desktopHiddenPendingRef.current) flushSync(() => markPromptUsedRef.current())
-      if (phone.folded) {
-        if (!phone.active) focusWhenShown.current = true
-        talkWhenShown.current = true
-        phone.fold(false)
-      } else {
-        if (phone.active) input.current?.blur()
-        else input.current?.focus()
-        startTalkRef.current()
-      }
-    }
-    bar.addEventListener(unfoldPromptEvent, unfold)
-    bar.addEventListener(startTalkEvent, startTalk)
-    return () => {
-      bar.removeEventListener(unfoldPromptEvent, unfold)
-      bar.removeEventListener(startTalkEvent, startTalk)
-    }
-  }, [phone])
-  useLayoutEffect(() => {
-    if (phone.folded) return
-    if (focusWhenShown.current) {
-      focusWhenShown.current = false
-      input.current?.focus()
-    }
-    if (talkWhenShown.current) {
-      talkWhenShown.current = false
-      if (phone.active) input.current?.blur()
-      startTalkRef.current()
-    }
-  }, [phone.folded, phone.active])
   const [history, setHistory] = useState<readonly string[]>(() => storage.read(promptHistoryKey(principal)) ?? [])
   const [storageUnavailable, setStorageUnavailable] = useState(false)
   // Sends finish one after another, each after renders that may not have happened yet: each adds to the latest list, not to its own.
@@ -1059,18 +1017,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }
   const flushPersistRef = useRef(flushPersist)
   flushPersistRef.current = flushPersist
-  useEffect(() => {
-    const flush = () => flushPersistRef.current()
-    const doc = phone.bar.current?.ownerDocument
-    const view = doc?.defaultView
-    view?.addEventListener("pagehide", flush)
-    doc?.addEventListener("visibilitychange", flush)
-    return () => {
-      view?.removeEventListener("pagehide", flush)
-      doc?.removeEventListener("visibilitychange", flush)
-      flush()
-    }
-  }, [storage, principal])
   const schedulePersist = (key: string, draft: PromptDraft) => {
     const prev = pendingPersist.current
     if (prev && prev.key !== key) flushPersist()
@@ -1251,10 +1197,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const prevEmpty = latestDraft.text.trim().length === 0
     const nextEmpty = value.trim().length === 0
     // On mid-word phone typing where sendability and skill context are unchanged, avoid blocking key-to-echo paint on a synchronous PromptBar re-render and localStorage write.
-    const deferTyping = phone.active && !prevEmpty && !nextEmpty && !hasSkillContext && !value.includes("\n")
+    const deferTyping = compact && !prevEmpty && !nextEmpty && !hasSkillContext && !value.includes("\n")
     put(id, { ...latestDraft, text: value }, true, deferTyping)
     historyIndex.current = -1
-    if (value === "/" && !phone.active) { setPlusOrigin("slash"); setPanel("plus") }
+    if (value === "/" && !compact) { setPlusOrigin("slash"); setPanel("plus") }
     else if (panel === "plus" && plusOrigin === "slash") setPanel(null)
   }
   // The New Room popup is the person's choice in progress: the target changing under it while the kernels load does not close it.
@@ -1345,12 +1291,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         reportUiError("device.lock.talk", error)
       })
   }, [navigator, unlockedTalk])
-  useAutoClearNothingHeardTalk({
-    active: unlockedTalk?.talk.state === "nothing_heard" && !stoppingUnlockedTalk,
-    surfaceKey: unlockedTalkSurfaceKey,
-    onDismiss: stopUnlockedTalk,
-    rootRef: phone.bar,
-  })
   const selectedSetup = useRef(new Set<KernelId>())
   const dictationNotice = (message: string | null) => {
     setDictationProblem(message)
@@ -1399,6 +1339,66 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }, dictationNotice, dictationTarget, needsDictationSetup)
   const dictationLivePhase = isDictationLive(dictation.phase) ? dictation.phase : null
   const dictationLive = dictationLivePhase !== null
+  const phone = usePhonePrompt(storage, principal, unlockedTalkRunning || unlockedTalkProblem !== null || dictationLive || dictationProblem !== null)
+  useEffect(() => {
+    const bar = phone.bar.current
+    if (!bar) return
+    const unfold = () => {
+      flushSync(() => {
+        phone.fold(false)
+        if (desktopHiddenPendingRef.current) markPromptUsedRef.current()
+      })
+      input.current?.focus()
+    }
+    const startTalk = () => {
+      if (desktopHiddenPendingRef.current) flushSync(() => markPromptUsedRef.current())
+      if (phone.folded) {
+        if (!phone.active) focusWhenShown.current = true
+        talkWhenShown.current = true
+        phone.fold(false)
+      } else {
+        if (phone.active) input.current?.blur()
+        else input.current?.focus()
+        startTalkRef.current()
+      }
+    }
+    bar.addEventListener(unfoldPromptEvent, unfold)
+    bar.addEventListener(startTalkEvent, startTalk)
+    return () => {
+      bar.removeEventListener(unfoldPromptEvent, unfold)
+      bar.removeEventListener(startTalkEvent, startTalk)
+    }
+  }, [phone])
+  useLayoutEffect(() => {
+    if (phone.folded) return
+    if (focusWhenShown.current) {
+      focusWhenShown.current = false
+      input.current?.focus()
+    }
+    if (talkWhenShown.current) {
+      talkWhenShown.current = false
+      if (phone.active) input.current?.blur()
+      startTalkRef.current()
+    }
+  }, [phone.folded, phone.active])
+  useEffect(() => {
+    const flush = () => flushPersistRef.current()
+    const doc = phone.bar.current?.ownerDocument
+    const view = doc?.defaultView
+    view?.addEventListener("pagehide", flush)
+    doc?.addEventListener("visibilitychange", flush)
+    return () => {
+      view?.removeEventListener("pagehide", flush)
+      doc?.removeEventListener("visibilitychange", flush)
+      flush()
+    }
+  }, [storage, principal])
+  useAutoClearNothingHeardTalk({
+    active: unlockedTalk?.talk.state === "nothing_heard" && !stoppingUnlockedTalk,
+    surfaceKey: unlockedTalkSurfaceKey,
+    onDismiss: stopUnlockedTalk,
+    rootRef: phone.bar,
+  })
   dictationActiveRef.current = dictation.phase !== "idle"
   startTalkRef.current = () => {
     touchRecipient()
@@ -2837,7 +2837,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }, [promptBoxHidden])
   // Run after floating origin layout writes --fp-max-height so manual heights and growing drafts clamp to the anchor's remaining space.
   useComposerSize(input, displayedText, hasAttachments, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight, revision, floatingBudgetKey)
-  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); if (panel) { setPanel(null); if (!desktopHidden || desktopFloating) input.current?.focus() } else if (desktopFloating) { closeDesktopFloating(true) } else if (!desktopHidden) { setPanel(null); input.current?.focus() } } }} data-prompt-bar data-desktop-hidden={desktopHidden ? "true" : undefined} data-desktop-hidden-pending={desktopHiddenPending ? "true" : undefined} data-desktop-floating={desktopHidden ? String(desktopFloating) : undefined} inert={desktopHiddenPending ? true : undefined} aria-hidden={desktopHiddenPending ? "true" : undefined} data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !dictationLive && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
+  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); if (panel) { setPanel(null); if (!desktopHidden || desktopFloating) input.current?.focus() } else if (desktopFloating) { closeDesktopFloating(true) } else if (!desktopHidden) { setPanel(null); input.current?.focus() } } }} data-prompt-bar data-desktop-hidden={desktopHidden ? "true" : undefined} data-desktop-hidden-pending={desktopHiddenPending ? "true" : undefined} data-desktop-floating={desktopHidden ? String(desktopFloating) : undefined} inert={desktopHiddenPending ? true : undefined} aria-hidden={desktopHiddenPending ? "true" : undefined} data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !dictationLive && !dictationProblem && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
     onTouchStartCapture={event => {
       if (!compact) return
       const targetEl = event.target as Element | null
@@ -2932,7 +2932,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         layoutDepsKey={`${Number(dictationLive)}:${Number(voiceConversationActive)}:${promptBannerProblem ?? ""}:${sendRefusalNote ?? ""}:${panel ?? ""}:${Number(skills.open)}:${returnedMachineDrafts.length}`}
       />
     ) : null}
-    {phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem ? (
+    {phone.active && phone.folded && !dictationLive && !dictationProblem && !unlockedTalkRunning && !unlockedTalkProblem ? (
       <>
         {voiceConversationState ? (() => {
           const stateText = voiceConversationState === "connecting" ? "Connecting" : voiceConversationState === "reconnecting" ? "Reconnecting" : voiceConversationState === "listening" ? "Listening" : voiceConversationState === "thinking" ? "Thinking" : "Speaking"

@@ -1460,24 +1460,29 @@ test("row 3142: person on machine A dictating into an agent on machine B transcr
   assert.ok(dictationCalls.some(call => call.kernel === "B" && call.op === "transcribe"))
 })
 
-test("row 1819: starting dictation clears a stale Talk problem banner and unfolds a folded compact prompt bar", async t => {
+test("row 1819: starting dictation clears a stale Talk problem banner, unfolds a folded compact prompt bar without Show prompt, and re-folds after cancel, finish, or dismissed error", async t => {
+  let failNextRecord = false
   const recorder: DictationRecorder = {
     async begin(_onPcm, _onLevel, events) {
+      if (failNextRecord) throw new Error("Microphone busy.")
       events?.onAudioPiece?.()
       return { stop: async () => speech, abort() {} }
     },
-    async beginLive(_onPcm, _onLevel, events) {
+    async beginLive(onPcm, _onLevel, events) {
+      if (failNextRecord) throw new Error("Microphone busy.")
       events?.onAudioPiece?.()
+      onPcm(speech)
       return { stop: async () => {}, abort() {} }
     },
   }
   const origAudio = globalThis.AudioContext
   try {
     const shell = await mount(t, { compact: true, dictation: recorder })
+    shell.kernel.dictation.text = "dictated sentence"
     await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
     await shell.openRoom()
 
-    // 1. Trigger a stale Talk failure banner (voiceConversationProblem) before starting dictation.
+    // 1. Trigger a stale Talk failure banner (voiceConversationProblem) before folding.
     const origSend = shell.kernel.send.bind(shell.kernel)
     shell.kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
       if ("VoiceConversation" in request) throw new Error("Voice conversation unavailable right now.")
@@ -1488,28 +1493,74 @@ test("row 1819: starting dictation clears a stale Talk problem banner and unfold
     assert.match(toast(shell), /Voice conversation unavailable/i, "stale Talk error banner must be visible before Mic click")
     shell.kernel.send = origSend
 
-    // 2. Fold the compact prompt bar by scrolling the room transcript, then tap Mic.
-    const scroller = shell.doc.querySelector<HTMLElement>("[data-terminal-pane-scroll], .pane-scroll, .terminal-messages")
-    if (scroller) {
-      Object.defineProperty(scroller, "scrollTop", { configurable: true, value: 400, writable: true })
-      await act(async () => { scroller.dispatchEvent(new Event("scroll", { bubbles: true })) })
-    }
+    // 2. Fold the compact prompt bar FOR REAL (+ -> Hide prompt) and verify folded state before dictation.
+    const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+    await shell.click("[data-action='prompt-plus']")
+    await shell.click("[data-action='hide-prompt']")
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+    assert.equal(bar.getAttribute("data-phone-folded"), "true", "compact prompt bar must actually start folded")
+    assert.ok(bar.querySelector("button.phone-show-prompt"), "Show prompt pill is mounted when folded")
 
+    // 3. Start dictation while folded: clears stale Talk banner, unfolds bar, and hides Show prompt pill.
     await shell.click(mic)
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
 
-    const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
     assert.equal(bar.dataset.dictating, "true", "dictation must be active")
     assert.equal(
       shell.doc.querySelector("[data-dictation-problem]"),
       null,
       "starting dictation must clear any stale Talk problem banner so no extra top status bar remains",
     )
-    assert.notEqual(
+    assert.equal(
       bar.getAttribute("data-phone-folded"),
-      "true",
-      "compact prompt bar must stay unfolded while dictation is live so waveform and X cancel remain visible",
+      "false",
+      "compact prompt bar must unfold while dictation is live so waveform and X cancel remain visible",
     )
+    assert.equal(
+      Boolean(bar.querySelector("button.phone-show-prompt")),
+      false,
+      "Show prompt pill must not remain mounted inside the unfolded prompt bar while dictating",
+    )
+
+    // 4. Cancel dictation via X -> bar re-folds cleanly and restores Show prompt pill.
+    await shell.click("[data-action='cancel-dictation']")
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    assert.equal(bar.dataset.dictating, undefined, "dictation ended after X cancel")
+    assert.equal(bar.getAttribute("data-phone-folded"), "true", "bar re-folds after X cancel")
+    assert.ok(bar.querySelector("button.phone-show-prompt"), "Show prompt pill returns after X cancel")
+
+    // 5. Start dictation again and finish it -> bar unfolds during dictation and re-folds afterwards.
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    assert.equal(bar.getAttribute("data-phone-folded"), "false", "bar unfolds for second dictation")
+    assert.equal(Boolean(bar.querySelector("button.phone-show-prompt")), false, "Show prompt pill hidden during second dictation")
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+    assert.equal(bar.dataset.dictating, undefined, "dictation finished")
+    assert.equal(bar.getAttribute("data-phone-folded"), "true", "bar re-folds after dictation ends")
+    assert.ok(bar.querySelector("button.phone-show-prompt"), "Show prompt pill returns after dictation finishes")
+
+    // 6. Dictation ending in an error while folded keeps the bar unfolded so DictationBanner stays visible,
+    //    and dismissing the error banner re-folds the bar.
+    failNextRecord = true
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    assert.match(toast(shell), /Dictation stopped/i, "dictation error banner must be shown")
+    assert.equal(
+      bar.getAttribute("data-phone-folded"),
+      "false",
+      "bar must stay unfolded while dictation error banner is shown so display:none does not hide DictationBanner",
+    )
+    assert.equal(
+      Boolean(bar.querySelector("button.phone-show-prompt")),
+      false,
+      "Show prompt pill must not overlap while dictation error banner is shown",
+    )
+    await shell.click("[data-action='dismiss-dictation-error']")
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+    assert.equal(shell.doc.querySelector("[data-dictation-problem]"), null, "dictation error banner dismissed")
+    assert.equal(bar.getAttribute("data-phone-folded"), "true", "bar re-folds once dictation error banner is dismissed")
+    assert.ok(bar.querySelector("button.phone-show-prompt"), "Show prompt pill returns after error dismissal")
   } finally {
     if (origAudio !== undefined) globalThis.AudioContext = origAudio
   }
