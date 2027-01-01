@@ -104,6 +104,9 @@ impl KernelRuntimeState {
                 .acquire(&dispatch.provider_run_id)
                 .await;
             self.authorize_current_external_command()?;
+            owned
+                .operational_history_store
+                .ensure_writable_for_admission()?;
             // Only a definitive refusal can fall back to the next prompt.
             match self
                 .enqueue_prompt_dispatch_with_acceptance(&dispatch)
@@ -141,17 +144,24 @@ impl KernelRuntimeState {
                 }
                 Err(error) => return Err(error),
             }
-            let sequence = owned.append_steering_prompt_history(
-                &request.session_id,
-                &dispatch.provider_run_id,
-                active_prompt_id,
-                &request.attachment_id,
-                &request.target_agent_id,
-                prompt.id(),
-                prompt.prompt(),
-                prompt.attachments(),
-                prompt.prompt_origin(),
-            )?;
+            let sequence = owned
+                .append_steering_prompt_history(
+                    &request.session_id,
+                    &dispatch.provider_run_id,
+                    active_prompt_id,
+                    &request.attachment_id,
+                    &request.target_agent_id,
+                    prompt.id(),
+                    prompt.prompt(),
+                    prompt.attachments(),
+                    prompt.prompt_origin(),
+                )
+                .map_err(|error| {
+                    tracing::warn!(%error, steer_id = prompt.id(), "steer delivered but its history write failed");
+                    DaemonError::SteerDeliveredEventUnrecorded {
+                        steer_id: prompt.id().to_string(),
+                    }
+                })?;
             owned.echo_steering_prompt_to_other_attachments(
                 &request.session_id,
                 &dispatch.provider_run_id,

@@ -2469,6 +2469,15 @@ impl KernelRuntimeState {
                 }
                 if let Err(error) = state.owned.record_spawned_steer(&dispatch) {
                     tracing::warn!(%error, steer_id = dispatch.prompt_id, "steer sent but not shown in the history");
+                    state.owned.record_internal_notice(
+                        &dispatch.session_id,
+                        Some(&dispatch.provider_run_id),
+                        state
+                            .owned
+                            .attachment_store
+                            .list_session_attachment_ids(&dispatch.session_id),
+                        "Steering message reached the provider, but its prompt history could not be saved.",
+                    );
                 }
             }
             if let Err(error) = sent {

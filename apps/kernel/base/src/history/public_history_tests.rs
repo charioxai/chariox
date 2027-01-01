@@ -449,7 +449,7 @@ fn public_history_queued_append_is_drained_before_protection_invalidation() {
     f.store
         .invalidate_public_history_locked(Some("room"))
         .unwrap();
-    response.recv().unwrap().unwrap();
+    response.wait().unwrap().unwrap();
     assert!(f
         .store
         .read_public_history_locked("owner", "room", &event.event_id)

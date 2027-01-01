@@ -66,6 +66,8 @@ impl KernelRuntimeOwnedState {
             prompt = prompt.with_source_attachment(&source);
         }
         let prompt = self.with_admitted_prompt_id(prompt);
+        self.operational_history_store
+            .ensure_writable_for_admission()?;
         let _admission = self.begin_managed_activity_admission()?;
         let outcome = self
             .prompt_state_owner
@@ -75,12 +77,20 @@ impl KernelRuntimeOwnedState {
             let agent_id = prompt.target_agent_id();
             self.note_started_prompt_sent_at(session_id, agent_id, started_at_ms)?;
             self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
-            self.append_started_user_prompt_history(
+            if let Err(error) = self.append_started_user_prompt_history(
                 session_id,
                 prompt.source_attachment_id(),
                 prompt,
                 started_at_ms,
-            )?;
+            ) {
+                let _ = self.prompt_state_owner.fail_active_prompt_if_matches(
+                    &session,
+                    agent_id,
+                    Some(prompt.id()),
+                );
+                let _ = self.mirror_prompt_owner_agent_state(session_id, agent_id);
+                return Err(error);
+            }
         }
         Ok(crate::app::KernelPromptSubmission {
             outcome,
@@ -296,6 +306,8 @@ impl KernelRuntimeOwnedState {
         } else {
             self.with_admitted_prompt_id(prompt)
         };
+        self.operational_history_store
+            .ensure_writable_for_admission()?;
         let sudo_deferred = self.sudo_work_defers(&session, &target_agent_id, prompt.id());
         let _admission = self.begin_managed_activity_admission()?;
         let outcome = self
@@ -358,12 +370,20 @@ impl KernelRuntimeOwnedState {
         timing.mark("durable_commit");
         let prompt_sent_at_ms =
             if let crate::session::PromptSubmissionOutcome::Started { prompt } = &outcome {
-                self.append_started_user_prompt_history(
+                if let Err(error) = self.append_started_user_prompt_history(
                     &session_id,
                     prompt.source_attachment_id(),
                     prompt,
                     started_at_ms,
-                )?;
+                ) {
+                    let _ = self.prompt_state_owner.fail_active_prompt_if_matches(
+                        &session,
+                        &outcome_agent_id,
+                        Some(prompt.id()),
+                    );
+                    let _ = self.mirror_prompt_owner_agent_state(&session_id, &outcome_agent_id);
+                    return Err(error);
+                }
                 timing.mark("history");
                 // MP-08 / MP-10: admission persists and echoes the prompt;
                 // the dispatch owner captures Git on its blocking lane before

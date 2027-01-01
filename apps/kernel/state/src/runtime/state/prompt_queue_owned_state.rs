@@ -2012,6 +2012,8 @@ impl KernelRuntimeOwnedState {
         attachment_id: &str,
         prompt_id: &str,
     ) -> Result<LocalQueuedPromptSteerPreparation, DaemonError> {
+        self.operational_history_store
+            .ensure_writable_for_admission()?;
         let context =
             self.queued_prompt_steer_context(session_id, agent_id, attachment_id, prompt_id, None)?;
         if context.agent.remote_execution().is_some() {

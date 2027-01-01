@@ -725,6 +725,13 @@ impl KernelRuntimeState {
             {
                 return Ok(agent_message_failure(refusal));
             }
+            if let Err(error) = self
+                .owned
+                .operational_history_store
+                .ensure_writable_for_admission()
+            {
+                return Ok(agent_message_failure(error.to_string()));
+            }
             let wrote = comes_into_the_turn();
             let sent = self.enqueue_prompt_dispatch(&dispatch).await;
             self.note_how_it_ended(

@@ -1034,6 +1034,12 @@ impl KernelRuntimeState {
                 let Some(prompt) = prompt_state.active_prompt().cloned() else {
                     continue;
                 };
+                if let Err(error) = self
+                    .owned
+                    .ensure_active_prompt_recorded_in_history(session.id(), &prompt)
+                {
+                    log_restart_recovery_failure(session.id(), agent_id, prompt.id(), &error);
+                }
                 if recovery_targets.contains(&(
                     session.id().to_string(),
                     agent_id.to_string(),

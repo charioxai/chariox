@@ -38,43 +38,43 @@ impl OperationalHistoryStore {
         agent_id: &str,
         binding: &RemoteAgentBinding,
     ) -> Result<(), DaemonError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| history_error("mark remote lease context", "history lock poisoned"))?;
-        connection
-            .execute(
-                "INSERT INTO remote_lease_context_pending (session_id, agent_id, worker_kernel_id, execution_lease_id, leased_agent_id) VALUES (?1, ?2, ?3, ?4, ?5)
+        self.retry_direct_sqlite_write(
+            Some(session_id),
+            "mark remote lease context",
+            |connection| {
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "INSERT INTO remote_lease_context_pending (session_id, agent_id, worker_kernel_id, execution_lease_id, leased_agent_id) VALUES (?1, ?2, ?3, ?4, ?5)
             ON CONFLICT (session_id, agent_id) DO UPDATE SET
             worker_kernel_id = excluded.worker_kernel_id,
             execution_lease_id = excluded.execution_lease_id,
             leased_agent_id = excluded.leased_agent_id, replay_prompt_id = NULL",
-                params![
-                    session_id,
-                    agent_id,
-                    binding.worker_kernel_id,
-                    binding.execution_lease_id,
-                    binding.leased_agent_id
-                ],
-            )
-            .map_err(|error| history_error("mark remote lease context", error))?;
-        connection
-            .execute(
-                "INSERT INTO remote_lease_recreated (session_id, agent_id, worker_kernel_id, execution_lease_id, leased_agent_id) VALUES (?1, ?2, ?3, ?4, ?5)
+                    params![
+                        session_id,
+                        agent_id,
+                        binding.worker_kernel_id,
+                        binding.execution_lease_id,
+                        binding.leased_agent_id
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO remote_lease_recreated (session_id, agent_id, worker_kernel_id, execution_lease_id, leased_agent_id) VALUES (?1, ?2, ?3, ?4, ?5)
             ON CONFLICT (session_id, agent_id) DO UPDATE SET
             worker_kernel_id = excluded.worker_kernel_id,
             execution_lease_id = excluded.execution_lease_id,
             leased_agent_id = excluded.leased_agent_id",
-                params![
-                    session_id,
-                    agent_id,
-                    binding.worker_kernel_id,
-                    binding.execution_lease_id,
-                    binding.leased_agent_id
-                ],
-            )
-            .map_err(|error| history_error("mark remote lease context", error))?;
-        Ok(())
+                    params![
+                        session_id,
+                        agent_id,
+                        binding.worker_kernel_id,
+                        binding.execution_lease_id,
+                        binding.leased_agent_id
+                    ],
+                )?;
+                tx.commit()
+            },
+        )
     }
 
     /// A recreated lease's worker history starts at its recreation, so every
@@ -85,27 +85,28 @@ impl OperationalHistoryStore {
         agent_id: &str,
         binding: &RemoteAgentBinding,
     ) -> Result<(), DaemonError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| history_error("rearm remote lease context", "history lock poisoned"))?;
-        connection
-            .execute(
-                "INSERT INTO remote_lease_context_pending (session_id, agent_id, worker_kernel_id, execution_lease_id, leased_agent_id)
+        self.retry_direct_sqlite_write(
+            Some(session_id),
+            "rearm remote lease context",
+            |connection| {
+                connection
+                    .execute(
+                        "INSERT INTO remote_lease_context_pending (session_id, agent_id, worker_kernel_id, execution_lease_id, leased_agent_id)
             SELECT session_id, agent_id, worker_kernel_id, execution_lease_id, leased_agent_id FROM remote_lease_recreated
             WHERE session_id = ?1 AND agent_id = ?2 AND worker_kernel_id = ?3
             AND execution_lease_id = ?4 AND leased_agent_id = ?5
             ON CONFLICT (session_id, agent_id) DO UPDATE SET replay_prompt_id = NULL",
-                params![
-                    session_id,
-                    agent_id,
-                    binding.worker_kernel_id,
-                    binding.execution_lease_id,
-                    binding.leased_agent_id
-                ],
-            )
-            .map_err(|error| history_error("rearm remote lease context", error))?;
-        Ok(())
+                        params![
+                            session_id,
+                            agent_id,
+                            binding.worker_kernel_id,
+                            binding.execution_lease_id,
+                            binding.leased_agent_id
+                        ],
+                    )
+                    .map(|_| ())
+            },
+        )
     }
 
     pub fn remote_lease_context_pending(
@@ -141,15 +142,26 @@ impl OperationalHistoryStore {
         binding: &RemoteAgentBinding,
         prompt_id: Option<&str>,
     ) -> Result<(), DaemonError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| history_error("record remote lease replay", "history lock poisoned"))?;
-        connection.execute("UPDATE remote_lease_context_pending SET replay_prompt_id = ?6
+        self.retry_direct_sqlite_write(
+            Some(session_id),
+            "record remote lease replay",
+            |connection| {
+                connection
+                    .execute(
+                        "UPDATE remote_lease_context_pending SET replay_prompt_id = ?6
             WHERE session_id = ?1 AND agent_id = ?2 AND worker_kernel_id = ?3 AND execution_lease_id = ?4 AND leased_agent_id = ?5",
-            params![session_id, agent_id, binding.worker_kernel_id, binding.execution_lease_id, binding.leased_agent_id, prompt_id])
-            .map_err(|error| history_error("record remote lease replay", error))?;
-        Ok(())
+                        params![
+                            session_id,
+                            agent_id,
+                            binding.worker_kernel_id,
+                            binding.execution_lease_id,
+                            binding.leased_agent_id,
+                            prompt_id
+                        ],
+                    )
+                    .map(|_| ())
+            },
+        )
     }
 
     pub fn clear_remote_lease_context_if_replayed(
@@ -160,17 +172,19 @@ impl OperationalHistoryStore {
         leased_agent_id: &str,
         prompt_id: &str,
     ) -> Result<(), DaemonError> {
-        let connection = self.connection.lock().map_err(|_| {
-            history_error(
-                "clear accepted remote lease replay",
-                "history lock poisoned",
-            )
-        })?;
-        connection.execute("DELETE FROM remote_lease_context_pending
+        self.retry_direct_sqlite_write(
+            Some(session_id),
+            "clear accepted remote lease replay",
+            |connection| {
+                connection
+                    .execute(
+                        "DELETE FROM remote_lease_context_pending
             WHERE session_id = ?1 AND agent_id = ?2 AND worker_kernel_id = ?3 AND leased_agent_id = ?4 AND replay_prompt_id = ?5",
-            params![session_id, agent_id, worker_kernel_id, leased_agent_id, prompt_id])
-            .map_err(|error| history_error("clear accepted remote lease replay", error))?;
-        Ok(())
+                        params![session_id, agent_id, worker_kernel_id, leased_agent_id, prompt_id],
+                    )
+                    .map(|_| ())
+            },
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]

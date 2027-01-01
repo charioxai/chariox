@@ -27,19 +27,21 @@ impl OperationalHistoryStore {
         account: &str,
         native_session: Option<&str>,
     ) -> Result<u64, DaemonError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|e| compaction_error(session_id, "lock compaction boundary", e))?;
-        record_boundary(
-            &connection,
-            session_id,
-            agent_id,
-            &AgentCompactionOrigin {
-                provider,
-                model,
-                account,
-                native_session,
+        self.retry_direct_sqlite_write(
+            Some(session_id),
+            "record compaction boundary",
+            |connection| {
+                record_boundary(
+                    connection,
+                    session_id,
+                    agent_id,
+                    &AgentCompactionOrigin {
+                        provider,
+                        model,
+                        account,
+                        native_session,
+                    },
+                )
             },
         )
     }
@@ -56,26 +58,25 @@ impl OperationalHistoryStore {
         let native_session = origin.native_session.unwrap_or("");
         let family =
             crate::provider::canonical_provider_family(origin.provider).unwrap_or(origin.provider);
-        let mut connection = self
-            .connection
-            .lock()
-            .map_err(|e| compaction_error(session_id, "lock observed compaction", e))?;
-        let transaction = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| compaction_error(session_id, "begin observed compaction", e))?;
-        let inserted = transaction.execute(
-            "INSERT OR IGNORE INTO history_agent_compaction_observations
-             (session_id, agent_id, provider_family, account_profile, provider_session_id, provider_turn_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![session_id, agent_id, family, origin.account, native_session, provider_turn_id],
-        ).map_err(|e| compaction_error(session_id, "record observed compaction", e))? > 0;
-        if inserted {
-            record_boundary(&transaction, session_id, agent_id, &origin)?;
-        }
-        transaction
-            .commit()
-            .map_err(|e| compaction_error(session_id, "commit observed compaction", e))?;
-        Ok(inserted)
+        self.retry_direct_sqlite_write(
+            Some(session_id),
+            "record observed compaction",
+            |connection| {
+                let transaction = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let inserted = transaction.execute(
+                    "INSERT OR IGNORE INTO history_agent_compaction_observations
+                     (session_id, agent_id, provider_family, account_profile, provider_session_id, provider_turn_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![session_id, agent_id, family, origin.account, native_session, provider_turn_id],
+                )? > 0;
+                if inserted {
+                    record_boundary(&transaction, session_id, agent_id, &origin)?;
+                }
+                transaction.commit()?;
+                Ok(inserted)
+            },
+        )
     }
 
     pub fn load_agent_compaction_boundary(
@@ -138,18 +139,15 @@ impl OperationalHistoryStore {
         skill_id: &str,
         digest: &str,
     ) -> Result<(), DaemonError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|e| compaction_error(session_id, "lock compaction reload", e))?;
-        connection
-            .execute(
-                "INSERT OR IGNORE INTO history_agent_compaction_reloads
-                 (session_id, agent_id, revision, skill_id, digest) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![session_id, agent_id, revision as i64, skill_id, digest],
-            )
-            .map(|_| ())
-            .map_err(|e| compaction_error(session_id, "record compaction reload", e))
+        self.retry_direct_sqlite_write(Some(session_id), "record compaction reload", |connection| {
+            connection
+                .execute(
+                    "INSERT OR IGNORE INTO history_agent_compaction_reloads
+                     (session_id, agent_id, revision, skill_id, digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![session_id, agent_id, revision as i64, skill_id, digest],
+                )
+                .map(|_| ())
+        })
     }
 
     /// The `(skill ID, digest)` pairs the harness has taken back in one recovery epoch.
@@ -182,25 +180,24 @@ impl OperationalHistoryStore {
         agent_id: &str,
         revision: u64,
     ) -> Result<(), DaemonError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|e| compaction_error(session_id, "lock compaction acknowledgement", e))?;
-        connection
-            .execute(
-                "UPDATE history_agent_compaction_boundaries SET delivered_revision = ?3
-             WHERE session_id = ?1 AND agent_id = ?2 AND revision = ?3",
-                params![session_id, agent_id, revision as i64],
-            )
-            .map_err(|e| compaction_error(session_id, "acknowledge compaction boundary", e))?;
-        connection
-            .execute(
-                "DELETE FROM history_agent_compaction_reloads
+        self.retry_direct_sqlite_write(
+            Some(session_id),
+            "acknowledge compaction boundary",
+            |connection| {
+                connection.execute(
+                    "UPDATE history_agent_compaction_boundaries SET delivered_revision = ?3
                  WHERE session_id = ?1 AND agent_id = ?2 AND revision = ?3",
-                params![session_id, agent_id, revision as i64],
-            )
-            .map(|_| ())
-            .map_err(|e| compaction_error(session_id, "clear compaction reloads", e))
+                    params![session_id, agent_id, revision as i64],
+                )?;
+                connection
+                    .execute(
+                        "DELETE FROM history_agent_compaction_reloads
+                         WHERE session_id = ?1 AND agent_id = ?2 AND revision = ?3",
+                        params![session_id, agent_id, revision as i64],
+                    )
+                    .map(|_| ())
+            },
+        )
     }
 }
 
@@ -209,7 +206,7 @@ fn record_boundary(
     session_id: &str,
     agent_id: &str,
     origin: &AgentCompactionOrigin<'_>,
-) -> Result<u64, DaemonError> {
+) -> rusqlite::Result<u64> {
     let family =
         crate::provider::canonical_provider_family(origin.provider).unwrap_or(origin.provider);
     let native_session = origin.native_session.unwrap_or("");
@@ -223,12 +220,15 @@ fn record_boundary(
          ON CONFLICT (session_id, agent_id, provider_family, account_profile, provider_session_id) DO UPDATE SET
              revision = excluded.revision, source_provider = excluded.source_provider, source_model = excluded.source_model",
         params![session_id, agent_id, family, origin.account, native_session, origin.provider, origin.model],
-    ).map_err(|e| compaction_error(session_id, "record compaction boundary", e))?;
-    connection.query_row(
-        "SELECT revision FROM history_agent_compaction_boundaries
-         WHERE session_id = ?1 AND agent_id = ?2 AND provider_family = ?3 AND account_profile = ?4 AND provider_session_id = ?5",
-        params![session_id, agent_id, family, origin.account, native_session], |row| row.get::<_, i64>(0))
-        .map(|revision| revision.max(0) as u64).map_err(|e| compaction_error(session_id, "read compaction epoch", e))
+    )?;
+    connection
+        .query_row(
+            "SELECT revision FROM history_agent_compaction_boundaries
+             WHERE session_id = ?1 AND agent_id = ?2 AND provider_family = ?3 AND account_profile = ?4 AND provider_session_id = ?5",
+            params![session_id, agent_id, family, origin.account, native_session],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|revision| revision.max(0) as u64)
 }
 
 const BOUNDARIES_TABLE: &str = "CREATE TABLE IF NOT EXISTS history_agent_compaction_boundaries (
