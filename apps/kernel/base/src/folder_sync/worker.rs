@@ -63,6 +63,7 @@ pub trait FolderSyncPeerBridge: Send + Sync {
 struct SyncSlot {
     record: Mutex<FolderSyncRecord>,
     cached_hashes: Mutex<HashCache>,
+    reconcile_lock: Arc<tokio::sync::Mutex<()>>,
     notify: Notify,
     creator_ready: Notify,
     stop: watch::Sender<bool>,
@@ -92,7 +93,7 @@ impl FolderSyncService {
         }
         let restored = load_records(&state_dir);
         for record in restored {
-            self.spawn_worker(self.insert_slot(record), false);
+            self.spawn_worker(self.insert_slot(record, None), false);
         }
     }
 
@@ -111,11 +112,16 @@ impl FolderSyncService {
         Ok(())
     }
 
-    fn insert_slot(&self, record: FolderSyncRecord) -> Arc<SyncSlot> {
+    fn insert_slot(
+        &self,
+        record: FolderSyncRecord,
+        reconcile_lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    ) -> Arc<SyncSlot> {
         let (stop, _) = watch::channel(false);
         let slot = Arc::new(SyncSlot {
             record: Mutex::new(record),
             cached_hashes: Mutex::new(HashCache::new()),
+            reconcile_lock: reconcile_lock.unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(()))),
             notify: Notify::new(),
             creator_ready: Notify::new(),
             stop,
@@ -261,15 +267,20 @@ impl FolderSyncService {
         let summary = record.summary();
         let sync_id = record.sync_id.clone();
 
-        // Replace existing slot if re-joining the same sync_id cleanly.
-        if let Some(prev) = self.slots.lock().expect("sync slots").remove(&sync_id) {
+        // Replace existing slot if re-joining the same sync_id cleanly, reusing its per-folder
+        // reconcile lock so any in-flight pass finishes before the replacement worker reconciles.
+        let prev_lock = if let Some(prev) = self.slots.lock().expect("sync slots").remove(&sync_id)
+        {
             let _ = prev.stop.send(true);
             if let Some(handle) = prev.task.lock().expect("sync task").take() {
                 handle.abort();
             }
-        }
+            Some(Arc::clone(&prev.reconcile_lock))
+        } else {
+            None
+        };
 
-        let slot = self.insert_slot(record);
+        let slot = self.insert_slot(record, prev_lock);
         *slot.cached_hashes.lock().expect("cached hashes") = cached;
         self.spawn_worker(slot, wait_for_creator);
         Ok(summary)
@@ -716,6 +727,9 @@ impl FolderSyncService {
     }
 
     async fn reconcile_slot(&self, slot: &Arc<SyncSlot>, bridge: &Arc<dyn FolderSyncPeerBridge>) {
+        // Serialize reconciliation per folder so concurrent passes never stage and rename the
+        // same deterministic `.chariox-sync-stage-<digest>` path at once.
+        let _reconcile_guard = slot.reconcile_lock.lock().await;
         let local_changed = self.refresh_local_slot(slot);
         let (sync_id, local_root, peers_snapshot, paused) = {
             let rec = slot.record.lock().expect("sync record");

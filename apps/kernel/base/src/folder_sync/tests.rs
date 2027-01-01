@@ -1350,3 +1350,149 @@ async fn row2965_sequential_peer_resumes_preserve_previously_restored_participan
     t.b.shutdown();
     t.c.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2965_concurrent_reconciles_on_same_folder_do_not_race_staging() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let dir_a = tmp.path().join("machine-a");
+    let dir_b = tmp.path().join("machine-b");
+    let state_a = tmp.path().join("state-a");
+    let state_b = tmp.path().join("state-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let guard = StateGuard::default();
+    let machine_a = Machine::new(guard.clone());
+    let machine_b = Machine::new(guard);
+    // Keep the link offline until both peers are registered so a multi-threaded worker on A
+    // cannot probe B before B enrolls and receive FileRefused -> Paused.
+    let online = Arc::new(AtomicBool::new(false));
+
+    let svc_a = Arc::new(FolderSyncService::default());
+    let svc_b = Arc::new(FolderSyncService::default());
+
+    let active_reads = Arc::new(AtomicUsize::new(0));
+    let pulls_seen = Arc::new(AtomicUsize::new(0));
+    let saw_overlap = Arc::new(AtomicBool::new(false));
+    let read_hook: ReadChunkHook = {
+        let active_reads = Arc::clone(&active_reads);
+        let pulls_seen = Arc::clone(&pulls_seen);
+        let saw_overlap = Arc::clone(&saw_overlap);
+        Arc::new(move |offset| {
+            if offset == 0 {
+                pulls_seen.fetch_add(1, Ordering::SeqCst);
+                let prev = active_reads.fetch_add(1, Ordering::SeqCst);
+                if prev > 0 {
+                    saw_overlap.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                active_reads.fetch_sub(1, Ordering::SeqCst);
+            }
+        })
+    };
+
+    let bridge_a = Arc::new(InMemoryPeerBridge {
+        machine_name: "laptop".into(),
+        machine: machine_a.clone(),
+        peer_service: Arc::clone(&svc_b),
+        peer_machine: machine_b.clone(),
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(Some(read_hook)),
+    });
+    let bridge_b = Arc::new(InMemoryPeerBridge {
+        machine_name: "workstation".into(),
+        machine: machine_b,
+        peer_service: Arc::clone(&svc_a),
+        peer_machine: machine_a,
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(None),
+    });
+
+    svc_a.attach(state_a, bridge_a);
+    svc_b.attach(state_b, bridge_b);
+
+    let sync_id = "sync-row2965-concurrent".to_owned();
+    let rec_a = FolderSyncRecord {
+        sync_id: sync_id.clone(),
+        name: "Notes".into(),
+        local_path: dir_a.to_string_lossy().into_owned(),
+        paused: false,
+        ignore_patterns: vec![],
+        peers: vec![FolderSyncPeerRecord {
+            kernel_id: "kernel-b".into(),
+            machine: "workstation".into(),
+            remote_path: dir_b.to_string_lossy().into_owned(),
+            state: FolderSyncState::Syncing,
+            last_synced_ms: None,
+            error: None,
+            baseline: BTreeMap::new(),
+        }],
+        entries: BTreeMap::new(),
+        next_clock: 0,
+        pending_files: 0,
+        last_synced_ms: None,
+    };
+    let rec_b = FolderSyncRecord {
+        sync_id: sync_id.clone(),
+        name: "Notes".into(),
+        local_path: dir_b.to_string_lossy().into_owned(),
+        paused: false,
+        ignore_patterns: vec![],
+        peers: vec![FolderSyncPeerRecord {
+            kernel_id: "kernel-a".into(),
+            machine: "laptop".into(),
+            remote_path: dir_a.to_string_lossy().into_owned(),
+            state: FolderSyncState::Syncing,
+            last_synced_ms: None,
+            error: None,
+            baseline: BTreeMap::new(),
+        }],
+        entries: BTreeMap::new(),
+        next_clock: 0,
+        pending_files: 0,
+        last_synced_ms: None,
+    };
+    svc_a.register_sync(rec_a, true).unwrap();
+    svc_b.register_sync(rec_b, true).unwrap();
+    online.store(true, Ordering::SeqCst);
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    // Write a new file on B and trigger two concurrent reconciles on A. With the hook already
+    // installed from construction, every pull pass (including A's background worker if woken)
+    // is observed and must never overlap another pull on the same folder.
+    let payload = vec![b'x'; 16 * 1024];
+    fs::write(dir_b.join("shared.txt"), &payload).unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    let a1 = Arc::clone(&svc_a);
+    let a2 = Arc::clone(&svc_a);
+    let id1 = sync_id.clone();
+    let id2 = sync_id.clone();
+    let t1 = tokio::spawn(async move { a1.reconcile_once_for_test(&id1).await });
+    let t2 = tokio::spawn(async move { a2.reconcile_once_for_test(&id2).await });
+    let (r1, r2) = tokio::join!(t1, t2);
+    r1.unwrap().unwrap();
+    r2.unwrap().unwrap();
+
+    assert!(
+        pulls_seen.load(Ordering::SeqCst) >= 1,
+        "expected at least one pull of shared.txt to execute"
+    );
+
+    assert!(
+        !saw_overlap.load(Ordering::SeqCst),
+        "concurrent reconciles on the same folder must be serialized and never overlap pulls"
+    );
+    assert_eq!(fs::read(dir_a.join("shared.txt")).unwrap(), payload);
+    assert_eq!(
+        svc_a.get_sync_status(&sync_id).unwrap().state,
+        FolderSyncState::Synced,
+        "concurrent reconciles must not fail staging rename and mark the peer Offline"
+    );
+
+    svc_a.shutdown();
+    svc_b.shutdown();
+}
