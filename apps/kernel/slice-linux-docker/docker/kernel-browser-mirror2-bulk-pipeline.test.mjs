@@ -272,3 +272,44 @@ test('coalesced ack detects slow link, large reset samples once, hidden-tab ack 
   assert.equal(stream.inflightBulk.size, 0, 'invalidate() must clear inflightBulk');
   assert.equal(stream.ackTimed.size, 0, 'invalidate() must clear ackTimed');
 });
+
+test('pipelined resource batches hold offscreen continuation without starving in-viewport continuation, while large DOM/sheet packets hold all continuation', async () => {
+  const { mirror, stream, pushDomOp } = makeFixture({ batches: [160 * 1024, 160 * 1024] });
+  const drainExprs = [];
+  const origEval = mirror.evaluate;
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('drain(') || expr.includes('waitDrain(')) drainExprs.push(expr);
+    return origEval(w, expr);
+  };
+
+  // 1. Send a 160 KB resource-only packet: bulkSeq advances, domBulkSeq stays 0 -> continuationHold is 'offscreen'.
+  const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  assert.equal(p1.sequence, 2);
+  assert.equal(stream.bulkSeq, 2);
+  assert.equal(stream.domBulkSeq ?? 0, 0, 'resource-only bulk packet must not bump domBulkSeq');
+  assert.equal(mirror.bulkReady(stream), false);
+  assert.equal(mirror.domBulkReady(stream), true);
+  assert.equal(mirror.continuationHold(stream), 'offscreen');
+
+  // 2. While p1 is unacked, the next credit passes 'offscreen' to drain() (allowing in-viewport deferred DOM).
+  drainExprs.length = 0;
+  const p2 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  assert.equal(p2.sequence, 3);
+  assert.ok(drainExprs.some(e => e.includes(".drain('offscreen')")), `expected .drain('offscreen'), got ${JSON.stringify(drainExprs)}`);
+  assert.equal(stream.domBulkSeq ?? 0, 0, 'second resource-only batch must still keep domBulkSeq clear');
+
+  // 3. A large DOM continuation packet (>= 96 KB raw ops) bumps domBulkSeq -> continuationHold becomes true until acked.
+  stream.acked = 3;
+  mirror.pruneInflightBulk(stream);
+  assert.equal(mirror.continuationHold(stream), false);
+  pushDomOp({ op: 'text', id: 'n2', text: 'B'.repeat(110 * 1024), continued: true });
+  const p3 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 3, wait_ms: 500 }, 'scope');
+  assert.equal(p3.sequence, 4);
+  assert.equal(stream.domBulkSeq, 4, 'large DOM packet must bump domBulkSeq');
+  assert.equal(mirror.continuationHold(stream), true, 'unacked large DOM packet must hold all continuation');
+
+  // 4. Acking p3 clears domBulkSeq and releases continuationHold.
+  stream.acked = 4;
+  mirror.pruneInflightBulk(stream);
+  assert.equal(mirror.continuationHold(stream), false);
+});

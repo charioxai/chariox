@@ -11256,3 +11256,139 @@ test('Row 3138: observer mirrors selected <picture><source> width/height onto <i
     obs.dispose();
   }
 });
+
+test('holdBulk offscreen streams in-viewport deferred sections immediately without yielding to background DOM mutations while keeping offscreen sections paused and urgent echoes first', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  let scrollY = 0;
+  const rects = new WeakMap();
+  let docRef = null;
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+      id: attrs.id ?? '', parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      ownerDocument: null, style: { cssText: '' },
+      get parentElement() { return el.parentNode?.nodeType === 1 ? el.parentNode : null; },
+      get firstChild() { return el.childNodes[0] ?? null; },
+      get lastChild() { return el.childNodes.at(-1) ?? null; },
+      get firstElementChild() { return el.childNodes.find(c => c.nodeType === 1) ?? null; },
+      get lastElementChild() { for (let i = el.childNodes.length - 1; i >= 0; i--) if (el.childNodes[i].nodeType === 1) return el.childNodes[i]; return null; },
+      get nextSibling() { const list = el.parentNode?.childNodes ?? []; return list[list.indexOf(el) + 1] ?? null; },
+      get previousSibling() { const list = el.parentNode?.childNodes ?? []; return list[list.indexOf(el) - 1] ?? null; },
+      getRootNode: () => docRef,
+      get textContent() { return ''; },
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      setAttribute(n, v) { map.set(n, String(v)); el.attributes = [...map.entries()].map(([k, val]) => ({ name: k, value: val })); },
+      hasAttribute: n => map.has(n),
+      getBoundingClientRect() {
+        const y = rects.get(el);
+        const top = y === undefined ? -scrollY : y - scrollY;
+        const h = y === undefined ? 20000 : 500;
+        return { x: 0, y: top, left: 0, top, right: 1200, bottom: top + h, width: 1200, height: h };
+      },
+      querySelectorAll: () => [],
+      matches: () => false,
+    };
+    return el;
+  };
+  const mkText = data => ({ nodeType: 3, data, parentNode: null, isConnected: true, ownerDocument: null });
+  const append = (p, c) => { c.parentNode = p; p.childNodes.push(c); return c; };
+  const html = mkEl('html');
+  const head = append(html, mkEl('head'));
+  const body = append(html, mkEl('body'));
+  const topSec = append(body, mkEl('section', { id: 'top' }));
+  rects.set(topSec, 0);
+  append(topSec, mkText('top'));
+  const midSec = append(body, mkEl('section', { id: 'mid' }));
+  rects.set(midSec, 6000);
+  const farSec = append(body, mkEl('section', { id: 'far' }));
+  rects.set(farSec, 12000);
+
+  let moCb = null;
+  const docListeners = new Map();
+  const allEls = [html, head, body, topSec, midSec, farSec];
+  for (const [sec, y, label] of [[midSec, 6000, 'mid-visible-after-scroll'], [farSec, 12000, 'far-offscreen']]) {
+    for (let i = 0; i < 60; i++) {
+      const p = append(sec, mkEl('p'));
+      rects.set(p, y + 10);
+      append(p, mkText(i === 0 ? label : `filler-${i}`));
+      allEls.push(p);
+    }
+  }
+  const doc = {
+    nodeType: 9, isConnected: true, documentElement: html, head, body, childNodes: [html], scrollingElement: html,
+    compatMode: 'CSS1Compat', readyState: 'complete', styleSheets: [], adoptedStyleSheets: [],
+    activeElement: null, fullscreenElement: null, URL: 'https://example.test/', baseURI: 'https://example.test/',
+    location: { href: 'https://example.test/', origin: 'https://example.test', hash: '' },
+    documentURI: 'https://example.test/', characterSet: 'UTF-8', title: 'Test',
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    getAnimations: () => [],
+    getSelection: () => null,
+    querySelectorAll: () => [],
+    getElementsByTagName: () => allEls,
+    addEventListener(type, fn) { (docListeners.get(type) ?? docListeners.set(type, []).get(type)).push(fn); },
+    removeEventListener() {},
+  };
+  docRef = doc;
+  html.parentNode = doc;
+  for (const e of allEls) e.ownerDocument = doc;
+  const win = {
+    document: doc, location: { href: 'https://example.test/', origin: 'https://example.test', hash: '' },
+    devicePixelRatio: 1, innerWidth: 1200, innerHeight: 800,
+    visualViewport: { scale: 1, addEventListener() {}, removeEventListener() {} },
+    get scrollX() { return 0; }, get scrollY() { return scrollY; },
+    getComputedStyle: () => ({
+      display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none',
+      rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible',
+      fontFamily: 'sans-serif', position: 'static', float: 'none', overflowX: 'visible', overflowY: 'visible',
+      backgroundImage: 'none', content: 'normal', boxSizing: 'border-box',
+      marginTop: '0px', marginBottom: '0px', paddingTop: '0px', paddingBottom: '0px',
+      borderTopWidth: '0px', borderBottomWidth: '0px', getPropertyValue: () => '',
+    }),
+    addEventListener() {}, removeEventListener() {},
+    MutationObserver: class { constructor(cb) { moCb = cb; } observe() {} disconnect() {} takeRecords() { return []; } },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+    CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync() {} },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 },
+    performance: { now: () => Date.now(), getEntriesByType: () => [] },
+    requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+    setTimeout, clearTimeout, queueMicrotask, console, AbortController, URLSearchParams, TextEncoder, CSS: { escape: s => s }, URL,
+  };
+  win.window = win; win.self = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression('s-inview'), win);
+  const obs = win.__charioxMirror2.get('s-inview');
+  try {
+    const snap = obs.snapshot([], { viewport_first: true });
+    assert.equal(snap.snapshot_complete, false);
+    const hasText = (ops, needle) => ops.some(op => (op.nodes ?? []).some(n => n.kind === 'text' && n.text === needle));
+
+    // 1. At scrollY=0, mid (y=6000) and far (y=12000) are offscreen -> holdBulk='offscreen' emits zero continuation ops.
+    const d0 = obs.drain('offscreen');
+    assert.equal(hasText(d0.ops, 'mid-visible-after-scroll'), false, 'offscreen mid section must stay held under holdBulk=offscreen');
+    assert.equal(hasText(d0.ops, 'far-offscreen'), false, 'offscreen far section must stay held under holdBulk=offscreen');
+
+    // 2. Scroll to y=6000 (mid is in viewport, far is still offscreen) + emit a non-urgent background attr mutation.
+    scrollY = 6000;
+    topSec.setAttribute('data-scrolled', '1');
+    moCb([{ type: 'attributes', target: topSec, attributeName: 'data-scrolled' }]);
+    const d1 = obs.drain('offscreen');
+    assert.equal(hasText(d1.ops, 'mid-visible-after-scroll'), true, 'in-viewport deferred section must stream immediately under holdBulk=offscreen even alongside non-urgent ops');
+    assert.equal(hasText(d1.ops, 'far-offscreen'), false, 'offscreen far section must NOT spill into holdBulk=offscreen chunk');
+
+    // 3. Scroll to y=12000, but trigger an urgent keydown echo -> urgent echo must still go alone first.
+    scrollY = 12000;
+    for (const fn of docListeners.get('keydown') ?? []) fn({ type: 'keydown', target: topSec });
+    topSec.setAttribute('data-key', '1');
+    moCb([{ type: 'attributes', target: topSec, attributeName: 'data-key' }]);
+    const dUrgent = obs.drain('offscreen');
+    assert.equal(hasText(dUrgent.ops, 'far-offscreen'), false, 'urgent user input echo must still precede in-viewport continuation');
+    const dAfterUrgent = obs.drain('offscreen');
+    assert.equal(hasText(dAfterUrgent.ops, 'far-offscreen'), true, 'in-viewport deferred section streams immediately on the next drain after urgent echo');
+  } finally {
+    obs.dispose();
+  }
+});

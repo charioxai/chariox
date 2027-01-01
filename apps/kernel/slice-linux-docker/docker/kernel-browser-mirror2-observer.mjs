@@ -2344,6 +2344,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const dir = r.bottom <= 0 ? -1 : r.top >= innerHeight ? 1 : 0;
         return [1, dy + dx, dir];
       };
+      const entryInView = entry => Boolean(entry && (entry.urgent || entry.rank?.[0] === 0));
       const entryInBand = entry => {
         if (!entry) return false;
         if (flushRequested || entry.urgent) return true;
@@ -2416,6 +2417,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         later.sort(nearestLast);
         ranked = view; rankedAt = performance.now(); rankCost = rankedAt - now;
       };
+      const hasInView = () => {
+        if (flushRequested || !deferral?.walked) return stack.length > 0 || Boolean(pending) || later.length > 0;
+        if (stack.length > 0 && stack[0].node?.nodeType === 1 && viewportRank(stack[0].node, stack[0].id)[0] === 0) return true;
+        if (!later.length) return false;
+        rankLater();
+        return entryInView(later.at(-1));
+      };
       const hasInBand = () => {
         if (flushRequested) return stack.length > 0 || Boolean(pending) || later.length > 0;
         if (stack.length > 0 || pending) return true;
@@ -2437,11 +2445,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const iterator = {
         [Symbol.iterator]() { return iterator; },
         reprioritize,
+        hasInView,
         hasInBand,
         hasInStack,
         promoteNode,
         invalidateRank,
-        next() {
+        next(inViewOnly = false) {
           for (;;) {
             if (fresh) { fresh = false; return { value: null, done: false }; }
             if (flushThen()) continue;
@@ -2462,7 +2471,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
               }
               if (later.length) {
                 rankLater();
-                if (streamWalk && deferral?.walked && !entryInBand(later.at(-1))) return { value: null, done: false, paused: true };
+                if (streamWalk && deferral?.walked && !(inViewOnly ? entryInView(later.at(-1)) : entryInBand(later.at(-1)))) return { value: null, done: false, paused: true };
                 const next = later.pop();
                 if (next.frames) { stack.push(...next.frames); pending = next.pending; fresh = next.fresh; }
                 else { next.list = [...next.node.childNodes]; stack.push(next); }
@@ -2634,12 +2643,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // head/header prefix is not a usable navigation. Large documents keep the
     // bounded viewport prefix and viewer-driven continuations. The 532 transport
     // interleaves every reply in 16 KiB frames; atomic here never means one wire write.
-    const chunk = (visits = 4096, minimum = 256) => {
+    const chunk = (visits = 4096, minimum = 256, inViewOnly = false) => {
       continuation?.reprioritize?.();
+      if (inViewOnly && continuation && deferral?.walked && !continuation.hasInView?.()) return [];
       const atomic = !progressive, limit = atomic ? 8 * 1024 * 1024 : 128 * 1024;
       const out = [], end = performance.now() + 8, viewport = deferral && !deferral.walked; let bytes = budget.bytes;
       for (let i = 0; continuation && i < (atomic ? 40000 : visits); i++) {
-        const item = continuation.next();
+        const item = continuation.next(inViewOnly);
         if (item.done) { continuation = null; break; }
         if (item.paused) break;
         if (item.value) out.push(item.value);
@@ -3457,18 +3467,24 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // Echoes and page changes go alone for one credit; the continuation then resumes even on a busy page.
       // When an earlier large packet is still unacknowledged on the wire (`holdBulk`), hold continuation
       // chunks so below-the-fold DOM never piles up behind the link ahead of echoes or navigations.
-      const continuationReady = () => {
+      const continuationReady = (inViewOnly = false) => {
         if (!continuation) return false;
         if (flushRequested || !deferral?.walked) return true;
         const activeEl = deepActive();
         if (activeEl && !mirrored(activeEl) && continuation.promoteNode?.(activeEl)) return true;
-        return continuation.hasInBand?.() ?? true;
+        return inViewOnly ? (continuation.hasInView?.() ?? false) : (continuation.hasInBand?.() ?? true);
       };
-      if (!holdBulk && continuationReady() && (yielded || !urgent && !ops.length)) {
+      const inViewDue = holdBulk !== true && continuationReady(true);
+      const bandDue = holdBulk === false && continuationReady(false);
+      if (inViewDue && !urgent) {
         yielded = false;
         for (const root of [document, ...roots.values()]) collectClocks(root);
-        ops.push(...continuationOps(chunk(4096, flushRequested ? 1024 : 512)));
-      } else if (!holdBulk && continuationReady()) yielded = true;
+        ops.push(...continuationOps(chunk(4096, 1024, holdBulk === 'offscreen')));
+      } else if (bandDue && (yielded || !urgent && !ops.length)) {
+        yielded = false;
+        for (const root of [document, ...roots.values()]) collectClocks(root);
+        ops.push(...continuationOps(chunk(4096, flushRequested ? 1024 : 512, false)));
+      } else if (inViewDue || bandDue) yielded = true;
       if (continuation && deferral?.walked && !flushRequested) armQuietLookahead();
       // Keep urgent non-scroll attribute echoes free of synchronous scrollX/scrollY layout reads;
       // when scrolled and layout-affecting mutations arrive, reconcile any Blink scroll-anchor
@@ -4781,15 +4797,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       else { const id = owner && mirrored(owner); if (id && styleNodes.has(id)) dirty.cssom.add(owner); }
       wake(); return true;
     };
-    const continuationDue = () => {
+    const continuationDue = (inViewOnly = false) => {
       if (!continuation) return false;
       if (flushRequested || !deferral?.walked) return true;
       const activeEl = deepActive();
       if (activeEl && !mirrored(activeEl) && continuation.promoteNode?.(activeEl)) return true;
-      return continuation.hasInBand?.() ?? true;
+      return inViewOnly ? (continuation.hasInView?.() ?? false) : (continuation.hasInBand?.() ?? true);
     };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || videoReadyGen !== reportedVideoReadyGen || complete() !== reportedComplete || (reportedBlockingSheets && !blockingSheetsPending()) || (reportedPendingImports && !importsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || (records.length > 0 && !frameCoalescing()) || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || videoReadyGen !== reportedVideoReadyGen || complete() !== reportedComplete || (reportedBlockingSheets && !blockingSheetsPending()) || (reportedPendingImports && !importsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (holdBulk === false ? continuationDue(false) : holdBulk === 'offscreen' ? continuationDue(true) : false) || deferred.size > 0 || (records.length > 0 && !frameCoalescing()) || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. Non-input DOM mutations

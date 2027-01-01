@@ -1445,10 +1445,11 @@ export class Mirror2 {
     if (command.after_sequence > 0 && command.after_sequence <= (stream.issued ?? 0)) {
       const prevAcked = stream.acked ?? 0;
       const wasBulkBlocked = !this.bulkReady(stream);
+      const wasDomBulkBlocked = !this.domBulkReady(stream);
       const wasResBlocked = !this.resourcesReady(stream);
       stream.acked = Math.max(prevAcked, command.after_sequence);
       this.pruneInflightBulk(stream);
-      if ((wasBulkBlocked && this.bulkReady(stream)) || (wasResBlocked && this.resourcesReady(stream))) this.wake(stream);
+      if ((wasBulkBlocked && this.bulkReady(stream)) || (wasDomBulkBlocked && this.domBulkReady(stream)) || (wasResBlocked && this.resourcesReady(stream))) this.wake(stream);
     }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
@@ -1840,7 +1841,7 @@ export class Mirror2 {
       this.cancelPostScrollRehover(stream);
       // Observer copy numbers start at a random value in each document.
       stream.snapshotCopy = undefined;
-      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
+      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.domBulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false; stream.inkStills = new Set(); stream.dormantInkStills = new Set(); stream.videoReadyGen = 0; stream.videoStills = new Set(); stream.unreadableStills = new Map();
@@ -1864,8 +1865,9 @@ export class Mirror2 {
         throw new BrowserActionError('stale_document_reference', 'browser mirror document retired');
     };
     const drain = () => {
-      const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-      const args = command.flush ? `${holdContinuation},true` : holdContinuation ? 'true' : '';
+      const holdContinuation = this.continuationHold(stream);
+      const holdArg = holdContinuation === true ? 'true' : holdContinuation === 'offscreen' ? "'offscreen'" : '';
+      const args = command.flush ? `${holdArg || 'false'},true` : holdArg;
       const known = stream.pushedDeltas?.length ?? 0, handed = stream.handed === true;
       stream.handed = true; // until the answer says that nothing was taken
       const delta = this.evaluate(world, `${world.ref}.drain(${args})`, false, undefined, true);
@@ -2113,8 +2115,9 @@ export class Mirror2 {
         while (!reset && source.pressed > 0 && !source.ops?.length && !moved()) {
           const remaining = Math.min(source.pressed, holdDeadline - Date.now());
           if (remaining <= 0) break;
-          const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-          const drained = await waitDrain(moveWatch, holdContinuation ? `${remaining},true` : `${remaining}`);
+          const holdContinuation = this.continuationHold(stream);
+          const holdArg = holdContinuation === true ? ',true' : holdContinuation === 'offscreen' ? ",'offscreen'" : '';
+          const drained = await waitDrain(moveWatch, `${remaining}${holdArg}`);
           this.askBehindRead(stream, world);
           const more = await processDelta(drained);
           assertNotCancelled(signal);
@@ -2167,8 +2170,9 @@ export class Mirror2 {
         }
         retriedSettled = false;
         const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
-        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-        const drained = await waitDrain(moveWatch, holdContinuation ? `${waitMs},true` : `${waitMs}`);
+        const holdContinuation = this.continuationHold(stream);
+        const holdArg = holdContinuation === true ? ',true' : holdContinuation === 'offscreen' ? ",'offscreen'" : '';
+        const drained = await waitDrain(moveWatch, `${waitMs}${holdArg}`);
         assertLiveStream();
         this.askBehindRead(stream, world);
         const more = await processDelta(drained);
@@ -2428,7 +2432,7 @@ export class Mirror2 {
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
     // Row 1870: which copy of the page the viewer saw at which sequence, and what changed in it since.
     if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity, lists: stream.lists }].slice(-3);
-    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
+    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.domBulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     if (reset) stream.pageScroll = JSON.stringify(header.scroll);
     // A position the viewer did not set has reached it: echoes count again.
@@ -2445,6 +2449,7 @@ export class Mirror2 {
     const sentAt = Date.now();
     if (wireBytes >= BULK_PACKET_BYTES) {
       stream.bulkSeq = sequence;
+      if (reset || !resources.length || this.nonResourceBulk(packet)) stream.domBulkSeq = sequence;
       (stream.inflightBulk ??= new Map()).set(sequence, { bytes: wireBytes, sentAt });
     } else if (reset) {
       (stream.ackTimed ??= new Map()).set(sequence, sentAt);
@@ -2706,6 +2711,20 @@ export class Mirror2 {
     return this.bulkReady(stream) ? 0 : this.resourcePipelineBytes(stream);
   }
   bulkReady(stream) { return (stream.bulkSeq ?? 0) <= (stream.acked ?? 0); }
+  domBulkReady(stream) { return (stream.domBulkSeq ?? 0) <= (stream.acked ?? 0); }
+  // Pipelined image packets bump bulkSeq so offscreen backfill pauses, but in-viewport deferred DOM
+  // must not starve behind image batches while no large DOM/sheet/tile packet is unacknowledged.
+  continuationHold(stream) {
+    if (!this.domBulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream)) return true;
+    return this.bulkReady(stream) ? false : 'offscreen';
+  }
+  nonResourceBulk(packet) {
+    const tilesBytes = packet.tiles?.length ? Buffer.byteLength(JSON.stringify(packet.tiles)) : 0;
+    if (tilesBytes >= BULK_PACKET_BYTES) return true;
+    const domBytes = (packet.ops?.length ? Buffer.byteLength(JSON.stringify(packet.ops)) : 0)
+      + (packet.sheets?.length ? Buffer.byteLength(JSON.stringify(packet.sheets)) : 0);
+    return domBytes >= BULK_PACKET_BYTES * 3;
+  }
   resourcesReady(stream) { return this.recentInput(stream) ? this.bulkReady(stream) : this.inflightBulkBytes(stream) < this.resourcePipelineBytes(stream); }
   sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
   // Pruned first-paint full copies already have every active selector on the viewer; let ready
