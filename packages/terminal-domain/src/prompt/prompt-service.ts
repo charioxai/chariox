@@ -21,7 +21,7 @@ import { readRoomSetup, listRoomWorktrees, suggestRoomName, type RoomSetup, type
 import { createStore, type Store } from "../store.js"
 import type { PromptFailure } from "./prompt-failure.js"
 import type { NewRoomSlice } from "../launch/new-room-form.js"
-import { readAgentSettings, readRoomSnapshot, record, records, text } from "../room/room-state.js"
+import { agentLabel, readAgentSettings, readRoomSnapshot, record, records, text } from "../room/room-state.js"
 import { readLiveness, type RoomStopTarget } from "../room/wait-reason.js"
 import type { RoomListing } from "../room/room-session.js"
 import { hasSkillReferences } from "../skills/skills-references.js"
@@ -128,7 +128,7 @@ export type PromptAgentSubstituteAction =
 /** The kernel's ordered substitutes as it sends them; a row without a provider or model is none. */
 const readAgentSubstitutes = (value: unknown) => records(value).filter(row => text(row.provider) && text(row.model)) as unknown as readonly PromptAgentSubstitute[]
 
-export interface PromptAgentConfiguration { readonly move?: AgentMove | null; readonly workspaceId?: string; readonly workerKernelId?: string; readonly accountProfile: string; readonly worktree: string; readonly provider: string; readonly model: string; readonly effort: string; readonly serviceTier?: string; readonly mode: "build" | "plan"; readonly permission: "required" | "yolo"; readonly substitutes?: readonly PromptAgentSubstitute[] }
+export interface PromptAgentConfiguration { readonly leader?: { readonly id: string; readonly name: string }; readonly move?: AgentMove | null; readonly workspaceId?: string; readonly workerKernelId?: string; readonly accountProfile: string; readonly worktree: string; readonly provider: string; readonly model: string; readonly effort: string; readonly serviceTier?: string; readonly mode: "build" | "plan"; readonly permission: "required" | "yolo"; readonly substitutes?: readonly PromptAgentSubstitute[] }
 /** A move the kernel holds for the agent until it settles or is cancelled; `destination` is null for home. A failed move stays until it is cancelled or asked for again. */
 export interface AgentMove { readonly destination: KernelId | null; readonly state: "waiting_for_turn" | "moving" | "failed"; readonly reason?: string }
 /** What the kernel publishes on the agent as `agent_move` (protocol 639); null when nothing is pending. */
@@ -237,7 +237,7 @@ export interface PromptService {
   prepare(target: PromptTarget): Promise<{ readonly link: KernelLink; readonly attachmentId: string } | null>
   /** `dispatched` is called as the prompt leaves for the kernel: from then on the kernel may have it. */
   /** `selections` are the skills the person picked for `$name` references; a prompt with a `$name` or a selection goes through the kernel's Skills service. */
-  submit(target: PromptTarget, prompt: string, attachments: readonly PromptAttachment[], dispatched?: () => void, selections?: readonly SkillSelection[], stagedPendingId?: string, attachmentSizes?: Readonly<Record<string, number>>): Promise<void>
+  submit(target: PromptTarget, prompt: string, attachments: readonly PromptAttachment[], dispatched?: () => void, selections?: readonly SkillSelection[], stagedPendingId?: string, attachmentSizes?: Readonly<Record<string, number>>, notify?: "results" | "every_turn"): Promise<void>
   pauseGoal(agent: AgentRef, goal?: { readonly id: string; readonly revision: number }): Promise<void>
   resumeGoal(agent: AgentRef, goal: { readonly id: string; readonly revision: number }): Promise<void>
   editGoal(agent: AgentRef, goal: { readonly id: string; readonly revision: number }, objective: string): Promise<void>
@@ -753,7 +753,12 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
     const key = configurationKey(agent)
     if (startedAt !== null && startedAt > (confirmedSubstitutes.get(key)?.answeredAt ?? startedAt)) confirmedSubstitutes.delete(key)
     const substitutes = confirmedSubstitutes.get(key)?.substitutes ?? readAgentSubstitutes(value.substitutes)
-    const configuration = { move: readAgentMove(value.agent_move), ...(workspaceId ? { workspaceId } : {}), ...(workerKernelId ? { workerKernelId } : {}), ...(substitutes.length > 0 ? { substitutes } : {}), accountProfile: text(value.account_profile) || "default", worktree: text(value.worktree_id) || text(state.worktree_id), provider: text(value.provider), model: text(value.model), ...readAgentSettings(state, value) }
+    const parent = record(value.parent_agent_id)
+    const parentId = text(parent?.agent_id)
+    const localParent = parentId && !text(parent?.room_id) ? records(state.agents).find(row => row.id === parentId && !row.archived) : undefined
+    const parentName = localParent ? agentLabel({ ...localParent, id: parentId }) : text(parent?.started_by)
+    const leader = parentId && parentName ? { id: parentId, name: parentName } : null
+    const configuration = { ...(leader ? { leader } : {}), move: readAgentMove(value.agent_move), ...(workspaceId ? { workspaceId } : {}), ...(workerKernelId ? { workerKernelId } : {}), ...(substitutes.length > 0 ? { substitutes } : {}), accountProfile: text(value.account_profile) || "default", worktree: text(value.worktree_id) || text(state.worktree_id), provider: text(value.provider), model: text(value.model), ...readAgentSettings(state, value) }
     configurations.set(key, configuration)
     settleSettings(key, configuration, startedAt)
     // A fresh read after acknowledgement also sees an unhide that another client made while this client was away.
@@ -1109,7 +1114,7 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
       const room = target.kind === "workflowNode" ? target.node : target.kind === "agent" || target.kind === "roomDefault" ? target.agent : null
       return room ? use(room.kernelId, link => attached(link, room.sessionId, async attachmentId => ({ link, attachmentId }))) : null
     },
-    async submit(target, prompt, attachments, dispatched, selections = [], stagedPendingId, attachmentSizes) {
+    async submit(target, prompt, attachments, dispatched, selections = [], stagedPendingId, attachmentSizes, notify) {
       const dropStaged = () => {
         if (stagedPendingId) pending.update(rows => rows.some(row => row.id === stagedPendingId) ? rows.filter(row => row.id !== stagedPendingId) : rows)
       }
@@ -1162,9 +1167,10 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
           await attached(link, room.sessionId, async attachmentId => {
             if (/^\/sudo(?:\s|$)/.test(prompt.trim())) await waitFor(feed, passkeyFeedWaitMs)
             onDispatch()
+            const notice = notify ? { notify } : {}
             const reply = await (skilled
-              ? (await import("../skills/skills-service.js")).submitWithSkills(link, { action: "submit", session_id: room.sessionId, attachment_id: attachmentId, target_agent_id: agentId, prompt, attachments: [...attachments], selections: [...selections] })
-              : link.send<Record<string, unknown>>({ SubmitPrompt: { session_id: room.sessionId, attachment_id: attachmentId, target_agent_id: agentId, prompt, attachments } }, { expectedFailure: (_message, code) => code === "attachment_not_found" }))
+              ? (await import("../skills/skills-service.js")).submitWithSkills(link, { action: "submit", ...notice, session_id: room.sessionId, attachment_id: attachmentId, target_agent_id: agentId, prompt, attachments: [...attachments], selections: [...selections] })
+              : link.send<Record<string, unknown>>({ SubmitPrompt: { ...notice, session_id: room.sessionId, attachment_id: attachmentId, target_agent_id: agentId, prompt, attachments } }, { expectedFailure: (_message, code) => code === "attachment_not_found" }))
             const submitted = record(reply.PromptSubmitted), outcome = record(submitted?.outcome)
             const started = record(outcome?.Started), queued = record(outcome?.Queued)
             const acceptedPrompt = record((started ?? queued)?.prompt)

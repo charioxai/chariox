@@ -414,6 +414,10 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .prompt-file-remove:hover, .terminal-os .prompt-file-remove:focus-visible { background: var(--surface-selected); color: var(--ink); outline: 0; }
 .terminal-os .prompt-file-remove .icon { width: var(--size-9); height: var(--size-9); }
 .terminal-os .prompt-plus-menu { position: fixed; z-index: var(--z-menu); top: 0; right: auto; overflow-y: auto; width: var(--size-200); padding: var(--density-pad-block); margin-top: calc(var(--density-gap) * -1); }
+.terminal-os .prompt-plus-menu:has(.prompt-leader-notice) { width: min(94vw, 23em); }
+.terminal-os .prompt-leader-notice { display: flex; align-items: center; gap: var(--density-gap); }
+.terminal-os .prompt-leader-notice > span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.terminal-os .prompt-leader-notice select { font: inherit; color: inherit; background: var(--surface); max-width: 65%; }
 .terminal-os .prompt-setting-slot { position: relative; display: inline-flex; }
 .terminal-os span.prompt-setting { cursor: var(--cursor-default); }
 .terminal-os .prompt-setting:disabled { color: var(--muted); opacity: .5; cursor: var(--cursor-default); }
