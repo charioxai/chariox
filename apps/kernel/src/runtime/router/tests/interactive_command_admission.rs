@@ -579,6 +579,7 @@ async fn prompt_submit_does_not_wait_behind_slow_history_load() {
     );
 
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent_id.clone()),
@@ -657,6 +658,7 @@ async fn focus_resize_and_cancel_do_not_wait_behind_slow_provider_catalog_inner(
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
 
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent_id.clone()),
@@ -763,6 +765,7 @@ async fn queued_prompt_edited_into_goal_turns_it_into_a_goal_and_validates_like_
     // Queue a second ordinary prompt through the real SubmitPrompt entry point so it has
     // an admitted task in the durable ledger (matching live queued prompt submission).
     let submit_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: fixture.session_id.clone(),
         attachment_id: fixture.attachment_id.clone(),
         target_agent_id: Some(fixture.agent_id.clone()),

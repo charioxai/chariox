@@ -1784,6 +1784,7 @@ fn talk_history_after_restart_keeps_each_answer_once() {
     restarted
         .dispatch(LocalDaemonRequest::SubmitPrompt(
             crate::local::SubmitPromptRequest {
+                notify: None,
                 session_id: session_id.clone(),
                 attachment_id: attachment.id().to_owned(),
                 target_agent_id: Some(agent_id.clone()),

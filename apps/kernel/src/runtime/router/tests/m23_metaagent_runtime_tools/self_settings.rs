@@ -289,6 +289,7 @@ fn agent_profile_turn_end_applies_on_next_routed_submit_prompt() {
                 .to_string()
         };
         let submit = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: world.room.clone(),
             attachment_id,
             target_agent_id: Some(agent_id.clone()),

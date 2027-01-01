@@ -627,6 +627,7 @@ fn workflow_node_dispatch_blocks_and_retries_on_workspace_claim_release() {
     });
     match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: interactive_session.id().to_string(),
             attachment_id: interactive_attachment.id().to_string(),
             target_agent_id: Some(interactive_agent.id().to_string()),

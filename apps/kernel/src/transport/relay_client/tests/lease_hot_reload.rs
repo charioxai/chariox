@@ -114,6 +114,7 @@ async fn submit(
     text: &str,
 ) -> crate::session::PromptSubmissionOutcome<crate::local::PromptReceipt> {
     let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session_id.to_string(),
         attachment_id: attachment_id.to_string(),
         target_agent_id: Some(agent_id.to_string()),

@@ -44,6 +44,7 @@ async fn native_skills_catalog_service_does_not_block_ordinary_prompt_admission(
         .enumerate()
     {
         let request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session_id.clone(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent_id.clone()),
@@ -123,6 +124,7 @@ async fn skills_v2_submit_refuses_a_stale_off_or_replaced_selection() {
     let skill_id = skills[0].skill.id.clone();
     let submit = |index: usize, selection: SkillSelection| {
         let request = LocalDaemonRequest::SkillsV2(SkillsV2Request::Submit {
+            notify: None,
             session_id: session_id.clone(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: agent_id.clone(),

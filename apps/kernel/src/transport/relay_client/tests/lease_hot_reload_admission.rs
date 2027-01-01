@@ -192,6 +192,7 @@ impl World {
         text: &str,
     ) -> crate::session::PromptSubmissionOutcome<crate::local::PromptReceipt> {
         let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: self.session_id.clone(),
             attachment_id: self.attachment_id.clone(),
             target_agent_id: Some(self.child_id.clone()),

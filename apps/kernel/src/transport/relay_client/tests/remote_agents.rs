@@ -375,6 +375,7 @@ async fn public_remote_completion_preserves_worker_termination_async(already_set
     });
     tokio::task::yield_now().await;
     let prompt_request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment_id.clone(),
         target_agent_id: Some(agent_id.clone()),
@@ -2185,6 +2186,7 @@ async fn remote_machine_agents_execute_prompts_through_the_home_session_async(
         crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app_home), 1),
     );
     let prompt_request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment_id.clone(),
         target_agent_id: Some(remote_agent_id.clone()),
@@ -3259,6 +3261,7 @@ async fn remote_machine_agents_execute_prompts_through_the_home_session_async(
         .is_some_and(|content| content.contains("REMOTE_QUEUE_STEER_DELIVERY")));
 
     let queued_request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment_id.clone(),
         target_agent_id: Some(remote_agent_id.clone()),
@@ -3573,6 +3576,7 @@ async fn remote_machine_agents_materialize_file_attachments_on_the_worker_async(
     let router =
         crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app_home), 1);
     let submit_request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment_id.clone(),
         target_agent_id: Some(remote_agent_id.clone()),
@@ -3806,6 +3810,7 @@ async fn remote_machine_agents_cancel_prompts_through_the_home_session_async() {
     let router =
         crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app_home), 1);
     let submit_request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment_id.clone(),
         target_agent_id: Some(remote_agent_id.clone()),

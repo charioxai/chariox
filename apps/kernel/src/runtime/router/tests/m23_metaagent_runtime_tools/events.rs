@@ -481,6 +481,7 @@ async fn regular_agent_turn_completion_injects_metaagent_event_and_inbox_entry_i
         other => panic!("unexpected attach response: {other:?}"),
     };
     let submit = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id,
         target_agent_id: Some(worker.id().to_string()),
@@ -637,6 +638,7 @@ async fn idle_metaagent_turn_with_active_task_injects_orphaned_task_event_inner(
         other => panic!("unexpected attach response: {other:?}"),
     };
     let submit = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id,
         target_agent_id: Some(metaagent.id().to_string()),
@@ -811,6 +813,7 @@ async fn metaagent_turn_with_active_worker_does_not_inject_orphaned_task_event_i
         other => panic!("unexpected attach response: {other:?}"),
     };
     let submit_worker = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id: attachment_id.clone(),
         target_agent_id: Some(worker.id().to_string()),
@@ -825,6 +828,7 @@ async fn metaagent_turn_with_active_worker_does_not_inject_orphaned_task_event_i
         .await
         .expect("worker prompt should submit");
     let submit_meta = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id,
         target_agent_id: Some(metaagent.id().to_string()),

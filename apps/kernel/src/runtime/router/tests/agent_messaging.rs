@@ -2037,6 +2037,7 @@ fn running_turn_and_crash_continue_report_working_in_list_agents_and_session_age
             let text = text.to_string();
             async move {
                 let request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                    notify: None,
                     session_id,
                     attachment_id,
                     target_agent_id: Some(worker_id),
@@ -2464,6 +2465,7 @@ fn meta_and_room_session_overview_project_running_worker_state() {
             let app = Arc::new(Mutex::new(app));
             let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
             let submit_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                notify: None,
                 session_id: session_id.clone(),
                 attachment_id,
                 target_agent_id: Some(worker_id.clone()),
@@ -2569,6 +2571,7 @@ fn row262_room_command_agent_status_matches_get_session_agent() {
         let app = Arc::new(Mutex::new(app));
         let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
         let submit_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(worker.id().to_string()),
@@ -3369,6 +3372,7 @@ fn durable_prompt_attachments_survive_kernel_restart_after_tmpdir_wipe_and_refus
 
             let queued_req =
                 crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+                    notify: None,
                     session_id: session.id().to_string(),
                     attachment_id: client_attachment.id().to_string(),
                     target_agent_id: Some(agent.id().to_string()),
@@ -3552,6 +3556,7 @@ fn durable_prompt_attachments_survive_kernel_restart_after_tmpdir_wipe_and_refus
 
         let unwritable_req =
             crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+                notify: None,
                 session_id: session2_id.clone(),
                 attachment_id: client_attachment.id().to_string(),
                 target_agent_id: Some(other_agent.id().to_string()),

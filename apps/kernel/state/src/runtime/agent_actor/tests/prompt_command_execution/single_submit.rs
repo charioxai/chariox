@@ -51,6 +51,7 @@ async fn prompt_submit_uses_owned_runtime_state_without_app_lock_for_local_promp
     );
 
     let request = SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id,
         target_agent_id: Some(agent_id.clone()),
@@ -161,6 +162,7 @@ async fn prompt_submit_meta_slash_activates_meta_mode_and_strips_command() {
     );
 
     let request = SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment_id.clone(),
         target_agent_id: Some(agent_id.clone()),
@@ -219,6 +221,7 @@ async fn prompt_submit_meta_slash_activates_meta_mode_and_strips_command() {
         Some("Inspect the repo by delegation.")
     );
     let replacement_request = SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id,
         target_agent_id: Some(agent_id.clone()),
@@ -391,6 +394,7 @@ async fn rejected_meta_slash_does_not_activate_meta_mode_or_create_a_task() {
         crate::session::PromptIdAllocator::default(),
     );
     let request = SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: "stale-browser-attachment".to_string(),
         target_agent_id: Some(agent_id.clone()),
@@ -475,6 +479,7 @@ async fn prompt_submit_uses_owned_runtime_state_for_multi_agent_pty_prompt_witho
     );
 
     let request = SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id,
         target_agent_id: Some(agent_id.clone()),
@@ -570,6 +575,7 @@ async fn prompt_submit_routes_leading_agent_alias_and_focuses_target() {
         crate::session::PromptIdAllocator::default(),
     );
     let request = SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id,
         target_agent_id: Some(default_agent_id),
@@ -640,6 +646,7 @@ async fn prompt_submit_rejects_unknown_leading_agent_alias_without_changing_focu
         crate::session::PromptIdAllocator::default(),
     );
     let request = SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent.id().to_string()),

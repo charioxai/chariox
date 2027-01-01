@@ -39,6 +39,7 @@ fn completing_a_prompt_settles_its_kernel_task() {
     };
     let prompt = match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().into(),
             attachment_id: attachment.id().into(),
             target_agent_id: Some(agent.id().into()),

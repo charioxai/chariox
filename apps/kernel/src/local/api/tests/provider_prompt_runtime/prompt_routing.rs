@@ -248,6 +248,7 @@ fn focusing_another_agent_during_a_prompt_keeps_the_working_run_active() {
 
     let started = harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: None,
@@ -484,6 +485,7 @@ fn local_request_api_auto_launches_provider_run_for_prompt() {
 
     let response = harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(prompt_agent.id().to_string()),
@@ -595,6 +597,7 @@ fn local_request_api_rejects_prompt_for_unavailable_provider_account() {
 
     let error = harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),
@@ -744,6 +747,7 @@ fn local_request_api_rejects_prompt_for_fresh_exhausted_provider_account() {
 
     let error = harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),
@@ -862,6 +866,7 @@ fn local_request_api_rejects_new_prompt_when_busy_agent_account_becomes_unavaila
     };
     let first_prompt_id = match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),
@@ -878,6 +883,7 @@ fn local_request_api_rejects_new_prompt_when_busy_agent_account_becomes_unavaila
     };
     let queued_prompt_id = match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),
@@ -909,6 +915,7 @@ fn local_request_api_rejects_new_prompt_when_busy_agent_account_becomes_unavaila
 
     let error = harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),
@@ -1010,6 +1017,7 @@ fn direct_prompt_completion_resolves_unfocused_single_active_agent() {
 
     match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(prompt_agent.id().to_string()),
@@ -1091,6 +1099,7 @@ fn direct_prompt_cancel_resolves_unfocused_single_active_agent() {
 
     match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(prompt_agent.id().to_string()),
@@ -1190,6 +1199,7 @@ fn direct_prompt_cancel_uses_explicit_target_agent_when_multiple_agents_are_acti
     ] {
         match harness
             .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                notify: None,
                 session_id: session.id().to_string(),
                 attachment_id: attachment.id().to_string(),
                 target_agent_id: Some(agent.id().to_string()),

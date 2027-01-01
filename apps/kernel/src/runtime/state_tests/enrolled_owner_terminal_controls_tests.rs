@@ -98,6 +98,7 @@ fn the_enrolled_owner_terminal_controls_a_goal_of_a_room_made_before_enrollment(
     let room = enrolled_owner_room("enrolled-owner-goal");
     let refused = |user: &str| {
         let request = crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: room.session_id.clone(),
             attachment_id: room.attachment_id.clone(),
             target_agent_id: Some(room.agent_id.clone()),
@@ -266,6 +267,7 @@ fn row_1455_owner_authorized_agents_can_start_and_control_goals() {
     let external_grant = room.state.insert_access_grant_for_test(&room.session_id);
     let dispatch_goal = |class: crate::local::KernelConnectionClass, user: &str, prompt: &str| {
         let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: room.session_id.clone(),
             attachment_id: room.attachment_id.clone(),
             target_agent_id: Some(room.agent_id.clone()),
@@ -414,6 +416,7 @@ impl GoalRoom {
     fn send(&self, prompt: &str) -> Result<LocalDaemonResponse, DaemonError> {
         self.room.harness.dispatch_with_caller(
             LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+                notify: None,
                 session_id: self.room.session_id.clone(),
                 attachment_id: self.attachment_id.clone(),
                 target_agent_id: Some(self.room.agent_id.clone()),
@@ -602,6 +605,7 @@ fn row_2006_raised_rights_reach_a_goal_of_a_room_made_before_enrollment() {
         .attach_external_sudo_source(&room.session_id, "kernel-owner")
         .unwrap();
     let request = crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: room.session_id.clone(),
         attachment_id: source.id().into(),
         target_agent_id: Some(room.agent_id.clone()),

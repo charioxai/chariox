@@ -1619,6 +1619,7 @@ fn row_2400_assistant_attach_keeps_full_terminal_while_other_agents_stay_automat
                         "external agent must stay downgraded to AutomationOnly"
                     );
                     let ext_prompt_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                        notify: None,
                         session_id: room_id.clone(),
                         attachment_id: assistant_attachment_id.clone(),
                         target_agent_id: Some(sitter_agent_id.clone()),
@@ -2364,6 +2365,7 @@ fn assistant_submits_prompt_with_explicit_skills_while_sitter_guest_and_external
                         catalog_revision: installed_rev,
                     };
                     let submit_request = LocalDaemonRequest::SkillsV2(SkillsV2Request::Submit {
+                        notify: None,
                         session_id: room_id.clone(),
                         attachment_id: attachment_id.clone(),
                         target_agent_id: sitter_id.clone(),

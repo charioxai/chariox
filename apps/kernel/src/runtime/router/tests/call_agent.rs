@@ -492,6 +492,7 @@ impl Rig {
         };
         let LocalDaemonResponse::PromptSubmitted { outcome, .. } = send(
             LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+                notify: None,
                 session_id: self.session_id.clone(),
                 attachment_id: attachment.id().to_string(),
                 target_agent_id: Some(agent_id.into()),

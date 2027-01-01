@@ -179,6 +179,7 @@ impl Room {
     async fn press(&self, agent: &str, action: &str) -> Result<(), String> {
         let task = self.goal(agent).unwrap();
         let request = crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: self.session.clone(),
             attachment_id: self.attachment.clone(),
             target_agent_id: Some(agent.into()),
@@ -342,6 +343,7 @@ async fn stop_command_during_provider_start(room_agent_tools: bool) {
     let submit_router = router.clone();
     let submit_req =
         crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: session_id.clone(),
             attachment_id: attachment_id.clone(),
             target_agent_id: Some(agent_id.clone()),
@@ -433,6 +435,7 @@ async fn stop_command_during_provider_start(room_agent_tools: bool) {
 
     // The next message starts the agent again and runs.
     let next = crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id,
         target_agent_id: Some(agent_id.clone()),
@@ -1211,6 +1214,7 @@ async fn row2058_stop_during_opencode_catalog_fetch_before_server_start_answers_
     let submit_router = Arc::clone(&router);
     let submit_req =
         crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: session_id.clone(),
             attachment_id: attachment_id.clone(),
             target_agent_id: Some(agent_id.clone()),
@@ -1363,6 +1367,7 @@ async fn row2058_pre_start_error_withdraws_admitted_agent_task() {
     );
     let submit_req =
         crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),

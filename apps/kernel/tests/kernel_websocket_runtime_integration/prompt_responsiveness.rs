@@ -116,6 +116,7 @@ fn kernel_websocket_prompt_submit_acks_while_history_read_is_slow() {
                 "type": "request",
                 "request_id": "submit-prompt",
                 "request": LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                    notify: None,
                     session_id: session_id.clone(),
                     attachment_id: attachment_id.clone(),
                     target_agent_id: Some(agent_id.clone()),
@@ -312,6 +313,7 @@ fn kernel_websocket_prompt_submit_acks_while_provider_catalog_is_slow() {
                 "type": "request",
                 "request_id": "submit-prompt",
                 "request": LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                    notify: None,
                     session_id: session_id.clone(),
                     attachment_id: attachment_id.clone(),
                     target_agent_id: Some(agent_id.clone()),
@@ -449,6 +451,7 @@ fn kernel_websocket_prompt_submit_acks_while_provider_process_list_is_slow() {
                 "type": "request",
                 "request_id": "submit-prompt",
                 "request": LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                    notify: None,
                     session_id: session_id.clone(),
                     attachment_id: attachment_id.clone(),
                     target_agent_id: Some(agent_id.clone()),
@@ -588,6 +591,7 @@ fn kernel_websocket_prompt_submit_acks_while_provider_launch_is_initializing() {
                 "type": "request",
                 "request_id": "submit-prompt",
                 "request": LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                    notify: None,
                     session_id: session_id.clone(),
                     attachment_id: attachment_id.clone(),
                     target_agent_id: Some(agent_id.clone()),
@@ -795,6 +799,7 @@ fn kernel_websocket_prompt_submit_acks_while_shell_capability_is_slow() {
                 "type": "request",
                 "request_id": "submit-prompt",
                 "request": LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                    notify: None,
                     session_id: session_id.clone(),
                     attachment_id: attachment_id.clone(),
                     target_agent_id: Some(agent_id.clone()),

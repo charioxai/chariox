@@ -234,6 +234,7 @@ impl AgentRuntimeCommandExecutor {
             PromptStatus::Queued,
         )
         .with_hidden_system_context(hidden_system_context)
+        .with_task_notify(request.notify)
         .with_skill_selections(skill_selections)
         .with_user_skill_syntax(user_skill_syntax)
         .with_durable_operation(operation_id, operation_fingerprint)

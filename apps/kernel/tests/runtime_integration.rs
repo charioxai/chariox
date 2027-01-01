@@ -585,6 +585,7 @@ fn local_request_surface_supports_prompt_queue_and_config_updates_inner() {
 
     let first_prompt = client
         .send(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: first.id().to_string(),
             target_agent_id: None,
@@ -594,6 +595,7 @@ fn local_request_surface_supports_prompt_queue_and_config_updates_inner() {
         .expect("first prompt should start");
     let second_prompt = client
         .send(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: second.id().to_string(),
             target_agent_id: None,

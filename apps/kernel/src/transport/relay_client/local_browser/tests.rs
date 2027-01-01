@@ -378,6 +378,7 @@ fn mp08_mp11_direct_carrier_dispatches_large_prompt_attachment() {
             vec![42; 4_835_079],
         ));
         let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: "missing-session".into(),
             attachment_id: "client".into(),
             target_agent_id: None,
@@ -415,6 +416,7 @@ fn mp08_mp11_direct_carrier_refuses_oversize_without_closing() {
             vec![42; 14_679_474],
         ));
         let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: "missing-session".into(),
             attachment_id: "client".into(),
             target_agent_id: None,
@@ -1941,6 +1943,7 @@ fn mp08_webrtc_offer_admits_a_data_channel_that_dispatches_through_the_relay_pat
             vec![42; 100_000],
         ));
         let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: "missing-session".into(),
             attachment_id: "client".into(),
             target_agent_id: None,

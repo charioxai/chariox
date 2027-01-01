@@ -157,6 +157,7 @@ async fn metaagent_turn_overview_and_blob_are_scoped_to_owned_regular_agents_inn
         other => panic!("unexpected attach response: {other:?}"),
     };
     let submit = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id: attachment_id.clone(),
         target_agent_id: Some(worker.id().to_string()),

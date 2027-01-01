@@ -384,6 +384,8 @@ pub enum SkillsV2Request {
         skill_id: String,
     },
     Submit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
         session_id: String,
         attachment_id: String,
         target_agent_id: String,

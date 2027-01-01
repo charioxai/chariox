@@ -159,6 +159,7 @@ fn kernel_websocket_state_and_cancel_ack_while_structured_provider_io_is_slow() 
                 "type": "request",
                 "request_id": "submit-slow-structured-prompt",
                 "request": LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                    notify: None,
                     session_id: session_id.clone(),
                     attachment_id: attachment_id.clone(),
                     target_agent_id: Some(agent_id.clone()),
@@ -230,6 +231,7 @@ fn kernel_websocket_state_and_cancel_ack_while_structured_provider_io_is_slow() 
             &mut socket,
             "second-agent-submit-during-first-slow-submit",
             LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                notify: None,
                 session_id: session_id.clone(),
                 attachment_id: attachment_id.clone(),
                 target_agent_id: Some(second_agent_id.clone()),

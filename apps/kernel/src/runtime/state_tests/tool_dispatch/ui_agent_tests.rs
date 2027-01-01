@@ -157,6 +157,7 @@ impl World {
     /// `user` prompts the agent from `client` on `attachment`, and the prompt starts the agent's turn.
     async fn prompts_as(&self, user: &str, client: &str, attachment: &str) {
         let request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: self.room.clone(),
             attachment_id: attachment.to_owned(),
             target_agent_id: Some(self.agent.clone()),
@@ -653,6 +654,7 @@ fn the_persons_own_prompt_never_cancels_a_call_in_flight() {
             let (call_id, _, _) = pushed_call(&mut mine).await;
             // The person types the next prompt to the same agent while its call runs: it queues behind the turn.
             let request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                notify: None,
                 session_id: world.room.clone(),
                 attachment_id: world.attachment.clone(),
                 target_agent_id: Some(world.agent.clone()),
@@ -697,6 +699,7 @@ fn a_refused_prompt_does_not_change_the_origin() {
         let world = world();
         world.person_prompts("relay-client-7").await;
         let refused = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: world.room.clone(),
             attachment_id: world.attachment.clone(),
             target_agent_id: Some("no-such-agent".into()),
@@ -736,6 +739,7 @@ impl World {
 
     fn submit(&self, attachment: &str, prompt: &str) -> LocalDaemonRequest {
         LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: self.room.clone(),
             attachment_id: attachment.into(),
             target_agent_id: Some(self.agent.clone()),
@@ -1654,6 +1658,7 @@ fn row_883_hidden_assistant_thread_uses_ui_tools_with_phone_origin_and_desktop_t
             .unwrap();
 
         let prompt_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: room.id().to_owned(),
             attachment_id: phone_attachment,
             target_agent_id: Some(actor.id().to_owned()),

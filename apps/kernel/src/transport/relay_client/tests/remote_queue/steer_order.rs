@@ -12,6 +12,7 @@ impl RemoteQueueFixture {
         attachments: Vec<crate::session::PromptAttachment>,
     ) -> String {
         let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: self.session_id.clone(),
             attachment_id: self.attachment_id.clone(),
             target_agent_id: Some(self.agent_id.clone()),

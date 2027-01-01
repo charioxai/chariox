@@ -266,6 +266,7 @@ fn starting_default_agent_on_unauthenticated_account_names_agent_default_and_acc
 
     let error = harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),
@@ -453,6 +454,7 @@ fn spawning_named_agent_on_unauthenticated_account_names_agent_and_account() {
     };
     let prompt_error = harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),
@@ -565,6 +567,7 @@ fn default_agent_without_agent_defaults_lazily_resolves_catalog_model_and_effort
     };
 
     let submit_result = harness.dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent.id().to_string()),
@@ -674,6 +677,7 @@ fn default_opencode_agent_without_configured_model_lazily_resolves_go_default_an
 
     let error = harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),

@@ -196,6 +196,7 @@ done
     fn submit(&self, target: &PromptTarget) -> Result<LocalDaemonResponse, DaemonError> {
         self.harness
             .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                notify: None,
                 session_id: target.session_id.clone(),
                 attachment_id: target.attachment_id.clone(),
                 target_agent_id: Some(target.agent_id.clone()),

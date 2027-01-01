@@ -1561,6 +1561,7 @@ async fn three_megabyte_prompt_attachment_reaches_relay_dispatch() {
         vec![42; 3 * 1024 * 1024],
     ));
     let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: "missing-session".into(),
         attachment_id: "client".into(),
         target_agent_id: None,

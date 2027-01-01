@@ -39,6 +39,7 @@ fn mp08_mp10_active_steering_is_bound_to_an_exact_home_prompt() {
     };
     let active = match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().into(),
             attachment_id: attachment.id().into(),
             target_agent_id: Some(agent.id().into()),
@@ -185,6 +186,7 @@ fn mp08_mp10_active_steering_is_bound_to_an_exact_home_prompt() {
 
     let successor = match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().into(),
             attachment_id: attachment.id().into(),
             target_agent_id: Some(agent.id().into()),
@@ -271,6 +273,7 @@ fn outside_caller_learns_a_delivered_steer_whose_event_was_not_recorded() {
     };
     let active = match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().into(),
             attachment_id: attachment.id().into(),
             target_agent_id: Some(agent.id().into()),
@@ -391,6 +394,7 @@ fn public_session_state_preserves_failed_settlement_termination_after_late_compl
     };
     let prompt = match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),
@@ -526,6 +530,7 @@ fn completed_native_tui_turn_projects_undo_action_for_tracked_session() {
     );
     let prompt = match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),
@@ -656,6 +661,7 @@ fn queued_native_tui_turn_projects_undo_action_after_provider_launch_inner() {
 
     let prompt = match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),
@@ -1096,6 +1102,7 @@ fn undo_turn_request_conflict_fails_without_partial_writes_inner() {
 
     match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(agent.id().to_string()),
@@ -1306,6 +1313,7 @@ fn fork_agent_clones_config_and_launches_provider_inner() {
 
     match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(source.id().to_string()),

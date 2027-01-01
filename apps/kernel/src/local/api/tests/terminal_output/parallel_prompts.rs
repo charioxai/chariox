@@ -70,6 +70,7 @@ fn terminal_output_drain_streams_parallel_agent_prompts_for_same_attachment() {
     for agent_id in [default_agent.id(), spawned.id()] {
         match harness
             .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                notify: None,
                 session_id: session.id().to_string(),
                 attachment_id: attachment.id().to_string(),
                 target_agent_id: Some(agent_id.to_string()),

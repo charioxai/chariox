@@ -41,6 +41,7 @@ async fn message_after_update(
         .unwrap();
 
     let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: fixture.session_id.clone(),
         attachment_id: fixture.attachment_id.clone(),
         target_agent_id: Some(fixture.agent_id.clone()),

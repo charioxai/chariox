@@ -274,6 +274,7 @@ fn submit_follow_up(harness: &LocalRouterTestHarness, flow: &SubstituteEntry) ->
     };
     match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: flow.session_id.clone(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(flow.agent_id.clone()),
@@ -376,6 +377,7 @@ fn an_entry_queued_behind_a_running_turn_is_admitted_once() {
         };
         match harness
             .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                notify: None,
                 session_id: flow.session_id.clone(),
                 attachment_id: attachment.id().to_string(),
                 target_agent_id: Some(flow.agent_id.clone()),

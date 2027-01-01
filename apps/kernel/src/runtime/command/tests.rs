@@ -24,6 +24,7 @@ fn normalizes_prompt_submit_to_interactive_kernel_command() {
         Some("corr-1".to_string()),
         None,
         &LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: "session-1".to_string(),
             attachment_id: "attachment-1".to_string(),
             target_agent_id: Some("agent-1".to_string()),
@@ -68,6 +69,7 @@ fn normalizes_runtime_identity_observation_to_distinct_interactive_metadata() {
 fn durable_prompt_fingerprint_is_stable_and_payload_sensitive() {
     let request = |prompt: &str| {
         LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: "session-1".to_string(),
             attachment_id: "attachment-1".to_string(),
             target_agent_id: Some("agent-1".to_string()),
@@ -620,6 +622,7 @@ fn redacts_credential_enrollment_interaction_secrets() {
 #[test]
 fn can_normalize_local_ipc_commands_with_ipc_source() {
     let request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: "session-1".to_string(),
         attachment_id: "attachment-1".to_string(),
         target_agent_id: Some("agent-1".to_string()),

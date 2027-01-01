@@ -121,6 +121,7 @@ pub fn run_local_harness(app: DaemonApp) -> Result<LocalHarnessReport, DaemonErr
     }))?;
 
     let _ = client.send(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id: prompt_source.id().to_string(),
         target_agent_id: None,

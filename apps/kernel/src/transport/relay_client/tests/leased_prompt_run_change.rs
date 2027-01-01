@@ -289,6 +289,7 @@ async fn home_does_not_settle_a_completion_the_worker_refuses_for_a_run_change_a
     let router =
         crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
     let prompt_request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id,
         target_agent_id: Some(agent_id.clone()),

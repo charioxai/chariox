@@ -109,7 +109,8 @@ fn assignment(tx: &Transaction<'_>, e: &InboxEvent) -> Result<Option<Notify>, Da
         return Ok(None);
     };
     // Spawn dispatches its first prompt directly, without a message row.
-    if task == format!("spawn-prompt-{}", e.source_id) {
+    // A person's prompt is followed for this task only when they asked.
+    if p["notify"].is_string() || task == format!("spawn-prompt-{}", e.source_id) {
         return Ok(Some(mode(&p["notify"])));
     }
     let room = p["child_room_id"].as_str().unwrap_or(&e.room_id);

@@ -347,6 +347,7 @@ fn spawn_with_exhausted_account_marks_child_in_error_with_usage_limit_outcome_an
             other => panic!("expected attachment, got {other:?}"),
         };
         let submit_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: world.room.clone(),
             attachment_id,
             target_agent_id: Some(sub_id.clone()),
@@ -471,6 +472,7 @@ fn sub_agent_direct_prompt_admission_refusal_records_error_state_and_reason() {
         };
 
         let submit_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: world.room.clone(),
             attachment_id,
             target_agent_id: Some(sub_id.clone()),
@@ -753,6 +755,7 @@ fn unauthorized_or_invalid_submit_prompt_leaves_healthy_idle_sub_agent_idle() {
 
         // 1. Pre-admission request validation error (`operation: "agent.lifecycle"` via invalid `/goal`).
         let invalid_goal_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: world.room.clone(),
             attachment_id: attachment_id.clone(),
             target_agent_id: Some(sub_id.clone()),
@@ -781,6 +784,7 @@ fn unauthorized_or_invalid_submit_prompt_leaves_healthy_idle_sub_agent_idle() {
 
         // 2. Caller-authorization error (`operation: "kernel access"` via revoked/unknown grant).
         let unauth_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: world.room.clone(),
             attachment_id: attachment_id.clone(),
             target_agent_id: Some(sub_id.clone()),

@@ -56,6 +56,7 @@ fn local_request_api_exposes_queue_config_and_notices() {
 
     let first = harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: a.id().to_string(),
             target_agent_id: None,
@@ -65,6 +66,7 @@ fn local_request_api_exposes_queue_config_and_notices() {
         .expect("first prompt should start");
     let second = harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: b.id().to_string(),
             target_agent_id: None,
@@ -291,6 +293,7 @@ fn local_request_api_can_cancel_an_active_prompt() {
 
     match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(prompt_agent.id().to_string()),
@@ -307,6 +310,7 @@ fn local_request_api_can_cancel_an_active_prompt() {
     }
     let _ = harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().to_string(),
             attachment_id: attachment.id().to_string(),
             target_agent_id: Some(prompt_agent.id().to_string()),

@@ -342,6 +342,7 @@ pub(super) fn fixture_for_owner(
         app,
         router,
         request: SubmitPromptRequest {
+            notify: None,
             session_id: session.id().into(),
             attachment_id: attachment.id().into(),
             target_agent_id: Some(agent.id().into()),

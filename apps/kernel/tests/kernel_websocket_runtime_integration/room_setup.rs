@@ -191,6 +191,7 @@ async fn submit(socket: &mut Socket, room: &Room, prompt: &str) -> Value {
         socket,
         &format!("submit-prompt-{}", rand::random::<u64>()),
         LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: room.session_id.clone(),
             attachment_id: room.attachment_id.clone(),
             target_agent_id: Some(room.agent_id.clone()),
