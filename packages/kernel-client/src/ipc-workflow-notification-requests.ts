@@ -2,8 +2,21 @@
 export function registerWorkflowNotificationSourceRequest(sessionId: string, workflowRef: string, exitNodeId: string, enabled: boolean) {
   return { RegisterWorkflowNotificationSource: { session_id: sessionId, workflow_ref: workflowRef, exit_node_id: exitNodeId, enabled } }
 }
-export function attachWorkflowNotificationRequest(sessionId: string, sourceId: string, publicationRef: string) {
-  return { AttachWorkflowNotification: { session_id: sessionId, source_id: sourceId, publication_ref: publicationRef } }
+export function attachWorkflowNotificationRequest(
+  sessionId: string,
+  sourceId: string,
+  publicationRef: string,
+  choices?: { protocol: number | null; values: readonly { name: string; value: unknown }[] },
+) {
+  if (choices && (choices.protocol ?? 0) < 1168) {
+    throw new Error("Update the workflow’s machine to filter notifications. No subscription was changed.")
+  }
+  return {
+    AttachWorkflowNotification: {
+      session_id: sessionId, source_id: sourceId, publication_ref: publicationRef,
+      ...(choices ? { options: choices.values } : {}),
+    },
+  }
 }
 export function listWorkflowNotificationsRequest(sessionId: string) {
   return { ListWorkflowNotifications: { session_id: sessionId } }

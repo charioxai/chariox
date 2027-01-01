@@ -2374,6 +2374,12 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     if (tab.kind !== "room" || !kernel || !entry) return {}
     return { favorite: { on: favorites.rooms.some(item => item.kernel.id === kernel.id && item.entry.room.id === entry.room.id), toggle: () => favoriteActions.toggleRoomFavorite(kernel, entry) } }
   }
+  function frontRoomForStore() {
+    const rooms = activeDesk(state).windows.filter(frame => !frame.minimized && activeTabForFrame(frame).kind === "room")
+    const first = rooms.sort((a, b) => (b.z ?? 0) - (a.z ?? 0))[0]
+    const room = first && activeTabForFrame(first)
+    return typeof room?.kernel === "string" && typeof room.roomId === "string" ? { kernel: room.kernel, id: room.roomId } : undefined
+  }
   const renderTab = (tab: WindowTab, windowId: string, focused: boolean, deskActive = true, covered = false) => {
     const key = windowKeyOf(tab)
     const tabKernel = typeof tab.kernel === "string" ? outline.find(candidate => candidate.id === tab.kernel) ?? null : machine
@@ -2402,7 +2408,7 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     : key === "messages" ? <ChunkedWindow key={tab.id} render={windows => <windows.MessagesWindow navigator={navigator} initial={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} initialThreadId={messagesThread(tab)} initialPeer={messagesPeer(tab)} kernels={outline} dictationRecorder={dictationRecorder} storage={storage} principal={principal} openDictationSettings={openDictationSettings} notify={notify} onOpenVault={openVault} />} />
     : key === "assistants" ? <ChunkedWindow key={tab.id} render={windows => <windows.AssistantsWindow tab={tab} navigator={navigator} kernels={kernelChoices} assistants={assistants} selectedKey={selectedAssistantKey(tab)} focused={deskActive && focused} deskActive={deskActive} sidePanelOpen={sidePanelOpen} roomBrowser={roomBrowser} onOpenBrowserTab={onOpenAssistantBrowserTab} onSelect={assistant => change(current => windows.selectTabAssistant(current, windowId, tab.id, assistant))} onCreate={onCreateAssistant} onSetDefault={onSetDefaultAssistant} onClearDefault={onClearDefaultAssistant} onRename={onRenameAssistant} onDelete={onDeleteAssistant} />} />
     : key === "contacts" ? <ChunkedWindow key={tab.id} render={windows => <windows.ContactsWindow navigator={navigator} initial={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} initialImportPath={contactsImportPath(tab)} kernels={kernelChoices} />} />
-    : key === "store" ? <ChunkedWindow key={tab.id} render={windows => <windows.StoreWindow navigator={navigator} openTurn={onNotificationOpenTurn} kernels={kernelChoices} initialKernelId={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} compact={compact} onAppUninstalled={onAppUninstalled} uninstallRevision={appUninstallRevision} openApp={(kernelId, installationId, name) => { const found = machineApps.find(entry => entry.kernelId === kernelId && entry.installationId === installationId); openAppView(kernelId, installationId, name, found?.windowMode) }} />} />
+    : key === "store" ? <ChunkedWindow key={tab.id} render={windows => <windows.StoreWindow navigator={navigator} assistants={assistants} frontRoom={frontRoomForStore()} openTurn={onNotificationOpenTurn} kernels={kernelChoices} initialKernelId={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} compact={compact} onAppUninstalled={onAppUninstalled} uninstallRevision={appUninstallRevision} openApp={(kernelId, installationId, name) => { const found = machineApps.find(entry => entry.kernelId === kernelId && entry.installationId === installationId); openAppView(kernelId, installationId, name, found?.windowMode) }} />} />
     : key === "settings" ? <SettingsChunkedWindow key={tab.id} cached="settings" render={entry => <SettingsWindowSlot entry={entry} settingsFor={settingsFor} providerUsageState={providerUsageState} navigator={navigator} state={state} current={deskActive && focused} openAppView={openAppView} request={deskActive && focused ? settingsRequest : null} section={(hasEnrollment && kernelChoices.length === 0 ? "machines" : "appearance")} />} /> : renderProgramTab(tab)
   }
   const openAppForNotification = useNotificationAppOpener(navigator, machineApps, kernelChoices, openAppView, notify, withdraw)

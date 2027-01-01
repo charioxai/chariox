@@ -78,3 +78,22 @@ test("the Store keeps a loaded delivery when the receiving machine disconnects",
   await shell.click("[data-store-card='software-updates']")
   assert.match(detail(), /Connect .* to see updates/)
 })
+
+test("Add subscription opens one project, recipient and update picker and Cancel leaves the list alone", async t => {
+  const { shell, store, waitFor } = await openFeeds(t)
+  await shell.click("[data-store-card='software-updates']")
+  const before = store.textContent
+  await shell.click("[data-store-action='subscribe']")
+  const dialog = "[data-feed-subscribe]"
+  await waitFor(dialog)
+  for (const label of ["Project", "Send to", "Updates"]) {
+    assert.ok(shell.doc.querySelector(dialog + ' button[aria-label="' + label + '"]'), label)
+  }
+  assert.equal(shell.doc.querySelector(dialog + " select"), null)
+  assert.match(shell.doc.querySelector(dialog)!.textContent!, /Main/)
+  await shell.click(dialog + ' button[aria-label="Updates"]')
+  await shell.click('[data-choice="security"]')
+  assert.match(shell.doc.querySelector(dialog)!.textContent!, /Security only/)
+  await shell.click("[data-feed-cancel]")
+  assert.equal(store.textContent, before)
+})

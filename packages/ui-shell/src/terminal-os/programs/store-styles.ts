@@ -213,6 +213,20 @@ const STORE_CSS = `
   border-color: var(--accent);
   color: var(--ink);
 }
+.feed-subscribe {
+  display: grid;
+  gap: calc(var(--density-gap) * 2);
+}
+.feed-subscribe > small {
+  min-height: 2.8em;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.feed-subscribe .feed-actions {
+  display: flex;
+  gap: var(--density-gap);
+  justify-content: flex-end;
+}
 .store-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(calc(var(--px) * 260), 1fr));
