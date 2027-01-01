@@ -1,6 +1,7 @@
 //! One kernel development path: build, pack, upload, then the normal installer.
 //! No watcher or runtime-state reference is retained by a build job.
 mod build;
+mod private_view;
 pub(super) use build::Build;
 
 pub(super) const PRIVATE_APP_PREFIX: &str = "local.private.a";

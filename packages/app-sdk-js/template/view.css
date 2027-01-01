@@ -1,0 +1,22 @@
+#app {
+  box-sizing: border-box;
+  overflow: auto;
+  padding: 16px;
+  color: var(--chariox-ink);
+  background: var(--chariox-paper);
+  font: 1rem system-ui, sans-serif;
+}
+input, button {
+  font: inherit;
+  color: inherit;
+  background: var(--chariox-panel);
+  border: 1px solid var(--chariox-line);
+  border-radius: 8px;
+  padding: 8px;
+}
+input { max-width: 60%; }
+button {
+  margin-inline-start: 8px;
+  color: var(--chariox-action-label);
+  background: var(--chariox-action-fill);
+}

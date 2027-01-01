@@ -67,12 +67,18 @@ fn build_for_kernel(
         }
         let app: chariox_app_package::v2::ManifestV2 = serde_json::from_value(manifest.clone())
             .map_err(|_| "Correct the private App manifest and try again.")?;
+        if app.ui.as_ref().map(|ui| ui.entry.as_str()) != Some("ui/index.html") {
+            return Err("Restore ui.entry to ui/index.html in app.json and retry.".into());
+        }
         if app.capabilities != Default::default() {
             return Err("This request covers only the App's own data. Remove additional capabilities and retry.".into());
         }
     }
     let mut files =
         developer::read_bundle(&root.join("bundle"), &limits).map_err(|error| error.message)?;
+    if private.is_some() {
+        super::private_view::pack(&mut files)?;
+    }
     if manifest["schema"] == "chariox.app.v2" {
         match manifest["runtime"]["engine"].as_str() {
             Some("node") => {
@@ -604,6 +610,12 @@ mod tests {
         assert!(!files.contains_key(Path::new("ui/view.js")));
         assert!(!files.contains_key(Path::new("ui/view.css")));
         assert!(!bundle.join("ui/index.html").exists());
+        fs::write(bundle.join("ui/view.js"), "  ").unwrap();
+        assert!(compile().err().unwrap().message.contains("view.js"));
+        fs::write(bundle.join("ui/view.js"), script).unwrap();
+        fs::write(bundle.join("ui/view.css"), [0xff]).unwrap();
+        assert!(compile().err().unwrap().message.contains("UTF-8"));
+        fs::write(bundle.join("ui/view.css"), style).unwrap();
         fs::write(bundle.join("ui/index.html"), "<title>Todo</title>").unwrap();
         assert!(compile().err().unwrap().message.contains("view.js"));
     }
