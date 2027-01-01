@@ -1291,3 +1291,59 @@ fn two_exits_are_independent_sources_named_by_ordinal() {
     assert_eq!(envelope.display_name, "pipeline-2");
     cleanup(f);
 }
+
+#[test]
+fn software_updates_are_local_and_one_match_survives_restart_once() {
+    let mut f = Fixture::new();
+    let (workflow, _, endpoint) = f.workflow("update");
+    let source = WorkflowNotificationSource {
+        kind: serde_json::from_str(r#""feed""#).expect("a feed is a kernel source"),
+        source_id: "feed-garden".into(),
+        owner_user_id: "local".into(),
+        kernel_id: "daemon-test".into(),
+        session_id: f.session.clone(),
+        workflow_id: String::new(),
+        exit_node_id: String::new(),
+        enabled: true,
+        available: true,
+        name: "Software updates".into(),
+        exit_ordinal: 0,
+        display_name: "Software updates".into(),
+        options: Vec::new(),
+    };
+    f.store
+        .notify(NotificationOperation::Register(SourceAdmission {
+            source: source.clone(),
+            workflow_json: String::new(),
+        }))
+        .unwrap();
+    f.attach(&source, &workflow, &endpoint);
+    let deliver = |f: &Fixture| {
+        f.store
+            .notify(NotificationOperation::EmitKernelEvent {
+                source_id: source.source_id.clone(),
+                occurrence_id: "npm:pine-kit:2.4.1".into(),
+                after: None,
+                output: WorkflowOutputPayload::new("pine-kit 2.4.1", vec![]),
+                at: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+    };
+    deliver(&f);
+    drop(f.store);
+    f.store = DurableKernelStateStore::open_owned(f.root.join("kernel.sqlite")).unwrap();
+    deliver(&f);
+    let mut queued = f.candidates(false);
+    assert_eq!(queued.len(), 1);
+    let (sub, env) = queued.remove(0);
+    assert_eq!(env.output.message(), "pine-kit 2.4.1");
+    f.store
+        .notify(NotificationOperation::Accept {
+            subscription: sub.clone(),
+            envelope: env.clone(),
+        })
+        .unwrap();
+    assert_eq!(f.candidates(true).len(), 1);
+    f.queue(sub, env);
+    cleanup(f);
+}

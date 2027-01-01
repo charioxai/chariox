@@ -186,4 +186,6 @@ pub enum NotificationSourceKind {
     KernelPresence,
     /// The cards that need the person on this kernel: each opens and ends once (row 1223).
     PersonCards,
+    /// A public feed matched to a project on its own machine.
+    Feed,
 }

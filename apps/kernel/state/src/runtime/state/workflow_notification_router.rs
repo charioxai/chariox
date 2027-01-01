@@ -42,6 +42,12 @@ pub fn source_available(sessions: &SessionService, source: &WorkflowNotification
         | crate::local::NotificationSourceKind::Device
         | crate::local::NotificationSourceKind::KernelPresence
         | crate::local::NotificationSourceKind::PersonCards => true,
+        crate::local::NotificationSourceKind::Feed => {
+            sessions.get_project(&source.workflow_id).is_ok_and(|p| {
+                p.status() == crate::session::RuntimeProjectStatus::Active
+                    && p.owner_user_id() == source.owner_user_id
+            })
+        }
         crate::local::NotificationSourceKind::OwnerAction => in_live_room(),
         crate::local::NotificationSourceKind::WorkflowRun => {
             in_live_room()
@@ -76,6 +82,7 @@ pub fn summaries(
                 source.kind,
                 NotificationSourceKind::AppEvent
                     | NotificationSourceKind::Watcher
+                    | NotificationSourceKind::Feed
                     | NotificationSourceKind::Device
                     | NotificationSourceKind::KernelPresence
                     | NotificationSourceKind::PersonCards

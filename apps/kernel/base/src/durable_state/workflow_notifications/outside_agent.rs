@@ -66,6 +66,7 @@ pub fn append_in(
         NotificationSourceKind::WorkflowRun
         | NotificationSourceKind::AppEvent
         | NotificationSourceKind::Watcher
+        | NotificationSourceKind::Feed
         | NotificationSourceKind::Device => (None, EventRefs::default(), env.display_name.clone()),
         NotificationSourceKind::KernelPresence => {
             (None, EventRefs::default(), kernel_presence_summary(env))

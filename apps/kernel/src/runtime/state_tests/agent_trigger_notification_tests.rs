@@ -4848,3 +4848,53 @@ async fn row_1215_pairing_adopts_notification_sources_and_subscriptions_and_keep
         "pre-pairing owner-action subscription must deliver after pairing: {queued:?}"
     );
 }
+
+#[tokio::test]
+async fn software_updates_wake_the_subscribed_agent_only_on_a_project_match() {
+    use crate::session::{RuntimeProject, RuntimeProjectKind};
+    let rig = rig().await;
+    let owned = &rig.runtime.owned;
+    let directory = crate::test_support::TestTempDir::new("garden");
+    std::fs::write(
+        directory.join("package.json"),
+        r#"{"dependencies":{"pine-kit":"2.4.0"}}"#,
+    )
+    .unwrap();
+    let project = RuntimeProject::new(
+        "garden",
+        "local",
+        directory.to_str().unwrap(),
+        "Garden",
+        RuntimeProjectKind::Named,
+    );
+    owned.session_store.restore_projects(vec![project]);
+    assert!(owned.software_updates_source("guest", "garden").is_err());
+    let source = owned.software_updates_source("local", "garden").unwrap();
+    rig.trigger_on(&source.source_id).await;
+    let release = |name: &str| serde_json::json!({"kind":"release","ecosystem":"npm","package":name,"versions":["2.4.1"]});
+    owned
+        .apply_software_updates("local", &[release("other")])
+        .unwrap();
+    rig.pass().await;
+    assert!(rig.notification_inbox().is_empty());
+    assert!(rig.queued_prompts().is_empty());
+    let warning = serde_json::json!({"kind":"advisory","id":"DEMO-1","modified":"2027-01-01T10:00:00Z",
+        "affected":[{"package":{"ecosystem":"npm","name":"pine-kit"},"range":"< 2.4.1"}]});
+    for (count, fact) in [release("pine-kit"), warning].into_iter().enumerate() {
+        let start = std::time::Instant::now();
+        owned
+            .apply_software_updates("local", std::slice::from_ref(&fact))
+            .unwrap();
+        rig.pass().await;
+        eprintln!(
+            "{} local receipt to queued wake {:?}",
+            fact["kind"],
+            start.elapsed()
+        );
+        assert_eq!(rig.notification_inbox().len(), count + 1);
+        assert_eq!(rig.queued_prompts().len(), 1);
+        owned.apply_software_updates("local", &[fact]).unwrap();
+        rig.pass().await;
+        assert_eq!(rig.notification_inbox().len(), count + 1);
+    }
+}

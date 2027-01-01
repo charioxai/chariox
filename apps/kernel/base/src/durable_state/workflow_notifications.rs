@@ -21,6 +21,7 @@ pub mod run_end_wake;
 pub mod run_finished;
 #[cfg(test)]
 mod run_finished_tests;
+pub mod software_updates;
 mod source_fence;
 #[cfg(test)]
 mod source_fence_tests;
@@ -192,6 +193,7 @@ pub fn exit_key(kind: crate::local::NotificationSourceKind, exit_node_id: &str) 
     match kind {
         crate::local::NotificationSourceKind::WorkflowRun => format!("{RESERVED}run"),
         crate::local::NotificationSourceKind::AppEvent => format!("{RESERVED}app{exit_node_id}"),
+        crate::local::NotificationSourceKind::Feed => format!("{RESERVED}feed{exit_node_id}"),
         crate::local::NotificationSourceKind::Watcher => format!("{RESERVED}watcher"),
         crate::local::NotificationSourceKind::KernelPresence => {
             format!("{RESERVED}kernel_presence")
@@ -217,6 +219,10 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
       ON workflow_notification_occurrences((diagnostic IS NOT NULL)) WHERE diagnostic IS NOT NULL;
     CREATE TABLE IF NOT EXISTS workflow_notification_kernel_presence (
       id INTEGER PRIMARY KEY CHECK (id=1), ledger_json TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS notification_feed_delivery (
+      source_id TEXT NOT NULL, occurrence_id TEXT NOT NULL, seen_ms INTEGER NOT NULL,
+      PRIMARY KEY(source_id,occurrence_id));
+    CREATE INDEX IF NOT EXISTS notification_feed_time ON notification_feed_delivery(seen_ms);
     CREATE TABLE IF NOT EXISTS workflow_notification_source_cache (
       owner_id TEXT NOT NULL,kernel_id TEXT NOT NULL,payload_json TEXT NOT NULL,
       PRIMARY KEY(owner_id,kernel_id));
@@ -764,7 +770,8 @@ fn apply(
             let source = load_source(tx, &source_id)?;
             if !matches!(
                 source.kind,
-                crate::local::NotificationSourceKind::Device
+                crate::local::NotificationSourceKind::Feed
+                    | crate::local::NotificationSourceKind::Device
                     | crate::local::NotificationSourceKind::PersonCards
             ) {
                 return Err(error("not a kernel event source"));
@@ -1319,6 +1326,13 @@ fn emit_kernel_occurrence(
     output: crate::session::WorkflowOutputPayload,
     at: u64,
 ) -> Result<NotificationOutcome, DaemonError> {
+    if source.kind == crate::local::NotificationSourceKind::Feed
+        && (!source.enabled
+            || !software_updates::remember(tx, &source.source_id, occurrence_id, at)
+                .map_err(sql)?)
+    {
+        return Ok(NotificationOutcome::Source(source));
+    }
     let inserted = tx
         .execute(
             "INSERT OR IGNORE INTO workflow_notification_occurrences VALUES (?1,?2,NULL)",
@@ -1376,6 +1390,7 @@ fn require_source_workflow(
         crate::local::NotificationSourceKind::OwnerAction
             | crate::local::NotificationSourceKind::AppEvent
             | crate::local::NotificationSourceKind::Watcher
+            | crate::local::NotificationSourceKind::Feed
             | crate::local::NotificationSourceKind::Device
             | crate::local::NotificationSourceKind::KernelPresence
             | crate::local::NotificationSourceKind::PersonCards

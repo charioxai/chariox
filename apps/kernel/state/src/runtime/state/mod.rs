@@ -1153,6 +1153,7 @@ pub mod session_process_control;
 pub mod slice_development_runtime_state;
 pub mod slice_project_source;
 pub mod slice_runtime_state;
+pub mod software_updates;
 pub use kernel_restart_gate::restart_refused;
 pub mod vault_owner_gate;
 pub mod vault_secret_request;

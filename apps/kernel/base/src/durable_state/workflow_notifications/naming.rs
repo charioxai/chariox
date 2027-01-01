@@ -74,6 +74,7 @@ pub fn display_name_in(
         source.kind,
         crate::local::NotificationSourceKind::AppEvent
             | crate::local::NotificationSourceKind::Watcher
+            | crate::local::NotificationSourceKind::Feed
             | crate::local::NotificationSourceKind::Device
             | crate::local::NotificationSourceKind::KernelPresence
             | crate::local::NotificationSourceKind::PersonCards
