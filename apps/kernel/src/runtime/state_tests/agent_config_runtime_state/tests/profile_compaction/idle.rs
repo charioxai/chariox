@@ -3,12 +3,12 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn row_2497_an_idle_assistant_shortens_a_long_conversation_after_one_hour() {
+async fn row_2497_an_idle_assistant_shortens_a_long_conversation_after_55_minutes() {
     crate::test_support::isolated_env_test!();
     let (root, _app, runtime, _room, _agent, run, _) = compact_session_fixture(false, true).await;
     let marker = root.path().join("started");
     std::fs::write(root.path().join("release"), b"").unwrap();
-    let hour = run.last_output_at_ms() + 3_600_000;
+    let idle_cutoff = run.last_output_at_ms() + 3_300_000;
     // An attached client keeps polling a quiet provider.
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let providers = &runtime.owned.provider_store;
@@ -17,7 +17,7 @@ async fn row_2497_an_idle_assistant_shortens_a_long_conversation_after_one_hour(
     assert!(polled.last_activity_at_ms() > run.last_output_at_ms() + 1);
     assert_eq!(polled.last_output_at_ms(), run.last_output_at_ms());
     runtime
-        .reap_idle_provider_processes(hour - 1)
+        .reap_idle_provider_processes(idle_cutoff - 1)
         .await
         .unwrap();
     assert!(!marker.exists(), "keep the warm conversation");
@@ -28,7 +28,7 @@ async fn row_2497_an_idle_assistant_shortens_a_long_conversation_after_one_hour(
         .unwrap()
         .is_empty());
     runtime
-        .reap_idle_provider_processes(hour + 1)
+        .reap_idle_provider_processes(idle_cutoff + 1)
         .await
         .unwrap();
     wait_for_compaction_marker(&marker).await;
@@ -255,4 +255,72 @@ async fn row_2497_new_prompt_interrupts_compaction_and_reaches_the_provider() {
     .await
     .unwrap();
     std::fs::write(root.path().join("release"), b"").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_3205_read_aloud_does_not_block_idle_compaction() {
+    crate::test_support::isolated_env_test!();
+    let (root, _app, runtime, room, agent, run, _) = compact_session_fixture(false, true).await;
+    let marker = root.path().join("started");
+    std::fs::write(root.path().join("release"), b"").unwrap();
+    let read_aloud = runtime
+        .voice_conversations()
+        .start_read_aloud(crate::voice::conversation::NewReadAloud {
+            owner_id: run.owner_user_id().to_owned(),
+            from_device_screen: true,
+            target: crate::local::VoiceConversationTarget {
+                session_id: room.clone(),
+                agent_id: agent.clone(),
+            },
+            agent_name: "Assistant".to_owned(),
+            voice: runtime.voice_service(),
+            vault: None,
+            vault_open: None,
+        })
+        .await
+        .unwrap();
+    assert!(!runtime
+        .voice_conversations()
+        .list(run.owner_user_id())
+        .is_empty());
+    assert!(!runtime
+        .voice_conversations()
+        .has_live_conversation(run.owner_user_id()));
+    runtime
+        .reap_idle_provider_processes(run.last_output_at_ms() + 3_600_001)
+        .await
+        .unwrap();
+    wait_for_compaction_marker(&marker).await;
+    let _ = runtime
+        .voice_conversations()
+        .end(run.owner_user_id(), &read_aloud.conversation_id, "test")
+        .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_3205_talk_press_interrupts_compaction_before_its_reply() {
+    crate::test_support::isolated_env_test!();
+    let (root, _app, runtime, _, _, run, _) = compact_session_fixture(false, true).await;
+    runtime
+        .reap_idle_provider_processes(run.last_activity_at_ms() + 3_300_001)
+        .await
+        .unwrap();
+    wait_for_compaction_marker(&root.path().join("started")).await;
+    runtime
+        .owned
+        .device
+        .show_talk(Some(crate::local::LockTalk::new(
+            crate::local::LockTalkState::Listening,
+        )));
+    assert!(runtime.owned.device.talk().is_some());
+    let mailbox = runtime.owned.provider_store.run_actor_mailbox();
+    tokio::time::timeout(std::time::Duration::from_millis(1500), async {
+        while mailbox.structured_prompt_io_in_flight(run.id()) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("double-press talk must interrupt the three-second stand-in");
+    runtime.owned.device.show_talk(None);
 }
