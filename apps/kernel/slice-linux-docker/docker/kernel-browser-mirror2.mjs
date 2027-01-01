@@ -2618,11 +2618,11 @@ export class Mirror2 {
   // A packet's resource budget; smaller within a second of viewer input.
   // Resource bytes ride a packet without DOM changes, a streaming viewport-first rest, or (P9) any packet without recent
   // input: a settling document's images then follow its DOM in the same packets, and an echo never queues behind them.
-  // Right after a scroll while in-viewport deferred DOM is still waiting, keep active continuation
-  // packets free of large resource batches so visible sections clear immediately; once visible sections
-  // finish, offscreen continuations and non-scroll loads ride resources as usual.
+  // Right after a scroll while in-viewport deferred DOM is still waiting, keep packets (both continuation
+  // chunks and urgent DOM bursts that yielded continuation to the next credit) free of large resource
+  // batches so visible sections clear immediately; once visible sections finish, resources ride as usual.
   resourcesRide(stream, source) {
-    if (Date.now() - (stream.scrollInputAt ?? 0) < QUIET_MS && (stream.inViewPending === true || source?.in_view_pending === true) && source?.ops?.some(op => op.continued)) return false;
+    if (Date.now() - (stream.scrollInputAt ?? 0) < QUIET_MS && (stream.inViewPending === true || source?.in_view_pending === true)) return false;
     return this.empty(stream, source) || this.streamingRest(stream, source) || !this.recentInput(stream);
   }
   // DOM mutations that can introduce elements or selector states whose rules were pruned from first-paint CSS.
@@ -3816,7 +3816,10 @@ export class Mirror2 {
     // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
     // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
     if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = inputNow;
-    else if (action.kind === 'scroll' || action.kind === 'scroll_to') stream.scrollInputAt = inputNow;
+    else if (action.kind === 'scroll' || action.kind === 'scroll_to') {
+      stream.scrollInputAt = inputNow;
+      if (stream.header?.snapshot_complete === 'false') stream.inViewPending = true;
+    }
     // Scroll inputs use scrollTilesPending (SETTLE_MS) instead of 24 ms inputTilesDue so wheel
     // glides over pages with unbacked <video>/<canvas> tiles do not flood PNG stills mid-scroll;
     // wheel events aimed directly at an opaque tile (e.g. map/chart zoom) still repaint promptly.

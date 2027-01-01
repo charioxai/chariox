@@ -318,14 +318,16 @@ test('pipelined resource batches hold offscreen continuation without starving in
 test('recent-scroll continuation packets do not ride large image batches, and ack-relaxed waitDrain re-drains before materializing images', async () => {
   const { mirror, stream } = makeFixture({ batches: [160 * 1024] });
 
-  // 1. resourcesRide blocks image piggybacking on active in-view continuation packets right after a scroll (< QUIET_MS),
-  // while keeping offscreen continuation, initial-load, and non-continuation packets unchanged.
+  // 1. resourcesRide blocks image piggybacking right after a scroll (< QUIET_MS) whenever an in-view
+  // continuation is still pending (both on continuation chunks and on urgent non-continuation DOM bursts
+  // that deferred continuation to the next credit), while keeping offscreen and non-scroll loads unchanged.
   stream.scrollInputAt = Date.now();
   stream.inViewPending = true;
   assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'children', id: 'n2', nodes: [], continued: true }], snapshot_complete: false, in_view_pending: true }), false, 'recent-scroll in-view continuation packet must not carry large image batches');
+  assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'text', id: 'n2', text: 'x' }], snapshot_complete: false, in_view_pending: true }), false, 'urgent DOM burst while in-view continuation is pending must not carry large image batches');
   stream.inViewPending = false;
   assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'children', id: 'n2', nodes: [], continued: true }], snapshot_complete: false, in_view_pending: false }), true, 'offscreen continuation with no in-view section pending still rides resources');
-  assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'text', id: 'n2', text: 'x' }], snapshot_complete: false }), true, 'non-continuation packet still allows riding resources');
+  assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'text', id: 'n2', text: 'x' }], snapshot_complete: false, in_view_pending: false }), true, 'non-continuation packet with no in-view continuation pending still rides resources');
   stream.scrollInputAt = 0;
   stream.inViewPending = true;
   assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'children', id: 'n2', nodes: [], continued: true }], snapshot_complete: false, in_view_pending: true }), true, 'initial load before scroll still rides resources');
