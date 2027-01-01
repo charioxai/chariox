@@ -4,7 +4,7 @@ A Chariox App lives on the person’s machine. The person and their agents use t
 
 ## Make the first useful screen
 
-Give the App its own `displayName` and `icon` in `app.json`. Keep its `appId`. Replace the starter picture with one that fits the wish. In `bundle/ui/view.js` use plain JavaScript to render into #app. Use `type="button"` with a click handler. Handle Enter separately. The host blocks form submission.
+Give the App its own `displayName` and `icon` in `app.json`. Keep its `appId`. Replace the starter picture with one that fits the wish. In `bundle/ui/view.js` use plain JavaScript to render into #app.
 
 In `bundle/ui/view.css` use Chariox’s typeface and theme colours, including `--chariox-ink` and `--chariox-paper`. Check light and dark, a phone and a wide screen. The builder provides the SDK and HTML. No server, package installation or extra HTML is needed.
 
