@@ -932,6 +932,12 @@ export function startRoomSession(deps: {
   }
   // What a Room event asks for waits out the pause after a failed read: a busy Room's events never re-ask in a tight loop (cell (b)).
   const eventRefresh = (what: Reread = everything): void => {
+    // The writer can release a held answer before the Room receives the
+    // matching activity change. Read the wait again with that agent's output.
+    if (!what.state && what.history && state.get().agents.some(agent => {
+      const wait = agent.liveness?.waitingOn
+      return wait?.kind === "provider" && wait.resource === "disk" && (!what.agents || what.agents.has(agent.id))
+    })) what = everything
     if (now() >= readAllowedAt) { void refresh(what); return }
     oweOutput(what)
     pausedRead = pausedRead ? merged(pausedRead, what) : what

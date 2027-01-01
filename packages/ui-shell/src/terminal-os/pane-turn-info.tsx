@@ -69,7 +69,9 @@ export const TurnClock = memo(function TurnClock({ turn, step, sinceMs, liveness
   const activeStep = step === "Working" ? (liveActivityStep(liveness) ?? step) : step
   const shownStep = useWorkspaceRelative(activeStep)
   if (turn?.lifecycle !== "open") return null
-  if (liveness?.waitingOn?.kind === "provider" && liveness.waitingOn.resource === "disk") {
+  if (step !== "Stopping…" && liveness?.waitingOn?.kind === "provider" && liveness.waitingOn.resource === "disk") {
+    // A follow-up can reach the transcript before its activity snapshot.
+    if (liveness.waitingOn.sinceMs < turn.started_at_ms) return null
     const waiting = liveness.waitingOn.detail
       ? "This computer’s disk is full, so keep Chariox running until it saves the answer automatically when space is available."
       : "This computer’s disk is full, so Chariox will keep the answer and save it automatically when space is available."

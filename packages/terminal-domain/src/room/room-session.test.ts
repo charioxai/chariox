@@ -1192,6 +1192,30 @@ function embedded(protocol: number) {
   return { link, room, snapshot, stateAt, reads, answer: (next: ReturnType<typeof stateAt>) => { held = next } }
 }
 
+test("row 2628: new output clears a released disk wait even before the next activity event", async () => {
+  const h = embedded(596)
+  await settle()
+  const at = { attachmentId: "attachment" }
+  const waiting = h.stateAt(11, "working")
+  const activity = waiting.SessionState.agent_activity as Record<string, object>
+  activity.a1 = { ...activity.a1, liveness: { waiting_on: { kind: "provider", resource: "disk", since_ms: 100 } } }
+  h.answer(waiting)
+  h.link.emit({ event: "agent_activity_changed", session_id: "r1", agent_activity: activity, agent_activity_revision: 11 } as unknown as KernelEventRecord, at)
+  await settle()
+  assert.equal(h.room.state.get().agents[0]?.liveness?.waitingOn?.resource, "disk")
+  h.answer(h.stateAt(12))
+  const before = h.reads("GetSessionState")
+  const output = { event: "terminal_output", session_id: "r1", records: [{ agent_id: "a1" }] } as unknown as KernelEventRecord
+  h.link.emit(output, at)
+  await settle()
+  assert.equal(h.room.state.get().agents[0]?.liveness?.waitingOn, undefined)
+  assert.equal(h.room.state.get().agents[0]?.status, "idle")
+  h.link.emit(output, at)
+  await settle()
+  assert.equal(h.reads("GetSessionState"), before + 1)
+  await h.room.close()
+})
+
 test("UX-REQUEST-STORM the kernel is asked for the turns a pane needs with the attach", async () => {
   const h = embedded(596); await settle()
   const attach = h.link.requests.find(request => "AttachSessionView" in request) as { AttachSessionView: Record<string, unknown> }

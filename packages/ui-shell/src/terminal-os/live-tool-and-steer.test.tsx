@@ -71,6 +71,11 @@ test("row 2628: disk waits explain automatic saving until space returns", () => 
   const waiting = renderToStaticMarkup(<TurnClock turn={turn} step="Working" liveness={liveness} />)
   assert.match(waiting, /This computer’s disk is full, so Chariox will keep the answer and save it automatically when space is available/)
   assert.doesNotMatch(waiting, /Working/)
+  const stopping = renderToStaticMarkup(<TurnClock turn={turn} step="Stopping…" liveness={liveness} />)
+  assert.match(stopping, /Stopping…/)
+  assert.doesNotMatch(stopping, /disk is full/)
+  const next = { ...turn, started_at_ms: Date.now() + 1 }
+  assert.equal(renderToStaticMarkup(<TurnClock turn={next} step="Working" liveness={liveness} />), "")
   const resumed = renderToStaticMarkup(<TurnClock turn={turn} step="Working" />)
   assert.doesNotMatch(resumed, /disk is full/)
 })
