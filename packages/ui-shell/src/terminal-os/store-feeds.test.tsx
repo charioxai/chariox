@@ -43,6 +43,18 @@ async function openFeeds(t: Parameters<typeof mount>[0], receiver?: FakeKernel) 
   return { shell, store, waitFor }
 }
 
+test("the Store has one section bar for Apps and Feeds", async t => {
+  const { shell, store } = await openFeeds(t)
+  for (const section of ["feeds", "apps", "feeds"]) {
+    await shell.click(`[data-store-section='${section}']`)
+    const tabs = [...store.querySelectorAll("[data-store-section]")]
+    assert.deepEqual(tabs.map(tab => tab.textContent), ["Apps", "Feeds"])
+    assert.equal(tabs[0]?.parentElement, tabs[1]?.parentElement)
+    assert.deepEqual(tabs.filter(tab => tab.getAttribute("aria-selected") === "true")
+      .map(tab => tab.getAttribute("data-store-section")), [section])
+  }
+})
+
 test("the Store shows feed subscriptions from the Notification center without creating a second list", async t => {
   const { shell, store } = await openFeeds(t)
   assert.match(store.textContent!, /Main: security warnings go to June/)
