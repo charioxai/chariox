@@ -169,6 +169,7 @@ struct StartupSetAsideInner {
     preserved_delivery_receipts: BTreeMap<String, BTreeSet<String>>,
     preserved_room_environments: BTreeSet<String>,
     preserved_room_setups: BTreeSet<String>,
+    closed_access_rooms: BTreeSet<String>,
 }
 
 thread_local! {
@@ -287,6 +288,23 @@ impl StartupSetAsideStore {
         guard.preserved_delivery_receipts.clear();
         guard.preserved_room_environments.clear();
         guard.preserved_room_setups.clear();
+        guard.closed_access_rooms.clear();
+    }
+
+    pub fn record_closed_access_room(&self, session_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed_access_rooms.insert(session_id.to_string());
+    }
+
+    pub fn closed_access_rooms(&self) -> Vec<String> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed_access_rooms.iter().cloned().collect()
     }
 
     pub fn record_room_environment(&self, session_id: &str) {
@@ -455,9 +473,31 @@ impl StartupSetAsideStore {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .preserved_room_access
-            .insert(before.id().to_string(), preserved);
+        match guard.preserved_room_access.get_mut(before.id()) {
+            Some(existing) => {
+                existing.owner_user_id = preserved.owner_user_id;
+                merge_unique_by_key(
+                    &mut existing.removed_members,
+                    preserved.removed_members,
+                    member_key,
+                );
+                merge_unique_by_key(
+                    &mut existing.removed_invites,
+                    preserved.removed_invites,
+                    invite_key,
+                );
+                merge_unique_by_key(
+                    &mut existing.removed_workflow_publications,
+                    preserved.removed_workflow_publications,
+                    publication_key,
+                );
+            }
+            None => {
+                guard
+                    .preserved_room_access
+                    .insert(before.id().to_string(), preserved);
+            }
+        }
         self.preserved.store(true, Ordering::Release);
     }
 
@@ -954,6 +994,27 @@ where
         })
         .cloned()
         .collect()
+}
+
+fn merge_unique_by_key<K, F>(
+    existing: &mut Vec<serde_json::Value>,
+    incoming: Vec<serde_json::Value>,
+    key_fn: F,
+) where
+    K: Ord,
+    F: Fn(&serde_json::Value) -> Option<K>,
+{
+    let mut seen: std::collections::BTreeSet<K> = existing.iter().filter_map(&key_fn).collect();
+    for item in incoming {
+        match key_fn(&item) {
+            Some(key) => {
+                if seen.insert(key) {
+                    existing.push(item);
+                }
+            }
+            None => existing.push(item),
+        }
+    }
 }
 
 fn is_member_removal_reason(reason: &str) -> bool {

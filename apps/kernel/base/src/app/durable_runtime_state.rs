@@ -266,16 +266,39 @@ impl DaemonApp {
             return;
         }
         let snapshot = self.durable_state.startup_set_aside().snapshot();
-        for (room_id, info) in snapshot.affected_rooms {
+        let mut rooms_to_close: BTreeSet<String> = self
+            .durable_state
+            .startup_set_aside()
+            .closed_access_rooms()
+            .into_iter()
+            .collect();
+        for (room_id, info) in &snapshot.affected_rooms {
+            if info.missed_access_change || info.missed_closure {
+                rooms_to_close.insert(room_id.clone());
+            }
+        }
+        for room_id in rooms_to_close {
             if !self.sessions.has_session(&room_id) {
                 continue;
             }
-            if info.missed_access_change || info.missed_closure {
-                if let Ok(mut session) = self.sessions.get_session(&room_id) {
-                    session.close_extra_access_for_set_aside_record();
-                    let session = self.sessions.restore_session(session);
-                    self.update_session_projection(session);
+            if let Ok(before) = self.sessions.get_session(&room_id) {
+                for publication in before.workflow_publications() {
+                    self.durable_state
+                        .startup_set_aside()
+                        .record_workflow_hot_entity(&room_id, "publication", publication.id());
                 }
+                let mut after = before.clone();
+                after.close_extra_access_for_set_aside_record();
+                self.durable_state
+                    .startup_set_aside()
+                    .record_preserved_room_access_diff(&before, &after);
+                let session = self.sessions.restore_session(after);
+                self.update_session_projection(session);
+            }
+        }
+        for (room_id, info) in snapshot.affected_rooms {
+            if !self.sessions.has_session(&room_id) {
+                continue;
             }
             let Some(sentence) = info.plain_notice() else {
                 continue;

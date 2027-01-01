@@ -2538,3 +2538,234 @@ fn marked_room_persists_new_workflow_run_and_room_setup_across_restart() {
         .expect("damaged sibling workflow row must remain untouched on disk");
     assert_eq!(damaged_raw, "{corrupt-wf-sibling");
 }
+
+#[test]
+fn table_only_workflow_publication_survives_workflow_write_and_repair() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, pub_id, bad_share_seq) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, agent) = svc
+            .create_session(CreateSessionRequest::new(
+                "pub-hot-only-room",
+                "pub-hot-only-room",
+            ))
+            .unwrap();
+        let room_id = room.id().to_string();
+        let agent_id = agent.id().to_string();
+
+        let wf = app
+            .sessions_mut()
+            .create_workflow(&room_id, Some("pub-wf".into()))
+            .unwrap();
+        let node = app
+            .sessions_mut()
+            .add_workflow_node(&room_id, wf.id(), &agent_id)
+            .unwrap();
+        let mut session = app.sessions().get_session(&room_id).unwrap();
+        session
+            .workflow_mut(wf.id())
+            .unwrap()
+            .node_mut(node.id())
+            .unwrap()
+            .set_can_complete_workflow_run(true);
+        app.sessions().restore_session(session);
+        let endpoint = app
+            .sessions_mut()
+            .create_workflow_endpoint(&room_id, wf.id(), node.id(), Some("main".into()))
+            .unwrap();
+        let publication = app
+            .sessions_mut()
+            .create_workflow_publication_idempotent(
+                &room_id,
+                wf.id(),
+                endpoint.id(),
+                None,
+                None,
+                Some("default".into()),
+                Some("hot-only-pub".into()),
+                Some("event_based".into()),
+                None,
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![agent.clone()],
+                "local".into(),
+            )
+            .unwrap();
+        // Persist ONLY via workflow.runtime.updated (no session.updated carries the publication),
+        // so the publication exists solely in durable_workflow_hot_entities.
+        let session = app.sessions().get_session(&room_id).unwrap();
+        store
+            .persist_workflow_runtime_transition(&session, "create_workflow_publication")
+            .unwrap();
+
+        let bad_share = store
+            .append_event("session.updated", Some(room_id.clone()), json!({}))
+            .unwrap();
+        (room_id, publication.id().to_string(), bad_share.sequence)
+    };
+    corrupt_event_payload(&config.durable_state_path(), bad_share_seq, "{bad-share");
+
+    // Start 1 (degraded): publication is closed in memory, then a later workflow write runs.
+    {
+        let app = DaemonApp::bootstrap(config.clone()).expect("degraded start succeeds");
+        let room = app.sessions().get_session(&room_id).unwrap();
+        assert!(
+            room.workflow_publications().is_empty(),
+            "damaged access record must close table-only workflow publication: {:?}",
+            room.workflow_publications()
+        );
+
+        app.sessions_mut()
+            .create_workflow(&room_id, Some("sibling-wf-after-start".into()))
+            .unwrap();
+        let updated = app.sessions().get_session(&room_id).unwrap();
+        app.durable_state_store()
+            .persist_workflow_runtime_transition(&updated, "sibling_workflow_write")
+            .expect("sibling workflow write must succeed while protecting closed publication row");
+    }
+
+    // Repair: remove the damaged access event from durable_state_events.
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    conn.execute(
+        "DELETE FROM durable_state_events WHERE sequence = ?1",
+        rusqlite::params![bad_share_seq as i64],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Start 2 (after repair): the table-only publication must still be present and restored.
+    let repaired = DaemonApp::bootstrap(config).expect("repaired start succeeds");
+    let room = repaired.sessions().get_session(&room_id).unwrap();
+    assert!(
+        room.workflow_publications()
+            .iter()
+            .any(|p| p.id() == pub_id),
+        "table-only workflow publication must survive degraded workflow write and return after repair: {:?}",
+        room.workflow_publications()
+    );
+}
+
+#[test]
+fn damaged_checkpoint_agent_without_session_id_closes_table_workflow_publication() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, pub_id) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, agent) = svc
+            .create_session(CreateSessionRequest::new(
+                "agent-no-room-id-snap",
+                "agent-no-room-id-snap",
+            ))
+            .unwrap();
+        let room_id = room.id().to_string();
+        let agent_id = agent.id().to_string();
+
+        let wf = app
+            .sessions_mut()
+            .create_workflow(&room_id, Some("snap-pub-wf".into()))
+            .unwrap();
+        let node = app
+            .sessions_mut()
+            .add_workflow_node(&room_id, wf.id(), &agent_id)
+            .unwrap();
+        let mut session = app.sessions().get_session(&room_id).unwrap();
+        session
+            .workflow_mut(wf.id())
+            .unwrap()
+            .node_mut(node.id())
+            .unwrap()
+            .set_can_complete_workflow_run(true);
+        app.sessions().restore_session(session);
+        let endpoint = app
+            .sessions_mut()
+            .create_workflow_endpoint(&room_id, wf.id(), node.id(), Some("main".into()))
+            .unwrap();
+        let publication = app
+            .sessions_mut()
+            .create_workflow_publication_idempotent(
+                &room_id,
+                wf.id(),
+                endpoint.id(),
+                None,
+                None,
+                Some("default".into()),
+                Some("snap-table-pub".into()),
+                Some("event_based".into()),
+                None,
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![agent.clone()],
+                "local".into(),
+            )
+            .unwrap();
+        let session = app.sessions().get_session(&room_id).unwrap();
+        store
+            .persist_workflow_runtime_transition(&session, "create_snap_table_publication")
+            .unwrap();
+
+        // Append a later readable `agent.updated` restoring the agent with its real `session_id`,
+        // then plant a checkpoint snapshot immediately before it containing the Room plus a
+        // damaged agent row WITHOUT `session_id` (so the Room is not listed in `affected_rooms`,
+        // yet the post-replay pass closes the Room via the restricted agent).
+        let update_evt = store
+            .append_event(
+                "agent.updated",
+                Some(agent_id.clone()),
+                json!({ "agent": agent, "source": "rename_after_damaged_snap" }),
+            )
+            .unwrap();
+        let snapshot_seq = update_evt.sequence.saturating_sub(1);
+        let snapshot_json = json!({
+            "daemon_id": &config.daemon_id,
+            "sessions": [room],
+            "agents": [
+                { "id": &agent_id, "broken_agent": true }
+            ]
+        });
+        let conn = Connection::open(config.durable_state_path()).unwrap();
+        conn.execute(
+            "INSERT INTO durable_state_snapshots(sequence, timestamp_ms, payload_json)
+             VALUES (?1, 5000, ?2)",
+            rusqlite::params![snapshot_seq as i64, snapshot_json.to_string()],
+        )
+        .unwrap();
+        (room_id, publication.id().to_string())
+    };
+
+    let app =
+        DaemonApp::bootstrap(config.clone()).expect("startup succeeds with damaged snap agent");
+    let snap = app.durable_state_store().startup_set_aside().snapshot();
+    assert!(
+        !snap.affected_rooms.contains_key(&room_id),
+        "test precondition: Room must not be in affected_rooms when checkpoint agent row lacked session_id"
+    );
+    let room = app.sessions().get_session(&room_id).unwrap();
+    assert!(
+        room.workflow_publications().is_empty(),
+        "table publication must stay closed when Room was closed via restricted agent without session_id: {:?}",
+        room.workflow_publications()
+    );
+    assert!(
+        app.durable_state_store()
+            .startup_set_aside()
+            .preserved_workflow_hot_entities(&room_id)
+            .iter()
+            .any(|(kind, id)| kind == "publication" && id == &pub_id),
+        "closed table publication must be recorded as preserved hot entity"
+    );
+}
