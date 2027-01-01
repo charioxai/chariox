@@ -13,8 +13,24 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, "..")
-const kernelDir = path.join(repoRoot, "apps/kernel")
-const relayDir = path.join(repoRoot, "apps/relay")
+
+export async function rustBuildInputs(root = repoRoot) {
+  const kernelDir = path.join(root, "apps/kernel")
+  const claudeHookDir = path.join(root, "packages/claude-hook")
+  const relayDir = path.join(root, "apps/relay")
+  return [
+    path.join(root, "Cargo.toml"),
+    path.join(root, "Cargo.lock"),
+    path.join(root, ".cargo/config.toml"),
+    path.join(kernelDir, "Cargo.toml"),
+    path.join(claudeHookDir, "Cargo.toml"),
+    path.join(relayDir, "Cargo.toml"),
+    ...await collectFiles(path.join(kernelDir, "src"), [".rs", ".md"]),
+    ...await collectFiles(path.join(kernelDir, "speech"), [".c", ".cmake"]),
+    ...await collectFiles(path.join(claudeHookDir, "src"), [".rs"]),
+    ...await collectFiles(path.join(relayDir, "src"), [".rs"]),
+  ]
+}
 
 /** On Linux the kernel contains every provider process in a cgroup of its
  * own, which systemd delegates to a transient scope; elsewhere it runs as is. */
@@ -25,21 +41,31 @@ export function delegatedCommand(binaryPath, args, { platform = process.platform
 
 export async function startRustBin(binaryName, { delegated = false } = {}) {
   const binaryPath = rustBinaryPath(repoRoot, binaryName)
-  const inputs = [
-    path.join(repoRoot, "Cargo.toml"),
-    path.join(repoRoot, "Cargo.lock"),
-    path.join(repoRoot, ".cargo/config.toml"),
-    path.join(kernelDir, "Cargo.toml"),
-    path.join(relayDir, "Cargo.toml"),
-    ...await collectFiles(path.join(kernelDir, "src"), [".rs", ".md"]),
-    ...await collectFiles(path.join(kernelDir, "speech"), [".c", ".cmake"]),
-    ...await collectFiles(path.join(relayDir, "src"), [".rs"]),
-  ]
+  const inputs = await rustBuildInputs(repoRoot)
+  const buildWithClaudeHook = binaryName === "chariox-kernel"
+  const outputs = buildWithClaudeHook
+    ? [binaryPath, rustBinaryPath(repoRoot, "chariox-claude-hook")]
+    : [binaryPath]
+  const cargoArgs = buildWithClaudeHook
+    ? [
+      "build",
+      "--manifest-path",
+      path.join(repoRoot, "Cargo.toml"),
+      "-p",
+      "chariox-kernel",
+      "--bin",
+      "chariox-kernel",
+      "-p",
+      "chariox-claude-hook",
+      "--bin",
+      "chariox-claude-hook",
+    ]
+    : ["build", "--manifest-path", rustManifestPath(repoRoot, binaryName), "--bin", binaryName]
 
-  if (await needsBuild(inputs, [binaryPath])) {
+  if (await needsBuild(inputs, outputs)) {
     // stderr: stdout belongs to the command's own output, which agents parse.
     process.stderr.write(`Building ${binaryName} first: this takes about 5 minutes once; later runs start at once.\n`)
-    await run("cargo", ["build", "--manifest-path", rustManifestPath(repoRoot, binaryName), "--bin", binaryName], repoRoot)
+    await run("cargo", cargoArgs, repoRoot)
   }
 
   const [command, args] = delegated

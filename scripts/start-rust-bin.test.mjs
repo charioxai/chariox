@@ -1,15 +1,16 @@
 // A first `pnpm start:cli` builds for minutes: say so before cargo starts, on stderr only.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
 
-import { delegatedCommand } from "./start-rust-bin.mjs"
+import { delegatedCommand, rustBuildInputs } from "./start-rust-bin.mjs"
 
 const startCli = fileURLToPath(new URL("./start-cli.mjs", import.meta.url))
+const startKernel = fileURLToPath(new URL("./start-kernel.mjs", import.meta.url))
 
 test("a hand-started Linux kernel gets a delegated cgroup of its own", () => {
   assert.deepEqual(delegatedCommand("/k", ["--x"], { platform: "linux", uid: 1000 }), ["systemd-run", ["--user", "--scope", "--quiet", "-p", "Delegate=yes", "/k", "--x"]])
@@ -28,6 +29,64 @@ test("the first run names the build before cargo starts", () => {
     const notice = run.stderr.indexOf("Building chariox-cli first: this takes about 5 minutes once; later runs start at once.")
     assert.ok(notice >= 0, run.stderr)
     assert.ok(notice < run.stderr.indexOf("CARGO-STARTED"))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("start-kernel rebuilds both kernel and standalone Claude hook when the sibling hook is stale", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chx-start-kernel-"))
+  try {
+    mkdirSync(join(dir, "bin"))
+    mkdirSync(join(dir, "target/debug"), { recursive: true })
+    writeFileSync(join(dir, "bin/cargo"), "#!/bin/sh\necho \"CARGO-ARGS:$*\" >&2\nexit 1\n")
+    chmodSync(join(dir, "bin/cargo"), 0o755)
+    const kernelBin = join(dir, "target/debug/chariox-kernel")
+    const hookBin = join(dir, "target/debug/chariox-claude-hook")
+    writeFileSync(kernelBin, "#!/bin/sh\necho KERNEL-RAN >&2\nexit 0\n")
+    chmodSync(kernelBin, 0o755)
+    writeFileSync(hookBin, "stale-hook")
+    chmodSync(hookBin, 0o755)
+    const future = new Date(Date.now() + 60_000)
+    const stale = new Date(1_000)
+    utimesSync(kernelBin, future, future)
+    utimesSync(hookBin, stale, stale)
+
+    const run = spawnSync(process.execPath, [startKernel], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`, CARGO_TARGET_DIR: join(dir, "target") },
+    })
+    assert.notEqual(run.status, 0)
+    assert.match(run.stderr, /CARGO-ARGS:.*--bin chariox-kernel.*--bin chariox-claude-hook/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("start-kernel rebuilds when the standalone Claude hook is missing and tracks packages/claude-hook", async () => {
+  const inputs = await rustBuildInputs()
+  assert.ok(inputs.some((p) => p.endsWith("/packages/claude-hook/Cargo.toml")))
+  assert.ok(inputs.some((p) => p.endsWith("/packages/claude-hook/src/lib.rs")))
+  assert.ok(inputs.some((p) => p.endsWith("/packages/claude-hook/src/main.rs")))
+
+  const dir = mkdtempSync(join(tmpdir(), "chx-start-kernel-missing-hook-"))
+  try {
+    mkdirSync(join(dir, "bin"))
+    mkdirSync(join(dir, "target/debug"), { recursive: true })
+    writeFileSync(join(dir, "bin/cargo"), "#!/bin/sh\necho \"CARGO-ARGS:$*\" >&2\nexit 1\n")
+    chmodSync(join(dir, "bin/cargo"), 0o755)
+    const kernelBin = join(dir, "target/debug/chariox-kernel")
+    writeFileSync(kernelBin, "#!/bin/sh\necho KERNEL-RAN >&2\nexit 0\n")
+    chmodSync(kernelBin, 0o755)
+    const future = new Date(Date.now() + 60_000)
+    utimesSync(kernelBin, future, future)
+
+    const run = spawnSync(process.execPath, [startKernel], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`, CARGO_TARGET_DIR: join(dir, "target") },
+    })
+    assert.notEqual(run.status, 0)
+    assert.match(run.stderr, /CARGO-ARGS:.*--bin chariox-kernel.*--bin chariox-claude-hook/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

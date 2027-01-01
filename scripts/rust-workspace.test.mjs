@@ -32,6 +32,7 @@ test("Rust binary paths honor CARGO_TARGET_DIR", () => {
 })
 
 test("Rust binary manifests follow workspace package ownership", () => {
+  assert.equal(rustManifestPath(repoRoot, "chariox-claude-hook"), path.join(repoRoot, "packages/claude-hook/Cargo.toml"))
   assert.equal(rustManifestPath(repoRoot, "chariox-cli"), path.join(repoRoot, "apps/kernel/Cargo.toml"))
   assert.equal(rustManifestPath(repoRoot, "chariox-kernel"), path.join(repoRoot, "apps/kernel/Cargo.toml"))
   assert.equal(rustManifestPath(repoRoot, "chariox-relay"), path.join(repoRoot, "apps/relay/Cargo.toml"))

@@ -591,21 +591,15 @@ fn claude_native_hook_command(
     let context_chunk = context_chunk_index
         .map(|index| format!(" CHARIOX_CLAUDE_NATIVE_CONTEXT_CHUNK={index}"))
         .unwrap_or_default();
-    let args = hook_invocation_args(hook_target);
-    let args_suffix = if args.is_empty() {
-        String::new()
-    } else {
-        format!(" {args}")
-    };
     format!(
-        "CHARIOX_CLAUDE_NATIVE_EVENTS={} CHARIOX_CLAUDE_NATIVE_CONTEXT={} CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES={} CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES={}{} {}{}",
+        "CHARIOX_CLAUDE_NATIVE_EVENTS={} CHARIOX_CLAUDE_NATIVE_CONTEXT={} CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES={} CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES={}{} {} {}",
         shell_quote_path(events_file),
         shell_quote_path(context_file),
         shell_quote_path(context_response_dir),
         shell_quote_path(permission_response_dir),
         context_chunk,
         shell_quote_path(hook_binary_file),
-        args_suffix,
+        hook_invocation_args(hook_target),
     )
 }
 
