@@ -338,3 +338,30 @@ async fn row2774_a_borrow_that_cloud_fails_leaves_the_room_usable() {
     assert!(refused.is_err(), "{refused:?}");
     assert!(!home.aliases().contains(&"borrowed".to_string()));
 }
+
+#[tokio::test]
+async fn row2774_only_a_message_to_the_pending_alias_waits_for_its_result() {
+    let home = home("borrow-pending-name", Cloud::Silent).await;
+    let borrow = home.borrow_that_waits().await;
+    let target = home
+        .messages
+        .resolve_submit_agent_alias(&home.room, "Borrowed");
+    tokio::pin!(target);
+    assert!(
+        futures_util::poll!(&mut target).is_pending(),
+        "the name is still being placed"
+    );
+    assert!(matches!(
+        home.messages
+            .resolve_submit_agent_alias(&home.room, "absent")
+            .await,
+        Err(DaemonError::AgentNotFound { .. })
+    ));
+    home.cloud.abort();
+    assert!(timeout(Duration::from_secs(30), borrow)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    assert!(timeout(AT_ONCE, target).await.unwrap().is_err());
+}
