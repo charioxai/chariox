@@ -2531,7 +2531,11 @@ async fn part3a_local_streaming_rehears_provisional_tail_with_context_and_restor
     // and punctuation have context on both sides, and restores the final period.
     let (_dir, service, engine) = ready_streaming_service(
         "dictation-part3a-context-stop",
-        &["first clause.", "first clause. second clause."],
+        &[
+            "first clause.",
+            "second clause preview",
+            "first clause. second clause.",
+        ],
     );
 
     let speech_1s = sine_pcm_bytes(16_000, 8_000.0, 440.0);
@@ -2563,7 +2567,8 @@ async fn part3a_local_streaming_rehears_provisional_tail_with_context_and_restor
     let piece1_committed_bytes = partial1.processed_bytes as usize;
     assert!(piece1_committed_bytes >= speech_1s.len());
 
-    // Appending 1 s of continuous speech (no second pause yet) runs ZERO extra decodes.
+    // Appending 1 s of continuous speech (no second pause yet) runs one non-committing open
+    // preview pass without flashing single-pass tokens or advancing committed_bytes.
     service
         .handle(
             OWNER,
@@ -2577,10 +2582,11 @@ async fn part3a_local_streaming_rehears_provisional_tail_with_context_and_restor
         .unwrap();
     let partial2 = service.transcribe_partial(OWNER, "p3a-1").await.unwrap();
     assert_eq!(partial2.text, "first clause");
+    assert_eq!(partial2.processed_bytes as usize, piece1_committed_bytes);
     assert_eq!(
         engine.calls().len(),
-        1,
-        "must not re-decode uncommitted speech when no pause occurred"
+        2,
+        "continuous >= 1 s speech runs a single non-committing open-clause preview pass"
     );
 
     // Stop decodes [provisional piece 1 context + uncommitted tail] TOGETHER and restores final '.'.
@@ -2601,12 +2607,12 @@ async fn part3a_local_streaming_rehears_provisional_tail_with_context_and_restor
     let calls = engine.calls();
     assert_eq!(
         calls.len(),
-        2,
-        "must decode piece 1 once and [context + tail] once on Stop"
+        3,
+        "must decode piece 1 once, open preview once, and [context + tail] once on Stop"
     );
     let total_bytes = piece1.len() + speech_1s.len();
     assert_eq!(
-        calls[1].0,
+        calls[2].0,
         total_bytes / 2 + 2 * super::WHISPER_PAD_SAMPLES,
         "Stop must hear provisional piece 1 together with the uncommitted tail"
     );
@@ -2616,7 +2622,10 @@ async fn part3a_local_streaming_rehears_provisional_tail_with_context_and_restor
 async fn part3a_no_pause_decodes_full_recording_on_stop_without_losing_words() {
     let (_dir, service, engine) = ready_streaming_service(
         "dictation-part3a-no-pause",
-        &["continuous utterance with zero pauses"],
+        &[
+            "continuous utterance with zero pauses",
+            "continuous utterance with zero pauses",
+        ],
     );
     let speech_5s = sine_pcm_bytes(16_000 * 5, 8_000.0, 440.0);
     service
@@ -2631,13 +2640,14 @@ async fn part3a_no_pause_decodes_full_recording_on_stop_without_losing_words() {
         .await
         .unwrap();
 
-    // Without a pause, TranscribePartial must do zero decodes (zero wasted CPU/heat).
+    // First single-pass open preview without a pause must not flash unstable text or commit bytes.
     let p = service
         .transcribe_partial(OWNER, "p3a-nopause")
         .await
         .unwrap();
     assert_eq!(p.text, "");
-    assert_eq!(engine.calls().len(), 0);
+    assert_eq!(p.processed_bytes, 0);
+    assert_eq!(engine.calls().len(), 1);
 
     // Stop decodes the entire 5 s recording intact with zero words lost.
     let DictationResult::Transcript { text, .. } = service
@@ -2654,9 +2664,9 @@ async fn part3a_no_pause_decodes_full_recording_on_stop_without_losing_words() {
         panic!("expected Transcript");
     };
     assert_eq!(text, "continuous utterance with zero pauses");
-    assert_eq!(engine.calls().len(), 1);
+    assert_eq!(engine.calls().len(), 2);
     assert_eq!(
-        engine.calls()[0].0,
+        engine.calls()[1].0,
         speech_5s.len() / 2 + 2 * super::WHISPER_PAD_SAMPLES
     );
 }
@@ -3352,4 +3362,162 @@ fn agy3_begin_finalizing_blocks_inflight_partial_from_advancing_committed_bytes(
     assert_eq!(h_late.text, "First part");
     let taken = tracker.take_committed(OWNER, "stop-race", 1).unwrap();
     assert_eq!(taken.committed_bytes, frozen);
+}
+
+#[tokio::test]
+async fn row3142_continuous_speech_without_pause_shows_early_stable_partials_and_commits_once_at_pause(
+) {
+    // 8.0 s of continuous speech (no >= 450 ms pause until 8.0 s) polled every 0.5 s, followed by
+    // a 550 ms pause and 2.5 s of clause 2 speech without a second pause.
+    let (_dir, service, engine) = ready_streaming_service(
+        "dictation-r3142-early-live",
+        &[
+            // 1.0 s preview pass 1 (not shown yet — LocalAgreement-2 prevents single-pass flicker)
+            "Be for",
+            // 1.5 s preview pass 2 -> stabilizes "Before we" if pass 1 agreed, or next pass:
+            "Before we finalize",
+            // 2.0 s preview pass 3 -> stabilizes "Before we finalize"
+            "Before we finalize the quarterly",
+            // 2.5 s preview pass 4 -> grows monotonically
+            "Before we finalize the quarterly workshop checklist",
+            // 3.0 s preview pass 5 -> grows monotonically
+            "Before we finalize the quarterly workshop checklist for the shelves",
+            // 3.5 s pause-committed decode (we inject 550 ms pause right after 3.0 s here)
+            "Before we finalize the quarterly workshop checklist for the shelves we need 400.",
+            // Clause 2 continuous speech preview pass 1 (+1.0 s)
+            "25 items",
+            // Clause 2 continuous speech preview pass 2 (+1.5 s) -> appends "25 items" cleanly
+            "25 items delivered before",
+            // Clause 2 continuous speech preview pass 3 (+2.0 s) -> grows cleanly
+            "25 items delivered before Wednesday",
+            // Stop: hears [provisional clause 1 + clause 2 tail] together
+            "Before we finalize the quarterly workshop checklist for the shelves we need 400. 25 items delivered before Wednesday afternoon.",
+        ],
+    );
+
+    let chunk_500ms = sine_pcm_bytes(16_000 / 2, 8_000.0, 440.0);
+    let mut offset = 0u64;
+    let mut seen_texts: Vec<(u64, String)> = Vec::new();
+    for step in 1..=6 {
+        service
+            .handle(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: "r3142-early".into(),
+                    offset,
+                    pcm_base64: encode_pcm(&chunk_500ms),
+                },
+            )
+            .await
+            .unwrap();
+        offset += chunk_500ms.len() as u64;
+        let p = service
+            .transcribe_partial(OWNER, "r3142-early")
+            .await
+            .unwrap();
+        seen_texts.push((offset, p.text.clone()));
+        if step == 1 {
+            assert_eq!(
+                p.text, "",
+                "0.5 s should not flash a premature partial before 1.0 s"
+            );
+        }
+        assert!(
+            !p.text.contains("Be for"),
+            "single-pass unstable token must never flicker into live text: {:?}",
+            p.text
+        );
+    }
+
+    // First non-empty live partial MUST appear within <= 2.0 s (64,000 B) of continuous speech
+    // without waiting for a 450 ms pause.
+    let first_non_empty = seen_texts.iter().find(|(_, text)| !text.is_empty());
+    assert!(
+        first_non_empty.is_some_and(|(bytes, _)| *bytes <= 64_000),
+        "expected first live partial within <= 2.0 s (64,000 B) without a pause, got {seen_texts:?}"
+    );
+
+    // Progressive monotonic growth with zero flicker while speaking continuously.
+    let non_empty: Vec<&str> = seen_texts
+        .iter()
+        .map(|(_, t)| t.as_str())
+        .filter(|t| !t.is_empty())
+        .collect();
+    assert!(
+        non_empty.len() >= 3,
+        "expected >= 3 progressive non-empty partial steps during 3.0 s continuous speech, got {non_empty:?}"
+    );
+    for pair in non_empty.windows(2) {
+        assert_starts_with_ci(pair[1], pair[0]);
+    }
+
+    // Now append a 550 ms silence pause: pause-commit runs once cleanly and clears open preview.
+    let pause_550ms = vec![0u8; 16_000 * 2 * 550 / 1000];
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-early".into(),
+                offset,
+                pcm_base64: encode_pcm(&pause_550ms),
+            },
+        )
+        .await
+        .unwrap();
+    offset += pause_550ms.len() as u64;
+    let at_pause = service
+        .transcribe_partial(OWNER, "r3142-early")
+        .await
+        .unwrap();
+    assert_eq!(
+        at_pause.text,
+        "Before we finalize the quarterly workshop checklist for the shelves we need 400"
+    );
+
+    // Continue with 2.0 s of clause 2 speech (no second pause): live preview appends onto the
+    // committed clause cleanly without losing committed words.
+    let mut clause2_texts = Vec::new();
+    for _ in 0..4 {
+        service
+            .handle(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: "r3142-early".into(),
+                    offset,
+                    pcm_base64: encode_pcm(&chunk_500ms),
+                },
+            )
+            .await
+            .unwrap();
+        offset += chunk_500ms.len() as u64;
+        let p = service
+            .transcribe_partial(OWNER, "r3142-early")
+            .await
+            .unwrap();
+        clause2_texts.push(p.text);
+    }
+    assert_eq!(
+        clause2_texts.last().unwrap(),
+        "Before we finalize the quarterly workshop checklist for the shelves we need 400 25 items delivered"
+    );
+
+    // Stop still decodes [provisional clause 1 + clause 2 tail] cleanly.
+    let DictationResult::Transcript { text, .. } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "r3142-early".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected final Transcript");
+    };
+    assert_eq!(
+        text,
+        "Before we finalize the quarterly workshop checklist for the shelves we need 400. 25 items delivered before Wednesday afternoon."
+    );
+    assert!(engine.calls().len() >= 9);
 }

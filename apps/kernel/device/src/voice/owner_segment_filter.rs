@@ -85,6 +85,20 @@ fn percentile_sorted(sorted: &[f32], num: usize, den: usize) -> f32 {
 ///
 /// Quiet speech spoken alone has no louder foreground above it and is kept untouched.
 pub fn trim_dictation_foreground_pcm(pcm: &[u8]) -> (Vec<u8>, bool) {
+    trim_dictation_foreground_pcm_edges(pcm, true, true)
+}
+
+/// Edge-aware variant of [`trim_dictation_foreground_pcm`]: trims only the requested outer edges
+/// (`trim_start`, `trim_end`) so pause-cut pieces and Stop tails never chop internal pauses or
+/// soft trailing syllables out of the middle of an utterance.
+pub fn trim_dictation_foreground_pcm_edges(
+    pcm: &[u8],
+    trim_start: bool,
+    trim_end: bool,
+) -> (Vec<u8>, bool) {
+    if !trim_start && !trim_end {
+        return (pcm.to_vec(), false);
+    }
     let dbs = frame_dbfs_list(pcm);
     let n_frames = dbs.len();
     if n_frames < MIN_FOREGROUND_FRAMES {
@@ -124,8 +138,16 @@ pub fn trim_dictation_foreground_pcm(pcm: &[u8]) -> (Vec<u8>, bool) {
         return (pcm.to_vec(), false);
     };
 
-    let keep_start = first_fg.saturating_sub(FOREGROUND_LEAD_FRAMES);
-    let keep_end = (last_fg + 1 + FOREGROUND_TAIL_FRAMES).min(n_frames);
+    let keep_start = if trim_start {
+        first_fg.saturating_sub(FOREGROUND_LEAD_FRAMES)
+    } else {
+        0
+    };
+    let keep_end = if trim_end {
+        (last_fg + 1 + FOREGROUND_TAIL_FRAMES).min(n_frames)
+    } else {
+        n_frames
+    };
     if keep_start == 0 && keep_end == n_frames {
         return (pcm.to_vec(), false);
     }
@@ -158,8 +180,22 @@ pub async fn filter_pcm_for_owner(
     owner_check: Option<&dyn CallerVoiceCheck>,
     mode: OwnerFilterMode,
 ) -> FilteredSpeech {
+    filter_pcm_for_owner_with_edges(pcm, owner_check, mode, true, true).await
+}
+
+/// Edge-aware variant of [`filter_pcm_for_owner`]: trims only the requested outer edges
+/// (`trim_start`, `trim_end`), and when `segments_dropped == 0` preserves internal silence
+/// untouched so concatenating pause-cut pieces with the Stop tail matches whole-utterance trim.
+pub async fn filter_pcm_for_owner_with_edges(
+    pcm: Vec<u8>,
+    owner_check: Option<&dyn CallerVoiceCheck>,
+    mode: OwnerFilterMode,
+    trim_start: bool,
+    trim_end: bool,
+) -> FilteredSpeech {
     let Some(owner_check) = owner_check else {
-        let (trimmed, foreground_trimmed) = trim_dictation_foreground_pcm(&pcm);
+        let (trimmed, foreground_trimmed) =
+            trim_dictation_foreground_pcm_edges(&pcm, trim_start, trim_end);
         return FilteredSpeech {
             pcm: trimmed,
             segments_checked: 0,
@@ -289,6 +325,18 @@ pub async fn filter_pcm_for_owner(
         };
     }
 
+    if segments_dropped == 0 {
+        let (trimmed, foreground_trimmed) =
+            trim_dictation_foreground_pcm_edges(&pcm, trim_start, trim_end);
+        return FilteredSpeech {
+            pcm: trimmed,
+            segments_checked,
+            segments_dropped: 0,
+            foreground_trimmed,
+            owner_matched: any_fits,
+        };
+    }
+
     // 4. Drop ONLY positively identified `AnotherVoice` segments. Never infer speaker identity
     //    of an unscored `Short` segment from another segment so short owner replies ("Yes")
     //    after rejected speech are always preserved.
@@ -323,7 +371,8 @@ pub async fn filter_pcm_for_owner(
         }
     }
 
-    let (trimmed, foreground_trimmed) = trim_dictation_foreground_pcm(&filtered);
+    let (trimmed, foreground_trimmed) =
+        trim_dictation_foreground_pcm_edges(&filtered, trim_start, trim_end);
     FilteredSpeech {
         pcm: trimmed,
         segments_checked,

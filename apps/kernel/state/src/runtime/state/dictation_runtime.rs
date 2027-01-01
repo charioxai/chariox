@@ -144,10 +144,12 @@ impl KernelRuntimeState {
                                 crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits
                             };
                             let filtered =
-                                crate::voice::owner_segment_filter::filter_pcm_for_owner(
+                                crate::voice::owner_segment_filter::filter_pcm_for_owner_with_edges(
                                     tail_pcm,
                                     owner_filter.as_deref(),
                                     mode,
+                                    committed_bytes == 0,
+                                    true,
                                 )
                                 .await;
                             if filtered.owner_matched {
@@ -222,10 +224,12 @@ impl KernelRuntimeState {
                                     crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits
                                 };
                                 let filtered =
-                                    crate::voice::owner_segment_filter::filter_pcm_for_owner(
+                                    crate::voice::owner_segment_filter::filter_pcm_for_owner_with_edges(
                                         piece.piece_pcm,
                                         owner_filter.as_deref(),
                                         mode,
+                                        piece.committed_start_bytes == 0,
+                                        false,
                                     )
                                     .await;
                                 if filtered.owner_matched {
@@ -237,7 +241,7 @@ impl KernelRuntimeState {
                                 }
                                 filtered.pcm
                             } else {
-                                Vec::new()
+                                piece.piece_pcm
                             };
                             Some(crate::dictation::DictationPcmOverride::Partial(
                                 crate::dictation::FilteredPartialWindow {
@@ -454,7 +458,7 @@ mod row_2557_open_phone_mic_tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.seen_samples.lock().unwrap().push(samples.len());
             Ok(Transcription {
-                text: format!("heard-{}", samples.len()),
+                text: format!("owner speech heard-{}", samples.len()),
                 language: languages.label(),
             })
         }
@@ -1495,6 +1499,155 @@ mod row_2557_open_phone_mic_tests {
             text.is_empty() && stt_calls.load(Ordering::SeqCst) == 0 && seen.lock().unwrap().is_empty(),
             "mismatched FinalTail override must fail closed instead of transcribing unfiltered raw_pcm (text={text:?}, seen={:?})",
             seen.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn row3142_dictation_request_streams_continuous_preview_and_preserves_internal_pause() {
+        let (_dir, state, stt_calls, seen, _state_root) = build_open_phone_runtime();
+        let owner = "owner-r3142-live";
+
+        // Part A: 2.0 s continuous speech with NO pause through dictation_request must produce
+        // non-empty live preview text (not wait blank for a 450 ms pause).
+        let chunk_500ms = owner_voice_fixture::speech(1, false)[..16_000].to_vec();
+        let mut offset = 0u64;
+        let mut last_preview = String::new();
+        for _ in 0..4 {
+            use base64::Engine as _;
+            let append_cmd = DictationCommand::AppendAudio {
+                upload_id: "r3142-cont".into(),
+                offset,
+                pcm_base64: base64::engine::general_purpose::STANDARD.encode(&chunk_500ms),
+            };
+            let append_req = KernelCommand::from_local_request(
+                "r3142-cont-append",
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: append_cmd.clone(),
+                }),
+            );
+            state
+                .dictation_request(&append_req, owner, append_cmd, true)
+                .await
+                .unwrap();
+            offset += chunk_500ms.len() as u64;
+            let partial_cmd = DictationCommand::TranscribePartial {
+                upload_id: "r3142-cont".into(),
+                context: None,
+            };
+            let partial_req = KernelCommand::from_local_request(
+                "r3142-cont-partial",
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: partial_cmd.clone(),
+                }),
+            );
+            if let DictationResult::PartialTranscript { text, .. } = state
+                .dictation_request(&partial_req, owner, partial_cmd, true)
+                .await
+                .unwrap()
+            {
+                last_preview = text;
+            }
+        }
+        assert!(
+            !last_preview.is_empty(),
+            "continuous 2.0 s speech without a 450 ms pause must show live preview through dictation_request"
+        );
+        assert!(
+            stt_calls.load(Ordering::SeqCst) >= 2,
+            "continuous speech must invoke live preview STT passes"
+        );
+
+        // Part B: fi_prose_split geometry (200 ms silence + 1.38 s loud speech + 420 ms soft
+        // trailing syllable at -30 dBFS + 700 ms pause + 1.4 s clause 2 + 390 ms silence).
+        // Pause-commit + Stop must preserve the soft trailing syllable AND full 700 ms internal
+        // pause instead of trimming a ~470 ms hole out of the middle of the utterance.
+        seen.lock().unwrap().clear();
+        let make_tone = |ms: usize, amp: f32| -> Vec<u8> {
+            let samples = 16 * ms;
+            let mut out = Vec::with_capacity(samples * 2);
+            for i in 0..samples {
+                let s = ((2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16_000.0).sin() * amp)
+                    .round() as i16;
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            out
+        };
+        let mut clause1 = vec![0u8; 16 * 200 * 2];
+        clause1.extend_from_slice(&make_tone(1_380, 12_000.0)); // ~-11 dBFS foreground
+        clause1.extend_from_slice(&make_tone(420, 600.0)); // ~-35 dBFS soft trailing syllable
+        clause1.extend(std::iter::repeat_n(0u8, 16 * 700 * 2)); // 700 ms internal pause
+        let mut clause2 = make_tone(1_400, 12_000.0);
+        clause2.extend(std::iter::repeat_n(0u8, 16 * 390 * 2));
+
+        let mut whole = clause1.clone();
+        whole.extend_from_slice(&clause2);
+        let (whole_trimmed, _) =
+            crate::voice::owner_segment_filter::trim_dictation_foreground_pcm(&whole);
+
+        upload_pcm(&state, owner, "r3142-fi", &clause1).await;
+        let p_cmd = DictationCommand::TranscribePartial {
+            upload_id: "r3142-fi".into(),
+            context: None,
+        };
+        let p_req = KernelCommand::from_local_request(
+            "r3142-fi-partial",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: p_cmd.clone(),
+            }),
+        );
+        let _ = state
+            .dictation_request(&p_req, owner, p_cmd, true)
+            .await
+            .unwrap();
+
+        {
+            use base64::Engine as _;
+            let a_cmd = DictationCommand::AppendAudio {
+                upload_id: "r3142-fi".into(),
+                offset: clause1.len() as u64,
+                pcm_base64: base64::engine::general_purpose::STANDARD.encode(&clause2),
+            };
+            let a_req = KernelCommand::from_local_request(
+                "r3142-fi-append",
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: a_cmd.clone(),
+                }),
+            );
+            state
+                .dictation_request(&a_req, owner, a_cmd, true)
+                .await
+                .unwrap();
+        }
+        let s_cmd = DictationCommand::Transcribe {
+            upload_id: "r3142-fi".into(),
+            context: None,
+        };
+        let s_req = KernelCommand::from_local_request(
+            "r3142-fi-stop",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: s_cmd.clone(),
+            }),
+        );
+        let _ = state
+            .dictation_request(&s_req, owner, s_cmd, true)
+            .await
+            .unwrap();
+
+        let heard_stop_samples = *seen.lock().unwrap().last().expect("stop STT call");
+        let expected_samples = whole_trimmed.len() / 2 + 2 * crate::dictation::WHISPER_PAD_SAMPLES;
+        assert_eq!(
+            heard_stop_samples, expected_samples,
+            "Stop must hear the exact contiguous utterance (soft trailing syllable + 700 ms pause intact) matching whole-utterance trim, got {heard_stop_samples} vs expected {expected_samples}"
         );
     }
 }

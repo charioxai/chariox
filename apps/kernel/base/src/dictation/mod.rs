@@ -763,13 +763,24 @@ impl DictationService {
                 cut_abs_bytes: Some(committed_start + cut as u64),
                 piece_pcm: uncommitted[..cut].to_vec(),
             }),
-            None => Some(LocalPausePiece {
-                generation: snap_gen,
-                total_bytes: snap_total as u64,
-                committed_start_bytes: committed_start,
-                cut_abs_bytes: None,
-                piece_pcm: Vec::new(),
-            }),
+            None => {
+                let preview_pcm = if uncommitted.len() >= streaming::OPEN_PREVIEW_MIN_BYTES {
+                    let tail_start = uncommitted
+                        .len()
+                        .saturating_sub(streaming::OPEN_PREVIEW_MAX_BYTES)
+                        & !1;
+                    uncommitted[tail_start..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                Some(LocalPausePiece {
+                    generation: snap_gen,
+                    total_bytes: snap_total as u64,
+                    committed_start_bytes: committed_start,
+                    cut_abs_bytes: None,
+                    piece_pcm: preview_pcm,
+                })
+            }
         }
     }
 
@@ -1674,20 +1685,35 @@ impl DictationService {
                     (window_pcm, Some(cut_abs))
                 }
                 Some(_) => {
-                    let mut inner = self.lock();
-                    return Ok(inner.partials.mark_scanned(
-                        owner,
-                        upload_id,
-                        generation,
-                        total_bytes,
-                        &language.label(),
-                    ));
+                    if window_pcm.len() >= streaming::OPEN_PREVIEW_MIN_BYTES {
+                        let tail_start = window_pcm
+                            .len()
+                            .saturating_sub(streaming::OPEN_PREVIEW_MAX_BYTES)
+                            & !1;
+                        (window_pcm[tail_start..].to_vec(), None)
+                    } else {
+                        let mut inner = self.lock();
+                        return Ok(inner.partials.mark_scanned(
+                            owner,
+                            upload_id,
+                            generation,
+                            total_bytes,
+                            &language.label(),
+                        ));
+                    }
                 }
                 None => match audio::find_pause_commit_cut(&window_pcm) {
                     Some(cut_rel) if cut_rel >= MIN_SPEECH_BYTES => (
                         window_pcm[..cut_rel].to_vec(),
                         Some(committed_start_bytes + cut_rel as u64),
                     ),
+                    _ if window_pcm.len() >= streaming::OPEN_PREVIEW_MIN_BYTES => {
+                        let tail_start = window_pcm
+                            .len()
+                            .saturating_sub(streaming::OPEN_PREVIEW_MAX_BYTES)
+                            & !1;
+                        (window_pcm[tail_start..].to_vec(), None)
+                    }
                     _ => {
                         let mut inner = self.lock();
                         return Ok(inner.partials.mark_scanned(
@@ -1844,6 +1870,22 @@ impl DictationService {
                     &heard.text,
                     &heard.words,
                     false,
+                    &heard.language,
+                    format_local_transcript,
+                );
+                if is_slow {
+                    inner.partials.mark_slow(owner, upload_id, generation);
+                }
+                return Ok(hypothesis);
+            }
+            if provider == DictationProvider::Local {
+                let hypothesis = inner.partials.record_open_preview(
+                    owner,
+                    upload_id,
+                    generation,
+                    committed_start_bytes,
+                    total_bytes,
+                    &heard.text,
                     &heard.language,
                     format_local_transcript,
                 );

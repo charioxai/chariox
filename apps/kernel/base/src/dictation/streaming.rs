@@ -26,6 +26,14 @@ pub const OVERLAP_CONTEXT_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 *
 /// another local partial Whisper pass.
 pub const MIN_PARTIAL_DELTA_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 / 2;
 
+/// Minimum uncommitted speech duration (`1.0 s` = `32,000` bytes) before running a
+/// non-committing open-clause live preview when no `>= 450 ms` pause has occurred yet.
+pub const OPEN_PREVIEW_MIN_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2;
+
+/// Maximum uncommitted audio window (`15 s` = `480,000` bytes) decoded for a non-committing
+/// open-clause live preview so continuous speech stays fast on long clauses.
+pub const OPEN_PREVIEW_MAX_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 15;
+
 /// 1.0 s of 16 kHz mono signed 16-bit PCM (32,000 bytes) required before running
 /// another remote partial transcription pass.
 pub const REMOTE_MIN_PARTIAL_DELTA_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2;
@@ -452,6 +460,8 @@ struct PartialState {
     provisional_pcm_sliced: bool,
     provisional_raw_text: String,
     committed_text: String,
+    open_preview_prev: String,
+    open_preview_stable: String,
     owner_matched: bool,
     finalizing: bool,
     previous_text: String,
@@ -731,6 +741,8 @@ impl StreamingPartialTracker {
                 provisional_pcm_sliced: false,
                 provisional_raw_text: String::new(),
                 committed_text: String::new(),
+                open_preview_prev: String::new(),
+                open_preview_stable: String::new(),
                 owner_matched: false,
                 finalizing: false,
                 previous_text: normalized.clone(),
@@ -829,6 +841,8 @@ impl StreamingPartialTracker {
                 provisional_pcm_sliced: false,
                 provisional_raw_text: String::new(),
                 committed_text: String::new(),
+                open_preview_prev: String::new(),
+                open_preview_stable: String::new(),
                 owner_matched: true,
                 finalizing: false,
                 previous_text: String::new(),
@@ -850,6 +864,8 @@ impl StreamingPartialTracker {
         if let Some(entry) = self.entries.get_mut(&key) {
             if entry.generation == generation {
                 entry.finalizing = true;
+                entry.open_preview_prev.clear();
+                entry.open_preview_stable.clear();
                 entry.touched = now;
                 return entry.committed_bytes;
             }
@@ -880,6 +896,8 @@ impl StreamingPartialTracker {
                 provisional_pcm_sliced: false,
                 provisional_raw_text: String::new(),
                 committed_text: String::new(),
+                open_preview_prev: String::new(),
+                open_preview_stable: String::new(),
                 owner_matched: false,
                 finalizing: true,
                 previous_text: String::new(),
@@ -916,9 +934,11 @@ impl StreamingPartialTracker {
                 } else {
                     entry.language.clone()
                 };
+                let display =
+                    join_transcript_parts(&entry.committed_text, &entry.open_preview_stable);
                 return PartialHypothesis {
-                    text: entry.committed_text.clone(),
-                    stable_prefix: entry.committed_text.clone(),
+                    text: display.clone(),
+                    stable_prefix: display,
                     language: lang,
                     processed_bytes: entry.committed_bytes,
                 };
@@ -955,6 +975,8 @@ impl StreamingPartialTracker {
                 provisional_pcm_sliced: false,
                 provisional_raw_text: String::new(),
                 committed_text: String::new(),
+                open_preview_prev: String::new(),
+                open_preview_stable: String::new(),
                 owner_matched: false,
                 finalizing: false,
                 previous_text: String::new(),
@@ -1117,6 +1139,8 @@ impl StreamingPartialTracker {
                 if !language.is_empty() {
                     entry.language = language.to_string();
                 }
+                entry.open_preview_prev.clear();
+                entry.open_preview_stable.clear();
                 entry.touched = now;
                 return PartialHypothesis {
                     text: entry.committed_text.clone(),
@@ -1172,6 +1196,8 @@ impl StreamingPartialTracker {
                 provisional_pcm_sliced,
                 provisional_raw_text,
                 committed_text: formatted.clone(),
+                open_preview_prev: String::new(),
+                open_preview_stable: String::new(),
                 owner_matched: false,
                 finalizing: false,
                 previous_text: formatted.clone(),
@@ -1186,6 +1212,153 @@ impl StreamingPartialTracker {
             stable_prefix: formatted,
             language: language.to_string(),
             processed_bytes: new_committed_bytes,
+        }
+    }
+
+    /// Records a non-committing open-clause live preview while the user is still speaking without
+    /// a `>= 450 ms` pause. Stabilizes words via LocalAgreement-2 with a 1-word right-edge
+    /// holdback so single-pass fragments never flicker, and appends the stable preview onto
+    /// `committed_text` without advancing `committed_bytes` or touching `provisional_pcm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_open_preview<F>(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+        expected_committed_start: u64,
+        scanned_bytes: u64,
+        raw_preview_text: &str,
+        language: &str,
+        format_raw: F,
+    ) -> PartialHypothesis
+    where
+        F: FnOnce(&str) -> String,
+    {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let key = (owner.to_string(), upload_id.to_string());
+        let normalized = raw_preview_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let display_raw = strip_tentative_end_period(&normalized);
+        let formatted = if display_raw.is_empty() {
+            String::new()
+        } else {
+            format_raw(&display_raw)
+        };
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if generation < entry.generation {
+                let display =
+                    join_transcript_parts(&entry.committed_text, &entry.open_preview_stable);
+                return PartialHypothesis {
+                    text: display.clone(),
+                    stable_prefix: display,
+                    language: entry.language.clone(),
+                    processed_bytes: entry.committed_bytes,
+                };
+            }
+            if entry.generation == generation {
+                if entry.finalizing || entry.committed_bytes != expected_committed_start {
+                    entry.touched = now;
+                    return PartialHypothesis {
+                        text: entry.committed_text.clone(),
+                        stable_prefix: entry.stable_prefix.clone(),
+                        language: entry.language.clone(),
+                        processed_bytes: entry.committed_bytes,
+                    };
+                }
+                if !formatted.is_empty() {
+                    let prev_words: Vec<&str> =
+                        entry.open_preview_prev.split_whitespace().collect();
+                    let next_words: Vec<&str> = formatted.split_whitespace().collect();
+                    let common_len = prev_words
+                        .iter()
+                        .zip(next_words.iter())
+                        .take_while(|(p, n)| normalize_match_token(p) == normalize_match_token(n))
+                        .count();
+                    let safe_len = common_len.saturating_sub(1);
+                    let existing_words: Vec<&str> =
+                        entry.open_preview_stable.split_whitespace().collect();
+                    if safe_len > existing_words.len()
+                        && existing_words
+                            .iter()
+                            .zip(next_words.iter())
+                            .all(|(s, n)| normalize_match_token(s) == normalize_match_token(n))
+                    {
+                        let mut combined = Vec::with_capacity(safe_len);
+                        combined.extend_from_slice(&existing_words);
+                        combined.extend_from_slice(&next_words[existing_words.len()..safe_len]);
+                        entry.open_preview_stable = combined.join(" ");
+                    }
+                    entry.open_preview_prev = formatted;
+                }
+                entry.last_processed_bytes = entry.last_processed_bytes.max(scanned_bytes);
+                if !language.is_empty() {
+                    entry.language = language.to_string();
+                }
+                let display =
+                    join_transcript_parts(&entry.committed_text, &entry.open_preview_stable);
+                entry.previous_text = display.clone();
+                entry.stable_prefix = display.clone();
+                entry.touched = now;
+                return PartialHypothesis {
+                    text: display.clone(),
+                    stable_prefix: display,
+                    language: entry.language.clone(),
+                    processed_bytes: entry.committed_bytes,
+                };
+            }
+            self.entries.remove(&key);
+        }
+
+        if expected_committed_start != 0 {
+            return PartialHypothesis {
+                text: String::new(),
+                stable_prefix: String::new(),
+                language: language.to_string(),
+                processed_bytes: 0,
+            };
+        }
+        if self.entries.len() >= MAX_UPLOADS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            PartialState {
+                generation,
+                last_processed_bytes: scanned_bytes,
+                window_start_bytes: 0,
+                committed_bytes: 0,
+                confirmed_raw_text: String::new(),
+                provisional_pcm: Vec::new(),
+                provisional_pcm_sliced: false,
+                provisional_raw_text: String::new(),
+                committed_text: String::new(),
+                open_preview_prev: formatted,
+                open_preview_stable: String::new(),
+                owner_matched: false,
+                finalizing: false,
+                previous_text: String::new(),
+                stable_prefix: String::new(),
+                language: language.to_string(),
+                slow: false,
+                touched: now,
+            },
+        );
+        PartialHypothesis {
+            text: String::new(),
+            stable_prefix: String::new(),
+            language: language.to_string(),
+            processed_bytes: 0,
         }
     }
 
