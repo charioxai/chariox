@@ -37,13 +37,15 @@ export const PUBLICATION_VIEWER_FORM_INVOKE_PATH = "/.well-known/chariox/publica
 export const PUBLICATION_VIEWER_INVOCATION_PATH = "/.well-known/chariox/publication/viewer/invocations"
 export const PUBLICATION_VIEWER_FONTS_PATH = "/.well-known/chariox/publication/viewer/fonts"
 
-const VIEWER_FONT_FILES: Readonly<Record<string, { readonly mime: string; readonly unicodeRange: string }>> = {
+const VIEWER_FONT_FILES: Readonly<Record<string, { readonly mime: string; readonly weight: number; readonly unicodeRange: string }>> = {
   "instrument-sans-latin-ext.a7bedd76b981e6cc.woff2": {
     mime: "font/woff2",
+    weight: 400,
     unicodeRange: "U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF",
   },
   "instrument-sans-latin.9a91efaa3599a6ef.woff2": {
     mime: "font/woff2",
+    weight: 400,
     unicodeRange: "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD",
   },
 }
@@ -76,7 +78,7 @@ function loadViewerFont(file: string): Promise<Buffer | null> {
 }
 
 const VIEWER_FONT_FACES = Object.entries(VIEWER_FONT_FILES)
-  .map(([file, spec]) => `    @font-face { font-family: "Instrument Sans"; src: url("${PUBLICATION_VIEWER_FONTS_PATH}/${file}") format("woff2"); font-style: normal; font-weight: 400 700; font-display: swap; unicode-range: ${spec.unicodeRange}; }`)
+  .map(([file, spec]) => `    @font-face { font-family: "Instrument Sans"; src: url("${PUBLICATION_VIEWER_FONTS_PATH}/${file}") format("woff2"); font-style: normal; font-weight: ${spec.weight}; font-display: swap; unicode-range: ${spec.unicodeRange}; }`)
   .join("\n")
 
 export function installPublicationViewerFontRoutes(app: ViewerApp) {
