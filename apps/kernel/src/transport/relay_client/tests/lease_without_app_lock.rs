@@ -86,6 +86,23 @@ impl Connected {
         .unwrap()
     }
 
+    async fn restart_home(self, expected: &str, absent: Option<&str>) {
+        let config = self.home.app.lock().await.config().clone();
+        let room = self.room.id().to_owned();
+        self.stop().await;
+        let restarted = DaemonApp::bootstrap(config).expect("restart the home");
+        let agents = restarted.agents().get_session_agents(&room);
+        let restored: Vec<_> = agents
+            .iter()
+            .filter(|agent| agent.remote_execution().is_some())
+            .map(|agent| agent.id())
+            .collect();
+        assert_eq!(restored, [expected]);
+        if let Some(name) = absent {
+            assert!(!agents.iter().any(|agent| agent.alias() == Some(name)));
+        }
+    }
+
     async fn stop(self) {
         let _ = self.stop_worker.send(true);
         self.worker_task.await.unwrap();
@@ -373,7 +390,7 @@ fn row2774_repeating_a_borrow_by_its_command_key_makes_one_agent() {
         };
         assert_eq!(one.id(), two.id());
         assert_eq!(home.agents_on_the_worker().await, 1);
-        connected.stop().await;
+        connected.restart_home(one.id(), None).await;
     });
 }
 
@@ -550,10 +567,9 @@ fn row2774_cancelling_a_pending_borrow_releases_its_own_lease() {
         drop(busy);
         // A later borrow on the same worker completes after the first command has settled.
         let result = home.send("kept", connected.borrow("kept")).await;
-        assert!(
-            matches!(result, Ok(LocalDaemonResponse::AgentSpawned { .. })),
-            "{result:?}"
-        );
+        let Ok(LocalDaemonResponse::AgentSpawned { agent, .. }) = result else {
+            panic!("the next borrow must succeed: {result:?}");
+        };
         let agents = home
             .router
             .runtime_state()
@@ -562,7 +578,7 @@ fn row2774_cancelling_a_pending_borrow_releases_its_own_lease() {
             .get_session_agents(connected.room.id());
         assert!(!agents.iter().any(|a| a.alias() == Some("withdrawn")));
         assert_eq!(home.agents_on_the_worker().await, 1);
-        connected.stop().await;
+        connected.restart_home(agent.id(), Some("withdrawn")).await;
     });
 }
 
