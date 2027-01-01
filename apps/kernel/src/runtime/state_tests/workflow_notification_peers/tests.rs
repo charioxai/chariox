@@ -511,9 +511,14 @@ async fn relay_drill() {
     let RelayPeerResponse::WorkflowNotificationSources { sources, .. } = response else {
         panic!("wrong source list")
     };
-    // The room's "Agent needs your action" source is listed with its workflow exit, and the
-    // person's cards (row 1223).
-    assert_eq!(sources.len(), 3);
+    // The workflow exit, Room action and person cards remain alongside one project feed.
+    let mut feeds = sources
+        .iter()
+        .filter(|s| s.kind == crate::local::NotificationSourceKind::Feed);
+    let feed = feeds.next().expect("the owner's project updates");
+    assert_eq!(feed.exit_node_id, "software_updates");
+    assert!(feeds.next().is_none());
+    assert_eq!(sources.len(), 4);
     assert!(sources
         .iter()
         .any(|s| s.source_id == source_record.source_id));
@@ -538,6 +543,7 @@ async fn relay_drill() {
     let LocalDaemonResponse::WorkflowNotificationAttached { subscription } = target_runtime
         .execute_workflow_notification_command(
             LocalDaemonRequest::AttachWorkflowNotification(AttachWorkflowNotificationRequest {
+                options: None,
                 session_id: target.session.clone(),
                 source_id: source_record.source_id.clone(),
                 publication_ref: bp.clone(),

@@ -17,6 +17,7 @@ fn workflow_notification_437_shapes_have_no_caller_owner_or_ancestry() {
     );
     let attach =
         LocalDaemonRequest::AttachWorkflowNotification(AttachWorkflowNotificationRequest {
+            options: None,
             session_id: "t".into(),
             source_id: "src".into(),
             publication_ref: "p".into(),

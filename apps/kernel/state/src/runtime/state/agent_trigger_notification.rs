@@ -279,10 +279,12 @@ impl KernelRuntimeState {
         session_id: &str,
     ) -> Result<Vec<crate::local::WorkflowNotificationSourceSummary>, DaemonError> {
         let home = self.owned.config_projection.snapshot().daemon_id;
-        let (local, _, _) = self
-            .owned
-            .durable_state_store
-            .notification_inventory(owner)?;
+        let store = &self.owned.durable_state_store;
+        let (mut local, _, _) = store.notification_inventory(owner)?;
+        if !guest {
+            self.owned.ensure_project_feed_sources(owner, &local)?;
+            local = store.notification_inventory(owner)?.0;
+        }
         let mut sources = {
             let sessions = self.owned.session_store.read();
             summaries(

@@ -10,3 +10,15 @@ test("MP-08 / MP-10 protocol 437 notification contracts are owner/ancestry neutr
   assert.deepEqual(listWorkflowNotificationsRequest("s"), { ListWorkflowNotifications: { session_id: "s" } })
 })
 
+
+test("filtered workflows require an explicit choice on a receiver that supports it", () => {
+  const values = [{ name: "security", value: true }]
+  for (const protocol of [null, 1166, 1167]) {
+    assert.throws(() => attachWorkflowNotificationRequest("room", "source", "pub", { protocol, values }), /Update .*filter/)
+  }
+  for (const options of [values, []]) {
+    assert.deepEqual(attachWorkflowNotificationRequest("room", "source", "pub", { protocol: 1168, values: options }), {
+      AttachWorkflowNotification: { session_id: "room", source_id: "source", publication_ref: "pub", options },
+    })
+  }
+})

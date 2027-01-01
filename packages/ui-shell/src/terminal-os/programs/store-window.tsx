@@ -14,6 +14,7 @@ import { OptionChooser } from "../lazy-surfaces.js"
 import type { UninstallAppTarget, WatchReinstall } from "../uninstall-app-confirm.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { useStore } from "../use-store.js"
+import type { FeedContext } from "./feed-subscribe.js"
 import { StoreFeeds, type OpenFeedTurn } from "./store-feeds.js"
 import { ensureStoreStyles } from "./store-styles.js"
 import "../press-styles.js"
@@ -71,9 +72,11 @@ export const StoreWindow = memo(function StoreWindow({
   compact,
   openApp,
   openTurn,
+  assistants,
+  frontRoom,
   onAppUninstalled,
   uninstallRevision = 0,
-}: {
+}: FeedContext & {
   readonly navigator: Navigator
   readonly kernels: readonly OutlineKernel[]
   readonly initialKernelId: KernelId | null
@@ -259,7 +262,7 @@ export const StoreWindow = memo(function StoreWindow({
             <p>{section === "feeds" ? "Connect a machine to browse Feeds." : "Connect a machine to browse and install Apps from the Store."}</p>
           </div>
         ) : section === "feeds" ? (
-          <StoreFeeds navigator={navigator} kernels={ownKernels} machine={targetKernel}
+          <StoreFeeds key={targetKernel.id} navigator={navigator} assistants={assistants} frontRoom={frontRoom} kernels={ownKernels} machine={targetKernel}
             query={query} detail={feedDetail} inspect={() => setFeedDetail(true)} openTurn={openTurn} />
         ) : selectedAppId ? (
           detailLoading && !detail ? (

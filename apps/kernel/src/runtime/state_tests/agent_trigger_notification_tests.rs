@@ -4872,7 +4872,12 @@ async fn software_updates_wake_the_subscribed_agent_only_on_a_project_match() {
     let source = owned.software_updates_source("local", "garden").unwrap();
     rig.trigger_on(&source.source_id).await;
     let list = || {
-        serde_json::to_value(rig.runtime.list_notification_subscriptions("local").unwrap()).unwrap()
+        serde_json::to_value(
+            rig.runtime
+                .list_notification_subscriptions("local")
+                .unwrap(),
+        )
+        .unwrap()
     };
     let initial = list();
     let row = &initial["NotificationSubscriptions"]["subscriptions"][0];
@@ -4915,4 +4920,77 @@ async fn software_updates_wake_the_subscribed_agent_only_on_a_project_match() {
         rig.pass().await;
         assert_eq!(rig.notification_inbox().len(), count + 1);
     }
+}
+
+#[tokio::test]
+async fn software_updates_picker_follows_only_active_projects_of_the_owner() {
+    use crate::local::NotificationSourceKind;
+    use crate::session::{RuntimeProject, RuntimeProjectKind};
+    let rig = rig().await;
+    let owned = &rig.runtime.owned;
+    let project = |id: &str, owner: &str| {
+        RuntimeProject::new(id, owner, "/unavailable", id, RuntimeProjectKind::Named)
+    };
+    let mut garden = project("garden", "local");
+    let mut archived = project("archive", "local");
+    archived.archive();
+    owned.session_store.restore_projects(vec![
+        garden.clone(),
+        archived,
+        project("private", "other"),
+    ]);
+    let picker = || {
+        let response = rig
+            .runtime
+            .execute_workflow_notification_request(
+                LocalDaemonRequest::ListWorkflowNotifications(ListWorkflowNotificationsRequest {
+                    session_id: rig.session_id.clone(),
+                }),
+                "local",
+            )
+            .unwrap();
+        let LocalDaemonResponse::WorkflowNotifications { sources, .. } = response else {
+            panic!("expected notification sources")
+        };
+        sources
+            .into_iter()
+            .filter(|s| {
+                s.kind == NotificationSourceKind::Feed
+                    && s.available
+                    && matches!(s.workflow_id.as_str(), "garden" | "private" | "archive")
+            })
+            .collect::<Vec<_>>()
+    };
+    let sources = rig
+        .runtime
+        .pickable_workflow_sources("local", false, &rig.session_id)
+        .unwrap();
+    assert!(sources
+        .iter()
+        .any(|s| s.kind == NotificationSourceKind::Feed && s.workflow_id == "garden"));
+    let first = picker();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].workflow_id, "garden");
+    let id = &first[0].source_id;
+    assert!(rig
+        .runtime
+        .pickable_workflow_sources("local", true, &rig.session_id)
+        .unwrap()
+        .iter()
+        .all(|s| s.kind != NotificationSourceKind::Feed));
+    assert!(rig
+        .runtime
+        .resolve_workflow_notification_source("local", "guest", &rig.session_id, id)
+        .is_err());
+    rig.trigger_on(id).await;
+    garden.rename("Orchard".into());
+    owned.session_store.restore_projects(vec![garden.clone()]);
+    let renamed = picker();
+    assert_eq!(renamed.len(), 1);
+    assert_eq!(&renamed[0].source_id, id);
+    assert_eq!(renamed[0].display_name, "Software updates · Orchard");
+    assert_eq!(rig.subscriptions().len(), 1);
+    garden.archive();
+    owned.session_store.restore_projects(vec![garden]);
+    assert!(picker().is_empty());
 }

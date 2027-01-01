@@ -468,6 +468,7 @@ impl KernelRuntimeState {
                 .owned
                 .durable_state_store
                 .notification_inventory(owner)?;
+            self.owned.ensure_project_feed_sources(owner, &stored)?;
             self.owned
                 .ensure_person_cards_notification_source(owner, &stored)?;
         }

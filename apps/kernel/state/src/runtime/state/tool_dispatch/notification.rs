@@ -121,6 +121,8 @@ impl KernelRuntimeState {
                         .notification_inventory(session.owner_user_id())?;
                     self.owned
                         .sync_app_event_notification_sources(session.owner_user_id(), &stored)?;
+                    self.owned
+                        .ensure_project_feed_sources(session.owner_user_id(), &stored)?;
                     self.owned.ensure_kernel_presence_notification_source(
                         session.owner_user_id(),
                         &stored,
@@ -134,14 +136,21 @@ impl KernelRuntimeState {
                     .owned
                     .durable_state_store
                     .notification_inventory(session.owner_user_id())?;
-                // App, watcher, device and presence events belong to the owner.
-                let sources = sources
-                    .into_iter()
-                    .filter(|s| {
-                        s.enabled
-                            && (s.session_id == session.id()
-                                || (!guest
-                                    && matches!(
+                let mut workflows = {
+                    let sessions = self.owned.session_store.read();
+                    let sources = sources
+                        .into_iter()
+                        .filter(|s| {
+                            s.kind != crate::local::NotificationSourceKind::Feed
+                                || super::super::workflow_notification_router::source_available(
+                                    &sessions, s,
+                                )
+                        })
+                        .filter(|s| {
+                            s.enabled
+                                && (s.session_id == session.id()
+                                    || (!guest
+                                        && matches!(
                                         s.kind,
                                         crate::local::NotificationSourceKind::AppEvent
                                             | crate::local::NotificationSourceKind::Watcher
@@ -150,12 +159,10 @@ impl KernelRuntimeState {
                                             | crate::local::NotificationSourceKind::KernelPresence
                                             | crate::local::NotificationSourceKind::PersonCards
                                     )))
-                    })
-                    .collect::<Vec<_>>();
-                let mut workflows = super::super::workflow_notification_router::summaries(
-                    &self.owned.session_store.read(),
-                    &sources,
-                );
+                        })
+                        .collect::<Vec<_>>();
+                    super::super::workflow_notification_router::summaries(&sessions, &sources)
+                };
                 // The owner's agent sees the owner's sources of the other kernels, as the owner's
                 // list does; a collaborator's agent sees this Room's only.
                 if !guest {

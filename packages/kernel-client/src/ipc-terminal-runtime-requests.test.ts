@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { LOCAL_DAEMON_PROTOCOL_VERSION } from "./kernel-types.js"
-import { activePromptSteeringMinimumProtocolVersion, respondToInteractionRequest, steerActivePromptRequest } from "./ipc-terminal-runtime-requests.js"
+import { activePromptSteeringMinimumProtocolVersion, createAgentNotificationTriggerRequest, respondToInteractionRequest, steerActivePromptRequest } from "./ipc-terminal-runtime-requests.js"
 
 test("MP-08 MP-10 protocol 491 atomically admits steering against a home prompt", () => {
   assert.equal(activePromptSteeringMinimumProtocolVersion, 1013)
@@ -69,4 +69,18 @@ test("owner task and timer cancellation address retained work with protocol 987"
   assert.deepEqual(r.cancelAgentWakeRequest("room", "terminal", "timer"), {
     CancelAgentWake: { session_id: "room", attachment_id: "terminal", wake_id: "timer" },
   })
+})
+
+test("agents and assistants get only the selected update kinds from the first notification", () => {
+  const source = { workflow: { source_id: "garden" } }
+  for (const agentId of ["assistant", "agent"]) {
+    const target = { sessionId: "room", agentId, source }
+    const selected = { ...target, options: [{ name: "security", value: true }] }
+    assert.deepEqual(createAgentNotificationTriggerRequest(selected).CreateAgentTrigger.source, {
+      kind: "notification", source, options: selected.options,
+    })
+    assert.deepEqual(createAgentNotificationTriggerRequest(target).CreateAgentTrigger.source, {
+      kind: "notification", source,
+    })
+  }
 })

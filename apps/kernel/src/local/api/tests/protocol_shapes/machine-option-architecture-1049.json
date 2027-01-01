@@ -1,5 +1,5 @@
 {
-  "protocol_version": 1166,
+  "protocol_version": 1168,
   "relay_peer_protocol_version": 504,
   "requests": [
     { "MachineAcquisition": { "action": "options", "architecture": "arm64" } },

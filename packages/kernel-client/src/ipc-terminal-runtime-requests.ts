@@ -174,13 +174,14 @@ export function createAgentNotificationTriggerRequest(options: {
   sessionId: string
   agentId: string
   source: AgentTriggerNotificationSource
+  options?: readonly { name: string; value: unknown }[]
   prompt?: string | null
 }) {
   return {
     CreateAgentTrigger: {
       session_id: options.sessionId,
       agent_id: options.agentId,
-      source: { kind: "notification", source: options.source },
+      source: { kind: "notification", source: options.source, ...(options.options ? { options: options.options } : {}) },
       ...(options.prompt?.trim() ? { prompt: options.prompt.trim() } : {}),
     },
   }

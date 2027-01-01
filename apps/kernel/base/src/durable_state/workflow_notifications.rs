@@ -73,8 +73,7 @@ pub fn encode_notification_envelope(
 const MAX_OCCURRENCES: i64 = 4096;
 const MAX_SUBSCRIPTIONS: usize = 32;
 pub const MAX_PENDING: i64 = 1024;
-/// Sources an owner may have apart from the kernel's own: its owner-action sources, one per Room,
-/// and its kernel presence source.
+/// Sources the owner creates, excluding those provided by the kernel itself.
 pub const MAX_USER_SOURCES: usize = 1024;
 
 /// The kernel registers these itself: they neither count toward nor hit the source limit, so a
@@ -85,6 +84,7 @@ fn kernel_registered(kind: crate::local::NotificationSourceKind) -> bool {
         crate::local::NotificationSourceKind::OwnerAction
             | crate::local::NotificationSourceKind::KernelPresence
             | crate::local::NotificationSourceKind::PersonCards
+            | crate::local::NotificationSourceKind::Feed
     )
 }
 
@@ -331,6 +331,11 @@ pub enum NotificationOperation {
         owner: String,
         kernel: String,
         generation: u64,
+    },
+    /// Commit the listener and its choices before a local or peer delivery can use it.
+    AttachWithOptions {
+        attach: Box<NotificationOperation>,
+        options: serde_json::Map<String, serde_json::Value>,
     },
     /// The options a subscriber picked and whether its subscription ends after one delivery.
     Configure {
@@ -884,7 +889,7 @@ fn apply(
             } else if !kernel_registered(source.kind) {
                 let count: i64 = tx
                     .query_row(
-                        "SELECT count(*) FROM workflow_notification_exit_sources WHERE owner_id=?1 AND json_extract(payload_json,'$.kind') NOT IN ('owner_action','kernel_presence')",
+                        "SELECT count(*) FROM workflow_notification_exit_sources WHERE owner_id=?1 AND json_extract(payload_json,'$.kind') NOT IN ('owner_action','kernel_presence','feed')",
                         [&source.owner_user_id],
                         |r| r.get(0),
                     )
@@ -1162,6 +1167,18 @@ fn apply(
                 outside_agent::append_in(tx, &subscription, &envelope, Some(machine))?;
             }
             Ok(NotificationOutcome::Ack(ack))
+        }
+        NotificationOperation::AttachWithOptions { attach, options } => {
+            let outcome = apply(tx, *attach)?;
+            let sub = match &outcome {
+                NotificationOutcome::Subscription(sub)
+                | NotificationOutcome::RemoteInstalling {
+                    subscription: sub, ..
+                } => sub,
+                _ => return Err(error("expected a workflow subscription")),
+            };
+            subscription_settings::save_in(tx, &sub.subscription_id, &options, false)?;
+            Ok(outcome)
         }
         NotificationOperation::Granted { grant, attach } => {
             let outcome = apply(tx, *attach)?;
