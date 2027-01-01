@@ -1,5 +1,6 @@
 use super::*;
 
+pub mod borrow_beside_the_room;
 pub mod config_invalidation;
 pub mod destroy_cleanup;
 pub mod instructions;

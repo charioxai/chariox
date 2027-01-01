@@ -63,9 +63,44 @@ impl Home {
     }
 }
 
-async fn home_stays_usable_async() {
-    let _relay_guard = relay_client_test_guard().await;
-    let _home = RelayTestHome::new();
+/// A home and a worker, both connected to one relay, and a Room at home.
+struct Connected {
+    home: Arc<Home>,
+    room: crate::session::RuntimeSession,
+    lead: crate::agent::AgentInstance,
+    folder: crate::test_support::TestWorktree,
+    worker_id: String,
+    stop_worker: watch::Sender<bool>,
+    worker_task: tokio::task::JoinHandle<()>,
+    stop_relay: oneshot::Sender<()>,
+    relay_task: tokio::task::JoinHandle<()>,
+}
+
+impl Connected {
+    fn borrow(&self, alias: &str) -> LocalDaemonRequest {
+        serde_json::from_value(serde_json::json!({"SpawnAgent": {
+            "session_id": self.room.id(), "alias": alias, "provider": "managed-dev-stub",
+            "model": null, "effort": null, "kernel_ref": self.worker_id,
+            "worktree_id": self.folder.path(),
+        }}))
+        .unwrap()
+    }
+
+    async fn stop(self) {
+        let _ = self.stop_worker.send(true);
+        self.worker_task.await.unwrap();
+        self.home
+            .worker
+            .lock()
+            .await
+            .teardown_provider_processes(Some("managed-dev-stub"), true)
+            .unwrap();
+        let _ = self.stop_relay.send(());
+        self.relay_task.await.unwrap();
+    }
+}
+
+async fn connected() -> Connected {
     let server = RelayServer::new(RelayConfig {
         host: "127.0.0.1".into(),
         port: 0,
@@ -117,13 +152,33 @@ async fn home_stays_usable_async() {
         app,
         worker,
     });
+    Connected {
+        home,
+        room,
+        lead,
+        folder,
+        worker_id: config.daemon_id,
+        stop_worker,
+        worker_task,
+        stop_relay,
+        relay_task,
+    }
+}
 
-    let spawn: LocalDaemonRequest = serde_json::from_value(serde_json::json!({"SpawnAgent": {
-        "session_id": room.id(), "alias": "far", "provider": "managed-dev-stub",
-        "model": null, "effort": null, "kernel_ref": config.daemon_id,
-        "worktree_id": folder.path(),
-    }}))
-    .unwrap();
+async fn home_stays_usable_async() {
+    let _relay_guard = relay_client_test_guard().await;
+    let _home = RelayTestHome::new();
+    let connected = connected().await;
+    let Connected {
+        home,
+        room,
+        lead,
+        folder,
+        worker_id,
+        ..
+    } = &connected;
+
+    let spawn = connected.borrow("far");
     let sender = home.clone();
     let started = home
         .while_the_worker_is_busy("starting an agent", async move {
@@ -156,7 +211,7 @@ async fn home_stays_usable_async() {
         let mut request = CreateAgentRequest::new(room.id(), "managed-dev-stub")
             .with_alias("twin")
             .with_parent_agent_id(lead.id());
-        request.kernel_ref = Some(config.daemon_id.clone());
+        request.kernel_ref = Some(worker_id.clone());
         request.worktree_id = Some(folder.path().display().to_string());
         request
     };
@@ -214,13 +269,344 @@ async fn home_stays_usable_async() {
         .get_agent(agent.id())
         .is_err());
 
-    let _ = stop_worker.send(true);
-    worker_task.await.unwrap();
-    home.worker
-        .lock()
+    connected.stop().await;
+}
+
+/// What the person does while the other machine is still being found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    ChoosesAnotherAgent,
+    WritesToAnotherAgent,
+}
+
+/// Row 2774: a borrow can take minutes, and the Room goes on meanwhile. The new agent takes the
+/// focus as always, unless the person chose or wrote to another agent since they asked for it.
+#[test]
+fn row2774_a_late_borrow_takes_the_focus_of_an_untouched_room() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("late-borrow-untouched", || late_borrow(Meanwhile::Nothing));
+}
+
+#[test]
+fn row2774_a_late_borrow_leaves_the_agent_the_person_chose_meanwhile() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("late-borrow-chosen", || {
+        late_borrow(Meanwhile::ChoosesAnotherAgent)
+    });
+}
+
+#[test]
+fn row2774_a_late_borrow_leaves_the_agent_the_person_wrote_to_meanwhile() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("late-borrow-written", || {
+        late_borrow(Meanwhile::WritesToAnotherAgent)
+    });
+}
+
+async fn late_borrow(meanwhile: Meanwhile) {
+    let _relay_guard = relay_client_test_guard().await;
+    let _home = RelayTestHome::new();
+    let connected = connected().await;
+    let Connected {
+        home, room, lead, ..
+    } = &connected;
+    let request = |body: serde_json::Value| serde_json::from_value(body).unwrap();
+    let attached = home
+        .send(
+            "late-borrow-attach",
+            request(serde_json::json!({"AttachToSession": {
+                "session_id": room.id(), "client_id": "person",
+                "capability_level": "FullTerminal",
+            }})),
+        )
+        .await;
+    let Ok(LocalDaemonResponse::SessionAttached { attachment }) = attached else {
+        panic!("the person is in the Room: {attached:?}");
+    };
+
+    let busy = home.worker.lock().await;
+    let (sender, borrow) = (home.clone(), connected.borrow("far"));
+    let borrow = tokio::spawn(async move { sender.send("late-borrow-spawn", borrow).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let done = match meanwhile {
+        Meanwhile::Nothing => None,
+        Meanwhile::ChoosesAnotherAgent => Some(serde_json::json!({"FocusAgent": {
+            "session_id": room.id(), "agent_id": lead.id(),
+        }})),
+        Meanwhile::WritesToAnotherAgent => Some(serde_json::json!({"SubmitPrompt": {
+            "session_id": room.id(), "attachment_id": attachment.id(),
+            "target_agent_id": lead.id(), "prompt": "go on without it", "attachments": [],
+        }})),
+    };
+    if let Some(done) = done {
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            home.send("late-borrow-meanwhile", request(done)),
+        )
         .await
-        .teardown_provider_processes(Some("managed-dev-stub"), true)
+        .expect("the Room does not wait for the borrow");
+        assert!(done.is_ok(), "{meanwhile:?}: {done:?}");
+    }
+    assert!(
+        !borrow.is_finished(),
+        "the borrow did not wait for the worker, so it proves nothing"
+    );
+    drop(busy);
+    let borrowed = tokio::time::timeout(Duration::from_secs(30), borrow)
+        .await
+        .expect("the borrow goes on once the worker answers")
         .unwrap();
-    let _ = stop_relay.send(());
-    relay_task.await.unwrap();
+    let Ok(LocalDaemonResponse::AgentSpawned { agent, .. }) = borrowed else {
+        panic!("the agent starts on the worker: {borrowed:?}");
+    };
+    let state = home.router.runtime_state();
+    let room = state.owned.session_store.get_session(room.id()).unwrap();
+    let expected = if meanwhile == Meanwhile::Nothing {
+        agent.id()
+    } else {
+        lead.id()
+    };
+    assert_eq!(room.focused_agent_id(), Some(expected), "{meanwhile:?}");
+    connected.stop().await;
+}
+
+fn a_slice(app: &DaemonApp) -> crate::slice::SliceRecord {
+    let config = app.config();
+    app.slices()
+        .create(
+            &config.daemon_id,
+            &config.host_machine_id,
+            crate::slice::CreateSliceInput {
+                source_slice_ref: None,
+                name: "desktop".into(),
+                backend: crate::slice::SliceBackendKind::LocalDocker,
+                os: "linux".into(),
+                display_mode: crate::slice::SliceDisplayMode::Headed,
+                display_backend: Default::default(),
+                workspace_id: None,
+                worktree_id: None,
+                workspace_mount: None,
+                development: None,
+                worker_kernel_ref: None,
+                display_url: None,
+                provider_auth: Vec::new(),
+                from_saved_state: None,
+                now_ms: 1,
+            },
+        )
+        .unwrap()
+}
+
+/// A request sent again finds the agent of the first by its key. Named by its kernel and by its
+/// machine, one worker has two queues, so both can wait for it at the same time.
+#[test]
+fn row2774_a_request_sent_twice_makes_one_agent() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("borrow-sent-twice", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let connected = connected().await;
+        let Connected {
+            home,
+            room,
+            lead,
+            folder,
+            worker_id,
+            ..
+        } = &connected;
+        let request = |worker: &str| {
+            CreateAgentRequest::new(room.id(), "managed-dev-stub")
+                .with_alias("once")
+                .with_parent_agent_id(lead.id())
+                .with_spawn_key("the-same-command")
+                .with_kernel(worker)
+                .with_worktree(folder.path().display().to_string())
+        };
+        let (first, second) = (request(worker_id), request("lease-lock-machine"));
+        let state = home.router.runtime_state();
+        let answers = home
+            .while_the_worker_is_busy("one request sent twice", async move {
+                tokio::join!(state.spawn_agent(first), state.spawn_agent(second))
+            })
+            .await;
+        let (Ok(one), Ok(other)) = answers else {
+            panic!("both are answered with the agent: {answers:?}");
+        };
+        assert_eq!(one.id(), other.id());
+        assert_eq!(
+            home.agents_on_the_worker().await,
+            1,
+            "the second copy is released on the worker"
+        );
+        let owed = {
+            let app = home.app.lock().await;
+            let tasks = app
+                .durable_state_store()
+                .agent_tasks(Some(room.id()), Some(lead.id()))
+                .unwrap();
+            tasks
+                .into_iter()
+                .flat_map(|task| task.obligations)
+                .filter(|obligation| obligation.requires_resolution())
+                .map(|obligation| obligation.resource_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(owed, [Some(one.id().to_string())]);
+        connected.stop().await;
+    });
+}
+
+/// The Room goes on during a batch, so its first agent and the Room itself can be deleted while
+/// a later one still looks for its machine.
+#[test]
+fn row2774_a_batch_whose_agent_and_room_are_deleted_leaves_nothing() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("borrow-batch-deleted", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let connected = connected().await;
+        let Connected {
+            home,
+            room,
+            lead,
+            folder,
+            worker_id,
+            ..
+        } = &connected;
+        let slice = a_slice(&home.app.lock().await);
+        let request = |alias: &str, worker: &str| {
+            CreateAgentRequest::new(room.id(), "managed-dev-stub")
+                .with_owner_user_id(lead.owner_user_id())
+                .with_alias(alias)
+                .with_kernel(worker)
+                .with_worktree(folder.path().display().to_string())
+        };
+        let requests = vec![
+            request("ready", worker_id),
+            request("waiting", "no-such-machine"),
+        ];
+        let state = home.router.runtime_state();
+        let owner = lead.owner_user_id().to_string();
+        let slices = [Some(slice.id.clone()), None];
+        let batch = {
+            let (state, owner) = (state.clone(), owner.clone());
+            tokio::spawn(async move { state.spawn_agents(requests, &owner, &slices).await })
+        };
+        let ready = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let agents = state.owned.agent_store.get_session_agents(room.id());
+                if let Some(ready) = agents.iter().find(|agent| agent.alias() == Some("ready")) {
+                    break ready.id().to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the first agent of the batch is in the Room");
+        state.destroy_agent(&ready, &owner).await.unwrap();
+        state.delete_session_id(room.id()).await.unwrap();
+        assert!(
+            !batch.is_finished(),
+            "the batch did not wait for the second machine, so it proves nothing"
+        );
+        let refused = tokio::time::timeout(Duration::from_secs(60), batch)
+            .await
+            .expect("the batch ends")
+            .unwrap()
+            .expect_err("its second machine does not exist");
+        assert!(
+            !refused.to_string().contains("cleanup incomplete"),
+            "nothing is left to clean up: {refused}"
+        );
+        let slice = state.owned.slice_store.resolve(&slice.id).unwrap();
+        assert!(slice.agent_ids.is_empty(), "{:?}", slice.agent_ids);
+        assert!(slice.session_ids.is_empty(), "{:?}", slice.session_ids);
+        assert_eq!(home.agents_on_the_worker().await, 0);
+        connected.stop().await;
+    });
+}
+
+/// An agent can be deleted between entering the Room and being attached to its slice.
+#[test]
+fn row2774_a_deleted_agent_is_not_attached_to_a_slice() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("borrow-attach-deleted", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let connected = connected().await;
+        let Connected {
+            home, room, lead, ..
+        } = &connected;
+        let slice = a_slice(&home.app.lock().await);
+        let state = home.router.runtime_state();
+        let far = home
+            .send("attach-deleted-spawn", connected.borrow("far"))
+            .await;
+        let Ok(LocalDaemonResponse::AgentSpawned { agent, .. }) = far else {
+            panic!("the agent starts on the worker: {far:?}");
+        };
+        state
+            .destroy_agent(agent.id(), lead.owner_user_id())
+            .await
+            .unwrap();
+        let _ = state
+            .attach_slice_agent(&slice.id, room.id(), agent.id())
+            .await;
+        let _ = state
+            .attach_slice_agents(vec![crate::slice::SliceAgentAttachment {
+                slice_ref: slice.id.clone(),
+                session_id: room.id().to_string(),
+                agent_id: agent.id().to_string(),
+            }])
+            .await;
+        let slice = state.owned.slice_store.resolve(&slice.id).unwrap();
+        assert!(slice.agent_ids.is_empty(), "{:?}", slice.agent_ids);
+        assert!(slice.session_ids.is_empty(), "{:?}", slice.session_ids);
+        connected.stop().await;
+    });
+}
+
+/// The worker has set the agent up, and the Room is gone before the home takes it.
+#[test]
+fn row2774_a_copy_whose_room_is_deleted_is_released() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("borrow-copy-released", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let connected = connected().await;
+        let Connected { home, room, .. } = &connected;
+        let state = home.router.runtime_state();
+
+        let busy = home.worker.lock().await;
+        let (sender, borrow) = (home.clone(), connected.borrow("far"));
+        let borrow = tokio::spawn(async move { sender.send("copy-released", borrow).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The home needs its app lock to put the agent into the Room.
+        let home_waits = home.app.lock().await;
+        drop(busy);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while home.agents_on_the_worker().await == 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the worker sets the agent up");
+        assert!(!borrow.is_finished());
+        let deleted = state.owned.session_store.get_session(room.id()).unwrap();
+        state.owned.delete_session(deleted).unwrap();
+        drop(home_waits);
+
+        let refused = tokio::time::timeout(Duration::from_secs(30), borrow)
+            .await
+            .expect("the borrow ends")
+            .unwrap();
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(
+            home.agents_on_the_worker().await,
+            0,
+            "no copy is left on the worker"
+        );
+        connected.stop().await;
+    });
 }
