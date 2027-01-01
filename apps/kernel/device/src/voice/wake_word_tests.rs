@@ -1206,7 +1206,7 @@ async fn row_2593_follow_up_and_unlocked_state_logged_accurately() {
 }
 
 #[test]
-fn row_2593_keywords_file_contains_only_five_tight_english_hey_phone_variants() {
+fn row_3216_keywords_file_includes_spanish_spellings_with_per_line_thresholds_and_ten_paths() {
     let lines: Vec<&str> = WAKE_WORD_KEYWORDS_TXT
         .lines()
         .map(str::trim)
@@ -1215,16 +1215,64 @@ fn row_2593_keywords_file_contains_only_five_tight_english_hey_phone_variants() 
     assert_eq!(
         lines,
         vec![
-            "HH EY1 F OW1 N @V01",
-            "HH EY1 F OW0 N @V02",
-            "HH EY0 F OW1 N @V03",
-            "HH EH1 F OW1 N @V04",
-            "HH EY1 F AO1 N @V05",
+            "HH EY1 F OW1 N #0.15 @V01",
+            "HH EY1 F OW0 N #0.15 @V02",
+            "HH EY0 F OW1 N #0.15 @V03",
+            "HH EH1 F OW1 N #0.26 @V04",
+            "HH EY1 F AO1 N #0.15 @V05",
+            "HH EY1 F AA1 N #0.22 @V06",
+            "h ēi f ēng #0.28 @V12",
+            "h ēi f éng #0.18 @V13",
+            "h ēi f èng #0.18 @V15",
         ],
-        "wake_word_keywords.txt must keep only the 5 tight ARPAbet spellings without loose HH IY1 / F AA1 N / Mandarin Pinyin entries"
+        "wake_word_keywords.txt must keep the 9 calibrated EN/ES spellings with per-line thresholds (row 3216)"
     );
     assert_eq!(KWS_KEYWORDS_SCORE, "1.5");
     assert_eq!(KWS_KEYWORDS_THRESHOLD, "0.15");
+    assert_eq!(KWS_MAX_ACTIVE_PATHS, "10");
+}
+
+#[tokio::test]
+async fn row_3216_process_kws_pipe_passes_ten_max_active_paths_to_worker() {
+    use crate::test_support::TestTempDir;
+    let tmp = TestTempDir::new("chariox-kws-args");
+    let fake_py = tmp.path().join("fake-python.sh");
+    let argv_file = tmp.path().join("argv.txt");
+    let script = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"{}\"\nprintf 'RDY0'\n",
+        argv_file.display()
+    );
+    std::fs::write(&fake_py, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let model_dir = tmp.path().join("model");
+    let runtime_dir = tmp.path().join("runtime");
+    let keywords_file = tmp.path().join("keywords.txt");
+    let mut pipe =
+        ProcessKwsPipe::spawn(&fake_py, &model_dir, &runtime_dir, &keywords_file).unwrap();
+    let mut ready = [0u8; 4];
+    pipe.stdout_reader().read_exact(&mut ready).await.unwrap();
+    assert_eq!(ready, READY_FRAME);
+
+    let recorded = std::fs::read_to_string(&argv_file).unwrap();
+    let args: Vec<&str> = recorded.lines().collect();
+    // Args: -I, -S, -B, -c, <worker_py>, model_dir, runtime_dir, keywords_file, score, threshold, max_paths
+    let tail = &args[args.len().saturating_sub(6)..];
+    assert_eq!(
+        tail,
+        &[
+            model_dir.to_string_lossy().as_ref(),
+            runtime_dir.to_string_lossy().as_ref(),
+            keywords_file.to_string_lossy().as_ref(),
+            KWS_KEYWORDS_SCORE,
+            KWS_KEYWORDS_THRESHOLD,
+            KWS_MAX_ACTIVE_PATHS,
+        ]
+    );
 }
 
 #[tokio::test]

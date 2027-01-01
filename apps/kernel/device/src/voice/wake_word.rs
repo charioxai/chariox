@@ -77,9 +77,11 @@ pub const MAX_WORKER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// Minimum healthy streaming duration before consecutive worker failure backoff resets to base.
 pub const WORKER_HEALTHY_RESET: Duration = Duration::from_secs(10);
 
-/// Default keyword spotter score and threshold for `zh-en-3M` (mailgoogle final es_zh, max_paths=6).
+/// Default keyword spotter score, base threshold, and beam width for `zh-en-3M`
+/// (row 3216: 9 calibrated EN/ES spellings with per-line `#threshold`, `max_active_paths = 10`).
 pub const KWS_KEYWORDS_SCORE: &str = "1.5";
 pub const KWS_KEYWORDS_THRESHOLD: &str = "0.15";
+pub const KWS_MAX_ACTIVE_PATHS: &str = "10";
 
 const WAKE_WORD_WORKER_PY: &str = include_str!("wake_word.py");
 const WAKE_WORD_KEYWORDS_TXT: &str = include_str!("wake_word_keywords.txt");
@@ -402,6 +404,7 @@ impl ProcessKwsPipe {
             .arg(keywords_file)
             .arg(KWS_KEYWORDS_SCORE)
             .arg(KWS_KEYWORDS_THRESHOLD)
+            .arg(KWS_MAX_ACTIVE_PATHS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
