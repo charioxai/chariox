@@ -14,6 +14,8 @@ Every control that reads or changes data must call the same named function an ag
 
 Implement functions in `app.ts` with `defineApp`. Describe each in `bundle/schemas/tools.json` with a short `name`, a plain sentence in `description` and a matching `inputSchema`. In `agentActions` put each function in exactly one group’s `actions`. Give the group a clear name and say whether it reads or changes data.
 
+Give every App a change function so a person or agent can correct a saved entry in one transaction and leave the original entry intact if the change fails.
+
 Keep entries on the person’s machine with `state.get` and `state.transact` as in the starter. Check the version before writing. Load entries again on open, including on another device. Only temporary choices like the selected tab belong in the screen. Use the SDK for notifications, reminders, files and starting agents only when requested and available.
 
 Build the first usable screen before adding more. Check that closing and reopening preserves data. Have another agent try every action by asking, with the screen open.
