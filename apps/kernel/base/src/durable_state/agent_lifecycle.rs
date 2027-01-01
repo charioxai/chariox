@@ -1460,14 +1460,24 @@ impl DurableKernelStateStore {
     }
 
     /// Reads the room's queued messages together with the agents that have a pending non-quiet
-    /// wake or an in-flight `submitting` delivery in one single `agent_inbox` query.
-    pub fn agent_room_inbox_snapshot(&self, room: &str) -> Result<RoomInboxSnapshot, DaemonError> {
+    /// wake or an in-flight `submitting` turn-start delivery in one single `agent_inbox` query.
+    ///
+    /// Urgent steers targeting an already-running turn (`target_prompt_id IS NOT NULL`) are
+    /// excluded because the running turn itself determines `Working` status; excluding them
+    /// prevents a still-`submitting` steer from masking owner Stop or Error after the turn ends.
+    /// Turn-start `submitting` rows from an earlier kernel run (`submit_epoch != current_submit_epoch`)
+    /// are treated as pending wakes (`Waiting`) rather than `Working` until re-delivered.
+    pub fn agent_room_inbox_snapshot(
+        &self,
+        room: &str,
+        current_submit_epoch: u64,
+    ) -> Result<RoomInboxSnapshot, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.room_inbox_snapshot")?;
         let mut q = db
             .prepare_cached(&format!(
                 "SELECT sequence,agent_id,source_id,occurrence_id,payload,
                     CASE
-                        WHEN json_extract(payload,'$.state')='submitting' THEN 1
+                        WHEN json_extract(payload,'$.state')='submitting' AND json_extract(payload,'$.target_prompt_id') IS NULL THEN 1
                         WHEN json_extract(payload,'$.state')='pending' AND {WAKE_KIND} AND NOT ({QUEUED_MESSAGE}) THEN 2
                         WHEN {QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) THEN 3
                         ELSE 0
@@ -1477,7 +1487,7 @@ impl DurableKernelStateStore {
                    AND {OPEN_INBOX_PREDICATE}
                    AND json_valid(payload)
                    AND (
-                       json_extract(payload,'$.state')='submitting'
+                       (json_extract(payload,'$.state')='submitting' AND json_extract(payload,'$.target_prompt_id') IS NULL)
                        OR (json_extract(payload,'$.state')='pending' AND {WAKE_KIND} AND NOT ({QUEUED_MESSAGE}))
                        OR ({QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence))
                    )
@@ -1501,7 +1511,12 @@ impl DurableKernelStateStore {
             let (seq, agent_id, source, id, payload, bucket) = row.map_err(sql)?;
             match bucket {
                 1 => {
-                    snapshot.agents_with_submitting_inbox.insert(agent_id);
+                    let event = decode_inbox(seq, room, &agent_id, &source, &id, &payload)?;
+                    if event.submit_epoch == Some(current_submit_epoch) {
+                        snapshot.agents_with_submitting_inbox.insert(agent_id);
+                    } else {
+                        snapshot.agents_with_pending_wakes.insert(agent_id);
+                    }
                 }
                 2 => {
                     snapshot.agents_with_pending_wakes.insert(agent_id);
@@ -3894,7 +3909,7 @@ mod room_inbox_snapshot_tests {
         );
 
         // 3. `agent_room_inbox_snapshot` must still exclude `stopped_agent` from pending wakes.
-        let snapshot = store.agent_room_inbox_snapshot(room).unwrap();
+        let snapshot = store.agent_room_inbox_snapshot(room, 1).unwrap();
         assert!(
             !snapshot.agents_with_pending_wakes.contains(stopped_agent),
             "owner-stopped agent must stay excluded from agents_with_pending_wakes past 32 Room turns"
@@ -3922,7 +3937,7 @@ mod room_inbox_snapshot_tests {
                 now: 1_001,
             })
             .unwrap();
-        let snapshot_after = store.agent_room_inbox_snapshot(room).unwrap();
+        let snapshot_after = store.agent_room_inbox_snapshot(room, 1).unwrap();
         assert!(
             snapshot_after
                 .agents_with_pending_wakes

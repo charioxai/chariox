@@ -1056,34 +1056,49 @@ impl RuntimeSession {
     /// The one authoritative live status rule for an agent, shared by the Room list,
     /// Room totals, assistant view, agent pane, sub-agent tree, and app broker:
     /// - `Working`: a prompt runs, or its start is already accepted and on its way
-    ///   (durable `Working` task with a pending prompt, or an inbox delivery in
-    ///   `submitting` state). Held queued prompts without an active prompt do NOT
+    ///   (durable `Working` task with a pending prompt, or a current-run turn-start
+    ///   inbox delivery in `submitting` state) when the agent is not failed, owner-stopped,
+    ///   or held by a usage limit. Held queued prompts without an active prompt do NOT
     ///   count as `Working` so failed/usage-limited agents keep their error and recovery banners.
-    /// - `Waiting`: something stands that will start the agent by itself (running direct
-    ///   children once its own turn ends, yielded task wait, scheduled/starting/running
-    ///   wake, pending non-quiet wake in the inbox when not held by a blocked/paused/stopped/
-    ///   usage-limited/failed state, open question/approval card, held or paused command, or
-    ///   live awaited worker).
+    /// - `Waiting`: something stands that will start the agent by itself (armed/resuming
+    ///   usage-limit auto-resume, running direct children once its own turn ends, yielded
+    ///   task wait, scheduled/starting/running wake, pending non-quiet wake in the inbox
+    ///   when not held by a blocked/paused/stopped/usage-limited/failed state, open
+    ///   question/approval card, held or paused command, or live awaited worker).
     /// - `Inactive`: neither working nor waiting (`done` when unread output exists, else `idle`).
     pub fn agent_live_status(&self, agent_id: &str) -> AgentLiveStatus {
-        let prompt_running = self.active_prompt_for_agent(agent_id).is_some();
-        let turn_starting = self.agents_with_submitting_inbox.contains(agent_id)
-            || self.agent_work.iter().any(|task| {
-                task.agent_id == agent_id
-                    && task.state == crate::durable_state::agent_lifecycle::ExecutionState::Working
-                    && task.pending_prompt_id.is_some()
-            });
-        if prompt_running || turn_starting {
+        if self.active_prompt_for_agent(agent_id).is_some() {
             return AgentLiveStatus::Working;
         }
-        let pending_wake_held = self
-            .agents
-            .iter()
-            .find(|agent| agent.id() == agent_id)
-            .is_some_and(|agent| {
+        let agent = self.agents.iter().find(|agent| agent.id() == agent_id);
+        let usage_limit_auto_resuming =
+            agent.is_some_and(|agent| agent.usage_limit_auto_resuming());
+        let failed_or_usage_held = !usage_limit_auto_resuming
+            && agent.is_some_and(|agent| {
                 agent.state() == crate::agent::AgentState::Error
                     || agent.usage_limit_wait().is_some()
-            })
+            });
+        let stopped_by_owner = self
+            .agent_work
+            .iter()
+            .rev()
+            .find(|task| task.agent_id == agent_id)
+            .is_some_and(|task| task.stopped_by_owner());
+        let turn_starting = !failed_or_usage_held
+            && !stopped_by_owner
+            && !usage_limit_auto_resuming
+            && (self.agents_with_submitting_inbox.contains(agent_id)
+                || self.agent_work.iter().any(|task| {
+                    task.agent_id == agent_id
+                        && task.state
+                            == crate::durable_state::agent_lifecycle::ExecutionState::Working
+                        && task.pending_prompt_id.is_some()
+                }));
+        if turn_starting {
+            return AgentLiveStatus::Working;
+        }
+        let pending_wake_held = failed_or_usage_held
+            || stopped_by_owner
             || self.agent_work.iter().any(|task| {
                 task.agent_id == agent_id
                     && (task.state
@@ -1093,14 +1108,9 @@ impl RuntimeSession {
                             crate::durable_state::agent_lifecycle::ExecutionState::Done
                                 | crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
                         ) && task.goal.as_ref().is_some_and(|goal| goal.paused)))
-            })
-            || self
-                .agent_work
-                .iter()
-                .rev()
-                .find(|task| task.agent_id == agent_id)
-                .is_some_and(|task| task.stopped_by_owner());
-        if self.agents_waiting_on_children.contains(agent_id)
+            });
+        if usage_limit_auto_resuming
+            || self.agents_waiting_on_children.contains(agent_id)
             || (!pending_wake_held && self.agents_with_pending_wakes.contains(agent_id))
             || self.agents_waiting_on_workers.contains(agent_id)
             || self.agents_waiting_on_processes.contains(agent_id)

@@ -1878,6 +1878,9 @@ async fn row2448_truth_table_all_states_across_all_four_places() {
         UsageLimitDeclinedWithQueuedAndWake,
         UsageLimitArmedWithQueuedAndWake,
         OwnerStoppedWithDeferredWakeAfter35RoomTurns,
+        OwnerStoppedWithSubmittingSteer,
+        FailedWithSubmittingSteer,
+        PreRestartSubmittingInbox,
     }
 
     let cases: &[(Case, &str, ExpectedPlaces)] = &[
@@ -1975,12 +1978,27 @@ async fn row2448_truth_table_all_states_across_all_four_places() {
         (
             Case::UsageLimitArmedWithQueuedAndWake,
             "usage limit (armed) + queued + wake",
-            IDLE,
+            WAITING,
         ),
         (
             Case::OwnerStoppedWithDeferredWakeAfter35RoomTurns,
             "owner-stopped + deferred wake past 32 Room turns",
             IDLE,
+        ),
+        (
+            Case::OwnerStoppedWithSubmittingSteer,
+            "owner-stopped + in-flight submitting steer",
+            IDLE,
+        ),
+        (
+            Case::FailedWithSubmittingSteer,
+            "failed + in-flight submitting steer",
+            ERROR_IDLE_ASST,
+        ),
+        (
+            Case::PreRestartSubmittingInbox,
+            "pre-restart stale-epoch submitting inbox row",
+            WAITING,
         ),
     ];
 
@@ -2087,6 +2105,22 @@ async fn row2448_truth_table_all_states_across_all_four_places() {
                             now: now + 1,
                             work: None,
                             through: seq,
+                        })
+                        .unwrap();
+                    let current_epoch = state.owned.provider_store.structured_submit_epoch();
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::BindSubmission {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            sequence: seq,
+                            prompt: "p-sub".into(),
+                            target: None,
+                            run: "run-sub".into(),
+                            submit_epoch: current_epoch,
+                            before_send: true,
+                            now: now + 2,
                         })
                         .unwrap();
                 }
@@ -2678,6 +2712,159 @@ async fn row2448_truth_table_all_states_across_all_four_places() {
                             })
                             .unwrap();
                     }
+                }
+                Case::OwnerStoppedWithSubmittingSteer => {
+                    let Outcome::Task(stopped_task) = state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Begin {
+                            owner: owner.clone(),
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-turn-stop".into(),
+                            run: Some("run-turn-stop".into()),
+                            now,
+                        })
+                        .unwrap()
+                    else {
+                        panic!("expected task");
+                    };
+                    let seq = append_urgent_message(
+                        &state,
+                        room.id(),
+                        agent.id(),
+                        "occ-steer-stop",
+                        true,
+                        now + 1,
+                    );
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::TryAttempt {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            sequence: seq,
+                            prompt: "p-steer-stop".into(),
+                            target: Some("p-turn-stop".into()),
+                            run: Some("run-turn-stop".into()),
+                            now: now + 2,
+                            work: None,
+                            through: seq,
+                        })
+                        .unwrap();
+                    let current_epoch = state.owned.provider_store.structured_submit_epoch();
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::BindSubmission {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            sequence: seq,
+                            prompt: "p-steer-stop".into(),
+                            target: Some("p-turn-stop".into()),
+                            run: "run-turn-stop".into(),
+                            submit_epoch: current_epoch,
+                            before_send: true,
+                            now: now + 3,
+                        })
+                        .unwrap();
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::CancelTask {
+                            task: stopped_task.task_id,
+                            owner: owner.clone(),
+                            revision: stopped_task.revision,
+                        })
+                        .unwrap();
+                }
+                Case::FailedWithSubmittingSteer => {
+                    let seq = append_urgent_message(
+                        &state,
+                        room.id(),
+                        agent.id(),
+                        "occ-steer-err",
+                        true,
+                        now + 1,
+                    );
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::TryAttempt {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            sequence: seq,
+                            prompt: "p-steer-err".into(),
+                            target: Some("p-turn-err".into()),
+                            run: Some("run-turn-err".into()),
+                            now: now + 2,
+                            work: None,
+                            through: seq,
+                        })
+                        .unwrap();
+                    let current_epoch = state.owned.provider_store.structured_submit_epoch();
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::BindSubmission {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            sequence: seq,
+                            prompt: "p-steer-err".into(),
+                            target: Some("p-turn-err".into()),
+                            run: "run-turn-err".into(),
+                            submit_epoch: current_epoch,
+                            before_send: true,
+                            now: now + 3,
+                        })
+                        .unwrap();
+                    agent.set_state(AgentState::Error);
+                    state.owned.agent_store.write().restore_agent(agent.clone());
+                }
+                Case::PreRestartSubmittingInbox => {
+                    let seq = append_urgent_message(
+                        &state,
+                        room.id(),
+                        agent.id(),
+                        "occ-sub-restart",
+                        true,
+                        now + 1,
+                    );
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::TryAttempt {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            sequence: seq,
+                            prompt: "p-sub-restart".into(),
+                            target: None,
+                            run: None,
+                            now: now + 2,
+                            work: None,
+                            through: seq,
+                        })
+                        .unwrap();
+                    let stale_epoch = state
+                        .owned
+                        .provider_store
+                        .structured_submit_epoch()
+                        .wrapping_add(1);
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::BindSubmission {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            sequence: seq,
+                            prompt: "p-sub-restart".into(),
+                            target: None,
+                            run: "run-before-restart".into(),
+                            submit_epoch: stale_epoch,
+                            before_send: true,
+                            now: now + 3,
+                        })
+                        .unwrap();
                 }
             }
 
