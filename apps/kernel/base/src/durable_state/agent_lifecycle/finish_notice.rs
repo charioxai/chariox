@@ -46,7 +46,7 @@ pub(super) fn retain_decision(previous: &InboxEvent, incoming: &mut InboxEvent) 
 }
 
 fn already_sent(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
-    if e.kind == "peer_event" {
+    if e.kind == "peer_event" && e.source_id.contains('/') {
         let mut parts = e.source_id.splitn(3, '/');
         let (Some(kernel), Some(room), Some(agent), Some(prompt)) = (
             parts.next(),

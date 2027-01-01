@@ -144,6 +144,7 @@ fn watch_child(f: &Fixture, watcher: &str) {
 
 fn child_turn() -> Operation {
     Operation::PeerTurnEnded {
+        parent: None,
         room: "room".into(),
         agent: "child".into(),
         occurrence: "task-terminal-t1".into(),
@@ -280,6 +281,7 @@ fn peer_turn_ended_notifies_peer_followers_without_closing_delegate_obligations(
     });
 
     f.apply(Operation::PeerTurnEnded {
+        parent: None,
         room: "room".into(),
         agent: "child".into(),
         occurrence: "task-terminal-turn-2".into(),
@@ -344,6 +346,7 @@ fn peer_turn_ended_does_not_settle_or_fail_non_peer_recover_source() {
     f.begin("p");
     // Record a failed PeerTurnEnded before a non-peer same-room subscription or unbound delegate.
     f.apply(Operation::PeerTurnEnded {
+        parent: None,
         room: "room".into(),
         agent: "child".into(),
         occurrence: "task-terminal-turn-failed-1".into(),
@@ -457,6 +460,7 @@ fn promoting_peer_only_with_answer_does_not_conflict_or_notify_late_same_kernel_
     });
     // PeerTurnEnded fires with public_answer = None first.
     f.apply(Operation::PeerTurnEnded {
+        parent: None,
         room: "room".into(),
         agent: "child".into(),
         occurrence: "task-terminal-t1".into(),
@@ -535,6 +539,7 @@ fn a_followed_turn_can_end_before_its_work_does() {
         now: 1,
     });
     let outcome = |occurrence: &str, success| Operation::PeerTurnEnded {
+        parent: None,
         room: "room".into(),
         agent: "child".into(),
         occurrence: occurrence.into(),
@@ -583,6 +588,7 @@ fn the_followed_turn_keeps_its_notice_through_the_peer_outbox_and_a_retry() {
         now: 1,
     });
     source.apply(Operation::PeerTurnEnded {
+        parent: None,
         room: "north-room".into(),
         agent: "child".into(),
         occurrence: "task-terminal-turn-collect".into(),

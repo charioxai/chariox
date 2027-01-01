@@ -111,3 +111,53 @@ pub(super) fn attach(
         payload["waiting"] = true.into();
     }
 }
+
+/// A waiting child reports a turn through the peer inbox. Its eventual
+/// child_finished remains the only event that can settle the delegation.
+pub(super) fn waiting_child(
+    tx: &Transaction<'_>,
+    parent: WaitingChild,
+    source: &str,
+    id: &str,
+    facts: &PeerNotice,
+) -> Result<(), DaemonError> {
+    let assigned = match &facts.requester {
+        Some(requester) => requester == &parent.agent,
+        None => facts.started_by_creator || facts.notify.is_some(),
+    };
+    if !assigned {
+        return Ok(());
+    }
+    let followed: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
+            AND source_id=?3 AND occurrence_id=?4)",
+            params![parent.room, parent.agent, source, id],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if followed {
+        return Ok(());
+    }
+    let mut payload = serde_json::json!({
+        "child_task_id": parent.task, "child_alias": parent.alias,
+        "success": true, "event": "turn_ended", "waiting": true,
+        "turn": {"agent_id": source, "turn_ref": facts.prompt},
+        "notify": facts.notify.unwrap_or_default(),
+    });
+    if facts.replaced {
+        payload["replaced"] = true.into();
+    }
+    event(
+        tx,
+        occurrence(
+            &parent.room,
+            &parent.agent,
+            source,
+            id,
+            "peer_event",
+            payload,
+        ),
+    )?;
+    Ok(())
+}

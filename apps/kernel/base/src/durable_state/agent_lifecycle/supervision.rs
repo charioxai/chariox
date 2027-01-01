@@ -184,6 +184,10 @@ fn release_delegates(
 
 pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
     let peer_only = matches!(&op, Operation::PeerTurnEnded { .. });
+    let parent = match &op {
+        Operation::PeerTurnEnded { parent, .. } => parent.clone(),
+        _ => None,
+    };
     let incoming = match &op {
         Operation::PeerReported { notice, .. } => notice.clone(),
         _ => None,
@@ -370,6 +374,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             Ok(Outcome::Saved)
         }
         Operation::PeerTurnEnded {
+            parent: _,
             mut public_answer,
             room,
             agent: source,
@@ -641,6 +646,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 }
             }
             if first {
+                if let (Some(parent), Some(facts)) = (parent, &notice) {
+                    super::peer_notice::waiting_child(tx, parent, &source, &id, facts)?;
+                }
                 super::peer_follows::turn_ended(
                     tx,
                     &room,

@@ -284,9 +284,30 @@ impl KernelRuntimeState {
         } else {
             format!("task-terminal-turn-{}", task.prompt_id)
         };
+        let parent = if task.state == ExecutionState::Waiting && success {
+            let agents = &self.owned.agent_store;
+            agents
+                .get_agent(&task.agent_id)
+                .ok()
+                .filter(|child| !child.answers_visitor())
+                .and_then(|child| {
+                    let parent = agents.get_agent(child.parent_agent_id()?).ok()?;
+                    (!parent.archived()).then(|| {
+                        crate::durable_state::agent_lifecycle::WaitingChild {
+                            room: parent.session_id().into(),
+                            agent: parent.id().into(),
+                            task: task.task_id.clone(),
+                            alias: child.alias().unwrap_or(child.id()).to_owned(),
+                        }
+                    })
+                })
+        } else {
+            None
+        };
         self.owned
             .durable_state_store
             .agent_lifecycle(Operation::PeerTurnEnded {
+                parent,
                 now: crate::session::unix_epoch_ms(),
                 public_answer,
                 room: task.room_id.clone(),

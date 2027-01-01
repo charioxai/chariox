@@ -136,7 +136,7 @@ pub use types::{
     unresolved_source_outcome, work_obligation, work_one, work_payload, work_row, work_rows,
     work_state, work_state_wire, AttemptOutcome, CancelInitiator, CutBatch, InboxEvent,
     InboxReader, Operation, Outcome, PublicationDelivery, Registration, ReturnedWorkerTask,
-    UndeliveredDelegateEnd, WakeEnd,
+    UndeliveredDelegateEnd, WaitingChild, WakeEnd,
 };
 pub const SWEEP_MS: u64 = 30_000;
 pub const DELIVERY_TIMEOUT_MS: u64 = 120_000;

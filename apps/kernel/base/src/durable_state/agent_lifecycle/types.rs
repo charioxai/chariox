@@ -612,6 +612,14 @@ pub struct AgentWake {
     pub alerted_sequence: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct WaitingChild {
+    pub room: String,
+    pub agent: String,
+    pub task: String,
+    pub alias: String,
+}
+
 /// How a driver reports the end of its source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeEnd {
@@ -1201,6 +1209,8 @@ pub enum Operation {
     /// left background work running, or parked in a wait/block. Reports only to
     /// live peer followers without settling non-peer delegate obligations.
     PeerTurnEnded {
+        /// A local child that yielded still has a live task. No delegation is settled.
+        parent: Option<WaitingChild>,
         public_answer: Option<serde_json::Value>,
         room: String,
         agent: String,
