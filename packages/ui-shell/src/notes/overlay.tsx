@@ -40,7 +40,10 @@ function NoteBubble({ controller, surface, onOpen }: { controller: NotesControll
 }
 
 function NoteComposer({ request }: { request: NoteComposerRequest }) {
-  const [comment, setComment] = useState(request.comment), [error, setError] = useState<string | null>(null), [busy, setBusy] = useState(false)
+  // A press outside closes the field, and choosing who gets the note is such a press: the words stand here again when it is opened for the same mark.
+  // A page may change its title by itself (a counter of messages), so the title is no part of the mark.
+  const mark = JSON.stringify([request.quote, { ...request.source, title: undefined }, request.comment])
+  const [comment, setComment] = useState(() => noteComposer.unsent.get(mark) ?? request.comment), [error, setError] = useState<string | null>(null), [busy, setBusy] = useState(false)
   const root = useRef<HTMLElement>(null), field = useRef<HTMLTextAreaElement>(null)
   const [position, setPosition] = useState<{ left: number; top: number }>(), [viewport, setViewport] = useState({ width: innerWidth, height: innerHeight })
   // Never wider than the viewport minus both margins (320 px phones, zoomed pages); follows resize and rotation.
@@ -65,22 +68,24 @@ function NoteComposer({ request }: { request: NoteComposerRequest }) {
     document.addEventListener("pointerdown", outside, { capture: true, passive: true })
     return () => document.removeEventListener("pointerdown", outside, true)
   }, [])
+  const recipient = request.recipient?.()
   const send = async () => {
     if (busy || !comment.trim()) return
-    setBusy(true)
-    try { await request.submit(comment.trim()); noteComposer.finish() }
+    setBusy(true); setError(null)
+    try { await request.submit(comment.trim()); noteComposer.unsent.delete(mark); noteComposer.finish() }
     catch (e) { setError(e instanceof Error ? e.message : "Note could not be attached"); setBusy(false) }
   }
   return <section ref={root} className="notes-composer" aria-label="Note" style={{ ...position, width, visibility: position ? "visible" : "hidden" }}
     onKeyDown={event => {
       event.stopPropagation()
-      if (event.key === "Escape") { event.preventDefault(); noteComposer.close() }
+      if (event.key === "Escape") { event.preventDefault(); noteComposer.unsent.delete(mark); noteComposer.close() }
       else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send() }
     }}>
     <blockquote tabIndex={0} aria-label="Selected text">{request.quote}</blockquote>
+    {recipient ? <p className="notes-recipient" data-note-recipient="">{recipient}</p> : null}
     <div className="notes-composer-field">
       <textarea ref={field} value={comment} rows={1} wrap="off" maxLength={16384} placeholder="Add a note for the agent" aria-label="Note" disabled={busy}
-        onChange={event => setComment(event.target.value)} />
+        onChange={event => { setComment(event.target.value); noteComposer.unsent.set(mark, event.target.value) }} />
       <ToolbarButton className="freeform-send-button notes-send" label="Attach note" title="Attach note (Enter)" disabled={busy || !comment.trim()} onClick={() => void send()}>
         <IconArrowUp aria-hidden="true" />
       </ToolbarButton>
@@ -89,23 +94,31 @@ function NoteComposer({ request }: { request: NoteComposerRequest }) {
   </section>
 }
 
-export const NotesOverlay = memo(function NotesOverlay({ controller, surface, attach, report }: { controller: NotesController; surface: () => NoteSurface | null; attach(note: PromptNote): Promise<void>; report?(message: string): void }) {
-  const [, refresh] = useReducer(n => n + 1, 0), fromSelection = useRef<NoteComposerRequest | null>(null)
+export const NotesOverlay = memo(function NotesOverlay({ controller, surface, attach, recipient, nobody, binding, shownName, onTarget, report }: { controller: NotesController; surface: () => NoteSurface | null; attach(note: PromptNote): Promise<void>; recipient?(): string | null; nobody?(): boolean; binding?(): string; shownName?(): string | null; onTarget?(listener: () => void): () => void; report?(message: string): void }) {
+  const [, refresh] = useReducer(n => n + 1, 0)
   useEffect(() => controller.subscribe(refresh), [controller])
   useEffect(() => noteComposer.subscribe(refresh), [])
-  // The selection that opened a composer is gone (page, tab or connection changed): close it.
-  useEffect(() => controller.subscribe(() => { if (!controller.composing && fromSelection.current && noteComposer.current === fromSelection.current) noteComposer.close() }), [controller])
+  // Who gets the note can change while it is written (a Room is removed, a machine's assistants arrive late). The words belong to the
+  // person: they stay until the person sends or closes them, and the line says who gets them now.
+  useEffect(() => onTarget?.(refresh), [onTarget])
   const open = async (anchor: Rect) => {
     await controller.compose().catch(error => { const message = error instanceof Error ? error.message : "The selection could not be opened for a note"; console.debug("[chariox:notes] compose failed", message); report?.(message) })
     const frozen = controller.frozen()
     if (!frozen) return
-    const request: NoteComposerRequest = { quote: frozen.quote, comment: "", source: frozen.source, anchor,
+    const openedFor = binding?.()
+    const line = () => {
+      const said = recipient?.() ?? null
+      if (nobody?.()) return said ?? "Nobody can receive this note now. Your words are kept."
+      if (said || binding?.() === openedFor) return said
+      const name = shownName?.()
+      return name ? `This note now goes to ${name}.` : "This note now goes to whoever the prompt shows."
+    }
+    const request: NoteComposerRequest = { quote: frozen.quote, comment: "", source: frozen.source, recipient: line, anchor,
       submit: async comment => { await attach({ quote: frozen.quote, comment, source: frozen.source }); controller.cancel() },
       cancel: () => controller.cancel() }
-    fromSelection.current = request
     noteComposer.open(request)
   }
-  const target = controller.selection && !controller.composing ? surface() : null, request = noteComposer.current
+  const request = noteComposer.current, target = controller.selection && !controller.composing && !request ? surface() : null
   return <>
     <NoteBubble controller={controller} surface={target} onOpen={anchor => void open(anchor)} />
     {request ? <NoteComposer key={request.quote + request.anchor.x + request.anchor.y + request.comment} request={request} /> : null}
@@ -119,6 +132,12 @@ export function mountNotesOverlay(deps: {
   sessionId?(): string | null
   focusAgent?(agentId: string): Promise<void>
   attach(note: PromptNote): Promise<void>
+  preparing?(): boolean
+  recipient?(): string | null
+  nobody?(): boolean
+  shownName?(): string | null
+  /** Called whenever the target or its connection changes. */
+  onTarget?(listener: () => void): () => void
   /** Where the overlay lives so the page's styling reaches it; the document body when absent. */
   container?(): HTMLElement | null
 }): (() => void) | undefined {
@@ -137,7 +156,7 @@ export function mountNotesOverlay(deps: {
     }
     if (controller.hasLiveState()) flushSync(() => controller.syncSelection())
   })
-  root.render(<NotesOverlay controller={controller} surface={surface} attach={deps.attach} report={deps.report} />)
+  root.render(<NotesOverlay controller={controller} surface={surface} attach={deps.attach} recipient={deps.recipient} nobody={deps.nobody} binding={deps.binding} shownName={deps.shownName} onTarget={deps.onTarget} report={deps.report} />)
   const place = () => {
     const parent = overlayParent(document, deps.container?.() ?? null)
     if (parent instanceof HTMLDialogElement && parent.classList.contains("screenshot-editor")) {
@@ -315,6 +334,11 @@ export function mountNotesOverlay(deps: {
   })
   observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] })
   const disposeSelection = selectionLayer.mount(() => controller.composing)
+  const stopTargetUpdates = deps.onTarget?.(() => {
+    if (!active || controller.composing) return
+    selectionLayer.retarget()
+    if (needsTracking()) void controller.refresh().then(ensurePoll)
+  })
   let polling = false
   const ensurePoll = () => {
     if (!active || document.hidden || polling || timer !== undefined || !needsTracking()) return
@@ -346,10 +370,10 @@ export function mountNotesOverlay(deps: {
   wake()
   void poll()
   return () => {
-    active = false; clearFrameSelectionTimer(); cancelAnimationFrame(frame); if (timer) clearTimeout(timer); noteComposer.close(); controller.dispose(); observer.disconnect(); document.removeEventListener("load", onFrameLoad, true); document.removeEventListener("visibilitychange", onVisibility)
+    active = false; clearFrameSelectionTimer(); cancelAnimationFrame(frame); if (timer) clearTimeout(timer); noteComposer.close(); noteComposer.unsent.clear(); controller.dispose(); observer.disconnect(); document.removeEventListener("load", onFrameLoad, true); document.removeEventListener("visibilitychange", onVisibility)
     for (const type of moves) window.removeEventListener(type, wake, { capture: true })
     window.removeEventListener("pointerdown", pressStart, { capture: true }); window.removeEventListener("pointerup", settled, { capture: true }); window.removeEventListener("pointercancel", settled, { capture: true }); window.removeEventListener("keyup", settled, { capture: true }); window.removeEventListener("keydown", selectionKeyDown, { capture: true })
     window.removeEventListener("pointerdown", pressed, true); for (const doc of frames.keys()) unhookFrame(doc)
-    stopControllerWatch(); stopComposerWatch(); stopSurfaceUpdates(); stopControllerUpdates(); stopComposerUpdates(); stopSelectionUpdates(); disposeSelection(); root.unmount(); element.remove()
+    stopControllerWatch(); stopComposerWatch(); stopSurfaceUpdates(); stopControllerUpdates(); stopComposerUpdates(); stopSelectionUpdates(); stopTargetUpdates?.(); disposeSelection(); root.unmount(); element.remove()
   }
 }

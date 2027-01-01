@@ -2512,23 +2512,60 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     document.addEventListener("drop", drop)
     return () => { mark(null); document.removeEventListener("dragover", over); document.removeEventListener("dragleave", leave); document.removeEventListener("dragend", end); document.removeEventListener("drop", drop) }
   }, [])
+  // A workflow in front without a chosen step has nobody to note to. As on a desk with nothing in front, its machine's assistant is
+  // assigned, and the composer says so before the note is written (row 3404).
+  const noteFallbackMachine = recipientShown?.kind === "shell" && target.kind === "none" && targetWindow?.kind === "workflow" ? targetWindow.room.kernelId : null
+  const noteFallback = noteFallbackMachine ? stepRecipient(recipientState.current, { kind: "navigated", live: recipientLive,
+    focus: { kind: "shell", target: { kind: "newRoom", kernelId: noteFallbackMachine }, unfocusedDesk: true, machine: noteFallbackMachine } }) : null
+  const noteAssistant = noteFallback?.recipient.kind === "assistant" ? noteFallback.recipient.row : null
+  const noteFallbackTo = noteAssistant ? { id: assistantDraftId(noteAssistant), state: { ...noteFallback!, fixed: true }, name: humanTargetName(noteAssistant.name) || "Assistant" }
+    : noteFallback?.recipient.kind === "initialAssistant" && onEnsureDefaultAssistant ? { id: INITIAL_ASSISTANT_DRAFT_ID, state: { ...noteFallback, fixed: true }, name: "a new assistant" } : null
+  // The person's default assistant can live on another machine than the workflow: the line names the assistant's own.
+  const noteMachine = noteAssistant?.kernel_id ?? noteFallbackMachine
+  const noteMachineName = noteMachine ? kernels.byId[noteMachine as KernelId]?.name : undefined
+  // A Room that is loading, gone or hides its agents, or a workflow nobody can step in for: a note would have nowhere to go.
+  const noteNobody = target.kind === "none" && !activeAssistant && !noteFallbackTo
+  // What stands in the Prompt bar goes along to the assistant who gets the note, after what is already there.
+  const takeDraftAlong = (from: string, to: string) => {
+    const draftOf = (key: string) => drafts.current.get(key) ?? readPromptDraft(storage, principal, key), held = draftOf(from), there = draftOf(to)
+    if ((held.text.trim() || held.attachments.length) && put(to, { ...there, text: [there.text, held.text].filter(text => text.trim()).join("\n\n"), attachments: [...there.attachments, ...held.attachments] })) put(from, { text: "", attachments: [] })
+    if (attachmentLoads.current!.hasAny(from, draftKeyNow)) { moved.current.set(from, to); attachmentLoads.current!.move(from, to); syncAttachmentLoads() }
+  }
   // Like the capture overlay, the notes overlay outlives renders; it reads the draft and the kernel link of the current target.
-  const noteTarget = useRef({ id, addFiles, client: null as KernelLink | null, sessionId: null as string | null, scope: "" })
-  noteTarget.current.id = id; noteTarget.current.addFiles = addFiles; noteTarget.current.sessionId = room?.sessionId ?? null
-  noteTarget.current.scope = JSON.stringify([principal, room?.kernelId ?? null])
+  const noteTarget = useRef({ id, addFiles, takeDraftAlong, client: null as KernelLink | null, sessionId: null as string | null, scope: "", preparing: false, fallback: noteFallbackTo, recipient: null as string | null, nobody: noteNobody, shownName: null as string | null, listeners: new Set<() => void>() })
+  noteTarget.current.id = id; noteTarget.current.addFiles = addFiles; noteTarget.current.takeDraftAlong = takeDraftAlong; noteTarget.current.sessionId = room?.sessionId ?? null
+  // The person, not the machine: a press inside a window of another machine brings that machine in front, and its marked text stays the person's.
+  noteTarget.current.scope = principal
+  noteTarget.current.fallback = noteFallbackTo
+  noteTarget.current.recipient = noteFallbackTo ? `No step is chosen. This note goes to ${noteFallbackTo.name}${noteMachineName ? ` on ${noteMachineName}` : ""}.`
+    : noteFallbackMachine ? "No step is chosen. Choose a step to send this note." : null
+  noteTarget.current.nobody = noteNobody
+  noteTarget.current.shownName = matchedAssistantName || name || (firstDefaultAssistantMode ? "a new assistant" : target.kind === "newRoom" ? "a new Room" : null)
   useEffect(() => notes?.mount({
     client: () => noteTarget.current.client, binding: () => noteTarget.current.id, scope: () => noteTarget.current.scope, sessionId: () => noteTarget.current.sessionId,
     // A refused addition must reach the composer, which keeps the typed comment for another try.
+    preparing: () => noteTarget.current.preparing, recipient: () => noteTarget.current.recipient, nobody: () => noteTarget.current.nobody, shownName: () => noteTarget.current.shownName,
+    onTarget: listener => { const { listeners } = noteTarget.current; listeners.add(listener); return () => { listeners.delete(listener) } },
     attach: async note => {
-      if (!await noteTarget.current.addFiles([noteFile(note)], noteTarget.current.id)) throw new Error("The note was not added to the draft. Wait for any file still being attached, then send the note again.")
+      const { addFiles, id, fallback, nobody, recipient } = noteTarget.current
+      if (nobody) throw new Error(recipient ?? "Nobody can receive this note now. Choose an agent, then send the note again.")
+      const added = await addFiles([noteFile(note)], fallback?.id ?? id)
+      // The person sent the note to the assistant they were told: the prompt goes there too, and shows the note.
+      if (added && fallback && noteTarget.current.id === id) { noteTarget.current.takeDraftAlong(id, fallback.id); recipientState.current = fallback.state; redraw(value => value + 1) }
+      if (!added) throw new Error("The note was not added to the draft. Wait for any file still being attached, then send the note again.")
     },
     report: message => reportUiError("prompt-bar.overlay", message),
   }), [notes])
   // A selection is noted through the target's kernel link, so it is prepared whenever the target changes,
   // and again at growing intervals while the kernel is unreachable: the Room recovers on its own and this link must follow.
+  const noteTargetKey = promptDraftId(target)
   useEffect(() => {
-    noteTarget.current.client = null
+    const changed = (client: KernelLink | null, preparing: boolean) => {
+      Object.assign(noteTarget.current, { client, preparing })
+      for (const listener of noteTarget.current.listeners) listener()
+    }
     if (!notes) return
+    changed(null, true)
     let current = true, delay = noteRetryFirstMs, timer: ReturnType<typeof setTimeout> | undefined, pendingRetry = false
     const schedule = () => {
       if (!current) return
@@ -2539,8 +2576,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const prepare = () => {
       timer = undefined
       navigator.prompts.prepare(target)
-        .then(prepared => { if (current) noteTarget.current.client = prepared?.link ?? null })
-        .catch(() => { schedule() })
+        .then(prepared => { if (current) changed(prepared?.link ?? null, false) })
+        .catch(() => { if (current) noteTarget.current.preparing = false; schedule() })
     }
     const onVisibility = () => {
       if (typeof document === "undefined" || document.hidden) {
@@ -2553,7 +2590,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
     prepare()
     return () => { current = false; if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility); clearTimeout(timer) }
-  }, [notes, id])
+  }, [notes, id, noteTargetKey])
+  useEffect(() => { for (const listener of noteTarget.current.listeners) listener() }, [id, noteNobody, noteTarget.current.recipient, noteTarget.current.shownName])
   const captureRegion = async (event: Event) => {
     if (!capture) return
     setPanel(null)
