@@ -25,6 +25,20 @@ pub(super) fn build(
     scratch_parent: &Path,
     stopped: &AtomicBool,
 ) -> Result<Build, super::Failure> {
+    build_for_kernel(
+        directory,
+        scratch_parent,
+        stopped,
+        std::env::current_exe().ok().as_deref(),
+    )
+}
+
+fn build_for_kernel(
+    directory: &Path,
+    scratch_parent: &Path,
+    stopped: &AtomicBool,
+    executable: Option<&Path>,
+) -> Result<Build, super::Failure> {
     let root = fs::canonicalize(directory).map_err(|_| super::Failure { code: crate::local::AppDevPushFailureCode::SourceUnavailable, message: "App source directory is unavailable on this kernel. Restore this workspace path or use files put to place source there. A remote TUI can use /app dev on its client-side folder through package upload.".to_owned() })?;
     let limits = Limits::default();
     let manifest_path = root.join("app.json");
@@ -62,11 +76,7 @@ pub(super) fn build(
                 if !files.contains_key(name) {
                     let scratch = Scratch::new(scratch_parent)?;
                     let output = scratch.0.join("index.mjs");
-                    let tools = std::env::var_os("CHARIOX_APP_SDK_TOOLS")
-                        .map(PathBuf::from)
-                        .ok_or(
-                            "Set CHARIOX_APP_SDK_TOOLS to the installed pinned App SDK tools directory, or pre-bundle runtime.entry in bundle/, then retry.",
-                        )?;
+                    let builder = node_builder(executable)?;
                     let entry_src = match manifest["build"]["language"].as_str() {
                         Some("typescript") => "app.ts",
                         Some("javascript") => "app.js",
@@ -81,7 +91,7 @@ pub(super) fn build(
                     let node_bin = resolve_node_for_build(&scratch.0, stopped, deadline)?;
                     let mut command = Command::new(&node_bin);
                     command
-                        .arg(tools.join("build-node.mjs"))
+                        .arg(builder)
                         .arg(root.join(entry_src))
                         .arg(&output)
                         .current_dir(&root)
@@ -226,6 +236,26 @@ enum ProbeOutcome {
     Version(String),
     Failed,
     CandidateTimedOut,
+}
+
+fn node_builder(executable: Option<&Path>) -> Result<PathBuf, &'static str> {
+    if let Some(tools) = std::env::var_os("CHARIOX_APP_SDK_TOOLS") {
+        let path = PathBuf::from(tools).join("build-node.mjs");
+        return fs::canonicalize(path)
+            .ok()
+            .filter(|path| path.is_file())
+            .ok_or("Set CHARIOX_APP_SDK_TOOLS to the directory containing build-node.mjs.");
+    }
+    // Resolve the launcher link first so a running kernel uses its own release's SDK.
+    let kernel = executable.and_then(|path| fs::canonicalize(path).ok());
+    kernel
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|bin| bin.ends_with("bin"))
+        .and_then(Path::parent)
+        .map(|prefix| prefix.join("share/chariox/app-builder/app-sdk-tools/build-node.mjs"))
+        .filter(|path| path.is_file())
+        .ok_or("App builder missing. Please reinstall Chariox or set CHARIOX_APP_SDK_TOOLS.")
 }
 
 fn resolve_node_for_build(
@@ -607,7 +637,7 @@ mod tests {
         let custom_node = private_node_dir.join("node-custom");
         let marker = dir.path().join("custom-node-ran");
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v24.11.0; exit 0; fi\nprintf '%s' \"$0\" > '{}'\nout=\"$3\"\nprintf 'export const handlers = {{ register() {{}} }};\\n' > \"$out\"\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v24.11.0; exit 0; fi\nprintf '%s' \"$1\" > '{}'\nout=\"$3\"\nprintf 'export const handlers = {{ register() {{}} }};\\n' > \"$out\"\n",
             marker.display()
         );
         fs::write(&custom_node, script).unwrap();
@@ -637,6 +667,36 @@ mod tests {
             marker.exists(),
             "dev push must invoke the configured CHARIOX_NODE_BIN"
         );
+
+        // A release can be launched through a symlink outside its installation.
+        let release = dir.path().join("release");
+        let binary = release.join("bin/chariox-kernel");
+        let link = dir.path().join("chariox-kernel");
+        let installed = release.join("share/chariox/app-builder/app-sdk-tools/build-node.mjs");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"kernel").unwrap();
+        std::os::unix::fs::symlink(&binary, &link).unwrap();
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, b"// staged builder").unwrap();
+        assert_eq!(
+            node_builder(Some(&link)).unwrap(),
+            fs::canonicalize(tools.join("build-node.mjs")).unwrap()
+        );
+        std::env::set_var("CHARIOX_APP_SDK_TOOLS", release.join("missing"));
+        assert!(node_builder(Some(&link)).is_err());
+        std::env::remove_var("CHARIOX_APP_SDK_TOOLS");
+        build_for_kernel(&source, &scratch, &stopped, Some(&link))
+            .unwrap_or_else(|err| panic!("installed builder failed: {}", err.message));
+        assert_eq!(
+            PathBuf::from(fs::read_to_string(&marker).unwrap()),
+            fs::canonicalize(&installed).unwrap()
+        );
+        fs::remove_file(&installed).unwrap();
+        let err = build_for_kernel(&source, &scratch, &stopped, Some(&link))
+            .err()
+            .expect("an incomplete release must fail before invoking Node");
+        assert!(err.message.contains("reinstall"), "{}", err.message);
+        std::env::set_var("CHARIOX_APP_SDK_TOOLS", &tools);
 
         // Untrusted world-writable CHARIOX_NODE_BIN must be rejected BEFORE execution.
         let trap_marker = dir.path().join("trap-ran");
