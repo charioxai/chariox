@@ -78,7 +78,7 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="transcribing"] { background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--muted); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 14%, transparent); }
 .terminal-os .prompt-bar .send-button { width: var(--density-row); height: var(--density-row); border-radius: var(--radius-999); }
 .terminal-os .prompt-bar .send-button:disabled { border: var(--rule); background: color-mix(in srgb, var(--ink) 12%, var(--panel)); color: var(--muted); opacity: 1; }
-.terminal-os .prompt-bar .phone-model-trigger { max-width: 100%; min-width: 0; gap: var(--density-gap); height: var(--density-row); padding: 0 var(--density-pad-inline); border-radius: var(--radius-999); }
+.terminal-os .prompt-bar .phone-model-trigger { max-width: 100%; min-width: 0; gap: var(--density-gap); height: var(--density-row); padding: 0 var(--density-pad-inline); border-radius: var(--radius-999); text-align: left; }
 .terminal-os .prompt-bar .phone-model-trigger-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .prompt-bar .phone-model-details { display: inline-flex; flex: 0 0 auto; align-items: center; gap: var(--density-gap); min-width: 0; max-width: 100%; }
 .terminal-os .prompt-bar .phone-model-effort { display: inline-flex; min-width: 0; }

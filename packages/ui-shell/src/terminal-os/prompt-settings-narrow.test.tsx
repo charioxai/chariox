@@ -522,6 +522,7 @@ test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter s
           "longest": { id: "longest", name: "DeepSeek V4.1 Flash 1214 Free", status: "active", variants: { high: {} } },
           "hyphen": { id: "hyphen", name: "MiMo-V2.6-Flash", status: "active", variants: { high: {} }, service_tiers: [{ id: "fast", name: "Fast" }] },
           "raw-id": { id: "raw-id", name: "claude_sonnet_5_5_20260101_raw", status: "active", variants: { high: {} }, service_tiers: [{ id: "fast", name: "Fast" }] },
+          "mimo-free": { id: "mimo-free", name: "MiMo-V2.6-Flash Free", status: "active", variants: {} },
         },
       }],
     }
@@ -529,11 +530,13 @@ test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter s
     const empty = createStore(new Map())
     let root = null
     export function mount(surface, modelId, fastOn) {
-      const serviceTier = fastOn ? "fast" : "standard"
-      const config = { provider: "claude-p", accountProfile: "drill", model: modelId, effort: "high", serviceTier, mode: "build", permission: "yolo", worktree: "/tmp/work", workspaceId: "/tmp/work" }
+      const hasEffort = modelId !== "mimo-free"
+      const serviceTier = fastOn ? "fast" : (hasEffort ? "standard" : null)
+      const effort = hasEffort ? "high" : null
+      const config = { provider: "claude-p", accountProfile: "drill", model: modelId, effort, serviceTier, mode: "build", permission: "yolo", worktree: "/tmp/work", workspaceId: "/tmp/work" }
       const launch = {
         target: { workspace_id: "/tmp/work", worktree_id: "/tmp/work", directory: "/tmp/work", repository_state: "ready" },
-        defaults: { provider: "claude-p", model: modelId, effort: "high" },
+        defaults: { provider: "claude-p", model: modelId, effort },
         catalog: { catalog, accounts: [account], revisions: null },
         projects: [{ id: "p1", name: "work", kind: "default", workspace_id: "/tmp/work", status: "active" }],
         worktrees: { workspaceId: "/tmp/work", list: [{ path: "/tmp/work", branch: "main", label: null, current: true }], empty: false },
@@ -556,7 +559,7 @@ test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter s
       }
       const agent = { kernelId: "k1", sessionId: "r1", agentId: "a1" }
       const settingsEl = surface === "newRoom"
-        ? createElement(NewRoomPromptSettings, { navigator, preferred: "k1", selection: { kernel: "k1", picks: { provider: "claude-p", model: modelId, variant: "high", serviceTier: fastOn ? "fast" : "standard" } }, change: () => {}, picked: () => {}, openNewRoom: () => {}, phone: true, assistantMode: true })
+        ? createElement(NewRoomPromptSettings, { navigator, preferred: "k1", selection: { kernel: "k1", picks: { provider: "claude-p", model: modelId, variant: effort, serviceTier } }, change: () => {}, picked: () => {}, openNewRoom: () => {}, phone: true, assistantMode: true })
         : createElement(PromptSettings, { navigator, agent, kernelName: "studio-worker-eu-west (20A7)", working: false, phone: true, assistantMode: surface === "assistant" })
       root ??= createRoot(document.querySelector("#mount"))
       flushSync(() => {
@@ -703,6 +706,43 @@ test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter s
         r.row.slice(1).forEach((next, i) => assert.ok(r.row[i]!.r <= next.l + 0.5, `no overlap between ${r.row[i]!.label} and ${next.label}, ${ctx}`))
       }
     }
+  }
+
+  // Two-line phone model name without an effort line ("MiMo-V2.6-Flash Free"): left-aligned beside the provider icon on Room agent, Assistant, and New Room alike.
+  await tab.setViewportSize({ width: 390, height: 700 })
+  for (const surface of ["agent", "assistant", "newRoom"] as const) {
+    await tab.evaluate(([s, m, f]) => {
+      (window as unknown as { Row2992PhoneLive: { mount: (s: string, m: string, f: boolean) => void } }).Row2992PhoneLive.mount(s, m, f)
+    }, [surface, "mimo-free", false] as const)
+    await tab.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+    const align = await tab.evaluate(() => {
+      const btn = document.querySelector<HTMLElement>(".phone-model-trigger")!
+      const icon = btn.querySelector<HTMLElement>(".provider-icon")!
+      const name = btn.querySelector<HTMLElement>(".phone-model-trigger-name")!
+      const range = document.createRange()
+      range.selectNodeContents(name)
+      const rects = [...range.getClientRects()].filter(rect => rect.width > 0.5 && rect.height > 0.5)
+      const byLine = new Map<number, { left: number; right: number }>()
+      for (const rect of rects) {
+        const y = Math.round(rect.top)
+        const prev = byLine.get(y)
+        byLine.set(y, prev ? { left: Math.min(prev.left, rect.left), right: Math.max(prev.right, rect.right) } : { left: rect.left, right: rect.right })
+      }
+      const lines = [...byLine.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v)
+      return {
+        textAlign: getComputedStyle(name).textAlign,
+        iconR: icon.getBoundingClientRect().right,
+        nameL: name.getBoundingClientRect().left,
+        lines,
+        btnH: btn.getBoundingClientRect().height,
+      }
+    })
+    const ctx = `390px ${surface} mimo-free: ${JSON.stringify(align)}`
+    assert.equal(align.lines.length, 2, `MiMo-V2.6-Flash Free wraps to 2 lines without an effort line, ${ctx}`)
+    assert.equal(align.textAlign, "left", `2-line phone name without effort line is left-aligned, ${ctx}`)
+    assert.ok(align.iconR <= align.lines[0]!.left + 1, `line 1 stands beside the provider icon, ${ctx}`)
+    assert.ok(Math.abs(align.lines[1]!.left - align.lines[0]!.left) <= 1, `line 2 starts at the same left edge as line 1 (not centered), ${ctx}`)
+    assert.ok(align.btnH >= 44 && align.btnH <= 44.5, `button keeps 44px height, ${ctx}`)
   }
   await tab.close()
 })
