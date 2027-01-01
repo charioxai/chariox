@@ -2157,4 +2157,37 @@ mod tests {
             b"old-outbound-file"
         );
     }
+
+    #[test]
+    fn row3383_damaged_transferred_vault_key_does_not_block_bootstrap_and_keeps_vault_locked() {
+        use sha2::{Digest, Sha256};
+
+        let state_dir = TestTempDir::new("row3383-transferred-vault-key");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::CharioxEncrypted;
+        let vault_path = state_dir.join("vault.json");
+        config.user_config.credential_vault.path = vault_path.display().to_string();
+        std::fs::write(&vault_path, b"{\"version\":1}").expect("seed vault file");
+        let target_namespace = format!("{:x}", Sha256::digest(config.daemon_id.as_bytes()));
+        let envelope_path = state_dir.join(format!(
+            "vault.json.managed-context-key-{target_namespace}.json"
+        ));
+        std::fs::write(&envelope_path, b"{corrupt-transferred-vault-key")
+            .expect("seed corrupt transferred vault key envelope");
+
+        let _app = DaemonApp::bootstrap(config)
+            .expect("damaged transferred Vault key file must not block startup");
+        assert_eq!(
+            std::fs::read(&envelope_path).expect("damaged envelope must remain untouched"),
+            b"{corrupt-transferred-vault-key"
+        );
+        let status = crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault status should remain readable while locked");
+        assert!(
+            !status.unlocked,
+            "Vault must remain locked when its transferred key file is damaged"
+        );
+    }
 }
