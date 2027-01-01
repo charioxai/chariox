@@ -557,7 +557,8 @@ exit 0
   assert.equal(runUserInstall().status, 0);
   assert.equal(await realpath(current), first);
 
-  // The SDK alone can change between builds of the same kernel.
+  // Update a stopped installation. The systemctl fixture has no running kernel to reload.
+  await rm(join(root, 'service-active'));
   await writeFile(join(options.output, source), 'updated SDK');
   const update = runUserInstall();
   assert.equal(update.status, 0, update.stderr);
