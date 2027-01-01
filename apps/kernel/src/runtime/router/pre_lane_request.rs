@@ -57,7 +57,7 @@ impl CommandRouter {
             )),
         )?;
         match response {
-            LocalDaemonResponse::ManagedContextTransferStarted { status } => Ok(status),
+            LocalDaemonResponse::ManagedContextTransferStarted { status, .. } => Ok(status),
             _ => Err(DaemonError::LocalTransport {
                 operation: "agent_machine_install",
                 message: "unexpected response starting managed context transfer".into(),
@@ -92,7 +92,7 @@ impl CommandRouter {
             ),
         )?;
         match response {
-            LocalDaemonResponse::ManagedContextTransferStatus { status } => Ok(status),
+            LocalDaemonResponse::ManagedContextTransferStatus { status, .. } => Ok(status),
             _ => Err(DaemonError::LocalTransport {
                 operation: "agent_machine_install",
                 message: "unexpected response reading managed context transfer status".into(),

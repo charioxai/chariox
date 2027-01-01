@@ -32,6 +32,7 @@ pub fn complete_outbound_operation(
     context_id: &str,
     artifact_root: &Path,
     result: ManagedContextOutboundTransferResult,
+    copy_summary: Option<String>,
 ) {
     // MP-08: retain archive, capability and target transfer binding if the final
     // durable write fails. After restart retry queries that exact target receipt.
@@ -39,7 +40,11 @@ pub fn complete_outbound_operation(
         status.phase = ManagedContextOutboundOperationPhase::Completed;
         status.accepted_bytes = result.package_size_bytes;
         status.package_size_bytes = result.package_size_bytes;
-        status.receipt = Some(result.receipt.into());
+        let mut receipt = ManagedContextOutboundImportReceipt::from(result.receipt);
+        if receipt.destination.is_some() {
+            receipt.copy_summary = copy_summary;
+        }
+        status.receipt = Some(receipt);
         status.failure_code = None;
         status.failure_message = None;
         status.retryable = false;

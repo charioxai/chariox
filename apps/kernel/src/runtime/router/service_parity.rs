@@ -700,9 +700,7 @@ impl CommandRouter {
                         "provide exactly one of `ticket` or `owner_managed`",
                     ));
                 }
-                // `owner_managed` transfers require `interactive: true` so the kernel runs its
-                // native owner confirmation and Vault unlock gate; `ticket` transfers stay
-                // non-interactive and preserve Vault-locked refusals.
+                // Copy selects an owner transfer. Vault unlock still needs the person.
                 let interactive = owner_managed.is_some();
                 (
                     machine,

@@ -320,23 +320,6 @@ impl KernelRuntimeOwnedState {
                 ));
             }
         }
-        // MP-11: bind both review forms to the enrolled human, while leaving
-        // every other credential/operation owner and session membership intact.
-        let review_owner =
-            if super::super::owner_context_review::is_owner_context_review(&interaction) {
-                if kernel_operation_owner.or(terminal_credential_owner)
-                    != Some(session.owner_user_id())
-                {
-                    return Err(interaction_error("Copy review requires the session owner"));
-                }
-                Some(self.owner_context_review_owner(session.owner_user_id()))
-            } else {
-                None
-            };
-        let kernel_operation_owner =
-            kernel_operation_owner.map(|owner| review_owner.as_deref().unwrap_or(owner));
-        let terminal_credential_owner =
-            terminal_credential_owner.map(|owner| review_owner.as_deref().unwrap_or(owner));
         // MP-08 / MP-10 / MP-11: a restart or cancelled launch can leave a
         // projected Vault card without a responder. Retire only an abandoned
         // Vault card for this subject; never replace a live decision.

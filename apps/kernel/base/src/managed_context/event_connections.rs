@@ -28,6 +28,21 @@ pub struct EventConnectionRecord {
     status: EventConnectionStatus,
 }
 
+impl EventConnectionRecord {
+    pub(super) fn copy_name(&self) -> String {
+        connection_name(&self.generator_id)
+    }
+}
+
+fn connection_name(generator_id: &str) -> String {
+    let name = crate::event_connection::known_generator_name(generator_id);
+    if name == generator_id {
+        "Event connection".to_string()
+    } else {
+        format!("{name} connection")
+    }
+}
+
 impl std::fmt::Debug for EventConnectionRecord {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -111,7 +126,10 @@ pub fn export_selected(
                 }
                 _ => Err(refusal(
                     "event_connection_not_ready",
-                    "a selected event connection is not ready to copy",
+                    format!(
+                        "{} is not ready to copy. Finish connecting it on this machine first.",
+                        connection_name(&connection.generator_id)
+                    ),
                 )),
             }
         })
@@ -342,11 +360,11 @@ fn rollback_locked(
     Ok(())
 }
 
-fn refusal(code: &'static str, message: &'static str) -> DaemonError {
+fn refusal(code: &'static str, message: impl Into<String>) -> DaemonError {
     DaemonError::ManagedContext {
         code,
         operation: "managed context event connections",
-        message: message.to_string(),
+        message: message.into(),
         retryable: false,
     }
 }

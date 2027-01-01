@@ -520,6 +520,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("no enrollment credential"));
+        let mut foreign = source;
+        foreign.user_id = Some("different-owner".into());
+        let err = authorize_import_ticket(&config, &foreign, "source", &plan, &destination)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("account, user or key does not match"),
+            "{err}"
+        );
     }
     #[test]
     fn mp08_mp11_owner_destination_rejects_ambiguous_and_foreign_bindings() {

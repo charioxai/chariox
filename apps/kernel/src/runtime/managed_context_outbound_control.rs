@@ -49,7 +49,7 @@ pub(crate) fn execute_managed_context_outbound_request(
     );
     if let Some(mut fields) = ids {
         let outcome = match &result {
-            Ok(LocalDaemonResponse::ManagedContextTransferStarted { status }) => {
+            Ok(LocalDaemonResponse::ManagedContextTransferStarted { status, .. }) => {
                 fields["context_id"] = serde_json::json!(status.context_id);
                 fields["phase"] = serde_json::to_value(status.phase).unwrap_or_default();
                 "managed context transfer start answered"
@@ -159,7 +159,12 @@ fn run_managed_context_outbound_request(
                 }),
                 request.interactive,
             )?;
-            Ok(LocalDaemonResponse::ManagedContextTransferStarted { status })
+            let mut status = status;
+            let copy_summary = take_local_copy_summary(&mut status);
+            Ok(LocalDaemonResponse::ManagedContextTransferStarted {
+                status,
+                copy_summary,
+            })
         }
         LocalDaemonRequest::GetManagedContextTransferStatus(request) => {
             store.authorize_status_owner(&config, &request.context_id)?;
@@ -175,7 +180,12 @@ fn run_managed_context_outbound_request(
                         ),
                         retryable: false,
                     })?;
-            Ok(LocalDaemonResponse::ManagedContextTransferStatus { status })
+            let mut status = status;
+            let copy_summary = take_local_copy_summary(&mut status);
+            Ok(LocalDaemonResponse::ManagedContextTransferStatus {
+                status,
+                copy_summary,
+            })
         }
         _ => Err(DaemonError::LocalTransport {
             operation: "managed context outbound control",
@@ -206,11 +216,76 @@ fn authorize_source_user(config: &DaemonConfig, caller_user_id: &str) -> Result<
     Ok(())
 }
 
+// Both the status and the public receipt reject unknown fields. Keep the
+// optional display text on the local envelope so existing readers can ignore it.
+fn take_local_copy_summary(
+    status: &mut crate::managed_context::outbound_service::ManagedContextOutboundOperationStatus,
+) -> Option<String> {
+    let receipt = status.receipt.as_mut()?;
+    let summary = receipt.copy_summary.take();
+    if status.phase
+        == crate::managed_context::outbound_service::ManagedContextOutboundOperationPhase::Completed
+        && receipt.destination.is_some()
+    {
+        summary
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::PersistedCloudRelayProfile;
+
+    #[test]
+    fn only_a_completed_local_owner_copy_shows_the_summary() {
+        use crate::managed_context::outbound_service::{
+            ManagedContextOutboundOperationPhase as Phase, ManagedContextOutboundOperationStatus,
+        };
+        use crate::managed_context::owner_managed::OwnerManagedDestination;
+        #[derive(serde::Deserialize)]
+        enum PreviousResponse {
+            ManagedContextTransferStatus {
+                status: ManagedContextOutboundOperationStatus,
+            },
+        }
+
+        let destination = OwnerManagedDestination::OwnerManagedMachine {
+            machine_id: "studio".into(),
+            kernel_id: "target".into(),
+        };
+        let mut status: ManagedContextOutboundOperationStatus = serde_json::from_value(serde_json::json!({
+            "contextId": "id", "planDigest": "plan", "phase": "completed", "acceptedBytes": 1,
+            "packageSizeBytes": 1, "retryable": false, "updatedAtMs": 1,
+            "receipt": {
+                "destination": destination, "transferId":"transfer", "archiveSha256":"archive",
+                "planDigest":"plan", "development":{"kind":"empty"}, "kernelContext":{"kind":"empty"},
+                "receiptSha256":"receipt", "copySummary":"GitHub connection copied to Studio"
+            }
+        })).unwrap();
+        let mut failed = status.clone();
+        failed.phase = Phase::Failed;
+        assert!(take_local_copy_summary(&mut failed).is_none());
+        let mut managed = status.clone();
+        managed.receipt.as_mut().unwrap().destination = None;
+        assert!(take_local_copy_summary(&mut managed).is_none());
+        let copy_summary = take_local_copy_summary(&mut status);
+        let wire = serde_json::to_value(LocalDaemonResponse::ManagedContextTransferStatus {
+            status: status.clone(),
+            copy_summary,
+        })
+        .unwrap();
+        let local = &wire["ManagedContextTransferStatus"];
+        assert_eq!(local["copySummary"], "GitHub connection copied to Studio");
+        assert!(local["status"]["receipt"].get("copySummary").is_none());
+        let PreviousResponse::ManagedContextTransferStatus { status: read } =
+            serde_json::from_value(wire).unwrap();
+        assert_eq!(read, status);
+        status.receipt = None;
+        assert!(take_local_copy_summary(&mut status).is_none());
+    }
 
     #[test]
     fn source_transfer_allows_only_the_local_owner_or_cloud_owner() {
@@ -355,7 +430,12 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(code(start("connection-a")), "event_connection_not_ready");
+        let pending = start("connection-a");
+        assert!(
+            pending.to_string().contains("GitHub connection"),
+            "{pending}"
+        );
+        assert_eq!(code(pending), "event_connection_not_ready");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

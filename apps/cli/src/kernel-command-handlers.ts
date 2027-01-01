@@ -66,7 +66,7 @@ export async function handleKernelSlashCommand(
       return
     }
     const status = await deps.getContextTransferStatus(args[0]!)
-    const message = status.failureMessage || `Copy ${status.contextId}: ${status.phase}`
+    const message = status.failureMessage || status.copySummary || `Copy ${status.contextId}: ${status.phase}`
     deps.appendNotice(message)
     deps.flashFooter(message, status.phase === "failed" ? "error" : "info")
     return

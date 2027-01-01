@@ -329,6 +329,7 @@ pub fn request_waits(request: &LocalDaemonRequest) -> bool {
         ),
         R::Store(store) => matches!(store, StoreRequest::Install { .. }),
         // Accounts, access, deleting for good, and work that later runs without the owner.
+        R::StartManagedContextTransfer(copy) if copy.owner_managed.is_some() => true,
         R::ExportDebugBundle(_)
         | R::ApproveBrowserImport(_)
         | R::RegisterCredential(_)

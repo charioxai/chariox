@@ -201,7 +201,6 @@ pub mod contact_sync;
 pub mod legacy_room_owner;
 pub mod metadata_utility_scratch;
 pub mod native_catalog_refresh;
-pub mod owner_context_review;
 pub mod owner_view;
 pub mod person_contacts;
 pub mod person_doc;
@@ -2519,17 +2518,29 @@ impl crate::managed_context::ManagedContextRuntimePort for KernelRuntimeState {
         KernelRuntimeState::project_name_for_export(self, project_id)
     }
 
-    fn review_credential_free_owner_context<'a>(
-        &'a self,
-        plan: &'a crate::managed_context::package::ManagedContextPlanBinding,
-        target_machine_id: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DaemonError>> + Send + 'a>>
-    {
-        Box::pin(KernelRuntimeState::review_credential_free_owner_context(
-            self,
-            plan,
-            target_machine_id,
-        ))
+    fn copy_destination_name(&self, target: &str) -> String {
+        let (machines, kernels) = self.owned.notification_inventory_projection.snapshot();
+        let name = kernels
+            .iter()
+            .filter(|k| k.machine_id == target)
+            .filter_map(|k| k.machine_alias.as_deref())
+            .chain(
+                machines
+                    .iter()
+                    .filter(|m| m.machine_id == target)
+                    .flat_map(|m| {
+                        [
+                            m.machine_alias.as_deref(),
+                            m.os_machine_name.as_deref(),
+                            Some(m.display_name.as_str()),
+                        ]
+                        .into_iter()
+                        .flatten()
+                    }),
+            )
+            .map(str::trim)
+            .find(|name| !name.is_empty() && !name.chars().any(char::is_control));
+        name.unwrap_or("your other machine").to_string()
     }
 
     fn vault_for_login_export<'a>(
