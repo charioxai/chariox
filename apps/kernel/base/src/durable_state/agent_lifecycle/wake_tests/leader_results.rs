@@ -316,3 +316,37 @@ fn later_explicit_results_supersede_inbox_only() {
         .unwrap()
         .is_some());
 }
+
+#[test]
+fn an_inherited_inbox_only_brief_cannot_silence_a_separate_requested_result() {
+    let mut f = Fixture::new();
+    brief(&f, true, "p", "quiet", "inbox_only");
+    f.create("old", "timer", Some(2000), None);
+    f.wait_on(&["old"]);
+    f.apply(Operation::BeginAssigned {
+        room: "room".into(),
+        agent: "agent".into(),
+        owner: "owner".into(),
+        prompt: "other".into(),
+        run: Some("run".into()),
+        now: 1200,
+        notify: finish_notice::Notify::Results,
+    });
+    wait(&f, "other", "other", "old");
+    reopen(&mut f);
+    wake(&f, 2000, "w2");
+    let id = "task-terminal-other";
+    let facts = {
+        let mut db = f.store.lock_connection("test.mixed_takeover").unwrap();
+        let tx = db.transaction().unwrap();
+        peer_notice::facts(&tx, "room", "agent", id, Some("north"))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(facts.notify, Some(finish_notice::Notify::Results));
+    let mut payload = json!({"success":true});
+    peer_notice::attach(&facts, transitions::EndHeardBy::Creator, "lead", &mut payload);
+    let entry = occurrence("garden", "lead", "south/room/agent", id, "peer_event", payload);
+    f.apply(Operation::Occur(entry));
+    assert!(f.store.agent_delivery_front("garden", "lead").unwrap().is_some());
+}
