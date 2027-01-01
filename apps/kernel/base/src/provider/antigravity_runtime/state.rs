@@ -129,6 +129,10 @@ pub struct AntigravityScheduledTimer {
     pub prompt: String,
     pub spec: AntigravityScheduleSpec,
     pub started_at_ms: u64,
+    /// True when `spec` is an invented 60s fallback because the provider's schedule arguments
+    /// could not be parsed/validated; such entries must never be dropped as "already fired".
+    #[serde(default)]
+    pub due_time_invented: bool,
 }
 
 /// Durable timer or repeating schedule handed over from an Antigravity timer-only pause to the

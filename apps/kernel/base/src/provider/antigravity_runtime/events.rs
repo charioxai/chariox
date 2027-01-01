@@ -1276,10 +1276,13 @@ fn parse_schedule_timer(
         .or_else(|| input.get("is_daemon"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let spec = if let Some(secs) = duration_secs {
-        AntigravityScheduleSpec::OneShot {
-            due_at_ms: started_at_ms.saturating_add(secs.max(1).saturating_mul(1_000)),
-        }
+    let (spec, due_time_invented) = if let Some(secs) = duration_secs {
+        (
+            AntigravityScheduleSpec::OneShot {
+                due_at_ms: started_at_ms.saturating_add(secs.max(1).saturating_mul(1_000)),
+            },
+            false,
+        )
     } else if let Some(expr) = cron_expr {
         let normalized = normalize_provider_cron_expression(expr);
         let timezone = detect_local_iana_timezone();
@@ -1292,9 +1295,12 @@ fn parse_schedule_timer(
                     "cron_expression": expr,
                 }),
             );
-            AntigravityScheduleSpec::OneShot {
-                due_at_ms: started_at_ms.saturating_add(DEFAULT_SCHEDULE_FALLBACK_MS),
-            }
+            (
+                AntigravityScheduleSpec::OneShot {
+                    due_at_ms: started_at_ms.saturating_add(DEFAULT_SCHEDULE_FALLBACK_MS),
+                },
+                true,
+            )
         } else if let Err(error) = WorkflowScheduleTrigger::cron(&normalized, &timezone).validate()
         {
             crate::logging::warn_with_fields(
@@ -1308,21 +1314,30 @@ fn parse_schedule_timer(
                     "error": error,
                 }),
             );
-            AntigravityScheduleSpec::OneShot {
-                due_at_ms: started_at_ms.saturating_add(DEFAULT_SCHEDULE_FALLBACK_MS),
-            }
+            (
+                AntigravityScheduleSpec::OneShot {
+                    due_at_ms: started_at_ms.saturating_add(DEFAULT_SCHEDULE_FALLBACK_MS),
+                },
+                true,
+            )
         } else {
-            AntigravityScheduleSpec::Cron {
-                expression: normalized,
-                timezone,
-                max_iterations,
-                is_daemon,
-            }
+            (
+                AntigravityScheduleSpec::Cron {
+                    expression: normalized,
+                    timezone,
+                    max_iterations,
+                    is_daemon,
+                },
+                false,
+            )
         }
     } else {
-        AntigravityScheduleSpec::OneShot {
-            due_at_ms: started_at_ms.saturating_add(DEFAULT_SCHEDULE_FALLBACK_MS),
-        }
+        (
+            AntigravityScheduleSpec::OneShot {
+                due_at_ms: started_at_ms.saturating_add(DEFAULT_SCHEDULE_FALLBACK_MS),
+            },
+            true,
+        )
     };
     AntigravityScheduledTimer {
         tool_call_id: tool_call_id.to_string(),
@@ -1330,6 +1345,7 @@ fn parse_schedule_timer(
         prompt,
         spec,
         started_at_ms,
+        due_time_invented,
     }
 }
 
@@ -1360,6 +1376,7 @@ fn upsert_schedule_call(
             .is_some()
         {
             existing.spec = parsed.spec;
+            existing.due_time_invented = parsed.due_time_invented;
         }
     } else {
         state.active_schedule_calls.push(parsed);

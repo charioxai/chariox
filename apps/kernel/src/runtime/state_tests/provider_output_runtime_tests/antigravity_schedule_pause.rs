@@ -2085,12 +2085,16 @@ async fn row3051_review_point2_workflow_step_arms_timer_before_missing_output_fo
             "cron-only",
             r#"{"CronExpression": "*/5 * * * *", "Prompt": "workflow cron wake"}"#,
         ),
+        (
+            "cron-bounded",
+            r#"{"CronExpression": "*/5 * * * *", "MaxIterations": 2, "Prompt": "workflow bounded cron wake"}"#,
+        ),
     ] {
         let worktree =
             crate::test_support::TestWorktree::new(&format!("row3051-review-p2-{case_name}"));
         let mut config = crate::config::DaemonConfig::for_tests();
         config.room_agent_tools = true;
-        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
         let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
             .create_session(worktree.session_request())
             .unwrap();
@@ -2191,13 +2195,23 @@ async fn row3051_review_point2_workflow_step_arms_timer_before_missing_output_fo
             .apply_owned_structured_output_batch(&room_id, &run_id, Vec::new(), settle_batch)
             .await
             .unwrap();
-        // Wait past WORKFLOW_MISSING_OUTPUT_SETTLE_QUIET_FOR (STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 50ms)
-        // so settle_owned_provider_prompt proceeds through the missing-output follow-up check rather than
-        // deferring for quiet.
-        tokio::time::sleep(std::time::Duration::from_millis(
-            crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 75,
-        ))
-        .await;
+        // Wait for the provider output quiet predicate itself (not a tight fixed sleep) so
+        // settle_owned_provider_prompt proceeds through the missing-output follow-up check
+        // reliably even under heavy host load.
+        let quiet_window = std::time::Duration::from_millis(
+            crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 50,
+        );
+        let quiet_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !runtime
+            .owned
+            .prompt_output_quiet_after_response(&run_id, quiet_window)
+        {
+            assert!(
+                std::time::Instant::now() < quiet_deadline,
+                "case {case_name}: provider output did not reach quiet window before settlement"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
 
         // Settle through the REAL `provider_prompt_settlement_runtime.rs` path (which runs
         // `prepare_follow_up` before `settle_agent_task`).
@@ -2233,16 +2247,277 @@ async fn row3051_review_point2_workflow_step_arms_timer_before_missing_output_fo
             .durable_state_store
             .agent_wakes(Some(&room_id), Some(&agent_id))
             .unwrap();
-        assert!(
-            wakes
-                .iter()
-                .any(|w| w.kind == "timer" && w.state == "scheduled"),
-            "case {case_name}: workflow step must arm a durable timer wake: {wakes:?}"
-        );
+        let timer_wake = wakes
+            .iter()
+            .find(|w| w.kind == "timer" && w.state == "scheduled")
+            .unwrap_or_else(|| {
+                panic!("case {case_name}: workflow step must arm a durable timer wake: {wakes:?}")
+            })
+            .clone();
         assert!(
             snap.agent_triggers().is_empty(),
             "case {case_name}: workflow step must not leak an orphaned standalone AgentTrigger"
         );
+
+        if case_name == "cron-only" {
+            assert!(
+                timer_wake.detail.get("is_daemon").is_none(),
+                "workflow cron wake must not carry unused is_daemon field: {:?}",
+                timer_wake.detail
+            );
+            let due1 = timer_wake
+                .next_due_ms
+                .expect("workflow cron wake must have first due time");
+            runtime
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::FireWakes { now: due1 })
+                .unwrap();
+            let wake_after_1 = runtime
+                .owned
+                .durable_state_store
+                .agent_wakes(Some(&room_id), Some(&agent_id))
+                .unwrap()
+                .into_iter()
+                .find(|w| w.id == timer_wake.id)
+                .unwrap();
+            assert_eq!(wake_after_1.state, "scheduled");
+            assert_eq!(wake_after_1.fire_count, 1);
+            let due2 = wake_after_1
+                .next_due_ms
+                .expect("workflow cron wake must schedule a second firing");
+            assert!(due2 > due1, "second due time must advance past first");
+            let events_1: Vec<_> = runtime
+                .owned
+                .durable_state_store
+                .agent_inbox(&room_id, &agent_id, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.source_id == timer_wake.id)
+                .collect();
+            assert_eq!(events_1.len(), 1);
+            runtime
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::Ack {
+                    room: room_id.clone(),
+                    agent: agent_id.clone(),
+                    sequence: events_1[0].sequence,
+                    handled: true,
+                    now: due1 + 1_000,
+                    reader: None,
+                })
+                .unwrap();
+
+            // Cold restart between fire #1 and fire #2 must neither lose nor double a firing.
+            drop(agy);
+            drop(runtime);
+            drop(app);
+            let restarted_app = crate::test_support::bootstrap_after_test_owner_exit(config).await;
+            let restarted = owned_runtime_state(&Arc::new(Mutex::new(restarted_app))).await;
+            let reopened = &restarted.owned.durable_state_store;
+            reopened
+                .agent_lifecycle(Operation::FireWakes { now: due1 + 1_000 })
+                .unwrap();
+            let after_early: Vec<_> = reopened
+                .agent_inbox(&room_id, &agent_id, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.source_id == timer_wake.id)
+                .collect();
+            assert_eq!(
+                after_early.len(),
+                1,
+                "restart before due2 must not double fire #1"
+            );
+
+            // Fire #2 after restart advances to due3.
+            reopened
+                .agent_lifecycle(Operation::FireWakes { now: due2 })
+                .unwrap();
+            let wake_after_2 = reopened
+                .agent_wakes(Some(&room_id), Some(&agent_id))
+                .unwrap()
+                .into_iter()
+                .find(|w| w.id == timer_wake.id)
+                .unwrap();
+            assert_eq!(wake_after_2.state, "scheduled");
+            assert_eq!(wake_after_2.fire_count, 2);
+            let due3 = wake_after_2
+                .next_due_ms
+                .expect("unbounded workflow cron wake must stay scheduled after fire #2");
+            assert!(due3 > due2);
+            let events_2: Vec<_> = reopened
+                .agent_inbox(&room_id, &agent_id, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.source_id == timer_wake.id)
+                .collect();
+            assert_eq!(events_2.len(), 2);
+
+            // Workflow step finishes with its final output -> no third firing occurs.
+            let wf_task = reopened
+                .agent_tasks(Some(&room_id), Some(&agent_id))
+                .unwrap()
+                .into_iter()
+                .find(|t| t.task_id == timer_wake.task_id)
+                .unwrap();
+            reopened
+                .agent_lifecycle(Operation::Attempt {
+                    room: room_id.clone(),
+                    agent: agent_id.clone(),
+                    sequence: events_2[1].sequence,
+                    prompt: "wf-step-final-output".into(),
+                    target: None,
+                    run: Some(run_id.clone()),
+                    now: due2 + 1_000,
+                    work: None,
+                    through: events_2[1].sequence,
+                })
+                .unwrap();
+            reopened
+                .agent_lifecycle(Operation::Begin {
+                    owner: wf_task.owner_user_id.clone(),
+                    room: room_id.clone(),
+                    agent: agent_id.clone(),
+                    prompt: "wf-step-final-output".into(),
+                    run: Some(run_id.clone()),
+                    now: due2 + 1_500,
+                })
+                .unwrap();
+            reopened
+                .agent_lifecycle(Operation::BindSubmission {
+                    room: room_id.clone(),
+                    agent: agent_id.clone(),
+                    sequence: events_2[1].sequence,
+                    prompt: "wf-step-final-output".into(),
+                    target: None,
+                    run: run_id.clone(),
+                    submit_epoch: 1,
+                    now: due2 + 1_600,
+                    before_send: true,
+                })
+                .unwrap();
+            reopened
+                .agent_lifecycle(Operation::Settle {
+                    room: room_id.clone(),
+                    agent: agent_id.clone(),
+                    prompt: "wf-step-final-output".into(),
+                    run: run_id.clone(),
+                    has_answer: true,
+                    cancelled: false,
+                    now: due2 + 2_000,
+                })
+                .unwrap();
+            let done_task = reopened
+                .agent_tasks(Some(&room_id), Some(&agent_id))
+                .unwrap()
+                .into_iter()
+                .find(|t| t.task_id == wf_task.task_id)
+                .unwrap();
+            assert_eq!(done_task.state, ExecutionState::Done);
+            reopened
+                .agent_lifecycle(Operation::FireWakes { now: due3 })
+                .unwrap();
+            let events_3: Vec<_> = reopened
+                .agent_inbox(&room_id, &agent_id, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.source_id == timer_wake.id)
+                .collect();
+            assert_eq!(
+                events_3
+                    .iter()
+                    .filter(|e| e.kind == "timer_fired")
+                    .count(),
+                2,
+                "after workflow step completes with output, no third firing may happen: {events_3:?}"
+            );
+            assert!(
+                events_3.iter().all(|e| e.state != "pending"),
+                "cancelling a finished workflow cron wake must not leave a pending wake event: {events_3:?}"
+            );
+            let wake_after_done = reopened
+                .agent_wakes(Some(&room_id), Some(&agent_id))
+                .unwrap()
+                .into_iter()
+                .find(|w| w.id == timer_wake.id)
+                .unwrap();
+            assert_eq!(wake_after_done.state, "cancelled");
+            assert_eq!(wake_after_done.next_due_ms, None);
+        } else if case_name == "cron-bounded" {
+            let due1 = timer_wake
+                .next_due_ms
+                .expect("bounded workflow cron must have first due time");
+            runtime
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::FireWakes { now: due1 })
+                .unwrap();
+            let wake1 = runtime
+                .owned
+                .durable_state_store
+                .agent_wakes(Some(&room_id), Some(&agent_id))
+                .unwrap()
+                .into_iter()
+                .find(|w| w.id == timer_wake.id)
+                .unwrap();
+            assert_eq!(wake1.state, "scheduled");
+            assert_eq!(wake1.fire_count, 1);
+            let due2 = wake1.next_due_ms.expect("second firing scheduled");
+            let ev1 = runtime
+                .owned
+                .durable_state_store
+                .agent_inbox(&room_id, &agent_id, 0)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.source_id == timer_wake.id)
+                .unwrap();
+            runtime
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::Ack {
+                    room: room_id.clone(),
+                    agent: agent_id.clone(),
+                    sequence: ev1.sequence,
+                    handled: true,
+                    now: due1 + 1_000,
+                    reader: None,
+                })
+                .unwrap();
+            runtime
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::FireWakes { now: due2 })
+                .unwrap();
+            let wake2 = runtime
+                .owned
+                .durable_state_store
+                .agent_wakes(Some(&room_id), Some(&agent_id))
+                .unwrap()
+                .into_iter()
+                .find(|w| w.id == timer_wake.id)
+                .unwrap();
+            assert_eq!(wake2.state, "fired");
+            assert_eq!(wake2.fire_count, 2);
+            assert_eq!(wake2.next_due_ms, None);
+            runtime
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::FireWakes {
+                    now: due2 + 600_000,
+                })
+                .unwrap();
+            let total: Vec<_> = runtime
+                .owned
+                .durable_state_store
+                .agent_inbox(&room_id, &agent_id, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.source_id == timer_wake.id)
+                .collect();
+            assert_eq!(total.len(), 2, "MaxIterations=2 must stop after 2 firings");
+        }
     }
 }
 

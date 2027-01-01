@@ -196,9 +196,6 @@ impl KernelRuntimeOwnedState {
         yield_if_not_yielded: bool,
     ) -> Result<bool, DaemonError> {
         let handed_over = crate::provider::antigravity_runtime::take_handed_over_timers(run);
-        if handed_over.is_empty() {
-            return Ok(false);
-        }
         let store = &self.durable_state_store;
         let Some(task) = store.agent_turn_task(room, agent, prompt)? else {
             return Ok(false);
@@ -207,6 +204,53 @@ impl KernelRuntimeOwnedState {
             return Ok(false);
         }
         let now = crate::session::unix_epoch_ms();
+        let is_workflow_task = store.agent_task_workflow(&task.task_id)?.is_some();
+        if handed_over.is_empty() {
+            // A workflow step woken by an earlier firing of a handed-over repeating cron wake
+            // may finish its check-in turn before emitting final output; re-yield onto its
+            // still-scheduled recurring cron wake so it waits for the next occurrence instead of
+            // falling into a missing-output follow-up.
+            if yield_if_not_yielded && is_workflow_task && task.wait.is_none() {
+                let existing_cron_wakes: Vec<_> = store
+                    .agent_live_wakes_for_agent(room, agent)?
+                    .into_iter()
+                    .filter(|wake| {
+                        wake.task_id == task.task_id
+                            && wake.state == "scheduled"
+                            && wake.next_due_ms.is_some()
+                            && wake.detail["kernel_origin"] == "provider_schedule"
+                            && wake
+                                .detail
+                                .get("cron_expression")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|expr| !expr.is_empty())
+                    })
+                    .collect();
+                if !existing_cron_wakes.is_empty() {
+                    let max_due_ms = existing_cron_wakes
+                        .iter()
+                        .filter_map(|wake| wake.next_due_ms)
+                        .max()
+                        .unwrap_or(now.saturating_add(1_000));
+                    let reason = existing_cron_wakes[0].label.clone();
+                    let regs: Vec<String> = existing_cron_wakes
+                        .into_iter()
+                        .map(|wake| wake.registration_id)
+                        .collect();
+                    let _ = store.agent_lifecycle(Operation::Yield {
+                        task: task.task_id.clone(),
+                        prompt: task.prompt_id.clone(),
+                        registrations: regs,
+                        cursor: 0,
+                        deadline: Some(max_due_ms.saturating_add(60_000)),
+                        reason,
+                        now,
+                    })?;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         let mut armed_regs = Vec::new();
         let mut armed_triggers = Vec::new();
         let mut max_due_ms = now.saturating_add(1_000);
@@ -216,7 +260,6 @@ impl KernelRuntimeOwnedState {
             .get_session(room)
             .map(|session| session.owner_user_id().to_string())
             .unwrap_or_else(|_| task.owner_user_id.clone());
-        let is_workflow_task = store.agent_task_workflow(&task.task_id)?.is_some();
         for timer in handed_over {
             match timer.spec {
                 crate::provider::antigravity_runtime::AntigravityScheduleSpec::OneShot {
@@ -251,18 +294,34 @@ impl KernelRuntimeOwnedState {
                     expression,
                     timezone,
                     max_iterations,
-                    is_daemon,
+                    is_daemon: _,
                 } if is_workflow_task => {
                     // A workflow step is supervised by its task wait (`task.wait`), not by a
-                    // standalone `AgentTrigger`. Arm the next cron occurrence as a durable task
-                    // wake so the workflow step enters `Waiting` cleanly without emitting a
-                    // missing-output follow-up or leaking an agent-level trigger outside the step.
-                    let due_ms = crate::session::WorkflowScheduleTrigger::cron(
+                    // standalone `AgentTrigger`. Arm the repeating cron as a durable task wake
+                    // whose `cron_expression`, `cron_timezone`, and `max_iterations` are
+                    // rescheduled by `wakes::fire_one` until `max_iterations` is reached or the
+                    // workflow step completes, fails, stops, or its run ends.
+                    let due_ms = match crate::session::WorkflowScheduleTrigger::cron(
                         expression.clone(),
                         timezone.clone(),
                     )
                     .next_run_after_ms(now)
-                    .unwrap_or_else(|_| now.saturating_add(60_000))
+                    {
+                        Ok(next) => next,
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                room_id=%room,
+                                agent_id=%agent,
+                                prompt_id=%prompt,
+                                label=%timer.label,
+                                cron_expression=%expression,
+                                cron_timezone=%timezone,
+                                "row 3051: could not compute next run for handed-over workflow cron; falling back to 60s"
+                            );
+                            now.saturating_add(60_000)
+                        }
+                    }
                     .max(now.saturating_add(1_000));
                     max_due_ms = max_due_ms.max(due_ms);
                     if first_label.is_none() {
@@ -271,14 +330,16 @@ impl KernelRuntimeOwnedState {
                     let mut wake = kernel_wake(&task, "timer", timer.label.clone(), now);
                     wake.state = "scheduled".into();
                     wake.next_due_ms = Some(due_ms);
-                    wake.detail = serde_json::json!({
+                    let mut detail = serde_json::json!({
                         "kernel_origin": "provider_schedule",
                         "prompt": timer.prompt,
                         "cron_expression": expression,
                         "cron_timezone": timezone,
-                        "max_iterations": max_iterations,
-                        "is_daemon": is_daemon,
                     });
+                    if let Some(limit) = max_iterations {
+                        detail["max_iterations"] = serde_json::json!(limit);
+                    }
+                    wake.detail = detail;
                     let registration_id = wake.registration_id.clone();
                     match self.arm_wake_source(&task, &wake) {
                         Ok(()) => armed_regs.push(registration_id),

@@ -1311,14 +1311,16 @@ fn count_elapsed_cron_runs(
 fn active_timers_for_handover(
     active_schedule_calls: &[super::state::AntigravityScheduledTimer],
     last_turn_progress_ms: u64,
+    has_real_background: bool,
 ) -> Vec<AntigravityHandedOverTimer> {
     let mut timers = Vec::new();
     for entry in active_schedule_calls {
         let spec = match &entry.spec {
             super::state::AntigravityScheduleSpec::OneShot { due_at_ms } => {
-                // Drop one-shot timers whose due time already elapsed before later real model/tool
-                // progress in the same turn (Antigravity already delivered them while held open).
-                if last_turn_progress_ms >= *due_at_ms {
+                // Drop parsed one-shot timers whose due time already elapsed before later real
+                // model/tool progress in the same turn. Never drop an entry whose due time was
+                // invented as a 60s fallback (unreadable/unvalidated schedule arguments).
+                if !entry.due_time_invented && last_turn_progress_ms >= *due_at_ms {
                     continue;
                 }
                 entry.spec.clone()
@@ -1360,6 +1362,38 @@ fn active_timers_for_handover(
             spec,
         });
     }
+    // A non-final pause (`continuation-paused`) with no tracked real background work proves
+    // Antigravity is still holding a schedule open. If every entry would have been dropped
+    // (for example, a single one-shot came due while closing words were written), hand over
+    // the newest entry rather than retiring the process with no wake. One wake too many is
+    // the safe side.
+    if timers.is_empty() && !has_real_background {
+        if let Some((_, newest)) = active_schedule_calls
+            .iter()
+            .enumerate()
+            .max_by_key(|(idx, entry)| (entry.started_at_ms, *idx))
+        {
+            let spec = match &newest.spec {
+                super::state::AntigravityScheduleSpec::OneShot { .. } => newest.spec.clone(),
+                super::state::AntigravityScheduleSpec::Cron {
+                    expression,
+                    timezone,
+                    max_iterations,
+                    is_daemon,
+                } => super::state::AntigravityScheduleSpec::Cron {
+                    expression: expression.clone(),
+                    timezone: timezone.clone(),
+                    max_iterations: max_iterations.map(|_| 1),
+                    is_daemon: *is_daemon,
+                },
+            };
+            timers.push(AntigravityHandedOverTimer {
+                label: schedule_timer_label(&newest.prompt),
+                prompt: newest.prompt.clone(),
+                spec,
+            });
+        }
+    }
     timers
 }
 
@@ -1370,8 +1404,11 @@ fn settle_schedule_paused_antigravity_turn(
     yield_requested: bool,
 ) {
     close_continuation_paused_background_tool(state, batch);
-    let timers =
-        active_timers_for_handover(&state.active_schedule_calls, state.last_turn_progress_ms);
+    let timers = active_timers_for_handover(
+        &state.active_schedule_calls,
+        state.last_turn_progress_ms,
+        has_active_real_background_work(state),
+    );
     let unclaimed = state
         .steer_channel
         .as_ref()

@@ -176,6 +176,40 @@ pub fn settle_unstarted_delegates(
     Ok(changed)
 }
 
+pub(super) fn bound_workflow_step_ended(
+    tx: &Transaction<'_>,
+    task: &AgentTaskExecution,
+) -> Result<bool, DaemonError> {
+    let binding: Option<(String, String)> = tx
+        .query_row(
+            "SELECT run_id,node_run_id FROM agent_task_workflows WHERE task_id=?1",
+            [&task.task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some((run_id, node_run_id)) = binding else {
+        return Ok(false);
+    };
+    let Some(run) = load_run(tx, &task.owner_user_id, &task.room_id, &run_id)? else {
+        return Ok(false);
+    };
+    if run.status().is_terminal() {
+        return Ok(true);
+    }
+    Ok(run
+        .node_runs()
+        .iter()
+        .find(|node| node.id() == node_run_id)
+        .is_some_and(|node| {
+            !matches!(
+                node.status(),
+                crate::session::WorkflowNodeRunStatus::Running
+                    | crate::session::WorkflowNodeRunStatus::Waiting
+            )
+        }))
+}
+
 fn load_run(
     tx: &Transaction<'_>,
     owner_id: &str,

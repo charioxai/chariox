@@ -2888,3 +2888,279 @@ fn kwait_an_older_tasks_timer_still_fires_after_a_later_event_turn() {
         .iter()
         .any(|e| e.source_id == wake.id && e.kind == "source_completed"));
 }
+
+#[test]
+fn row3051_workflow_cron_wake_repeats_across_restart_coalesces_missed_and_stops_on_output_or_limit()
+{
+    // 2027-01-15T08:00:00Z — exact 5-minute UTC boundary so `*/5 * * * *` ticks every 300_000 ms.
+    const DUE1: u64 = 1_800_000_000_000;
+    const STEP: u64 = 300_000;
+
+    // (a) Two firings, cold restart between fire #1 and fire #2, missed runs while down fire once,
+    // and completing the workflow step stops any third fire.
+    {
+        let mut f = Fixture::new();
+        let db_path = f.root.join("state.sqlite");
+        f.apply(Operation::ArmWake {
+            task: "p".into(),
+            prompt: "p".into(),
+            wake: Box::new(AgentWake {
+                id: "wf-cron-1".into(),
+                task_id: "p".into(),
+                room_id: "room".into(),
+                agent_id: "agent".into(),
+                registration_id: "completion-wf-cron-1".into(),
+                kind: "timer".into(),
+                label: "workflow cron".into(),
+                state: "scheduled".into(),
+                created_at_ms: DUE1 - STEP,
+                verified_at_ms: Some(DUE1 - STEP),
+                next_due_ms: Some(DUE1),
+                interval_ms: None,
+                command: Vec::new(),
+                match_text: None,
+                matched_at_ms: None,
+                pid: None,
+                exit_code: None,
+                summary: String::new(),
+                detail: serde_json::json!({
+                    "kernel_origin": "provider_schedule",
+                    "prompt": "check workflow build",
+                    "cron_expression": "0 */5 * * * *",
+                    "cron_timezone": "UTC",
+                }),
+                fire_count: 0,
+                missed_fires: 0,
+                last_fired_at_ms: None,
+                last_sequence: None,
+                last_delivery: None,
+                last_delivered_at_ms: None,
+                last_acknowledged_at_ms: None,
+                alerted_sequence: None,
+            }),
+        });
+        f.apply(Operation::Yield {
+            task: "p".into(),
+            prompt: "p".into(),
+            registrations: vec!["completion-wf-cron-1".into()],
+            cursor: 0,
+            deadline: Some(DUE1 + 60_000),
+            reason: "workflow cron".into(),
+            now: DUE1 - STEP,
+        });
+        f.apply(Operation::Settle {
+            room: "room".into(),
+            agent: "agent".into(),
+            prompt: "p".into(),
+            run: "run".into(),
+            has_answer: true,
+            cancelled: false,
+            now: DUE1 - STEP + 1,
+        });
+        assert_eq!(f.task().state, ExecutionState::Waiting);
+
+        // Fire #1 at DUE1: wake stays scheduled for DUE1 + 5m.
+        f.apply(Operation::FireWakes { now: DUE1 });
+        let wake1 = f.wake("wf-cron-1");
+        assert_eq!(wake1.state, "scheduled");
+        assert_eq!(wake1.fire_count, 1);
+        assert_eq!(wake1.next_due_ms, Some(DUE1 + STEP));
+        let inbox1 = f.inbox();
+        assert_eq!(inbox1.len(), 1);
+        assert_eq!(inbox1[0].kind, "timer_fired");
+        assert_eq!(inbox1[0].payload["fire"], 1);
+        assert_eq!(inbox1[0].payload["missed_fires"], 0);
+        f.apply(Operation::Ack {
+            room: "room".into(),
+            agent: "agent".into(),
+            sequence: inbox1[0].sequence,
+            handled: true,
+            now: DUE1 + 1_000,
+            reader: None,
+        });
+
+        // Cold restart between fire #1 and fire #2: release owner lock and reopen SQLite store.
+        let temporary =
+            DurableKernelStateStore::open_owned(f.root.join("temporary.sqlite")).unwrap();
+        drop(std::mem::replace(&mut f.store, temporary));
+        f.store = DurableKernelStateStore::open_owned(db_path).unwrap();
+        // Firing before due2 must neither lose nor double fire #1.
+        f.apply(Operation::FireWakes { now: DUE1 + 60_000 });
+        assert_eq!(
+            f.inbox().len(),
+            1,
+            "cold restart before next cron due time must not double fire #1"
+        );
+        // Simulate kernel down across 2 extra 5-minute ticks (due2 = DUE1+5m, missed DUE1+10m and
+        // DUE1+15m, waking at DUE1+16m): missed runs must coalesce into ONE fire, not 3.
+        let down_now = DUE1 + STEP * 3 + 60_000;
+        f.apply(Operation::FireWakes { now: down_now });
+        let inbox2 = f.inbox();
+        assert_eq!(
+            inbox2.len(),
+            2,
+            "missed runs while kernel was down must fire once, not all at once"
+        );
+        assert_eq!(inbox2[1].kind, "timer_fired");
+        assert_eq!(inbox2[1].payload["fire"], 2);
+        assert_eq!(inbox2[1].payload["missed_fires"], 2);
+        let wake2 = f.wake("wf-cron-1");
+        assert_eq!(wake2.state, "scheduled");
+        assert_eq!(wake2.fire_count, 2);
+        assert_eq!(wake2.next_due_ms, Some(DUE1 + STEP * 4));
+        // Calling FireWakes again at the same timestamp must not fire again.
+        f.apply(Operation::FireWakes { now: down_now });
+        assert_eq!(f.inbox().len(), 2);
+
+        // Step wakes on fire #2, delivers its final workflow output, and settles to Done.
+        f.apply(Operation::Attempt {
+            room: "room".into(),
+            agent: "agent".into(),
+            sequence: inbox2[1].sequence,
+            prompt: "p-output".into(),
+            target: None,
+            run: Some("run".into()),
+            now: down_now + 1_000,
+            work: None,
+            through: inbox2[1].sequence,
+        });
+        f.apply(Operation::Begin {
+            owner: "owner".into(),
+            room: "room".into(),
+            agent: "agent".into(),
+            prompt: "p-output".into(),
+            run: Some("run".into()),
+            now: down_now + 1_500,
+        });
+        f.apply(Operation::BindSubmission {
+            room: "room".into(),
+            agent: "agent".into(),
+            sequence: inbox2[1].sequence,
+            prompt: "p-output".into(),
+            target: None,
+            run: "run".into(),
+            submit_epoch: 1,
+            now: down_now + 1_600,
+            before_send: true,
+        });
+        f.apply(Operation::Settle {
+            room: "room".into(),
+            agent: "agent".into(),
+            prompt: "p-output".into(),
+            run: "run".into(),
+            has_answer: true,
+            cancelled: false,
+            now: down_now + 2_000,
+        });
+        assert_eq!(f.task().state, ExecutionState::Done);
+        f.apply(Operation::FireWakes {
+            now: DUE1 + STEP * 4,
+        });
+        let after_done_inbox = f.inbox();
+        assert_eq!(
+            after_done_inbox
+                .iter()
+                .filter(|e| e.kind == "timer_fired")
+                .count(),
+            2,
+            "completed workflow task must never emit a third firing: {after_done_inbox:?}"
+        );
+        assert!(
+            after_done_inbox.iter().all(|e| e.state != "pending"),
+            "cancelling a finished workflow cron wake must not leave a pending wake event: {after_done_inbox:?}"
+        );
+        let wake_final = f.wake("wf-cron-1");
+        assert_eq!(wake_final.state, "cancelled");
+        assert_eq!(wake_final.next_due_ms, None);
+    }
+
+    // (b) `max_iterations = 2` fires twice and settles without a third fire.
+    {
+        let f = Fixture::new();
+        f.apply(Operation::ArmWake {
+            task: "p".into(),
+            prompt: "p".into(),
+            wake: Box::new(AgentWake {
+                id: "wf-cron-bounded".into(),
+                task_id: "p".into(),
+                room_id: "room".into(),
+                agent_id: "agent".into(),
+                registration_id: "completion-wf-cron-bounded".into(),
+                kind: "timer".into(),
+                label: "bounded workflow cron".into(),
+                state: "scheduled".into(),
+                created_at_ms: DUE1 - STEP,
+                verified_at_ms: Some(DUE1 - STEP),
+                next_due_ms: Some(DUE1),
+                interval_ms: None,
+                command: Vec::new(),
+                match_text: None,
+                matched_at_ms: None,
+                pid: None,
+                exit_code: None,
+                summary: String::new(),
+                detail: serde_json::json!({
+                    "kernel_origin": "provider_schedule",
+                    "prompt": "bounded workflow check",
+                    "cron_expression": "0 */5 * * * *",
+                    "cron_timezone": "UTC",
+                    "max_iterations": 2,
+                }),
+                fire_count: 0,
+                missed_fires: 0,
+                last_fired_at_ms: None,
+                last_sequence: None,
+                last_delivery: None,
+                last_delivered_at_ms: None,
+                last_acknowledged_at_ms: None,
+                alerted_sequence: None,
+            }),
+        });
+        f.apply(Operation::Yield {
+            task: "p".into(),
+            prompt: "p".into(),
+            registrations: vec!["completion-wf-cron-bounded".into()],
+            cursor: 0,
+            deadline: Some(DUE1 + 60_000),
+            reason: "bounded workflow cron".into(),
+            now: DUE1 - STEP,
+        });
+        f.apply(Operation::Settle {
+            room: "room".into(),
+            agent: "agent".into(),
+            prompt: "p".into(),
+            run: "run".into(),
+            has_answer: true,
+            cancelled: false,
+            now: DUE1 - STEP + 1,
+        });
+        f.apply(Operation::FireWakes { now: DUE1 });
+        let wake1 = f.wake("wf-cron-bounded");
+        assert_eq!(wake1.state, "scheduled");
+        assert_eq!(wake1.fire_count, 1);
+        assert_eq!(wake1.next_due_ms, Some(DUE1 + STEP));
+        let seq1 = f.inbox()[0].sequence;
+        f.apply(Operation::Ack {
+            room: "room".into(),
+            agent: "agent".into(),
+            sequence: seq1,
+            handled: true,
+            now: DUE1 + 1_000,
+            reader: None,
+        });
+
+        // Fire #2 hits max_iterations=2 and settles the wake.
+        f.apply(Operation::FireWakes { now: DUE1 + STEP });
+        let wake2 = f.wake("wf-cron-bounded");
+        assert_eq!(wake2.state, "fired");
+        assert_eq!(wake2.fire_count, 2);
+        assert_eq!(wake2.next_due_ms, None);
+        assert_eq!(f.inbox().len(), 2);
+
+        // No 3rd firing after max_iterations is reached.
+        f.apply(Operation::FireWakes {
+            now: DUE1 + STEP * 3,
+        });
+        assert_eq!(f.inbox().len(), 2);
+    }
+}

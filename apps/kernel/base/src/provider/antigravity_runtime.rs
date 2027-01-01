@@ -6482,4 +6482,206 @@ for line in sys.stdin:
             );
         }
     }
+
+    /// Review finding (round 2, Row 3051): an entry whose due time was invented (e.g. an
+    /// unreadable CronExpression falling back to 60s) must never be dropped when turn progress
+    /// occurs more than 60s later.
+    #[test]
+    fn row3051_review_r2_unreadable_cron_with_progress_after_60s_is_never_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("mock-antigravity-r3051-r2-cron.py");
+        let body = r#"#!/usr/bin/env python3
+import json, sys, time
+session_id = "ag-r2-cron-session"
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": []}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_bad_cron", "name": "schedule", "status": "in_progress", "args": {"CronExpression": "not a valid cron", "Prompt": "unreadable cron wake"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_bad_cron", "status": "completed", "rawOutput": {"taskId": "sched-bad-cron"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_other_oneshot", "name": "schedule", "status": "in_progress", "args": {"DurationSeconds": 600, "Prompt": "other live timer"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_other_oneshot", "status": "completed", "rawOutput": {"taskId": "sched-other"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "READY_R2_CRON"}}}})
+        time.sleep(30.0)
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let request = LaunchProviderRequest::new(
+            "session-r3051-r2-cron",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        )
+        .with_working_directory(dir.path().to_path_buf())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+        let run = RuntimeProviderRun::new("run-r3051-r2-cron", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let turn = PromptEnvelope::new("START", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn).expect("submit");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut saw = false;
+        while Instant::now() < deadline && !saw {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch.chunks.iter().any(|c| {
+                c.kind == TerminalOutputKind::ProviderOutput
+                    && String::from_utf8_lossy(&c.bytes).contains("READY_R2_CRON")
+            }) {
+                saw = true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw);
+        // Simulate real turn progress 90 seconds after the schedule started (past the 60s
+        // invented fallback due time, while another live timer also exists so the empty-list
+        // backstop does not mask dropping the invented entry).
+        let bad_started_at = binding
+            .state
+            .active_schedule_calls
+            .iter()
+            .find(|entry| entry.tool_call_id == "call_bad_cron")
+            .expect("unreadable cron call must be tracked")
+            .started_at_ms;
+        binding.state.last_turn_progress_ms = bad_started_at.saturating_add(90_000);
+        fs::write(hook_root.join("continuation-paused"), b"1").expect("write pause");
+        let settle = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+        assert!(settle.prompt_completed, "pause must settle");
+        let handed = super::take_handed_over_timers(run.id());
+        assert!(
+            handed.iter().any(|t| t.prompt == "unreadable cron wake"),
+            "invented 60s fallback due time for unreadable CronExpression must never be dropped after progress > 60s: {handed:?}"
+        );
+    }
+
+    /// Review finding (round 2, Row 3051): a non-final pause with no tracked real background work
+    /// must never drop every timer and settle with nothing handed over, even when a single
+    /// one-shot's due time is at or before `last_turn_progress_ms`.
+    #[test]
+    fn row3051_review_r2_single_past_oneshot_at_pause_still_hands_over_newest_timer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("mock-antigravity-r3051-r2-single.py");
+        let body = r#"#!/usr/bin/env python3
+import json, sys, time
+session_id = "ag-r2-single-session"
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": []}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_single_oneshot", "name": "schedule", "status": "in_progress", "args": {"DurationSeconds": 10, "Prompt": "single past oneshot"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_single_oneshot", "status": "completed", "rawOutput": {"taskId": "sched-single-1"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "READY_R2_SINGLE"}}}})
+        time.sleep(30.0)
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let request = LaunchProviderRequest::new(
+            "session-r3051-r2-single",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        )
+        .with_working_directory(dir.path().to_path_buf())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+        let run = RuntimeProviderRun::new("run-r3051-r2-single", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let turn = PromptEnvelope::new("START", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn).expect("submit");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut saw = false;
+        while Instant::now() < deadline && !saw {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch.chunks.iter().any(|c| {
+                c.kind == TerminalOutputKind::ProviderOutput
+                    && String::from_utf8_lossy(&c.bytes).contains("READY_R2_SINGLE")
+            }) {
+                saw = true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw);
+        // Simulate last words arriving after the 10s one-shot came due while the turn paused
+        // non-finally with no tracked real background work.
+        let started_at = binding
+            .state
+            .active_schedule_calls
+            .first()
+            .expect("single oneshot tracked")
+            .started_at_ms;
+        binding.state.last_turn_progress_ms = started_at.saturating_add(15_000);
+        fs::write(hook_root.join("continuation-paused"), b"1").expect("write pause");
+        let settle = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+        assert!(settle.prompt_completed, "pause must settle");
+        let handed = super::take_handed_over_timers(run.id());
+        assert_eq!(
+            handed.len(),
+            1,
+            "non-final pause with no real background work must never settle with 0 timers; newest entry must be handed over: {handed:?}"
+        );
+        assert_eq!(handed[0].prompt, "single past oneshot");
+    }
 }

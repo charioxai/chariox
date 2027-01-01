@@ -903,6 +903,52 @@ fn cancel_settle_because(
     retire_fires(tx, wake)
 }
 
+const MAX_CRON_MISSED_SCAN: u64 = 10_000;
+
+fn wake_cron_schedule(
+    wake: &AgentWake,
+) -> Option<(crate::session::WorkflowScheduleTrigger, Option<u64>)> {
+    let expr = wake
+        .detail
+        .get("cron_expression")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())?;
+    let tz = wake
+        .detail
+        .get("cron_timezone")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())?;
+    let max_iterations = wake
+        .detail
+        .get("max_iterations")
+        .and_then(serde_json::Value::as_u64);
+    Some((
+        crate::session::WorkflowScheduleTrigger::cron(expr, tz),
+        max_iterations,
+    ))
+}
+
+fn next_cron_after_now(
+    trigger: &crate::session::WorkflowScheduleTrigger,
+    due: u64,
+    now: u64,
+) -> (u64, Option<u64>) {
+    let mut missed = 0u64;
+    let mut cursor = due;
+    for _ in 0..MAX_CRON_MISSED_SCAN {
+        let Ok(candidate) = trigger.next_run_after_ms(cursor) else {
+            return (missed, None);
+        };
+        if candidate <= now {
+            missed += 1;
+            cursor = candidate;
+        } else {
+            return (missed, Some(candidate));
+        }
+    }
+    (missed, trigger.next_run_after_ms(now).ok())
+}
+
 fn fire_one(
     tx: &Transaction<'_>,
     mut wake: AgentWake,
@@ -910,22 +956,34 @@ fn fire_one(
     now: u64,
 ) -> Result<Option<AgentWake>, DaemonError> {
     let t = load(tx, &wake.task_id)?;
+    let cron_schedule = wake_cron_schedule(&wake);
     // A timer armed in a turn that ended without waiting outlives it (`outlives_turn`) and wakes
     // the agent. A recurring one is a schedule the agent made on itself (row 619): it keeps waking
-    // the agent until the agent or the person cancels it, or the agent ends.
-    let outlived = t.state == ExecutionState::Done
+    // the agent until the agent or the person cancels it, or the agent ends. A handed-over
+    // workflow cron wake never outlives its workflow step.
+    let outlived = cron_schedule.is_none()
+        && t.state == ExecutionState::Done
         && t.obligations
             .iter()
             .any(|o| o.id == wake.id && o.outlives_turn());
-    if t.state == ExecutionState::Cancelled || (t.state == ExecutionState::Done && !outlived) {
+    if t.state == ExecutionState::Cancelled
+        || (t.state == ExecutionState::Done && !outlived)
+        || (cron_schedule.is_some() && super::workflow_tasks::bound_workflow_step_ended(tx, &t)?)
+    {
         cancel_settle(tx, &mut wake, now)?;
+        if cron_schedule.is_some() {
+            // A handed-over workflow cron wake ending because its workflow step completed, failed,
+            // stopped, or its run ended must not wake the agent with a synthetic cancel receipt.
+            handle_cancel_receipt(tx, &wake)?;
+        }
         return Ok(None);
     }
     // A blocked task takes no further paid check-in until its owner decides. Its timer
     // ends here with that reason; left scheduled it would sit past due with no outcome.
     // A one-shot timer still fires, once, when only the end of its turn blocked the task: it may be
     // the agent's second wake for work it watches (row 2129).
-    let last_wake = wake.interval_ms.is_none() && super::transitions::blocked_by_its_turn_end(&t);
+    let is_recurring = wake.interval_ms.is_some() || cron_schedule.is_some();
+    let last_wake = !is_recurring && super::transitions::blocked_by_its_turn_end(&t);
     if t.state == ExecutionState::Blocked && !last_wake {
         let reason = format!("the agent is waiting: {}", t.reason);
         cancel_settle_because(tx, &mut wake, now, Some(&reason))?;
@@ -951,10 +1009,44 @@ fn fire_one(
             save_wake(tx, &wake)?;
             return Ok(None);
         }
+    } else if let Some((trigger, _)) = cron_schedule.as_ref() {
+        let unseen: Option<i64> = tx.query_row("SELECT max(sequence) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND json_extract(payload,'$.state') NOT IN ('handled','acknowledged','expired','failed')", params![wake.room_id,wake.agent_id,wake.id], |r| r.get(0)).map_err(sql)?;
+        if let Some(sequence) = unseen {
+            let (extra_missed, next_after_now) = next_cron_after_now(trigger, due, now);
+            let skipped = extra_missed + 1;
+            wake.missed_fires += skipped;
+            wake.next_due_ms = next_after_now;
+            let mut queued = get_event(tx, &wake.room_id, &wake.agent_id, sequence as u64)?;
+            if queued.state == "pending" {
+                let missed = queued.payload["missed_fires"].as_u64().unwrap_or(0) + skipped;
+                queued.payload["missed_fires"] = missed.into();
+                save_event(tx, &queued)?;
+            }
+            if wake.next_due_ms.is_none() {
+                tracing::warn!(
+                    room_id = %wake.room_id,
+                    agent_id = %wake.agent_id,
+                    wake_id = %wake.id,
+                    "row 3051: could not compute next cron occurrence while coalescing workflow task wake; settling wake"
+                );
+                wake.state = "fired".into();
+            }
+            save_wake(tx, &wake)?;
+            return Ok(None);
+        }
     }
     // Missed intervals (kernel down, host asleep, stalled scheduler)
     // coalesce into this one occurrence with an explicit count.
-    let missed = wake.interval_ms.map_or(0, |i| (now - due) / i.max(1));
+    let (missed, cron_next_due, cron_exhausted) = if let Some(interval) = wake.interval_ms {
+        ((now - due) / interval.max(1), None, false)
+    } else if let Some((trigger, max_iterations)) = cron_schedule.as_ref() {
+        let (missed, next_after_now) = next_cron_after_now(trigger, due, now);
+        let next_fire_num = wake.fire_count + 1;
+        let exhausted = max_iterations.is_some_and(|limit| next_fire_num >= limit);
+        (missed, next_after_now, exhausted)
+    } else {
+        (0, None, false)
+    };
     let occurrence_id = format!("{}-fire-{}", wake.id, wake.fire_count + 1);
     let mut payload = serde_json::json!({"task_id":t.task_id,"wake_id":wake.id,"kind":"timer","label":wake.label,"due_at_ms":due,"fired_at_ms":now,"late_ms":now-due,"missed_fires":missed,"fire":wake.fire_count+1});
     // The durable delivery outlives the bounded wake/receipt history. Only
@@ -989,7 +1081,29 @@ fn fire_one(
             ),
         )?;
         record_fire(tx, &mut wake, &e, now)?;
+    } else if cron_schedule.is_some() && !cron_exhausted && cron_next_due.is_some() {
+        wake.next_due_ms = cron_next_due;
+        let e = event(
+            tx,
+            occurrence(
+                &t.room_id,
+                &t.agent_id,
+                &wake.id,
+                &occurrence_id,
+                "timer_fired",
+                payload,
+            ),
+        )?;
+        record_fire(tx, &mut wake, &e, now)?;
     } else {
+        if cron_schedule.is_some() && !cron_exhausted && cron_next_due.is_none() {
+            tracing::warn!(
+                room_id = %wake.room_id,
+                agent_id = %wake.agent_id,
+                wake_id = %wake.id,
+                "row 3051: could not compute next cron occurrence for workflow task wake; settling after this fire"
+            );
+        }
         wake.state = "fired".into();
         wake.next_due_ms = None;
         settle_source(tx, &mut wake, occurrence_id, true, payload, now, true)?;
