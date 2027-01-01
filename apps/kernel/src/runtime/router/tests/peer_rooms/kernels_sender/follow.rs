@@ -297,6 +297,10 @@ fn a_peer_created_on_another_kernel_ends_with_its_answer_for_its_creator() {
         let events = a.peer_events_after_delivery(1).await;
         assert_eq!(events.len(), 1, "{events:?}");
         let answer = &events[0].payload["public_answer"];
+        assert_eq!(
+            events[0].payload["quiet"], true,
+            "the creator did not assign this turn"
+        );
         assert!(carries_the_answer(&events[0]), "{:?}", events[0]);
         let store = b.app.lock().await;
         let task = store
@@ -405,6 +409,10 @@ fn a_creator_that_follows_its_peer_again_from_a_later_turn_hears_its_end_once_wi
         end_peer_turn_with_answer(&b, &peer).await;
         let events = a.peer_events_after_delivery(1).await;
         assert_eq!(events.len(), 1, "{events:?}");
+        assert_ne!(
+            events[0].payload["quiet"], true,
+            "the creator also asked to follow this peer"
+        );
         assert!(carries_the_answer(&events[0]), "{:?}", events[0]);
         let tasks = events[0].payload["task_ids"]
             .as_array()
