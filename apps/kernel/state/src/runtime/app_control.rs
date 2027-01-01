@@ -47,9 +47,9 @@ pub mod first_install;
 ))]
 pub use first_install::FirstInstallControlError;
 
-/// Plain user-facing notice when App schedules are held closed because their saved data
-/// could not be read at enrollment (no paths, no internal names).
-pub const SCHEDULED_EVENTS_CLOSED_NOTICE: &str = "App schedules are paused because their saved data could not be read. Restore the data, and schedules will resume automatically.";
+/// Plain user-facing notice when App schedules and incoming App events are held closed because
+/// their saved data could not be read (no paths, no internal names).
+pub const SCHEDULED_EVENTS_CLOSED_NOTICE: &str = "App schedules and incoming App events are paused because their saved data could not be read. Restore the data, and they will resume automatically.";
 
 /// See `AppControlService::admit_reply`.
 pub const REPLY_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -88,6 +88,7 @@ pub struct AppControlService {
         Arc<std::sync::OnceLock<chariox_app_runtime::scheduled_events::ScheduledEventStore>>,
     pub pending_schedule_enrollments: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     pub has_pending_schedule_enrollment: Arc<std::sync::atomic::AtomicBool>,
+    pub scheduled_events_unreadable: Arc<std::sync::atomic::AtomicBool>,
     pub scheduled_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
     pub schedule_capabilities_cache:
         Arc<super::app_scheduled_events_runtime::ScheduleCapabilitiesCache>,
@@ -223,6 +224,7 @@ impl AppControlService {
             scheduled_events: Arc::new(std::sync::OnceLock::new()),
             pending_schedule_enrollments: Arc::new(std::sync::Mutex::new(Vec::new())),
             has_pending_schedule_enrollment: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scheduled_events_unreadable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scheduled_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             schedule_capabilities_cache: Arc::new(
                 super::app_scheduled_events_runtime::ScheduleCapabilitiesCache::default(),
@@ -337,6 +339,12 @@ impl AppControlService {
     }
 
     fn scheduled_events_blocked_notice_for(&self, owner: &str) -> Option<String> {
+        if self
+            .scheduled_events_unreadable
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Some(SCHEDULED_EVENTS_CLOSED_NOTICE.to_owned());
+        }
         if !self
             .has_pending_schedule_enrollment
             .load(std::sync::atomic::Ordering::Acquire)
@@ -353,14 +361,16 @@ impl AppControlService {
             .then(|| SCHEDULED_EVENTS_CLOSED_NOTICE.to_owned())
     }
 
-    /// Retries any deferred App sidecar enrollments and refreshes helper-tool staging state
+    /// Retries any deferred App sidecar enrollments or unreadable sidecar opens
     /// without blocking normal healthy paths.
     pub fn retry_pending_sidecar_enrollments(&self) {
         self.folder_grants.retry_pending_enrollments();
-        self.folder_grants.refresh_harness_staging_status();
         if self
             .has_pending_schedule_enrollment
             .load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .scheduled_events_unreadable
+                .load(std::sync::atomic::Ordering::Acquire)
         {
             let _ = self.scheduled_events();
         }
@@ -464,11 +474,31 @@ impl AppControlService {
             }
         } else {
             let path = self.scheduled_events_path();
-            super::app_folder_grants::validate_existing_sqlite_file(&path)
-                .map_err(sqlite_notadb_error)?;
-            let opened = chariox_app_runtime::scheduled_events::ScheduledEventStore::open(&path)?;
+            let existed_before = super::app_folder_grants::path_exists_or_unreadable(&path);
+            if let Err(err) = super::app_folder_grants::validate_existing_sqlite_file(&path) {
+                self.scheduled_events_unreadable
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(sqlite_notadb_error(err));
+            }
+            let opened =
+                match chariox_app_runtime::scheduled_events::ScheduledEventStore::open(&path) {
+                    Ok(store) => store,
+                    Err(err) => {
+                        super::app_folder_grants::cleanup_empty_new_sqlite_file(
+                            &path,
+                            existed_before,
+                        );
+                        self.scheduled_events_unreadable
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        return Err(err);
+                    }
+                };
             while let Some((old, new)) = pending.first().cloned() {
-                opened.enroll_owner(&old, &new)?;
+                if let Err(err) = opened.enroll_owner(&old, &new) {
+                    self.scheduled_events_unreadable
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return Err(err);
+                }
                 self.schedule_capabilities_cache.invalidate_owner(&old);
                 self.schedule_capabilities_cache.invalidate_owner(&new);
                 pending.remove(0);
@@ -476,6 +506,8 @@ impl AppControlService {
             let _ = self.scheduled_events.set(opened);
         }
         self.has_pending_schedule_enrollment
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.scheduled_events_unreadable
             .store(false, std::sync::atomic::Ordering::Release);
         Ok(())
     }
@@ -491,6 +523,8 @@ impl AppControlService {
             .load(std::sync::atomic::Ordering::Acquire)
         {
             if let Some(existing) = self.scheduled_events.get() {
+                self.scheduled_events_unreadable
+                    .store(false, std::sync::atomic::Ordering::Release);
                 return Ok(existing);
             }
         }
@@ -502,12 +536,28 @@ impl AppControlService {
             self.drain_pending_schedule_enrollments_locked(&mut pending)?;
         }
         if let Some(existing) = self.scheduled_events.get() {
+            self.scheduled_events_unreadable
+                .store(false, std::sync::atomic::Ordering::Release);
             return Ok(existing);
         }
         let path = self.scheduled_events_path();
-        super::app_folder_grants::validate_existing_sqlite_file(&path)
-            .map_err(sqlite_notadb_error)?;
-        let opened = chariox_app_runtime::scheduled_events::ScheduledEventStore::open(&path)?;
+        let existed_before = super::app_folder_grants::path_exists_or_unreadable(&path);
+        if let Err(err) = super::app_folder_grants::validate_existing_sqlite_file(&path) {
+            self.scheduled_events_unreadable
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Err(sqlite_notadb_error(err));
+        }
+        let opened = match chariox_app_runtime::scheduled_events::ScheduledEventStore::open(&path) {
+            Ok(store) => store,
+            Err(err) => {
+                super::app_folder_grants::cleanup_empty_new_sqlite_file(&path, existed_before);
+                self.scheduled_events_unreadable
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(err);
+            }
+        };
+        self.scheduled_events_unreadable
+            .store(false, std::sync::atomic::Ordering::Release);
         Ok(self.scheduled_events.get_or_init(|| opened))
     }
 
