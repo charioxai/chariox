@@ -811,3 +811,95 @@ setInterval(() => {}, 1000);
   await remove();
  }
 });
+
+test('row 2894: HostChromium polls for delayed/uppercase GPU process and falls back automatically on crash, missing GPU, or mid-session crash', async () => {
+ const { writeFile, chmod, readFile } = await import('node:fs/promises');
+ for (const mode of ['delayed_upper_gpu', 'crash', 'no_gpu', 'mid_crash']) {
+  const { root, bin, storage, remove } = await launchFolders(`row2894-${mode}`);
+  const getuid = process.getuid;
+  const geteuid = process.geteuid;
+  const browser = path.join(bin, 'v4l2-browser');
+  const seenLog = path.join(root, 'seen-argv.jsonl');
+  await writeFile(browser, `#!${process.execPath}
+const fs = require('node:fs');
+if (process.argv.includes('--version')) { console.log('Google Chrome 156.0.8078.159'); process.exit(0); }
+const hasV4l2 = process.argv.some(a => a.includes('PreferV4L2VideoAcceleration'));
+fs.appendFileSync(${JSON.stringify(seenLog)}, JSON.stringify({ hasV4l2, argv: process.argv.slice(2) }) + '\\n');
+if (hasV4l2 && ${JSON.stringify(mode)} === 'crash') { process.stderr.write('v4l2 pre-sandbox crash\\n'); process.exit(1); }
+const out = fs.createWriteStream(null, { fd: 4 }); let buffer = ''; let procPolls = 0;
+fs.createReadStream(null, { fd: 3 }).on('data', chunk => {
+ buffer += chunk; let end;
+ while ((end = buffer.indexOf('\\0')) >= 0) {
+  const { id, method } = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
+  if (method === 'Browser.close') { process.exit(0); }
+  if (method === 'Crash.now') { process.stderr.write('v4l2 runtime decoder crash\\n'); process.kill(process.pid, 'SIGABRT'); }
+  let result = { product: 'Chrome/156.0.8078.159' };
+  if (method === 'SystemInfo.getProcessInfo') {
+   procPolls += 1;
+   if (hasV4l2 && ${JSON.stringify(mode)} === 'no_gpu') {
+    result = { processInfo: [{ type: 'browser', id: process.pid }] };
+   } else if (hasV4l2 && ${JSON.stringify(mode)} === 'delayed_upper_gpu') {
+    result = { processInfo: procPolls < 2
+     ? [{ type: 'browser', id: process.pid }]
+     : [{ type: 'browser', id: process.pid }, { type: 'GPU', id: process.pid + 1 }] };
+   } else {
+    result = { processInfo: [{ type: 'browser', id: process.pid }, { type: 'gpu', id: process.pid + 1 }] };
+   }
+  }
+  out.write(JSON.stringify({ id, result }) + '\\0');
+ }
+});
+setInterval(() => {}, 1000);
+`);
+  await chmod(browser, 0o755);
+  await chmod(bin, 0o755);
+  process.getuid = () => 1000;
+  process.geteuid = () => 1000;
+  let host;
+  try {
+   host = new HostChromium(root, {
+    appStorageRoot: storage,
+    environment: { ...process.env, CHARIOX_KERNEL_BROWSER_EXECUTABLE: browser, CHARIOX_KERNEL_BROWSER_HEADLESS: '1' },
+    desktop: null,
+    v4l2GpuWaitMs: 300,
+    v4l2GpuPollMs: 40,
+    videoDecode: (_env, { allowV4l2 }) => allowV4l2 ? ['--enable-features=AcceleratedVideoDecodeLinuxGL,PreferV4L2VideoAcceleration'] : [],
+   });
+   if (mode === 'delayed_upper_gpu') {
+    const conn = await host.start();
+    assert.ok(conn.isOpen(), 'delayed_upper_gpu: bounded poll finds delayed GPU process');
+    assert.equal(host.v4l2Refused, null, 'delayed_upper_gpu: must not false-refuse V4L2');
+    await host.stop(conn);
+    const attempts = (await readFile(seenLog, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].hasV4l2, true);
+    continue;
+   }
+   if (mode === 'mid_crash') {
+    const first = await host.start();
+    assert.ok(first.isOpen(), 'mid_crash: initial V4L2 launch succeeds');
+    assert.equal(host.v4l2Refused, null);
+    await assert.rejects(first.send('Crash.now'));
+    await host.awaitExitInfo(1500, first);
+    assert.equal(host.v4l2Refused, 'v4l2_crashed', 'mid-session crash disables V4L2 for recovery');
+    const recovered = await host.start();
+    assert.ok(recovered.isOpen(), 'mid_crash: recovery stays open without V4L2');
+    await host.stop(recovered);
+   } else {
+    const conn = await host.start();
+    assert.ok(conn.isOpen(), `${mode}: fallback launch must stay open without user intervention`);
+    assert.equal(host.v4l2Refused, mode === 'crash' ? 'v4l2_start_failed' : 'v4l2_gpu_missing');
+    await host.stop(conn);
+   }
+   const attempts = (await readFile(seenLog, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+   assert.equal(attempts.length, 2, `${mode}: must attempt V4L2 once then fall back automatically without V4L2`);
+   assert.equal(attempts[0].hasV4l2, true);
+   assert.equal(attempts[1].hasV4l2, false);
+  } finally {
+   process.getuid = getuid;
+   process.geteuid = geteuid;
+   await host?.stop().catch(() => {});
+   await remove();
+  }
+ }
+});

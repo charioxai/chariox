@@ -311,9 +311,12 @@ export class KernelBrowserHost {
   constructor(root, { appStorageRoot, chromiumFactory = null, chromium = null, browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, passwordCapture: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS, unwatchedMediaPauseMs = UNWATCHED_MEDIA_PAUSE_MS, backgroundFreezeMs = BACKGROUND_FREEZE_MS, phoneShownIdleMs = Math.min(shownIdleMs, PHONE_SHOWN_IDLE_MS), phoneUnwatchedMediaPauseMs = Math.min(unwatchedMediaPauseMs, PHONE_UNWATCHED_MEDIA_PAUSE_MS), phoneBackgroundFreezeMs = Math.min(backgroundFreezeMs, PHONE_BACKGROUND_FREEZE_MS), silentMediaMs = SILENT_MEDIA_MS } = {}) {
     this.root = root;
     this.chipScreenRefused = null;
+    this.v4l2Refused = null;
     const makeChromium = () => new HostChromium(root, {
       appStorageRoot,
       screen: { refused: this.chipScreenRefused, onRefuse: reason => { this.chipScreenRefused = reason; } },
+      v4l2Refused: this.v4l2Refused,
+      onV4l2Refuse: reason => { this.v4l2Refused = reason; },
     });
     const ownChromium = chromium ?? makeChromium();
     this.personIdleMs = personIdleMs; this.backgroundIdleMs = backgroundIdleMs;
@@ -1375,9 +1378,12 @@ export class KernelBrowserHost {
     return this.serial(async () => {
       const refused = this.chipScreenRefused ?? this.chromium?.desktop?.refused ?? null;
       if (refused) this.chipScreenRefused = refused;
+      const v4l2Refused = this.v4l2Refused ?? this.chromium?.v4l2Refused ?? null;
+      if (v4l2Refused) this.v4l2Refused = v4l2Refused;
       await this.stopNow({ recovering: true }).catch(() => {});
       this.stopped = false;
       this.chromium = this.chromiumFactory();
+      if (this.v4l2Refused && !this.chromium.v4l2Refused) this.chromium.v4l2Refused = this.v4l2Refused;
       if (this.chromium.desktop) {
         if (this.chipScreenRefused && !this.chromium.desktop.refused) {
           this.chromium.desktop.refuseChipScreen?.(this.chipScreenRefused);
