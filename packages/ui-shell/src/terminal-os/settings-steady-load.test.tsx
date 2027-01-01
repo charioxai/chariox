@@ -4,11 +4,17 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { settingsWindowStyles } from "./settings-window-styles.js"
 
-test("settings-window and embedded program views reserve full height so slow loads do not grow the container", () => {
+test("standalone settings-window and embedded program views reserve full height without stretching sibling subsections", () => {
+  const baseRule = settingsWindowStyles.match(/\.terminal-os \.settings-window\s*\{([^}]*)\}/)?.[1] ?? ""
+  assert.doesNotMatch(
+    baseRule,
+    /min-height:\s*100%/,
+    "base .settings-window must not force min-height: 100% so sibling subsections (Voice + CallAgentSettings) stay adjacent without a viewport-tall blank gap",
+  )
   assert.match(
     settingsWindowStyles,
-    /\.terminal-os \.settings-window\s*\{[^}]*min-height:\s*100%;[^}]*box-sizing:\s*border-box;/,
-    ".settings-window must reserve min-height: 100% with border-box so DelayedLoadingMark and late rows do not resize the container",
+    /\.terminal-os \.settings-window:only-child\s*\{\s*min-height:\s*100%;\s*\}/,
+    "standalone .settings-window:only-child must reserve min-height: 100% so DelayedLoadingMark and late rows do not resize the container",
   )
   assert.match(
     settingsWindowStyles,

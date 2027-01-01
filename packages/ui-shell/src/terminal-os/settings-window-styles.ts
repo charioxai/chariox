@@ -7,7 +7,8 @@ export const settingsWindowStyles = `
 @container (max-width: 480px) { .terminal-os .settings-shell { grid-template-columns: calc(var(--room-panel-w) * 0.72) minmax(0, 1fr); } }
 .terminal-os .settings-view { overflow: auto; }
 .terminal-os .settings-view .loading-mark { background: transparent; }
-.terminal-os .settings-window { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-gap); align-content: start; min-height: 100%; box-sizing: border-box; padding: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) var(--density-row); color: var(--ink); }
+.terminal-os .settings-window { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-gap); align-content: start; box-sizing: border-box; padding: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) var(--density-row); color: var(--ink); }
+.terminal-os .settings-window:only-child { min-height: 100%; }
 .terminal-os .settings-window > :not(dialog) { min-width: 0; max-width: calc(var(--room-panel-w) * 4 + var(--density-gap) * 5); }
 .terminal-os .settings-window-section { margin: 0; color: var(--ink); font-weight: 600; }
 .terminal-os .settings-window > .settings-window-section:not(:first-child) { margin-top: calc(var(--density-gap) + var(--density-pad-block)); }
