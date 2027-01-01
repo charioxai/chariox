@@ -32,3 +32,39 @@ test("the heading Last fired of the Subscriptions table fits at the table's smal
   const lastFired = Number.parseFloat(widths[headings.indexOf("Last fired")] ?? "")
   assert.ok(SHARED_WIDTH_AT_THE_NARROWEST * lastFired / 100 >= LAST_FIRED_HEADING, `${lastFired}% is too narrow for the heading`)
 })
+
+test("a feed names the latest delivery and its time, never a filtered item or another subscription", async t => {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  const now = Date.now()
+  const delivered = "Garden: pine-kit 2.4.1 is available."
+  let reads = 0
+  const kernel = { id: "home", name: "Meadow", projects: [] }
+  const navigator = { requestKernel: async () => {
+    reads++
+    return { NotificationTrace: { lines: [
+      { occurrence_id: "new", at_ms: now, title: "Not sent", outcome: "filtered" },
+      { occurrence_id: "sent", at_ms: now - 145_000, title: delivered, outcome: "delivered" },
+    ] } }
+  } }
+  const render = async (id: string, count: number) => {
+    const row = { subscriptionId: id, subscriberName: "June", source: { name: "Software updates · Garden", kind: "feed", kernelId: "home" },
+      target: { kind: "agent" }, health: "ok", fired: count, lastFiredAtMs: count ? now - 145_000 : null, filter: [] }
+    const entries = [{ key: id, kernel, connected: true, roomTitle: "Garden", line: { kind: "subscription", row } }]
+    const props = { navigator, entries, kernels: [kernel], actions: {}, selected: null, select: () => {}, openTurn: () => {} } as unknown as ComponentProps<typeof SubscriptionsView>
+    await act(async () => { root.render(<SubscriptionsView {...props} />) })
+    return container.querySelector("tbody")?.textContent ?? ""
+  }
+  const text = await render("one", 1)
+  assert.ok(text.includes(delivered), text)
+  assert.match(text, /2 minutes ago/)
+  assert.doesNotMatch(text, /Not sent|\bOK\b/)
+  await render("one", 1)
+  assert.equal(reads, 1)
+  const next = await render("two", 0)
+  assert.match(next, /Nothing yet/)
+  assert.ok(!next.includes(delivered))
+  assert.equal(reads, 1)
+})
