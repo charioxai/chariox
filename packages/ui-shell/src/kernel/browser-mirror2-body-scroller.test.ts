@@ -236,3 +236,23 @@ test('Row 2962: independent <body> scroller syncs wheel, fixed-header forward, r
   await renderer.apply(bodyScrollerPacket(5, 840, 'doc-2'))
   assert.equal(afterReload.body.scrollTop, 840, 'reload reset packet must restore body.scrollTop')
 }))
+
+test('Row 3060: pageWheel wheel steps anchor to root documentElement while non-pageWheel subtree wheels keep child target', () => withDom(async ({ dom, renderer, sent }) => {
+  await renderer.apply({ ...bodyScrollerPacket(1, 0), page_wheel: true, scroll: [0, 7500] })
+  renderer.setInteractive(true)
+  const { html, main } = configureBodyGeometry(renderer.frame)
+  html.getBoundingClientRect = () => ({ left: 0, top: -7500, right: 1280, bottom: 2500, width: 1280, height: 10000, x: 0, y: -7500, toJSON() {} })
+  main.getBoundingClientRect = () => ({ left: 0, top: 350, right: 1280, bottom: 6350, width: 1280, height: 6000, x: 0, y: 350, toJSON() {} })
+
+  sent.length = 0
+  const wheelEv = new dom.window.WheelEvent('wheel', { bubbles: true, cancelable: true, deltaMode: 0, deltaX: 0, deltaY: -400, clientX: 529, clientY: 257 })
+  main.dispatchEvent(wheelEv)
+  assert.equal(wheelEv.defaultPrevented, true)
+  await tick()
+  const scrolls = sent.filter(e => e.action.kind === 'scroll')
+  assert.equal(scrolls.length, 1)
+  assert.equal(scrolls[0]!.action.node_id, 'n2', 'pageWheel must anchor scroll to root documentElement (<html>), not moving child <main>')
+  assert.equal(scrolls[0]!.action.x, 529)
+  assert.equal(scrolls[0]!.action.y, 7500 + 257)
+  assert.equal(scrolls[0]!.action.delta_y, -400)
+}))

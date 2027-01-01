@@ -2784,7 +2784,11 @@ export class BrowserMirror2Renderer {
       // wheel reaches the kernel's page instead of scrolling the mirror copy locally.
       // A protected field (a mask: no node the viewer may name) keeps the copy's own scrolling.
       if (!forward && hit && !wheel.ctrlKey && (doc === this.doc && this.pageWheel || subtreeWheel(event))) {
-        forwardStep(hit)
+        // Row 3060: anchor whole-document pageWheel steps to the root documentElement so parallax,
+        // sticky, or animated child boxes cannot drag the wheel off the pointer's viewport position.
+        const rootEl = doc === this.doc && this.pageWheel ? this.doc.documentElement : null
+        const rootId = rootEl ? this.ids.get(rootEl) : undefined
+        forwardStep(rootEl && rootId ? { id: rootId, el: rootEl } : hit)
         return
       }
       if (!forward) {
