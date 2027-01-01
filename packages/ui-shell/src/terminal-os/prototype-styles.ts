@@ -717,6 +717,7 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label),
 .terminal-os .prompt-settings-collapsed { display: none; width: 100%; min-width: 0; align-items: center; gap: var(--size-1); }
 .terminal-os .prompt-settings.collapsed .prompt-settings-collapsed { display: flex; }
 /* Names give way only in a full row, one after another: the shrink weights are far enough apart that the next starts at the last one's floor. */
+.terminal-os .prompt-settings-collapsed .prompt-setting-account { flex: 0 1e24 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); overflow: hidden; }
 .terminal-os .prompt-settings-collapsed .prompt-setting-worktree { flex: 0 1e18 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
 .terminal-os .prompt-settings-collapsed .prompt-setting-kernel { flex: 0 1e6 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
 .terminal-os .prompt-settings-collapsed .prompt-setting-kernel:has(.machine-name-split) { min-width: calc(var(--nav-compact-icon-size) + var(--density-gap) + var(--density-pad-inline) * 2 + 3.6em); }

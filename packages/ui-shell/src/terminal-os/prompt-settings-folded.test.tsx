@@ -232,10 +232,27 @@ test("row 2992: no fixed width cuts a machine, folder, worktree or model name wh
     assert.ok(rule, `a shrink weight for ${selector}`)
     return Number(/flex:\s*0 ([\d.e+]+) /.exec(rule)![1])
   }
-  const order = [/\.prompt-settings-collapsed \.prompt-setting-worktree/, /\.prompt-settings-collapsed \.prompt-workspace-slot \{/, /\.prompt-settings-collapsed \.prompt-setting-kernel/, /\.prompt-settings-collapsed > \.prompt-compact-slot/].map(weight)
+  const order = [/\.prompt-settings-collapsed \.prompt-setting-account/, /\.prompt-settings-collapsed \.prompt-setting-worktree/, /\.prompt-settings-collapsed \.prompt-workspace-slot \{/, /\.prompt-settings-collapsed \.prompt-setting-kernel/, /\.prompt-settings-collapsed > \.prompt-compact-slot/].map(weight)
   assert.deepEqual([...order].sort((left, right) => right - left), order)
   assert.ok(rules.some(rule => /\.prompt-settings-collapsed \.prompt-settings-compact \{[^}]*flex: 0 1 auto/.test(rule)), "the model's button shrinks inside its slot, so the model name gives way last")
   order.slice(1).forEach((next, index) => assert.ok(order[index]! / next >= 1000, `weights far enough apart to act in turn: ${order.join(", ")}`))
+})
+
+test("row 2992: folded Assistant and Room lines keep the account chip visible when space permits", async t => {
+  for (const assistantMode of [false, true]) {
+    await t.test(`assistantMode=${assistantMode}`, async t => {
+      const account = { owner_user_id: "u", provider: "codex", profile_id: "drill", label: "drill", origin: "default", is_default: true, auth_state: "authenticated" }
+      const nav = {
+        ...navigatorFor({ assistantMode }),
+        launch: createStore({ byKernel: { k1: { catalog: { catalog, accounts: [account], revisions: null } } } }),
+      } as unknown as Navigator
+      const agent: AgentRef = { kernelId: "k1" as KernelId, sessionId: "r1", agentId: "a1" }
+      const host = await mountFolded(t, { assistantMode }, <PromptSettings navigator={nav} agent={agent} kernelName="ws1234567 (AB12)" working={false} assistantMode={assistantMode} phone={false} />)
+      const acctBtn = host.querySelector<HTMLButtonElement>('.prompt-settings-collapsed [data-prompt-config-field="account"]')
+      assert.ok(acctBtn, "folded line renders the account chip so it is not hidden while there is room")
+      assert.equal(acctBtn.textContent?.trim(), "drill")
+    })
+  }
 })
 
 const styleRules = () => `${prototypeStyles}\n${terminalOsStyles}\n${promptBarStyles}`.split("\n")
@@ -452,9 +469,11 @@ test("row 2992: the unfolded and folded lines work out the variant and fast mode
   }
 })
 
-test("row 2992: the narrowest phone trigger clips the wrapped icon vertically without clip-path", () => {
+test("row 2992: the narrowest phone trigger keeps the provider icon on row 2 beside variant/lightning and centers single-line models without clip-path", () => {
   assert.doesNotMatch(promptBarStyles, /clip-path:/)
-  assert.match(containerBlocks("160px"), /\.phone-model-trigger:has\(> \.phone-model-details\) \{[^}]*overflow-x: visible; overflow-y: clip;/)
+  const narrow = containerBlocks("160px")
+  assert.match(narrow, /\.phone-model-trigger:has\(> \.phone-model-details :is\(\.phone-model-variant, \.prompt-speed-bolt\)\) > \.provider-icon \{ grid-column: 2; grid-row: 2;/)
+  assert.match(narrow, /\.phone-model-trigger:not\(:has\(> \.phone-model-details :is\(\.phone-model-variant, \.prompt-speed-bolt\)\)\) \{[^}]*align-items: center; justify-content: center;/)
 })
 
 test("row 2997: prompt bar recipient has no fixed max-width cap and exposes full name via overflow tooltip when shortened", async () => {

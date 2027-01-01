@@ -133,7 +133,9 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-controls, .terminal-os .prompt-bar .prompt-controls > .prompt-toolbar { gap: 0; }
 }
 @media (max-width: 390px) {
-.terminal-os .prompt-bar[data-phone-expanded="true"]:not([data-dictating="true"], [data-unlocked-talk]) .prompt-box { padding-inline: var(--size-8) var(--size-4); }
+.terminal-os .prompt-bar { padding-inline: var(--size-4); }
+.terminal-os .prompt-bar[data-phone-expanded="true"]:not([data-dictating="true"], [data-unlocked-talk]) .prompt-box { padding-inline: var(--size-4); }
+.terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-composer { padding-inline: var(--size-4); }
 }
 /* No room for one line: the model above, its variant and fast mode below. A named recipient gives way before the model. */
 @container (max-width: 220px) {
@@ -145,17 +147,18 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-recipient { flex: 0 1000 auto; min-width: 2.5em; }
 .terminal-os .prompt-bar .prompt-controls-settings > .prompt-settings-phone { flex: 1 1 auto; }
 }
-/* The model's name comes before the provider icon: the name on the first line, its variant and fast mode below. The icon stands beside
- * the name where both fit, and otherwise wraps to a line outside the button. A long variant reaches past the button, never losing letters. */
+/* Narrow phone: full width for the model name on line 1; provider icon stands right before variant and lightning on line 2 so the icon is never lost. With no variant or fast mode, one centered line holds icon and model name. */
 @container (max-width: 160px) {
 .terminal-os .prompt-bar .phone-model-summary { display: none; }
 .terminal-os .prompt-bar .prompt-recipient { display: none; }
 .terminal-os .prompt-bar .prompt-settings-phone { overflow: visible; }
-.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details) { display: flex; position: relative; flex-flow: row-reverse wrap; justify-content: center; align-content: flex-start; align-items: center; column-gap: calc(var(--density-gap) / 2); row-gap: 5em; width: 100%; height: var(--touch-target); min-height: var(--touch-target); padding: 0; overflow-x: visible; overflow-y: clip; }
-.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details) > .phone-model-trigger-name { order: -2; flex: 0 1 auto; min-width: 0; max-width: 100%; line-height: calc(var(--touch-target) / 2); }
-.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details) > .provider-icon { order: -1; flex: 0 0 auto; }
-.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details) > .phone-model-details { display: flex; position: absolute; bottom: 0; left: 50%; translate: -50% 0; width: max-content; max-width: none; column-gap: calc(var(--density-gap) / 4); line-height: calc(var(--touch-target) / 2); }
-.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details) .prompt-model-mode { display: none; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details :is(.phone-model-variant, .prompt-speed-bolt)) { display: grid; grid-template-columns: minmax(0, 1fr) auto auto minmax(0, 1fr); grid-template-rows: 1fr 1fr; align-items: center; justify-items: center; column-gap: calc(var(--density-gap) / 2); row-gap: 0; width: 100%; height: var(--touch-target); min-height: var(--touch-target); padding: 0; overflow: visible; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details :is(.phone-model-variant, .prompt-speed-bolt)) > .phone-model-trigger-name { grid-column: 1 / -1; grid-row: 1; max-width: 100%; line-height: 1.15; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details :is(.phone-model-variant, .prompt-speed-bolt)) > .provider-icon { grid-column: 2; grid-row: 2; justify-self: end; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details :is(.phone-model-variant, .prompt-speed-bolt)) > .phone-model-details { grid-column: 3; grid-row: 2; justify-self: start; width: max-content; max-width: none; column-gap: calc(var(--density-gap) / 4); line-height: 1.1; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details :is(.phone-model-variant, .prompt-speed-bolt)) .prompt-model-mode { display: none; }
+.terminal-os .prompt-bar .phone-model-trigger:not(:has(> .phone-model-details :is(.phone-model-variant, .prompt-speed-bolt))) { display: flex; align-items: center; justify-content: center; column-gap: calc(var(--density-gap) / 2); width: 100%; height: var(--touch-target); min-height: var(--touch-target); padding: 0; }
+.terminal-os .prompt-bar .phone-model-trigger:not(:has(> .phone-model-details :is(.phone-model-variant, .prompt-speed-bolt))) > .phone-model-details { display: none; }
 }
 }
 `

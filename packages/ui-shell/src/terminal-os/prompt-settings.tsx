@@ -266,7 +266,9 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
         )
       })()}
       {menu ? <PromptOptionsMenu settings={settings} assistantMode={assistantMode} trigger={compactTrigger.current!} substitutes={canConfigureSubstitutes && substitutesApplicable(settings.config!, settings.launch) ? settings.config!.substitutes?.length ?? 0 : null} close={closeMenu} openSubstitutes={() => { setMenu(false); setSubstitutesOpen(true) }} /> : null}
-    </span> : null}</span> : null}
+    </span> : null}{settings.config && applicablePromptFields(settings.config, settings.launch, settings.supportsServiceTier).includes("account") && settings.label("account") ? (
+      <ActionControl action="agent.setting"><button type="button" className="prompt-setting prompt-setting-account" data-prompt-config-field="account" data-tooltip={`Account: ${settings.label("account")}`} aria-label={`Account: ${settings.label("account")}`} aria-haspopup="menu" aria-expanded={settings.open?.field === "account"} disabled={readOnly} onClick={event => { setKernelMenu(null); setMenu(false); settings.toggle("account", event.currentTarget) }}><Icon name="agent" /><FitName>{settings.label("account")}</FitName></button></ActionControl>
+    ) : null}</span> : null}
     {kernelMenu ? <OptionChooser anchor={kernelMenu} label="Choose machine" selected={kernelChoices.selected} choices={kernelChoices.choices} renderLabel={choice => <>{kernels.byId[choice.value] ? <KernelStatusOf kernels={kernels} id={choice.value} /> : null}<MachineName name={choice.label} /></>} onClose={() => setKernelMenu(null)} onChoose={chooseKernel} /> : null}
     {substitutesOpen && canConfigureSubstitutes && settings.config ? <SubstitutesDialog navigator={navigator} agent={agent} config={settings.config} onClose={() => setSubstitutesOpen(false)} /> : null}
     <AgentChoices settings={settings} />

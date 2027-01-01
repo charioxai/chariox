@@ -55,7 +55,7 @@ async function phonePage(t: test.TestContext, model: string) {
   return `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${terminalOsStyles}</style>${[...shell.doc.head.querySelectorAll("style")].map(style => style.outerHTML).join("")}</head>${shell.doc.body.outerHTML}</html>`
 }
 
-test("row 2992: from 320 to 375 px the phone button names the model above its variant, the icon only where both fit", async t => {
+test("row 2992: from 320 to 390 px the phone button always shows provider icon, model, variant and fast mode, and centers single-line models", async t => {
   const browser = await chrome(t)
   if (!browser) return
   for (const model of ["o3", "Opus 5.5", "Sonnet 5.5 Extended", "Opus 5.5 with 1M context (extended preview)"]) {
@@ -81,7 +81,9 @@ test("row 2992: from 320 to 375 px the phone button names the model above its va
           name: onScreen(".phone-model-trigger-name"), natural: at(".phone-model-trigger-name").scrollWidth, em: parseFloat(getComputedStyle(at(".phone-model-trigger-name")).fontSize),
           variant: onScreen(".phone-model-variant"), variantNeeds: at(".phone-model-variant").scrollWidth, below: variant.top >= name.bottom - 2,
           bolt: onScreen(".phone-model-trigger .prompt-speed-bolt"), boltAfter: rect(".phone-model-trigger .prompt-speed-bolt").left - variant.right,
-          icon: icon.top < button.bottom - 1 && icon.width > 0, iconBeside: Math.abs((icon.top + icon.bottom) / 2 - (name.top + name.bottom) / 2) < 4,
+          icon: icon.top >= button.top - 1 && icon.bottom <= button.bottom + 1 && icon.width > 0,
+          iconBesideName: Math.abs((icon.top + icon.bottom) / 2 - (name.top + name.bottom) / 2) < 4,
+          iconBesideVariant: Math.abs((icon.top + icon.bottom) / 2 - (variant.top + variant.bottom) / 2) < 4 && icon.right <= variant.left + 1,
           height: button.height, targets: others.map(other => other.width),
           // The row's buttons from left to right.
           row: [...document.querySelectorAll<HTMLElement>(".prompt-bar .prompt-controls button")].map(element => ({ label: element.getAttribute("aria-label"), left: element.getBoundingClientRect().left, right: element.getBoundingClientRect().right, width: element.getBoundingClientRect().width })).filter(item => item.width > 0).sort((a, b) => a.left - b.left),
@@ -92,15 +94,54 @@ test("row 2992: from 320 to 375 px the phone button names the model above its va
       assert.ok(seen.name >= Math.min(seen.natural, 3.2 * seen.em) - 1, `the model's name is on the screen, ${where}`)
       assert.ok(seen.variant >= seen.variantNeeds - 1 && seen.below, `the variant is whole, under the name, ${where}`)
       assert.ok(seen.bolt > 0 && seen.boltAfter >= -0.5, `the lightning stands after the variant, not on it, ${where}`)
+      assert.ok(seen.icon, `the provider icon stays visible on every phone width, ${where}`)
+      assert.ok(seen.iconBesideName || seen.iconBesideVariant, `the icon aligns with either the name or the variant row, ${where}`)
       if (model === "Opus 5.5") assert.ok(seen.name >= seen.natural - 1, `"Opus 5.5" is whole, ${where}`)
-      if (model === "Sonnet 5.5 Extended" && width >= 390) assert.ok(seen.name >= seen.natural - 1, `"Sonnet 5.5 Extended" is whole at ${width}px, ${where}`)
-      if (seen.icon) assert.ok(seen.iconBeside && seen.name >= seen.natural - 1, `the icon stands only beside a whole name, ${where}`)
-      if (model === "o3") assert.ok(seen.icon, `the icon stands where both fit, ${where}`)
+      if (model === "Sonnet 5.5 Extended" && width >= 375) assert.ok(seen.name >= seen.natural - 1, `"Sonnet 5.5 Extended" is whole at ${width}px, ${where}`)
       assert.ok(seen.height >= 44 && seen.targets.every(size => size >= 44), `every button keeps its touch size, ${where}`)
       assert.ok(seen.row.length >= 6 && seen.row.every(item => item.width >= 44), `the six buttons of the row are each 44 px wide, ${where}`)
       // A tap on a button's edge starts that button, never its neighbour.
       seen.row.slice(1).forEach((next, index) => assert.ok(seen.row[index]!.right <= next.left + 0.5, `${seen.row[index]!.label} and ${next.label} do not overlap, ${where}`))
     }
+  }
+
+  // Model without variant or fast mode (e.g. Haiku 5.5): single line, vertically centered with provider icon visible.
+  const shellPlain = await mount(t, {
+    compact: true,
+    beforeStart: ({ kernel }) => {
+      kernel.agentSettings = { model: "Haiku 5.5", effort: "", service_tier: "" }
+      kernel.catalogFor = () => {
+        const reply = kernel.catalogReply()
+        const codex = reply.ClientCatalogSnapshot.snapshot.provider_catalog.all.find((entry: { id: string }) => entry.id === "codex")!
+        codex.models["Haiku 5.5"] = { id: "Haiku 5.5", name: "Haiku 5.5", status: "active", variants: {} }
+        return reply
+      }
+    },
+  })
+  await act(async () => { shellPlain.kernel.setStatus({ state: "ready", protocol: 1200 }) })
+  await shellPlain.openRoom()
+  await appears(() => shellPlain.doc.querySelector(".nav-row-count"), "the plain Room lists its counts")
+  await act(async () => { shellPlain.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.focus() })
+  await appears(() => shellPlain.doc.querySelector(".phone-model-trigger-name")?.textContent === "Haiku 5.5" ? {} : null, "Haiku 5.5 renders")
+  const htmlPlain = `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${terminalOsStyles}</style>${[...shellPlain.doc.head.querySelectorAll("style")].map(style => style.outerHTML).join("")}</head>${shellPlain.doc.body.outerHTML}</html>`
+  for (const width of [320, 360, 375, 390]) {
+    const tab = await browser.newPage({ viewport: { width, height: 700 }, isMobile: true, hasTouch: true })
+    await tab.setContent(htmlPlain)
+    const centered = await tab.evaluate(() => {
+      const btn = document.querySelector<HTMLElement>(".prompt-bar .phone-model-trigger")!.getBoundingClientRect()
+      const name = document.querySelector<HTMLElement>(".prompt-bar .phone-model-trigger-name")!.getBoundingClientRect()
+      const icon = document.querySelector<HTMLElement>(".prompt-bar .phone-model-trigger .provider-icon")!.getBoundingClientRect()
+      return {
+        btnMidY: Math.round(((btn.top + btn.bottom) / 2) * 10) / 10,
+        nameMidY: Math.round(((name.top + name.bottom) / 2) * 10) / 10,
+        iconVisible: icon.width > 0 && icon.top >= btn.top - 1 && icon.bottom <= btn.bottom + 1,
+        iconMidY: Math.round(((icon.top + icon.bottom) / 2) * 10) / 10,
+      }
+    })
+    await tab.close()
+    assert.ok(centered.iconVisible, `Haiku 5.5 provider icon visible at ${width}: ${JSON.stringify(centered)}`)
+    assert.ok(Math.abs(centered.nameMidY - centered.btnMidY) <= 2, `Haiku 5.5 centered vertically at ${width}: ${JSON.stringify(centered)}`)
+    assert.ok(Math.abs(centered.iconMidY - centered.btnMidY) <= 2, `Haiku 5.5 icon centered vertically at ${width}: ${JSON.stringify(centered)}`)
   }
 })
 
