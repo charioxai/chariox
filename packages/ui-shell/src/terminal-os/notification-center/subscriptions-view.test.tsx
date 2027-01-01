@@ -5,6 +5,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act, type ComponentProps } from "react"
 import { createRoot } from "react-dom/client"
+import type { WorkflowNotificationSourceSummary } from "@chariox/kernel-client/notifications"
+import { readNotificationSubscriptions } from "@chariox/terminal-domain/notification-subscriptions"
 import { SubscriptionsView } from "./subscriptions-view.js"
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -49,9 +51,21 @@ test("a feed names the latest delivery and its time, never a filtered item or an
       { occurrence_id: "sent", at_ms: now - 145_000, title: delivered, outcome: "delivered" },
     ] } }
   } }
-  const render = async (id: string, count: number) => {
-    const row = { subscriptionId: id, subscriberName: "June", source: { name: "Software updates · Garden", kind: "feed", kernelId: "home" },
-      target: { kind: "agent" }, health: "ok", fired: count, lastFiredAtMs: count ? now - 145_000 : null, filter: [] }
+  const render = async (id: string, count: number, kind: WorkflowNotificationSourceSummary["kind"] = "feed") => {
+    const source: WorkflowNotificationSourceSummary = {
+      kind, source_id: "feed_garden", kernel_id: "home", session_id: "feed_garden", workflow_id: "garden",
+      exit_node_id: "software_updates", exit_ordinal: 0, name: "Software updates", display_name: "Software updates · Garden", available: true,
+    }
+    const decoded = readNotificationSubscriptions({ NotificationSubscriptions: {
+      subscriptions: [{
+        subscription: { subscription_id: id, session_id: "room", target_kind: "agent", agent_id: "june", source_id: source.source_id },
+        subscriber_name: "June", source, health: "ok", fired: count, last_fired_at_ms: count ? now - 145_000 : null, options: [],
+      }],
+      responsibilities: [],
+    } })
+    const row = decoded?.subscriptions[0]
+    assert.ok(row)
+    assert.equal(row.source?.kind, kind)
     const entries = [{ key: id, kernel, connected: true, roomTitle: "Garden", line: { kind: "subscription", row } }]
     const props = { navigator, entries, kernels: [kernel], actions: {}, selected: null, select: () => {}, openTurn: () => {} } as unknown as ComponentProps<typeof SubscriptionsView>
     await act(async () => { root.render(<SubscriptionsView {...props} />) })
@@ -66,5 +80,10 @@ test("a feed names the latest delivery and its time, never a filtered item or an
   const next = await render("two", 0)
   assert.match(next, /Nothing yet/)
   assert.ok(!next.includes(delivered))
+  for (const kind of ["watcher", "app_event"] as const) {
+    await render(kind, 1, kind)
+    assert.equal(container.querySelector("[data-feed-delivery]"), null)
+    assert.equal(container.querySelectorAll("tbody td[data-numeric]").length, 2)
+  }
   assert.equal(reads, 1)
 })

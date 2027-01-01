@@ -4871,6 +4871,15 @@ async fn software_updates_wake_the_subscribed_agent_only_on_a_project_match() {
     assert!(owned.software_updates_source("guest", "garden").is_err());
     let source = owned.software_updates_source("local", "garden").unwrap();
     rig.trigger_on(&source.source_id).await;
+    let list = || {
+        serde_json::to_value(rig.runtime.list_notification_subscriptions("local").unwrap()).unwrap()
+    };
+    let initial = list();
+    let row = &initial["NotificationSubscriptions"]["subscriptions"][0];
+    assert_eq!(row["source"]["kind"], "feed");
+    assert_eq!(row["source"]["display_name"], "Software updates · Garden");
+    assert_eq!(row["fired"], 0);
+    let id = row["subscription"]["subscription_id"].as_str().unwrap();
     let release = |name: &str| serde_json::json!({"kind":"release","ecosystem":"npm","package":name,"versions":["2.4.1"]});
     owned
         .apply_software_updates("local", &[release("other")])
@@ -4893,6 +4902,15 @@ async fn software_updates_wake_the_subscribed_agent_only_on_a_project_match() {
         );
         assert_eq!(rig.notification_inbox().len(), count + 1);
         assert_eq!(rig.queued_prompts().len(), 1);
+        let current = list();
+        let row = &current["NotificationSubscriptions"]["subscriptions"][0];
+        assert_eq!(row["subscription"]["subscription_id"], id);
+        assert_eq!(row["fired"], count + 1);
+        let trace = rig.runtime.read_notification_trace(id, "local").unwrap();
+        let trace = serde_json::to_value(trace).unwrap();
+        let latest = &trace["NotificationTrace"]["lines"][0];
+        assert_eq!(latest["outcome"], "delivered");
+        assert!(latest["title"].as_str().unwrap().contains("pine-kit"));
         owned.apply_software_updates("local", &[fact]).unwrap();
         rig.pass().await;
         assert_eq!(rig.notification_inbox().len(), count + 1);
