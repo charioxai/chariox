@@ -43,11 +43,61 @@ class Proximity:
         self.sensor = None
         self.claim = None
         self.ready = False
+        self._extra_claim = False
+        self._on_near_changed = None
+        self._probe_callbacks = []
+        self._probe_timeout_id = None
         Gio.DBusObjectManagerClient.new_for_bus(
             Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.DO_NOT_AUTO_START,
             MM, "/org/freedesktop/ModemManager1", callback=self.modems_ready)
         Gio.DBusProxy.new_for_bus(Gio.BusType.SYSTEM, Gio.DBusProxyFlags.NONE, None,
                                   SENSOR, "/net/hadess/SensorProxy", SENSOR, None, self.sensor_ready)
+
+    def set_on_near_changed(self, callback):
+        self._on_near_changed = callback
+
+    def set_extra_claim(self, needed):
+        needed = bool(needed)
+        if needed == self._extra_claim:
+            return
+        self._extra_claim = needed
+        self.update()
+
+    def is_near(self):
+        return bool(self.ready and self.sensor and cached(self.sensor, "ProximityNear"))
+
+    def check_pocket_before_wake(self, callback, timeout_ms=120):
+        """Row 3293: briefly probe proximity before waking a dark screen on touch without keeping the sensor on while resting."""
+        sensor = self.sensor
+        if not sensor or not sensor.get_name_owner() or not cached(sensor, "HasProximity"):
+            callback(False)
+            return
+        if self.ready:
+            callback(bool(cached(sensor, "ProximityNear")))
+            return
+        self._probe_callbacks.append(callback)
+        if self._probe_timeout_id is None:
+            self._probe_timeout_id = GLib.timeout_add(timeout_ms, self._finish_probe)
+        self.update()
+
+    def _finish_probe(self):
+        if self._probe_timeout_id is not None:
+            source_id = self._probe_timeout_id
+            self._probe_timeout_id = None
+            try:
+                GLib.source_remove(source_id)
+            except Exception:
+                pass
+        callbacks = self._probe_callbacks
+        self._probe_callbacks = []
+        near = self.is_near()
+        for cb in callbacks:
+            try:
+                cb(near)
+            except Exception as error:
+                print("Proximity probe callback failed:", error, file=sys.stderr)
+        self.update()
+        return False
 
     def modems_ready(self, _, result):
         try:
@@ -107,7 +157,7 @@ class Proximity:
             return
         owner = sensor.get_name_owner()
         active = any(cached(proxy, "State") in AT_EAR for proxy in self.calls.values() if proxy)
-        want = active and owner and cached(sensor, "HasProximity")
+        want = (active or self._extra_claim or bool(self._probe_callbacks)) and owner and cached(sensor, "HasProximity")
         if self.claim and (not want or self.claim[0] != owner):
             if self.claim[0] == owner:
                 sensor.call("ReleaseProximity", None, Gio.DBusCallFlags.NONE, -1, None, None)
@@ -117,7 +167,12 @@ class Proximity:
             self.claim = (owner, object())
             sensor.call("ClaimProximity", None, Gio.DBusCallFlags.NONE, -1, None,
                         self.claimed, self.claim)
-        self.window.set_visible(self.ready and bool(cached(sensor, "ProximityNear")))
+        near = self.ready and bool(cached(sensor, "ProximityNear"))
+        self.window.set_visible(active and near)
+        if self.ready and self._probe_callbacks:
+            self._finish_probe()
+        if self._on_near_changed is not None and self.ready:
+            self._on_near_changed(near)
 
     def claimed(self, proxy, result, claim):
         try:

@@ -70,6 +70,29 @@ async function lockedPhone(t: Parameters<typeof mount>[0], tapped: { readonly ca
     async tap() {
       await shell.click("[data-action='lock-expand-notifications']")
       await shell.click(`[data-lock-card='${lockCardId(tapped.card_id)}']`)
+      // Row 3293: tapping a notification on a no-PIN lock screen must NOT unlock by itself;
+      // the person must swipe up from the bottom edge to unlock and open the tapped target.
+      assert.ok(doc.querySelector("[data-device-lock-screen]"), "tapping notice alone must keep phone locked")
+      const lockEl = doc.querySelector<HTMLElement>("[data-device-lock-screen]")!
+      lockEl.getBoundingClientRect = () => ({
+        top: 0, left: 0, right: 390, bottom: 800, width: 390, height: 800, x: 0, y: 0, toJSON: () => ({}),
+      })
+      const win = doc.defaultView!
+      const mkTouch = (y: number) => ({ identifier: 1, target: lockEl, clientX: 195, clientY: y, pageX: 195, pageY: y, screenX: 195, screenY: y })
+      const start = mkTouch(780)
+      const end = mkTouch(520)
+      await act(async () => {
+        const ev = new win.Event("touchstart", { bubbles: true, cancelable: true })
+        Object.defineProperty(ev, "touches", { value: [start] })
+        Object.defineProperty(ev, "changedTouches", { value: [start] })
+        lockEl.dispatchEvent(ev)
+      })
+      await act(async () => {
+        const ev = new win.Event("touchend", { bubbles: true, cancelable: true })
+        Object.defineProperty(ev, "touches", { value: [] })
+        Object.defineProperty(ev, "changedTouches", { value: [end] })
+        lockEl.dispatchEvent(ev)
+      })
       await until(() => doc.querySelector("[data-device-lock-screen]") === null, "the phone is open")
       await settle(80)
     },

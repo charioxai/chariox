@@ -76,17 +76,19 @@ async function openLockScreen(t, cardCount, sound, extra = {}) {
   }
 }
 
-test("a swipe up that starts on a notification card opens the lock screen", async t => {
+test("row 3293: a swipe up starting on a notification card stays locked; bottom-edge swipe opens the lock screen", async t => {
   for (const cards of [1, 3]) {
     const lock = await openLockScreen(t, cards)
     if (!lock) return
     await lock.swipe(lock.page.locator(".device-lock-notif-card").first(), 0, -200)
-    assert.equal(await lock.stage(), "pin", `${cards} cards`)
+    assert.equal(await lock.stage(), "cover", `${cards} cards: card-origin swipe must stay locked`)
+    await lock.swipe(lock.page.locator('[data-action="lock-swipe-unlock"]'), 0, -200)
+    assert.equal(await lock.stage(), "pin", `${cards} cards: bottom-edge swipe opens`)
     assert.equal(await lock.page.getByText("Enter your PIN to open").count(), 0, "a swipe opens the phone, not the card")
   }
 })
 
-test("a list of cards longer than the screen scrolls first, and opens the lock screen from its end", async t => {
+test("row 3293: a list of cards longer than the screen scrolls, stays locked on card swipe, and opens from the bottom edge", async t => {
   const lock = await openLockScreen(t, 14)
   if (!lock) return
   const { page } = lock, cards = page.locator('[data-action="lock-open-notification"]')
@@ -100,7 +102,9 @@ test("a list of cards longer than the screen scrolls first, and opens the lock s
   await cards.last().scrollIntoViewIfNeeded()
   await page.locator("[data-lock-notifications]").evaluate(list => { list.scrollTop = list.scrollHeight })
   await lock.swipe(cards.last(), 0, -150)
-  assert.equal(await lock.stage(), "pin")
+  assert.equal(await lock.stage(), "cover", "swipe on last card still stays locked")
+  await lock.swipe(page.locator('[data-action="lock-swipe-unlock"]'), 0, -200)
+  assert.equal(await lock.stage(), "pin", "bottom-edge swipe opens after scrolling")
 })
 
 test("a tap on a card opens that card, and a sideways or short swipe does nothing", async t => {
@@ -137,7 +141,9 @@ test("row 1764: what plays is named and paused without a PIN, above the ways to 
   await press.tap()
   await bar.getByText("Not paused: no answer").waitFor()
   await lock.swipe(bar, 0, -200)
-  assert.equal(await lock.stage(), "pin", "a swipe that starts on it unlocks")
+  assert.equal(await lock.stage(), "cover", "a swipe that starts above the bottom edge on the sound bar stays locked")
+  await lock.swipe(page.locator('[data-action="lock-swipe-unlock"]'), 0, -200)
+  assert.equal(await lock.stage(), "pin", "bottom-edge swipe unlocks")
 })
 
 test("row 1764: a paused sound goes on with Play", async t => {
@@ -196,39 +202,39 @@ export { phoneShellStyles } from "@chariox/ui-shell/terminal-os/phone-shell-styl
   }
 })
 
-test("row 2380 & 1544: sideways-starting, 50-degree slanted, and card-origin upward swipes open the lock screen", async t => {
+test("row 3293 & 2380: straight, curved, and 30-degree slanted bottom-edge upward swipes open; shallow diagonals and mid-screen swipes stay locked", async t => {
   const sound = { title: "One", line: "The Tones", playing: true }
-  const shapes = [
+  const openShapes = [
     ["straight up", async (lock, target) => lock.swipe(target, 0, -240)],
     ["6 px across, then up", async (lock, target) => lock.curvedSwipe(target, 6, 0, -240)],
     ["12 px across, then up", async (lock, target) => lock.curvedSwipe(target, 12, 0, -240)],
     ["30 px across, then up", async (lock, target) => lock.curvedSwipe(target, 30, 0, -240)],
     ["slanted 30 deg off straight up", async (lock, target) => lock.swipe(target, 138, -240)],
     ["slanted 50 deg off at first, then up", async (lock, target) => lock.curvedSwipe(target, 36, -30, -240)],
-    ["straight 50 deg slant off vertical", async (lock, target) => lock.swipe(target, 190, -160)],
-    ["straight 50 deg above horizontal", async (lock, target) => lock.swipe(target, 160, -190)],
+    ["bottom cue with initial dx=-35", async (lock, target) => lock.curvedSwipe(target, -35, -10, -240)],
   ]
-  for (const [label, run] of shapes) {
+  for (const [label, run] of openShapes) {
     const lock = await openLockScreen(t, 1, sound)
     if (!lock) return
     try {
       await run(lock, lock.page.locator('[data-action="lock-swipe-unlock"]'))
-      assert.equal(await lock.stage(), "pin", `${label} must open the lock screen`)
+      assert.equal(await lock.stage(), "pin", `${label} from bottom edge must open the lock screen`)
     } finally {
       await lock.close()
     }
   }
-  for (const [selector, firstDx] of [
-    ['[data-action="lock-swipe-unlock"]', -35],
-    ["[data-lock-cover]", 30],
-    ["[data-lock-sound]", 20],
-    ['[data-action="lock-open-notification"]', 30],
-  ]) {
+  const stayLocked = [
+    ["shallow 50 deg off vertical from bottom cue", async lock => lock.swipe(lock.page.locator('[data-action="lock-swipe-unlock"]'), 190, -160)],
+    ["[data-lock-cover] mid-screen curved swipe", async lock => lock.curvedSwipe(lock.page.locator("[data-lock-cover]"), 30, -10, -240)],
+    ["[data-lock-sound] curved swipe", async lock => lock.curvedSwipe(lock.page.locator("[data-lock-sound]"), 20, -10, -240)],
+    ['[data-action="lock-open-notification"] curved swipe', async lock => lock.curvedSwipe(lock.page.locator('[data-action="lock-open-notification"]'), 30, -10, -240)],
+  ]
+  for (const [label, run] of stayLocked) {
     const lock = await openLockScreen(t, 1, sound)
     if (!lock) return
     try {
-      await lock.curvedSwipe(lock.page.locator(selector), firstDx, -10, -240)
-      assert.equal(await lock.stage(), "pin", `${selector} with initial dx=${firstDx} must still open`)
+      await run(lock)
+      assert.equal(await lock.stage(), "cover", `${label} must stay locked`)
     } finally {
       await lock.close()
     }
@@ -284,7 +290,9 @@ test("row 2380 & 2371: sideways/short/call swipes stay locked, LockTalk text scr
     assert.ok(afterScroll > 20, `expected LockTalk answer to scroll down, got scrollTop=${afterScroll}`)
     await textBox.evaluate(el => { el.scrollTop = el.scrollHeight })
     await lockTalk.swipe(textBox, 0, -180)
-    assert.equal(await lockTalk.stage(), "pin", "upward swipe from bottom of LockTalk answer opens PIN")
+    assert.equal(await lockTalk.stage(), "cover", "upward swipe on LockTalk answer stays locked even at bottom of text")
+    await lockTalk.swipe(lockTalk.page.locator('[data-action="lock-swipe-unlock"]'), 0, -200)
+    assert.equal(await lockTalk.stage(), "pin", "bottom-edge swipe opens PIN from LockTalk cover")
   } finally {
     await lockTalk.close()
   }

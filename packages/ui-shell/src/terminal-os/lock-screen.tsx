@@ -43,6 +43,7 @@ import { useDeviceLock, useLockEmergencyCall } from "./data/use-device-lock.js"
 import { sendDeviceLockAction } from "./data/use-lock-enforcement.js"
 import { PinKeypad, pinPadStyles } from "./pin-keypad.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
+import { isInBottomEdgeZone, isValidUnlockSwipe, resolveSwipeContainerBounds } from "./lock-swipe-gesture.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
 import { outOfReach } from "./out-of-reach.js"
 
@@ -51,9 +52,6 @@ warmHeadStyle("pin-keypad", pinPadStyles)
 
 const MIN_PIN_LEN = 4
 const MAX_PIN_LEN = 12
-const SWIPE_UP_THRESHOLD_PX = 48
-// Allow natural slanted upward thumb swipes (up to ~53 deg off vertical) while rejecting mostly-sideways gestures.
-const SWIPE_UP_MIN_SLOPE = 0.75
 const LOCK_FOCUSABLE = 'button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])'
 // Row 1387: return the visible cover sheet to pure AMOLED black after ~6 s with no action;
 // give the person longer (30 s) while actively entering a PIN so typed digits are not wiped mid-entry.
@@ -356,6 +354,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   const [stage, setStage] = useState<LockStage>("cover")
   const [pin, setPin] = useState("")
   const [error, setError] = useState<string | null>(null)
+  const [swipeHint, setSwipeHint] = useState<string | null>(null)
   const [talkMode, setTalkMode] = useState(false)
   const [notificationsExpanded, setNotificationsExpanded] = useState(false)
   const [pendingTarget, setPendingTarget] = useState<LockScreenNotificationTarget | null>(null)
@@ -375,7 +374,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
   const dialogRef = useRef<HTMLDivElement>(null)
   const submittingRef = useRef(false)
-  const swipeStartRef = useRef<{ readonly x: number; readonly y: number; readonly id: number | null } | null>(null)
+  const swipeStartRef = useRef<{ readonly x: number; readonly y: number; readonly id: number | null; readonly atMs: number } | null>(null)
   const wokeOnPointerRef = useRef(false)
   const wakePendingTouchStartRef = useRef(false)
   const wakeTouchIdRef = useRef<number | null>(null)
@@ -436,7 +435,9 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
     if (!blanked) return
     setPin("")
     setError(null)
+    setSwipeHint(null)
     setTalkMode(false)
+    setPendingTarget(null)
     setEmergencyDigits("")
     setStage("cover")
   }, [blanked])
@@ -761,9 +762,10 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   const blocksUnlockSwipe = (target: EventTarget | null): boolean => {
     const element = target && typeof (target as Element).closest === "function" ? (target as Element) : null
     if (!element) return false
-    if (element.closest("[data-action='lock-talk-stop']")) return true
-    const scroller = element.closest<HTMLElement>("[data-lock-notifications], .device-lock-talk-text")
-    return scroller !== null && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 1
+    if (element.closest("[data-lock-notifications], .device-lock-talk-text, button:not([data-action='lock-swipe-unlock'])")) {
+      return true
+    }
+    return false
   }
 
   const onPointerDownCapture = (event: PointerEvent<HTMLDivElement>) => {
@@ -818,15 +820,22 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
     const start = swipeStartRef.current
     swipeStartRef.current = null
     if (!start) return
-    const upward = start.y - endY
-    const sideways = Math.abs(endX - start.x)
-    if (upward >= SWIPE_UP_THRESHOLD_PX && upward >= sideways * SWIPE_UP_MIN_SLOPE) {
-      openPinStage()
+    const bounds = resolveSwipeContainerBounds(dialogRef.current)
+    if (isValidUnlockSwipe({
+      startX: start.x,
+      startY: start.y,
+      endX,
+      endY,
+      durationMs: Date.now() - start.atMs,
+      bounds,
+    })) {
+      setSwipeHint(null)
+      openPinStage({ talk: talkMode, target: pendingTarget })
     }
   }
 
-  // Handle touch swipes once at the lock screen root so horizontal drift never cancels the unlock gesture and
-  // notification cards share the same swipe rule unless the expanded list still has cards to scroll below.
+  // Row 3293: only a single-finger upward swipe starting at the bottom edge unlocks the lit cover;
+  // touches starting higher up, on notification cards, or with multiple fingers never arm a swipe.
   const onCoverTouchStart = (event: TouchEvent<HTMLDivElement>) => {
     if (blanked || wakePendingTouchStartRef.current) {
       wakePendingTouchStartRef.current = false
@@ -843,7 +852,12 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       return
     }
     const touch = event.touches[0]!
-    swipeStartRef.current = { x: touch.clientX, y: touch.clientY, id: touch.identifier }
+    const bounds = resolveSwipeContainerBounds(dialogRef.current)
+    if (!isInBottomEdgeZone(touch.clientY, bounds)) {
+      swipeStartRef.current = null
+      return
+    }
+    swipeStartRef.current = { x: touch.clientX, y: touch.clientY, id: touch.identifier, atMs: Date.now() }
   }
 
   const onCoverTouchEnd = (event: TouchEvent<HTMLDivElement>) => {
@@ -883,7 +897,12 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       swipeStartRef.current = null
       return
     }
-    swipeStartRef.current = { x: event.clientX, y: event.clientY, id: null }
+    const bounds = resolveSwipeContainerBounds(dialogRef.current)
+    if (!isInBottomEdgeZone(event.clientY, bounds)) {
+      swipeStartRef.current = null
+      return
+    }
+    swipeStartRef.current = { x: event.clientX, y: event.clientY, id: null, atMs: Date.now() }
   }
 
   const onCoverPointerUp = (event: PointerEvent<HTMLDivElement>) => {
@@ -929,8 +948,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
         openPinStage({ initialDigit: event.key })
       } else if (event.key === "ArrowUp") {
         event.preventDefault()
-        openPinStage()
-      } else if ((event.key === "Enter" || event.key === " ") && !(typeof (event.target as Element | null)?.closest === "function" && (event.target as Element).closest("button"))) {
+        openPinStage({ talk: talkMode, target: pendingTarget })
+      } else if (pinConfigured && (event.key === "Enter" || event.key === " ") && !(typeof (event.target as Element | null)?.closest === "function" && (event.target as Element).closest("button"))) {
         event.preventDefault()
         openPinStage()
       }
@@ -1147,7 +1166,15 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                         data-lock-message={item.isMessage ? "" : undefined}
                         data-lock-notification-kind={item.summaryKind}
                         data-lock-notification-count={item.summaryKind ? item.count : undefined}
-                        onClick={() => { openPinStage({ talk: false, target: item.target }) }}
+                        onClick={() => {
+                          if (pinConfigured) {
+                            openPinStage({ talk: false, target: item.target })
+                          } else {
+                            setTalkMode(false)
+                            setPendingTarget(item.target)
+                            setSwipeHint(`Swipe up from the bottom edge to open ${item.originLabel}.`)
+                          }
+                        }}
                       >
                         <span className="device-lock-notif-icon">
                           <LockCardGlyph kind={item.cardKind ?? item.summaryKind} />
@@ -1200,7 +1227,15 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                   data-action="lock-screen-talk"
                   aria-pressed={talkMode}
                   disabled={lock.busy || rateLimited}
-                  onClick={() => openPinStage({ talk: true })}
+                  onClick={() => {
+                    if (pinConfigured) {
+                      openPinStage({ talk: true })
+                    } else {
+                      setTalkMode(true)
+                      setPendingTarget(null)
+                      setSwipeHint("Swipe up from the bottom edge to talk.")
+                    }
+                  }}
                 >
                   <IconMicrophone size={16} stroke={1.9} aria-hidden="true" />
                   <span>Talk</span>
@@ -1223,6 +1258,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
             {!pinConfigured && error ? (
               <p className="device-lock-notice" role="alert" data-lock-cover-error>{error}</p>
+            ) : !pinConfigured && swipeHint ? (
+              <p className="device-lock-notice" role="status" data-lock-cover-hint>{swipeHint}</p>
             ) : null}
 
             {!shellOnlyLock ? (
@@ -1230,9 +1267,15 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                 type="button"
                 className="device-lock-swipe-cue"
                 data-action="lock-swipe-unlock"
-                onClick={() => openPinStage()}
+                onClick={() => {
+                  if (pinConfigured) {
+                    openPinStage()
+                  } else {
+                    setSwipeHint("Swipe up from the bottom edge to unlock.")
+                  }
+                }}
               >
-                <span>Swipe up to unlock</span>
+                <span>Swipe up from bottom to unlock</span>
                 <span className="device-lock-home-bar" aria-hidden="true" />
               </button>
             ) : null}

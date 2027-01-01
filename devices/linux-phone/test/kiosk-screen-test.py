@@ -255,8 +255,9 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.set_initial_lock(False, True, 0.0)
         ctrl.on_lock_changed(True, True, 10.0)
 
-        # Wake at +0.5 s -> cover held for lock-paint window.
+        # Wake at +0.5 s -> cover held for lock-paint window; finger lifts at +0.52 s.
         self.assertEqual(ctrl.on_touch(True, 10.5), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 10.52))
         self.assertTrue(ctrl.cover_visible)
 
         # Explicit lock-screen paint confirmation arrives at +0.55 s (inside 180 ms absorb):
@@ -273,6 +274,7 @@ class KioskScreenTests(unittest.TestCase):
         # Subsequent idle-blank + wake while already locked uses snappy 180 ms absorb (already painted).
         self.assertEqual(ctrl.on_idle_timeout(17.68), "blank")
         self.assertEqual(ctrl.on_touch(True, 20.0), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 20.02))
         self.assertAlmostEqual(releases[-1][1], ks.WAKE_ABSORB_SECS, places=3)
         self.assertEqual(ctrl.on_cover_release_timeout(20.0 + ks.WAKE_ABSORB_SECS), "hide_cover")
         self.assertFalse(ctrl.cover_visible)
@@ -757,8 +759,9 @@ class KioskScreenTests(unittest.TestCase):
         self.assertTrue(ctrl.screen_off)
         self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
 
-        # Touch-down wakes display with cover held for lock-paint settle.
+        # Touch-down wakes display with cover held for lock-paint settle; finger lifts immediately.
         self.assertEqual(ctrl.on_touch(True, 10.0), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 10.02))
         self.assertFalse(ctrl.screen_off)
         self.assertTrue(ctrl.cover_visible)
         self.assertEqual(events[-1], "display_on")
@@ -829,6 +832,7 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(ctrl.on_power_key(0, 130.1), "blank")
         self.assertTrue(ctrl.screen_off)
         self.assertEqual(ctrl.on_touch(True, 132.0), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 132.02))
         self.assertFalse(ctrl.screen_off)
         self.assertEqual(ctrl.on_cover_release_timeout(132.0 + releases[-1][1]), "hide_cover")
         self.assertIsNone(ctrl.on_idle_timeout(150.0), "woken active call must stay lit for Hang up / Mute")
@@ -924,6 +928,7 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_lock_changed(True, True, 1.0)
         ctrl.on_page_shows((True, False), 1.2)
         self.assertEqual(ctrl.on_touch(True, 5.0), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 5.02))
         ctrl.on_cover_release_timeout(5.0 + ks.NEUTRAL_AFTER_SECS)
         self.assertFalse(ctrl.cover_visible)
         events.clear()
@@ -971,6 +976,7 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_power_key(1, 7.0)
         self.assertEqual(ctrl.on_power_key(0, 7.1), "blank")
         self.assertEqual(ctrl.on_touch(True, 9.0), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 9.02))
         self.assertAlmostEqual(releases[-1][1], ks.WAKE_ABSORB_SECS, places=3)
         self.assertEqual(ctrl.on_cover_release_timeout(9.0 + ks.WAKE_ABSORB_SECS), "hide_cover")
 
@@ -1061,6 +1067,7 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_power_key(1, 7.0)
         ctrl.on_power_key(0, 7.1)
         ctrl.on_touch(True, 9.0)
+        ctrl.on_touch(False, 9.02)
         self.assertEqual(ctrl.on_call_state(False, False, 9.05), "drawn")
         self.assertEqual(ctrl.on_cover_release_timeout(9.05 + releases[-1][1]), "hide_cover")
         self.assertEqual(scheduled[-1], ("schedule", 7.0))
@@ -1158,6 +1165,62 @@ class KioskScreenTests(unittest.TestCase):
         self.assertIsNone(ctrl.on_cover_release_timeout(12.8))
         self.assertTrue(ctrl.cover_visible)
         self.assertEqual(ctrl.on_page_shows((True, False), 12.9), "drawn")
+
+    def test_row_3294_wedged_neutral_cover_recovers_page_with_cooldown_without_uncovering(self):
+        recovered = []
+        recover_timers = []
+        ctrl, events, _scheduled, _releases = self._make_controller(
+            recover_page=lambda: recovered.append("recover"),
+            schedule_neutral_recover=lambda secs: recover_timers.append(("schedule", secs)),
+            cancel_neutral_recover=lambda: recover_timers.append(("cancel", None)),
+        )
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_lock_changed(True, False, 10.0)
+        self.assertEqual(ctrl.on_power_key(1, 10.9), None)
+        self.assertEqual(ctrl.on_power_key(0, 11.0), "wake")
+        events.clear()
+        self.assertEqual(ctrl.on_cover_release_timeout(11.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertEqual(recover_timers[-1], ("schedule", ks.NEUTRAL_RECOVER_AFTER_SECS))
+        self.assertTrue(ctrl.cover_visible)
+        # Before the recovery deadline, nothing restarts yet.
+        self.assertIsNone(ctrl.on_neutral_recover_timeout(11.0 + ks.NEUTRAL_AFTER_SECS + 1.0))
+        self.assertEqual(recovered, [])
+        # At the deadline, recovery triggers ONCE while keeping the cover up (zero unlocked flash).
+        t_rec = 11.0 + ks.NEUTRAL_AFTER_SECS + ks.NEUTRAL_RECOVER_AFTER_SECS
+        self.assertEqual(ctrl.on_neutral_recover_timeout(t_rec), "recover_page")
+        self.assertEqual(recovered, ["recover"])
+        self.assertTrue(ctrl.cover_visible)
+        self.assertNotIn("hide_cover", events)
+        # Second wake within cooldown must NOT loop-restart Chromium.
+        ctrl._request_blank(t_rec + 1.0)
+        ctrl.on_cover_committed(t_rec + 1.05)
+        ctrl.on_power_key(1, t_rec + 2.0)
+        ctrl.on_power_key(0, t_rec + 2.1)
+        self.assertEqual(ctrl.on_cover_release_timeout(t_rec + 2.1 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertIsNone(
+            ctrl.on_neutral_recover_timeout(t_rec + 2.1 + ks.NEUTRAL_AFTER_SECS + ks.NEUTRAL_RECOVER_AFTER_SECS)
+        )
+        self.assertEqual(recovered, ["recover"])
+
+    def test_row_3294_neutral_recovery_cancels_when_lock_screen_arrives_in_time(self):
+        recovered = []
+        recover_timers = []
+        ctrl, _events, _scheduled, releases = self._make_controller(
+            recover_page=lambda: recovered.append("recover"),
+            schedule_neutral_recover=lambda secs: recover_timers.append(("schedule", secs)),
+            cancel_neutral_recover=lambda: recover_timers.append(("cancel", None)),
+        )
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_lock_changed(True, False, 10.0)
+        ctrl.on_power_key(1, 10.9)
+        ctrl.on_power_key(0, 11.0)
+        self.assertEqual(ctrl.on_cover_release_timeout(11.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        # Page catches up and draws the lock screen before NEUTRAL_RECOVER_AFTER_SECS.
+        self.assertEqual(ctrl.on_page_shows((True, False), 13.0), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(13.0 + releases[-1][1]), "hide_cover")
+        self.assertIn(("cancel", None), recover_timers)
+        self.assertIsNone(ctrl.on_neutral_recover_timeout(20.0))
+        self.assertEqual(recovered, [])
 
     def test_row_1617_a_page_without_marks_or_loaded_anew_leaves_the_cover_to_the_clock(self):
         ctrl, _events, releases = self._woken_after_lock(reports=False)
@@ -1326,6 +1389,7 @@ class KioskScreenTests(unittest.TestCase):
             self.assertTrue(ctrl.screen_off)
             self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
             self.assertEqual(ctrl.on_touch(True, 15.0), "wake")
+            self.assertIsNone(ctrl.on_touch(False, 15.02))
             release_at = 15.0 + max(ks.WAKE_ABSORB_SECS, ks.LOCK_COVER_WAKE_PAINT_SECS)
             self.assertEqual(ctrl.on_cover_release_timeout(release_at), "hide_cover")
             self.assertEqual(scheduled[-1], ("schedule", 7.0))
@@ -1717,6 +1781,7 @@ class KioskScreenTests(unittest.TestCase):
         ctrl2.on_power_key(1, 3.0)
         ctrl2.on_power_key(0, 3.1)
         ctrl2.on_touch(True, 5.0)
+        ctrl2.on_touch(False, 5.02)
         self.assertTrue(ctrl2.cover_visible)
         events2.clear()
         self.assertNotEqual(ctrl2.on_call_state(False, False, 5.05), "drawn")
@@ -1975,6 +2040,430 @@ class KioskScreenTests(unittest.TestCase):
             wake_file.write_text(json.dumps({"wake_talk_ms": 12346}), encoding="utf-8")
             guard._sync_wake_talk_file()
             self.assertEqual(len(wakes), 2, "new wake_talk_ms wakes again")
+
+    def test_row_3293_dark_wake_touch_holds_cover_until_finger_lifts(self):
+        ctrl, _events, scheduled, releases = self._make_controller(auto_commit=True)
+        ctrl.set_initial_lock(True, False, 0.0)
+        ctrl.on_page_shows((True, False), 0.2)
+        ctrl.on_power_key(1, 1.0)
+        self.assertEqual(ctrl.on_power_key(0, 1.1), "blank")
+        self.assertTrue(ctrl.screen_off)
+
+        # Touch wakes the dark screen and stays pressed (e.g., dragged for 1.5 s): cover MUST stay up until lift.
+        self.assertEqual(ctrl.on_touch(True, 5.0), "wake")
+        self.assertFalse(ctrl.screen_off)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_cover_release_timeout(5.0 + releases[-1][1]), "hold_wake_touch")
+        self.assertTrue(ctrl.cover_visible, "wake touch still down must stay absorbed by cover")
+
+        # Lifting the finger releases the cover and arms the locked idle timer.
+        self.assertEqual(ctrl.on_touch(False, 6.5), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
+        self.assertEqual(scheduled[-1], ("schedule", 7.0))
+
+    def test_row_3293_proximity_near_blocks_dark_wake_and_blanks_lit_lock_screen(self):
+        near = True
+        lit_states = []
+        ctrl, events, _scheduled, releases = self._make_controller(
+            auto_commit=True,
+            is_proximity_near=lambda: near,
+            on_locked_lit_changed=lit_states.append,
+        )
+        ctrl.set_initial_lock(True, False, 0.0)
+        ctrl.on_page_shows((True, False), 0.2)
+        ctrl.on_power_key(1, 1.0)
+        self.assertEqual(ctrl.on_power_key(0, 1.1), "blank")
+        self.assertTrue(ctrl.screen_off)
+        events.clear()
+
+        # In a pocket (proximity near): touches must neither turn the screen on nor unlock.
+        self.assertEqual(ctrl.on_touch(True, 5.0), "pocket_blocked")
+        self.assertTrue(ctrl.screen_off)
+        self.assertTrue(ctrl.display_off)
+        self.assertEqual(events, [])
+
+        # Out of pocket (proximity far): touch wakes normally.
+        near = False
+        self.assertEqual(ctrl.on_touch(True, 6.0), "wake")
+        self.assertIsNone(ctrl.on_touch(False, 6.02))
+        self.assertFalse(ctrl.screen_off)
+        self.assertEqual(ctrl.on_cover_release_timeout(6.0 + releases[-1][1]), "hide_cover")
+        self.assertEqual(lit_states[-1], True)
+
+        # Put back into pocket while lit and locked -> blanks immediately.
+        near = True
+        self.assertEqual(ctrl.on_proximity_changed(True, 7.0), "pocket_blank")
+        self.assertTrue(ctrl.screen_off)
+        self.assertTrue(ctrl.display_off)
+        self.assertEqual(lit_states[-1], False)
+
+    def test_row3293_short_tap_lift_during_delayed_pocket_probe_releases_cover_normally(self):
+        # Touch down + touch up completes BEFORE the delayed proximity probe answers "far":
+        # wake touch must not stay stuck active, so the cover hides as soon as absorb/settle ends.
+        ctrl, _events, _scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((True, False), 0.0)
+        ctrl.on_lock_changed(True, False, 1.0)
+        self.assertTrue(ctrl.screen_off)
+
+        guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+        guard.controller = ctrl
+        guard._pocket_probe_pending = False
+        guard._touch_contact_down = False
+        guard._probe_touch_lifted = False
+        probe_cbs = []
+
+        class DelayedFarProximity:
+            def check_pocket_before_wake(self, cb):
+                probe_cbs.append(cb)
+
+        guard._proximity = DelayedFarProximity()
+
+        clock = [10.0]
+        orig_monotonic = ks.time.monotonic
+        try:
+            ks.time.monotonic = lambda: clock[0]
+            guard._handle_touch(True)
+            self.assertEqual(len(probe_cbs), 1)
+            clock[0] = 10.03
+            guard._handle_touch(False)
+            self.assertTrue(ctrl.screen_off)
+            clock[0] = 10.08
+            probe_cbs[0](False)
+        finally:
+            ks.time.monotonic = orig_monotonic
+
+        self.assertFalse(ctrl.screen_off)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertFalse(ctrl._wake_touch_active, "lift during pending probe must clear wake-touch hold")
+        self.assertEqual(ctrl.on_cover_release_timeout(10.08 + releases[-1][1]), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
+
+    def test_row3293_missed_touch_up_recovers_via_scheduled_max_hold_timer(self):
+        # Even if a touch-up event is dropped completely, the controller schedules a real timer
+        # for WAKE_TOUCH_MAX_HOLD_SECS and uncovers automatically with zero further input.
+        ctrl, _events, _scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((True, False), 0.0)
+        ctrl.on_lock_changed(True, False, 1.0)
+        self.assertEqual(ctrl.on_touch(True, 5.0), "wake")
+        self.assertTrue(ctrl.cover_visible)
+        # First release timer fires while finger is still down -> holds cover AND schedules max-hold timer.
+        t_first = 5.0 + releases[-1][1]
+        before_count = len(releases)
+        self.assertEqual(ctrl.on_cover_release_timeout(t_first), "hold_wake_touch")
+        self.assertTrue(ctrl.cover_visible)
+        self.assertGreater(len(releases), before_count, "must schedule a real max-hold release timer")
+        t_max = t_first + releases[-1][1]
+        self.assertAlmostEqual(t_max, 5.0 + ks.WAKE_TOUCH_MAX_HOLD_SECS, places=3)
+        # Max-hold timer fires with no touch-up ever arriving -> cover releases and idle arms.
+        self.assertEqual(ctrl.on_cover_release_timeout(t_max), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
+        self.assertFalse(ctrl._wake_touch_active)
+
+    def test_row3294_kiosk_start_recovers_browser_after_startup_without_quitting_screen_guard(self):
+        import importlib.machinery
+        import importlib.util
+        import types
+
+        kiosk_start_path = pathlib.Path(__file__).resolve().parent.parent / "bundle" / "lockdown" / "kiosk-start"
+        fake_gi = types.ModuleType("gi")
+        fake_gi.require_version = lambda *_a, **_kw: None
+        fake_repo = types.ModuleType("gi.repository")
+
+        timers = {}
+        child_watches = {}
+        removed_sources = []
+        next_src = [100]
+        quit_count = [0]
+
+        class FakeGLib:
+            PRIORITY_DEFAULT = 0
+
+            @staticmethod
+            def timeout_add(ms, fn):
+                sid = next_src[0]
+                next_src[0] += 1
+                timers[sid] = ("timeout_ms", ms, fn)
+                return sid
+
+            @staticmethod
+            def timeout_add_seconds(secs, fn):
+                sid = next_src[0]
+                next_src[0] += 1
+                timers[sid] = ("timeout_s", secs, fn)
+                return sid
+
+            @staticmethod
+            def child_watch_add(pid, fn):
+                sid = next_src[0]
+                next_src[0] += 1
+                child_watches[sid] = (pid, fn)
+                return sid
+
+            @staticmethod
+            def source_remove(sid):
+                removed_sources.append(sid)
+                timers.pop(sid, None)
+                child_watches.pop(sid, None)
+                return True
+
+            @staticmethod
+            def unix_signal_add(_prio, _sig, _fn):
+                return 999
+
+        class FakeWidget:
+            def __init__(self, *a, **kw):
+                self.destroyed = False
+
+            def connect(self, *_a, **_kw):
+                pass
+
+            def destroy(self):
+                self.destroyed = True
+
+            def get_parent(self):
+                return None
+
+            def add(self, *_a):
+                pass
+
+            def show(self):
+                pass
+
+            def hide(self):
+                pass
+
+        class FakeGtk:
+            class Align:
+                CENTER = 0
+
+            Button = FakeWidget
+            main_loop_fn = None
+
+            @staticmethod
+            def main():
+                if FakeGtk.main_loop_fn is not None:
+                    FakeGtk.main_loop_fn()
+
+            @staticmethod
+            def main_quit():
+                quit_count[0] += 1
+
+        fake_repo.GLib = FakeGLib
+        fake_repo.Gtk = FakeGtk
+        fake_repo.Gdk = types.SimpleNamespace()
+        fake_repo.GdkPixbuf = types.SimpleNamespace()
+        fake_repo.GtkLayerShell = types.SimpleNamespace()
+        fake_repo.Pango = types.SimpleNamespace()
+
+        fake_prox_mod = types.ModuleType("kiosk_proximity")
+        fake_prox_mod.Proximity = lambda: types.SimpleNamespace(window=FakeWidget())
+
+        recover_cb = [None]
+        disposed = [0]
+
+        class FakeScreenGuard:
+            def __init__(self):
+                self.window = FakeWidget()
+                self.proximity = None
+
+            def set_proximity(self, proximity):
+                self.proximity = proximity
+
+            def set_recover_page(self, cb):
+                recover_cb[0] = cb
+
+            def dispose(self):
+                disposed[0] += 1
+
+        fake_screen_mod = types.ModuleType("kiosk_screen")
+        fake_screen_mod.ScreenGuard = FakeScreenGuard
+
+        watchers = []
+
+        class FakeToplevelWatcher:
+            def __init__(self, url):
+                self.url = url
+                self.closed = False
+                watchers.append(self)
+
+            def browser_status(self):
+                return True
+
+            def close(self):
+                self.closed = True
+
+        fake_top_mod = types.ModuleType("kiosk_toplevel")
+        fake_top_mod.ToplevelWatcher = FakeToplevelWatcher
+
+        fake_wifi_mod = types.ModuleType("kiosk_wifi")
+        fake_wifi_mod.WifiPanel = lambda *a, **kw: None
+        fake_wifi_mod.wifi_gesture = lambda *a, **kw: None
+
+        saved_modules = {}
+        injected = {
+            "gi": fake_gi,
+            "gi.repository": fake_repo,
+            "kiosk_proximity": fake_prox_mod,
+            "kiosk_screen": fake_screen_mod,
+            "kiosk_toplevel": fake_top_mod,
+            "kiosk_wifi": fake_wifi_mod,
+        }
+        for name, mod in injected.items():
+            saved_modules[name] = sys.modules.get(name)
+            sys.modules[name] = mod
+
+        try:
+            loader = importlib.machinery.SourceFileLoader("kiosk_start_test_mod", str(kiosk_start_path))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+
+            clock = [10.0]
+            mod.time.monotonic = lambda: clock[0]
+            mod.splash = lambda: (FakeWidget(), FakeWidget())
+            mod.wifi_gesture = lambda *_a, **_kw: None
+            mod._serves_own_page = lambda: False
+            mod.LoopbackBootstrapCoordinator = lambda _t: types.SimpleNamespace(
+                poll_ready=lambda _now: True,
+                reset=lambda: None,
+                note_browser_launch_failed=lambda _now: None,
+            )
+
+            launched = []
+
+            class FakeProc:
+                def __init__(self, pid):
+                    self.pid = pid
+                    self._rc = None
+
+                def poll(self):
+                    return self._rc
+
+                def terminate(self):
+                    self._rc = -15
+
+                def wait(self, _timeout=None):
+                    return self._rc
+
+                def kill(self):
+                    self._rc = -9
+
+            def fake_popen(_cmd, **_kw):
+                proc = FakeProc(5000 + len(launched))
+                launched.append(proc)
+                return proc
+
+            mod.subprocess.Popen = fake_popen
+
+            def drive_loop():
+                def tick_check():
+                    for sid, (kind, _iv, fn) in list(timers.items()):
+                        if kind == "timeout_ms":
+                            if not fn():
+                                timers.pop(sid, None)
+
+                # 1. Startup launches first browser, marks ready after 0.5 s, installs child watch, stops check().
+                tick_check()
+                self.assertEqual(len(launched), 1)
+                tick_check()
+                clock[0] += 0.6
+                tick_check()
+                self.assertEqual(len(child_watches), 1)
+                first_watch_sid, (first_pid, first_watch_fn) = next(iter(child_watches.items()))
+                self.assertEqual(first_pid, 5000)
+                self.assertFalse(any(k == "timeout_ms" for k, _, _ in timers.values()))
+                self.assertTrue(watchers[-1].closed)
+
+                # 2. Post-startup recovery stops browser #1 without triggering Gtk.main_quit() and reschedules check().
+                self.assertIsNotNone(recover_cb[0])
+                recover_cb[0]()
+                self.assertEqual(launched[0].poll(), -15)
+                self.assertIn(first_watch_sid, removed_sources)
+                # Even if an already-queued child watch callback for pid 5000 fires, it must NOT quit kiosk-start.
+                first_watch_fn(5000, -15)
+                self.assertEqual(quit_count[0], 0, "recovery must keep ScreenGuard and Gtk.main alive")
+                self.assertEqual(disposed[0], 0)
+                self.assertTrue(any(k == "timeout_ms" for k, _, _ in timers.values()))
+                self.assertEqual(len(watchers), 2)
+                self.assertFalse(watchers[-1].closed)
+
+                # 3. Rescheduled check() launches browser #2 and completes ready transition with new child watch.
+                clock[0] += 0.2
+                tick_check()
+                self.assertEqual(len(launched), 2)
+                self.assertEqual(launched[1].pid, 5001)
+                clock[0] += 0.2
+                tick_check()
+                clock[0] += 0.6
+                tick_check()
+                self.assertEqual(quit_count[0], 0)
+                self.assertEqual(len(child_watches), 1)
+                _, (second_pid, second_watch_fn) = next(iter(child_watches.items()))
+                self.assertEqual(second_pid, 5001)
+
+                # 4. Unexpected exit of browser #2 still calls Gtk.main_quit().
+                second_watch_fn(5001, 1)
+                self.assertEqual(quit_count[0], 1)
+
+            FakeGtk.main_loop_fn = drive_loop
+            mod.start(["chromium", "--app=http://127.0.0.1:47391/terminal?ui=os"])
+        finally:
+            for name, orig in saved_modules.items():
+                if orig is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = orig
+
+    def test_row_3293_and_3294_joined_pocket_blank_cancels_neutral_recovery_and_recovery_respects_wake_touch(self):
+        recovers = []
+        scheduled_recover = []
+        cancelled_recover = [0]
+        near = [False]
+        ctrl, _events, _scheduled, releases = self._make_controller(
+            auto_commit=True,
+            is_proximity_near=lambda: near[0],
+            recover_page=lambda: recovers.append(True),
+            schedule_neutral_recover=lambda s: scheduled_recover.append(s),
+            cancel_neutral_recover=lambda: cancelled_recover.__setitem__(0, cancelled_recover[0] + 1),
+        )
+        ctrl.set_initial_lock(True, False, 0.0)
+        # Page reports alive, but dropped lock mark behind the dark screen (row 3294).
+        ctrl.on_page_shows((False, False), 0.2)
+        ctrl.on_power_key(1, 1.0)
+        self.assertEqual(ctrl.on_power_key(0, 1.1), "blank")
+        self.assertTrue(ctrl.screen_off)
+
+        # Wake while not near -> cover goes neutral after NEUTRAL_AFTER_SECS & arms recovery;
+        # pocket cover arrives before 4 s -> blanks AND cancels recovery cleanly!
+        ctrl.on_power_key(1, 5.0)
+        self.assertEqual(ctrl.on_power_key(0, 5.1), "wake")
+        t_neut = 5.1 + ks.NEUTRAL_AFTER_SECS
+        self.assertEqual(ctrl.on_cover_release_timeout(t_neut), "neutral")
+        self.assertTrue(ctrl.cover_neutral)
+        self.assertEqual(len(scheduled_recover), 1)
+        near[0] = True
+        self.assertEqual(ctrl.on_proximity_changed(True, t_neut + 0.5), "pocket_blank")
+        self.assertTrue(ctrl.screen_off)
+        self.assertGreaterEqual(cancelled_recover[0], 1)
+        self.assertIsNone(ctrl.on_neutral_recover_timeout(t_neut + ks.NEUTRAL_RECOVER_AFTER_SECS + 1.0))
+        self.assertEqual(recovers, [])
+
+        # Out of pocket -> touch wake with held finger -> neutral -> recovery restarts page after 4 s ->
+        # page comes back with lock mark while finger is still down -> cover waits for finger lift!
+        near[0] = False
+        self.assertEqual(ctrl.on_touch(True, 20.0), "wake")
+        t_neut2 = 20.0 + ks.NEUTRAL_AFTER_SECS
+        self.assertEqual(ctrl.on_cover_release_timeout(t_neut2), "neutral")
+        self.assertTrue(ctrl.cover_neutral)
+        t_rec2 = t_neut2 + ks.NEUTRAL_RECOVER_AFTER_SECS
+        self.assertEqual(ctrl.on_neutral_recover_timeout(t_rec2), "recover_page")
+        self.assertEqual(len(recovers), 1)
+        ctrl.on_page_shows((True, False), t_rec2 + 0.2)
+        t_rel = t_rec2 + 0.2 + releases[-1][1]
+        self.assertEqual(ctrl.on_cover_release_timeout(t_rel), "hold_wake_touch")
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_touch(False, t_rel + 0.1), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
 
 if __name__ == "__main__":
     unittest.main()
