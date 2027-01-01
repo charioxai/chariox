@@ -4,7 +4,7 @@
 import { SettingButton } from "../../design-system/SettingButton.js"
 import { SearchInput } from "../../design-system/SearchInput.js"
 import { ActionButton } from "../../design-system/ActionButton.js"
-import { memo, useEffect, useMemo, useRef, useState } from "react"
+import { type ReactElement, memo, useEffect, useMemo, useRef, useState } from "react"
 import { isSystemAppId, pickDefaultStoreKernel, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
 import { AppIconArtwork } from "../app-icon.js"
@@ -73,6 +73,7 @@ export const StoreWindow = memo(function StoreWindow({
   openTurn,
   onAppUninstalled,
   uninstallRevision = 0,
+  renderYourApps,
 }: {
   readonly navigator: Navigator
   readonly kernels: readonly OutlineKernel[]
@@ -82,6 +83,8 @@ export const StoreWindow = memo(function StoreWindow({
   readonly openApp: (kernelId: KernelId, installationId: string, name: string) => void
   readonly onAppUninstalled?: (target: UninstallAppTarget, watchReinstall: WatchReinstall) => void
   readonly uninstallRevision?: number
+  /** Return null until the selected machine has a page for the person's own Apps. */
+  readonly renderYourApps?: (scope: { navigator: Navigator; machine: OutlineKernel; query: string }) => ReactElement | null
 }) {
   ensureStoreStyles()
   const kernelStore = useStore(navigator.kernels)
@@ -105,7 +108,16 @@ export const StoreWindow = memo(function StoreWindow({
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<FilterTab>("all")
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null)
-  const [section, setSection] = useState<"apps" | "feeds">("apps")
+  const [chosen, setSection] = useState<"apps" | "feeds" | "your-apps">("apps")
+  const yourApps = targetKernel && renderYourApps?.({ navigator, machine: targetKernel, query })
+  const section = chosen === "your-apps" && !yourApps ? "apps" : chosen
+  const sections = yourApps ? (["apps", "feeds", "your-apps"] as const) : (["apps", "feeds"] as const)
+  useEffect(() => {
+    if (chosen !== section) {
+      setSection(section)
+      setQuery("")
+    }
+  }, [chosen, section])
   const [feedDetail, setFeedDetail] = useState(false)
   const inspecting = selectedAppId !== null || feedDetail
   const { apps, notConfigured, loading, locked, error, actionError, detail, detailLoading, installs, installing, uninstallingAppId, startInstall, startUninstall, retry } = useAppStore(
@@ -241,7 +253,7 @@ export const StoreWindow = memo(function StoreWindow({
       <div className="store-body">
         {!inspecting && (
           <div className="view-tabs" role="tablist" aria-label="Store">
-            {(["apps", "feeds"] as const).map(item => (
+            {sections.map(item => (
               <button key={item} type="button" className="view-tab" role="tab" data-store-section={item}
                 aria-selected={section === item} onClick={() => {
                   if (section === item) return
@@ -249,7 +261,7 @@ export const StoreWindow = memo(function StoreWindow({
                   setQuery("")
                   setFilter("all")
                 }}>
-                {item === "apps" ? "Apps" : "Feeds"}
+                {item === "apps" ? "Apps" : item === "feeds" ? "Feeds" : "Your Apps"}
               </button>
             ))}
           </div>
@@ -258,6 +270,8 @@ export const StoreWindow = memo(function StoreWindow({
           <div className="store-empty" data-store-no-machine>
             <p>{section === "feeds" ? "Connect a machine to browse Feeds." : "Connect a machine to browse and install Apps from the Store."}</p>
           </div>
+        ) : section === "your-apps" ? (
+          <div data-store-your-apps="">{yourApps}</div>
         ) : section === "feeds" ? (
           <StoreFeeds navigator={navigator} kernels={ownKernels} machine={targetKernel}
             query={query} detail={feedDetail} inspect={() => setFeedDetail(true)} openTurn={openTurn} />

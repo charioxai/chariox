@@ -298,6 +298,9 @@ const STORE_CSS = `
   padding: 0;
   margin-bottom: calc(var(--density-gap) * 1.5);
 }
+.store-body > .view-tabs [data-store-section] {
+  white-space: nowrap;
+}
 .store-feed-summary {
   color: var(--muted);
   min-height: 3lh;
