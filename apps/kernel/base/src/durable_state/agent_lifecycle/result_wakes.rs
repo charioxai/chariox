@@ -372,3 +372,36 @@ fn first_assignment_keeps_its_choice_when_a_queued_turn_starts_after_restart() {
         None
     );
 }
+
+#[test]
+fn a_peer_result_sent_by_message_is_not_a_second_wake() {
+    let f = tests::Fixture::new();
+    let mut message = occurrence(
+        ROOM,
+        LEAD,
+        "peer:south:elm",
+        "south:result",
+        "message",
+        json!({"message":"Ready","sender_kernel_id":"south","sender_room_id":"orchard","sender_agent_id":"elm","sender_prompt_id":"pick"}),
+    );
+    message.urgent = true;
+    let sent = record(&f.store, message);
+    handled(&f.store, &sent);
+    let finish = |room: &str, prompt: &str, success| {
+        occurrence(
+            ROOM,
+            LEAD,
+            &format!("south/{room}/elm"),
+            &format!("task-terminal-{prompt}"),
+            "peer_event",
+            json!({"success":success,"turn":{"agent_id":"elm","turn_ref":prompt}}),
+        )
+    };
+    record(&f.store, finish("orchard", "pick", true));
+    assert!(front(&f.store).is_none());
+    let other = record(&f.store, finish("market", "pick", true));
+    assert_eq!(front(&f.store), Some(other.clone()));
+    handled(&f.store, &other);
+    let later = record(&f.store, finish("orchard", "send", true));
+    assert_eq!(front(&f.store), Some(later));
+}
