@@ -3624,7 +3624,9 @@ export class Mirror2 {
       // A distorted region's screenshot already holds its compositing: as the element's background the mirrored DOM
       // would apply the transform/opacity again, so such a region carries no still (its video lease shows it).
       // The canvas marker only selects video placement; its untransformed PNG fallback remains valid.
-      else if (!b.startOnly && (!b.distorted || b.distorted === 'canvas')) shots.push(b);
+      // Pure drop-shadow() leaves interior video pixels undistorted, so cross-origin videos inside drop-shadow wrappers
+      // keep their viewport-crop fallback still until the composited video lease presents its first frame.
+      else if (!b.startOnly && (!b.distorted || b.distorted === 'canvas' || (b.video && (b.distorted === 'drop_shadow' || b.distorted === 'drop_shadow_ancestor')))) shots.push(b);
       else if (b.startOnly) markUnreadable(b);
     }
     if (pendingNear.length && budget > 0) {

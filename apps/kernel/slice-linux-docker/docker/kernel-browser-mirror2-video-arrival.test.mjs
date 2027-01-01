@@ -119,7 +119,15 @@ function makeObserverHarness(videosSpec, innerWidth = 1338, innerHeight = 575) {
 
   const videoNodes = new Map();
   for (const spec of videosSpec) {
-    videoNodes.set(spec.id, makeNode('video', body, spec.rect, spec));
+    let parent = body;
+    for (const ancStyle of spec.ancestors ?? []) {
+      const wrap = makeNode('div', parent, spec.rect, {});
+      Object.assign(wrap._style, ancStyle);
+      parent = wrap;
+    }
+    const vid = makeNode(spec.tag ?? 'video', parent, spec.rect, spec);
+    if (spec.style) Object.assign(vid._style, spec.style);
+    videoNodes.set(spec.id, vid);
   }
 
   const win = {
@@ -723,4 +731,164 @@ test('PR #4889 P2: video_ready_gen wakes credit build before and inside long-pol
   assert.equal(pktB.tiles?.length, 1);
   assert.equal(pktB.tiles[0].node_id, 'n5');
   assert.equal(pktB.tiles[0].data_base64, 'STILL_n5_GEN_2');
+});
+
+test('drop-shadow-only filter marks video as drop_shadow(_ancestor) with video:true while real filters/opacity/scale keep blocking fallback stills', () => {
+  const { obs, snap } = makeObserverHarness([
+    {
+      id: 'vid-ds-anc',
+      rect: { x: 40, y: 40, width: 711, height: 400 },
+      readyState: 4, videoWidth: 1080, videoHeight: 675,
+      ancestors: [{ filter: 'drop-shadow(rgba(0, 0, 0, 0.1) 0px 16px 32px)' }],
+    },
+    {
+      id: 'vid-ds-self',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      style: { filter: 'drop-shadow(0px 4px 8px rgb(0, 0, 0)) drop-shadow(0px 1px 2px rgba(0, 0, 0, 0.2))' },
+    },
+    {
+      id: 'vid-blur',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ filter: 'blur(4px)' }],
+    },
+    {
+      id: 'vid-mixed-filter',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ filter: 'drop-shadow(0px 4px 8px black) brightness(0.8)' }],
+    },
+    {
+      id: 'vid-url-filter',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ filter: 'url(#shadow)' }],
+    },
+    {
+      id: 'vid-ds-plus-opacity',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ opacity: '0.5' }, { filter: 'drop-shadow(0px 8px 16px rgba(0, 0, 0, 0.2))' }],
+    },
+    {
+      id: 'vid-ds-plus-scale',
+      rect: { x: 40, y: 40, width: 320, height: 180 },
+      readyState: 4, videoWidth: 640, videoHeight: 360,
+      ancestors: [{ scale: '1.2' }, { filter: 'drop-shadow(0px 8px 16px rgba(0, 0, 0, 0.2))' }],
+    },
+  ]);
+
+  const idOf = domId => snap.nodes.find(n => n.attrs?.id === domId)?.id;
+  try {
+    const boxes = new Map(Array.from(obs.opaqueBoxes()).map(b => [b.id, b]));
+
+    const dsAnc = boxes.get(idOf('vid-ds-anc'));
+    assert.equal(dsAnc?.distorted, 'drop_shadow_ancestor');
+    assert.equal(dsAnc?.video, true, 'pure drop-shadow ancestor video keeps video:true for fallback still');
+    assert.equal(obs.regionShape(idOf('vid-ds-anc')).distorted, 'drop_shadow_ancestor', 'regionShape stays truthy/composited');
+
+    const dsSelf = boxes.get(idOf('vid-ds-self'));
+    assert.equal(dsSelf?.distorted, 'drop_shadow');
+    assert.equal(dsSelf?.video, true);
+
+    const blur = boxes.get(idOf('vid-blur'));
+    assert.equal(blur?.distorted, 'filter_ancestor');
+    assert.equal(blur?.video, undefined);
+
+    const mixed = boxes.get(idOf('vid-mixed-filter'));
+    assert.equal(mixed?.distorted, 'filter_ancestor');
+    assert.equal(mixed?.video, undefined);
+
+    const urlFx = boxes.get(idOf('vid-url-filter'));
+    assert.equal(urlFx?.distorted, 'filter_ancestor');
+    assert.equal(urlFx?.video, undefined);
+
+    const dsOpacity = boxes.get(idOf('vid-ds-plus-opacity'));
+    assert.equal(dsOpacity?.distorted, 'opacity_ancestor', 'outer opacity must override inner drop-shadow');
+    assert.equal(dsOpacity?.video, undefined);
+
+    const dsScale = boxes.get(idOf('vid-ds-plus-scale'));
+    assert.equal(dsScale?.distorted, 'scale_ancestor', 'outer scale must override inner drop-shadow');
+    assert.equal(dsScale?.video, undefined);
+  } finally {
+    obs.dispose();
+  }
+});
+
+test('Mirror2.tiles() falls back to viewport screenshot crop for cross-origin drop-shadow video but never for filter_ancestor/opacity_ancestor', async () => {
+  const pngBytes = (w, h, r, g, b) => {
+    const pixels = Buffer.alloc(w * h * 4);
+    for (let i = 0; i < pixels.length; i += 4) {
+      pixels[i] = r; pixels[i + 1] = g; pixels[i + 2] = b; pixels[i + 3] = 255;
+    }
+    return encodePng(w, h, pixels);
+  };
+
+  let screenshotCalls = 0;
+  let evaluatedBoxes = [];
+  let ownPixelsById = new Map();
+  const host = {
+    h264: true,
+    chromium: { display: ':99' },
+    browser: {},
+    displays: new Map(),
+    scales: new Map([['t1', 1]]),
+    pageSize: () => ({ width: 1280, height: 800 }),
+    screenshot: async (_tab, clip) => {
+      screenshotCalls += 1;
+      return { data_base64: pngBytes(clip.width, clip.height, 24, 96, 180) };
+    },
+  };
+  const mirror = new Mirror2({ host, streams: new Map() });
+  mirror.regions = new Mirror2Regions(mirror);
+  mirror.evaluate = async (_world, expr) => {
+    if (expr.includes('.opaqueBoxes(')) return evaluatedBoxes;
+    const ep = /\.elementPixels\("([^"]+)"/.exec(expr);
+    if (ep) return ownPixelsById.get(ep[1]) ?? null;
+    if (expr.includes('.coveredBy(')) return {};
+    if (expr.includes('.videoLayers(')) return [];
+    return null;
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+
+  const world = { ref: '__obs', connection: null, sessionId: null };
+  const tab = { tab_id: 't1', document_id: 'd1' };
+  const stream = {
+    id: 'm-ds', tilesAt: 0, movedAt: 0, tileKeys: '', tilesPending: false,
+    scrollTilesPending: false, frames: new Map(), frameSlots: new Map(),
+    tileHashes: new Map(), opaqueStills: new Set(), realStills: new Set(),
+    videoStills: new Set(), unreadableStills: new Map(), inkStills: new Set(),
+    dormantInkStills: new Set(),
+    regionRecords: new Map([
+      ['n1', { parent: null, kind: 'document', foreign: false, children: new Set(['n2', 'n3', 'n4', 'n5']) }],
+      ['n2', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() }],
+      ['n3', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() }],
+      ['n4', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() }],
+      ['n5', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() }],
+    ]),
+  };
+
+  // Cross-origin video inside drop-shadow ancestor (n2) MUST receive screenshot fallback;
+  // real filter_ancestor (n3) and opacity_ancestor (n4) MUST NOT receive screenshot fallback.
+  evaluatedBoxes = [
+    { id: 'n2', box: [40, 60, 200, 120], view: [1280, 800], distorted: 'drop_shadow_ancestor', tag: 'video', video: true },
+    { id: 'n3', box: [300, 60, 200, 120], view: [1280, 800], distorted: 'filter_ancestor', tag: 'video' },
+    { id: 'n4', box: [560, 60, 200, 120], view: [1280, 800], distorted: 'opacity_ancestor', tag: 'video' },
+  ];
+  const out1 = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(screenshotCalls, 1, 'cross-origin drop-shadow video must trigger screenshot fallback');
+  assert.deepEqual(out1.map(t => t.node_id), ['n2'], 'only drop-shadow video may receive screenshot fallback');
+  assert.equal(stream.realStills.has('n2'), true);
+  assert.equal(stream.videoStills.has('n2'), true);
+
+  // Same-origin video inside drop-shadow ancestor (n5) MUST use elementPixels directly without screenshot().
+  evaluatedBoxes = [
+    { id: 'n5', box: [40, 240, 200, 120], view: [1280, 800], distorted: 'drop_shadow_ancestor', tag: 'video', video: true },
+  ];
+  ownPixelsById.set('n5', { x: 0, y: 0, width: 200, height: 120, data_base64: 'DIRECT_OWN_FRAME', opaque: true });
+  const out2 = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(screenshotCalls, 1, 'readable drop-shadow video must not call screenshot()');
+  assert.deepEqual(out2.map(t => [t.node_id, t.data_base64]), [['n5', 'DIRECT_OWN_FRAME']]);
+  assert.equal(stream.videoStills.has('n5'), true);
 });

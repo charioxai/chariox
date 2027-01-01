@@ -3577,7 +3577,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const own = topBox(node), ink = closedInk(node, own), [x, y, width, height] = ink ?? own;
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
         if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) {
-          const cause = distorted(node), video = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video';
+          const cause = distorted(node), dropShadowOnly = cause === 'drop_shadow' || cause === 'drop_shadow_ancestor';
+          const video = (!cause || dropShadowOnly) && !posterOnly && node.namespaceURI === HTML && node.localName === 'video';
           out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true } : {}) });
         } else if (window === window.top && !foreign.has(id) && node.namespaceURI === HTML && node.localName === 'video' && node.readyState >= 2 && node.videoWidth > 0 && node.videoHeight > 0 && !invisible(node) && !(Boolean(posterKey(node)) && node.paused && node.currentTime === 0)) {
           const dist = nearVideoBounds(own);
@@ -3990,16 +3991,40 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return false;
     };
+    // A pure drop-shadow() filter casts an outer shadow around alpha without warping or recoloring interior pixels.
+    const isDropShadowOnly = filter => {
+      if (!filter || filter === 'none') return false;
+      let i = 0, count = 0;
+      while (i < filter.length) {
+        while (i < filter.length && /\s/.test(filter[i])) i++;
+        if (i >= filter.length) break;
+        if (!filter.slice(i).toLowerCase().startsWith('drop-shadow(')) return false;
+        i += 'drop-shadow('.length;
+        let depth = 1;
+        while (i < filter.length && depth > 0) {
+          if (filter[i] === '(') depth++;
+          else if (filter[i] === ')') depth--;
+          i++;
+        }
+        if (depth !== 0) return false;
+        count++;
+      }
+      return count > 0;
+    };
     // The cause (a fixed token, never page text) or false: diagnostics and the service's settle window.
     const distorted = node => {
       const [, , width, height] = box(node), [layoutWidth, layoutHeight] = layoutSize(node);
       if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return 'size';
+      let dropShadow = '';
       for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
         const style = (at.ownerDocument?.defaultView ?? window).getComputedStyle(at);
-        const cause = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : effectiveMask(style) ? 'mask' : '';
+        const filter = style.filter && style.filter !== 'none' ? (isDropShadowOnly(style.filter) ? 'drop_shadow' : 'filter') : '';
+        const cause = (filter && filter !== 'drop_shadow') ? filter : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : effectiveMask(style) ? 'mask' : '';
         if (cause) return cause + (at === node ? '' : '_ancestor');
+        if (filter === 'drop_shadow' && !dropShadow) dropShadow = 'drop_shadow' + (at === node ? '' : '_ancestor');
       }
+      if (dropShadow) return dropShadow;
       // A script-disabled mirror cannot reliably paint video inside canvas fallback content.
       // Its region is already composited by Chrome and must use a root video patch.
       return node.namespaceURI === HTML && node.localName === 'canvas' ? 'canvas' : false;
