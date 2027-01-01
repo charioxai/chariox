@@ -4,6 +4,7 @@
 // Build a macOS package from release binaries and their slice context.
 // The WASM App worker ships and is signed beside the kernel. Only system
 // packaging/signing tools run during planning and assembly.
+import { appBuilderFiles } from './lib/app-builder-files.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
@@ -21,6 +22,7 @@ export const PACKAGE_DIR = 'usr/local/libexec/chariox';
 const DEPLOY = join(dirname(TEMPLATES), '../deploy');
 export const ADMISSION_LABEL = 'dev.chariox.docker-admission-locks';
 export const ADMISSION_CONTRACT = 'chariox.docker-admission-locks.read-only.v1';
+const APP_BUILDER = 'share/chariox/app-builder';
 const SLICE_CONTEXT = 'share/chariox/slice-build-context';
 // Beside usr/local/bin, where a release kernel looks for it.
 export const CONTEXT_DIR = `usr/local/${SLICE_CONTEXT}`;
@@ -140,6 +142,28 @@ async function bundleFiles(bundle, label, { maxFiles = Infinity, maxBytes = Infi
 }
 
 
+async function appBuilderPayload(bundle, arch) {
+  const { executable: native, data } = appBuilderFiles(arch === 'arm64' ? 'darwin-arm64' : 'darwin-x64');
+  const expected = new Set([...data, native]);
+  if (!(await lstat(join(bundle, APP_BUILDER))).isDirectory()) throw new Error(`${APP_BUILDER} must be a directory`);
+  const { files } = await bundleFiles(bundle, APP_BUILDER);
+  for (const file of files) {
+    if (!expected.delete(file.path)) throw new Error(`Unexpected App builder file ${file.path}`);
+    if (file.path === native) {
+      const binary = await executable(file.source, file.path);
+      if (binary.archs.join() !== arch) throw new Error(`esbuild must match the kernel architecture ${arch}`);
+      file.sha256 = binary.sha256;
+      file.mode = 0o755;
+    } else {
+      file.sha256 = await hashFile(file.source);
+      file.mode = 0o644;
+    }
+    file.path = `usr/local/${APP_BUILDER}/${file.path}`;
+  }
+  if (expected.size) throw new Error(`Missing App builder file ${[...expected][0]}`);
+  return files;
+}
+
 async function contextFiles(bundle, kernel) {
   // Only a release kernel with that lookup finds it (the path is a string constant of the lookup); an older
   // or debug kernel would look in /usr/lib, which macOS does not let a package write, or in its build checkout.
@@ -152,9 +176,9 @@ async function contextFiles(bundle, kernel) {
   if (!provisioner?.isFile() || !(provisioner.mode & 0o100))
     throw new Error(`the bundle has no executable ${SLICE_CONTEXT}/${SLICE_PROVISIONER}: a release kernel runs local Docker slices from that slice build context`);
   const shareChariox = (await readdir(join(bundle, 'share/chariox'))).sort();
-  const allowedShare = new Set(['slice-build-context', 'apps', 'agent-trigger-gateway']);
+  const allowedShare = new Set(['slice-build-context', 'apps', 'agent-trigger-gateway', 'app-builder']);
   if ((await readdir(join(bundle, 'share'))).join('/') !== 'chariox' || !shareChariox.includes('slice-build-context') || shareChariox.some(name => !allowedShare.has(name)))
-    throw new Error('share/ must hold only chariox/slice-build-context (and optional chariox/apps, chariox/agent-trigger-gateway)');
+    throw new Error('share/ must hold only chariox/slice-build-context, chariox/app-builder and optional chariox/apps or chariox/agent-trigger-gateway');
   const context = await bundleFiles(bundle, SLICE_CONTEXT);
   for (const file of context.files) {
     if (!CONTEXT_PATH.test(file.path)) throw new Error(`${SLICE_CONTEXT}/ has a path the package cannot list: ${JSON.stringify(file.path)}`);
@@ -182,6 +206,7 @@ export async function readBundle(input) {
     if (item.archs.join() !== archs.join()) throw new Error(`${label} is ${item.archs.join('+')}, but bin/chariox-kernel is ${archs.join('+')}`);
   if (archs.length !== 1) throw new Error(`bin/chariox-kernel is ${archs.join('+')}; build one package per architecture`);
   const context = await contextFiles(bundle, binaries.find(binary => binary.name === 'chariox-kernel').path);
+  const appBuilder = await appBuilderPayload(bundle, archs[0]);
   const builtinAppsDir = join(bundle, 'share/chariox/apps');
   const builtinApps = (await lstat(builtinAppsDir).catch(() => null))?.isDirectory()
     ? (await bundleFiles(bundle, 'share/chariox/apps')).files
@@ -201,7 +226,7 @@ export async function readBundle(input) {
   const notices = ['LICENSE', 'THIRD_PARTY_LICENSES.md'];
   for (const name of notices)
     if (!(await lstat(join(bundle, name)).catch(() => null))?.isFile()) throw new Error(`the bundle has no ${name}`);
-  return { bundle, binaries, context, builtinApps, agentTriggerGateway, archs, notices, ignored: top.filter(name => !['bin', 'share', ...notices].includes(name)) };
+  return { bundle, binaries, context, appBuilder, builtinApps, agentTriggerGateway, archs, notices, ignored: top.filter(name => !['bin', 'share', ...notices].includes(name)) };
 }
 
 // Templates name host paths below @@ROOT@@, which is empty in the package.
@@ -255,11 +280,13 @@ export async function packagePlan(options) {
     content(`${PACKAGE_DIR}/start-kernel.sh`, 0o555, await renderTemplate('start-kernel.sh', { ROOT: '' })),
     content(`${PACKAGE_DIR}/uninstall.sh`, 0o555, await renderTemplate('uninstall.sh', { ROOT: '' })),
     content(`${PACKAGE_DIR}/bin.sha256`, 0o444, [...release.binaries.map(binary => `${binary.sha256}  /usr/local/bin/${binary.name}\n`),
+      ...release.appBuilder.map(file => `${file.sha256}  /${file.path}\n`),
       ...release.builtinApps.map(file => `${file.sha256}  /usr/local/share/chariox/apps/${file.path}\n`),
       ...release.agentTriggerGateway.map(file => `${file.sha256}  /usr/local/share/chariox/agent-trigger-gateway/${file.path}\n`)].join('')),
     content(`${PACKAGE_DIR}/slice-build-context.sha256`, 0o444, release.context.files.map(file => `${file.sha256}  /${CONTEXT_DIR}/${file.path}\n`).join('')),
     content(`Library/LaunchAgents/${AGENT_LABEL}.plist`, 0o644, await readFile(join(TEMPLATES, `${AGENT_LABEL}.plist`), 'utf8')),
     ...release.notices.map(name => ({ path: `${PACKAGE_DIR}/${name}`, mode: 0o444, source: join(release.bundle, name) })),
+    ...release.appBuilder,
     ...release.context.files.map(file => ({ path: `${CONTEXT_DIR}/${file.path}`, mode: file.mode, source: file.source })),
     ...release.builtinApps.map(file => ({ path: `usr/local/share/chariox/apps/${file.path}`, mode: 0o644, source: file.source })),
     ...release.agentTriggerGateway.map(file => ({ path: `usr/local/share/chariox/agent-trigger-gateway/${file.path}`, mode: 0o644, source: file.source })),

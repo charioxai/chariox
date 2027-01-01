@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Run on the target platform with the frozen workspace dependencies installed,
 // before release signing. Only the Node builder and its runtime inputs ship.
-import { copyFile, mkdir, readdir, readFile } from 'node:fs/promises';
+import { appBuilderFiles } from './lib/app-builder-files.mjs';
+import { copyFile, mkdir, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +14,6 @@ if (flag !== '--output' || !destination || process.argv.length !== 4) {
 }
 const packages = fileURLToPath(new URL('../packages/', import.meta.url));
 const tools = join(packages, 'app-sdk-tools');
-const sdk = join(packages, 'app-sdk-js');
 const output = resolve(destination);
 const load = createRequire(join(tools, 'package.json'));
 const esbuild = load.resolve('esbuild/package.json');
@@ -26,16 +26,16 @@ for (const manifest of [esbuild, platform]) {
   }
 }
 
-async function stage(from, to, files) {
-  for (const name of files) {
-    const target = join(output, to, name);
-    await mkdir(dirname(target), { recursive: true });
-    await copyFile(join(from, name), target);
+const { data, executable } = appBuilderFiles(`${process.platform}-${process.arch}`);
+for (const name of [...data, executable]) {
+  const target = join(output, name);
+  await mkdir(dirname(target), { recursive: true });
+  const modules = 'app-sdk-tools/node_modules/';
+  let source = join(packages, name);
+  if (name.startsWith(modules)) {
+    const dependency = name.startsWith(modules + 'esbuild/') ? 'esbuild' : native;
+    const directory = dirname(dependency === 'esbuild' ? esbuild : platform);
+    source = join(directory, name.slice(modules.length + dependency.length + 1));
   }
+  await copyFile(source, target);
 }
-
-await stage(tools, 'app-sdk-tools', ['build-node.mjs', 'npm-notices.mjs', 'licenses.py', 'package.json', 'LICENSE']);
-await stage(sdk, 'app-sdk-js', ['LICENSE', 'package.json']);
-await stage(join(sdk, 'src'), 'app-sdk-js/src', (await readdir(join(sdk, 'src'))).filter(name => name.endsWith('.js')));
-await stage(dirname(esbuild), 'app-sdk-tools/node_modules/esbuild', ['package.json', 'lib/main.js', 'LICENSE.md']);
-await stage(dirname(platform), `app-sdk-tools/node_modules/${native}`, ['package.json', 'bin/esbuild']);

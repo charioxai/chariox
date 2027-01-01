@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-10 / MP-11 (Row 1452): one Linux release must run across supported Linux machines;
 // host-built ELFs referencing newer GLIBC/GLIBCXX symbols or host-distro libraries must never pass packaging or assembly.
+import { writeAppBuilderFixture } from './lib/app-builder-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
@@ -152,6 +153,7 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
   const hostElf = compilePortableProbe(root, 'chariox-kernel');
   const arch = process.arch === 'arm64' ? 'linux-arm64' : 'linux-x64';
   const executables = join(root, 'executables');
+  await writeAppBuilderFixture(executables, arch);
   for (const name of ['chariox', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker']) {
     await put(join(executables, 'bin', name), createMinimalLinuxElfFixture(arch, 'executable', name), 0o755);
   }
