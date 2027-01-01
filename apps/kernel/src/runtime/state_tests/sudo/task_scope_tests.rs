@@ -292,30 +292,24 @@ async fn sudo_task_consent_covers_three_operations_and_another_session_without_a
         );
         assert!(f.state.passkey_prompts_for("local").is_empty());
     }
-    // Human focus grants resource authority; a sudo provider cannot mint it.
-    for request in [
-        LocalDaemonRequest::FocusAgent(FocusAgentRequest {
-            session_id: window.session_id.clone(),
-            agent_id: window.agent_id.clone(),
-        }),
-        LocalDaemonRequest::CycleAgentFocus(CycleAgentFocusRequest {
-            session_id: window.session_id.clone(),
-        }),
-    ] {
-        let rejected = tokio::time::timeout(
-            Duration::from_millis(500),
-            f.router.dispatch_authenticated_runtime_tool_call(
-                "sudo-fixture-bearer",
-                "chariox_kernel_request",
-                serde_json::json!({"request": request}),
-            ),
-        )
-        .await
-        .expect("focus refusal must not ask for scope consent")
-        .unwrap_err();
-        assert!(rejected.to_string().contains("focus"), "{rejected}");
-        assert!(f.state.passkey_prompts_for("local").is_empty());
-    }
+    // An agent of the owner changes the focus (row 2776), under sudo as without it.
+    let focus = LocalDaemonRequest::FocusAgent(FocusAgentRequest {
+        session_id: window.session_id.clone(),
+        agent_id: window.agent_id.clone(),
+    });
+    let focused = tokio::time::timeout(
+        Duration::from_millis(500),
+        f.router.dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({"request": focus}),
+        ),
+    )
+    .await
+    .expect("the focus asked for consent again")
+    .unwrap();
+    assert!(focused.ok, "{focused:?}");
+    assert!(f.state.passkey_prompts_for("local").is_empty());
     // A live window covers the whole kernel, so another session needs no
     // second passkey either.
     let other = crate::session::RuntimeSession::new(

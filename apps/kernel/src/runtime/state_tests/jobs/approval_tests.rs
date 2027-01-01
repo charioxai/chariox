@@ -101,6 +101,7 @@ async fn offload_job_cancelled_during_owner_approval_never_posts_acquire() {
                 &Origin {
                     grant_id: format!("job:{acquiring_id}"),
                     harness: "test".into(),
+                    background_work: None,
                 },
                 &ControlPlaneRequest::AcquireJob {
                     capability_revision: "v1".into(),

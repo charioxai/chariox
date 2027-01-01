@@ -1060,13 +1060,29 @@ async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
     writes_into(&turn, None).await;
     reads("the owner's turn, the owner wrote into it", true).await;
     writes_into(&turn, Some(GUEST)).await;
-    reads("the owner's turn, the guest wrote into it", false).await;
+    reads(
+        "the owner's turn stays the owner's when a guest tries to steer it",
+        true,
+    )
+    .await;
+    the_turn_ends(&room).await;
+    reads(
+        "the guest's queued message starts its own guest turn",
+        false,
+    )
+    .await;
 
     let turn = starts_a_turn(&room, None, "What did Mia say?").await;
     reads("the owner's next turn", true).await;
     writes_through(&turn, Some(GUEST), attach(&room, None).await).await;
     reads(
-        "the owner's turn, the guest wrote into it in the owner's name",
+        "the owner's turn stays the owner's when a guest tries to steer in the owner's name",
+        true,
+    )
+    .await;
+    the_turn_ends(&room).await;
+    reads(
+        "the guest's queued steer in the owner's name starts its own guest turn",
         false,
     )
     .await;
@@ -1571,7 +1587,9 @@ async fn row_1936_an_agent_outside_chariox_is_told_who_can_read_the_text() {
                 .with_connection_class(crate::local::KernelConnectionClass::ExternalAgent);
             command.caller.caller_id = "grant-of-a-terminal".into();
         } else {
-            command.forwarded_for_agent = Some(ForwardedAgent::OutsideChariox);
+            command.forwarded_for_agent = Some(ForwardedAgent::of(
+                &crate::local::test_support::outside_agent_there(None),
+            ));
         }
         command
     };

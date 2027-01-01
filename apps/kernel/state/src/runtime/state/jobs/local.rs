@@ -33,6 +33,7 @@ impl KernelRuntimeState {
             Some(std::sync::Arc::new(self.clone())),
             agent,
             record.agent_run_id.clone(),
+            record.for_a_guest,
             Some(input.as_bytes().to_vec()),
         )?;
         let owned = LocalExec {

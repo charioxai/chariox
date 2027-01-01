@@ -12,6 +12,10 @@ pub struct Record {
     /// credential, so one that starts after the run ended gets none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_run_id: Option<String>,
+    /// Whether a guest's words started the job. It keeps acting on them, whoever writes to its
+    /// agent later. `None`: not recorded when it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_a_guest: Option<bool>,
     pub request: RunJobRequest,
     pub workspace: PathBuf,
     pub cwd: PathBuf,
@@ -75,6 +79,7 @@ impl Record {
             room_id: wake.room_id.clone(),
             agent_id: wake.agent_id.clone(),
             agent_run_id: None,
+            for_a_guest: None,
             request,
             workspace,
             cwd,

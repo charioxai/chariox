@@ -609,6 +609,7 @@ async fn offload_job_memory_stop_retains_typed_reason_after_process_and_pipes_se
             Some("agent".into()),
             None,
             None,
+            None,
         )
         .unwrap();
     let input = serde_json::json!({"argv":["python3", "-c", GROWING_PAST_THE_POOL], "env":{}, "job_id":"job-memory-outcome"}).to_string() + "\n";
@@ -985,6 +986,7 @@ async fn an_offloaded_job_whose_run_cannot_be_read_past_its_wait_keeps_its_leade
             &crate::local::JobNeeds::default(),
             None,
             Some("agent".into()),
+            None,
             None,
             None,
         )

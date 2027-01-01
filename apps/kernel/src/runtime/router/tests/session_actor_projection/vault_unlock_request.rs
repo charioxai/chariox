@@ -848,7 +848,7 @@ async fn only_the_owner_may_lock_the_vault_or_change_what_it_stores() {
     let f = Fixture::locked();
     f.unlock(PASSPHRASE).await.unwrap();
     let mut metaagent = caller_of(Some(KernelConnectionClass::Terminal), None);
-    metaagent.metaagent_id = Some("metaagent".into());
+    metaagent.metaagent_id = Some(f.agent.clone());
     // Callers that are neither the owner's client nor an agent of the owner. A
     // member is a person at a client, so signing in their own account is theirs.
     let strangers = [
@@ -882,13 +882,9 @@ async fn only_the_owner_may_lock_the_vault_or_change_what_it_stores() {
     }
     // Agents may do what their tools are for, and nothing else: a token they
     // were handed can be saved, but locking the Vault is the owner's.
-    let agents = [
-        (
-            "kernel agent",
-            caller_of(Some(KernelConnectionClass::KernelAgent), None),
-        ),
-        ("metaagent", metaagent),
-    ];
+    let mut kernel_agent = caller_of(Some(KernelConnectionClass::KernelAgent), None);
+    kernel_agent.metaagent_id = Some(f.agent.clone());
+    let agents = [("kernel agent", kernel_agent), ("metaagent", metaagent)];
     for (who, caller) in agents {
         for (name, request) in vault_changes() {
             let refused = refused_as_owner_only(f.send_as(caller.clone(), request).await);
@@ -916,7 +912,8 @@ async fn only_the_owner_may_lock_the_vault_or_change_what_it_stores() {
 async fn an_agent_still_reaches_the_vault_menu_and_its_own_secret_writes() {
     let f = Fixture::locked();
     f.unlock(PASSPHRASE).await.unwrap();
-    let agent = caller_of(Some(KernelConnectionClass::KernelAgent), None);
+    let mut agent = caller_of(Some(KernelConnectionClass::KernelAgent), None);
+    agent.metaagent_id = Some(f.agent.clone());
     let (_, set) = vault_changes().remove(1);
     f.send_as(agent.clone(), set).await.unwrap();
     let manage =
@@ -1049,11 +1046,10 @@ async fn an_owners_agent_may_save_a_token_and_start_the_login() {
     let f = Fixture::locked();
     f.unlock(PASSPHRASE).await.unwrap();
     let mut metaagent = caller_of(Some(KernelConnectionClass::Terminal), None);
-    metaagent.metaagent_id = Some("metaagent".into());
-    for agent in [
-        caller_of(Some(KernelConnectionClass::KernelAgent), None),
-        metaagent,
-    ] {
+    metaagent.metaagent_id = Some(f.agent.clone());
+    let mut kernel_agent = caller_of(Some(KernelConnectionClass::KernelAgent), None);
+    kernel_agent.metaagent_id = Some(f.agent.clone());
+    for agent in [kernel_agent, metaagent] {
         assert!(!refused_as_owner_only(
             f.send_as(agent.clone(), sign_in(false)).await
         ));

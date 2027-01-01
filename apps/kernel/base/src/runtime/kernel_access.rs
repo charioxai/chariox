@@ -242,8 +242,14 @@ pub struct AccessState {
     pub request_outcomes: Vec<(ProcessIdentity, crate::local::KernelAccessStatusReason)>,
     /// Requesters on other kernels with queued exec or sudo work here, by the
     /// origin grant id their retained authority carries. They live while their origin kernel keeps renewing the
-    /// lease and until it says its grant ended; silence ends them here without it.
+    /// lease and until it says its grant ended. Silence takes their authority without it; an outside
+    /// agent that the owner accepted there stays known, so that the owner can take that back here.
     pub remote_requesters: BTreeMap<String, RemoteRequester>,
+    /// Outside agents of other machines whose acceptance the owner took back here, by the same id.
+    /// They stay refused, whatever the time says; the ids of grants are never used again.
+    pub taken_back: BTreeMap<String, TakenBack>,
+    /// One of them asked for something, so its machine can be told now.
+    pub taken_back_spoke: Arc<tokio::sync::Notify>,
     /// Grants that ended in memory but whose durable end is not complete. They
     /// authorize nothing; a revoke or the next sweep finishes them.
     pub owed_ends: Vec<OwedEnd>,
@@ -252,8 +258,31 @@ pub struct AccessState {
     /// writers that wait for it.
     pub ending: HashSet<String>,
     pub ending_settled: Arc<tokio::sync::Notify>,
+    /// What outside agents have running for the owner, by the grant they came in with. It ends with
+    /// the grant.
+    pub running_for_outside: BTreeMap<String, Vec<RunningForOutside>>,
     /// Outside agents' Vault value requests by interaction id: who asked and how it ended.
     pub secret_requests: BTreeMap<String, crate::boundary_types::SecretRequest>,
+}
+
+/// Work an outside agent began that goes on after the kernel answered its request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunningForOutside {
+    Conversation {
+        owner: String,
+        conversation_id: String,
+    },
+    CallAudio {
+        call_id: String,
+        stream_id: String,
+    },
+    /// A call it had the phone's call agent make or take.
+    Call {
+        call_id: String,
+    },
+    LocationTracking {
+        began_ms: u64,
+    },
 }
 
 /// A grant's end (`revoked` or `expired`) that still has to reach the store.
@@ -277,13 +306,60 @@ pub struct RemoteRequester {
     pub harness: String,
     /// The origin's last word that its grant lives, plus `REMOTE_REQUESTER_LEASE`.
     pub lease_until: Instant,
+    /// An outside agent, and its machine says that the owner accepted it.
+    pub accepted: bool,
+    /// The lease lapsed and what cannot go on without the origin has ended.
+    pub silent: bool,
+}
+
+/// An outside agent of another machine of the owner, by its kernel and its grant there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentOfAnotherMachine {
+    pub kernel_id: String,
+    pub grant_id: String,
+}
+
+impl AgentOfAnotherMachine {
+    /// `requester` as `remote_requesters` keeps it; None for an id of this kernel's own and for an
+    /// agent inside Chariox, which no owner accepts.
+    pub fn named(requester: &str) -> Option<Self> {
+        let in_chariox = |id: &str| {
+            ["reach", "sudo", "owner"].contains(&id.split_once(':').map_or("", |(kind, _)| kind))
+        };
+        let (kernel_id, grant_id) = requester.split_once(':')?;
+        (!kernel_id.is_empty()
+            && !grant_id.is_empty()
+            && !in_chariox(requester)
+            && !in_chariox(grant_id))
+        .then(|| Self {
+            kernel_id: kernel_id.into(),
+            grant_id: grant_id.into(),
+        })
+    }
+
+    pub fn requester(&self) -> String {
+        format!("{}:{}", self.kernel_id, self.grant_id)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TakenBack {
+    /// The machine that accepted the agent knows it, and it tells the others itself.
+    pub passed_on: bool,
 }
 
 impl RemoteRequester {
     pub fn live(&self, now: Instant) -> bool {
         now < self.lease_until
     }
+
+    /// Without any authority, only so that the owner finds an accepted agent in the list.
+    pub fn known_in_silence(&self, now: Instant) -> bool {
+        self.accepted && now < self.lease_until + KNOWN_IN_SILENCE
+    }
 }
+
+const KNOWN_IN_SILENCE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long this kernel trusts a requester's origin to still hold its grant without hearing
 /// from it: the bound on how long A's crash, restart or a partition can leave B's popup or
@@ -363,6 +439,8 @@ pub enum Refusal {
     HumanOnly,
     /// The card is one the person keeps (its `person_only` reason in `ListOwnerInteractions`).
     PersonCard,
+    /// An agent pairs a device or a kernel, and not only the person asked it in this turn.
+    PairingNotAsked,
     /// An owner's agent texts through another kernel without /sudo.
     TextNeedsApproval,
     /// The peer is not the approved holder or one of its sub-processes.
@@ -408,12 +486,15 @@ pub enum Refusal {
     /// The kernel cannot pick which program holds the grant: the caller has no running
     /// parent to hold it and no installed provider harness above it.
     HolderUnavailable,
+    /// A guest's words asked for an owner-only action or one outside the Room.
+    GuestAsked,
 }
 
 impl Refusal {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 26] = [
         Self::HumanOnly,
         Self::PersonCard,
+        Self::PairingNotAsked,
         Self::TextNeedsApproval,
         Self::NotCovered,
         Self::Ended,
@@ -436,13 +517,15 @@ impl Refusal {
         Self::HolderUnavailable,
         Self::AgentUnavailable,
         Self::LocalOnly,
+        Self::GuestAsked,
     ];
 
     pub fn code(self) -> &'static str {
         match self {
-            Self::HumanOnly | Self::PersonCard | Self::TextNeedsApproval => {
-                "kernel_access_human_only"
-            }
+            Self::HumanOnly
+            | Self::PersonCard
+            | Self::PairingNotAsked
+            | Self::TextNeedsApproval => "kernel_access_human_only",
             Self::NotCovered => "kernel_access_not_covered",
             Self::Ended
             | Self::EndedExpired
@@ -464,6 +547,7 @@ impl Refusal {
             Self::HolderUnavailable => "kernel_access_holder_unavailable",
             Self::AgentUnavailable => "kernel_access_agent_unavailable",
             Self::LocalOnly => "kernel_access_local_only",
+            Self::GuestAsked => "owners_consent_required",
         }
     }
 
@@ -471,6 +555,7 @@ impl Refusal {
         match self {
             Self::HumanOnly => "Only the person can do this, in a Chariox terminal; approved access and /sudo do not cover it. Ask them.",
             Self::PersonCard => "The person keeps this card: it asks for a secret, unlocks the Vault, approves a payment, needs the passkey, changes the agent’s time limit, or is a critical decision. `chariox interaction list` shows its person_only reason. Ask the person to answer it in a Chariox client.",
+            Self::PairingNotAsked => "A new device or kernel is paired only when the person asks for it. Ask them to write to you directly, then do it in that turn, with no message from another agent in it; or they pair it in a Chariox client. From another kernel, that kernel must be up to date.",
             Self::TextNeedsApproval => "The person has not approved this text. Ask them to start your work with /sudo, then send it again. Or ask an agent on the kernel with the phone to send it: the person confirms that text on a card.",
             Self::NotCovered => "This process has no access. From this program, run `chariox access request --until-exit` to request its own access. Only the agent you approved and programs its grant reaches are covered. To preserve access for a background process, run `chariox access cover --pid <its pid>` from the approved agent's or the owner's agent's shell immediately after starting it, while that grant still reaches it; cover cannot recover access after ancestry is lost. For a scheduled job (launchd, cron, systemd timer), run `chariox access cover --job <name>` from the approved agent and set CHARIOX_ACCESS_JOB_FILE.",
             Self::Ended => "Access ended. Run `chariox access request --no-wait` if you still need access.",
@@ -493,6 +578,7 @@ impl Refusal {
             Self::LocalOnly => "This only works on the kernel that holds its authority: run it on the owner's enrolled kernel directly, not through another kernel.",
             Self::AgentUnavailable => "This process is outside a dedicated agent run of the kernel owner. Run `chariox access request --no-wait` from that agent’s shell.",
             Self::HolderUnavailable => "The kernel cannot tell which program should hold access: this program has no long-lived parent to hold it (for example, only a short-lived wrapper like timeout), or it runs in a sandbox with no installed provider harness. Start it from a shell or agent that keeps running, or pass --holder-pid with the host pid of the program that should hold access.",
+            Self::GuestAsked => "A guest asked for this. It is done as soon as the owner asks for it.",
         }
     }
 

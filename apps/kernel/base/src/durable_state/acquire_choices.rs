@@ -174,6 +174,23 @@ impl DurableKernelStateStore {
             .map_err(|error| state_error(error.to_string()))
     }
 
+    /// The agent or caller key that accepted `allocation_ref`, if recorded in this store.
+    pub fn acquire_choice_agent_for_allocation(
+        &self,
+        allocation_ref: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        self.lock_connection("acquire_choices.by_allocation")?
+            .query_row(
+                "SELECT agent_id FROM durable_acquire_choices
+                WHERE state = 'accepted' AND allocation_ref = ?1
+                ORDER BY touched_ms DESC LIMIT 1",
+                params![allocation_ref],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| state_error(error.to_string()))
+    }
+
     /// Applies `write` when the row is in the state it expects; false when it is not.
     pub fn write_acquire_choice(
         &self,

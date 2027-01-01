@@ -249,13 +249,23 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
   `SetAppAgentRule`). It decides every way an agent can call the App: a direct
   tool call, a view action, a batch, an assistant and an agent on another
   machine. Until the person sets one, only a group with `spends` stands on Ask
-  and every other one on Allow. An agent may make a switch stricter and never looser (`person_only`).
+  and every other one on Allow. An agent of the person and an outside agent they
+  accepted set a switch too, unless a guest wrote in its turn; only the person lets
+  a group with `spends` run without asking (`person_only`). So while such a group
+  stands on Off and the person keeps an "Always for this agent" in it, only the
+  person sets it to Ask. Any other agent may make a switch stricter and never looser.
   - **Allow** runs the action. **Off** refuses it with `TURNED_OFF`; the
     functions also leave the agent's tool list, one sentence in
     `chariox.app_view_catalog` says what is off, and the agent's pane says
     "Mail: Send mail is off for agents." `/sudo` does not lift Off.
   - **Ask** raises the card below. A live `/sudo` task of the calling agent is
     the owner's consent to the work, so it raises none.
+  - **A guest's words**, also through a second agent or another machine of the
+    owner, never reach a group with `spends`, whatever its switch says, and no
+    group that stands on Ask: neither an "Always for this agent" nor `/sudo`
+    covers them. Such a call answers `OWNER_HAS_TO_ASK` with the one sentence the agent
+    passes on; nobody gets a card. What the switches let run for every agent runs
+    for a guest too.
   - The switches hold for the App only: they say nothing about a website where
     the agent is signed in.
   - Sending a text belongs to no App and has the same switch under the reserved id
@@ -275,7 +285,9 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
   call before any card. The card is the person's alone: no agent can answer it.
   Once runs this call. **Always for this agent** also keeps an exception for this
   agent and group, limited to the inputs the group names in `per` (for example
-  one account), until the person removes it or the release's group changes. No
+  one account), until the person removes it or the release's group changes. On
+  another machine it is for the one agent there too, in every later run of it,
+  and not for that machine's other agents or its next Assistant. No
   answers `DECLINED`; nobody answering answers `NOT_ANSWERED`. The turn, grant,
   release, generation and switch are checked again after the answer.
 - **The account a call runs as.** A backend-served App that leaves the account to

@@ -202,7 +202,7 @@ async fn a_leased_steer_the_provider_rejects_is_not_recorded_as_accepted() {
             "home-session-rejected-steer",
             "home-agent-rejected-steer",
             false,
-            "home-user-rejected-steer",
+            crate::session::DEFAULT_LOCAL_USER_ID,
         )
         .expect("execution lease should create");
     let leased_agent = crate::app::RemoteLeaseRuntime::new(&mut app)
@@ -232,6 +232,7 @@ async fn a_leased_steer_the_provider_rejects_is_not_recorded_as_accepted() {
                 home_turn_id: "home-prompt-rejected".to_string(),
                 source_attachment_id: None,
                 workspace_live_sync_mode: None,
+                for_a_guest: None,
                 prompt_origin: Some(PromptOrigin::Chariox),
                 external_provider: None,
                 external_provider_session_id: None,
@@ -260,6 +261,7 @@ async fn a_leased_steer_the_provider_rejects_is_not_recorded_as_accepted() {
             "REJECTED_LEASED_STEER",
             "",
             Vec::new(),
+            Some(true),
         )
         .await;
 
@@ -267,6 +269,10 @@ async fn a_leased_steer_the_provider_rejects_is_not_recorded_as_accepted() {
         result.is_err(),
         "the home kernel must see the provider's rejection, not a delivered steer"
     );
+    router
+        .runtime_state()
+        .require_owners_consent_of_agent(&leased_agent.backing_agent_id)
+        .expect("a guest's message that did not arrive changes nothing in the owner's turn");
     let mut app = app.lock().await;
     let receipt = crate::app::RemoteLeaseRuntime::new(&mut app)
         .leased_agent_snapshot_for_test(&leased_agent.id)

@@ -643,3 +643,67 @@ async fn a_leased_fire_the_person_cancels_before_its_relay_never_reaches_the_wor
         stages()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guest_recurring_timer_after_turn_wakes_as_guest_while_owners_wakes_as_owner() {
+    use crate::runtime::state::owner_consent::OwnerConsent;
+    for (guest_turn, expected) in [
+        (true, OwnerConsent::Guest),
+        (false, OwnerConsent::OwnerAgentAutonomous),
+    ] {
+        let team = team_with(
+            if guest_turn {
+                "recurring-guest-after-turn"
+            } else {
+                "recurring-owner-after-turn"
+            },
+            None,
+            false,
+        )
+        .await;
+        let store = &team.runtime.owned.durable_state_store;
+        if guest_turn {
+            team.runtime
+                .note_someone_writes(
+                    &team.room,
+                    &team.child,
+                    Ok((crate::session::PromptWriter::Guest, None)),
+                )
+                .expect("guest writes into active turn");
+        }
+        let now = 500_000_000;
+        let wake = arm_recurring(&team, now, "after-turn-check");
+        let stored_wake = store.agent_wake(&wake.id).unwrap().expect("stored wake");
+        assert_eq!(stored_wake.for_a_guest, guest_turn);
+        end_child_turn(&team).await;
+        assert_eq!(
+            store
+                .agent_tasks(Some(&team.room), Some(&team.child))
+                .unwrap()
+                .iter()
+                .find(|t| t.task_id == team.task.task_id)
+                .unwrap()
+                .state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Done
+        );
+        store
+            .agent_lifecycle(Operation::FireWakes { now: now + 60_000 })
+            .unwrap();
+        Box::pin(team.runtime.deliver_agent_inbox(&team.room, &team.child))
+            .await
+            .unwrap();
+        wait_for_timer_turn(&team, &wake).await;
+        let fired = timer_turns(&team, &wake);
+        assert_eq!(fired.len(), 1, "expected one timer turn: {fired:?}");
+        if guest_turn {
+            assert_eq!(fired[0].payload["for_a_guest"], true);
+        } else {
+            assert!(fired[0].payload["for_a_guest"].is_null());
+        }
+        assert_eq!(
+            team.runtime.owner_consent_of_agent(&team.child),
+            expected,
+            "guest_turn={guest_turn}"
+        );
+    }
+}

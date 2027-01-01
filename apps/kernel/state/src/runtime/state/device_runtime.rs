@@ -17,7 +17,7 @@ use crate::local::{
     KernelConnectionClass, MobileCommand, VaultSecretStatus, WifiCommand, WIFI_PASSWORD_WAIT,
 };
 use crate::runtime::command::KernelCommand;
-use crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
+use crate::runtime::kernel_access::{RunningForOutside, ACCESS_INTERACTION_SCOPE};
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
 use std::sync::Arc;
 
@@ -124,12 +124,13 @@ impl KernelRuntimeState {
         self.owned.device.handle(command).await
     }
 
-    fn is_owner_terminal_or_own_agent(&self, caller: &KernelCommand) -> bool {
+    fn asks_for_the_owner(&self, caller: &KernelCommand) -> bool {
         let user = crate::runtime::command::command_caller_user_id(caller);
         (caller.forwarded_for_agent.is_none()
             && caller.is_terminal_caller()
             && self.acts_for_kernel_owner(&user))
             || self.is_owners_own_agent(caller)
+            || self.is_accepted_outside_agent(caller)
     }
 
     #[cfg(all(
@@ -253,12 +254,12 @@ impl KernelRuntimeState {
         };
         let pairing = match &command {
             DeviceCommand::Bluetooth(BluetoothCommand::Pair { .. }) => {
-                // Row 2248: the owner's tap or the owner's own agent pairs directly with no
-                // pre-pair card. Outside agents and guests still wait for the owner's yes.
-                if !self.is_owner_terminal_or_own_agent(caller) {
+                // Row 2248: the owner's tap, the owner's own agent or an outside agent they accepted
+                // pairs directly with no pre-pair card. Anyone else waits for the owner's yes.
+                if !self.asks_for_the_owner(caller) {
                     self.ask_to_pair(services, &command).await?;
                 }
-                Some(self.bluetooth_pairing_asker())
+                Some(self.bluetooth_pairing_asker(caller))
             }
             _ => None,
         };
@@ -313,6 +314,26 @@ impl KernelRuntimeState {
                             match first {
                                 Some(entry) if !replace => entry.id,
                                 previous => {
+                                    // Unattributed owner-scoped `KernelAgent` callers (no run,
+                                    // agent, job, or forwarded origin) still wait on the owner's
+                                    // terminal-only `ask_wifi_password` VaultSecret card; every
+                                    // identified agent caller requires owner consent first.
+                                    let unattributed_owner_agent = caller.caller.connection_class
+                                        == Some(KernelConnectionClass::KernelAgent)
+                                        && !caller.is_sudo_command()
+                                        && !caller
+                                            .caller
+                                            .caller_id
+                                            .starts_with(super::reach::REACH_PREFIX)
+                                        && caller.caller.metaagent_id.is_none()
+                                        && caller.caller.background_work.is_none()
+                                        && caller.forwarded_for_agent.is_none()
+                                        && self.acts_for_kernel_owner(&user);
+                                    if !unattributed_owner_agent {
+                                        self.require_owners_consent(caller).map_err(
+                                            super::vault_owner_gate::vault_change_refusal,
+                                        )?;
+                                    }
                                     self.ask_wifi_password(
                                         &ssid,
                                         target.clone(),
@@ -443,9 +464,12 @@ impl KernelRuntimeState {
         let actor = connectivity_actor_label(caller);
 
         // The owner's own agent changes it at once, from another of the owner's machines too: who
-        // wrote in its turn there is not known here. Anyone else's agent, and the owner's on a
-        // guest's words, waits for the owner's yes.
-        if (agent || caller.forwarded_for_agent.is_some()) && !self.is_owners_own_agent(caller) {
+        // wrote in its turn there is not known here. So does an outside agent the owner accepted.
+        // Anyone else's agent, and the owner's on a guest's words, waits for the owner's yes.
+        if (agent || caller.forwarded_for_agent.is_some())
+            && !self.is_owners_own_agent(caller)
+            && !self.is_accepted_outside_agent(caller)
+        {
             self.request_connectivity_agent_approval(&owner, &actor, change, revert_secs)
                 .await?;
         }
@@ -767,11 +791,18 @@ impl KernelRuntimeState {
         }
     }
 
-    fn bluetooth_pairing_asker(&self) -> PairingAsker {
-        let state = self.clone();
+    /// The questions of a pairing that `caller` started. One an outside agent started ends when the
+    /// owner takes its acceptance back.
+    fn bluetooth_pairing_asker(&self, caller: &KernelCommand) -> PairingAsker {
+        let (state, caller) = (self.clone(), caller.clone());
         Arc::new(move |question| {
-            let state = state.clone();
-            Box::pin(async move { state.ask_bluetooth_pairing(question).await })
+            let (state, caller) = (state.clone(), caller.clone());
+            Box::pin(async move {
+                tokio::select! {
+                    answer = state.ask_bluetooth_pairing(question) => answer,
+                    () = state.acceptance_ended(&caller) => PairingAnswer::DoNotPair,
+                }
+            })
         })
     }
 
@@ -949,7 +980,7 @@ impl KernelRuntimeState {
         }
         if caller.is_terminal_caller()
             || (matches!(command, L::SetEnabled { .. } | L::SetAgents { .. })
-                && self.is_owner_assistant(caller))
+                && self.acts_in_the_owners_place(caller))
         {
             if matches!(command, L::Current {} | L::Summary {} | L::Track { .. })
                 && !caller.same_computer
@@ -958,14 +989,25 @@ impl KernelRuntimeState {
             }
             return services.location_for(command, None).await;
         }
-        let run = caller.provider_run_id.as_deref().ok_or_else(denied)?;
-        let reach = self.reach_caller_for_run(run)?;
-        if caller.reach_caller_id().as_deref() != Some(reach.id.as_str())
-            || matches!(command, L::SetEnabled { .. } | L::SetAgents { .. })
+        if matches!(command, L::SetEnabled { .. } | L::SetAgents { .. })
+            || !self.acts_in_the_owners_place(caller)
         {
             return Err(denied());
         }
-        services.location_for(command, Some(reach.harness)).await
+        let run_here = (caller.provider_run_id.as_deref())
+            .and_then(|run| self.reach_caller_for_run(run).ok())
+            .filter(|reach| caller.reach_caller_id().as_ref() == Some(&reach.id));
+        // `location_for` holds whoever is named to the owner's switch for agents.
+        // Without a run here it is one accepted from outside, or on another machine.
+        let agent =
+            run_here.map_or_else(|| connectivity_actor_label(caller), |reach| reach.harness);
+        let begins = matches!(command, L::Start { .. });
+        let answer = services.location_for(command, Some(agent)).await?;
+        if let Some(began_ms) = services.tracking_began_ms().await.filter(|_| begins) {
+            self.end_with_acceptance(caller, RunningForOutside::LocationTracking { began_ms })
+                .await?;
+        }
+        Ok(answer)
     }
 
     /// The agent behind a call: a tool call names its run, and only some commands the agent too.
@@ -988,9 +1030,14 @@ impl KernelRuntimeState {
             return false;
         }
         match &caller.forwarded_for_agent {
-            Some(crate::runtime::command::ForwardedAgent::InChariox { .. }) => true,
-            Some(crate::runtime::command::ForwardedAgent::OutsideChariox) => false,
+            Some(crate::runtime::command::ForwardedAgent::InChariox { owners_consent, .. }) => {
+                *owners_consent != Some(false)
+            }
+            Some(crate::runtime::command::ForwardedAgent::OutsideChariox { .. }) => false,
             None => {
+                if caller.caller.background_work.is_some() {
+                    return !self.is_background_work_for_a_guest(&caller.caller);
+                }
                 caller.caller.connection_class == Some(KernelConnectionClass::KernelAgent)
                     && !self
                         .agent_behind(caller)
@@ -1001,17 +1048,20 @@ impl KernelRuntimeState {
     }
 
     /// Whether the owner's consent comes with what `caller` asks for: one of the owner's own agents
-    /// asks, and no guest wrote in its turn. An agent on another kernel brings it only when that
-    /// kernel vouches that the person asked, because who wrote in its turn is not known here.
+    /// asks, and no guest wrote in its turn, or an outside agent the owner accepted. An agent on
+    /// another kernel brings it only when that kernel says so, because who wrote in its turn is not
+    /// known here.
     pub fn carries_owners_consent(&self, caller: &KernelCommand) -> bool {
-        self.is_owners_own_agent(caller)
-            && !matches!(
-                &caller.forwarded_for_agent,
-                Some(crate::runtime::command::ForwardedAgent::InChariox {
-                    person_asked: false,
-                    ..
-                })
-            )
+        self.is_accepted_outside_agent(caller)
+            || (self.is_owners_own_agent(caller)
+                && !matches!(
+                    &caller.forwarded_for_agent,
+                    Some(crate::runtime::command::ForwardedAgent::InChariox {
+                        person_asked: false,
+                        owners_consent: None,
+                        ..
+                    })
+                ))
     }
 
     /// Whether `caller` is one of this kernel owner's own Chariox agents AND the owner wrote in
@@ -1026,10 +1076,11 @@ impl KernelRuntimeState {
             Some(crate::runtime::command::ForwardedAgent::InChariox { person_asked, .. }) => {
                 *person_asked
             }
-            Some(crate::runtime::command::ForwardedAgent::OutsideChariox) => false,
+            Some(crate::runtime::command::ForwardedAgent::OutsideChariox { .. }) => false,
             None => {
                 caller.caller.connection_class == Some(KernelConnectionClass::KernelAgent)
                     && self.reach_person_asked(&caller.caller.caller_id)
+                    && !self.is_background_work_for_a_guest(&caller.caller)
             }
         }
     }
@@ -1093,6 +1144,7 @@ impl KernelRuntimeState {
                 kernel,
                 grant_id,
                 person_asked: true,
+                ..
             }) => Some(
                 crate::durable_state::app_installation_operations::OwnerTurnConsent {
                     agent_id: format!("{kernel}:{grant_id}"),

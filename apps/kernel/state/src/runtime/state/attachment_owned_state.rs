@@ -128,8 +128,9 @@ impl KernelRuntimeOwnedState {
 }
 
 impl KernelRuntimeState {
-    /// MP-11 SB-01: public automation cannot borrow a human attachment to
-    /// turn its prompt into an owner-authored capability request.
+    /// MP-11 SB-01: public automation cannot borrow a terminal's attachment. An agent that acts for
+    /// the owner writes through one, as an agent: its prompt never counts as the person's own words
+    /// (`AgentPromptCommandService::writer`).
     pub fn authorize_prompt_attachment_role(
         &self,
         command: &crate::runtime::command::KernelCommand,
@@ -137,7 +138,7 @@ impl KernelRuntimeState {
     ) -> Result<(), DaemonError> {
         if !self.room_agent_tools_enabled()
             || command.is_terminal_caller()
-            || self.assistant_caller(command).is_some()
+            || self.acts_in_the_owners_place(command)
             || (command.caller.connection_class.is_none() && command.caller.metaagent_id.is_none())
         {
             // No connection class denotes a kernel-owned command, never an
@@ -179,29 +180,31 @@ impl KernelRuntimeState {
         }
     }
 
-    /// MP-08/MP-11 SB-01: admission assigns the human/automation attachment
-    /// role; a caller-selected terminal capability never establishes provenance.
-    /// Row 2400 (tracker #388): an Assistant acts for the person and keeps the
-    /// terminal capability level it requested, while other agents stay AutomationOnly.
+    /// MP-08/MP-11 SB-01: admission assigns the terminal/automation attachment role; a
+    /// caller-selected terminal capability never establishes provenance. Whoever acts for the owner
+    /// keeps the level it asks for (rows 2400, 2776), anyone else gets an automated one.
+    pub fn admitted_attachment_level(
+        &self,
+        command: &crate::runtime::command::KernelCommand,
+        terminal_caller: bool,
+        asked: crate::attachment::ClientCapabilityLevel,
+    ) -> crate::attachment::ClientCapabilityLevel {
+        use crate::attachment::ClientCapabilityLevel as Level;
+        match asked {
+            Level::FullTerminal | Level::InteractiveStructured
+                if !terminal_caller && !self.acts_in_the_owners_place(command) =>
+            {
+                Level::AutomationOnly
+            }
+            _ => asked,
+        }
+    }
+
     pub async fn attach_for_caller(
         &self,
-        mut request: crate::attachment::AttachRequest,
+        request: crate::attachment::AttachRequest,
         terminal_caller: bool,
     ) -> Result<crate::attachment::RuntimeAttachment, DaemonError> {
-        let assistant_caller = self
-            .interaction_answerer
-            .as_ref()
-            .is_some_and(|caller| self.assistant_caller_for(caller).is_some());
-        if !terminal_caller
-            && !assistant_caller
-            && matches!(
-                request.capability_level,
-                crate::attachment::ClientCapabilityLevel::FullTerminal
-                    | crate::attachment::ClientCapabilityLevel::InteractiveStructured
-            )
-        {
-            request.capability_level = crate::attachment::ClientCapabilityLevel::AutomationOnly;
-        }
         let attachment = self.attach(request).await?;
         if terminal_caller {
             self.owned.announce_agent_release_to_client(&attachment);

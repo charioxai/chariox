@@ -280,6 +280,10 @@ pub enum Asker<'a> {
     Agent,
     /// The person's assistant on another machine, by that machine's name.
     AssistantOn(&'a str),
+    /// An outside agent the person accepted, by its name.
+    OutsideAgent(&'a str),
+    /// An outside agent the person accepted, or an agent of theirs, on another machine.
+    AgentOn { agent: &'a str, machine: &'a str },
 }
 
 /// What the person knows an answer means: the App's facts, in Chariox's words.
@@ -323,6 +327,11 @@ pub fn card_parts(
     let from = match asker {
         Asker::Agent => String::new(),
         Asker::AssistantOn(machine) => card_copy("remote_assistant", &[("machine", machine)]),
+        Asker::OutsideAgent(agent) => card_copy("outside_agent", &[("agent", agent)]),
+        Asker::AgentOn { agent, machine } => card_copy(
+            "outside_agent_on",
+            &[("agent", agent), ("machine", machine)],
+        ),
     };
     let asked = match preview.filter(|rows| !rows.is_empty()) {
         Some(rows) => rows

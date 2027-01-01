@@ -90,6 +90,7 @@ fn room_admission_saved_artifact_run_preserves_peer_metadata() {
                                 caller_user_id: actor.owner_user_id().to_owned(),
                                 controlled_by_metaagent_id: Some(actor.id().to_owned()),
                                 operation: "room_artifact_test", run_endpoint: Some(Some("entry")), run_queue: None,
+                                withhold_user_scope: false,
                                 authorize: &|| scoped.authorize_current_external_command(),
                             }).unwrap();
                         let workflow = held.sessions().resolve_workflow_ref(room.id(), &result.apply.workflow_id).unwrap();

@@ -43,7 +43,7 @@ impl KernelRuntimeState {
             LocalDaemonRequest::InspectAppView(request) => {
                 if request.session_id.is_empty()
                     && !command.is_terminal_caller()
-                    && self.assistant_caller(command).is_none()
+                    && !self.acts_in_the_owners_place(command)
                 {
                     return Some(Err(DaemonError::UserDomainRefused {
                         reason: crate::error::UserDomainRefusalReason::NotGranted,
@@ -96,11 +96,11 @@ impl KernelRuntimeState {
             disposition: ViewCallErrorDisposition::AmbiguousExecution,
         };
         // MP-08/MP-11: an agent's call needs its own App grant before any lease,
-        // tool or host action (clipboard, links) runs. An assistant holds none: it acts in the
-        // person's view with the person's App permissions, past the agent gates (row 1176).
+        // tool or host action (clipboard, links) runs. One that acts for the owner may hold none:
+        // it uses the person's view with the person's App permissions (rows 1176, 2823).
         let granted_agent = caller
             .agent()
-            .filter(|agent| !self.owned.is_assistant_agent(agent));
+            .filter(|agent| !self.uses_app_for_the_owner(agent, &binding.installation));
         let authority = crate::runtime::app_view_authority::AppViewAuthority::new(
             self.owned.agent_store.clone(),
             granted_agent,
@@ -255,7 +255,7 @@ impl KernelRuntimeState {
         let turn = caller.agent().and_then(|agent| self.view_agent_turn(agent));
         let approved = matches!(
             caller,
-            ViewCaller::ApprovedAgent(_) | ViewCaller::RemoteAssistant { approved: true, .. }
+            ViewCaller::ApprovedAgent(_) | ViewCaller::InNoRoom { approved: true, .. }
         );
         let caller = view_caller(binding, caller, turn);
         // Held until the call is answered or dropped: the approval is for this call alone.
@@ -360,10 +360,11 @@ pub enum ViewCaller<'a> {
     /// The agent's call, after a person approved this exact action: still the agent's
     /// grant and attribution, with the person's authority over routing for this call.
     ApprovedAgent(&'a crate::agent::AgentInstance),
-    /// Row 1176: an assistant of the owner on another machine, which the origin kernel vouched
-    /// for (`OnBehalfOf.assistant`); `actor` is its context id (`assistant@<origin kernel>`).
-    /// `approved` when the person's standing permission covers this exact action.
-    RemoteAssistant {
+    /// An agent for the owner in no Room of this machine: their assistant (row 1176) or another
+    /// agent of theirs (row 2823) on another machine, which the origin kernel vouched for, or an
+    /// outside agent they accepted (row 2776); `actor` is its context id
+    /// (`assistant@<origin kernel>:<agent>`, `agent@<origin kernel>:<agent>`, `outside@<grant>`). `approved` when the person's standing permission covers this exact action.
+    InNoRoom {
         actor: &'a str,
         approved: bool,
     },
@@ -372,7 +373,7 @@ pub enum ViewCaller<'a> {
 impl<'a> ViewCaller<'a> {
     pub fn agent(&self) -> Option<&'a crate::agent::AgentInstance> {
         match self {
-            Self::Owner(_) | Self::RemoteAssistant { .. } => None,
+            Self::Owner(_) | Self::InNoRoom { .. } => None,
             Self::Agent(agent) | Self::ApprovedAgent(agent) => Some(agent),
         }
     }
@@ -392,7 +393,7 @@ pub fn view_caller(
             task_id: None,
             turn_id: None,
         },
-        ViewCaller::RemoteAssistant { actor, .. } => CallerContext {
+        ViewCaller::InNoRoom { actor, .. } => CallerContext {
             actor: Actor::Agent(actor.to_owned()),
             room_id: None,
             operation_id,
@@ -674,7 +675,7 @@ pub mod tests {
                 "{press} must count as an explicit person press"
             );
         }
-        let remote = ViewCaller::RemoteAssistant {
+        let remote = ViewCaller::InNoRoom {
             actor: "assistant@origin",
             approved: false,
         };

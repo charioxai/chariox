@@ -261,12 +261,25 @@ impl KernelRuntimeState {
             crate::provider::TurnOutcomeKind::Completed
                 | crate::provider::TurnOutcomeKind::AnsweredInTurn
         );
-        let source_answer = public_answer.cloned().or_else(|| {
+        let mut source_answer = public_answer.cloned().or_else(|| {
             outcome
                 .answered_in_turn
                 .is_some()
                 .then(|| serde_json::json!({"outcome": outcome}))
         });
+        let for_a_guest = task.for_a_guest
+            || self
+                .owned
+                .agent_store
+                .get_agent(&task.agent_id)
+                .is_ok_and(|agent| {
+                    agent.works_for_a_guest() || !self.acts_for_kernel_owner(agent.owner_user_id())
+                });
+        if for_a_guest {
+            if let Some(serde_json::Value::Object(fields)) = source_answer.as_mut() {
+                fields.insert("for_a_guest".into(), true.into());
+            }
+        }
         (success, source_answer)
     }
 

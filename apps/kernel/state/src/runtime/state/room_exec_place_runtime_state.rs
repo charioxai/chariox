@@ -49,7 +49,10 @@ impl KernelRuntimeState {
             }
             return Ok(ExecPlacer {
                 requester: Requester::Agent(reach.agent_id.clone()),
-                origin: reach.origin(),
+                origin: Origin {
+                    background_work: caller.background_work.clone(),
+                    ..reach.origin()
+                },
             });
         }
         if request.acting_agent.is_some() {
@@ -73,6 +76,7 @@ impl KernelRuntimeState {
             origin: Origin {
                 grant_id: format!("{OWNER_GRANT_PREFIX}{user_id}"),
                 harness: "Chariox".into(),
+                background_work: None,
             },
         })
     }

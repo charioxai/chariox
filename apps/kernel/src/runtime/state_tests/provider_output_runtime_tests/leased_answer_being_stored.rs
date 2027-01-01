@@ -72,6 +72,7 @@ fn answered_turn() -> (DaemonApp, crate::execution_lease::LeasedAgent, String) {
                 home_turn_id: "home-turn".into(),
                 source_attachment_id: None,
                 workspace_live_sync_mode: None,
+                for_a_guest: None,
                 prompt_origin: None,
                 external_provider: None,
                 external_provider_session_id: None,

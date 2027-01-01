@@ -1247,6 +1247,12 @@ pub mod sudo {
     pub(crate) mod operation_tests;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
+    pub(crate) mod owner_consent_tests;
+    #[cfg(feature = "test-group-state")]
+    #[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) mod owner_rights_tests;
+    #[cfg(feature = "test-group-state")]
+    #[cfg(test)]
     pub(crate) mod parked_task_tests;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]

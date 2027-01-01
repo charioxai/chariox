@@ -45,6 +45,8 @@ pub enum AgentMovePeerRequest {
     CreateLease {
         identity: AgentMoveIdentity,
         home_agent_metaagent: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        works_for_a_guest: bool,
     },
     AbortTarget {
         identity: AgentMoveIdentity,
@@ -154,7 +156,7 @@ mod tests {
         let bytes = include_bytes!("protocol-639-241.json");
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "7dd7eda5e38eef5c6fccdfa3a1264ead2d4d51889d6591d9b29d77b14341a0f5"
+            "0f2023f77192844843d874fad93f3d271a3f8b1307ec49e4c218a313fb572650"
         );
         let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(

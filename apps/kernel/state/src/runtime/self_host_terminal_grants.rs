@@ -140,6 +140,19 @@ pub fn redeem(
     write(config, &store)?;
     Ok(grant)
 }
+pub fn record(
+    config: &DaemonConfig,
+    grant: PersistedClientPairing,
+) -> Result<PersistedClientPairing, DaemonError> {
+    let _lock = STORE_LOCK.lock().map_err(|_| denied())?;
+    let mut store = read(config)?;
+    store
+        .grants
+        .retain(|existing| existing.client_id != grant.client_id);
+    store.grants.push(grant.clone());
+    write(config, &store)?;
+    Ok(grant)
+}
 pub fn entries(config: &DaemonConfig) -> Result<Vec<PersistedClientPairing>, DaemonError> {
     let store = read(config)?;
     let mut grants = store.grants;

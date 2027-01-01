@@ -600,6 +600,10 @@ pub struct AgentWake {
     /// Driver-owned, redacted before storage; the ledger never interprets it.
     #[serde(default)]
     pub detail: serde_json::Value,
+    /// Whether this wake was armed in a turn carrying a guest's words. Travels with the wake
+    /// across turn completion, restart, and hot reload.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_a_guest: bool,
     pub fire_count: u64,
     pub missed_fires: u64,
     pub last_fired_at_ms: Option<u64>,

@@ -805,3 +805,57 @@ async fn row_2207_status_connected_reflects_live_relay_state() {
 
     f.state.shutdown_cleanup().await.unwrap();
 }
+
+/// A guest's words neither sign this computer in to Cloud nor out of it, by the tool or by the
+/// plain request, and they let no other machine or account in. The sign-in that the owner's words began goes on.
+#[tokio::test]
+async fn a_guests_words_change_no_cloud_sign_in_and_the_owners_do() {
+    let cloud = StandInCloud::start().await;
+    let f = fixture();
+    update_config(&f.state.owned.config_projection, |config| {
+        config.cloud_sign_in_origin = Some(cloud.origin.clone());
+    });
+    super::owner_consent_tests::the_owner_writes(&f).await;
+    let by_tool = |action: &str| {
+        f.router
+            .dispatch_authenticated_runtime_tool_call(TOKEN, NAME, json!({ "action": action }))
+    };
+    by_tool("connect").await.expect("the owner's words sign in");
+    assert_eq!(cloud.state.lock().unwrap().attempts.len(), 1);
+
+    super::owner_consent_tests::a_guest_writes(&f);
+    for action in ["connect", "cancel", "sign_out"] {
+        let refused = by_tool(action).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("A guest asked for this"),
+            "{action}: {refused}"
+        );
+    }
+    for request in [
+        json!({ "StartCloudRelayLogin": { "api_url": cloud.origin } }),
+        json!({ "LogoutCloudRelay": {} }),
+        json!({ "IssueOwnMachineEnrollment": {} }),
+        json!({ "AccountJoin": { "action": "approve", "account": "another-account" } }),
+        json!({ "AccountJoin": { "action": "join", "accounts": [] } }),
+    ] {
+        let refused = f
+            .router
+            .dispatch_authenticated_runtime_tool_call(
+                TOKEN,
+                "chariox_kernel_request",
+                json!({ "request": request }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("A guest asked for this"),
+            "{request}: {refused}"
+        );
+    }
+    assert_eq!(cloud.state.lock().unwrap().attempts.len(), 1);
+    by_tool("status")
+        .await
+        .expect("anyone in the Room may ask how it stands");
+    f.state.shutdown_cleanup().await.unwrap();
+}

@@ -16,12 +16,18 @@ const CONTROL_OR_BIDI = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u2
 
 /** Extracts a safe display basename from an OS executable path without showing directory paths or bidi controls. */
 function programName(executable: string): string {
-  const leaf = executable.split(/[\\/]/).filter(Boolean).pop() ?? executable
-  const cleaned = leaf.replace(CONTROL_OR_BIDI, "").trim()
-  return cleaned || "External program"
+  return shown(executable.split(/[\\/]/).filter(Boolean).pop() ?? executable)
 }
 
+function shown(name: string): string {
+  return name.replace(CONTROL_OR_BIDI, "").trim() || "External program"
+}
+
+/** The owner accepted it on another of their machines; it did something on this one. */
+const isOnAnotherMachine = (grant: DisplayedAgentAccessGrant): boolean => grant.holderPid === 0
+
 function holderName(grant: DisplayedAgentAccessGrant): string {
+  if (isOnAnotherMachine(grant)) return shown(grant.holderExecutable)
   return grant.holderHarness ? providerFamilyName(grant.holderHarness) : programName(grant.holderExecutable)
 }
 
@@ -80,7 +86,7 @@ export const SettingsAgentAccess = memo(function SettingsAgentAccess({ kernels, 
               <span>{name}</span>
               <small>
                 {showKernelName ? `${grant.kernelName} · ` : null}
-                pid {grant.holderPid} · {grantEnds(grant)}
+                {isOnAnotherMachine(grant) ? "accepted on another machine" : `pid ${grant.holderPid} · ${grantEnds(grant)}`}
                 {grant.covered.map(process => (
                   <span key={`${process.pid}:${process.start}`} data-agent-access-covered={`${process.pid}:${process.start}`}>
                     {` · covering ${programName(process.executable)} (pid ${process.pid})`}

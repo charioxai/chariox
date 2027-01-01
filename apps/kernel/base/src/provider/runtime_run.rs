@@ -129,6 +129,11 @@ pub struct RuntimeProviderRun {
     /// step boundary or dispatch replaces the process.
     #[serde(skip)]
     settings_stale: bool,
+    /// Whether this provider run took in a guest's words since it started or since the owner's
+    /// last own turn began. Persisted across hot reload via `RunIdentity` so between-turn shell
+    /// processes cannot escalate after a guest turn ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    took_guest_words_since_owner_turn: bool,
     #[serde(skip)]
     metadata_only_discovery: bool,
     /// Runtime-only: who stopped this run while it was still starting (row 1527).
@@ -257,6 +262,7 @@ impl RuntimeProviderRun {
             read_only_discovery: false,
             turn_substitute: request.turn_substitute.clone(),
             settings_stale: false,
+            took_guest_words_since_owner_turn: false,
             metadata_only_discovery: false,
             utility_system_prompt_file: None,
             project_environment_revision: request.project_environment_revision.clone(),
@@ -346,6 +352,7 @@ impl RuntimeProviderRun {
             read_only_discovery: false,
             turn_substitute: None,
             settings_stale: false,
+            took_guest_words_since_owner_turn: false,
             metadata_only_discovery: false,
             utility_system_prompt_file: None,
             project_environment_revision: None,
@@ -528,17 +535,22 @@ impl RuntimeProviderRun {
     /// out of snapshots.
     pub fn process_environment(&self) -> BTreeMap<String, String> {
         let mut environment = self.pty_env.clone();
-        self.add_agent_cli_credential(&mut environment);
+        self.add_agent_cli_credential(&mut environment, None);
         environment
     }
 
     /// The run's own way into its kernel: the endpoint, the run's credential and
     /// the `chariox` command on PATH. Nothing is added for a run without one.
-    pub fn add_agent_cli_credential(&self, environment: &mut BTreeMap<String, String>) {
+    /// `work`: the job or watched process this is for, when its start is recorded.
+    pub fn add_agent_cli_credential(
+        &self,
+        environment: &mut BTreeMap<String, String>,
+        work: Option<&str>,
+    ) {
         let Some(endpoint) = &self.agent_cli_endpoint else {
             return;
         };
-        let Some(token) = crate::boundary_helpers::agent_cli_token_for_run(self) else {
+        let Some(token) = crate::boundary_helpers::agent_cli_token_for_run(self, work) else {
             return;
         };
         environment.insert("CHARIOX_KERNEL_URL".into(), endpoint.clone());
@@ -666,6 +678,14 @@ impl RuntimeProviderRun {
 
     pub fn mark_settings_stale(&mut self) {
         self.settings_stale = true;
+    }
+
+    pub fn took_guest_words_since_owner_turn(&self) -> bool {
+        self.took_guest_words_since_owner_turn
+    }
+
+    pub fn set_took_guest_words_since_owner_turn(&mut self, value: bool) {
+        self.took_guest_words_since_owner_turn = value;
     }
 
     /// Owner admission may replace a draft id before the first dispatch.

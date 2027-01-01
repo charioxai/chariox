@@ -621,6 +621,7 @@ async fn an_unhanded_async_question_at_tenure_zero_is_not_duplicated_by_concurre
         last_delivered_at_ms: None,
         last_acknowledged_at_ms: None,
         alerted_sequence: None,
+        for_a_guest: false,
     };
     t.runtime
         .owned
@@ -839,6 +840,7 @@ async fn a_restart_after_tenure_bump_before_occur_repairs_the_missing_event_with
         last_delivered_at_ms: None,
         last_acknowledged_at_ms: None,
         alerted_sequence: None,
+        for_a_guest: false,
     };
     t2.runtime
         .owned

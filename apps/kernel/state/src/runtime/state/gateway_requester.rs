@@ -1,6 +1,5 @@
 //! Retained authority for a queued exec submitted by an authenticated gateway.
 use super::*;
-use crate::runtime::kernel_access::{RemoteRequester, REMOTE_REQUESTER_LEASE};
 use crate::runtime::kernel_gateway::origins;
 
 #[derive(Clone)]
@@ -26,26 +25,10 @@ impl KernelRuntimeState {
         let generation = origins::admission_generation(&path, public_key)?.ok_or_else(|| {
             crate::runtime::kernel_access::error("the originating gateway is no longer admitted")
         })?;
-        let id = format!("{}:{}", origin.origin_kernel, origin.grant_id);
-        self.owned
-            .kernel_access
-            .lock()
-            .expect("access state poisoned")
-            .remote_requesters
-            .insert(
-                id.clone(),
-                RemoteRequester {
-                    origin_name: origin
-                        .origin_name
-                        .clone()
-                        .unwrap_or_else(|| origin.origin_kernel.clone()),
-                    harness: origin.harness.clone(),
-                    lease_until: std::time::Instant::now() + REMOTE_REQUESTER_LEASE,
-                },
-            );
+        self.keep_remote_requester(origin);
         let mut state = self.clone();
         state.gateway_requester = Some(GatewayRequester {
-            id,
+            id: origin.requester(),
             public_key: public_key.to_owned(),
             generation,
         });

@@ -322,6 +322,7 @@ async fn folders_by_config() {
                 public_key_thumbprint: None,
                 metaagent_id: Some(a.id().to_string()),
                 connection_class: Some(crate::local::KernelConnectionClass::KernelAgent),
+                background_work: None,
             },
             None,
             None,

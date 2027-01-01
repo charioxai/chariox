@@ -15,9 +15,11 @@ use crate::local::{
 };
 use crate::session::RuntimeInteraction;
 
+mod accepted_outside_agent;
 mod left_the_call;
 mod second_call;
 mod startup;
+mod taken_back_elsewhere;
 mod voice_notice;
 
 struct Rig {
@@ -4649,6 +4651,15 @@ fn row_1967_the_agent_that_asked_for_a_call_reads_it_by_itself_and_its_room_keep
         .contains("SECRETWORD"));
 }
 
+/// A request that the agent itself passes on, not one of its jobs.
+fn its_origin(grant: &str) -> crate::runtime::kernel_gateway::Origin {
+    crate::runtime::kernel_gateway::Origin {
+        grant_id: grant.to_string(),
+        harness: "claude".into(),
+        background_work: None,
+    }
+}
+
 /// Decision 221: a turn that a guest of the Room wrote in gets no words, not even for the agent that asked for the
 /// call, on this phone or on another kernel's. The owner's turn has them.
 #[test]
@@ -4680,7 +4691,9 @@ fn row_1967_the_agent_that_asked_for_a_call_reads_nothing_in_a_turn_a_guest_wrot
         let arguments = serde_json::json!({ "call_id": call_id });
         let answer = rig.tool_as(&helper_token, "chariox.call.read", arguments);
         assert_eq!(
-            state.admit_forwarded_read(&grant, &there).is_ok(),
+            state
+                .admit_forwarded_request(&its_origin(&grant), &there)
+                .is_ok(),
             words,
             "{what}, on another kernel"
         );
@@ -4780,7 +4793,9 @@ fn row_1967_the_word_of_another_kernels_phone_that_a_call_ended_lets_the_asking_
         );
         assert!(!state.reach_person_asked(&grant), "{message}");
         assert_eq!(
-            state.admit_forwarded_read(&grant, &read).is_ok(),
+            state
+                .admit_forwarded_request(&its_origin(&grant), &read)
+                .is_ok(),
             reads,
             "{message}"
         );

@@ -48,6 +48,11 @@ pub struct KernelCaller {
     /// Absent for the kernel's own commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection_class: Option<KernelConnectionClass>,
+    /// The job (`exec-…`) or watched process (`wake-…`) of an agent that sent this. It keeps acting
+    /// on the words that started it, whoever writes to the agent meanwhile. `None` for the agent
+    /// itself and for work whose start is not recorded.
+    #[serde(skip)]
+    pub background_work: Option<String>,
 }
 
 impl Default for KernelCaller {
@@ -81,6 +86,7 @@ impl KernelCaller {
             public_key_thumbprint: None,
             metaagent_id: None,
             connection_class: None,
+            background_work: None,
         }
     }
 
@@ -138,6 +144,7 @@ impl KernelCaller {
             public_key_thumbprint: identity.public_key_thumbprint,
             metaagent_id: None,
             connection_class: Some(connection_class),
+            background_work: None,
         }
     }
 }

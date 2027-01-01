@@ -1,16 +1,47 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-//! What agents may do with an App, as the person sees and sets it. An agent may read it and make
-//! it stricter; everything looser is the person's alone.
+//! What agents may do with an App, as the person sees and sets it. An agent that acts for the owner
+//! sets it too, except that what costs money runs without asking. Any other agent may read it and
+//! make it stricter.
 use super::KernelRuntimeState;
-use crate::durable_state::app_agent_rules::{AgentRuleCommand, AgentRules, AgentSwitch};
+use crate::durable_state::app_agent_rules::{
+    AgentException, AgentRuleCommand, AgentRules, AgentSwitch,
+};
 use crate::durable_state::DurableKernelStateStore;
 use crate::local::{
     AppAgentException, AppAgentGroup, AppAgentRuleChange, AppRequestErrorCode, LocalDaemonRequest,
     LocalDaemonResponse,
 };
 use crate::runtime::app_agent_decision::{AppFacts, Decision};
-use chariox_app_package::v2::AgentActionGroup;
+use chariox_app_package::v2::{ActionLabel, AgentActionGroup};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Who changes a switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleSetter {
+    Person,
+    /// `acts_in_the_owners_place`.
+    AgentForTheOwner,
+    AnotherAgent,
+    /// A caller without the owner's consent may neither read nor change owner App rules.
+    Guest,
+}
+
+impl RuleSetter {
+    fn may_set(self, group: &AgentActionGroup, now: AgentSwitch, value: AgentSwitch) -> bool {
+        match self {
+            Self::Person => true,
+            // A payment without the person's word would be the agent's own.
+            Self::AgentForTheOwner => {
+                value != AgentSwitch::Allow
+                    || value == now
+                    || !group.labels.contains(&ActionLabel::Spends)
+            }
+            Self::AnotherAgent => value >= now,
+            Self::Guest => false,
+        }
+    }
+}
 
 /// The groups of the active release with the switch each stands at.
 pub fn agent_groups(groups: &[AgentActionGroup], rules: &AgentRules) -> Vec<AppAgentGroup> {
@@ -57,10 +88,12 @@ fn change_rules(
     store: &DurableKernelStateStore,
     owner: &str,
     installation: &str,
-    by_agent: bool,
-    owner_agent_asked: bool,
+    setter: RuleSetter,
     change: AppAgentRuleChange,
 ) -> Result<(), &'static str> {
+    if setter == RuleSetter::Guest {
+        return Err("PERSON_ONLY");
+    }
     match change {
         AppAgentRuleChange::EndException { exception_id } => store.app_agent_rule_command(
             owner,
@@ -84,28 +117,32 @@ fn change_rules(
                     .ok_or("NOT_FOUND")?;
                 vec![declared]
             };
+            // All of them are looked at first: a refusal changes none.
+            if !targets
+                .iter()
+                .all(|group| setter.may_set(group, rules.switch(group), value))
+            {
+                return Err("PERSON_ONLY");
+            }
             for declared in targets {
-                let now = rules.switch(declared);
-                // Row 2248: for Camera (`no_ask`), the owner's own agent may switch it on when the
-                // person asked in the conversation; other Apps, guests, outside agents and
-                // unasked agents cannot loosen any switch.
-                let may_loosen = rules.no_ask && owner_agent_asked;
-                if by_agent && value < now && !may_loosen {
-                    return Err("PERSON_ONLY");
-                }
-                if by_agent && value == now {
+                // An agent that changes nothing writes nothing: the person may set it differently
+                // just now, and a payment set to Allow would overwrite that.
+                if setter != RuleSetter::Person && value == rules.switch(declared) {
                     continue;
                 }
-                let command = if by_agent && !may_loosen {
-                    AgentRuleCommand::Tighten {
-                        group: declared.id.clone(),
-                        value,
+                let group = declared.id.clone();
+                let command = match setter {
+                    RuleSetter::AnotherAgent => AgentRuleCommand::Tighten { group, value },
+                    RuleSetter::AgentForTheOwner
+                        if value == AgentSwitch::Ask
+                            && declared.labels.contains(&ActionLabel::Spends) =>
+                    {
+                        AgentRuleCommand::AskAboutSpending { group }
                     }
-                } else {
-                    AgentRuleCommand::SetSwitch {
-                        group: declared.id.clone(),
-                        value,
+                    RuleSetter::Person | RuleSetter::AgentForTheOwner => {
+                        AgentRuleCommand::SetSwitch { group, value }
                     }
+                    RuleSetter::Guest => return Err("PERSON_ONLY"),
                 };
                 store.app_agent_rule_command(owner, installation, command)?;
             }
@@ -238,10 +275,12 @@ impl KernelRuntimeState {
         &self,
         owner: String,
         installation: String,
-        by_agent: bool,
-        owner_agent_asked: bool,
+        setter: RuleSetter,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, AppRequestErrorCode> {
+        if setter == RuleSetter::Guest {
+            return Err(AppRequestErrorCode::PersonOnly);
+        }
         let change = match request {
             LocalDaemonRequest::SetAppAgentRule(request) => Some(request.change),
             LocalDaemonRequest::ListAppAgentRules(_) => None,
@@ -277,14 +316,7 @@ impl KernelRuntimeState {
             };
             if let Some(change) = change {
                 for target in &targets {
-                    change_rules(
-                        &store,
-                        &owner,
-                        target,
-                        by_agent,
-                        owner_agent_asked,
-                        change.clone(),
-                    )?;
+                    change_rules(&store, &owner, target, setter, change.clone())?;
                 }
             }
             let (groups, rules) = current_rules(&store, &owner, &targets[0])?;
@@ -306,28 +338,119 @@ impl KernelRuntimeState {
                 self.refresh_leased_app_lists(&person, target);
             }
         }
-        Ok(LocalDaemonResponse::AppAgentRules {
-            installation_id: target_ids[0].clone(),
-            groups: agent_groups(&groups, &rules),
-            exceptions: rules
-                .exceptions
-                .into_iter()
-                .map(|exception| AppAgentException {
+        let wire_groups = agent_groups(&groups, &rules);
+        let mut resolved: Vec<(AgentException, String)> = rules
+            .exceptions
+            .into_iter()
+            .map(|exception| {
+                let name = self.exception_agent_name(&exception);
+                (exception, name)
+            })
+            .collect();
+        let mut ids_by_name: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (exception, name) in &resolved {
+            if !name.is_empty() {
+                ids_by_name
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(exception.agent_id.clone());
+            }
+        }
+        let exceptions = resolved
+            .drain(..)
+            .map(|(exception, mut agent_name)| {
+                if !agent_name.is_empty()
+                    && ids_by_name
+                        .get(&agent_name)
+                        .is_some_and(|ids| ids.len() > 1)
+                {
+                    if let Some(suffix) = remote_exception_suffix(&exception.agent_id) {
+                        agent_name = format!("{agent_name} ({suffix})");
+                    }
+                }
+                AppAgentException {
                     exception_id: exception.id,
                     group: exception.group,
-                    agent_name: self
-                        .owned
-                        .agent_store
-                        .get_agent(&exception.agent_id)
-                        .map(|_| self.app_prompt_agent_label(&exception.agent_id))
-                        .unwrap_or_default(),
+                    agent_name,
                     agent_id: exception.agent_id,
                     scope: exception.scope,
                     created_at_ms: exception.created_at_ms,
                     uses: exception.uses,
                     last_used_ms: exception.last_used_ms,
-                })
-                .collect(),
+                }
+            })
+            .collect();
+        Ok(LocalDaemonResponse::AppAgentRules {
+            installation_id: target_ids[0].clone(),
+            groups: wire_groups,
+            exceptions,
         })
     }
+
+    fn exception_agent_name(&self, exception: &AgentException) -> String {
+        if let Some(label) = exception
+            .agent_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+        {
+            return label.to_owned();
+        }
+        if self
+            .owned
+            .agent_store
+            .get_agent(&exception.agent_id)
+            .is_ok()
+        {
+            return self.app_prompt_agent_label(&exception.agent_id);
+        }
+        self.remote_exception_fallback_name(&exception.agent_id)
+            .unwrap_or_default()
+    }
+
+    fn remote_exception_fallback_name(&self, agent_id: &str) -> Option<String> {
+        if let Some(rest) = agent_id.strip_prefix("assistant@") {
+            return Some(match rest.split_once(':') {
+                Some((machine, _)) => format!("Assistant on {machine}"),
+                None => format!("Assistant on {rest} (older)"),
+            });
+        }
+        if let Some(rest) = agent_id.strip_prefix("agent@") {
+            let machine = rest.split_once(':').map_or(rest, |(machine, _)| machine);
+            return Some(format!("Agent on {machine}"));
+        }
+        if let Some(rest) = agent_id.strip_prefix("outside@") {
+            return Some(match rest.split_once(':') {
+                Some((machine, _)) => format!("External agent on {machine}"),
+                None => match self.access_grant_summary(rest) {
+                    Some(grant) => crate::runtime::kernel_access::requester::harness_name(
+                        grant.holder_harness.as_deref(),
+                    )
+                    .map_or_else(
+                        || crate::runtime::kernel_gateway::harness_name(&grant),
+                        str::to_owned,
+                    ),
+                    None => format!("External agent ({rest})"),
+                },
+            });
+        }
+        None
+    }
+}
+
+fn remote_exception_suffix(agent_id: &str) -> Option<&str> {
+    if let Some(rest) = agent_id
+        .strip_prefix("assistant@")
+        .or_else(|| agent_id.strip_prefix("agent@"))
+    {
+        return rest
+            .split_once(':')
+            .map(|(_, suffix)| suffix)
+            .filter(|suffix| !suffix.is_empty());
+    }
+    if let Some(rest) = agent_id.strip_prefix("outside@") {
+        let suffix = rest.split_once(':').map_or(rest, |(_, suffix)| suffix);
+        return (!suffix.is_empty()).then_some(suffix);
+    }
+    None
 }

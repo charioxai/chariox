@@ -22,13 +22,42 @@ pub struct OnBehalfOf {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub assistant: bool,
     /// Local 1075 (row 1936): the origin kernel vouches, from its own record, that the agent works on a message the
-    /// person wrote. Sent with call and Inbox requests only, to a kernel that says it reads it; without it the
-    /// phone gives an agent of another kernel no words of a call.
+    /// person wrote. Sent with call and Inbox requests and a few others, to a kernel that says it reads it; without it
+    /// the phone gives an agent of another kernel no words of a call. With a pairing it says more: that nobody else, no
+    /// other agent either, wrote in that turn. Without it nothing is paired (row 2823).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub person_asked: bool,
+    /// Row 2775: whether the owner stands behind the sender, from the origin kernel's own record. `false`: it works
+    /// on a guest's words. Absent: the origin does not say. Sent with every request to a kernel that reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owners_consent: Option<bool>,
+    /// Row 2853: the agent's id on the origin kernel, the same in every run of it; `grant_id` names one run. The
+    /// person's "Always for this agent" is kept under it. Sent where `owners_consent` is; absent for a sender that is
+    /// no Room's agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 impl OnBehalfOf {
+    /// The sender's grant with the kernel that gave it: what the target keeps that kernel's word
+    /// about the grant under.
+    pub fn requester(&self) -> String {
+        format!("{}:{}", self.origin_kernel, self.grant_id)
+    }
+
+    /// The agent with its kernel. An origin that does not name the agent names only its run.
+    pub fn agent_there(&self) -> String {
+        match self
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            Some(agent) => format!("{}:{agent}", self.origin_kernel),
+            None => self.requester(),
+        }
+    }
+
     pub fn is_owner_assistant(&self) -> bool {
         self.assistant
             && self
@@ -36,9 +65,6 @@ impl OnBehalfOf {
                 .starts_with(crate::boundary_constants::REACH_PREFIX)
     }
 }
-
-/// A kernel that reads `OnBehalfOf.person_asked`; an older one refuses a request that carries it.
-pub const PERSON_ASKED_CAPABILITY: &str = "person_asked_v1";
 
 /// Protocol 568: the kernels this kernel's gateway can forward to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,4 +292,34 @@ pub struct GatewayFanOutFailure {
     pub code: String,
     pub message: String,
     pub retryable: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sender(agent_id: Option<&str>) -> OnBehalfOf {
+        OnBehalfOf {
+            origin_kernel: "laptop".into(),
+            origin_name: None,
+            grant_id: "reach:run-1".into(),
+            harness: "Room/agent (Chariox agent)".into(),
+            assistant: true,
+            person_asked: false,
+            owners_consent: Some(true),
+            agent_id: agent_id.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn agent_there_trims_and_treats_blank_agent_id_as_missing() {
+        assert_eq!(sender(Some("helper-a")).agent_there(), "laptop:helper-a");
+        assert_eq!(
+            sender(Some("  helper-a  ")).agent_there(),
+            "laptop:helper-a"
+        );
+        assert_eq!(sender(Some("")).agent_there(), "laptop:reach:run-1");
+        assert_eq!(sender(Some("   ")).agent_there(), "laptop:reach:run-1");
+        assert_eq!(sender(None).agent_there(), "laptop:reach:run-1");
+    }
 }

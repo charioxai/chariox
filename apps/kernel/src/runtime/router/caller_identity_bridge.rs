@@ -13,7 +13,10 @@ impl CommandRouter {
         &self,
         run_id: &str,
     ) -> Option<crate::provider::RuntimeProviderRun> {
-        let run = self.provider_run_projection.get(run_id)?;
+        let run = self.provider_run_projection.get(run_id);
+        #[cfg(unix)]
+        let run = run.or_else(|| crate::hot_reload::unclaimed_run(run_id));
+        let run = run?;
         (run.state() != crate::provider::ProviderRunState::Ended).then_some(run)
     }
 
@@ -51,9 +54,12 @@ impl CommandRouter {
     }
 
     pub(super) fn answer_reader(&self, command: &KernelCommand) -> AnswerReader<'_> {
+        let for_agent = command.is_from_an_agent();
+        let guest_room_scope = self.runtime_state.command_guest_room_scope(command);
         AnswerReader {
-            for_agent: command.is_from_an_agent(),
+            for_agent,
             room_members: may_be_the_enrolled_owner(command).then_some(&self.config_projection),
+            guest_room_scope,
         }
     }
 

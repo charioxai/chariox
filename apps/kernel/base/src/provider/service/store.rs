@@ -919,6 +919,16 @@ impl ProviderProcessServiceStore {
         self.write().record_run_activity(run_id)
     }
 
+    pub fn set_agent_took_guest_words_since_owner_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        value: bool,
+    ) {
+        self.write()
+            .set_agent_took_guest_words_since_owner_turn(session_id, agent_id, value);
+    }
+
     pub fn record_run_output(&self, run_id: &str) -> Result<(), DaemonError> {
         self.write().record_run_output(run_id)
     }

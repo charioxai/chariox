@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod account_models;
+mod after_read;
 pub mod allocation;
 pub use account_models::{seed_account_models, seed_default_account_models};
+pub use after_read::AfterRead;
 #[cfg(unix)]
 mod claude_executable;
 #[cfg(unix)]

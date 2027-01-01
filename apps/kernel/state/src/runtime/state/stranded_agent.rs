@@ -59,6 +59,7 @@ fn kernel_wake(task: &AgentTaskExecution, kind: &str, label: String, now: u64) -
         last_delivered_at_ms: None,
         last_acknowledged_at_ms: None,
         alerted_sequence: None,
+        for_a_guest: task.for_a_guest,
     }
 }
 

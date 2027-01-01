@@ -58,10 +58,11 @@ impl KernelRuntimeState {
         )
         .with_prompt_author(author_name);
         // Without a parent an agent on another machine started it, and who asked that one is not known.
-        if agent.parent_agent_id().is_none() {
-            let guest = crate::session::PromptWriter::Guest;
-            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
-        }
+        let writer = match agent.parent_agent_id() {
+            Some(_) => crate::session::PromptWriter::Agent,
+            None => crate::session::PromptWriter::Guest,
+        };
+        prompt.mark_written_by(writer, crate::session::unix_epoch_ms());
         let mut prepared = crate::app::KernelPreparedPromptSubmission {
             session_id: room.to_string(),
             prompt,

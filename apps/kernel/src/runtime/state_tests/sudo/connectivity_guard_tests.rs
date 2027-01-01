@@ -810,7 +810,7 @@ async fn agent_disable_applies_immediately_without_pre_card_then_auto_reverts() 
     })
     .await;
 
-    // 2) An outside agent waits for the owner. A no leaves Wi-Fi on; a yes turns it off and arms
+    // 2) An outside agent the owner did not accept waits for the owner. A no leaves Wi-Fi on; a yes turns it off and arms
     //    the timed auto-revert.
     let external_caller = caller_for(&cmd, KernelConnectionClass::ExternalAgent, None, true);
     for choice in ["deny", "allow"] {
@@ -1386,6 +1386,7 @@ async fn a_guests_words_wait_for_the_owner_before_each_connectivity_change_and_t
                 kernel: "kernel-laptop".into(),
                 grant_id: "reach:run-1".into(),
                 person_asked,
+                owners_consent: None,
             });
         }
         let (state, services, command) = (
@@ -1441,6 +1442,64 @@ async fn a_guests_words_wait_for_the_owner_before_each_connectivity_change_and_t
         );
         assert!(all_on(), "{change:?}");
         assert!(!phone.revert_file_exists());
+    }
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+/// Row 2776: an outside agent changes connectivity for the owner while the owner accepts it. The
+/// radio still comes back by itself. Afterwards the owner is asked first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_outside_agent_changes_connectivity_at_once_until_the_owner_takes_that_back() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let owner = f.state.owned.config_projection.local_owner_user_id();
+    let grant = f.state.insert_access_grant_for_test(&f.request.session_id);
+    let phone = FakePhone::start("conn-accepted-outside", Duration::from_millis(220)).await;
+    let changes = [
+        DeviceCommand::Wifi(WifiCommand::SetEnabled { enabled: false }),
+        DeviceCommand::Mobile(MobileCommand::SetDataEnabled { on: false }),
+        DeviceCommand::Airplane(AirplaneCommand::SetEnabled { enabled: true }),
+    ];
+    let request = |command: &DeviceCommand| {
+        let mut caller = caller_for(command, KernelConnectionClass::ExternalAgent, None, true);
+        caller.caller.caller_id = grant.clone();
+        caller.caller.user_id = Some(owner.clone());
+        let (state, services, command) = (
+            f.state.clone(),
+            Arc::clone(&phone.services),
+            command.clone(),
+        );
+        async move {
+            state
+                .device_request_for_caller_arc(services, &caller, true, command)
+                .await
+        }
+    };
+    let all_on = || {
+        let world = phone.world.0.lock().unwrap();
+        world.wifi_enabled && world.wwan_enabled && world.mobile_autoconnect
+    };
+    for change in &changes {
+        tokio::time::timeout(Duration::from_secs(3), request(change))
+            .await
+            .expect("an accepted outside agent must not wait for a card")
+            .unwrap();
+        assert!(!all_on(), "{change:?}");
+        wait_until(Duration::from_secs(3), || {
+            all_on() && !phone.revert_file_exists()
+        })
+        .await;
+    }
+    f.state
+        .revoke_kernel_access(Some(&owner), Some(&grant), "test_done")
+        .unwrap();
+    for change in &changes {
+        let (result, ()) = tokio::join!(
+            request(change),
+            answer_approval(&f.state, &owner, &phone, "deny")
+        );
+        result.unwrap_err();
+        assert!(all_on(), "{change:?}");
     }
     f.state.shutdown_cleanup().await.unwrap();
 }

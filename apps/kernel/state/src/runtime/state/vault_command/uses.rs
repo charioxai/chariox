@@ -450,6 +450,10 @@ impl KernelRuntimeState {
     ) -> Result<RuntimeToolResult, DaemonError> {
         let context = self.vault_leased_context_for_run(run).await?;
         self.recheck_vault_command_context(&context)?;
+        if context.home.is_none() {
+            self.require_owners_consent_of_agent(&context.agent_id)
+                .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
+        }
         let args = parse_uses_args(arguments.clone())?;
         if matches!(args.action, VaultUsesAction::Add) {
             validate_target_for_run(&context.run, &args.target)?;

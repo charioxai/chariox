@@ -17,9 +17,6 @@ use serde_json::{json, Value};
 
 const REFUSAL: &str =
     "A guest asked for this. It is done as soon as the owner asks for it in this Room.";
-const OLDER: &str = "The other computer needs the current version of Chariox for this.";
-const UNKNOWN: &str =
-    "This computer does not know yet which version the other one runs. Try again in a moment.";
 
 /// An App that may write to the clipboard and save files, signed by the fixture publisher.
 fn package() -> (Vec<u8>, chariox_app_package::TrustedPublisher) {
@@ -98,44 +95,6 @@ fn a_guest_writes(state: &KernelRuntimeState, agent: &crate::agent::AgentInstanc
             Ok((crate::session::PromptWriter::Guest, None)),
         )
         .expect("the agent has a turn to write into");
-}
-
-/// The machine list as this kernel holds it: `laptop` runs local protocol `version`.
-fn laptop_runs(state: &KernelRuntimeState, version: u32) {
-    state.owned.notification_inventory_projection.update(
-        Default::default(),
-        vec![chariox_relay::protocol::RelayKernelPresence {
-            kernel_id: "laptop".into(),
-            machine_id: "machine-laptop".into(),
-            machine_alias: None,
-            relay_alias: None,
-            kernel_alias: None,
-            available_providers: vec![],
-            provider_accounts: vec![],
-            capabilities: vec![],
-            accepting_remote_leases: false,
-            leased_agent_count: 0,
-            local_session_count: 0,
-            public_key: "public-key".into(),
-            local_protocol: Some(version),
-            kernel_started_at_ms: None,
-        }],
-    );
-}
-
-/// The reading of the machine list that every refusal from now on waits for: it finds `laptop` on
-/// `version`. `order` tells a later reading from an earlier one.
-fn next_reading_finds(state: &KernelRuntimeState, version: u32, order: u64) {
-    let found = state.clone();
-    let begun = u64::MAX - 10 + order;
-    state
-        .owned
-        .notification_inventory_projection
-        .renewal()
-        .request(begun, begun, move || async move {
-            laptop_runs(&found, version);
-            Ok(())
-        });
 }
 
 fn refused(result: Result<Value, RemoteError>, message: &str, retryable: bool) {
@@ -238,11 +197,7 @@ async fn an_app_acts_on_the_computer_for_the_owners_words_and_never_for_a_guests
     .await
     .unwrap();
 
-    // The owner's agent here, and the owner's Assistant on a machine that looks for guests: it was
-    // updated since the list was read, so the list is read again before the answer.
-    let checks = crate::runtime::state::kernel_access::policy::ASSISTANT_GUEST_CHECK_PROTOCOL;
-    laptop_runs(&state, checks - 1);
-    next_reading_finds(&state, checks, 1);
+    // The owner's agent here and an Assistant on another machine carry the owner's consent.
     for caller in [agent.id(), "assistant@laptop"] {
         for (method, params) in actions() {
             call(caller, method, params).await.unwrap();
@@ -254,16 +209,8 @@ async fn an_app_acts_on_the_computer_for_the_owners_words_and_never_for_a_guests
     }
 
     a_guest_writes(&state, &agent);
-    laptop_runs(&state, checks - 1);
-    next_reading_finds(&state, checks - 1, 2);
-    for (caller, message, retryable) in [
-        (agent.id(), REFUSAL, false),
-        ("assistant@laptop", OLDER, false),
-        ("assistant@unknown", UNKNOWN, true),
-    ] {
-        for (method, params) in actions() {
-            refused(call(caller, method, params).await, message, retryable);
-        }
+    for (method, params) in actions() {
+        refused(call(agent.id(), method, params).await, REFUSAL, false);
     }
     for effect in &effects {
         assert!(!effect.exists(), "{}", effect.display());

@@ -28,6 +28,7 @@ mod peer_task_follow;
 mod recurring_after_turn;
 mod row1035_earlier_wakes;
 mod row1892_taken_over;
+mod row2823_pairing;
 mod row3045_detached_timer_wait_rows;
 mod row777_late_finish;
 mod row868_waits;
@@ -448,6 +449,7 @@ async fn delayed_leased_steer_ack_keeps_the_original_receipt_deadline_while_the_
         home_turn_id: home.prompt_id.clone(),
         source_attachment_id: None,
         workspace_live_sync_mode: None,
+        for_a_guest: None,
         prompt_origin: Some(crate::session::PromptOrigin::Chariox),
         external_provider: None,
         external_provider_session_id: None,
@@ -536,6 +538,7 @@ async fn delayed_leased_steer_ack_keeps_the_original_receipt_deadline_while_the_
             "PCD11_STEER_WRITTEN_ONCE",
             "",
             Vec::new(),
+            Some(false),
         )
         .await
         .unwrap();
@@ -616,6 +619,7 @@ async fn delayed_leased_steer_ack_keeps_the_original_receipt_deadline_while_the_
             "PCD11_STEER_WRITTEN_ONCE",
             "",
             Vec::new(),
+            Some(false),
         )
         .await
         .unwrap();
@@ -6459,19 +6463,18 @@ async fn urgent_events_pending_at_the_provider_lane_share_one_steer() {
     }
 }
 
-/// Decision 221: a guest's own agent counts as the guest, and so does one on another machine. Its message,
-/// sent into the person's turn or read there, takes the words of calls from that turn, also when the agent was deleted
-/// since; the same message of an agent of the person does not.
+/// Turn origin is fixed by whose words started the turn: reading or receiving an inbox message
+/// during an already-running turn started by the person is information and never changes that turn.
 #[tokio::test]
 async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_turn_it_comes_into()
 {
     for (way, urgent) in [("sent-into-it", true), ("read-in-it", false)] {
-        for (who, words) in [
-            ("own", true),
-            ("own-deleted", true),
-            ("guest", false),
-            ("guest-deleted", false),
-            ("other-machine", false),
+        for who in [
+            "own",
+            "own-deleted",
+            "guest",
+            "guest-deleted",
+            "other-machine",
         ] {
             let f = fixture(&format!("agent-{way}-{who}"), true).await;
             let mut sender = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
@@ -6517,11 +6520,19 @@ async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_
                     .await
                     .unwrap();
                 let events = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
-                assert_eq!(
-                    events[0].target_prompt_id.as_deref(),
-                    Some(f.prompt_id.as_str()),
-                    "it was sent into the turn"
-                );
+                if who.starts_with("own") {
+                    assert_eq!(
+                        events[0].target_prompt_id.as_deref(),
+                        Some(f.prompt_id.as_str()),
+                        "{way}, {who}: owner agent message steers into the owner turn"
+                    );
+                } else {
+                    assert_eq!(
+                        events[0].target_prompt_id, None,
+                        "{way}, {who}: guest message never steers into a running owner turn"
+                    );
+                    assert_eq!(events[0].state, "pending", "{way}, {who}: {:?}", events[0]);
+                }
             } else {
                 let read = f
                     .runtime
@@ -6529,7 +6540,7 @@ async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_
                     .unwrap();
                 assert!(read.to_string().contains("what Mia said"), "{read}");
             }
-            assert_eq!(asked(), words, "{way}, {who}: afterwards");
+            assert!(asked(), "{way}, {who}: owner turn keeps its origin");
         }
     }
 }
@@ -6628,6 +6639,25 @@ async fn row_1936_work_a_guest_wrote_in_stays_the_guests_after_a_wait() {
         .await
         .expect("the wake starts a turn");
         assert_ne!(active().unwrap().id(), ending.id());
+        // Row 2775: the mark is read from the stored task, so it also holds after a restart.
+        use crate::runtime::state::owner_consent::OwnerConsent;
+        assert_eq!(
+            f.runtime.owner_consent_of_agent(&f.agent),
+            if guest {
+                OwnerConsent::Guest
+            } else {
+                OwnerConsent::OwnerAgentAutonomous
+            },
+            "guest {guest}: the wake acts for whoever set it up"
+        );
+        let reach = f.runtime.reach_caller_for_run(&f.run).unwrap();
+        let request =
+            crate::local::LocalDaemonRequest::GetDaemonHealth(crate::local::GetDaemonHealthRequest);
+        let mut command = crate::runtime::command::KernelCommand::from_local_request(
+            "wake", None, None, &request,
+        );
+        f.runtime.act_as_owner_agent(&reach, &mut command, &request);
+        assert_eq!(f.runtime.acts_in_the_owners_place(&command), !guest);
         f.runtime
             .note_someone_writes(&f.room, &f.agent, Ok((PromptWriter::Person, None)))
             .expect("the wake's turn runs");
@@ -6833,9 +6863,35 @@ async fn row_1936_an_agent_started_in_a_guests_turn_stays_the_guests() {
         }
         let parent = f.runtime.owned.agent_store.get_agent(&f.agent).unwrap();
         assert!(
-            !f.runtime.sends_for_a_guest(&session, &parent),
-            "its turn has ended"
+            !parent.works_for_a_guest(),
+            "the parent is not permanently marked for a guest"
         );
+        assert_eq!(
+            f.runtime.sends_for_a_guest(&session, &parent),
+            guest,
+            "between turns, the still-running provider run keeps the guest mark until the owner's next turn"
+        );
+        let owner_turn = crate::session::PromptQueueItem::new(
+            "owner-next",
+            "kernel-trigger",
+            &f.agent,
+            "next owner turn",
+            crate::session::PromptStatus::Running,
+        );
+        f.runtime
+            .owned
+            .note_provider_run_turn_started(&f.room, &f.agent, &owner_turn);
+        assert!(
+            !f.runtime.sends_for_a_guest(&session, &parent),
+            "once the owner's next turn begins, the parent acts for the owner again"
+        );
+        for agent in [&started, &next].into_iter().chain(&together) {
+            assert_eq!(
+                f.runtime.sends_for_a_guest(&session, agent),
+                guest,
+                "spawned helpers stay marked after the parent's next owner turn: {agent:?}"
+            );
+        }
     }
 }
 
@@ -7471,4 +7527,270 @@ async fn row2760_an_answered_question_never_joins_a_notification() {
             .unwrap();
         assert_eq!(promoted.inbox_wakes(), wanted.as_slice());
     }
+}
+
+#[tokio::test]
+async fn urgent_guest_message_waits_for_running_owner_turn_and_starts_guest_turn_after_and_after_restart(
+) {
+    use crate::runtime::state::owner_consent::OwnerConsent;
+    let f = fixture("guest-urgent-waits-owner-turn", true).await;
+    let owned = &f.runtime.owned;
+    let session = || owned.session_store.get_session(&f.room).unwrap();
+    let active = || {
+        owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session(), &f.agent)
+    };
+    f.begin(&f.prompt_id);
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+
+    // An urgent guest-origin message arrives while the owner turn is running.
+    let mut guest_occ = crate::durable_state::agent_lifecycle::occurrence(
+        &f.room,
+        &f.agent,
+        "peer:kernel-guest:agent-guest",
+        "guest-urgent-1",
+        "message",
+        serde_json::json!({
+            "message": "Urgent guest request",
+            "sender_agent_id": "agent-guest",
+            "sender_room_id": "room-guest",
+            "sender_kernel_id": "kernel-guest",
+            "for_a_guest": true,
+            "no_reply": true,
+        }),
+    );
+    guest_occ.urgent = true;
+    let Outcome::Event(guest_event) = f
+        .store()
+        .agent_lifecycle(Operation::Occur(guest_occ))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+
+    // The owner turn was NOT steered and keeps full owner rights; the guest event stays pending.
+    let (after_attempt, _) = f
+        .store()
+        .agent_inbox_event(guest_event.sequence)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_attempt.state, "pending", "{after_attempt:?}");
+    assert_eq!(after_attempt.prompt_id, None, "{after_attempt:?}");
+    assert!(
+        !f.runtime.a_guest_wrote_in_the_turn(&session(), &f.agent),
+        "running owner turn must stay an owner turn"
+    );
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+
+    // When the owner turn ends, the deferred guest message starts its own guest turn.
+    owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while active().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("deferred guest message must start its own turn after owner turn ends");
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::Guest
+    );
+    assert!(f.runtime.a_guest_wrote_in_the_turn(&session(), &f.agent));
+
+    // Same across a restart: complete the turn, start a fresh owner turn, queue a second urgent
+    // guest message while it runs, end the owner turn, and verify the persisted deferred row
+    // survives and still starts a guest turn on a fresh runtime handle opened on the same DB.
+    owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    let owner_att = owned
+        .attach(crate::attachment::AttachRequest::for_user(
+            &f.room,
+            "owner-after-restart",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        ))
+        .unwrap();
+    let owner_turn_2 = crate::session::PromptQueueItem::new(
+        "owner-turn-2",
+        owner_att.id(),
+        &f.agent,
+        "Second owner turn",
+        crate::session::PromptStatus::Queued,
+    );
+    owned
+        .prompt_state_owner
+        .submit_prepared_prompt(&session(), owner_turn_2, false)
+        .unwrap();
+    f.begin("owner-turn-2");
+    let mut guest_occ_2 = crate::durable_state::agent_lifecycle::occurrence(
+        &f.room,
+        &f.agent,
+        "peer:kernel-guest:agent-guest",
+        "guest-urgent-2",
+        "message",
+        serde_json::json!({
+            "message": "Second urgent guest request",
+            "sender_agent_id": "agent-guest",
+            "sender_room_id": "room-guest",
+            "sender_kernel_id": "kernel-guest",
+            "for_a_guest": true,
+            "no_reply": true,
+        }),
+    );
+    guest_occ_2.urgent = true;
+    let Outcome::Event(guest_event_2) = f
+        .store()
+        .agent_lifecycle(Operation::Occur(guest_occ_2))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+    let (deferred_2, _) = f
+        .store()
+        .agent_inbox_event(guest_event_2.sequence)
+        .unwrap()
+        .unwrap();
+    assert_eq!(deferred_2.state, "pending", "{deferred_2:?}");
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+    owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+
+    // Simulate restart: reopen durable state from the same SQLite path and verify the deferred
+    // guest row is still pending, marked for_a_guest, and admitted by agent_work_delivery_front.
+    let reopened =
+        crate::durable_state::DurableKernelStateStore::open(f.store().path().to_path_buf())
+            .unwrap();
+    let front = reopened
+        .agent_work_delivery_front(&f.room, &f.agent, None)
+        .unwrap()
+        .expect("deferred guest event must survive restart as next delivery front");
+    assert_eq!(front.sequence, guest_event_2.sequence);
+    assert_eq!(front.state, "pending");
+    assert_eq!(front.payload["for_a_guest"], true);
+
+    // Delivering after the owner turn ended starts a guest turn for the survived row.
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while active().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("survived guest message must start its own turn");
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::Guest
+    );
+}
+
+#[tokio::test]
+async fn guest_helper_answer_waits_for_running_owner_turn_and_starts_guest_turn_after() {
+    let f = fixture("guest-helper-answer-turn", true).await;
+    let owned = f.runtime.owned.clone();
+    let session = || owned.session_store.get_session(&f.room).unwrap();
+    let active = || {
+        owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session(), &f.agent)
+    };
+
+    // Parent is in a running owner turn when a helper spawned for a guest finishes.
+    f.begin(&f.prompt_id);
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+
+    let mut child_occ = crate::durable_state::agent_lifecycle::occurrence(
+        &f.room,
+        &f.agent,
+        "agent-guest-helper",
+        "child-finished-guest-helper-1",
+        "child_finished",
+        serde_json::json!({
+            "child_agent_id": "agent-guest-helper",
+            "child_room_id": f.room,
+            "child_alias": "guest-helper",
+            "public_answer": "Helper answer from guest work",
+            "success": true,
+            "for_a_guest": true,
+        }),
+    );
+    child_occ.urgent = true;
+    let Outcome::Event(child_event) = f
+        .store()
+        .agent_lifecycle(Operation::Occur(child_occ))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+
+    // Delivering while the owner turn runs defers the guest helper's answer; owner turn stays intact.
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+    let (deferred, _) = f
+        .store()
+        .agent_inbox_event(child_event.sequence)
+        .unwrap()
+        .unwrap();
+    assert_eq!(deferred.state, "pending", "{deferred:?}");
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+    assert_eq!(
+        active().as_ref().map(|p| p.id()),
+        Some(f.prompt_id.as_str())
+    );
+
+    // Once the owner turn finishes, delivering the helper answer starts a guest turn.
+    owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while active().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("guest helper answer must start its own turn after owner turn finishes");
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::Guest
+    );
 }

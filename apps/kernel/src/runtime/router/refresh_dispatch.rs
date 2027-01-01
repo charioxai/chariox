@@ -165,7 +165,7 @@ impl CommandRouter {
             | LocalDaemonRequest::ListPairedClients(_)
             | LocalDaemonRequest::RecordPairedClient(_)
             | LocalDaemonRequest::RevokePairedClient(_)) => boxed_handler(|| async move {
-                let approved_by = self.runtime_state.assistant_approval_origin(&command);
+                let approved_by = self.runtime_state.agent_approval_origin(&command);
                 execute_pairing_request(
                     &self.runtime_state,
                     &self.config_projection,

@@ -1130,6 +1130,7 @@ async fn assert_queued_prompt_reaches_committed_profile(leased: bool) {
                     home_turn_id: "next-home-prompt".into(),
                     source_attachment_id: None,
                     workspace_live_sync_mode: None,
+                    for_a_guest: None,
                     prompt_origin: Some(crate::session::PromptOrigin::Chariox),
                     external_provider: None,
                     external_provider_session_id: None,

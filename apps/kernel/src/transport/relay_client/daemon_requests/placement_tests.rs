@@ -112,6 +112,8 @@ impl SecondKernel {
             harness: "claude".into(),
             assistant: false,
             person_asked: false,
+            owners_consent: None,
+            agent_id: None,
         };
         let outcome = dispatch_on_behalf_of(
             &self.router,

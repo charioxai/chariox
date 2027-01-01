@@ -53,7 +53,8 @@ fn is_terminal_attachment(attachment: &crate::attachment::RuntimeAttachment) -> 
     )
 }
 
-/// `attach_for_caller` gives every caller that is no terminal this level.
+/// `admitted_attachment_level` gives an agent this level, or a terminal's when it asks for one and
+/// acts for the owner.
 fn is_agent_attachment(attachment: &crate::attachment::RuntimeAttachment) -> bool {
     attachment.capability_level() == crate::attachment::ClientCapabilityLevel::AutomationOnly
 }

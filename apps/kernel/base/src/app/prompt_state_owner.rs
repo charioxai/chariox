@@ -174,12 +174,32 @@ impl DaemonApp {
             PromptSubmissionOutcome::Started { prompt }
             | PromptSubmissionOutcome::Queued { prompt } => prompt.target_agent_id().to_string(),
         };
-        if matches!(outcome, PromptSubmissionOutcome::Started { .. }) {
+        if let PromptSubmissionOutcome::Started { prompt } = &outcome {
             let prompt_sent_at_ms = crate::session::unix_epoch_ms();
             self.agents
                 .note_prompt_sent_at(&agent_id, prompt_sent_at_ms)?;
             self.sessions
                 .note_prompt_sent(session_id, &agent_id, prompt_sent_at_ms)?;
+            let guest_turn = prompt.a_guest_wrote()
+                || self
+                    .agents
+                    .get_agent(&agent_id)
+                    .is_ok_and(|agent| agent.works_for_a_guest())
+                || self
+                    .attachments
+                    .get_attachment(prompt.source_attachment_id())
+                    .ok()
+                    .is_some_and(|attachment| {
+                        !crate::runtime::projection::is_the_kernel_owners_login(
+                            &self.config,
+                            attachment.owner_user_id(),
+                        )
+                    });
+            self.providers
+                .set_agent_took_guest_words_since_owner_turn(session_id, &agent_id, guest_turn);
+            crate::hot_reload::set_unclaimed_run_took_guest_words(
+                session_id, &agent_id, guest_turn,
+            );
         }
         self.mirror_prompt_owner_agent_state(session_id, &agent_id)?;
         Ok(outcome)
@@ -197,6 +217,24 @@ impl DaemonApp {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
+        let guest_turn = completed.a_guest_wrote()
+            || self
+                .agents
+                .get_agent(agent_id)
+                .is_ok_and(|agent| agent.works_for_a_guest())
+            || self
+                .attachments
+                .get_attachment(completed.source_attachment_id())
+                .ok()
+                .is_some_and(|attachment| {
+                    !crate::runtime::projection::is_the_kernel_owners_login(
+                        &self.config,
+                        attachment.owner_user_id(),
+                    )
+                });
+        self.providers
+            .set_agent_took_guest_words_since_owner_turn(session_id, agent_id, guest_turn);
+        crate::hot_reload::set_unclaimed_run_took_guest_words(session_id, agent_id, guest_turn);
         self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         Ok(completed)
     }

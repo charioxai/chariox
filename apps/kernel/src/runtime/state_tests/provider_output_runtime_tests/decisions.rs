@@ -1016,6 +1016,13 @@ fn every_user_only_kind_is_the_users() {
             ),
             Some(UserOnly::Payment),
         ),
+        // Row 2823: acquiring a machine costs money.
+        (
+            "machine acquisition",
+            pending(),
+            kernel("machine-acquisition-1", "machine-acquisition-1"),
+            Some(UserOnly::Payment),
+        ),
         // A person-confirmed App action's card is the person's alone, whoever asks.
         (
             "app confirmation",
@@ -1074,7 +1081,7 @@ fn every_user_only_kind_is_the_users() {
         ),
         ("critical", pending(), critical, Some(UserOnly::Critical)),
         (
-            "machine or other kernel operation",
+            "other kernel operation",
             pending(),
             kernel("op-1", "start-machine:1"),
             Some(UserOnly::KernelOperation),

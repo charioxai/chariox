@@ -180,6 +180,26 @@ impl LocalRouterTestHarness {
         asked: bool,
         request: LocalDaemonRequest,
     ) -> Result<serde_json::Value, String> {
+        let sender = crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "claude".into(),
+            assistant: false,
+            person_asked: asked,
+            owners_consent: None,
+            agent_id: None,
+        };
+        self.dispatch_on_behalf_of(&sender, command_id, request)
+    }
+
+    /// For whoever `sender` says it is, through the gateway of its kernel.
+    pub(crate) fn dispatch_on_behalf_of(
+        &self,
+        sender: &crate::local::OnBehalfOf,
+        command_id: &str,
+        request: LocalDaemonRequest,
+    ) -> Result<serde_json::Value, String> {
         let (router, runtime) = (self.router.clone(), self.runtime.handle());
         // The whole way of a forwarded request is one future, larger than a test thread's stack in a debug build.
         std::thread::scope(|scope| {
@@ -188,8 +208,8 @@ impl LocalRouterTestHarness {
                 .spawn_scoped(scope, move || {
                     runtime.block_on(async move {
                         let owner = router.runtime_state().kernel_owner_user_id();
-                        crate::transport::relay_client::forwarded_answer_asked(
-                            &router, &owner, grant_id, command_id, asked, request,
+                        crate::transport::relay_client::forwarded_answer_to(
+                            &router, &owner, sender, command_id, request,
                         )
                         .await
                     })
@@ -729,5 +749,32 @@ impl LocalRouterTestHarness {
             }
             panic!("provider run for session `{session_id}` should become active")
         })
+    }
+}
+
+/// An agent of the owner in a Room on another machine; `owners_consent`: that machine's word whether
+/// no guest wrote in its turn.
+#[allow(dead_code)]
+pub(crate) fn owners_agent_there(owners_consent: Option<bool>) -> crate::local::OnBehalfOf {
+    crate::local::OnBehalfOf {
+        grant_id: "reach:run-there".into(),
+        harness: "Room/agent (Chariox agent)".into(),
+        ..outside_agent_there(owners_consent)
+    }
+}
+
+/// An agent outside Chariox on another machine of the owner; `owners_consent`: that machine's word
+/// whether the owner accepted it.
+#[allow(dead_code)]
+pub(crate) fn outside_agent_there(owners_consent: Option<bool>) -> crate::local::OnBehalfOf {
+    crate::local::OnBehalfOf {
+        origin_kernel: "laptop".into(),
+        origin_name: None,
+        grant_id: "grant-there".into(),
+        harness: "An agent".into(),
+        assistant: false,
+        person_asked: false,
+        owners_consent,
+        agent_id: None,
     }
 }

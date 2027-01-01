@@ -357,6 +357,8 @@
       "inspect_full_input": "Inspect full input",
       "title": "{app}: {group}?",
       "remote_assistant": "Your assistant on {machine} asks for this on this machine.",
+      "outside_agent": "{agent} asks for this.",
+      "outside_agent_on": "{agent} on {machine} asks for this on this machine.",
       "input": "{action}\n{input}",
       "once": "Once",
       "always": "Always for this agent",

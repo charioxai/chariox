@@ -1,59 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! What another of the owner's machines may pass on for its Assistant when that machine is older
-//! than the check for a guest's words. It vouches for its Assistant also while a guest wrote, and
-//! says nothing about it, so here "an older machine and a guest" is simply its word for an
-//! Assistant (`OnBehalfOf.assistant`).
+//! Cross-machine owner consent for forwarded requests: an agent of the owner on another machine
+//! acts on a timer or on the owner's words, and never once a guest wrote to it.
 use super::*;
-use crate::runtime::state::kernel_access::policy::ASSISTANT_GUEST_CHECK_PROTOCOL;
-use crate::session::{
-    NativeInteractionOrigin, RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind,
-    RuntimeInteractionLevel,
-};
 use chariox_relay::protocol::RelayKernelPresence;
 use serde_json::json;
-use std::time::{Duration, Instant};
-
-const REFUSED: &str = "kernel_access_human_only";
-const OLDER: &str = "The other computer needs the current version of Chariox for this.";
-const UNKNOWN: &str =
-    "This computer does not know yet which version the other one runs. Try again in a moment.";
-const CARD: &str = "codex-file-change-approval-older-machine";
-
-fn listed(kernel_id: &str, local_protocol: Option<u32>) -> RelayKernelPresence {
-    RelayKernelPresence {
-        kernel_id: kernel_id.into(),
-        machine_id: format!("machine-{kernel_id}"),
-        machine_alias: None,
-        relay_alias: None,
-        kernel_alias: None,
-        available_providers: vec![],
-        provider_accounts: vec![],
-        capabilities: vec!["kernel_gateway_v1".into()],
-        accepting_remote_leases: false,
-        leased_agent_count: 0,
-        local_session_count: 0,
-        public_key: format!("key-{kernel_id}"),
-        local_protocol,
-        kernel_started_at_ms: None,
-    }
-}
-
-/// What the renewal of the machine list does in a test.
-#[derive(Clone, Copy)]
-enum Renewal {
-    /// It ends at once with the list there is.
-    Same,
-    /// It ends with every machine on the current version.
-    AllUpdated,
-    /// The Cloud never answers.
-    Silent,
-}
 
 struct Target {
     router: CommandRouter,
-    passes: Arc<std::sync::atomic::AtomicUsize>,
     owner: String,
     session: String,
     agent: String,
@@ -62,9 +17,8 @@ struct Target {
 }
 
 impl Target {
-    /// This kernel, with a list that names one machine of every kind a request can come from.
-    fn new(renewal: Renewal) -> Self {
-        let root = crate::test_support::TestWorktree::new("older-assistant");
+    fn new() -> Self {
+        let root = crate::test_support::TestWorktree::new("forwarded-consent");
         let mut config = crate::DaemonConfig::for_tests();
         config.user_config_path = root.path().join("config.toml");
         config.user_config.providers.default = Some("dev-stub".into());
@@ -72,7 +26,6 @@ impl Target {
         let (session, agent) = crate::app::KernelSessionService::new(&mut app)
             .create_session(root.session_request())
             .unwrap();
-        // A new agent has no provider run yet, and the card belongs to one.
         let run = app
             .launch_provider(
                 crate::provider::LaunchProviderRequest::new(
@@ -87,38 +40,7 @@ impl Target {
             .unwrap();
         app.update_provider_run_projection(run.clone());
         let run = run.id().to_string();
-        let list = app.remote_relay_inventory_projection_store();
-        list.update(
-            Default::default(),
-            vec![
-                listed("v0.1.2", Some(1103)),
-                listed("one-below", Some(ASSISTANT_GUEST_CHECK_PROTOCOL - 1)),
-                listed("silent", None),
-                listed("first", Some(ASSISTANT_GUEST_CHECK_PROTOCOL)),
-                listed("current", Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION)),
-            ],
-        );
-        let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (renewed, counted) = (list.clone(), Arc::clone(&passes));
-        // Every request joins this pass: it counts as begun later than all of them.
-        list.renewal().request(0, u64::MAX, move || async move {
-            counted.fetch_add(1, Ordering::SeqCst);
-            match renewal {
-                Renewal::Same => {}
-                Renewal::AllUpdated => {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    let now = Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION);
-                    renewed.update(
-                        Default::default(),
-                        vec![listed("v0.1.2", now), listed("not-in-the-list", now)],
-                    );
-                }
-                Renewal::Silent => std::future::pending().await,
-            }
-            Ok(())
-        });
         Self {
-            passes,
             owner: session.owner_user_id().to_string(),
             session: session.id().to_string(),
             agent: agent.id().to_string(),
@@ -131,10 +53,9 @@ impl Target {
         }
     }
 
-    async fn forwarded(
+    async fn passed_on(
         &self,
-        origin_kernel: &str,
-        assistant: bool,
+        on_behalf_of: &crate::local::OnBehalfOf,
         request: &Value,
     ) -> Result<Value, (String, String, bool)> {
         let outcome = dispatch_on_behalf_of(
@@ -151,16 +72,9 @@ impl Target {
             }))
             .with_connection_class(crate::local::KernelConnectionClass::Terminal),
             serde_json::from_value(request.clone()).unwrap(),
-            Some(format!("older-{:016x}", rand::random::<u64>())),
+            Some(format!("fwd-{:016x}", rand::random::<u64>())),
             &CommandResultCache::default(),
-            &crate::local::OnBehalfOf {
-                origin_kernel: origin_kernel.into(),
-                origin_name: None,
-                grant_id: "reach:run-there".into(),
-                harness: "claude".into(),
-                assistant,
-                person_asked: false,
-            },
+            on_behalf_of,
             "paired-gateway-key",
         )
         .await;
@@ -172,240 +86,353 @@ impl Target {
         }
     }
 
-    /// A card on which another agent waits for a yes to its command.
-    async fn card(
-        &self,
-    ) -> tokio::sync::oneshot::Receiver<crate::runtime::state::PendingInteractionResolution> {
-        let card = RuntimeInteraction::new(
-            CARD,
-            self.agent.as_str(),
-            RuntimeInteractionKind::Permission,
-            RuntimeInteractionLevel::Critical,
-            Some("Allow edit?".into()),
-            "Edit the draft?",
-            vec![
-                RuntimeInteractionChoice::new("allow", "Allow once", "allow", None),
-                RuntimeInteractionChoice::new("deny", "Deny", "deny", None),
-            ],
-            None,
-            None,
-            None,
-        )
-        .with_native_origin(Some(NativeInteractionOrigin::ProviderStartup {
-            provider_run_id: self.run.clone(),
-        }));
+    fn sign_in_to_cloud(&self) {
+        let state = self.router.runtime_state();
+        let mut config = state.owned.config_projection.snapshot();
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            relay_url: "wss://relay.example.test".into(),
+            user_id: self.owner.clone(),
+            realm_id: "test".into(),
+            ..Default::default()
+        });
+        state.owned.config_projection.update(config);
+    }
+
+    fn is_signed_in_to_cloud(&self) -> bool {
         self.router
             .runtime_state()
-            .create_runtime_interaction(
-                crate::runtime::state::InteractionSurface::named("provider_native_permission"),
-                &self.session,
-                card,
-            )
-            .await
-            .unwrap()
+            .owned
+            .config_projection
+            .snapshot()
+            .cloud_relay
+            .is_some()
     }
 
-    /// What v0.1.3 newly lets an Assistant do, each with whether it can run to its end here (the
-    /// others name an App or a Project that does not exist and end in that answer).
-    fn new_rights(&self) -> Vec<(&'static str, Value, bool)> {
-        vec![
-            (
-                "Location",
-                json!({"Device":{"command":{"op":"location","action":"set_agents","allowed":false}}}),
-                true,
-            ),
-            (
-                "always allow for an App",
-                json!({"SetAppAgentPermission":{
-                    "installation_id":"app","agent_id":self.agent,"decision":"deny"
-                }}),
-                false,
-            ),
-            (
-                "Vault entry as a Project secret",
-                json!({"SetProjectEnvironmentSecret":{
-                    "projectId":"project","name":"API_KEY","source":{"vaultEntry":"entry"}
-                }}),
-                false,
-            ),
-            (
-                "text rules",
-                json!({"Messages":{"command":{"op":"set_rules","rules":{
-                    "contact_rules":[],
-                    "default_agent":{"session_id":self.session,"agent_id":self.agent}
-                }}}}),
-                true,
-            ),
-            (
-                "Notes",
-                json!({"Notes":{"command":{"op":"report_selection","anchor":{
-                    "window":{"kind":"panel","window_id":"draft"},
-                    "quote":{"exact":"draft text","prefix":"","suffix":""}
-                }}}}),
-                true,
-            ),
-            (
-                "another agent's command",
-                json!({"RespondToInteraction":{
-                    "session_id":self.session,"interaction_id":CARD,"choice_id":"allow"
-                }}),
-                true,
-            ),
-        ]
+    fn use_process_memory_vault(&self) {
+        let state = self.router.runtime_state();
+        let mut config = state.owned.config_projection.snapshot();
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::ProcessMemory;
+        state.owned.config_projection.update(config);
     }
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_older_machines_assistant_gets_no_right_that_its_own_version_did_not_have() {
-    crate::test_support::isolated_env_test!();
-    let target = Target::new(Renewal::Same);
-    let mut answer = target.card().await;
-    let mut wrong = Vec::new();
-    for (what, request, _) in target.new_rights() {
-        if target.forwarded("current", false, &request).await.is_ok() {
-            wrong.push(format!("{what}: an ordinary agent got it"));
-        }
-        for (origin, reason, again) in [
-            ("v0.1.2", OLDER, false),
-            ("one-below", OLDER, false),
-            ("silent", UNKNOWN, true),
-            ("not-in-the-list", UNKNOWN, true),
-        ] {
-            let got = target.forwarded(origin, true, &request).await;
-            if got != Err((REFUSED.into(), reason.into(), again)) {
-                wrong.push(format!("{what} from {origin}: {got:?}"));
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-    assert!(answer.try_recv().is_err(), "the card still waits");
-}
-
-/// The list never answers here: whoever waited for it would be seen.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_machine_that_checks_for_guests_keeps_every_right_of_its_assistant() {
-    crate::test_support::isolated_env_test!();
-    for origin in ["first", "current"] {
-        let target = Target::new(Renewal::Silent);
-        let mut wrong = Vec::new();
-        let mut answer = target.card().await;
-        for (what, request, ends) in target.new_rights() {
-            let agents = target.forwarded(origin, false, &request).await;
-            let began = Instant::now();
-            let got = target.forwarded(origin, true, &request).await;
-            if got == agents || (ends && got.is_err()) || began.elapsed() > Duration::from_secs(2) {
-                wrong.push(format!("{what} from {origin}: {got:?}"));
-            }
-        }
-        assert_eq!(
-            answer.try_recv().ok().and_then(|given| given.choice_id),
-            Some("allow".into()),
-            "{origin}: {wrong:#?}"
-        );
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-}
-
-/// What v0.1.2 allowed stays, and does not wait: App views, pairing, and what any agent may do.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_older_machines_assistant_keeps_what_its_own_version_allowed() {
-    crate::test_support::isolated_env_test!();
-    let target = Target::new(Renewal::Silent);
-    let began = Instant::now();
-    for origin in ["v0.1.2", "not-in-the-list"] {
-        let views = target
-            .forwarded(origin, true, &json!({"ListUserAppViews":{}}))
-            .await
+    fn the_owner_writes(&self) {
+        let state = self.router.runtime_state();
+        let session = state
+            .owned
+            .session_store
+            .get_session(&self.session)
             .unwrap();
-        assert!(views.get("UserAppViewsListed").is_some(), "{views}");
-        let client = json!({"RecordPairedClient":{
-            "client_id":format!("cli-{origin}"),"public_key_thumbprint":"c".repeat(64),
-            "alias":"Phone","paired_at_ms":null,"terminal_type":"cli"
-        }});
-        assert!(target.forwarded(origin, false, &client).await.is_err());
-        let paired = target.forwarded(origin, true, &client).await.unwrap();
-        assert!(paired.get("PairedClientRecorded").is_some(), "{paired}");
-        let cards = json!({"ListOwnerInteractions":{}});
-        assert!(target.forwarded(origin, true, &cards).await.is_ok());
+        let mut turn = crate::session::PromptQueueItem::new(
+            format!("turn-{:016x}", rand::random::<u64>()),
+            "owners-client",
+            &self.agent,
+            "Do this on the other machine.",
+            crate::session::PromptStatus::Running,
+        );
+        turn.mark_written_by(
+            crate::session::PromptWriter::Person,
+            crate::session::unix_epoch_ms(),
+        );
+        let _ = state.owned.complete_local_prompt_without_advance(
+            &self.session,
+            &self.agent,
+            Some(&self.run),
+        );
+        state
+            .owned
+            .prompt_state_owner
+            .submit_prompt_of_stopped_start(&session, turn)
+            .unwrap();
     }
-    assert!(began.elapsed() < Duration::from_secs(2), "nothing waited");
+
+    fn a_guest_writes(&self) {
+        self.router
+            .runtime_state()
+            .note_someone_writes(
+                &self.session,
+                &self.agent,
+                Ok((crate::session::PromptWriter::Guest, None)),
+            )
+            .expect("the turn runs");
+    }
+
+    fn says_about_its_agent(&self, request: &Value) -> crate::local::OnBehalfOf {
+        let state = self.router.runtime_state();
+        let mut own = state.owned.config_projection.snapshot();
+        own.daemon_id = "laptop".into();
+        let target = RelayKernelPresence {
+            kernel_id: "desk".into(),
+            machine_id: "machine-desk".into(),
+            machine_alias: None,
+            relay_alias: None,
+            kernel_alias: None,
+            available_providers: vec![],
+            provider_accounts: vec![],
+            capabilities: vec!["kernel_gateway_v1".into()],
+            accepting_remote_leases: false,
+            leased_agent_count: 0,
+            local_session_count: 0,
+            public_key: "key-desk".into(),
+            local_protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+            kernel_started_at_ms: None,
+        };
+        crate::runtime::kernel_gateway::on_behalf_of_for_forward(
+            &own,
+            &crate::runtime::kernel_gateway::Origin {
+                grant_id: format!("reach:{}", self.run),
+                harness: "claude".into(),
+                background_work: None,
+            },
+            &serde_json::from_value(request.clone()).unwrap(),
+            &target,
+            &state,
+        )
+    }
 }
 
-/// The list is older than the other machine's update. Both requests wait for one new list.
+/// The owner's agent on another machine works on a timer or on the owner's words with no card.
+/// Once a guest writes to it, it is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_machine_updated_since_the_list_was_read_is_asked_for_once_and_then_allowed() {
+async fn the_owners_agent_on_another_machine_acts_on_a_timer_too_and_never_for_a_guest() {
     crate::test_support::isolated_env_test!();
-    let target = Target::new(Renewal::AllUpdated);
-    let location = target.new_rights().remove(0).1;
-    let (known, unknown) = tokio::join!(
-        target.forwarded("v0.1.2", true, &location),
-        target.forwarded("not-in-the-list", true, &location)
+    let (origin, target) = (Target::new(), Target::new());
+    let sign_out = json!({"LogoutCloudRelay":{}});
+    let says = || origin.says_about_its_agent(&sign_out);
+
+    let on_a_timer = says();
+    assert!(!on_a_timer.person_asked);
+    origin.the_owner_writes();
+    for asked in [on_a_timer, says()] {
+        assert_eq!(asked.owners_consent, Some(true));
+        target.sign_in_to_cloud();
+        let done = target.passed_on(&asked, &sign_out).await;
+        assert_eq!(done.unwrap(), json!("CloudRelayLoggedOut"));
+        assert!(!target.is_signed_in_to_cloud());
+    }
+
+    origin.a_guest_writes();
+    target.sign_in_to_cloud();
+    let refused = target.passed_on(&says(), &sign_out).await.unwrap_err();
+    assert_eq!(
+        refused.1,
+        "A guest asked for this. It is done as soon as the owner asks for it."
     );
-    assert!(known.is_ok() && unknown.is_ok(), "{known:?} {unknown:?}");
-    let state = target.router.runtime_state();
-    assert!(state.kernel_checks_for_guests("v0.1.2"), "the list is new");
-    assert_eq!(target.passes.load(Ordering::SeqCst), 1);
+    assert!(target.is_signed_in_to_cloud());
 }
 
+/// The owner's agent on another machine may change the Vault on a timer or on the owner's words
+/// with no card, and never once a guest wrote to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_silent_cloud_holds_only_the_refused_request_and_at_most_three_seconds() {
+async fn the_owners_agent_on_another_machine_changes_the_vault_on_a_timer_too_and_never_for_a_guest(
+) {
     crate::test_support::isolated_env_test!();
-    let target = Target::new(Renewal::Silent);
-    let _card = target.card().await;
-    let answer = target.new_rights().pop().unwrap().1;
-    let began = Instant::now();
-    let refused = async {
-        let got = target.forwarded("v0.1.2", true, &answer).await;
-        (got, began.elapsed())
-    };
-    let other = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let room = json!({"ListAgents":{"session_id":target.session}});
-        let got = target.forwarded("v0.1.2", true, &room).await;
-        (got, began.elapsed())
-    };
-    let ((refused, waited), (other, answered)) = tokio::join!(refused, other);
-    assert_eq!(refused, Err((REFUSED.into(), UNKNOWN.into(), true)));
-    assert!(other.is_ok(), "{other:?}");
-    assert!(answered < Duration::from_secs(2), "{answered:?}");
-    assert!(
-        waited >= Duration::from_secs(3) && waited < Duration::from_secs(5),
-        "{waited:?}"
+    std::env::set_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", "1");
+    let (origin, target) = (Target::new(), Target::new());
+    target.use_process_memory_vault();
+    let delete_secret = json!({"DeleteCredentialSecret":{
+        "session_id": null, "agent_id": null, "key": "VAULT_CONSENT_TEST"
+    }});
+    let says = || origin.says_about_its_agent(&delete_secret);
+
+    let on_a_timer = says();
+    assert!(!on_a_timer.person_asked);
+    origin.the_owner_writes();
+    for asked in [on_a_timer, says()] {
+        assert_eq!(asked.owners_consent, Some(true));
+        let done = target.passed_on(&asked, &delete_secret).await;
+        assert_eq!(
+            done.unwrap(),
+            json!({"CredentialSecretDeleted":{"key":"VAULT_CONSENT_TEST"}})
+        );
+    }
+
+    origin.a_guest_writes();
+    let refused = target.passed_on(&says(), &delete_secret).await.unwrap_err();
+    assert_eq!(
+        refused.1,
+        "A guest asked for this. It is done as soon as the owner asks for it."
     );
 }
 
-/// Row 2782: forwarded debug bundle export is open to any owner's agent from a kernel that checks
-/// for a guest's words, and stays refused from older or unknown kernels (both ordinary agent and
-/// Assistant).
+/// Row 2782: forwarded debug bundle export is open to any owner's agent when `owners_consent` is
+/// `Some(true)` (both ordinary Room agent and Assistant), and stays refused when `owners_consent`
+/// is `Some(false)` or absent (`None`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn row_2782_forwarded_debug_bundle_allows_owners_agent_only_from_guest_checking_kernel() {
+async fn row_2782_forwarded_debug_bundle_allows_owners_agent_only_with_owners_consent() {
     crate::test_support::isolated_env_test!();
-    let target = Target::new(Renewal::Same);
+    let (origin, target) = (Target::new(), Target::new());
     let request = json!({"ExportDebugBundle":{
         "session_id": target.session, "bundle_label": null, "limit": 1
     }});
-    for origin in ["first", "current"] {
-        for assistant in [false, true] {
-            let got = target.forwarded(origin, assistant, &request).await;
+    origin.the_owner_writes();
+    let base = origin.says_about_its_agent(&request);
+    assert_eq!(base.owners_consent, Some(true));
+    for assistant in [false, true] {
+        let mut allowed = base.clone();
+        allowed.assistant = assistant;
+        let got = target.passed_on(&allowed, &request).await;
+        assert!(
+            got.is_ok(),
+            "debug bundle with owners_consent=Some(true) (assistant={assistant}) must succeed: {got:?}"
+        );
+        for refused_consent in [Some(false), None] {
+            let mut denied = base.clone();
+            denied.assistant = assistant;
+            denied.owners_consent = refused_consent;
+            let got = target.passed_on(&denied, &request).await;
             assert!(
-                got.is_ok(),
-                "debug bundle from {origin} (assistant={assistant}) must succeed: {got:?}"
+                got.is_err(),
+                "debug bundle with owners_consent={refused_consent:?} (assistant={assistant}) must stay refused: {got:?}"
             );
         }
     }
-    for (origin, reason, again) in [
-        ("v0.1.2", OLDER, false),
-        ("one-below", OLDER, false),
-        ("silent", UNKNOWN, true),
-        ("not-in-the-list", UNKNOWN, true),
-    ] {
-        for assistant in [false, true] {
-            let got = target.forwarded(origin, assistant, &request).await;
-            assert_eq!(
-                got,
-                Err((REFUSED.into(), reason.into(), again)),
-                "debug bundle from older/unknown {origin} (assistant={assistant}) must stay refused"
-            );
-        }
+}
+
+/// A guest's words do not leave the agent's machine to change a Vault or Cloud sign-in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guests_words_change_no_vault_and_no_sign_in_on_another_machine() {
+    crate::test_support::isolated_env_test!();
+    let origin = Target::new();
+    let state = origin.router.runtime_state();
+    let leaves = |grant_id: String, request: &Value| {
+        let sender = crate::runtime::kernel_gateway::Origin {
+            grant_id,
+            harness: "claude".into(),
+            background_work: None,
+        };
+        let request = serde_json::from_value(request.clone()).unwrap();
+        state
+            .admit_forwarded_request(&sender, &request)
+            .map_err(|error| error.to_string())
+    };
+    let agent = || format!("reach:{}", origin.run);
+    let changes = [
+        json!({"LogoutCloudRelay":{}}),
+        json!({"DeleteCredentialSecret":{
+            "session_id": null, "agent_id": null, "key": "VAULT_CONSENT_TEST"
+        }}),
+    ];
+    for change in &changes {
+        leaves(agent(), change).expect("owner's agent on a timer passes");
     }
+    origin.the_owner_writes();
+    for change in &changes {
+        leaves(agent(), change).expect("owner's agent on the owner's words passes");
+    }
+    origin.a_guest_writes();
+    for change in &changes {
+        let refused = leaves(agent(), change).unwrap_err();
+        assert!(
+            refused.contains("A guest asked for this"),
+            "{change}: {refused}"
+        );
+    }
+    for change in &changes {
+        let refused = leaves("reach:ended-run".into(), change).unwrap_err();
+        assert!(refused.contains("stopped"), "{change}: {refused}");
+    }
+}
+
+/// A card on another machine cannot be answered while a guest's turn runs on the origin machine
+/// (refused both when leaving the origin gateway and on the target kernel), and can be answered
+/// once the owner's own turn runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_on_another_machine_is_not_answered_while_a_guests_turn_runs() {
+    crate::test_support::isolated_env_test!();
+    let (origin, target) = (Target::new(), Target::new());
+    let card_id = "cross-machine-guest-card-1";
+    let card = crate::runtime::interaction::RuntimeInteraction::new(
+        card_id,
+        target.agent.as_str(),
+        crate::runtime::interaction::RuntimeInteractionKind::Permission,
+        crate::runtime::interaction::RuntimeInteractionLevel::Critical,
+        Some("Allow edit?".into()),
+        "Edit the draft?",
+        vec![
+            crate::runtime::interaction::RuntimeInteractionChoice::new(
+                "allow",
+                "Allow once",
+                "allow",
+                None,
+            ),
+            crate::runtime::interaction::RuntimeInteractionChoice::new(
+                "deny", "Deny", "deny", None,
+            ),
+        ],
+        None,
+        None,
+        None,
+    );
+    let mut reply = target
+        .router
+        .runtime_state()
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &target.session,
+            card,
+        )
+        .await
+        .expect("raise interaction card on target machine");
+
+    let respond = json!({
+        "RespondToInteraction": {
+            "session_id": target.session,
+            "interaction_id": card_id,
+            "choice_id": "allow"
+        }
+    });
+    let sender = crate::runtime::kernel_gateway::Origin {
+        grant_id: format!("reach:{}", origin.run),
+        harness: "claude".into(),
+        background_work: None,
+    };
+    let parsed_request: crate::local::LocalDaemonRequest =
+        serde_json::from_value(respond.clone()).unwrap();
+
+    // 1. While a guest's turn runs on origin, answering target's card is refused on both sides.
+    origin.a_guest_writes();
+    let guest_leaves = origin
+        .router
+        .runtime_state()
+        .admit_forwarded_request(&sender, &parsed_request)
+        .expect_err("origin gateway must refuse forwarding RespondToInteraction on a guest turn");
+    assert!(
+        guest_leaves.to_string().contains("A guest asked for this"),
+        "{guest_leaves}"
+    );
+    let guest_says = origin.says_about_its_agent(&respond);
+    assert_eq!(guest_says.owners_consent, Some(false));
+    let guest_target = target
+        .passed_on(&guest_says, &respond)
+        .await
+        .expect_err("target kernel must refuse RespondToInteraction with owners_consent=false");
+    assert!(
+        guest_target.1.contains("A guest asked for this")
+            || guest_target.1.contains("person")
+            || guest_target.1.contains("owner"),
+        "{guest_target:?}"
+    );
+    assert!(
+        reply.try_recv().is_err(),
+        "card on target must still be unanswered after guest-turn refusal"
+    );
+
+    // 2. Once the owner's turn runs on origin, forwarding is admitted and answers target's card.
+    origin.the_owner_writes();
+    origin
+        .router
+        .runtime_state()
+        .admit_forwarded_request(&sender, &parsed_request)
+        .expect("origin gateway must admit RespondToInteraction on an owner turn");
+    let owner_says = origin.says_about_its_agent(&respond);
+    assert_eq!(owner_says.owners_consent, Some(true));
+    target
+        .passed_on(&owner_says, &respond)
+        .await
+        .expect("target kernel must accept RespondToInteraction from owner's turn");
+    let resolution = reply
+        .await
+        .expect("card on target must resolve after owner turn answers");
+    assert_eq!(resolution.choice_id, "allow");
 }

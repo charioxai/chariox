@@ -291,6 +291,12 @@ impl DeviceServices {
         self.handle(command).await
     }
 
+    pub async fn tracking_began_ms(&self) -> Option<u64> {
+        None
+    }
+
+    pub async fn stop_tracking_that_began(&self, _began_ms: u64) {}
+
     pub async fn location_for(
         &self,
         command: crate::local::LocationCommand,

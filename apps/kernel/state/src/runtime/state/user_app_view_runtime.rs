@@ -3,6 +3,7 @@
 //! Owner-scoped native user-domain App views over shared request transport.
 use super::{
     app_view_runtime::{origin_label, view_assets},
+    tool_dispatch::app::view_agent::remote_assistant::RemoteCall,
     KernelRuntimeState,
 };
 use tokio::time::Instant;
@@ -10,7 +11,11 @@ use tokio::time::Instant;
 use crate::{
     error::DaemonError,
     local::*,
-    runtime::{app_views::AppViewBinding, command::KernelCommand},
+    runtime::{
+        app_views::AppViewBinding,
+        client_app_view_confirm::Asker,
+        command::{ForwardedAgent, KernelCommand},
+    },
 };
 
 impl KernelRuntimeState {
@@ -48,10 +53,15 @@ impl KernelRuntimeState {
         let for_person = matches!(request, LocalDaemonRequest::AnswerUserDomainInteraction(_))
             && (command.caller.connection_class
                 == Some(crate::local::KernelConnectionClass::ExternalAgent)
-                || self.is_owner_assistant(command));
+                || self.is_owner_assistant(command)
+                || self.acts_in_the_owners_place(command));
         if !command.is_terminal_caller()
             && !for_person
-            && !(assistant_app_view_request(request) && self.assistant_caller(command).is_some())
+            && !(agent_app_view_request(request)
+                && (self.acts_in_the_owners_place(command)
+                    || self.is_owner_assistant(command)
+                    || (matches!(request, LocalDaemonRequest::CallUserAppView(_))
+                        && self.local_owner_assistant_caller(command).is_some())))
         {
             return Some(Err(DaemonError::UserDomainRefused {
                 reason: crate::error::UserDomainRefusalReason::NotGranted,
@@ -114,7 +124,7 @@ impl KernelRuntimeState {
                 );
             }
             LocalDaemonRequest::OpenUserAppView(request) => {
-                let lease = if self.assistant_caller(command).is_some() {
+                let lease = if self.acts_in_the_owners_place(command) {
                     crate::runtime::user_app_views::ASSISTANT_LEASE
                 } else {
                     crate::runtime::user_app_views::CLIENT_LEASE
@@ -168,14 +178,19 @@ impl KernelRuntimeState {
                 if request.method.is_empty() || request.method.len() > 256 {
                     return Ok(failed(AppRequestErrorCode::InvalidRequest));
                 }
-                // Row 1176: an assistant's call in the person's view goes through the same gates as
-                // any agent's App call (approval and confirmation cards), never as the person.
-                if let Some((reach, assistant)) = self.assistant_caller(command) {
+                // Rows 1176, 2823, 2852: an agent's call in the person's view goes through the
+                // same gates as any App call of an agent (approval, confirmation cards and guest
+                // consent), never as the person.
+                if let Some((reach, agent)) = self
+                    .agent_in_the_owners_place(command)
+                    .or_else(|| self.assistant_caller(command))
+                    .or_else(|| self.local_owner_assistant_caller(command))
+                {
                     return Ok(
                         match self
-                            .invoke_person_view_as_assistant(
+                            .invoke_person_view_as_agent(
                                 &reach.run_id,
-                                &assistant,
+                                &agent,
                                 &request.view_id,
                                 &request.method,
                                 request.input.clone(),
@@ -192,6 +207,27 @@ impl KernelRuntimeState {
                             },
                         },
                     );
+                }
+                if self.is_accepted_outside_agent(command) {
+                    let agent = self
+                        .asking_agent(&command.caller)
+                        .unwrap_or_else(|| "An external agent".into());
+                    let call = RemoteCall {
+                        owner,
+                        view_id: &request.view_id,
+                        actor: &format!("outside@{}", command.caller.caller_id),
+                        actor_label: &agent,
+                        asker: Asker::OutsideAgent(&agent),
+                        not_the_owners: None,
+                    };
+                    return Ok(self.call_person_view(command, call, request).await);
+                }
+                // Defense-in-depth: no non-terminal caller (such as a guest-started background
+                // job) may ever fall through into the person's ungated CallUserAppView path.
+                if !command.is_terminal_caller() {
+                    return Err(DaemonError::UserDomainRefused {
+                        reason: crate::error::UserDomainRefusalReason::NotGranted,
+                    });
                 }
                 let Some((binding, _)) = instances.get(owner, &request.view_id) else {
                     return Ok(failed(AppRequestErrorCode::NotFound));
@@ -539,7 +575,9 @@ impl KernelRuntimeState {
                         reason: crate::error::UserDomainRefusalReason::NotGranted,
                     });
                 }
-                self.with_interaction_answerer(&command.caller)
+                let mut answers = self.with_interaction_answerer(&command.caller);
+                answers.answers_from_elsewhere = self.who_answers_from_elsewhere(command);
+                answers
                     .answer_terminal_runtime_interaction(
                         "",
                         &request.interaction_id,
@@ -1335,10 +1373,10 @@ pub(crate) fn declared_methods_payload(
     payload
 }
 
-/// Row 1176: what an assistant does with the person's App views: open, list, inspect, close and
+/// Rows 1176, 2823: what an agent does with the person's App views: open, list, inspect, close and
 /// call them. The rest of the person's frontend (their client's App delivery and Vault fills)
 /// stays theirs.
-pub fn assistant_app_view_request(request: &LocalDaemonRequest) -> bool {
+pub fn agent_app_view_request(request: &LocalDaemonRequest) -> bool {
     matches!(
         request,
         LocalDaemonRequest::OpenUserAppView(_)
@@ -1352,10 +1390,28 @@ pub fn assistant_app_view_request(request: &LocalDaemonRequest) -> bool {
 }
 
 impl KernelRuntimeState {
-    /// Row 1176: the person's App views for an assistant of the owner on another machine, which
-    /// its kernel vouched for (`OnBehalfOf.assistant`): open, list, inspect and close as the
-    /// person's view; a call through `invoke_person_view_for_remote_assistant`.
-    pub async fn remote_assistant_app_view_request(
+    async fn call_person_view(
+        &self,
+        command: &KernelCommand,
+        call: RemoteCall<'_>,
+        request: &CallUserAppViewRequest,
+    ) -> LocalDaemonResponse {
+        let input = request.input.clone();
+        let (result, error) = match self
+            .invoke_person_view_from_no_room(command, call, &request.method, input)
+            .await
+        {
+            Ok(result) => (Some(result), None),
+            Err(error) => (None, Some(error)),
+        };
+        LocalDaemonResponse::UserAppViewCallResult { result, error }
+    }
+
+    /// The person's App views for an agent on another machine that acts for the owner: their
+    /// assistant (row 1176), another agent of theirs (row 2823), or an outside agent they accepted
+    /// there (row 2776), as its kernel vouched. It opens, lists, inspects and closes as the person's view and
+    /// calls through `invoke_person_view_from_no_room`.
+    pub async fn remote_agent_app_view_request(
         &self,
         command: &KernelCommand,
         request: &LocalDaemonRequest,
@@ -1394,57 +1450,57 @@ impl KernelRuntimeState {
         let LocalDaemonRequest::CallUserAppView(call) = request else {
             unreachable!();
         };
-        let actor = format!("assistant@{}", origin.origin_kernel);
-        // How the origin names itself, only shown on the person's card.
-        let machine: String = origin
-            .origin_name
-            .as_deref()
-            .unwrap_or(&origin.origin_kernel)
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect();
-        Ok(
-            match self
-                .invoke_person_view_for_remote_assistant(
-                    &owner,
-                    &call.view_id,
-                    &call.method,
-                    call.input.clone(),
-                    &actor,
-                    &machine,
-                )
-                .await
-            {
-                Ok(result) => LocalDaemonResponse::UserAppViewCallResult {
-                    result: Some(result),
-                    error: None,
+        // How the origin names itself and its agent, shown on the person's card and rules list.
+        let shown =
+            |name: &str| -> String { name.chars().filter(|c| !c.is_control()).take(64).collect() };
+        let machine = shown(
+            origin
+                .origin_name
+                .as_deref()
+                .unwrap_or(&origin.origin_kernel),
+        );
+        let agent_owned = shown(origin.harness.trim_end_matches(" (Chariox agent)"));
+        let agent = agent_owned.trim();
+        let (actor, actor_label, asker) = if origin.is_owner_assistant() {
+            let label = if agent.is_empty() {
+                format!("Assistant on {machine}")
+            } else {
+                format!("{agent} on {machine}")
+            };
+            (
+                format!("assistant@{}", origin.agent_there()),
+                label,
+                Asker::AssistantOn(&machine),
+            )
+        } else {
+            let (kind, fallback_who) = match ForwardedAgent::of(origin) {
+                ForwardedAgent::InChariox { .. } => ("agent", "Agent"),
+                ForwardedAgent::OutsideChariox { .. } => ("outside", "External agent"),
+            };
+            let who = if agent.is_empty() {
+                fallback_who
+            } else {
+                agent
+            };
+            (
+                format!("{kind}@{}", origin.agent_there()),
+                format!("{who} on {machine}"),
+                Asker::AgentOn {
+                    agent: who,
+                    machine: &machine,
                 },
-                Err(error) => LocalDaemonResponse::UserAppViewCallResult {
-                    result: None,
-                    error: Some(error),
-                },
-            },
-        )
-    }
-
-    /// The assistant behind `caller`, when an assistant sent a request through its run's reach.
-    pub fn assistant_caller_for(
-        &self,
-        caller: &crate::runtime::command::KernelCaller,
-    ) -> Option<(
-        crate::runtime::state::reach::ReachCaller,
-        crate::agent::AgentInstance,
-    )> {
-        if caller.metaagent_id.is_some()
-            || caller.connection_class != Some(crate::local::KernelConnectionClass::KernelAgent)
-            || !caller
-                .caller_id
-                .starts_with(crate::runtime::state::reach::REACH_PREFIX)
-        {
-            return None;
-        }
-        self.owner_assistant(&caller.caller_id)
+            )
+        };
+        let not_the_owners = self.why_not_the_owners_there(&owner, origin);
+        let from_there = RemoteCall {
+            owner: &owner,
+            view_id: &call.view_id,
+            actor: &actor,
+            actor_label: &actor_label,
+            asker,
+            not_the_owners: not_the_owners.as_deref(),
+        };
+        Ok(self.call_person_view(command, from_there, call).await)
     }
 
     /// The assistant behind `command`, when an assistant sent it through its run's reach.
@@ -1455,23 +1511,45 @@ impl KernelRuntimeState {
         crate::runtime::state::reach::ReachCaller,
         crate::agent::AgentInstance,
     )> {
-        self.assistant_caller_for(&command.caller)
+        let caller = &command.caller;
+        if caller.metaagent_id.is_some()
+            || caller.connection_class != Some(crate::local::KernelConnectionClass::KernelAgent)
+            || !caller
+                .caller_id
+                .starts_with(crate::runtime::state::reach::REACH_PREFIX)
+            || self.is_background_work_for_a_guest(caller)
+            || !self.owner_consent(command).carries_owners_consent()
+        {
+            return None;
+        }
+        self.owner_assistant(&caller.caller_id)
     }
 
-    /// Names the Assistant that originated `command`, or `None` when the person acted directly.
-    pub fn assistant_approval_origin(&self, command: &KernelCommand) -> Option<String> {
-        if let Some((_, agent)) = self.assistant_caller(command) {
-            if let Ok(session) = self.owned.session_store.get_session(agent.session_id()) {
-                if let Some(assistant) = session.assistant() {
-                    return Some(format!(
-                        "Assistant {} ({})",
-                        assistant.name, assistant.assistant_id
-                    ));
-                }
-            }
-            return Some(format!("Assistant ({})", agent.id()));
+    /// A live local Assistant of the owner, including on a guest turn (never a guest-started
+    /// background job), so `CallUserAppView` enters `door()` where spends return
+    /// `OWNER_HAS_TO_ASK` while non-money `Allow` actions still run (row 2852).
+    fn local_owner_assistant_caller(
+        &self,
+        command: &KernelCommand,
+    ) -> Option<(
+        crate::runtime::state::reach::ReachCaller,
+        crate::agent::AgentInstance,
+    )> {
+        let caller = &command.caller;
+        if caller.metaagent_id.is_some()
+            || caller.connection_class != Some(crate::local::KernelConnectionClass::KernelAgent)
+            || !caller
+                .caller_id
+                .starts_with(crate::runtime::state::reach::REACH_PREFIX)
+            || self.is_background_work_for_a_guest(caller)
+        {
+            return None;
         }
-        command.forwarded_assistant_origin.clone()
+        let reach = self.reach_for_id(&caller.caller_id)?;
+        let agent = self.owned.agent_store.get_agent(&reach.agent_id).ok()?;
+        (self.is_owner_assistant_agent(&agent)
+            && reach.owner_user_id == crate::runtime::command::command_caller_user_id(command))
+        .then_some((reach, agent))
     }
 }
 

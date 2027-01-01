@@ -642,3 +642,104 @@ async fn an_urgent_request_read_in_a_turn_is_answered_by_the_message_that_turn_s
         );
     }
 }
+
+#[tokio::test]
+async fn owner_turn_queued_messages_note_does_not_order_handling_guest_messages() {
+    let f = Fixture::new();
+    let Outcome::Event(guest_queued) = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Send {
+            task: "parent-turn".into(),
+            prompt: "parent-turn".into(),
+            event: InboxEvent {
+                sequence: 0,
+                room_id: f.room.clone(),
+                agent_id: f.child.clone(),
+                source_id: f.parent.clone(),
+                occurrence_id: "guest-queued-1".into(),
+                kind: "message".into(),
+                payload: serde_json::json!({
+                    "message": "Guest note waiting in queue",
+                    "sender_agent_id": f.parent,
+                    "for_a_guest": true,
+                }),
+                urgent: false,
+                reply_requested: false,
+                state: "pending".into(),
+                prompt_id: None,
+                target_prompt_id: None,
+                provider_run_id: None,
+                arrived_at_ms: Some(1),
+                attempted_at_ms: None,
+                submit_epoch: None,
+                resumed_at_ms: None,
+            },
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+
+    // Start an owner turn on child while only the guest message is queued.
+    f.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Begin {
+            owner: f.owner.clone(),
+            room: f.room.clone(),
+            agent: f.child.clone(),
+            prompt: "owner-turn-guest-queued".into(),
+            run: None,
+            now: 2,
+        })
+        .unwrap();
+    let guest_only_ctx = f
+        .runtime
+        .owned
+        .agent_task_context_hint(&f.room, &f.child, "owner-turn-guest-queued")
+        .unwrap()
+        .expect("task context present");
+    assert!(
+        guest_only_ctx.contains("<chariox-queued-messages>")
+            && guest_only_ctx.contains("from a guest")
+            && !guest_only_ctx.contains("Before you answer, read with chariox.events.inbox")
+            && !guest_only_ctx.contains("deal with each"),
+        "owner turn with only a guest queued message must not order handling it before answering: {guest_only_ctx}"
+    );
+
+    // Adding an owner-agent queued message keeps the owner-agent instruction and notes the guest message separately.
+    let owner_queued = f.message("owner-queued-1", false, false);
+    let mixed_ctx = f
+        .runtime
+        .owned
+        .agent_task_context_hint(&f.room, &f.child, "owner-turn-guest-queued")
+        .unwrap()
+        .expect("task context present");
+    assert!(
+        mixed_ctx.contains(&format!(
+            "1 message from another agent is queued for this turn. Before you answer, read with chariox.events.inbox after {}",
+            owner_queued.sequence - 1
+        )),
+        "owner-agent queued message keeps main instruction: {mixed_ctx}"
+    );
+    assert!(
+        mixed_ctx.contains("from a guest") && mixed_ctx.contains("own turn afterwards"),
+        "mixed queue still notes guest message waits for its own turn: {mixed_ctx}"
+    );
+
+    // The guest message is not held back: reading the inbox returns it, marked untrusted/from a guest.
+    let read = f
+        .runtime
+        .read_agent_inbox(&f.room, &f.child, None, &serde_json::json!({}))
+        .unwrap();
+    assert!(
+        read["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["sequence"] == guest_queued.sequence),
+        "guest queued message must not be held back: {read}"
+    );
+}

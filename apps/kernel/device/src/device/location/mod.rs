@@ -148,6 +148,21 @@ fn result(location: LocationResult) -> DeviceResult {
 }
 
 impl DeviceServices {
+    /// When the tracking that runs now began.
+    pub async fn tracking_began_ms(&self) -> Option<u64> {
+        let state = self.location.state.lock().await;
+        let tracks = (state.active.as_ref()).is_some_and(|a| a.interval.is_some() && !a.stopping);
+        state.run.as_ref().filter(|_| tracks).map(|run| run.started)
+    }
+
+    /// Another one, begun since, goes on.
+    pub async fn stop_tracking_that_began(&self, began_ms: u64) {
+        if self.tracking_began_ms().await == Some(began_ms) {
+            // It may have ended by itself meanwhile.
+            let _ = self.location_for(LocationCommand::Stop {}, None).await;
+        }
+    }
+
     pub async fn location_for(
         &self,
         cmd: LocationCommand,

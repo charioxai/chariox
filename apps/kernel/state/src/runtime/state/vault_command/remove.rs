@@ -31,6 +31,10 @@ impl KernelRuntimeState {
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let context = self.vault_leased_context(token).await?;
+        if context.home.is_none() {
+            self.require_owners_consent_of_agent(&context.agent_id)
+                .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
+        }
         if let Some(home) = context.home.clone() {
             return self
                 .forward_vault_tool_to_home(home, VAULT_REMOVE_CAPTURE, arguments)

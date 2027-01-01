@@ -1022,7 +1022,10 @@ impl KernelBrowserHost {
                         && !(admission.is_some_and(|admission| admission.is_agent())
                             && params["new_tab"].as_bool() != Some(true)
                             && ledger
-                                .reusable_agent_tab(&browser_actor(admission, &params).actor_id)
+                                .reusable_agent_tab_for(
+                                    &browser_actor(admission, &params).actor_id,
+                                    &params,
+                                )
                                 .is_some()))
             };
             if !skip_preflight {
@@ -1080,7 +1083,9 @@ impl KernelBrowserHost {
                     && admission.is_some_and(|admission| admission.is_agent())
                     && !new_tab
                 {
-                    if let Some((tab_id, generation)) = ledger.reusable_agent_tab(&actor.actor_id) {
+                    if let Some((tab_id, generation)) =
+                        ledger.reusable_agent_tab_for(&actor.actor_id, &params)
+                    {
                         params["op"] = "navigate".into();
                         params["tab_id"] = tab_id.clone().into();
                         params["generation"] = generation.into();

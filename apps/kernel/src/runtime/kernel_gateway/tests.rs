@@ -45,6 +45,7 @@ async fn a_request_under_an_ended_grant_is_not_forwarded() {
     let origin = Origin {
         grant_id: "ended-grant".into(),
         harness: "claude".into(),
+        background_work: None,
     };
     let request = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
     let error = router
@@ -75,6 +76,7 @@ async fn until_local_access_ended_aborts_immediately_when_grant_is_revoked() {
     let origin = Origin {
         grant_id: grant_id.clone(),
         harness: "claude".into(),
+        background_work: None,
     };
     let gateway = router.kernel_gateway();
     let started = std::time::Instant::now();

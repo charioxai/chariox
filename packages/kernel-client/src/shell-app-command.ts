@@ -444,7 +444,7 @@ function appFailure(response: Record<string, unknown>, action?: string): ShellCo
     reserved_publisher: "local_dev is the kernel's own publisher for Apps pushed from a developer Room; it cannot be enrolled.",
     conflict: "The request conflicts with the App's current state (for example a stale revision). Refresh and try again.",
     limit_exceeded: "An App limit was reached.",
-    person_only: "Only the person can allow this. An agent can only make it stricter.",
+    person_only: "Only the person can allow this. Ask them to set it in Settings > Apps.",
   }
   const code = typeof failure.code === "string" ? failure.code : ""
   return { ok: false, message: hasOwn(messages, code) ? messages[code]! : "App request failed.", data: failure }

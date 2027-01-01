@@ -75,9 +75,10 @@ impl KernelRuntimeState {
         &self,
         prepared: &crate::app::KernelPreparedPromptSubmission,
     ) -> bool {
-        let (Some((actor, _)), Some((caller, LocalDaemonRequest::SpawnAgent(spawn)))) =
-            (&self.room_provider_origin, &self.room_request_origin)
-        else {
+        let (Some((actor, _)), Some((caller, LocalDaemonRequest::SpawnAgent(spawn)))) = (
+            &self.room_provider_origin,
+            self.room_request_origin.as_deref(),
+        ) else {
             return false;
         };
         // The admitted dispatch and the persisted parent edge establish authority independently

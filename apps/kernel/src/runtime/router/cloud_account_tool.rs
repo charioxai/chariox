@@ -24,6 +24,7 @@ use crate::runtime::cloud_relay_connection_executor::execute_connect_cloud_relay
 use crate::runtime::cloud_relay_control::active_cloud_profile;
 use crate::runtime::cloud_relay_login_executor::execute_poll_cloud_relay_login_request;
 use crate::runtime::self_host_terminal_grants;
+use crate::runtime::state::cloud_sign_in_gate::cloud_sign_in_refusal;
 use crate::transport::runtime_tools::cloud_account::{parse_action, CloudAccountAction};
 use crate::transport::runtime_tools::RuntimeToolResult;
 
@@ -113,6 +114,11 @@ impl CommandRouter {
                 crate::transport::runtime_tools::cloud_account::NAME,
             );
         let action = parse_action(arguments)?;
+        if !matches!(action, CloudAccountAction::Status) {
+            self.runtime_state
+                .require_owners_consent_of_agent(&reach.agent_id)
+                .map_err(cloud_sign_in_refusal)?;
+        }
         let sign_in_state = self.runtime_state.cloud_account_sign_in().clone();
 
         match action {

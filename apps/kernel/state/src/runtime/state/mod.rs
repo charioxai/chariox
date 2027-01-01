@@ -133,9 +133,13 @@ pub mod critical_approval_passkey;
 pub mod kernel_access;
 #[cfg(any(test, feature = "test-support"))]
 pub use kernel_access::force_open_access_decision_error_for_test;
+pub use kernel_access::guest_turn_gate;
 pub use kernel_access::reach;
 pub use kernel_access::AccessSubmission;
-pub use kernel_access::{is_agent_messages_write, is_decided_by_agent_switches, is_sms_send};
+pub use kernel_access::{
+    ends_with_the_acceptance, is_agent_messages_write, is_decided_by_agent_switches, is_sms_send,
+    puts_the_call_agent_on,
+};
 pub mod outside_events;
 use outside_events::InteractionPhase;
 pub use outside_events::{is_outside_event_request, source_not_available, OutsideWaitGuard};
@@ -170,7 +174,7 @@ pub mod remote_jobs;
 pub mod sudo;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub mod user_app_view_runtime;
-pub use user_app_view_runtime::assistant_app_view_request;
+pub use user_app_view_runtime::agent_app_view_request;
 pub mod vault_command;
 pub use vault_command::HomeVaultCaptureAnswer;
 pub mod vault_generate;
@@ -201,6 +205,7 @@ pub mod contact_sync;
 pub mod legacy_room_owner;
 pub mod metadata_utility_scratch;
 pub mod native_catalog_refresh;
+pub mod owner_consent;
 pub mod owner_context_review;
 pub mod owner_view;
 pub mod person_contacts;
@@ -466,12 +471,14 @@ pub struct KernelRuntimeState {
         crate::runtime::command::KernelCaller,
     )>,
     pub room_provider_origin: Option<(String, String)>,
-    pub room_request_origin: Option<(String, LocalDaemonRequest)>,
+    pub room_request_origin: Option<Box<(String, LocalDaemonRequest)>>,
     /// MP-08 / MP-11: the transport admitted this command from a terminal
     /// (local token or relay client), not from a granted or launched agent.
     pub terminal_caller: bool,
     pub interaction_answerer: Option<crate::runtime::command::KernelCaller>,
-    pub forwarded_answering_assistant: Option<String>,
+    pub answers_from_elsewhere: Option<kernel_access::delegate::AnswersFromElsewhere>,
+    /// Row 2823: an agent opens a page in the person's own Browser, not in its Room's tabs.
+    pub opens_the_persons_page: bool,
     pub relay_peer_authority: Option<crate::runtime::relay_peer_authority::RelayPeerAuthority>,
     pub forwarded_peer_binding: Option<forwarded_peer_authority::ForwardedPeerBinding>,
     pub gateway_requester: Option<gateway_requester::GatewayRequester>,
@@ -1154,6 +1161,7 @@ pub mod slice_development_runtime_state;
 pub mod slice_project_source;
 pub mod slice_runtime_state;
 pub use kernel_restart_gate::restart_refused;
+pub mod cloud_sign_in_gate;
 pub mod vault_owner_gate;
 pub mod vault_secret_request;
 pub use vault_secret_request::{SecretRequest, VAULT_SECRET_OPERATION};
@@ -1672,7 +1680,8 @@ impl KernelRuntimeState {
             room_request_origin: None,
             terminal_caller: false,
             interaction_answerer: None,
-            forwarded_answering_assistant: None,
+            answers_from_elsewhere: None,
+            opens_the_persons_page: false,
             relay_peer_authority: None,
             forwarded_peer_binding: None,
             gateway_requester: None,

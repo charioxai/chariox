@@ -41,6 +41,8 @@ impl CommandRouter {
                 let conversation = self
                     .start_voice_conversation(command, owner, target)
                     .await?;
+                self.end_conversation_with_acceptance(command, owner, &conversation)
+                    .await?;
                 Ok(VoiceConversationResult::Conversation { conversation })
             }
             VoiceConversationCommand::PushAudio {
@@ -101,6 +103,8 @@ impl CommandRouter {
                         vault_open,
                     })
                     .await?;
+                self.end_conversation_with_acceptance(command, owner, &conversation)
+                    .await?;
                 Ok(VoiceConversationResult::Conversation { conversation })
             }
             VoiceConversationCommand::End { conversation_id } => {
@@ -113,6 +117,23 @@ impl CommandRouter {
                 conversations: conversations.list(owner),
             }),
         }
+    }
+
+    async fn end_conversation_with_acceptance(
+        &self,
+        command: &KernelCommand,
+        owner: &str,
+        conversation: &crate::local::VoiceConversationView,
+    ) -> Result<(), DaemonError> {
+        self.runtime_state
+            .end_with_acceptance(
+                command,
+                crate::runtime::kernel_access::RunningForOutside::Conversation {
+                    owner: owner.to_owned(),
+                    conversation_id: conversation.conversation_id.clone(),
+                },
+            )
+            .await
     }
 
     async fn start_voice_conversation(

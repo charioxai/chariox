@@ -287,6 +287,7 @@ fn row_1455_owner_authorized_agents_can_start_and_control_goals() {
             public_key_thumbprint: None,
             metaagent_id: None,
             connection_class: Some(class),
+            background_work: None,
         };
         room.harness.dispatch_with_caller(request, caller)
     };
@@ -368,7 +369,8 @@ impl Room {
 }
 
 /// A room whose agents may have goals, with one that brings an attachment of its own, as an agent
-/// does: the kernel makes it an automated one whatever the agent asks for.
+/// does. It asks for a full terminal and gets it only while the kernel knows that it acts for the
+/// owner.
 struct GoalRoom {
     room: Room,
     caller: crate::runtime::command::KernelCaller,
@@ -402,7 +404,10 @@ impl GoalRoom {
         };
         assert_eq!(
             attachment.capability_level(),
-            crate::attachment::ClientCapabilityLevel::AutomationOnly
+            match class {
+                Class::ExternalAgent => crate::attachment::ClientCapabilityLevel::FullTerminal,
+                _ => crate::attachment::ClientCapabilityLevel::AutomationOnly,
+            }
         );
         Self {
             attachment_id: attachment.id().into(),

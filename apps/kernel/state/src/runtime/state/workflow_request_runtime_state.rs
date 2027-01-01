@@ -57,6 +57,30 @@ impl KernelRuntimeState {
         self.owned.workflow_preview_schedule(request)
     }
 
+    /// Whether the current workflow-registry caller must not see owner-wide `~/.chariox/workflows`
+    /// entries. Honors a background job's saved start origin over its parent agent's later turn.
+    pub(super) fn workflow_caller_withholds_user_scope(
+        &self,
+        caller_user_id: &str,
+        caller_metaagent_id: Option<&str>,
+    ) -> bool {
+        if !self.acts_for_kernel_owner(caller_user_id) {
+            return true;
+        }
+        if let Some(caller) = self
+            .interaction_answerer
+            .as_ref()
+            .filter(|caller| caller.background_work.is_some())
+        {
+            return self.is_background_work_for_a_guest(caller);
+        }
+        if self.is_carried_out_beside_a_guests_turn() {
+            return true;
+        }
+        caller_metaagent_id
+            .is_some_and(|id| !self.owner_consent_of_agent(id).carries_owners_consent())
+    }
+
     #[inline(never)]
     fn boxed_admitted_workflow_request(
         self,
@@ -167,11 +191,25 @@ impl KernelRuntimeState {
                 .await
             }
             LocalDaemonRequest::ListWorkflowRegistry(request) => (
-                self.execute_workflow_registry_list_request(request).await,
+                self.execute_workflow_registry_list_request(
+                    request,
+                    self.workflow_caller_withholds_user_scope(
+                        &caller_user_id,
+                        caller_metaagent_id.as_deref(),
+                    ),
+                )
+                .await,
                 None,
             ),
             LocalDaemonRequest::GetWorkflowRegistryEntry(request) => (
-                self.execute_workflow_registry_get_request(request).await,
+                self.execute_workflow_registry_get_request(
+                    request,
+                    self.workflow_caller_withholds_user_scope(
+                        &caller_user_id,
+                        caller_metaagent_id.as_deref(),
+                    ),
+                )
+                .await,
                 None,
             ),
             LocalDaemonRequest::AddWorkflowRegistryEntry(request) => (
@@ -192,18 +230,28 @@ impl KernelRuntimeState {
                 None,
             ),
             LocalDaemonRequest::LoadWorkflowRegistryEntry(request) => {
+                let withhold_user_scope = self.workflow_caller_withholds_user_scope(
+                    &caller_user_id,
+                    caller_metaagent_id.as_deref(),
+                );
                 self.execute_workflow_registry_load_request(
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    withhold_user_scope,
                 )
                 .await
             }
             LocalDaemonRequest::RunWorkflowRegistryEntry(request) => {
+                let withhold_user_scope = self.workflow_caller_withholds_user_scope(
+                    &caller_user_id,
+                    caller_metaagent_id.as_deref(),
+                );
                 self.execute_workflow_registry_run_request(
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    withhold_user_scope,
                 )
                 .await
             }

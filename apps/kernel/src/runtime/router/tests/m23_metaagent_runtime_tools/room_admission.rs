@@ -408,10 +408,11 @@ async fn room_boundaries() {
     };
     let grandchild = room_command(&router, &auth_b, "agent spawn d --provider dev-stub").await;
     assert!(grandchild.ok, "grandchild admission: {grandchild:?}");
-    // Row 405 (PA11): the grandparent renames d; the person's focus stays the person's.
+    // Row 405 (PA11): the grandparent renames d. An agent of the owner changes the focus (row 2776).
     let renamed = room_command(&router, &auth_a, "agent alias d by-grandparent").await;
     assert!(renamed.ok, "{renamed:?}");
-    assert!(!room_command(&router, &auth_a, "agent focus peer").await.ok);
+    let focused = room_command(&router, &auth_a, "agent focus peer").await;
+    assert!(focused.ok, "{focused:?}");
     assert!(
         room_command(&router, &auth_b, "agent alias by-grandparent direct-child")
             .await

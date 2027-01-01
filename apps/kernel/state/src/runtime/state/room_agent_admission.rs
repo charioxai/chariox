@@ -14,7 +14,8 @@ impl KernelRuntimeState {
     ) -> Self {
         let mut state = self.clone();
         if self.room_agent_tools_enabled() {
-            state.room_request_origin = actor.map(|actor| (actor.to_owned(), request.clone()));
+            state.room_request_origin =
+                actor.map(|actor| Box::new((actor.to_owned(), request.clone())));
         }
         state
     }
@@ -295,9 +296,6 @@ impl KernelRuntimeState {
             LocalDaemonRequest::RevokeAgentExtension(r) => {
                 return self.authorize_room_extension_target(&actor, &r.agent_ref);
             }
-            LocalDaemonRequest::FocusAgent(_) | LocalDaemonRequest::CycleAgentFocus(_) => {
-                return Err(denied("agents cannot change user focus"));
-            }
             LocalDaemonRequest::AttachToSession(r) => {
                 if r.session_id != actor.session_id() {
                     return Err(denied("attachment is outside the caller room"));
@@ -525,6 +523,88 @@ impl KernelRuntimeState {
         resolved.into_iter().collect()
     }
 
+    /// Whether `request` of an agent that acts in the owner's place (row 2823) is about what a Room
+    /// agent does not reach as itself: a workflow that is not its own, the focus of another Room, or
+    /// hiding, moving or giving a new parent or an App to an agent outside its own tree. It then
+    /// asks as the owner's client does.
+    ///
+    /// The owner's own settings per agent stay: an agent does not reach one above it or one with more
+    /// authority, and only one without a limit starts agents that way, because agents started for the
+    /// owner's client have none.
+    pub fn reaches_beyond_its_room(&self, actor_id: &str, request: &LocalDaemonRequest) -> bool {
+        use LocalDaemonRequest as R;
+        let agents = &self.owned.agent_store;
+        let Ok(actor) = agents.get_agent(actor_id) else {
+            return false;
+        };
+        let as_itself = || self.authorize_room_agent_request(actor_id, request).is_ok();
+        if actor.archived() {
+            return false;
+        }
+        if crate::runtime::workflow_actor::is_workflow_command(request) {
+            let its_own = as_itself()
+                && self
+                    .owned
+                    .ensure_workflow_request_controlled_by_metaagent(request, actor_id)
+                    .is_ok();
+            return !its_own && (!starts_agents(request) || self.works_without_a_limit(&actor));
+        }
+        let everyone = agents.list_agents();
+        let (room, target) = match request {
+            // The focus of another Room, whoever is in it.
+            R::FocusAgent(crate::local::FocusAgentRequest { session_id, .. })
+            | R::CycleAgentFocus(crate::local::CycleAgentFocusRequest { session_id }) => {
+                return session_id != actor.session_id()
+                    && (self.owned.session_store.get_session(session_id)).is_ok_and(|room| {
+                        self.same_owner(room.owner_user_id(), actor.owner_user_id())
+                    });
+            }
+            R::HideAgent(r) => (Some(&r.session_id), &r.agent_id),
+            R::HideSubAgents(r) => (Some(&r.session_id), &r.agent_id),
+            R::SetAgentParent(r) => (Some(&r.session_id), &r.agent_id),
+            R::MoveAgentToRemote(r) => (Some(&r.session_id), &r.agent_ref),
+            R::MoveAgentToLocal(r) => (Some(&r.session_id), &r.agent_ref),
+            R::GrantAgentExtension(r) => (None, &r.agent_ref),
+            R::RevokeAgentExtension(r) => (None, &r.agent_ref),
+            _ => return false,
+        };
+        let target = match room {
+            Some(room) => {
+                crate::runtime::room_tool_admission::resolve_agent(&everyone, room, target).ok()
+            }
+            None => {
+                (everyone.iter()).find(|agent| agent.id() == target || agent.agent_ref() == target)
+            }
+        };
+        // A new parent can take the limit off an agent that has the same authority only because of
+        // its parent now, so an agent with a limit gives none.
+        let may_place =
+            !matches!(request, R::SetAgentParent(_)) || self.works_without_a_limit(&actor);
+        target.is_some_and(|target| {
+            target.id() != actor.id()
+                && may_place
+                && (target.session_id() != actor.session_id() || !as_itself())
+                && self
+                    .authorize_peer_control(&actor, target, super::peer_rooms::PeerControl::Cancel)
+                    .is_ok()
+        })
+    }
+
+    fn works_without_a_limit(&self, agent: &crate::agent::AgentInstance) -> bool {
+        self.owned
+            .session_store
+            .get_session(agent.session_id())
+            .is_ok_and(|room| {
+                let mine = self.owned.agent_store.effective_execution_config(
+                    &room,
+                    agent,
+                    &self.owned.session_store,
+                );
+                mine.permission_level == crate::provider::AgentPermissionLevel::Yolo
+                    && mine.mode == crate::provider::AgentExecutionMode::Build
+            })
+    }
+
     /// Only an agent of the kernel's owner makes Rooms; a guest's agent and an agent of another
     /// owner ask the owner.
     pub fn authorize_room_create(
@@ -695,6 +775,24 @@ impl KernelRuntimeOwnedState {
             .get_session(agent.session_id())
             .is_ok_and(|room| room.is_assistant_agent(agent))
     }
+}
+
+/// A workflow request that can start agents of its own.
+fn starts_agents(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::CreateAgentWorkflow(_)
+            | LocalDaemonRequest::ApplyWorkflowCode(_)
+            | LocalDaemonRequest::ApplyWorkflowCodeArtifact(_)
+            | LocalDaemonRequest::RunWorkflowCode(_)
+            | LocalDaemonRequest::RunWorkflowCodeArtifact(_)
+            | LocalDaemonRequest::RebuildWorkflowCodeSource(_)
+            | LocalDaemonRequest::ApplyWorkflowDesignOp(_)
+            | LocalDaemonRequest::LoadWorkflowRegistryEntry(_)
+            | LocalDaemonRequest::RunWorkflowRegistryEntry(_)
+            | LocalDaemonRequest::MaterializeWorkflowPublication(_)
+            | LocalDaemonRequest::ActivateWorkflowPublicationRuntime(_)
+    )
 }
 
 /// A config change that only takes back or re-arms the usage-limit resume.

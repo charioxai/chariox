@@ -247,6 +247,18 @@ impl<'a> RemoteLeaseRuntime<'a> {
         Ok(lease)
     }
 
+    pub fn mark_execution_lease_works_for_a_guest(
+        &mut self,
+        lease_id: &str,
+        works_for_a_guest: bool,
+    ) -> Option<ExecutionLease> {
+        let lease = self.app.execution_leases.get_mut(lease_id)?;
+        if works_for_a_guest {
+            lease.works_for_a_guest = true;
+        }
+        Some(lease.clone())
+    }
+
     pub fn create_bound_execution_lease(
         &mut self,
         home_kernel_id: &str,
@@ -974,7 +986,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 &mut sessions,
                 AttachRequest::for_user(
                     session.id(),
-                    format!("leased-agent:{}", lease.home_agent_id),
+                    format!(
+                        "{}{}",
+                        crate::session::LEASED_AGENT_CLIENT_PREFIX,
+                        lease.home_agent_id
+                    ),
                     ClientCapabilityLevel::MessageTransport,
                     lease.owner_user_id.clone(),
                 ),
@@ -986,6 +1002,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .with_owner_user_id(lease.owner_user_id.clone())
                 .with_account_profile(account_profile.to_string())
                 .with_worktree(session.worktree_id());
+            request.works_for_a_guest = lease.works_for_a_guest;
             request.model = model.clone();
             request.effort = effort.clone();
             request.service_tier = service_tier.clone();

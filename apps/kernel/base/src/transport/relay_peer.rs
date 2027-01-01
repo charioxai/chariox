@@ -304,7 +304,8 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 492 (row 3025): optional `alias` on `RelayPeerResponse::PeerAgentSubscribed` so a
 /// following kernel names a cross-machine peer by its alias even when subscribed by raw agent ID.
 /// Peer 494 (Build 6 local trial; local 1138): joins peer 493 (row 2989) + row 3025 (PeerAgentSubscribed.alias).
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 494;
+/// Peer 506 (local 1169, rows 2773, 2775, 2776, 2823, 2852, 2853): `for_a_guest` on leased prompt submission and steering, and `works_for_a_guest` on execution lease creation.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 506;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -865,6 +866,10 @@ pub struct RemoteGitTurnContext {
     pub source_attachment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
+    /// Whether the turn acts on a guest's words, which only the home knows. `None`: an older home
+    /// does not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_a_guest: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_origin: Option<PromptOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1290,6 +1295,8 @@ pub enum RelayPeerRequest {
         home_agent_id: String,
         #[serde(default)]
         home_agent_metaagent: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        works_for_a_guest: bool,
         owner_user_id: String,
     },
     DestroyExecutionLease {
@@ -1577,6 +1584,9 @@ pub enum RelayPeerRequest {
         hidden_system_context: String,
         #[serde(default)]
         attachments: Vec<RelayPromptAttachment>,
+        /// `true`: a guest wrote this message, or in the turn it goes into. Otherwise it is left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_a_guest: Option<bool>,
     },
     DrainLeasedRuntimeProjection {
         leased_agent_id: String,
@@ -2699,7 +2709,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "3cadd1d80f0e5086743139bfbf2390705cc39ee9c6d8f3a91b0e368b288ad888",
+            "e16d18da3a3fb322b418c8bde39ffce42f200d3141af126c26f046b1e0eee129",
         );
     }
 

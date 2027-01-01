@@ -1136,8 +1136,15 @@ pub fn source_end(
     public_answer: &Option<serde_json::Value>,
     heard_by: EndHeardBy,
 ) -> InboxEvent {
+    let for_a_guest = task.for_a_guest
+        || public_answer
+            .as_ref()
+            .is_some_and(|answer| answer["for_a_guest"] == true);
     if heard_by != EndHeardBy::Waiter {
         let mut payload = serde_json::json!({"task_id":task.task_id,"source_id":source,"occurrence_id":occurrence_id,"success":success,"event":peer_event_name(occurrence_id, success)});
+        if for_a_guest {
+            payload["for_a_guest"] = true.into();
+        }
         let answer = if heard_by == EndHeardBy::Creator {
             public_answer.clone()
         } else {
@@ -1165,6 +1172,10 @@ pub fn source_end(
             payload,
         );
     }
+    let mut payload = serde_json::json!({"task_id":task.task_id,"source_id":source,"public_history_ref":source,"occurrence_id":occurrence_id,"success":success,"public_answer":public_answer});
+    if for_a_guest {
+        payload["for_a_guest"] = true.into();
+    }
     occurrence(
         &task.room_id,
         &task.agent_id,
@@ -1175,7 +1186,7 @@ pub fn source_end(
         } else {
             "source_lost"
         },
-        serde_json::json!({"task_id":task.task_id,"source_id":source,"public_history_ref":source,"occurrence_id":occurrence_id,"success":success,"public_answer":public_answer}),
+        payload,
     )
 }
 

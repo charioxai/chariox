@@ -211,6 +211,12 @@ impl KernelRuntimeState {
             public_answer,
             &mut event.payload,
         );
+        if child.works_for_a_guest()
+            || !self.acts_for_kernel_owner(child.owner_user_id())
+            || task.for_a_guest
+        {
+            event.payload["for_a_guest"] = true.into();
+        }
         event.urgent = true;
         self.child_end_told(task, told_claim, Some(event))?;
         crate::logging::info_with_fields(

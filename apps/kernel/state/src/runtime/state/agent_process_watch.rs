@@ -179,6 +179,12 @@ impl WatchedProcesses {
     pub fn contains(&self, id: &str) -> bool {
         self.live.lock().is_ok_and(|l| l.contains_key(id))
     }
+    pub fn ids(&self) -> Vec<String> {
+        self.live
+            .lock()
+            .map(|l| l.keys().cloned().collect())
+            .unwrap_or_default()
+    }
     /// Signals the owned session only while its leader is unreaped, so the
     /// group id cannot have been reused; SIGKILL follows after a grace period.
     /// A transient ownership-check failure is retried rather than dropped.
@@ -354,6 +360,13 @@ pub fn command(
     wrap_isolated_launch(isolated_launch(wake, argv, cwd, env, removed)?, resources)
 }
 
+/// The name of a watched process for its credential, when it says whose words started it.
+fn named_work(wake: &AgentWake) -> Option<&str> {
+    wake.detail["for_a_guest"]
+        .is_boolean()
+        .then_some(wake.id.as_str())
+}
+
 /// Builds an explicitly owner-authorized unconfined launch outside the
 /// Bubblewrap/Seatbelt sandbox so namespace-using programs (such as confined
 /// provider tests or drill kernels) can create their own namespaces, while
@@ -361,7 +374,7 @@ pub fn command(
 /// wake-marker orphan reaping, output redaction, and the agent's resource
 /// domain.
 pub fn unconfined_command(
-    wake: &str,
+    wake: &AgentWake,
     argv: &[String],
     cwd: &Path,
     run: &crate::provider::RuntimeProviderRun,
@@ -369,7 +382,7 @@ pub fn unconfined_command(
     disposable_home: Option<&disposable::DisposableHome>,
 ) -> std::io::Result<Command> {
     let (env, removed) = (run.pty_env(), run.pty_env_remove());
-    let mut environment = allowed_process_env(wake, env, removed);
+    let mut environment = allowed_process_env(&wake.id, env, removed);
     for key in disposable::UNCONFINED_DISPLAY_ENV {
         if removed.iter().any(|r| r == key) {
             continue;
@@ -388,11 +401,11 @@ pub fn unconfined_command(
     if let Some(home) = disposable_home {
         home.apply_env(&mut environment);
     } else {
-        run.add_agent_cli_credential(&mut environment);
+        run.add_agent_cli_credential(&mut environment, named_work(wake));
     }
     environment.insert(
         super::agent_process_group::WAKE_MARKER_ENV.into(),
-        wake.into(),
+        wake.id.clone(),
     );
     let (program, args) = resources.command(argv[0].clone(), argv[1..].to_vec());
     let mut command = crate::process_spawn::command(program);
@@ -1058,7 +1071,7 @@ impl KernelRuntimeState {
         let prepared_isolated = if confinement == ProcessConfinement::Confined {
             // Like a Room job, the command speaks only for the run that started it.
             let mut env = allowed_process_env(&wake.id, run.pty_env(), run.pty_env_remove());
-            run.add_agent_cli_credential(&mut env);
+            run.add_agent_cli_credential(&mut env, named_work(&wake));
             let socket = env
                 .contains_key("CHARIOX_AGENT_CLI_TOKEN")
                 .then(|| self.owned.config_projection.snapshot().local_socket_path);
@@ -1101,7 +1114,7 @@ impl KernelRuntimeState {
         let command = match prepared_isolated {
             Some(launch) => wrap_isolated_launch(launch, &resources),
             None => unconfined_command(
-                &wake.id,
+                &wake,
                 &argv,
                 &cwd,
                 run,
@@ -1243,6 +1256,9 @@ impl KernelRuntimeState {
             live.insert(wake.id.clone(), owned.clone());
         }
         activity.record();
+        if named_work(&wake).is_none() {
+            self.count_work_of_unknown_start();
+        }
         if started.is_err() {
             self.owned.agent_wakes.processes.terminate(&wake.id);
         }

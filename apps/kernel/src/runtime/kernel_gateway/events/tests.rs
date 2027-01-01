@@ -61,6 +61,7 @@ async fn check_health_changes() {
             &Origin {
                 grant_id: "refused".into(),
                 harness: "test".into(),
+                background_work: None,
             },
             "remote",
             Err(GatewayError::Remote {
@@ -79,6 +80,7 @@ async fn check_health_changes() {
     let origin = Origin {
         grant_id: "first".into(),
         harness: "test".into(),
+        background_work: None,
     };
     gateway.event_health(&origin, "remote", Ok(())).unwrap();
     assert!(store
@@ -294,6 +296,7 @@ async fn check_pump_refusal() {
     let origin = Origin {
         grant_id: "pump-refused".into(),
         harness: "test".into(),
+        background_work: None,
     };
     store
         .outside_mutate(Mutation::Subscribe {
@@ -410,6 +413,7 @@ async fn check_busy_kernel() {
     let origin = Origin {
         grant_id: "busy".into(),
         harness: "test".into(),
+        background_work: None,
     };
     store
         .outside_mutate(Mutation::Subscribe {
@@ -507,6 +511,7 @@ async fn check_pump_exit() {
     let origin = Origin {
         grant_id: "leaving".into(),
         harness: "test".into(),
+        background_work: None,
     };
     let key = (origin.grant_id.clone(), "remote".to_string());
     let target = EventTarget {
@@ -723,6 +728,7 @@ fn cleanup_of_targets_the_kernel_never_installed_completes() {
         let origin = Origin {
             grant_id: "a".into(),
             harness: "test".into(),
+            background_work: None,
         };
         let owed = || {
             state
@@ -758,6 +764,7 @@ fn cleanup_stays_owed_while_the_target_cannot_be_reached() {
         let origin = Origin {
             grant_id: "a".into(),
             harness: "test".into(),
+            background_work: None,
         };
         let cleaned = gateway
             .clean_remote_part(&origin, std::slice::from_ref(&target), false, |_| async {
@@ -780,6 +787,7 @@ fn a_lost_acknowledgement_is_sent_again_until_the_target_confirms_it() {
         let origin = Origin {
             grant_id: "owed".into(),
             harness: "test".into(),
+            background_work: None,
         };
         let acks = std::sync::Mutex::new(Vec::new());
         let acks_lost = std::sync::atomic::AtomicBool::new(true);

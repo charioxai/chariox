@@ -49,6 +49,7 @@ async fn leased_prompt_is_rejected_before_launch_when_the_account_needs_sign_in(
         home_turn_id: "home-turn-1".to_string(),
         source_attachment_id: None,
         workspace_live_sync_mode: None,
+        for_a_guest: None,
         prompt_origin: None,
         external_provider: None,
         external_provider_session_id: None,

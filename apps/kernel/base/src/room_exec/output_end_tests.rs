@@ -577,3 +577,61 @@ async fn gone(pid: u32) -> bool {
     }
     false
 }
+
+/// Row 2775: whose words started a job is written down for the next program and read there. A job
+/// of an older kernel says nothing about it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_reloaded_job_still_says_whose_words_started_it() {
+    let started_by = |for_a_guest: Option<bool>| {
+        let mut intent = serde_json::json!({
+            "exec_id": "exec-1",
+            "session_id": "room",
+            "owner_user_id": crate::session::DEFAULT_LOCAL_USER_ID,
+            "acting_agent": "helper-a",
+            "agent_run_id": "run-1",
+            "cwd": "/",
+            "command": ["/bin/true"],
+            "timeout_ms": null,
+            // Of a newer kernel: a kernel that does not know a field reads the job all the same.
+            "something_newer": true,
+        });
+        if let Some(for_a_guest) = for_a_guest {
+            intent["for_a_guest"] = for_a_guest.into();
+        }
+        intent
+    };
+    for stored in [None, Some(false), Some(true)] {
+        let read: LaunchIntent = serde_json::from_value(started_by(stored)).unwrap();
+        assert_eq!(read.for_a_guest, stored);
+        let written = serde_json::to_value(&read).unwrap();
+        assert_eq!(
+            written.get("for_a_guest").and_then(|value| value.as_bool()),
+            stored
+        );
+        assert_eq!(written.get("for_a_guest").is_some(), stored.is_some());
+    }
+
+    // `restore` writes the job as an older kernel left it, without the word.
+    let directory = super::queue_tests::TempDir::new();
+    let service = RoomExecService::default();
+    let (leader, member) = reloaded(
+        &service,
+        directory.path(),
+        "reloaded-start",
+        "sleep 300 & echo $!; wait",
+        false,
+    );
+    let read = service
+        .running_job("reloaded-start")
+        .map(|job| job.for_a_guest);
+    for pid in [leader, member] {
+        // SAFETY: the positive PIDs of the test's own processes; never a group.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    assert_eq!(read, Some(None));
+    stopped(&service, "reloaded-start")
+        .await
+        .expect("the job ends");
+    service.close("room", "reloaded-start").unwrap();
+}

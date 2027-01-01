@@ -776,7 +776,11 @@ pub fn configured_kernel_local_auth_token() -> Option<Arc<str>> {
 const AGENT_CLI_PREFIX: &str = "chx_act_";
 const AGENT_CLI_LABEL: &[u8] = b"chariox-agent-cli-v1\0";
 
-pub fn agent_cli_authenticator(run: &RuntimeProviderRun) -> Option<Hmac<Sha256>> {
+/// `work`: the job or watched process of the run's agent that the credential names.
+pub fn agent_cli_authenticator(
+    run: &RuntimeProviderRun,
+    work: Option<&str>,
+) -> Option<Hmac<Sha256>> {
     if run.state() == ProviderRunState::Ended {
         return None;
     }
@@ -792,12 +796,19 @@ pub fn agent_cli_authenticator(run: &RuntimeProviderRun) -> Option<Hmac<Sha256>>
     ] {
         mac.update(component);
     }
+    if let Some(work) = work {
+        mac.update(b"\0");
+        mac.update(work.as_bytes());
+    }
     Some(mac)
 }
 
-pub fn agent_cli_token_for_run(run: &RuntimeProviderRun) -> Option<String> {
-    let signature = URL_SAFE_NO_PAD.encode(agent_cli_authenticator(run)?.finalize().into_bytes());
-    Some(format!("{AGENT_CLI_PREFIX}{}.{signature}", run.id()))
+/// `chx_act_<run>.<signature>`, or `chx_act_<run>.<work>.<signature>` for a job or watched process.
+pub fn agent_cli_token_for_run(run: &RuntimeProviderRun, work: Option<&str>) -> Option<String> {
+    let signature =
+        URL_SAFE_NO_PAD.encode(agent_cli_authenticator(run, work)?.finalize().into_bytes());
+    let work = work.map(|work| format!(".{work}")).unwrap_or_default();
+    Some(format!("{AGENT_CLI_PREFIX}{}{work}.{signature}", run.id()))
 }
 
 // --- runtime::state::tool_dispatch::app::view_agent ---

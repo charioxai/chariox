@@ -386,19 +386,20 @@ impl KernelRuntimeState {
             request,
             LocalDaemonRequest::ListAppAgentRules(_) | LocalDaemonRequest::SetAppAgentRule(_)
         ) {
-            let by_agent = super::device_runtime::is_agent_caller(command)
-                && !self.is_owner_assistant(command);
-            let owner_agent_asked = self.owner_agent_asked_by_person(command);
+            use super::app_agent_rules_runtime::RuleSetter;
+            let setter = if !super::device_runtime::is_agent_caller(command) {
+                RuleSetter::Person
+            } else if self.acts_in_the_owners_place(command) {
+                RuleSetter::AgentForTheOwner
+            } else if !self.owner_consent(command).carries_owners_consent() {
+                RuleSetter::Guest
+            } else {
+                RuleSetter::AnotherAgent
+            };
             return Some(
-                self.app_agent_rule_request(
-                    owner,
-                    installation,
-                    by_agent,
-                    owner_agent_asked,
-                    request.clone(),
-                )
-                .await
-                .unwrap_or_else(failed),
+                self.app_agent_rule_request(owner, installation, setter, request.clone())
+                    .await
+                    .unwrap_or_else(failed),
             );
         }
         Some(
@@ -1134,6 +1135,14 @@ impl KernelRuntimeState {
                 "Name a sign-in, an account and its address.",
             ));
         };
+        if let Some(agent) = by_agent
+            .as_deref()
+            .filter(|id| self.owned.agent_store.get_agent(id).is_ok())
+        {
+            if let Err(reason) = self.require_owners_consent_of_agent(agent) {
+                return Err(view_error("vault_change_owner_only", &reason));
+            }
+        }
         let store = self.owned.durable_state_store.clone();
         let (of, app) = (owner.clone(), installation.clone());
         let built_in =

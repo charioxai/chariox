@@ -743,18 +743,50 @@ async fn assistant_reach() {
     let fenced = [
         serde_json::json!({ "ListWorkflowRegistry": { "session_id": other } }),
         serde_json::json!({ "CreateWorkflow": { "session_id": other } }),
+        serde_json::json!({ "HideAgent": { "session_id": other, "agent_id": worker, "hidden": false } }),
     ];
+    // Row 2823: an agent in another Room reaches them too, for the owner.
+    for request in &fenced {
+        for token in [&sitter_token, &assistant_token] {
+            call(token.clone(), request.clone())
+                .await
+                .unwrap_or_else(|error| panic!("an agent of the owner may {request}: {error}"));
+        }
+    }
+    // On a guest's words the Room is its limit again.
+    let (sitter_room, sitter) = {
+        let mut app = app.lock().await;
+        let run = app
+            .providers()
+            .list_runs()
+            .into_iter()
+            .find(|run| run.runtime_mcp_auth_token() == Some(sitter_token.as_str()))
+            .unwrap();
+        let ids = (
+            run.session_id().to_owned(),
+            run.agent_instance_id().unwrap().to_owned(),
+        );
+        crate::test_support::admit_room_test_turn(&mut app, &ids.0, &ids.1);
+        ids
+    };
+    router
+        .runtime_state()
+        .note_someone_writes(
+            &sitter_room,
+            &sitter,
+            Ok((crate::session::PromptWriter::Guest, None)),
+        )
+        .expect("the agent has a turn to write into");
     for request in &fenced {
         let refused = call(sitter_token.clone(), request.clone())
             .await
             .unwrap_err();
         assert!(
-            refused.contains("outside the caller room") || refused.contains("unavailable"),
+            refused.contains("outside the caller room")
+                || refused.contains("unavailable")
+                || refused.contains("A guest asked for this."),
             "{request}: {refused}"
         );
-        call(assistant_token.clone(), request.clone())
-            .await
-            .unwrap_or_else(|error| panic!("an assistant may {request}: {error}"));
     }
     call(
         assistant_token.clone(),
@@ -765,8 +797,6 @@ async fn assistant_reach() {
     // What the person does with the agents of a Room the assistant did not make (the live drill
     // found these refused while the assistant's commands carried an agent of their own).
     let hide = serde_json::json!({ "HideAgent": { "session_id": other, "agent_id": worker, "hidden": true } });
-    let refused = call(sitter_token.clone(), hide.clone()).await.unwrap_err();
-    assert!(!refused.is_empty());
     call(assistant_token.clone(), hide)
         .await
         .expect("an assistant hides an agent in a Room it did not make");
@@ -1056,8 +1086,11 @@ async fn assistant_app_views() {
         .await
         .expect("an assistant lists the person's App views");
     assert!(listed.get("UserAppViewsListed").is_some(), "{listed}");
-    let refused = call(sitter_token, list).await.unwrap_err();
-    assert!(refused.contains("User-domain"), "{refused}");
+    // So does any agent of the owner (row 2823).
+    let listed = call(sitter_token, list)
+        .await
+        .expect("a Room agent of the owner lists the person's App views");
+    assert!(listed.get("UserAppViewsListed").is_some(), "{listed}");
     // Its call goes to the gated assistant path: a view the person has not opened is unknown,
     // and nothing runs as the person.
     let called = call(

@@ -223,16 +223,32 @@ impl KernelRuntimeState {
                 .await;
         }
         if let MessagesCommand::SetRules { rules } = &command {
-            if self.is_owner_assistant(caller) {
+            if self.acts_in_the_owners_place(caller) {
                 self.check_agent_text_rules(&user, rules, true)?;
                 return self
                     .messages_request(&user, command, SmsSenderKind::Agent, None, None)
                     .await;
             }
+            return Err(crate::messages::refuse(
+                "messages_rules_owner_only",
+                "Only the owner or an agent acting for the owner can change Messages rules.",
+                false,
+            ));
         }
         if let Some(grant_id) = caller.external_grant_id() {
+            let has_independent_origin =
+                caller.caller.background_work.is_some() || caller.forwarded_for_agent.is_some();
+            let guest_origin =
+                has_independent_origin && !self.owner_consent(caller).carries_owners_consent();
             return self
-                .messages_for_grant(&user, &grant_id, &caller.command_id, command)
+                .messages_for_grant(
+                    &user,
+                    &grant_id,
+                    &caller.command_id,
+                    command,
+                    has_independent_origin,
+                    guest_origin,
+                )
                 .await;
         }
         // The CLI socket and kernel requests carry the live run's reach identity.
@@ -246,7 +262,15 @@ impl KernelRuntimeState {
             })?;
         let agent = self.owned.agent_store.get_agent(&reach.agent_id)?;
         let session = self.owned.session_store.get_session(agent.session_id())?;
-        self.messages_agent_request(&session, &agent, command).await
+        let has_independent_origin =
+            caller.caller.background_work.is_some() || caller.forwarded_for_agent.is_some();
+        let guest_caller = if has_independent_origin {
+            !self.owner_consent(caller).carries_owners_consent()
+        } else {
+            agent.answers_visitor() || self.a_guest_wrote_in_the_turn(&session, agent.id())
+        };
+        self.messages_agent_request_with_consent(&session, &agent, command, guest_caller, false)
+            .await
     }
 
     /// Messages under a grant: a /sudo window acts as its agent, an approved external agent as
@@ -257,6 +281,8 @@ impl KernelRuntimeState {
         grant_id: &str,
         command_id: &str,
         command: MessagesCommand,
+        has_independent_origin: bool,
+        guest_origin: bool,
     ) -> Result<MessagesResult, DaemonError> {
         let not_granted = DaemonError::UserDomainRefused {
             reason: crate::error::UserDomainRefusalReason::NotGranted,
@@ -268,7 +294,21 @@ impl KernelRuntimeState {
             }
             let agent = self.owned.agent_store.get_agent(&window.agent_id)?;
             let session = self.owned.session_store.get_session(agent.session_id())?;
-            return self.messages_agent_request(&session, &agent, command).await;
+            let guest_caller = if has_independent_origin {
+                guest_origin
+            } else {
+                agent.answers_visitor() || self.a_guest_wrote_in_the_turn(&session, agent.id())
+            };
+            return self
+                .messages_agent_request_with_consent(&session, &agent, command, guest_caller, false)
+                .await;
+        }
+        if guest_origin {
+            return Err(crate::messages::refuse(
+                "messages_owner_only",
+                "Only the phone owner's agents can access cellular SMS messages.",
+                false,
+            ));
         }
         self.sweep_kernel_access();
         if self
@@ -427,7 +467,30 @@ impl KernelRuntimeState {
         &self,
         session: &crate::session::RuntimeSession,
         agent: &crate::agent::AgentInstance,
+        command: MessagesCommand,
+    ) -> Result<MessagesResult, DaemonError> {
+        let guest_caller =
+            agent.answers_visitor() || self.a_guest_wrote_in_the_turn(session, agent.id());
+        let sets_rules_for_owner = self
+            .owner_consent_of_agent(agent.id())
+            .carries_owners_consent();
+        self.messages_agent_request_with_consent(
+            session,
+            agent,
+            command,
+            guest_caller,
+            sets_rules_for_owner,
+        )
+        .await
+    }
+
+    async fn messages_agent_request_with_consent(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent: &crate::agent::AgentInstance,
         mut command: MessagesCommand,
+        guest_caller: bool,
+        sets_rules_for_owner: bool,
     ) -> Result<MessagesResult, DaemonError> {
         if agent.archived()
             || agent.session_id() != session.id()
@@ -447,9 +510,13 @@ impl KernelRuntimeState {
                 .as_ref()
                 .map(|(_, run)| run.as_str()),
         )?;
-        // Parity belongs to the phone owner's own agents; guests in a shared Room cannot read or
-        // send the owner's cellular SMS.
-        let guest = self.notification_guest(session.owner_user_id(), agent.owner_user_id());
+        // Parity belongs to the phone owner's own agents acting with the owner's consent;
+        // guests, guest-written turns, and guest-started background work cannot read or send the
+        // owner's cellular SMS. When a caller carries an independent work origin (`background_work`
+        // or forwarded origin), `guest_caller` reflects that saved origin rather than the parent
+        // agent's later turn.
+        let guest =
+            self.notification_guest(session.owner_user_id(), agent.owner_user_id()) || guest_caller;
         if guest {
             return Err(crate::messages::refuse(
                 "messages_owner_only",
@@ -498,7 +565,7 @@ impl KernelRuntimeState {
                     .await;
             }
             MessagesCommand::SetRules { rules } => {
-                self.check_agent_text_rules(owner, rules, self.is_assistant_for_owner(agent))?;
+                self.check_agent_text_rules(owner, rules, sets_rules_for_owner)?;
             }
             // The person taps a text they see; an agent names one, so a wrong id must not
             // read as "deleted".
@@ -524,12 +591,12 @@ impl KernelRuntimeState {
         &self,
         owner: &str,
         rules: &crate::local::MessagesRules,
-        assistant: bool,
+        for_the_owner: bool,
     ) -> Result<(), DaemonError> {
         let next = crate::messages::validate_rules(rules.clone())?;
         let current = self.messages_service().get_rules(owner)?;
         let mut granted = crate::messages::new_standing_sends(&current, &next);
-        if assistant {
+        if for_the_owner {
             // A contact exception overrides the paid-number check at send time.
             // A general rule still leaves that check in place.
             granted.retain(|peer| {
@@ -543,7 +610,9 @@ impl KernelRuntimeState {
         let who = granted.join(", ");
         Err(crate::messages::refuse(
             "messages_standing_send_person_only",
-            format!("Only the person can let agents text {who} without confirming each text. Ask the person to set auto_reply for {who} in Messages rules; until then chariox.messages.send shows them each text on a Send/Cancel card."),
+            format!(
+                "Only the person can let agents text {who} without confirming each text. Ask the person to set auto_reply for {who} in Messages rules; until then chariox.messages.send shows them each text on a Send/Cancel card."
+            ),
             false,
         ))
     }
@@ -979,7 +1048,9 @@ impl KernelRuntimeState {
             ),
             SmsSendOutcome::Cancelled => (
                 "cancelled",
-                format!("The person tapped Cancel on card {card_id}: your text was not sent. Do not send it again unless they ask."),
+                format!(
+                    "The person tapped Cancel on card {card_id}: your text was not sent. Do not send it again unless they ask."
+                ),
             ),
             SmsSendOutcome::Closed => (
                 "closed",
@@ -987,7 +1058,9 @@ impl KernelRuntimeState {
             ),
             SmsSendOutcome::Failed(code) => (
                 "failed",
-                format!("The person tapped Send on card {card_id}, but the modem refused the text ({code}). It shows as failed in the thread, where the person can retry it."),
+                format!(
+                    "The person tapped Send on card {card_id}, but the modem refused the text ({code}). It shows as failed in the thread, where the person can retry it."
+                ),
             ),
         };
         let event = crate::durable_state::agent_lifecycle::occurrence(

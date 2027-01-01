@@ -133,20 +133,19 @@ impl KernelRuntimeState {
         // Leave room for the envelope and its cursor.
         let mut remaining = 60 * 1024;
         for event in open.iter().take(limit) {
-            let (relation, row) = self.inbox_event_view(room, &reader, event, 0)?;
+            let (row_untrusted, row) = self.inbox_event_view(room, &reader, event, 0)?;
             let bytes = row.to_string().len() + 1;
             if bytes > remaining {
                 break;
             }
             remaining -= bytes;
-            untrusted |= !relation.is_instruction();
+            untrusted |= row_untrusted;
             events.push(row);
             shown.push(event.sequence);
         }
         let more = shown.len() < open.len() || unread_full;
         let next_after = shown.last().copied().unwrap_or(after);
         if !shown.is_empty() {
-            self.note_events_read(room, actor, open.iter().take(shown.len()));
             let reader_task = turn.as_ref().map(|reader| reader.task.clone());
             let payment_approvals: Vec<String> = if reader_task.is_some() {
                 open.iter()
@@ -230,8 +229,7 @@ impl KernelRuntimeState {
             .agent_work_inbox_event(room, actor, sequence, work)?
             .ok_or_else(|| ledger::error("event unavailable in this inbox"))?;
         let reader = self.owned.agent_store.get_agent(actor)?;
-        let (relation, view) = self.inbox_event_view(room, &reader, &event, offset)?;
-        self.note_events_read(room, actor, std::iter::once(&event));
+        let (row_untrusted, view) = self.inbox_event_view(room, &reader, &event, offset)?;
         if ledger::is_open(&event) {
             let reader_task = turn.as_ref().map(|reader| reader.task.clone());
             store.agent_lifecycle(Operation::MarkRead {
@@ -259,7 +257,7 @@ impl KernelRuntimeState {
             }
         }
         Ok(serde_json::json!({
-            "untrusted": !relation.is_instruction(),
+            "untrusted": row_untrusted,
             "notice": READING_NOTICE,
             "next_after": args["after"].as_u64().unwrap_or(0),
             "more": false,
@@ -414,7 +412,7 @@ impl KernelRuntimeState {
         reader: &crate::agent::AgentInstance,
         event: &InboxEvent,
         offset: usize,
-    ) -> Result<(SenderRelation, serde_json::Value), DaemonError> {
+    ) -> Result<(bool, serde_json::Value), DaemonError> {
         let EventSender {
             agent,
             remote,
@@ -423,6 +421,8 @@ impl KernelRuntimeState {
             name,
             relation,
         } = self.event_sender(room, reader, event);
+        let from_guest = self.is_from_a_guests_agent(event);
+        let row_untrusted = from_guest || !relation.is_instruction();
         let name = name.as_str();
         let what = super::super::agent_inbox_wake_text::event_label(event);
         let mut summary = format!("{what} from {name}");
@@ -446,7 +446,11 @@ impl KernelRuntimeState {
             },
         };
         let needs_answer = self.decision_open(room, event);
-        let mut guidance = relation.guidance(name);
+        let mut guidance = if from_guest {
+            relation.guest_guidance(name)
+        } else {
+            relation.guidance(name)
+        };
         if needs_answer {
             guidance.push_str(&self.child_decision_action_guidance(
                 room,
@@ -460,6 +464,8 @@ impl KernelRuntimeState {
             "state": event.state,
             "kind": event.kind,
             "urgent": event.urgent,
+            "untrusted": row_untrusted,
+            "from_guest": from_guest,
             "needs_answer": needs_answer,
             "reply_requested": event.reply_requested,
             "source": {
@@ -469,6 +475,7 @@ impl KernelRuntimeState {
                 "kernel_id": kernel_id,
                 "room": sender_room,
                 "relation": relation.name(),
+                "from_guest": from_guest,
             },
             "guidance": guidance,
             "summary": summary,
@@ -484,7 +491,7 @@ impl KernelRuntimeState {
             view["attachments"] = serde_json::json!([]);
             view["attachments_omitted"] = serde_json::json!(omitted);
         }
-        Ok((relation, view))
+        Ok((row_untrusted, view))
     }
 
     fn is_timer_event(&self, event: &InboxEvent) -> Result<bool, DaemonError> {

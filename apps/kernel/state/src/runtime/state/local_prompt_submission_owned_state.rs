@@ -73,6 +73,7 @@ impl KernelRuntimeOwnedState {
         if let crate::session::PromptSubmissionOutcome::Started { prompt } = &outcome {
             let started_at_ms = crate::session::unix_epoch_ms();
             let agent_id = prompt.target_agent_id();
+            self.note_provider_run_turn_started(session_id, agent_id, prompt);
             self.note_started_prompt_sent_at(session_id, agent_id, started_at_ms)?;
             self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
             self.append_started_user_prompt_history(
@@ -302,6 +303,7 @@ impl KernelRuntimeOwnedState {
             .prompt_state_owner
             .submit_prepared_prompt_with_queue_policy(&session, prompt, force_queue, allow_queue)?;
         if let crate::session::PromptSubmissionOutcome::Started { prompt } = &outcome {
+            self.note_provider_run_turn_started(&session_id, &target_agent_id, prompt);
             if prompt.id() != prepared.prompt.id() {
                 if let Some(run_id) = provider_run_id.as_deref() {
                     let rebound = self

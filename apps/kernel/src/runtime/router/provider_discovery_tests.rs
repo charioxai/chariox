@@ -554,7 +554,10 @@ fn owner_terminal_time_zone_is_validated_and_never_set_by_guest_or_agent() {
     assert_eq!(state.owner_time_zone().as_deref(), Some("Europe/Madrid"));
 
     command.caller.connection_class = Some(KernelConnectionClass::Terminal);
-    command.forwarded_for_agent = Some(ForwardedAgent::OutsideChariox);
+    command.forwarded_for_agent = Some(ForwardedAgent::OutsideChariox {
+        requester: "outside:test".into(),
+        owners_consent: Some(true),
+    });
     router.maybe_record_owner_time_zone(&command, Some("Asia/Tokyo"));
     assert_eq!(state.owner_time_zone().as_deref(), Some("Europe/Madrid"));
 }

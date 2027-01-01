@@ -149,8 +149,13 @@ impl KernelRuntimeState {
         let mut beginnings = 0;
         for event in left.iter().take(NAMED_LIMIT) {
             let sender = self.event_sender(room, reader, event);
+            let guest_tag = if self.is_from_a_guests_agent(event) {
+                " (from a guest)"
+            } else {
+                ""
+            };
             text.push_str(&format!(
-                "\n- event {} ({}) from {}",
+                "\n- event {} ({}) from {}{guest_tag}",
                 event.sequence,
                 kind_label(&event.kind),
                 sender.name
@@ -201,12 +206,17 @@ impl KernelRuntimeState {
                 None => body(event),
             };
             let sender = self.event_sender(room, &reader, event);
+            let guidance = if self.is_from_a_guests_agent(event) {
+                sender.relation.guest_guidance(&sender.name)
+            } else {
+                sender.relation.guidance(&sender.name)
+            };
             let mut block = format!(
                 "Event {} ({}{}). {}",
                 event.sequence,
                 event_label(event),
                 arrival_suffix(event.arrived_at_ms),
-                sender.relation.guidance(&sender.name)
+                guidance
             );
             if event.kind == "message" && !event.reply_requested {
                 if let Some(route) = sender.reply_route(room, event) {

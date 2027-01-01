@@ -12,7 +12,8 @@ import { runMachineCommand } from "./machine-command.js"
 import { replyWith, startFakeKernel, type FakeKernelFrame } from "./fake-unix-kernel.test-support.js"
 
 const refusal = (code: string) => ({ error: { code, message: `refused ${code}`, retryable: false } })
-const TOKEN = "chx_act_run-1.signature"
+// Of a job: it names the job between run and signature. The command passes a credential on unread.
+const TOKEN = "chx_act_run-1.exec-1.signature"
 
 // The grant socket answers like a kernel that has not approved this process.
 const grantSocket = await startFakeKernel((socket, frame) => replyWith(socket, frame, refusal("kernel_access_not_covered")))

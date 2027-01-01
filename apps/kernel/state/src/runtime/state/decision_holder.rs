@@ -38,6 +38,7 @@ pub enum UserOnly {
     Secret,
     Sudo,
     Passkey,
+    /// A card payment from the Vault, or acquiring a machine.
     Payment,
     /// A person-confirmed App action: only the person's Confirm lets it run.
     AppConfirmation,
@@ -51,7 +52,7 @@ pub enum UserOnly {
     SmsSend,
     /// Anything the kernel marked critical.
     Critical,
-    /// Any other kernel operation: acquiring or starting a machine, installs, unclassified.
+    /// Any other kernel operation: starting a machine, installs, unclassified.
     KernelOperation,
 }
 
@@ -75,7 +76,9 @@ pub fn user_only(
         Some(UserOnly::Sudo)
     } else if operation.starts_with("access-") {
         Some(UserOnly::AccessGrant)
-    } else if super::vault_use::is_vault_payment_decision(interaction.id()) {
+    } else if super::vault_use::is_vault_payment_decision(interaction.id())
+        || super::machine_acquisition::is_machine_acquisition_decision(interaction.id())
+    {
         Some(UserOnly::Payment)
     } else if interaction.app_confirmation().is_some() {
         Some(UserOnly::AppConfirmation)
@@ -104,9 +107,6 @@ pub fn user_only(
         || super::provider_stall::is_provider_stall_decision(interaction)
     {
         // An agent's parent can answer a request to recover its turn.
-        None
-    } else if super::machine_acquisition::is_machine_acquisition_decision(interaction.id()) {
-        // Acquiring a machine is the person's OK or an agent's acting for them.
         None
     } else if interaction.agent_id().is_none()
         || pending.kernel_operation_owner.is_some()
@@ -1016,6 +1016,9 @@ impl KernelRuntimeOwnedState {
             if truncated {
                 payload["detail_truncated"] = true.into();
             }
+        }
+        if !child.is_empty() && self.agent_starts_work_for_a_guest(session_id, child) {
+            payload["for_a_guest"] = true.into();
         }
         let mut event = ledger::occurrence(
             &holder_room,

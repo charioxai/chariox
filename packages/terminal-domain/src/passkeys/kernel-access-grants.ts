@@ -20,6 +20,7 @@ export type CoveredKernelAccessProcess = {
 
 export type ExternalAgentAccessGrantRecord = {
   readonly grantId: string
+  /** 0 for an agent on another machine of the owner; `holderExecutable` then says which agent on which machine. */
   readonly holderPid: number
   readonly holderExecutable: string
   readonly holderHarness: ExternalAgentHarness | null
@@ -69,7 +70,7 @@ function sanitizeGrantRecord(value: unknown): ExternalAgentAccessGrantRecord | n
   const clean = withoutSecretShapedFields(value)
   if (!isRecord(clean)) return null
   if (typeof clean.grantId !== "string" || !clean.grantId) return null
-  if (typeof clean.holderPid !== "number" || !Number.isInteger(clean.holderPid) || clean.holderPid <= 0) return null
+  if (typeof clean.holderPid !== "number" || !Number.isInteger(clean.holderPid) || clean.holderPid < 0) return null
   if (typeof clean.holderExecutable !== "string" || !clean.holderExecutable) return null
   const harness = parseHarness(clean.holderHarness)
   const expiresAtMs = typeof clean.expiresAtMs === "number" && Number.isFinite(clean.expiresAtMs)
@@ -102,7 +103,7 @@ export function parseKernelAccessGrants(reply: Record<string, unknown>): readonl
   for (const item of rawGrants) {
     if (!isRecord(item)) continue
     if (typeof item.grant_id !== "string" || !item.grant_id) continue
-    if (typeof item.holder_pid !== "number" || !Number.isInteger(item.holder_pid) || item.holder_pid <= 0) continue
+    if (typeof item.holder_pid !== "number" || !Number.isInteger(item.holder_pid) || item.holder_pid < 0) continue
     if (typeof item.holder_executable !== "string" || !item.holder_executable) continue
     const harness = parseHarness(item.holder_harness)
     const expiresAtMs = typeof item.expires_at_ms === "number" && Number.isFinite(item.expires_at_ms)

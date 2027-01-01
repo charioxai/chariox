@@ -329,6 +329,20 @@ impl KernelRuntimeState {
                 {
                     continue;
                 }
+                // A guest's urgent message or wake never steers a running owner turn: defer it
+                // so the owner's turn finishes with full rights and the guest's event starts its
+                // own guest turn afterwards (including across a restart).
+                if active.is_some()
+                    && event.state == "pending"
+                    && event.urgent
+                    && event.attempted_at_ms.is_none()
+                    && !self.a_guest_wrote_in_the_turn(&session, agent)
+                    && (self.is_from_a_guests_agent(&event)
+                        || ledger::woken_task(&tasks, &event).is_some_and(|task| task.for_a_guest))
+                {
+                    self.defer_inbox_steer(room, agent, event.sequence)?;
+                    continue;
+                }
                 if active.is_none() && event.state == "blocked" {
                     match self
                         .urgent_past_held_front(
@@ -626,12 +640,13 @@ impl KernelRuntimeState {
                 Some((run, node)) => prompt.with_workflow_context(run, node),
                 None => prompt,
             };
-            let from_a_guests_agent = std::iter::once(&event)
-                .chain(&batch)
-                .any(|row| self.is_from_a_guests_agent(row));
-            // A running turn is not the guest's because work for a guest wakes in it.
-            if from_a_guests_agent || (for_a_guest && active.is_none()) {
-                prompt.mark_written_by(PromptWriter::Guest, crate::session::unix_epoch_ms());
+            // Turn origin is fixed by whose words start the turn: an inbox event or helper report
+            // only marks a turn it starts (`active.is_none()`), never an already-running turn.
+            if active.is_none() {
+                let writer = self.who_wrote_events(std::iter::once(&event).chain(&batch));
+                if let Some(writer) = for_a_guest.then_some(PromptWriter::Guest).or(writer) {
+                    prompt.mark_written_by(writer, crate::session::unix_epoch_ms());
+                }
             }
             if let Some(active) = active.as_ref().filter(|_| leased) {
                 match self
@@ -813,22 +828,9 @@ impl KernelRuntimeState {
                         Some(sequence),
                     );
                 }
-                // Before the delivery, as for a message of the person or a guest.
-                let wrote = from_a_guests_agent
-                    .then(|| {
-                        let turn = dispatch.target_active_prompt_id.as_deref();
-                        self.note_someone_writes(room, agent, Ok((PromptWriter::Guest, turn)))
-                    })
-                    .flatten();
                 let result = self
                     .enqueue_prompt_dispatch_with_acceptance(&dispatch)
                     .await;
-                if matches!(
-                    result,
-                    Ok(false) | Err(DaemonError::ProviderPromptSteerRejected { .. })
-                ) {
-                    self.note_it_did_not_arrive(room, agent, wrote);
-                }
                 if self.is_shutting_down() && !matches!(result, Ok(true)) {
                     return Ok(InboxDeliveryOutcome::Settled);
                 }
@@ -2328,7 +2330,8 @@ impl KernelRuntimeState {
             text,
             shown,
             workflow,
-            for_a_guest: woken.is_some_and(|task| task.for_a_guest),
+            for_a_guest: woken.is_some_and(|task| task.for_a_guest)
+                || rows.iter().any(|row| self.is_from_a_guests_agent(row)),
         })
     }
 }

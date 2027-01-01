@@ -663,6 +663,12 @@ fn receipt_unconfirmed_inline_message_waits_for_peer_provider_acceptance() {
     run_peer_test("receipt-inline-peer-held", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
         rooms.use_receipt_provider("slow-structured").await;
+        rooms
+            .router
+            .runtime_state
+            .end_agent_turn_for_tests(&rooms.peer_room, rooms.peer.id(), false)
+            .await
+            .unwrap();
         let request = message(&rooms, "inline-peer-held", "peer", true);
         let RelayPeerResponse::PeerAgentAccepted { delivery, .. } =
             rooms.request_from_kernel_a(request.clone()).await
@@ -720,6 +726,12 @@ fn receipt_unconfirmed_inline_message_keeps_a_lost_peer_ack_unconfirmed() {
     run_peer_test("receipt-inline-peer-lost-ack", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
         rooms.use_receipt_provider("lost-ack-structured").await;
+        rooms
+            .router
+            .runtime_state
+            .end_agent_turn_for_tests(&rooms.peer_room, rooms.peer.id(), false)
+            .await
+            .unwrap();
         let request = message(&rooms, "inline-peer-lost", "peer", true);
         let RelayPeerResponse::PeerAgentAccepted { delivery, .. } =
             rooms.request_from_kernel_a(request.clone()).await

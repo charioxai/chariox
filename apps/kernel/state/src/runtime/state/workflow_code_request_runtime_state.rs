@@ -232,6 +232,7 @@ impl KernelRuntimeState {
                         operation: "workflow_code_artifact.apply",
                         run_endpoint: None,
                         run_queue: None,
+                        withhold_user_scope: false,
                         authorize: &|| self.authorize_current_external_command(),
                     },
                 )?;
@@ -470,6 +471,7 @@ impl KernelRuntimeState {
                             operation: "workflow_code_artifact.run",
                             run_endpoint: Some(endpoint.as_deref()),
                             run_queue: queue_ref.as_deref(),
+                            withhold_user_scope: false,
                             authorize: &|| self.authorize_current_external_command(),
                         },
                     )

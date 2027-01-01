@@ -123,6 +123,7 @@ async fn sudo_watched_process_keeps_worker_mode_and_write_fences() {
             last_delivered_at_ms: None,
             last_acknowledged_at_ms: None,
             alerted_sequence: None,
+            for_a_guest: false,
         };
         let result = timeout(
             Duration::from_secs(10),

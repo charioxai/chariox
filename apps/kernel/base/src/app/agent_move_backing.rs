@@ -301,6 +301,9 @@ impl DaemonApp {
                 agent = restored;
             }
         }
+        if backing.lease.works_for_a_guest {
+            agent.set_works_for_a_guest(true);
+        }
         agent.set_state(crate::agent::AgentState::Idle);
         agent.set_processing(false);
         let backing_agent_id = agent.id().to_string();

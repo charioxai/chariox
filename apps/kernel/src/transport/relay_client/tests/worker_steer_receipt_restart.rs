@@ -147,6 +147,7 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
             home_session_id: home_session_id.clone(),
             home_agent_id,
             home_agent_metaagent: false,
+            works_for_a_guest: false,
             owner_user_id: "user-home".to_string(),
         },
     )
@@ -294,6 +295,7 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
                 prompt: "accepted queued steer\n".to_string(),
                 hidden_system_context: String::new(),
                 attachments: Vec::new(),
+                for_a_guest: None,
             },
         )
         .await

@@ -41,9 +41,13 @@ async fn a_grant_holder_answers_the_persons_cards_but_not_secrets_passkeys_or_pa
     assert!(visible
         .iter()
         .any(|card| card["interaction_id"] == "app-install-card"));
-    for id in ["machine-acquisition-card", "sub-agent-question"] {
-        assert!(!visible.iter().any(|card| card["interaction_id"] == id));
-    }
+    assert!(!visible
+        .iter()
+        .any(|card| card["interaction_id"] == "sub-agent-question"));
+    // A sub-agent's request to acquire a machine is a payment: no parent holds it (row 2823).
+    assert!(visible
+        .iter()
+        .any(|card| card["interaction_id"] == "machine-acquisition-card"));
     kernel.control("hand-cards-to-owner").await;
     let listed = holder.request(serde_json::json!({"ListOwnerInteractions":{}}));
     let cards = listed["response"]["OwnerInteractionsListed"]["interactions"]
@@ -61,7 +65,6 @@ async fn a_grant_holder_answers_the_persons_cards_but_not_secrets_passkeys_or_pa
     // two levels down, an install, and an App's host offer outside any Room.
     let answerable = [
         ("capability-request-card", "allow"),
-        ("machine-acquisition-card", "approve"),
         ("agent-deadline-ended-access-sub-agent-1000", "dismiss"),
         ("app-install-card", "approve"),
         ("sub-agent-question", "green"),
@@ -84,6 +87,7 @@ async fn a_grant_holder_answers_the_persons_cards_but_not_secrets_passkeys_or_pa
     assert!(detached.get("session_id").is_none(), "{detached}");
     for (id, reason) in [
         ("vault-card-payment", "it approves a payment"),
+        ("machine-acquisition-card", "it approves a payment"),
         ("secret-card", "it asks for a secret"),
         ("critical-test", "it needs the passkey"),
     ] {
@@ -118,7 +122,12 @@ async fn a_grant_holder_answers_the_persons_cards_but_not_secrets_passkeys_or_pa
     );
 
     // Payments, secrets and passkeys stay open for the person, for every choice.
-    for id in ["vault-card-payment", "secret-card", "critical-test"] {
+    for id in [
+        "vault-card-payment",
+        "machine-acquisition-card",
+        "secret-card",
+        "critical-test",
+    ] {
         let refused = answer(&mut holder, id, "deny");
         assert_eq!(
             refused["error"]["code"], "kernel_access_human_only",
@@ -140,9 +149,14 @@ async fn a_grant_holder_answers_the_persons_cards_but_not_secrets_passkeys_or_pa
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
         open,
-        ["critical-test", "secret-card", "vault-card-payment"]
-            .map(str::to_owned)
-            .into()
+        [
+            "critical-test",
+            "machine-acquisition-card",
+            "secret-card",
+            "vault-card-payment"
+        ]
+        .map(str::to_owned)
+        .into()
     );
 }
 

@@ -172,12 +172,7 @@ response_policies! {
         SessionInviteCreated,
         // MP-11: user App views carry App frontends and channel data.
         ClientAppView,
-        UserAppViewOpened,
-        UserAppViewsListed,
-        UserAppViewClosed,
         UserAppViewFrontend,
-        UserAppViewCallResult,
-        AppViewInspected,
         AppConfirmationInputChunk,
         AppOAuthFlow,
         UserAppViewsChanged,
@@ -220,17 +215,26 @@ response_policies! {
         EventGeneratorAuthorizationStarted,
         EventConnectionAuthorizationStarted,
         EventConnectionAuthorizationObserved,
-        // MP-08/MP-11: user-domain browser, Notes and App replies show page,
-        // window and App content; external grant holders use the host terminal.
+        // MP-08/MP-11: user-domain browser and capture replies stay on the host terminal;
+        // Notes, Dictation, Voice, Call and owner App-view operations are authorized per-grant
+        // at dispatch for accepted outside agents and pass through secret redaction below.
         KernelBrowser,
+        VisibleRegionCaptured,
+    ],
+    Public => [
+        // Row 2776: accepted outside agents are authorized at dispatch for the owner's Notes,
+        // Dictation, Voice, Call and App-view operations; guest/unaccepted grants are refused
+        // before dispatch and `project_response_body` still redacts secrets.
+        UserAppViewOpened,
+        UserAppViewsListed,
+        UserAppViewClosed,
+        UserAppViewCallResult,
+        AppViewInspected,
         Notes,
         Dictation,
         Call,
         Voice,
         VoiceConversation,
-        VisibleRegionCaptured,
-    ],
-    Public => [
         // The machine's Wi-Fi, Bluetooth, mobile, sound, screen and battery state: names, switches
         // and levels. The Wi-Fi password and SIM PIN travel only in the request and are in no reply.
         // The person's contacts are in the contacts replies: reading them is what an agent the

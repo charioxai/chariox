@@ -973,8 +973,7 @@ pub fn remote_prompt_error_is_definitely_pre_send_after_transport_start(
     )
 }
 
-/// The other machine did not answer in time before anything of the message was sent.
-pub const UNREACHED_BEFORE_SEND_OPERATION: &str = "reach the worker before sending";
+pub use crate::boundary_constants::UNREACHED_BEFORE_SEND_OPERATION;
 
 /// Renewing the lease asks for no message yet: a missing answer there means that the message never
 /// left this machine. Any other error of the worker keeps its own words.
@@ -1307,7 +1306,10 @@ impl KernelRuntimeState {
                     hidden_system_context,
                     attachments,
                     workflow_context,
-                    git_context: Some(git_context),
+                    git_context: Some(crate::transport::relay_peer::RemoteGitTurnContext {
+                        for_a_guest: Some(callback_state.starts_work_for_a_guest(agent.id())),
+                        ..git_context
+                    }),
                     required_mcps,
                     remote_extension_manifest: manifest,
                     native_skill_selections,
@@ -1503,6 +1505,7 @@ pub fn remote_prompt_error_should_retry_transport(error: &DaemonError) -> bool {
         )
 }
 
+/// `for_a_guest` is told when the prompt is sent: a guest may write until then.
 pub fn remote_git_turn_context(
     dispatch: &crate::app::KernelRemotePromptDispatch,
 ) -> crate::transport::relay_peer::RemoteGitTurnContext {
@@ -1513,6 +1516,7 @@ pub fn remote_git_turn_context(
         home_turn_id: dispatch.prompt_id.clone(),
         source_attachment_id: Some(dispatch.source_attachment_id.clone()),
         workspace_live_sync_mode: dispatch.workspace_live_sync_mode,
+        for_a_guest: None,
         prompt_origin: Some(dispatch.prompt_origin),
         external_provider: dispatch.external_provider.clone(),
         external_provider_session_id: dispatch.external_provider_session_id.clone(),

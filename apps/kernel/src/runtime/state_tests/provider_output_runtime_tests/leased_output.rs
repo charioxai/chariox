@@ -89,7 +89,7 @@ async fn leased_claude_failure_reaches_home_projection_without_terminal_polling(
     let output_runtime = runtime.clone();
     let output_pump = tokio::spawn(async move { output_runtime.run_provider_output_pump().await });
     let lease = runtime
-        .create_relay_execution_lease("home", "room", "agent", false, "owner")
+        .create_relay_execution_lease("home", "room", "agent", false, false, "owner")
         .await
         .expect("execution lease");
     let leased = runtime
@@ -135,6 +135,7 @@ async fn leased_claude_failure_reaches_home_projection_without_terminal_polling(
                 home_turn_id: "home-prompt".to_string(),
                 source_attachment_id: None,
                 workspace_live_sync_mode: None,
+                for_a_guest: None,
                 prompt_origin: Some(crate::session::PromptOrigin::Chariox),
                 external_provider: None,
                 external_provider_session_id: None,

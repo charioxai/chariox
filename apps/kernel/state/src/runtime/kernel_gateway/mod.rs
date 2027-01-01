@@ -25,6 +25,7 @@ pub mod requester_watch;
 pub mod retry;
 pub mod self_hosted;
 pub mod subscription;
+pub mod taken_back;
 pub mod update_needed;
 pub mod write_receipt;
 
@@ -40,6 +41,10 @@ use crate::local::{LocalDaemonRequest, OnBehalfOf};
 use crate::runtime::projection::{
     DaemonConfigProjectionStore, RemoteRelayInventoryProjectionStore,
 };
+use crate::runtime::state::cloud_sign_in_gate::changes_cloud_sign_in;
+use crate::runtime::state::kernel_access::policy::pairs_a_device_or_kernel;
+use crate::runtime::state::reach::OWNER_GRANT_PREFIX;
+use crate::runtime::state::vault_owner_gate::changes_vault;
 use crate::runtime::state::KernelRuntimeState;
 
 use directory::{is_gateway_ready, Directory};
@@ -78,6 +83,8 @@ pub fn harness_name(grant: &crate::local::KernelAccessGrant) -> String {
 pub struct Origin {
     pub grant_id: String,
     pub harness: String,
+    /// `KernelCaller.background_work` of the agent's request.
+    pub background_work: Option<String>,
 }
 
 pub enum ForwardAccess<'a> {
@@ -350,9 +357,7 @@ impl KernelGateway {
             message,
             retryable,
             ..
-        }) = self
-            .runtime_state
-            .admit_forwarded_read(&origin.grant_id, request)
+        }) = self.runtime_state.admit_forwarded_request(origin, request)
         {
             return Err(GatewayError::Remote {
                 name: target.into(),
@@ -822,16 +827,27 @@ pub fn on_behalf_of_for_forward(
     own: &crate::config::DaemonConfig,
     origin: &Origin,
     request: &LocalDaemonRequest,
-    kernel: &chariox_relay::protocol::RelayKernelPresence,
+    _kernel: &chariox_relay::protocol::RelayKernelPresence,
     runtime_state: &KernelRuntimeState,
 ) -> OnBehalfOf {
+    // Its own start decides, not the words its agent works on now.
+    let for_a_guest = runtime_state.is_work_for_a_guest(origin.background_work.as_deref());
+    // For a pairing it says more: that nobody else wrote in that turn either.
+    let person_asked = || {
+        if pairs_a_device_or_kernel(request) {
+            origin.background_work.is_none()
+                && runtime_state.reach_only_the_person_asked(&origin.grant_id)
+        } else {
+            runtime_state.reach_person_asked(&origin.grant_id)
+        }
+    };
     OnBehalfOf {
         origin_name: Some(names::own_name(own)),
         origin_kernel: own.daemon_id.clone(),
         grant_id: origin.grant_id.clone(),
         harness: origin.harness.clone(),
-        assistant: runtime_state.reach_is_assistant(&origin.grant_id),
-        person_asked: matches!(
+        assistant: !for_a_guest && runtime_state.reach_is_assistant(&origin.grant_id),
+        person_asked: (matches!(
             request,
             LocalDaemonRequest::Call(_)
                 | LocalDaemonRequest::GetPersonInbox(_)
@@ -840,8 +856,15 @@ pub fn on_behalf_of_for_forward(
                 | LocalDaemonRequest::Messages(_)
                 | LocalDaemonRequest::Device(_)
                 | LocalDaemonRequest::RespondToInteraction(_)
-        ) && directory::reads_person_asked(kernel)
-            && runtime_state.reach_person_asked(&origin.grant_id),
+        ) || changes_cloud_sign_in(request)
+            || changes_vault(request)
+            || pairs_a_device_or_kernel(request))
+            && !for_a_guest
+            && person_asked(),
+        // The owner's own grant needs no word: such a request is the owner's.
+        owners_consent: (!origin.grant_id.starts_with(OWNER_GRANT_PREFIX))
+            .then(|| runtime_state.owners_consent_of(origin)),
+        agent_id: runtime_state.agent_of_grant(&origin.grant_id),
     }
 }
 

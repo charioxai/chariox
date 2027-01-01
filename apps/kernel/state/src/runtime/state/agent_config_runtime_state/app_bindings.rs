@@ -150,7 +150,10 @@ impl KernelRuntimeState {
     fn agent_app_binding_origin(&self) -> bool {
         self.room_provider_origin.is_some()
             || self.room_request_origin.is_some()
-            || self.external_command_authority.is_some()
+            || self
+                .external_command_authority
+                .as_ref()
+                .is_some_and(|authority| !self.is_accepted_grant(&authority.grant_id))
     }
 
     /// The App binding path: owner authority, the installation and publisher

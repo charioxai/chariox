@@ -64,23 +64,44 @@ pub enum ForwardedAgent {
         grant_id: String,
         /// Its kernel vouches that the person asked in its current turn.
         person_asked: bool,
+        /// `OnBehalfOf.owners_consent`.
+        owners_consent: Option<bool>,
     },
     /// It runs outside Chariox and has no turn there: it came in with an access grant.
-    OutsideChariox,
+    OutsideChariox {
+        /// The name its kernel's word about that grant is kept under here (`OnBehalfOf::requester`).
+        requester: String,
+        owners_consent: Option<bool>,
+    },
 }
 
 impl ForwardedAgent {
+    /// The owner accepted it on its own kernel, and that kernel says so.
+    pub fn is_accepted_outside_agent(&self) -> bool {
+        matches!(
+            self,
+            Self::OutsideChariox {
+                owners_consent: Some(true),
+                ..
+            }
+        )
+    }
+
     pub fn of(on_behalf_of: &crate::local::OnBehalfOf) -> Self {
         let in_chariox = [crate::boundary_constants::REACH_PREFIX, "sudo:"]
             .iter()
             .any(|prefix| on_behalf_of.grant_id.starts_with(prefix));
         if !in_chariox {
-            return Self::OutsideChariox;
+            return Self::OutsideChariox {
+                requester: on_behalf_of.requester(),
+                owners_consent: on_behalf_of.owners_consent,
+            };
         }
         Self::InChariox {
             kernel: on_behalf_of.origin_kernel.clone(),
             grant_id: on_behalf_of.grant_id.clone(),
             person_asked: on_behalf_of.person_asked,
+            owners_consent: on_behalf_of.owners_consent,
         }
     }
 }

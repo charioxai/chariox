@@ -99,6 +99,7 @@ impl Fixture {
                 last_delivered_at_ms: None,
                 last_acknowledged_at_ms: None,
                 alerted_sequence: None,
+                for_a_guest: false,
             },
         })
         .remove(0)
@@ -2161,6 +2162,7 @@ mod driver_sources {
                     last_delivered_at_ms: None,
                     last_acknowledged_at_ms: None,
                     alerted_sequence: None,
+                    for_a_guest: false,
                 }),
             })
             .remove(0)
@@ -2621,6 +2623,7 @@ mod driver_sources {
                     last_delivered_at_ms: None,
                     last_acknowledged_at_ms: None,
                     alerted_sequence: None,
+                    for_a_guest: false,
                 }),
             })
         };
@@ -2887,4 +2890,146 @@ fn kwait_an_older_tasks_timer_still_fires_after_a_later_event_turn() {
         .inbox()
         .iter()
         .any(|e| e.source_id == wake.id && e.kind == "source_completed"));
+}
+
+#[test]
+fn guest_recurring_timer_and_after_turn_process_keep_mark_across_done_restart_and_batching() {
+    let mut f = Fixture::new();
+    // Mark task `p` as carrying a guest's words, then arm a recurring timer and a watched process.
+    f.apply(Operation::MarkForAGuest { task: "p".into() });
+    let guest_timer = f.create_in("p", "guest-timer", "timer", Some(1_000), Some(60_000));
+    assert!(guest_timer.for_a_guest);
+    let mut guest_proc = f.create_in("p", "guest-proc", "process", None, None);
+    assert!(guest_proc.for_a_guest);
+    guest_proc.match_text = Some("MATCH".into());
+    f.apply(Operation::WakeVerified {
+        id: "guest-proc".into(),
+        now: 15,
+    });
+    // Settle the guest task to Done.
+    f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "agent".into(),
+        prompt: "p".into(),
+        run: "run".into(),
+        has_answer: true,
+        cancelled: false,
+        now: 20,
+    });
+    // Start an owner's own task, arm an owner recurring timer, and settle it to Done too.
+    f.apply(Operation::Begin {
+        owner: "owner".into(),
+        room: "room".into(),
+        agent: "agent".into(),
+        prompt: "owner-p".into(),
+        run: Some("run".into()),
+        now: 30,
+    });
+    let owner_timer = f.create_in("owner-p", "owner-timer", "timer", Some(1_000), Some(60_000));
+    assert!(!owner_timer.for_a_guest);
+    f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "agent".into(),
+        prompt: "owner-p".into(),
+        run: "run".into(),
+        has_answer: true,
+        cancelled: false,
+        now: 40,
+    });
+
+    // Simulate a restart by releasing ownership and reopening the durable SQLite store from disk.
+    let temporary = DurableKernelStateStore::open_owned(f.root.join("temporary.sqlite")).unwrap();
+    drop(std::mem::replace(&mut f.store, temporary));
+    f.store = DurableKernelStateStore::open_owned(f.root.join("state.sqlite")).unwrap();
+    let reopened = &f.store;
+    let wakes = reopened.agent_wakes(Some("room"), Some("agent")).unwrap();
+    assert!(
+        wakes
+            .iter()
+            .find(|w| w.id == "guest-timer")
+            .unwrap()
+            .for_a_guest
+    );
+    assert!(
+        wakes
+            .iter()
+            .find(|w| w.id == "guest-proc")
+            .unwrap()
+            .for_a_guest
+    );
+    assert!(
+        !wakes
+            .iter()
+            .find(|w| w.id == "owner-timer")
+            .unwrap()
+            .for_a_guest
+    );
+
+    // Fire both recurring timers and an after-turn watched-process match + exit after Done.
+    reopened
+        .agent_lifecycle(Operation::FireWakes { now: 1_500 })
+        .unwrap();
+    reopened
+        .agent_lifecycle(Operation::ProcessMatched {
+            id: "guest-proc".into(),
+            line: "MATCH from guest process".into(),
+            now: 1_600,
+        })
+        .unwrap();
+    reopened
+        .agent_lifecycle(Operation::ProcessExited {
+            id: "guest-proc".into(),
+            exit_code: Some(0),
+            tail: "guest exit".into(),
+            now: 1_700,
+        })
+        .unwrap();
+
+    let inbox = reopened.agent_inbox("room", "agent", 0).unwrap();
+    let guest_timer_ev = inbox
+        .iter()
+        .find(|e| e.source_id == "guest-timer" && e.kind == "timer_fired")
+        .expect("guest recurring timer fired");
+    let owner_timer_ev = inbox
+        .iter()
+        .find(|e| e.source_id == "owner-timer" && e.kind == "timer_fired")
+        .expect("owner recurring timer fired");
+    let guest_match_ev = inbox
+        .iter()
+        .find(|e| e.source_id == "guest-proc" && e.kind == "process_output_matched")
+        .expect("guest after-turn process match fired");
+    let guest_exit_ev = inbox
+        .iter()
+        .find(|e| e.source_id == "guest-proc" && e.kind == "source_completed")
+        .expect("guest after-turn process exit fired");
+
+    assert_eq!(guest_timer_ev.payload["for_a_guest"], true);
+    assert_eq!(guest_match_ev.payload["for_a_guest"], true);
+    assert_eq!(guest_exit_ev.payload["for_a_guest"], true);
+    assert!(owner_timer_ev.payload["for_a_guest"].is_null());
+
+    assert!(delivery::row_for_a_guest(guest_timer_ev));
+    assert!(delivery::row_for_a_guest(guest_match_ev));
+    assert!(delivery::row_for_a_guest(guest_exit_ev));
+    assert!(!delivery::row_for_a_guest(owner_timer_ev));
+
+    // Guest wakes and owner wakes must never share a delivery batch.
+    let batch_from_guest = reopened
+        .agent_delivery_batch(guest_timer_ev, false, None)
+        .unwrap();
+    assert!(
+        batch_from_guest
+            .iter()
+            .all(|e| e.source_id != "owner-timer"),
+        "guest wake must not batch with owner wake: {batch_from_guest:?}"
+    );
+    let batch_from_owner = reopened
+        .agent_delivery_batch(owner_timer_ev, false, None)
+        .unwrap();
+    assert!(
+        batch_from_owner
+            .iter()
+            .all(|e| e.source_id != "guest-timer" && e.source_id != "guest-proc"),
+        "owner wake must not batch with guest wakes: {batch_from_owner:?}"
+    );
 }

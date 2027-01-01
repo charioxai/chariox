@@ -585,17 +585,26 @@ async fn all_slice_requests_refuse_non_owners_inner() {
         );
     }
 
-    // Approved ExternalAgent stays refused on slice provider auth requests BEFORE slice lookup.
-    let grant_id = router
-        .runtime_state()
-        .insert_access_grant_for_test(&room_id);
-    let ext_caller = KernelCaller {
-        caller_id: grant_id,
+    // An outside agent of a guest stays refused on slice provider auth requests BEFORE slice lookup;
+    // one the owner accepted acts for the owner (row 2776).
+    let guests_home = crate::test_support::TestWorktree::new("slice-auth-guests-room");
+    let guests_room = crate::app::KernelSessionService::new(&mut *app.lock().await)
+        .create_session(
+            guests_home
+                .session_request()
+                .with_owner_user_id("guest-user"),
+        )
+        .unwrap()
+        .0;
+    let outside_agent_of = |user: &str, room: &str| KernelCaller {
+        caller_id: router.runtime_state().insert_access_grant_for_test(room),
         caller_kind: KernelCallerKind::LocalClient,
-        user_id: Some("owner-user".into()),
+        user_id: Some(user.into()),
         connection_class: Some(KernelConnectionClass::ExternalAgent),
         ..KernelCaller::for_source(&KernelCommandSource::LocalIpc)
     };
+    let guests_agent = outside_agent_of("guest-user", guests_room.id());
+    let accepted_agent = outside_agent_of("owner-user", &room_id);
     for (name, existing_req, missing_req) in [
         (
             "StartSliceProviderLogin",
@@ -641,37 +650,49 @@ async fn all_slice_requests_refuse_non_owners_inner() {
             .dispatch(
                 command_for(
                     KernelCommandSource::LocalIpc,
-                    ext_caller.clone(),
+                    guests_agent.clone(),
                     &existing_req,
                 ),
                 existing_req,
             )
             .await
             .expect_err(&format!(
-                "ExternalAgent must be refused on {name} (existing)"
+                "a guest's outside agent must be refused on {name} (existing)"
             ))
             .to_string();
         let err_missing = router
             .dispatch(
                 command_for(
                     KernelCommandSource::LocalIpc,
-                    ext_caller.clone(),
+                    guests_agent.clone(),
+                    &missing_req,
+                ),
+                missing_req.clone(),
+            )
+            .await
+            .expect_err(&format!(
+                "a guest's outside agent must be refused on {name} (missing)"
+            ))
+            .to_string();
+        assert_eq!(
+            err_existing, err_missing,
+            "a guest's outside agent on {name} leaked slice existence: existing={err_existing:?} missing={err_missing:?}"
+        );
+        let answer = router
+            .dispatch(
+                command_for(
+                    KernelCommandSource::LocalIpc,
+                    accepted_agent.clone(),
                     &missing_req,
                 ),
                 missing_req,
             )
             .await
-            .expect_err(&format!(
-                "ExternalAgent must be refused on {name} (missing)"
-            ))
+            .expect_err("no such slice")
             .to_string();
-        assert_eq!(
-            err_existing, err_missing,
-            "ExternalAgent on {name} leaked slice existence: existing={err_existing:?} missing={err_missing:?}"
-        );
         assert!(
-            err_existing.contains("Only the person"),
-            "ExternalAgent on {name} must fail at kernel access gate, got: {err_existing}"
+            answer != err_missing && !answer.contains("Only the person"),
+            "an accepted outside agent must be told about the slice on {name}, got: {answer}"
         );
     }
 
@@ -1128,7 +1149,8 @@ async fn row_2502_sudo_caller_and_target_gateway_on_behalf_of_rules_inner() {
         .is_live_owner_agent_for_slices(&guest_agent_id));
 
     // 3. Target-side `authorize_on_behalf_of_request` refuses external grants on all three slice
-    // provider auth requests, while admitting `owner:`, `reach:`, and `sudo:` forwards.
+    // provider auth requests while their kernel does not say that the owner accepted them, and
+    // admits `owner:`, `reach:`, and `sudo:` forwards.
     let slice_auth_requests = [
         LocalDaemonRequest::StartSliceProviderLogin(StartSliceProviderLoginRequest {
             slice_ref: "sudo-slice".into(),
@@ -1153,6 +1175,8 @@ async fn row_2502_sudo_caller_and_target_gateway_on_behalf_of_rules_inner() {
         harness: "TestHarness".into(),
         assistant: false,
         person_asked: false,
+        owners_consent: None,
+        agent_id: None,
     };
     for req in &slice_auth_requests {
         let err = router

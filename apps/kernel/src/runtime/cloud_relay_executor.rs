@@ -41,7 +41,7 @@ pub(crate) async fn execute_cloud_relay_request(
         }
         LocalDaemonRequest::ApproveCloudRelayLogin(request) => {
             let owner = crate::runtime::command::command_caller_user_id(command);
-            let approved_by = runtime_state.assistant_approval_origin(command);
+            let approved_by = runtime_state.agent_approval_origin(command);
             runtime_state
                 .approve_cloud_relay_login(&owner, &request.user_code, approved_by)
                 .await

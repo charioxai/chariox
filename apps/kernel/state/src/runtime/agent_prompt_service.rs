@@ -77,13 +77,16 @@ impl AgentPromptCommandService {
     }
 
     /// Whose words these are: the person's whose phone it is, or those of a guest who may write to the owner's agents
-    /// in this Room. The login that sent them decides first: a request can name the owner's client. `None`: an agent
-    /// of the owner.
+    /// in this Room. The login that sent them decides first: a request can name the owner's client. `None`: the
+    /// kernel's own seat.
     fn writer(&self, attachment_id: &str) -> Option<PromptWriter> {
         if self.is_a_guests(attachment_id) {
             Some(PromptWriter::Guest)
+        } else if self.from_an_agent {
+            Some(PromptWriter::Agent)
         } else {
-            (!self.from_an_agent && self.state.is_the_phone_owners_client(attachment_id))
+            self.state
+                .is_the_phone_owners_client(attachment_id)
                 .then_some(PromptWriter::Person)
         }
     }
@@ -130,11 +133,10 @@ impl AgentPromptCommandService {
         let writer = self.writer(prepared.prompt.source_attachment_id());
         if writer != Some(PromptWriter::Person) {
             prepared.prompt.mark_not_the_persons();
-        }
-        if writer == Some(PromptWriter::Guest) {
-            prepared
-                .prompt
-                .mark_written_by(PromptWriter::Guest, crate::session::unix_epoch_ms());
+            if let Some(writer) = writer {
+                let now = crate::session::unix_epoch_ms();
+                prepared.prompt.mark_written_by(writer, now);
+            }
         }
         let session_id = prepared.session_id.clone();
         let target_agent_id = prepared.prompt.target_agent_id().to_string();
@@ -227,9 +229,71 @@ impl AgentPromptCommandService {
         attachment_id: &str,
         prompt_id: &str,
     ) -> Result<KernelQueuedPromptSteer, DaemonError> {
-        let wrote = self
-            .state
-            .note_someone_writes(session_id, target_agent_id, Err(prompt_id));
+        let session = self.state.owned.session_store.get_session(session_id).ok();
+        let owner_turn_running = session.as_ref().is_some_and(|session| {
+            self.state
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(session, target_agent_id)
+                .is_some()
+                && !self
+                    .state
+                    .a_guest_wrote_in_the_turn(session, target_agent_id)
+        });
+        let queued_guest_event = crate::session::QueuedAgentMessage::sequence_of(prompt_id)
+            .and_then(|seq| {
+                self.state
+                    .owned
+                    .durable_state_store
+                    .agent_inbox_event(seq)
+                    .ok()
+                    .flatten()
+                    .map(|(event, _)| event)
+            });
+        let queued_prompt = session.as_ref().and_then(|session| {
+            session
+                .queued_prompts_for_agent(target_agent_id)
+                .and_then(|queue| queue.iter().find(|item| item.id() == prompt_id))
+                .cloned()
+        });
+        let is_guest_steer = self.is_a_guests(attachment_id)
+            || queued_guest_event
+                .as_ref()
+                .is_some_and(|event| self.state.is_from_a_guests_agent(event))
+            || queued_prompt
+                .as_ref()
+                .is_some_and(|item| self.state.is_a_guests_message(item));
+
+        // A guest's words never steer a running owner turn: keep the queued item waiting so it
+        // starts its own guest turn after the owner turn finishes.
+        if owner_turn_running && is_guest_steer {
+            self.state
+                .with_external_command_authority(self.request_authority())
+                .authorize_prompt_command(self.request_authority())?;
+            self.state
+                .owned
+                .ensure_attachment_in_session(session_id, attachment_id)?;
+            if let Some(seq) = crate::session::QueuedAgentMessage::sequence_of(prompt_id) {
+                return self.state.keep_queued_agent_message_for_next_turn(
+                    session_id,
+                    target_agent_id,
+                    seq,
+                );
+            }
+            if let Some(prompt) = queued_prompt {
+                return Ok(KernelQueuedPromptSteer {
+                    prompt,
+                    session: self.state.owned.session_snapshot(session_id)?,
+                });
+            }
+        }
+
+        let wrote = (!is_guest_steer)
+            .then(|| {
+                self.state
+                    .note_someone_writes(session_id, target_agent_id, Err(prompt_id))
+            })
+            .flatten();
         let steered = self
             .state
             .send_queued_prompt_now(
@@ -250,17 +314,44 @@ impl AgentPromptCommandService {
         &self,
         request: &crate::local::SteerActivePromptRequest,
     ) -> Result<Option<(String, PromptQueueItem)>, DaemonError> {
+        let writer = self.writer(&request.attachment_id);
+        // A guest's words never steer a running owner turn: returning `Ok(None)` lets the caller
+        // queue the guest's message as its own turn after the owner turn finishes.
+        if writer == Some(PromptWriter::Guest) {
+            let owner_turn_running = self
+                .state
+                .owned
+                .session_store
+                .get_session(&request.session_id)
+                .ok()
+                .is_some_and(|session| {
+                    self.state
+                        .owned
+                        .prompt_state_owner
+                        .active_prompt_for_agent(&session, &request.target_agent_id)
+                        .is_some()
+                        && !self
+                            .state
+                            .a_guest_wrote_in_the_turn(&session, &request.target_agent_id)
+                });
+            if owner_turn_running {
+                return Ok(None);
+            }
+        }
         // Before the delivery: the agent may act on the words before the provider confirms them.
+        // Running turns are never re-marked as guest turns mid-flight.
         let turn = request
             .require_exact_turn
             .then_some(request.expected_active_prompt_id.as_str());
-        let wrote = self.writer(&request.attachment_id).and_then(|writer| {
-            self.state.note_someone_writes(
-                &request.session_id,
-                &request.target_agent_id,
-                Ok((writer, turn)),
-            )
-        });
+        let wrote = writer
+            .filter(|writer| *writer != PromptWriter::Guest)
+            .and_then(|writer| {
+                self.state.note_someone_writes(
+                    &request.session_id,
+                    &request.target_agent_id,
+                    Ok((writer, turn)),
+                )
+            });
         let steered = self
             .state
             .with_external_command_authority(self.request_authority())

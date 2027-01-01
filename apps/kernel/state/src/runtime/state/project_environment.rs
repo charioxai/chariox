@@ -259,9 +259,19 @@ impl KernelRuntimeState {
         if matches!(
             request.source,
             ProjectEnvironmentSecretSource::VaultEntry(_)
-        ) && self.is_owner_assistant(command)
+        ) && self.acts_in_the_owners_place(command)
         {
             return Ok(crate::runtime::command::command_caller_user_id(command));
+        }
+        if command.is_from_an_agent() {
+            if let Err(message) = self.require_owners_consent(command) {
+                return Err(super::vault_owner_gate::vault_change_refusal(message));
+            }
+            return Err(super::vault_unlock_request::refusal(
+                "vault_unlock_owner_only",
+                super::vault_unlock_request::wording::OWNER_ONLY,
+                false,
+            ));
         }
         self.owner_client_user_id(command)
     }

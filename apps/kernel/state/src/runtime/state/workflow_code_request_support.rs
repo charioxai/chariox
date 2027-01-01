@@ -408,6 +408,18 @@ pub fn workflow_registry_for_session(
     app: &crate::app::DaemonApp,
     session_id: &str,
 ) -> Result<crate::workflow_code::WorkflowRegistry, DaemonError> {
+    workflow_registry_for_session_scoped(app, session_id, false)
+}
+
+/// Builds the workflow registry for `session_id`. When `withhold_user_scope` is true (a guest
+/// turn or guest-started background work), owner-wide user registry entries (`~/.chariox/workflows`)
+/// are withheld even when `room_agent_tools` is false so only own-Room workspace and builtin
+/// entries are visible or runnable.
+pub fn workflow_registry_for_session_scoped(
+    app: &crate::app::DaemonApp,
+    session_id: &str,
+    withhold_user_scope: bool,
+) -> Result<crate::workflow_code::WorkflowRegistry, DaemonError> {
     let session = app.sessions().get_session(session_id)?;
     if app.config().room_agent_tools {
         return Ok(crate::workflow_code::WorkflowRegistry::new(
@@ -427,9 +439,10 @@ pub fn workflow_registry_for_session(
     } else {
         None
     };
+    let user_root = (!withhold_user_scope).then(|| app.config().workflow_registry_root());
     Ok(crate::workflow_code::WorkflowRegistry::new(
         workspace_root,
-        Some(app.config().workflow_registry_root()),
+        user_root,
     ))
 }
 
@@ -467,6 +480,7 @@ pub struct WorkflowApplyContext<'a> {
     pub operation: &'static str,
     pub run_endpoint: Option<Option<&'a str>>,
     pub run_queue: Option<&'a str>,
+    pub withhold_user_scope: bool,
     pub authorize: &'a (dyn Fn() -> Result<(), DaemonError> + Send + Sync),
 }
 
@@ -492,11 +506,13 @@ pub fn workflow_registry_apply_result(
         operation,
         run_endpoint,
         run_queue,
+        withhold_user_scope,
         authorize,
     } = context;
 
     authorize()?;
-    let current = workflow_registry_for_session(app, session_id)?.resolve(name)?;
+    let current = workflow_registry_for_session_scoped(app, session_id, withhold_user_scope)?
+        .resolve(name)?;
     if current.source != entry.source || current.metadata != entry.metadata {
         return Err(DaemonError::LocalTransport {
             operation,
@@ -618,6 +634,7 @@ pub fn workflow_code_artifact_apply_result(
         operation,
         run_endpoint,
         run_queue,
+        withhold_user_scope: _,
         authorize,
     } = context;
 

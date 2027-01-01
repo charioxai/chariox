@@ -129,6 +129,7 @@ impl NotReceivedWorld {
                 home_session_id: home_session_id.clone(),
                 home_agent_id,
                 home_agent_metaagent: false,
+                works_for_a_guest: false,
                 owner_user_id: "user-home".to_string(),
             },
         )

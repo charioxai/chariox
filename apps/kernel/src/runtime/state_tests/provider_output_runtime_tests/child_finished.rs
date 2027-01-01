@@ -1821,3 +1821,464 @@ async fn an_urgent_message_goes_to_an_agent_whose_resumed_turn_already_ended() {
         sent.payload
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guest_helper_results_mark_parent_on_idle_wake_and_leave_running_owner_turn_intact() {
+    use crate::runtime::state::owner_consent::OwnerConsent;
+
+    // 1. Urgent steer into active owner turn (child_finished): reading or receiving a helper's
+    //    report during an already-running owner turn is information and leaves OwnerAgentInTurn.
+    for guest_helper in [true, false] {
+        let team = team_with(
+            if guest_helper {
+                "helper-steer-guest"
+            } else {
+                "helper-steer-owner"
+            },
+            None,
+            true,
+        )
+        .await;
+        if guest_helper {
+            let mut child = team
+                .runtime
+                .owned
+                .agent_store
+                .get_agent(&team.child)
+                .unwrap();
+            child.set_works_for_a_guest(true);
+            team.runtime.owned.agent_store.write().restore_agent(child);
+        }
+        assert_eq!(
+            team.runtime.owner_consent_of_agent(&team.parent),
+            OwnerConsent::OwnerAgentInTurn
+        );
+        team.runtime
+            .owned
+            .complete_local_prompt_without_advance(&team.room, &team.child, Some(&team.child_run))
+            .unwrap();
+        let (settled, _) = team
+            .runtime
+            .owned
+            .settle_agent_task(
+                &team.room,
+                &team.child,
+                &team.child_prompt,
+                &team.child_run,
+                false,
+            )
+            .unwrap()
+            .expect("settled child task");
+        team.runtime
+            .announce_child_finished(&settled, None, Some(&serde_json::json!({"answer": "done"})))
+            .await
+            .unwrap();
+        let inbox = team
+            .runtime
+            .owned
+            .durable_state_store
+            .agent_inbox(&team.room, &team.parent, 0)
+            .unwrap();
+        let finished = inbox
+            .iter()
+            .find(|e| e.kind == "child_finished" && e.source_id == team.child)
+            .expect("child_finished event");
+        assert_eq!(
+            finished.payload["for_a_guest"] == true,
+            guest_helper,
+            "child_finished for_a_guest mark"
+        );
+        assert_eq!(
+            team.runtime.owner_consent_of_agent(&team.parent),
+            OwnerConsent::OwnerAgentInTurn,
+            "steer into running owner turn guest_helper={guest_helper}"
+        );
+    }
+
+    // 2. Idle parent wake (child_finished after parent's spawning turn ended): guest helper wakes
+    //    parent as Guest; owner's own helper wakes parent as OwnerAgentAutonomous.
+    for (guest_helper, expected) in [
+        (true, OwnerConsent::Guest),
+        (false, OwnerConsent::OwnerAgentAutonomous),
+    ] {
+        let team = team_with(
+            if guest_helper {
+                "helper-idle-guest"
+            } else {
+                "helper-idle-owner"
+            },
+            None,
+            false,
+        )
+        .await;
+        if guest_helper {
+            let mut child = team
+                .runtime
+                .owned
+                .agent_store
+                .get_agent(&team.child)
+                .unwrap();
+            child.set_works_for_a_guest(true);
+            team.runtime.owned.agent_store.write().restore_agent(child);
+        }
+        team.runtime
+            .owned
+            .complete_local_prompt_without_advance(&team.room, &team.child, Some(&team.child_run))
+            .unwrap();
+        let (settled, _) = team
+            .runtime
+            .owned
+            .settle_agent_task(
+                &team.room,
+                &team.child,
+                &team.child_prompt,
+                &team.child_run,
+                false,
+            )
+            .unwrap()
+            .expect("settled child task");
+        team.runtime
+            .announce_child_finished(&settled, None, Some(&serde_json::json!({"answer": "done"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            team.runtime.owner_consent_of_agent(&team.parent),
+            expected,
+            "idle wake guest_helper={guest_helper}"
+        );
+    }
+
+    // 3. child_blocked and inbox read during an active owner turn: reading or receiving a helper's
+    //    report never changes the running owner turn's origin or rights.
+    for guest_helper in [true, false] {
+        let team = team_with(
+            if guest_helper {
+                "helper-blocked-guest"
+            } else {
+                "helper-blocked-owner"
+            },
+            None,
+            true,
+        )
+        .await;
+        if guest_helper {
+            let mut child = team
+                .runtime
+                .owned
+                .agent_store
+                .get_agent(&team.child)
+                .unwrap();
+            child.set_works_for_a_guest(true);
+            team.runtime.owned.agent_store.write().restore_agent(child);
+        }
+        let Outcome::Task(blocked_task) = team
+            .runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Block {
+                task: team.task.task_id.clone(),
+                prompt: team.child_prompt.id().into(),
+                reason: "needs help".into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected blocked task");
+        };
+        team.runtime
+            .announce_blocked_task(&blocked_task)
+            .await
+            .unwrap();
+        let inbox = team
+            .runtime
+            .owned
+            .durable_state_store
+            .agent_inbox(&team.room, &team.parent, 0)
+            .unwrap();
+        let blocked_ev = inbox
+            .iter()
+            .find(|e| e.kind == "child_blocked" && e.source_id == team.child)
+            .expect("child_blocked event");
+        assert_eq!(
+            blocked_ev.payload["for_a_guest"] == true,
+            guest_helper,
+            "child_blocked for_a_guest mark"
+        );
+        // Verify running owner turn keeps OwnerAgentInTurn after child_blocked steer AND after
+        // direct inbox read (`read_agent_inbox`).
+        assert_eq!(
+            team.runtime.owner_consent_of_agent(&team.parent),
+            OwnerConsent::OwnerAgentInTurn,
+            "child_blocked steer guest_helper={guest_helper}"
+        );
+        let read = team
+            .runtime
+            .read_agent_inbox(&team.room, &team.parent, None, &serde_json::json!({}))
+            .unwrap();
+        let _ = (blocked_ev, read);
+        assert_eq!(
+            team.runtime.owner_consent_of_agent(&team.parent),
+            OwnerConsent::OwnerAgentInTurn,
+            "inbox read guest_helper={guest_helper}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_rights_follow_turn_starter_not_inbox_reads_including_after_restart() {
+    use crate::local::{LocalDaemonRequest, PersonContactsCommand, PersonContactsRequest};
+    use crate::runtime::state::owner_consent::OwnerConsent;
+
+    let fam = family("turn-origin-report-order", 1, None, true).await;
+    let kid = &fam.kids[0];
+    let runtime = &fam.runtime;
+    let room = &fam.room;
+    let parent = &fam.parent;
+    let parent_run = &fam.parent_run;
+
+    // Mark the helper as working for a guest (as when spawned during an earlier guest turn).
+    {
+        let mut child = runtime.owned.agent_store.get_agent(&kid.child).unwrap();
+        child.set_works_for_a_guest(true);
+        runtime.owned.agent_store.write().restore_agent(child);
+    }
+
+    let session = runtime.owned.session_store.get_session(room).unwrap();
+    let owner_attachment = runtime
+        .owned
+        .attachment_store
+        .write()
+        .attach(
+            &mut runtime.owned.session_store.write(),
+            crate::attachment::AttachRequest::new(
+                room,
+                "owner-turn-client",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ),
+        )
+        .unwrap();
+    let guest_attachment = runtime
+        .owned
+        .attachment_store
+        .write()
+        .attach(
+            &mut runtime.owned.session_store.write(),
+            crate::attachment::AttachRequest::for_user(
+                room,
+                "guest-turn-client",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+                "guest-user",
+            ),
+        )
+        .unwrap();
+    let reach = runtime
+        .reach_caller_for_run(parent_run)
+        .expect("parent reach");
+    let contacts_list = LocalDaemonRequest::PersonContacts(PersonContactsRequest {
+        command: PersonContactsCommand::List {
+            query: None,
+            limit: None,
+            offset: None,
+        },
+    });
+
+    let start_turn = |id: &str, attachment_id: &str| {
+        let _ = runtime
+            .owned
+            .complete_local_prompt_without_advance(room, parent, Some(parent_run));
+        let session = runtime.owned.session_store.get_session(room).unwrap();
+        let prompt = crate::session::PromptQueueItem::new(
+            id,
+            attachment_id,
+            parent,
+            id,
+            crate::session::PromptStatus::Queued,
+        );
+        let outcome = runtime
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, prompt, false)
+            .unwrap();
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
+            panic!("expected started turn for {id}");
+        };
+        runtime
+            .owned
+            .note_provider_run_turn_started(room, parent, &prompt);
+    };
+
+    // 1. Guest helper queues a report to parent.
+    let report = crate::durable_state::agent_lifecycle::occurrence(
+        room,
+        parent,
+        &kid.child,
+        "helper-report-1",
+        "message",
+        serde_json::json!({
+            "message": "Neutral helper report",
+            "sender_agent_id": kid.child,
+            "for_a_guest": true,
+        }),
+    );
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Occur(report))
+        .unwrap();
+
+    // 2. Owner writes (starts an owner turn on parent).
+    start_turn("owner-turn-1", owner_attachment.id());
+    assert_eq!(
+        runtime.owner_consent_of_agent(parent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+
+    // 3. Parent reads the guest helper's report from its inbox during the owner turn.
+    let inbox_view = runtime
+        .read_agent_inbox(room, parent, None, &serde_json::json!({}))
+        .unwrap();
+    assert!(
+        inbox_view.to_string().contains("Neutral helper report"),
+        "expected report in inbox: {inbox_view}"
+    );
+
+    // 4. Owner's request works immediately after reading the report.
+    assert_eq!(
+        runtime.owner_consent_of_agent(parent),
+        OwnerConsent::OwnerAgentInTurn,
+        "reading a guest helper's report must not change the running owner turn"
+    );
+    assert!(
+        runtime
+            .authorize_guest_turn_reach_request(&reach.id, &contacts_list, false)
+            .is_ok(),
+        "owner request must succeed after reading a guest helper report"
+    );
+    assert!(
+        runtime
+            .authorize_guest_tool_for_agent(
+                parent,
+                room,
+                "chariox.messages.send",
+                &serde_json::json!({})
+            )
+            .is_ok(),
+        "owner MCP tool must succeed after reading a guest helper report"
+    );
+
+    // 5. A fresh owner turn works too, and leaves idle back at OwnerAgentAutonomous.
+    start_turn("owner-turn-2", owner_attachment.id());
+    assert_eq!(
+        runtime.owner_consent_of_agent(parent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+    assert!(
+        runtime
+            .authorize_guest_turn_reach_request(&reach.id, &contacts_list, false)
+            .is_ok(),
+        "fresh owner turn must have full owner rights"
+    );
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(room, parent, Some(parent_run))
+        .unwrap();
+    assert_eq!(
+        runtime.owner_consent_of_agent(parent),
+        OwnerConsent::OwnerAgentAutonomous,
+        "idle after an owner turn must not retain any guest mark"
+    );
+
+    // 6. A guest turn is refused as wanted, and a wake started by a guest helper while idle is
+    //    also a guest turn.
+    start_turn("guest-turn-1", guest_attachment.id());
+    assert_eq!(runtime.owner_consent_of_agent(parent), OwnerConsent::Guest);
+    let err = runtime
+        .authorize_guest_turn_reach_request(&reach.id, &contacts_list, false)
+        .expect_err("guest turn must refuse owner-only contacts");
+    assert!(
+        err.to_string()
+            .contains("A guest asked for this. It is done as soon as the owner asks for it."),
+        "unexpected error: {err}"
+    );
+
+    // Finish the guest turn; idle keeps the guest mark across a simulated hot-reload handover.
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(room, parent, Some(parent_run))
+        .unwrap();
+    assert_eq!(runtime.owner_consent_of_agent(parent), OwnerConsent::Guest);
+    let current_run = runtime.owned.provider_store.get_run(parent_run).unwrap();
+    assert!(current_run.took_guest_words_since_owner_turn());
+    let handover_json =
+        serde_json::to_string(&crate::hot_reload::RunIdentity::of(&current_run)).unwrap();
+    let restored: crate::hot_reload::RunIdentity = serde_json::from_str(&handover_json).unwrap();
+    assert!(restored.into_run().took_guest_words_since_owner_turn());
+
+    // 7. After restart/handover, a fresh owner turn clears the guest mark and works, even after
+    //    reading another guest helper report; then a guest helper waking an idle parent starts a
+    //    guest turn and is refused.
+    start_turn("owner-turn-after-restart", owner_attachment.id());
+    assert_eq!(
+        runtime.owner_consent_of_agent(parent),
+        OwnerConsent::OwnerAgentInTurn,
+        "fresh owner turn after restart must clear guest mark"
+    );
+    assert!(
+        !runtime
+            .owned
+            .provider_store
+            .get_run(parent_run)
+            .unwrap()
+            .took_guest_words_since_owner_turn(),
+        "provider run guest flag must be cleared on fresh owner turn"
+    );
+    assert!(
+        runtime
+            .authorize_guest_turn_reach_request(&reach.id, &contacts_list, false)
+            .is_ok(),
+        "owner request after restart must succeed"
+    );
+
+    // End the owner turn so parent is idle, then let the guest helper finish and wake parent.
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(room, parent, Some(parent_run))
+        .unwrap();
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(room, &kid.child, Some(&kid.child_run))
+        .unwrap();
+    let (settled, _) = runtime
+        .owned
+        .settle_agent_task(room, &kid.child, &kid.child_prompt, &kid.child_run, false)
+        .unwrap()
+        .expect("settled child task");
+    runtime
+        .announce_child_finished(&settled, None, Some(&serde_json::json!({"answer": "done"})))
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.owner_consent_of_agent(parent),
+        OwnerConsent::Guest,
+        "a turn started by a guest helper's wake must be a guest turn"
+    );
+    assert!(
+        runtime
+            .authorize_guest_turn_reach_request(&reach.id, &contacts_list, false)
+            .is_err(),
+        "guest-helper-started wake turn must refuse owner-only contacts"
+    );
+
+    // And a fresh owner turn right after that guest-helper wake recovers full owner rights again.
+    start_turn("owner-turn-after-helper-wake", owner_attachment.id());
+    assert_eq!(
+        runtime.owner_consent_of_agent(parent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+    assert!(
+        runtime
+            .authorize_guest_turn_reach_request(&reach.id, &contacts_list, false)
+            .is_ok(),
+        "fresh owner turn after guest-helper wake must have full owner rights"
+    );
+    let _ = session;
+}

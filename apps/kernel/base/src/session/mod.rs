@@ -13,7 +13,9 @@ pub use internal_prompts::{
 mod metaagent_task;
 mod owner;
 mod prompt_queue;
-pub use prompt_queue::{is_not_a_persons_client, PromptWriter, KERNEL_PROMPT_CLIENT_PREFIX};
+pub use prompt_queue::{
+    is_not_a_persons_client, PromptWriter, KERNEL_PROMPT_CLIENT_PREFIX, LEASED_AGENT_CLIENT_PREFIX,
+};
 mod prompt_runtime;
 mod queued_agent_message;
 pub use queued_agent_message::QueuedAgentMessage;

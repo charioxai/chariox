@@ -278,6 +278,12 @@ impl KernelRuntimeState {
                 payload["resume_command"] = unblock.resume_command.into();
                 payload["cancel_command"] = unblock.cancel_command.into();
             }
+            if child.works_for_a_guest()
+                || !self.acts_for_kernel_owner(child.owner_user_id())
+                || task.for_a_guest
+            {
+                payload["for_a_guest"] = true.into();
+            }
             let mut event = ledger::occurrence(
                 parent.session_id(),
                 parent.id(),

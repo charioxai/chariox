@@ -263,7 +263,7 @@ impl KernelRuntimeState {
                     return Err(gate::turned_off(&group));
                 }
                 if choice == Some(ALWAYS_CHOICE_ID) {
-                    self.except_agent(&approved.binding, &group, &agent_id, &call)
+                    self.except_agent(&approved.binding, &group, &agent_id, None, &call)
                         .await?;
                 }
                 self.run_in_view(&approved, &action_name, call.input).await

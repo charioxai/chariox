@@ -361,6 +361,10 @@ pub struct LaunchIntent {
     /// so a job that starts after the run ended has none, even if the agent runs again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_run_id: Option<String>,
+    /// Whether a guest's words started the job. The job keeps acting on the words that
+    /// started it, also after a kernel restart. `None`: not recorded when it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_a_guest: Option<bool>,
     /// True only when this kernel's own owner client opened the job locally in an owner
     /// Room (never for remote placed jobs or non-owner Rooms). Grants the running job
     /// owner-bounded gateway reach (`reach:job:<exec_id>`) while it runs.
@@ -576,11 +580,12 @@ impl RoomExecService {
         command: &[String],
         authority: Arc<dyn RoomExecAuthority>,
         acting_agent: Option<String>,
+        for_a_guest: Option<bool>,
         timeout_ms: Option<u64>,
         deadline_unix_ms: Option<u64>,
         stdin_file: Option<&str>,
     ) -> Result<String, DaemonError> {
-        self.open_launch(
+        self.open_launch_with_reach(
             session_id,
             scope,
             owner_user_id,
@@ -590,6 +595,8 @@ impl RoomExecService {
             Some(authority),
             acting_agent,
             None,
+            for_a_guest,
+            false,
             false,
             0,
             timeout_ms,
@@ -621,6 +628,7 @@ impl RoomExecService {
             authority,
             acting_agent,
             agent_run_id,
+            None,
             false,
         )
     }
@@ -636,6 +644,7 @@ impl RoomExecService {
         authority: Option<Arc<dyn RoomExecAuthority>>,
         acting_agent: Option<String>,
         agent_run_id: Option<String>,
+        for_a_guest: Option<bool>,
         owner_gateway_reach: bool,
     ) -> Result<String, DaemonError> {
         if let Some(display_command) = crate::jobs::unwrap_wire_command(command) {
@@ -648,6 +657,7 @@ impl RoomExecService {
                 authority,
                 acting_agent,
                 agent_run_id,
+                for_a_guest,
                 None,
             );
         }
@@ -661,6 +671,7 @@ impl RoomExecService {
             authority,
             acting_agent,
             agent_run_id,
+            for_a_guest,
             true,
             owner_gateway_reach,
             u64::from(needs.memory_gib.unwrap_or(0)) * 1024 * 1024 * 1024,
@@ -682,10 +693,11 @@ impl RoomExecService {
         authority: Option<Arc<dyn RoomExecAuthority>>,
         acting_agent: Option<String>,
         agent_run_id: Option<String>,
+        for_a_guest: Option<bool>,
         envelope: Option<Vec<u8>>,
     ) -> Result<String, DaemonError> {
         let launch_command = crate::jobs::wrapper_command();
-        self.open_launch(
+        self.open_launch_with_reach(
             session_id,
             session_id,
             owner_user_id,
@@ -695,7 +707,9 @@ impl RoomExecService {
             authority,
             acting_agent,
             agent_run_id,
+            for_a_guest,
             true,
+            false,
             u64::from(needs.memory_gib.unwrap_or(0)) * 1024 * 1024 * 1024,
             None,
             None,
@@ -733,6 +747,7 @@ impl RoomExecService {
             authority,
             acting_agent,
             agent_run_id,
+            None,
             job,
             false,
             minimum_memory,
@@ -755,6 +770,7 @@ impl RoomExecService {
         authority: Option<Arc<dyn RoomExecAuthority>>,
         acting_agent: Option<String>,
         agent_run_id: Option<String>,
+        for_a_guest: Option<bool>,
         job: bool,
         owner_gateway_reach: bool,
         minimum_memory: u64,
@@ -892,6 +908,7 @@ impl RoomExecService {
                 cwd,
                 command: command.to_vec(),
                 timeout_ms,
+                for_a_guest,
             },
             state: Mutex::new(ExecState::Starting),
             phase: PhaseTracker::new(exec_id.clone(), created_at),
@@ -1181,6 +1198,33 @@ impl RoomExecService {
             ExecState::Starting | ExecState::Running
         );
         running.then(|| record.intent.clone())
+    }
+
+    /// How many running jobs of agents and of the owner do not say whose words started them: they
+    /// were started before the kernel recorded it.
+    pub fn running_jobs_of_unknown_start(&self) -> usize {
+        let records: Vec<_> = self
+            .inner
+            .records
+            .lock()
+            .expect("exec records poisoned")
+            .values()
+            .filter(|record| {
+                record.job
+                    && (record.intent.agent_run_id.is_some() || record.intent.owner_gateway_reach)
+                    && record.intent.for_a_guest.is_none()
+            })
+            .cloned()
+            .collect();
+        records
+            .iter()
+            .filter(|record| {
+                matches!(
+                    *record.state.lock().expect("exec state poisoned"),
+                    ExecState::Starting | ExecState::Running
+                )
+            })
+            .count()
     }
 
     pub fn running_owner_reach_job_ids(&self) -> Vec<String> {

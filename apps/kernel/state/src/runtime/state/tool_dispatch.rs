@@ -674,6 +674,7 @@ impl KernelRuntimeState {
                 message: "an agent that answers a visitor has no tools of this computer".into(),
             });
         }
+        self.authorize_runtime_tool_for_guest_turn(auth_token, tool_name, &arguments)?;
         self.clear_satisfied_runtime_catalog_continuation_for_tool(auth_token, tool_name);
         if tool_name == super::kernel_restart_tool::TOOL {
             return self.kernel_restart_tool(auth_token, arguments).await;

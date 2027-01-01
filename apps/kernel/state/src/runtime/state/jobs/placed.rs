@@ -6,7 +6,7 @@ impl KernelRuntimeState {
     pub async fn start_placed_job(
         &self,
         task: &AgentTaskExecution,
-        wake: AgentWake,
+        mut wake: AgentWake,
         request: RunJobRequest,
     ) -> Result<serde_json::Value, DaemonError> {
         let agent = self.owned.agent_store.get_agent(&task.agent_id)?;
@@ -18,7 +18,11 @@ impl KernelRuntimeState {
                 "A placed agent runs jobs on its current machine; omit the machine argument",
             ));
         }
+        // Only this kernel knows who wrote in the turn; its word goes to the machine with the wake.
+        let for_a_guest = self.starts_work_for_a_guest(&task.agent_id);
+        wake.detail["for_a_guest"] = for_a_guest.into();
         let mut record = Record::new(&wake, request.clone(), PathBuf::new(), PathBuf::new());
+        record.for_a_guest = Some(for_a_guest);
         record.placement = JobPlacement::Remote;
         record.machine_label = Some(remote.worker_machine_id.clone());
         let driver = self.job_driver()?;

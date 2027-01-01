@@ -60,6 +60,8 @@ pub struct AgentException {
     pub id: String,
     pub group: String,
     pub agent_id: String,
+    /// Display name stored for remote or outside agents that are not in the local agent store.
+    pub agent_label: Option<String>,
     pub scope: ExceptionScope,
     pub created_at_ms: u64,
     pub uses: u64,
@@ -100,6 +102,12 @@ pub enum AgentRuleCommand {
         group: String,
         value: AgentSwitch,
     },
+    /// Ask for a group that costs money, by an agent for the owner. Refused while the group is Off and an "Always" of the
+    /// person would let a payment run without a card.
+    AskAboutSpending {
+        group: String,
+    },
+    /// Refused while the group is Off: the person turned it off after they answered the card.
     AddException(AgentException),
     EndException {
         id: String,
@@ -137,12 +145,22 @@ pub fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             owner_id TEXT NOT NULL, installation_id TEXT NOT NULL, exception_id TEXT NOT NULL,
             group_id TEXT NOT NULL, agent_id TEXT NOT NULL, scope_json TEXT NOT NULL,
             created_at_ms INTEGER NOT NULL, uses INTEGER NOT NULL DEFAULT 0, last_used_ms INTEGER,
+            agent_label TEXT,
             PRIMARY KEY(owner_id, installation_id, exception_id),
             UNIQUE(owner_id, installation_id, group_id, agent_id, scope_json));
          CREATE TABLE IF NOT EXISTS app_agent_groups (
             owner_id TEXT NOT NULL, installation_id TEXT NOT NULL, groups_json TEXT NOT NULL,
             PRIMARY KEY(owner_id, installation_id));",
-    )
+    )?;
+    let columns: Vec<String> = connection
+        .prepare("PRAGMA table_info(app_agent_exceptions)")?
+        .query_map([], |row| row.get(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !columns.iter().any(|column| column == "agent_label") {
+        connection
+            .execute_batch("ALTER TABLE app_agent_exceptions ADD COLUMN agent_label TEXT;")?;
+    }
+    Ok(())
 }
 
 const STORAGE: &str = "STORAGE_UNAVAILABLE";
@@ -192,10 +210,15 @@ impl DurableKernelStateStore {
                 },
             )?;
         }
-        let connection = self
-            .lock_connection("durable_state.app_agent_rules")
-            .map_err(|_| STORAGE)?;
-        read(&connection, owner, installation).map_err(|_| STORAGE)
+        let rules = {
+            let connection = self
+                .lock_connection("durable_state.app_agent_rules")
+                .map_err(|_| STORAGE)?;
+            read(&connection, owner, installation).map_err(|_| STORAGE)?
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        self.after_app_agent_rules_read.run();
+        Ok(rules)
     }
 }
 
@@ -276,7 +299,7 @@ fn read(connection: &Connection, owner: &str, installation: &str) -> rusqlite::R
         .collect::<rusqlite::Result<_>>()?;
     let exceptions = connection
         .prepare(
-            "SELECT exception_id, group_id, agent_id, scope_json, created_at_ms, uses, last_used_ms
+            "SELECT exception_id, group_id, agent_id, scope_json, created_at_ms, uses, last_used_ms, agent_label
              FROM app_agent_exceptions WHERE owner_id=?1 AND installation_id=?2
              ORDER BY created_at_ms, exception_id",
         )?
@@ -285,6 +308,7 @@ fn read(connection: &Connection, owner: &str, installation: &str) -> rusqlite::R
                 id: row.get(0)?,
                 group: row.get(1)?,
                 agent_id: row.get(2)?,
+                agent_label: row.get(7)?,
                 scope: serde_json::from_str(&row.get::<_, String>(3)?).map_err(corrupt)?,
                 created_at_ms: row.get::<_, i64>(4)? as u64,
                 uses: row.get::<_, i64>(5)? as u64,
@@ -369,7 +393,24 @@ fn apply(
                 }
             }
         }
+        AgentRuleCommand::AskAboutSpending { group } => {
+            let rules = read(&transaction, owner, installation).map_err(storage)?;
+            if rules.switches.get(&group) == Some(&AgentSwitch::Off)
+                && rules
+                    .exceptions
+                    .iter()
+                    .any(|exception| exception.group == group)
+            {
+                return Err("PERSON_ONLY");
+            }
+            set_switch(&transaction, owner, installation, &group, AgentSwitch::Ask)
+                .map_err(storage)?
+        }
         AgentRuleCommand::AddException(exception) => {
+            let rules = read(&transaction, owner, installation).map_err(storage)?;
+            if rules.switches.get(&exception.group) == Some(&AgentSwitch::Off) {
+                return Err("TURNED_OFF");
+            }
             add_exception(&transaction, owner, installation, exception).map_err(storage)?
         }
         AgentRuleCommand::EndException { id } => transaction
@@ -379,11 +420,16 @@ fn apply(
                 params![owner, installation, id],
             )
             .map_err(storage)?,
-        // The person took the exception back since it was read: the call asks.
+        // The person took the exception back or turned its group off since it was read: the call
+        // reads their rules again.
         AgentRuleCommand::CountUse { id, now_ms } => transaction
             .execute(
                 "UPDATE app_agent_exceptions SET uses=uses+1, last_used_ms=?4
-                 WHERE owner_id=?1 AND installation_id=?2 AND exception_id=?3",
+                 WHERE owner_id=?1 AND installation_id=?2 AND exception_id=?3
+                   AND NOT EXISTS (
+                     SELECT 1 FROM app_agent_rules AS rule
+                     WHERE rule.owner_id=?1 AND rule.installation_id=?2
+                       AND rule.group_id=app_agent_exceptions.group_id AND rule.value='off')",
                 params![owner, installation, id, now_ms as i64],
             )
             .map_err(storage)?,
@@ -421,8 +467,8 @@ fn add_exception(
     let scope = serde_json::to_string(&exception.scope).map_err(corrupt)?;
     let added = connection.execute(
         "INSERT OR REPLACE INTO app_agent_exceptions
-           (owner_id, installation_id, exception_id, group_id, agent_id, scope_json, created_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+           (owner_id, installation_id, exception_id, group_id, agent_id, scope_json, created_at_ms, agent_label)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             owner,
             installation,
@@ -430,7 +476,8 @@ fn add_exception(
             exception.group,
             exception.agent_id,
             scope,
-            exception.created_at_ms as i64
+            exception.created_at_ms as i64,
+            exception.agent_label,
         ],
     )?;
     connection.execute(

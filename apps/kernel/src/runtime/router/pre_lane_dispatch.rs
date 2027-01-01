@@ -231,7 +231,14 @@ impl CommandRouter {
             self.select_pre_lane_request(request, caller_user_id, command.session_id.as_deref())
         {
             if let Some(response) = handler.await? {
-                return Ok(Some(response));
+                return self
+                    .redact_result_for_user(
+                        Ok(response),
+                        view_user_id,
+                        caller_user_id,
+                        self.answer_reader(command),
+                    )
+                    .map(Some);
             }
         }
         if let Some(response) = projected_session_inspection_response(

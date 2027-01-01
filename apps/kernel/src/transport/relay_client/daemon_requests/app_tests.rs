@@ -217,6 +217,27 @@ pub(crate) async fn forwarded_answer_asked(
     person_asked: bool,
     request: LocalDaemonRequest,
 ) -> Result<serde_json::Value, String> {
+    let sender = crate::local::OnBehalfOf {
+        origin_kernel: "origin-kernel".into(),
+        origin_name: None,
+        grant_id: grant_id.into(),
+        harness: "claude".into(),
+        assistant: false,
+        person_asked,
+        owners_consent: None,
+        agent_id: None,
+    };
+    forwarded_answer_to(router, owner, &sender, command_id, request).await
+}
+
+/// The same for whoever `sender` says it is.
+pub(crate) async fn forwarded_answer_to(
+    router: &CommandRouter,
+    owner: &str,
+    sender: &crate::local::OnBehalfOf,
+    command_id: &str,
+    request: LocalDaemonRequest,
+) -> Result<serde_json::Value, String> {
     let outcome = dispatch_on_behalf_of(
         router,
         &AtomicU64::new(1),
@@ -225,14 +246,7 @@ pub(crate) async fn forwarded_answer_asked(
         request,
         Some(command_id.to_owned()),
         &CommandResultCache::default(),
-        &crate::local::OnBehalfOf {
-            origin_kernel: "origin-kernel".into(),
-            origin_name: None,
-            grant_id: grant_id.into(),
-            harness: "claude".into(),
-            assistant: false,
-            person_asked,
-        },
+        sender,
         "paired-gateway-key",
     )
     .await;
@@ -1874,6 +1888,8 @@ async fn a_decision_answered_through_the_gateway_is_the_external_agents() {
         harness: "claude".into(),
         assistant: false,
         person_asked: false,
+        owners_consent: None,
+        agent_id: None,
     };
     let outcome = dispatch_on_behalf_of(
         &router,
@@ -1925,6 +1941,8 @@ async fn the_persons_app_views_forwarded_for_an_agent_are_the_agents() {
             harness: "codex".into(),
             assistant: false,
             person_asked: false,
+            owners_consent: None,
+            agent_id: None,
         };
         // The paired gateway's terminal class, as a forwarded request arrives.
         let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
@@ -1990,6 +2008,8 @@ async fn the_persons_app_views_forwarded_for_an_assistant_are_the_assistants() {
             harness: "codex".into(),
             assistant,
             person_asked: false,
+            owners_consent: None,
+            agent_id: None,
         };
         let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
         terminal.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
@@ -2059,6 +2079,8 @@ async fn a_remote_assistants_app_call_is_one_receipt_in_the_gateway_ledger() {
         harness: "codex".into(),
         assistant: true,
         person_asked: false,
+        owners_consent: Some(true),
+        agent_id: None,
     };
     let forward = |command_id: &str, request: LocalDaemonRequest| {
         let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
@@ -2188,6 +2210,8 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             harness: "claude".into(),
             assistant: false,
             person_asked: false,
+            owners_consent: None,
+            agent_id: None,
         };
         for (label, req) in [
             ("send", send_req.clone()),
@@ -2252,6 +2276,8 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             harness: "claude".into(),
             assistant: false,
             person_asked: false,
+            owners_consent: None,
+            agent_id: None,
         };
         if index == 1 {
             crate::runtime::state::agent_texts::set_for_test(
@@ -2300,6 +2326,8 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
         harness: "claude".into(),
         assistant: false,
         person_asked: false,
+        owners_consent: None,
+        agent_id: None,
     };
     for switch in [AgentSwitch::Allow, AgentSwitch::Off] {
         crate::runtime::state::agent_texts::set_for_test(&state, switch);
@@ -2341,6 +2369,8 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             harness: "claude".into(),
             assistant: false,
             person_asked: false,
+            owners_consent: None,
+            agent_id: None,
         };
         let status_outcome = dispatch_on_behalf_of(
             &router,
@@ -2398,23 +2428,81 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
         }
     }
 
-    // Origin half (authorize_gateway_request): an approved grant forwards a text but never the
-    // rules or a proposal, while owner: stays allowed for all of them.
+    // Origin half (authorize_gateway_request) — row 2776 / 2823: an owner-accepted ExternalAgent
+    // grant forwards texts and non-paid Messages rules, while ProposeAgentReply, a guest's grant,
+    // and paid-number rules stay refused; owner: stays allowed for all of them.
     let grant = state.insert_access_grant_for_test(session.id());
+    let holder = crate::runtime::kernel_access::process::inspect(std::process::id())
+        .unwrap()
+        .0;
+    let guest_grant = state.insert_access_grant_held_by_for_test(holder, "guest-user");
     assert!(
         state.authorize_gateway_request(&grant, &send_req).is_ok(),
         "the approved agent's text is admitted at the origin"
     );
+    assert!(
+        state
+            .authorize_gateway_request(&grant, &set_rules_req)
+            .is_ok(),
+        "an owner-accepted ExternalAgent grant forwards SetRules at the origin"
+    );
+    let propose_err = state
+        .authorize_gateway_request(&grant, &propose_req)
+        .expect_err("origin gateway must still refuse ExternalAgent proposals");
+    assert_eq!(
+        crate::runtime::kernel_access::Refusal::of(&propose_err),
+        crate::runtime::kernel_access::Refusal::HumanOnly
+    );
+    let guest_err = state
+        .authorize_gateway_request(&guest_grant, &set_rules_req)
+        .expect_err("origin gateway must refuse a guest's grant on SetRules");
+    assert_eq!(
+        crate::runtime::kernel_access::Refusal::of(&guest_err),
+        crate::runtime::kernel_access::Refusal::HumanOnly
+    );
+    // Paid-number rule stays person-only even for an owner-accepted ExternalAgent.
+    let paid_rules_req = LocalDaemonRequest::Messages(MessagesRequest {
+        command: MessagesCommand::SetRules {
+            rules: MessagesRules {
+                default_rule: SmsRule {
+                    mode: SmsAutoReplyMode::Off,
+                    instruction: String::new(),
+                },
+                contact_rules: vec![SmsContactRule {
+                    peer: "+19005551234".into(),
+                    mode: SmsAutoReplyMode::AutoReply,
+                    instruction: String::new(),
+                }],
+                default_agent: Some(MessagesAgentRef {
+                    session_id: session.id().to_string(),
+                    agent_id: agent.id().to_string(),
+                }),
+            },
+        },
+    });
+    let paid_caller = KernelCaller {
+        caller_id: grant.clone(),
+        user_id: Some(owner.clone()),
+        connection_class: Some(crate::local::KernelConnectionClass::ExternalAgent),
+        ..Default::default()
+    };
+    let paid_cmd = crate::runtime::command::KernelCommand::from_local_request_with_caller(
+        "ext-paid-rule",
+        crate::runtime::command::KernelCommandSource::LocalIpc,
+        paid_caller,
+        None,
+        None,
+        &paid_rules_req,
+    );
+    let paid_err = router
+        .dispatch(paid_cmd, paid_rules_req)
+        .await
+        .expect_err("paid-number rule must stay person-only for accepted outside agent");
+    assert!(
+        paid_err.to_string().contains("+19005551234"),
+        "expected paid-number refusal: {paid_err}"
+    );
     for req in [&send_req, &set_rules_req, &propose_req] {
-        if !crate::runtime::state::is_sms_send(req) {
-            let err = state
-                .authorize_gateway_request(&grant, req)
-                .expect_err("origin gateway must refuse ExternalAgent rule writes and proposals");
-            assert_eq!(
-                crate::runtime::kernel_access::Refusal::of(&err),
-                crate::runtime::kernel_access::Refusal::HumanOnly
-            );
-        }
         let owner_grant = format!(
             "{}{owner}",
             crate::runtime::state::reach::OWNER_GRANT_PREFIX
@@ -2448,7 +2536,7 @@ async fn row_1628_forwarded_assistant_origin_is_recorded_on_target_kernel() {
             terminal_type: Some(crate::local::TerminalType::Cli),
         });
 
-    // Ordinary forwarded Room agent (assistant: false) stays refused.
+    // An agent whose machine does not say who wrote (older than `owners_consent`) stays refused.
     let sitter_origin = crate::local::OnBehalfOf {
         origin_kernel: "kernel-origin".into(),
         origin_name: Some("Studio/main".into()),
@@ -2456,6 +2544,8 @@ async fn row_1628_forwarded_assistant_origin_is_recorded_on_target_kernel() {
         harness: "claude".into(),
         assistant: false,
         person_asked: false,
+        owners_consent: None,
+        agent_id: None,
     };
     let refused = dispatch_on_behalf_of(
         &router,
@@ -2476,6 +2566,53 @@ async fn row_1628_forwarded_assistant_origin_is_recorded_on_target_kernel() {
         }
     }
 
+    // Row 2823: taken when its machine says that nobody but the person asked for it.
+    let agents_client =
+        LocalDaemonRequest::RecordPairedClient(crate::local::RecordPairedClientRequest {
+            client_id: "forwarded-agents-cli".into(),
+            public_key_thumbprint: "d".repeat(64),
+            alias: None,
+            paired_at_ms: None,
+            terminal_type: Some(crate::local::TerminalType::Cli),
+        });
+    for (owners_consent, person_asked) in [(false, false), (true, false), (true, true)] {
+        let sender = crate::local::OnBehalfOf {
+            person_asked,
+            owners_consent: Some(owners_consent),
+            ..sitter_origin.clone()
+        };
+        let outcome = dispatch_on_behalf_of(
+            &router,
+            &AtomicU64::new(1),
+            KernelCaller::for_relay_request(Some(caller(&owner)))
+                .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+            agents_client.clone(),
+            Some(format!("gw-r2823-{owners_consent}-{person_asked}")),
+            &CommandResultCache::default(),
+            &sender,
+            "paired-gateway-key",
+        )
+        .await;
+        match outcome {
+            RelayDispatchOutcome::RelayError(_) if !person_asked => {}
+            RelayDispatchOutcome::Response(value) if person_asked => {
+                let by = value["PairedClientRecorded"]["client"]["approved_by"]
+                    .as_str()
+                    .expect("the paired client names the agent");
+                assert!(
+                    by.starts_with("Agent on ") && by.contains("reach:run-sitter-1"),
+                    "{by}"
+                );
+            }
+            RelayDispatchOutcome::RelayError(error) => {
+                panic!("an agent of the owner pairs from another machine: {error:?}")
+            }
+            RelayDispatchOutcome::Response(value) => {
+                panic!("paired, and the person had not asked for it: {value}")
+            }
+        }
+    }
+
     // Forwarded Assistant (assistant: true) succeeds and stores its forwarded origin on the target kernel.
     let assistant_origin = crate::local::OnBehalfOf {
         origin_kernel: "kernel-origin".into(),
@@ -2483,7 +2620,9 @@ async fn row_1628_forwarded_assistant_origin_is_recorded_on_target_kernel() {
         grant_id: "reach:run-assistant-1".into(),
         harness: "claude".into(),
         assistant: true,
-        person_asked: false,
+        person_asked: true,
+        owners_consent: Some(true),
+        agent_id: None,
     };
     let recorded = dispatch_on_behalf_of(
         &router,
@@ -2582,6 +2721,8 @@ async fn a_forwarded_dismissal_of_a_sign_in_notice_names_the_agent() {
             harness: "Garden/planner (Chariox agent)".into(),
             assistant: false,
             person_asked: false,
+            owners_consent: None,
+            agent_id: None,
         };
         let request =
             LocalDaemonRequest::SetInboxCardState(crate::local::SetInboxCardStateRequest {

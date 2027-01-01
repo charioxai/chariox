@@ -882,6 +882,130 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
 }
 
 #[test]
+fn messages_background_job_preserves_its_start_origin_across_turn_changes() {
+    for (for_a_guest, writes_later) in [
+        (false, crate::session::PromptWriter::Guest),
+        (true, crate::session::PromptWriter::Person),
+    ] {
+        let harness = LocalRouterTestHarness::new();
+        let state = harness.runtime_state();
+        let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+        state.set_messages_backend(backend);
+        let request = harness.fixture_session_request(if for_a_guest {
+            "messages-job-guest-origin"
+        } else {
+            "messages-job-owner-origin"
+        });
+        let workspace = std::path::PathBuf::from(&request.workspace_id);
+        let (session, agent) = harness.with_app_mut(|app| {
+            crate::app::KernelSessionService::new(app)
+                .create_session(request)
+                .unwrap()
+        });
+        harness.launch_workflow_test_provider(session.id(), agent.id());
+        let run = harness.wait_for_active_provider_run(session.id());
+        let owner = agent.owner_user_id().to_string();
+
+        let argv = vec!["/bin/sh".to_string(), "-c".into(), "exec sleep 60".into()];
+        let input = serde_json::json!({
+            "argv": argv,
+            "env": {},
+            "job_id": if for_a_guest { "job-msg-guest" } else { "job-msg-owner" },
+        })
+        .to_string()
+            + "\n";
+        let exec_id = harness
+            .block_on_test_task(async {
+                state.room_execs().open_enveloped_job_as(
+                    session.id(),
+                    &owner,
+                    &workspace,
+                    &argv,
+                    &crate::local::JobNeeds::default(),
+                    Some(Arc::new(state.clone())),
+                    Some(agent.id().to_string()),
+                    Some(run.clone()),
+                    Some(for_a_guest),
+                    Some(input.into_bytes()),
+                )
+            })
+            .unwrap();
+
+        harness.with_app_mut(|app| {
+            let attachment = crate::app::KernelSessionService::new(app)
+                .attach(crate::attachment::AttachRequest::for_user(
+                    session.id(),
+                    format!("client-{writes_later:?}"),
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                    if writes_later == crate::session::PromptWriter::Person {
+                        owner.clone()
+                    } else {
+                        "guest-writer".into()
+                    },
+                ))
+                .unwrap();
+            let prompt_id = app.sessions_mut().reserve_prompt_id();
+            let turn = crate::session::PromptQueueItem::new(
+                prompt_id,
+                attachment.id(),
+                agent.id(),
+                "check messages",
+                crate::session::PromptStatus::Queued,
+            );
+            app.prompt_owner_submit_prepared_prompt(session.id(), turn, false)
+                .unwrap();
+        });
+        state
+            .note_someone_writes(session.id(), agent.id(), Ok((writes_later, None)))
+            .expect("turn is active");
+
+        let dispatch_status = |work: Option<&str>| {
+            let mut caller = crate::runtime::command::KernelCaller::default()
+                .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
+            caller.caller_id = format!("reach:{run}");
+            caller.user_id = Some(owner.clone());
+            caller.background_work = work.map(str::to_owned);
+            harness.dispatch_with_caller(
+                LocalDaemonRequest::Messages(MessagesRequest {
+                    command: MessagesCommand::Status,
+                }),
+                caller,
+            )
+        };
+
+        if for_a_guest {
+            let parent_owner_status = dispatch_status(None)
+                .expect("parent agent on an owner turn retains Messages status access");
+            assert!(matches!(
+                parent_owner_status,
+                LocalDaemonResponse::Messages {
+                    result: MessagesResult::Status { .. },
+                }
+            ));
+            assert!(
+                dispatch_status(Some(&exec_id)).is_err(),
+                "guest-started job stays refused Messages status after owner writes to parent"
+            );
+        } else {
+            assert!(
+                dispatch_status(None).is_err(),
+                "parent agent on a guest turn is refused Messages status"
+            );
+            let owner_job_status = dispatch_status(Some(&exec_id))
+                .expect("owner-started job keeps Messages status after guest writes to parent");
+            assert!(matches!(
+                owner_job_status,
+                LocalDaemonResponse::Messages {
+                    result: MessagesResult::Status { .. },
+                }
+            ));
+        }
+
+        let _ = state.room_execs().cancel(session.id(), &exec_id);
+    }
+}
+
+#[test]
 fn messages_text_without_a_time_is_unread_but_never_announced_as_new() {
     let harness = LocalRouterTestHarness::new();
     let state = harness.runtime_state();
@@ -1503,10 +1627,12 @@ fn card_276_agent_text_sends_by_default_while_paid_locked_and_stored_rules_hold(
     assert_eq!(rig.backend.sent_messages().len(), 1);
 }
 
-/// Every way an agent can send a change of the switch, none of which may loosen it.
+/// Every way an agent can send a change of the switch. An agent of the owner and an outside one they
+/// accepted may loosen it (row 2776), also a helper; nobody may on a guest's words, or on another
+/// machine that does not say whose words they are.
 #[test]
-fn row_1628_no_agent_loosens_the_switch_whichever_way_it_asks() {
-    use crate::local::{AppRequestErrorCode, KernelConnectionClass};
+fn row_1628_the_owners_agents_change_the_switch_whichever_way_they_ask_but_never_for_a_guest() {
+    use crate::local::KernelConnectionClass;
     use crate::runtime::command::KernelCaller;
     use crate::transport::relay_client::forwarded_answer;
 
@@ -1560,72 +1686,138 @@ fn row_1628_no_agent_loosens_the_switch_whichever_way_it_asks() {
         ),
     ];
 
-    // Every way is tried, also after one that got through.
-    let mut got_through: Vec<String> = Vec::new();
-    let mut check = |who: &str, from, looser, refused: bool| {
-        if !refused || rig.agent_texts() != from {
-            got_through.push(format!("{who}: {from:?} to {looser:?}"));
+    // Who got the switch from `from` to `looser`; every way is tried.
+    let state = rig.harness.runtime_state();
+    let who_loosens = |from: AgentSwitch, looser: AgentSwitch| {
+        let mut done: Vec<&str> = Vec::new();
+        for (who, caller) in &here {
             rig.set_agent_texts(from);
+            let answer = rig
+                .harness
+                .dispatch_with_caller(agent_texts_change(looser), caller.clone());
+            if answer.is_ok_and(|answer| switch_in(&answer).is_ok()) {
+                done.push(who);
+            }
+            let expected = if done.last() == Some(who) {
+                looser
+            } else {
+                from
+            };
+            assert_eq!(rig.agent_texts(), expected, "{who}");
         }
+        let word = if looser == AgentSwitch::Ask {
+            "ask"
+        } else {
+            "allow"
+        };
+        for (who, token) in [
+            ("a typed command", &token),
+            ("a sub-agent's typed command", &sub_token),
+        ] {
+            rig.set_agent_texts(from);
+            let typed =
+                rig.room_command(token, &format!("app agents {word} {AGENT_TEXTS_ID} send"));
+            if typed.ok {
+                done.push(who);
+            }
+            let expected = if typed.ok { looser } else { from };
+            assert_eq!(rig.agent_texts(), expected, "{who}");
+        }
+        done
     };
-    for from in [AgentSwitch::Ask, AgentSwitch::Off] {
-        rig.set_agent_texts(from);
-        for looser in [AgentSwitch::Allow, AgentSwitch::Ask] {
-            if looser >= from {
-                continue;
-            }
-            for (who, caller) in &here {
-                let answer = rig
-                    .harness
-                    .dispatch_with_caller(agent_texts_change(looser), caller.clone());
-                let refused = answer.map_or(true, |answer| {
-                    switch_in(&answer) == Err(AppRequestErrorCode::PersonOnly)
-                });
-                check(who, from, looser, refused);
-            }
-            for (who, token) in [
-                ("a typed command", &token),
-                ("a sub-agent's typed command", &sub_token),
-            ] {
-                let word = if looser == AgentSwitch::Ask {
-                    "ask"
-                } else {
-                    "allow"
-                };
-                let typed =
-                    rig.room_command(token, &format!("app agents {word} {AGENT_TEXTS_ID} send"));
-                check(who, from, looser, !typed.ok);
-            }
-            for (index, forwarded_as) in ["reach:remote-run", "sudo:remote-window", "outside-grant"]
-                .into_iter()
-                .enumerate()
-            {
-                let router = rig.harness.router_for_test();
-                let command = format!("loosen-{from:?}-{looser:?}-{index}");
-                let owner = rig.owner.clone();
-                let answer = rig.harness.block_on_test_task(async move {
-                    forwarded_answer(
-                        &router,
-                        &owner,
-                        forwarded_as,
-                        &command,
-                        agent_texts_change(looser),
-                    )
-                    .await
-                });
-                let refused = answer.map_or(true, |answer| {
-                    answer["AppRequestFailed"]["code"] == "person_only"
-                });
-                let who = format!("another machine as {forwarded_as}");
-                check(&who, from, looser, refused);
-            }
+    let changes = [
+        (AgentSwitch::Ask, AgentSwitch::Allow),
+        (AgentSwitch::Off, AgentSwitch::Allow),
+        (AgentSwitch::Off, AgentSwitch::Ask),
+    ];
+    for (from, looser) in changes {
+        assert_eq!(
+            who_loosens(from, looser),
+            [
+                "its request",
+                "its shell",
+                "a sub-agent",
+                "an Assistant",
+                "an outside agent",
+            ],
+            "{from:?} to {looser:?}"
+        );
+        for (index, forwarded_as) in ["reach:remote-run", "sudo:remote-window", "outside-grant"]
+            .into_iter()
+            .enumerate()
+        {
+            rig.set_agent_texts(from);
+            let router = rig.harness.router_for_test();
+            let command = format!("loosen-{from:?}-{looser:?}-{index}");
+            let owner = rig.owner.clone();
+            let answer = rig.harness.block_on_test_task(async move {
+                forwarded_answer(
+                    &router,
+                    &owner,
+                    forwarded_as,
+                    &command,
+                    agent_texts_change(looser),
+                )
+                .await
+            });
+            assert_eq!(
+                answer.unwrap()["AppRequestFailed"]["code"],
+                "person_only",
+                "another machine that does not say who asked, as {forwarded_as}"
+            );
+            assert_eq!(rig.agent_texts(), from);
         }
     }
 
-    assert_eq!(got_through, Vec::<String>::new());
+    for agent in [&rig.agent, &sub_agent] {
+        rig.harness.with_app_mut(|app| {
+            crate::test_support::admit_room_test_turn(app, &rig.session, agent)
+        });
+        state
+            .note_someone_writes(
+                &rig.session,
+                agent,
+                Ok((crate::session::PromptWriter::Guest, None)),
+            )
+            .expect("the turn runs");
+    }
+    state
+        .revoke_kernel_access(Some(&rig.owner), Some(&grant), "test_done")
+        .unwrap();
+    for (from, looser) in changes {
+        assert_eq!(
+            who_loosens(from, looser),
+            Vec::<&str>::new(),
+            "{from:?} to {looser:?} on a guest's words, or after the acceptance ended"
+        );
+    }
 
-    // An agent may make it stricter.
+    // On a guest's words, an agent cannot change owner App rules in either direction.
     rig.set_agent_texts(AgentSwitch::Ask);
+    let refused = rig
+        .harness
+        .dispatch_with_caller(agent_texts_change(AgentSwitch::Off), here[0].1.clone());
+    assert!(
+        refused
+            .as_ref()
+            .map_or(true, |resp| switch_in(resp).is_err()),
+        "guest turn cannot change chariox:texts switch even to make it stricter: {refused:?}"
+    );
+    assert_eq!(rig.agent_texts(), AgentSwitch::Ask);
+
+    // On an owner's turn, an agent may make it stricter.
+    rig.harness.with_app_mut(|app| {
+        app.complete_active_prompt(&rig.session, &rig.agent, None)
+            .unwrap();
+        crate::test_support::admit_room_test_turn(app, &rig.session, &rig.agent);
+    });
+    state
+        .note_someone_writes(
+            &rig.session,
+            &rig.agent,
+            Ok((crate::session::PromptWriter::Person, None)),
+        )
+        .expect("owner turn runs");
     let answer = rig
         .harness
         .dispatch_with_caller(agent_texts_change(AgentSwitch::Off), here[0].1.clone())
@@ -1883,6 +2075,7 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
 
 #[test]
 fn messages_agent_cannot_grant_itself_standing_send() {
+    // The agent belongs to a login that is not the owner of this machine.
     let rig = SendPreviewRig::new();
     crate::runtime::state::agent_texts::set_for_test(
         &rig.harness.runtime_state(),
@@ -2128,14 +2321,23 @@ fn an_approved_external_agent_texts_under_the_persons_switch_until_its_grant_end
     );
     assert_eq!(rig.backend.sent_messages().len(), 2, "sent once");
 
-    // The grant names one owner, and standing rules would outlive it.
+    // The grant names one owner.
     assert!(as_external("someone-else", send("Not theirs")).is_err());
+    // It sets the owner's rules (row 2776); a proposal is a Room agent's own card.
     let rules = LocalDaemonRequest::Messages(MessagesRequest {
         command: MessagesCommand::SetRules {
             rules: Default::default(),
         },
     });
-    assert!(state.authorize_external_request(&grant, &rules).is_err());
+    as_external(&rig.owner, rules.clone()).expect("an accepted agent sets the owner's rules");
+    assert!(as_external("someone-else", rules.clone()).is_err());
+    let proposal = LocalDaemonRequest::Messages(MessagesRequest {
+        command: MessagesCommand::ProposeAgentReply {
+            thread_id: "sms-thread-1".into(),
+            body: "Proposed".into(),
+        },
+    });
+    assert!(state.authorize_external_request(&grant, &proposal).is_err());
 
     state
         .revoke_kernel_access(Some(&rig.owner), Some(&grant), "test_done")
@@ -2144,6 +2346,7 @@ fn an_approved_external_agent_texts_under_the_persons_switch_until_its_grant_end
         .authorize_external_request(&grant, &send("After"))
         .is_err());
     assert!(as_external(&rig.owner, send("After")).is_err());
+    assert!(as_external(&rig.owner, rules).is_err());
     assert_eq!(
         rig.backend.sent_messages().len(),
         2,
@@ -2153,6 +2356,7 @@ fn an_approved_external_agent_texts_under_the_persons_switch_until_its_grant_end
 
 #[test]
 fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
+    // The agent belongs to a login that is not the owner of this machine.
     let rig = SendPreviewRig::new();
     crate::runtime::state::agent_texts::set_for_test(
         &rig.harness.runtime_state(),

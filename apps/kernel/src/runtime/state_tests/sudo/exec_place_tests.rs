@@ -151,6 +151,8 @@ async fn a_gateway_cannot_ask_this_kernel_to_place_a_launch() {
         harness: "claude".into(),
         assistant: false,
         person_asked: false,
+        owners_consent: None,
+        agent_id: None,
     };
     let refusal = f
         .state

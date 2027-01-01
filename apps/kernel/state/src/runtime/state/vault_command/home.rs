@@ -117,6 +117,8 @@ impl KernelRuntimeState {
         home: &RemoteExtensionInvocationContext,
     ) -> Result<VaultActor, DaemonError> {
         let agent = self.authorize_home_credential_context(home)?;
+        self.require_owners_consent_of_agent(agent.id())
+            .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
         let session = self
             .owned
             .session_store

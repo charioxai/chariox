@@ -147,11 +147,13 @@ impl ProviderProcessService {
                     });
                 }
             }
-            if let Some((id, token, settings_stale)) = crate::hot_reload::claim_provider_run(
-                run.session_id(),
-                run.agent_instance_id(),
-                run.adapter_key(),
-            ) {
+            if let Some((id, token, settings_stale, took_guest_words_since_owner_turn)) =
+                crate::hot_reload::claim_provider_run(
+                    run.session_id(),
+                    run.agent_instance_id(),
+                    run.adapter_key(),
+                )
+            {
                 let endpoint = crate::hot_reload::adopting_codex_endpoint(&id);
                 let hook_files = crate::hot_reload::adopting_claude_hook_files_root(&id);
                 outcome.run.adopt_handed_over_identity(id, token, endpoint);
@@ -160,6 +162,9 @@ impl ProviderProcessService {
                 }
                 if settings_stale {
                     outcome.run.mark_settings_stale();
+                }
+                if took_guest_words_since_owner_turn {
+                    outcome.run.set_took_guest_words_since_owner_turn(true);
                 }
             } else if let Some(id) = crate::hot_reload::claim_leased_run(
                 run.session_id(),
@@ -434,6 +439,24 @@ impl ProviderProcessService {
                 && run.state() != ProviderRunState::Ended
             {
                 run.mark_settings_stale();
+            }
+        }
+    }
+
+    /// Updates whether the agent's non-ended provider runs have taken in a guest's words since
+    /// starting or since the owner's last own turn began.
+    pub fn set_agent_took_guest_words_since_owner_turn(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        value: bool,
+    ) {
+        for run in self.runs.values_mut() {
+            if run.session_id() == session_id
+                && run.agent_instance_id() == Some(agent_id)
+                && run.state() != ProviderRunState::Ended
+            {
+                run.set_took_guest_words_since_owner_turn(value);
             }
         }
     }

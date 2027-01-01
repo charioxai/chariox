@@ -169,7 +169,7 @@ impl KernelRuntimeState {
                 ));
             }
         }
-        if let Some((actor, request)) = self.room_request_origin.as_ref() {
+        if let Some((actor, request)) = self.room_request_origin.as_deref() {
             self.authorize_room_agent_request(actor, request)?;
             self.owned
                 .ensure_workflow_request_controlled_by_metaagent(request, actor)?;

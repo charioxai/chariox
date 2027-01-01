@@ -207,6 +207,12 @@ impl KernelRuntimeState {
                     ),
                 }),
             );
+            if task.for_a_guest
+                || agent.works_for_a_guest()
+                || !self.acts_for_kernel_owner(agent.owner_user_id())
+            {
+                event.payload["for_a_guest"] = true.into();
+            }
             event.urgent = true;
             self.owned
                 .durable_state_store

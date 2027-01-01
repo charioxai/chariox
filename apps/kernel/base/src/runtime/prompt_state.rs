@@ -370,6 +370,8 @@ pub struct PromptStateOwner {
     /// finished task that waited for the agent to be between turns publishes without waiting for
     /// another ledger commit.
     prompt_cleared: Arc<tokio::sync::Notify>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub after_active_prompt_read: crate::test_support::AfterRead,
 }
 
 #[derive(Debug, Default)]
@@ -867,11 +869,15 @@ impl PromptStateOwner {
         session: &RuntimeSession,
         agent_id: &str,
     ) -> Option<PromptQueueItem> {
-        crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ensure_agent_state(session, agent_id)
-            .active_prompt
-            .clone()
+        let active_prompt =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ensure_agent_state(session, agent_id)
+                .active_prompt
+                .clone();
+        #[cfg(any(test, feature = "test-support"))]
+        self.after_active_prompt_read.run();
+        active_prompt
     }
 
     /// What the agent's turn authority holds, for a log line that explains a refused tool call:
@@ -2817,8 +2823,8 @@ impl PromptStateOwner {
         queue.insert(position.min(queue.len()), prompt);
     }
 
-    /// The person or a guest writes into the agent's running turn: `Ok` names that turn (`None`: whichever runs),
-    /// `Err` a waiting message sent into it, which counts for whoever wrote it.
+    /// The person, a guest or another agent writes into the agent's running turn: `Ok` names that turn (`None`:
+    /// whichever runs), `Err` a waiting message sent into it, which counts for whoever wrote it.
     pub fn mark_turn_written_by(
         &self,
         session: &RuntimeSession,
@@ -2877,7 +2883,7 @@ impl PromptStateOwner {
         session: &RuntimeSession,
         agent_id: &str,
         prompt_id: &str,
-        guest_at_ms: Option<u64>,
+        writer: Option<(crate::session::PromptWriter, u64)>,
     ) {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
@@ -2889,8 +2895,8 @@ impl PromptStateOwner {
             .find(|queued| queued.id() == prompt_id)
         {
             queued.mark_not_the_persons();
-            if let Some(at_ms) = guest_at_ms {
-                queued.mark_written_by(crate::session::PromptWriter::Guest, at_ms);
+            if let Some((writer, at_ms)) = writer {
+                queued.mark_written_by(writer, at_ms);
             }
         }
     }
@@ -4764,7 +4770,8 @@ mod tests {
     }
 }
 
-/// A turn that the person or a guest wrote into, and the mark to take back if their message does not arrive there.
+/// A turn that the person, a guest or another agent wrote into, and the mark to take back if their message does not
+/// arrive there.
 #[derive(Debug)]
 pub struct WroteInTurn {
     turn: String,
@@ -4774,13 +4781,16 @@ pub struct WroteInTurn {
 
 impl WroteInTurn {
     /// Whether the mark stays when the delivery ended so (`Ok`: whether the message is in the turn). In doubt the turn
-    /// gets no words of a call: the person's mark goes unless the message may be there, a guest's only when it surely
-    /// is not.
+    /// gets no words of a call and pairs nothing: the person's mark goes unless the message may be there, another's
+    /// only when it surely is not.
     pub fn stays(&self, delivered: Result<bool, &DaemonError>) -> bool {
         match (delivered, self.writer) {
             (Ok(arrived), _) => arrived,
             (Err(error), crate::session::PromptWriter::Person) => error.steer_may_have_arrived(),
-            (Err(error), crate::session::PromptWriter::Guest) => !error.steer_was_refused(),
+            (
+                Err(error),
+                crate::session::PromptWriter::Guest | crate::session::PromptWriter::Agent,
+            ) => !error.steer_was_refused(),
         }
     }
 }

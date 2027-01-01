@@ -1857,9 +1857,12 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             };
             if let Some(reach) = &reach {
                 if agent_live.is_some() {
-                    if let Err(error) = router
-                        .runtime_state()
+                    let state = router.runtime_state();
+                    if let Err(error) = state
                         .authorize_reach_request_policy(&reach.id, &request)
+                        .and_then(|()| {
+                            state.refuse_owners_rights_to_guests_work(&command.caller, &request)
+                        })
                     {
                         let _ = try_send_outgoing_frame(
                             outgoing_tx,

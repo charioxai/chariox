@@ -206,6 +206,22 @@ impl KernelRuntimeState {
             })
     }
 
+    /// The agent of this kernel whose current run is `run_id` on its worker, by that worker's own
+    /// name for the run.
+    pub fn agent_whose_run_is_elsewhere(&self, run_id: &str) -> Option<String> {
+        self.owned
+            .agent_store
+            .list_agents()
+            .into_iter()
+            .find(|agent| {
+                agent.remote_execution().is_some_and(|remote| {
+                    remote.active_worker_provider_run_id.as_deref() == Some(run_id)
+                })
+            })
+            .or_else(|| self.leased_agent_for_projected_run(run_id))
+            .map(|agent| agent.id().to_owned())
+    }
+
     /// Home: the live window for a forwarded kernel request from a worker of another account
     /// (row 405 grants owner reach only from the owner's own workers). The forwarded context
     /// already names the current lease, worker run and running home prompt; the window must be

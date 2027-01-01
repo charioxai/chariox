@@ -189,7 +189,14 @@ impl KernelRuntimeState {
         let (state, agent) = (self, &agent);
         let run = |tool: String, input: Value, approved: bool| async move {
             #[cfg(any(test, feature = "test-support"))]
-            if let Some(answer) = test_backend::answer(&context.session, &tool, &input, approved) {
+            if let Some(answer) = test_backend::answer(&context.session, &tool, &input, approved)
+                .or_else(|| {
+                    context
+                        .user_view
+                        .as_ref()
+                        .and_then(|uv| test_backend::answer(&uv.view_id, &tool, &input, approved))
+                })
+            {
                 return answer;
             }
             let mut call = match &context.user_view {
@@ -230,6 +237,11 @@ impl KernelRuntimeState {
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(answer) =
                     test_backend::answer(&context.session, action, &input, context.approved)
+                        .or_else(|| {
+                            context.user_view.as_ref().and_then(|uv| {
+                                test_backend::answer(&uv.view_id, action, &input, context.approved)
+                            })
+                        })
                 {
                     return answer;
                 }

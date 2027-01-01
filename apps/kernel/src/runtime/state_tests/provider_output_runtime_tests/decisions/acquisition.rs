@@ -1,5 +1,5 @@
-//! A machine acquisition is one ordinary pending decision: the person or an agent acting for them answers
-//! it, never the agent that asked, and no count of other pending decisions blocks it.
+//! A machine acquisition costs money, so its card is a payment: the person alone answers it, whichever
+//! agent asked, and no count of other pending decisions blocks it (row 2823).
 use super::*;
 use crate::local::{
     ControlPlaneRequest, JobMachineOffer, JobMachineRate, JobNeeds, KernelConnectionClass,
@@ -74,8 +74,36 @@ async fn acquire(t: &Tree, requester: &str) -> (Gate, String) {
     (gate, id)
 }
 
+impl Tree {
+    fn owner(&self) -> String {
+        self.session().owner_user_id().to_owned()
+    }
+
+    async fn the_person_answers(&self, id: &str, choice: &str) {
+        self.runtime
+            .resolve_terminal_runtime_interaction(&self.room, id, choice, None, Some(&self.owner()))
+            .await
+            .unwrap();
+    }
+
+    /// `agent answer <id> approve --room <room>` as `agent`.
+    fn is_refused_with_room(&self, agent: &str, id: &str) {
+        for choice in ["approve", "deny"] {
+            let refused = self
+                .runtime
+                .answer_owner_room_card(agent, &self.room, id, choice)
+                .expect_err("only the person answers a machine acquisition")
+                .to_string();
+            assert!(
+                refused.contains("owner-only"),
+                "{agent} {choice}: {refused}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
-async fn a_parent_answers_an_acquisition_for_the_person_and_the_acquire_proceeds() {
+async fn an_acquisition_goes_to_the_person_at_once_and_no_parent_answers_it() {
     let t = tree(
         "acquisition-parent",
         AgentPermissionLevel::Yolo,
@@ -83,119 +111,160 @@ async fn a_parent_answers_an_acquisition_for_the_person_and_the_acquire_proceeds
     )
     .await;
     let (gate, id) = acquire(&t, &t.c).await;
-    assert!(
-        !t.decision_events(&t.p).is_empty(),
-        "the holder was not told"
-    );
-    assert!(!gate.is_finished(), "the acquire went on before any OK");
-    let status = t
-        .runtime
-        .answer_child_decision(&t.room, &t.p, &id, "approve")
-        .await
-        .unwrap();
-    assert_eq!(status, ChildDecisionStatus::Answered);
-    tokio::time::timeout(Duration::from_secs(5), gate)
-        .await
-        .expect("the acquire kept waiting after an agent answered")
-        .unwrap()
-        .unwrap();
-    let audit = t
-        .runtime
-        .owned
-        .durable_state_store
-        .load_subject_events_by_kind(&id, "interaction.answered", 10)
-        .unwrap();
-    assert_eq!(audit[0].payload["answered_by_agent"], t.p);
-}
-
-#[tokio::test]
-async fn an_agent_cannot_approve_its_own_acquisition_or_one_its_sub_agents_asked_for() {
-    let t = tree(
-        "acquisition-self",
-        AgentPermissionLevel::Yolo,
-        AgentPermissionLevel::Yolo,
-    )
-    .await;
-    let (gate, id) = acquire(&t, &t.p).await;
-    for answering in [&t.p, &t.c] {
-        let error = t
-            .runtime
-            .answer_owner_room_card(answering, &t.room, &id, "approve")
-            .unwrap_err()
-            .to_string();
+    let listed = t.runtime.list_owner_interactions(&t.owner());
+    let card = listed
+        .iter()
+        .find(|card| card.interaction_id == id)
+        .expect("the person's list has the card at once, no parent holds it back");
+    assert_eq!(card.person_only.as_deref(), Some("it approves a payment"));
+    for agent in [&t.g, &t.p, &t.c] {
         assert!(
-            error.contains("cannot approve a machine acquisition"),
-            "{error}"
+            t.decision_events(agent).is_empty(),
+            "{agent} was offered a payment to decide"
         );
+        for choice in ["approve", "deny"] {
+            assert_eq!(
+                t.runtime
+                    .answer_child_decision(&t.room, agent, &id, choice)
+                    .await
+                    .unwrap(),
+                ChildDecisionStatus::NotHolder,
+                "{agent} {choice}"
+            );
+        }
+        t.is_refused_with_room(agent, &id);
     }
-    assert!(
-        !gate.is_finished(),
-        "a self-approval let the acquisition go on"
-    );
-    let status = t
-        .runtime
-        .answer_owner_room_card(&t.g, &t.room, &id, "approve")
-        .unwrap();
-    assert_eq!(status, ChildDecisionStatus::Answered);
-    tokio::time::timeout(Duration::from_secs(5), gate)
+    assert!(!gate.is_finished(), "the acquire went on before any OK");
+    t.the_person_answers(&id, "approve").await;
+    let approval = tokio::time::timeout(Duration::from_secs(5), gate)
         .await
-        .expect("the acquire kept waiting after another agent answered")
+        .expect("the acquire kept waiting after the person answered")
         .unwrap()
         .unwrap();
+    assert!(matches!(
+        approval,
+        crate::runtime::state::machine_acquisition::Approval::Owner
+    ));
 }
 
 #[tokio::test]
-async fn an_agent_in_another_room_below_the_requester_cannot_approve_its_acquisition() {
+async fn no_agent_of_another_room_approves_an_acquisition() {
     let t = tree(
         "acquisition-cross-room",
         AgentPermissionLevel::Yolo,
         AgentPermissionLevel::Yolo,
     )
     .await;
-    // Two more Rooms of the same owner: the first Room's agent was spawned by the requester `p` and
-    // keeps it as its parent; the second Room's agent was spawned by that one (a chain across Rooms).
-    let (below, deeper, _worktrees) = {
+    // Two more Rooms of the same owner: the agent of the first is on its own, the agent of the
+    // second was spawned by the requester `p`.
+    let (alone, below, _worktrees) = {
         let mut app = t.app.lock().await;
         let mut ids = Vec::new();
         let mut worktrees = Vec::new();
-        let mut parent = t.p.clone();
-        for label in ["acquisition-cross-room-b", "acquisition-cross-room-c"] {
+        for (label, parent) in [
+            ("acquisition-cross-room-b", None),
+            ("acquisition-cross-room-c", Some(&t.p)),
+        ] {
             let worktree = crate::test_support::TestWorktree::new(label);
             let (room, agent) = crate::app::KernelSessionService::new(&mut app)
                 .create_session(worktree.session_request())
                 .unwrap();
             crate::test_support::admit_room_test_turn(&mut app, room.id(), agent.id());
+            if let Some(parent) = parent {
+                app.agents()
+                    .set_parent_agent(agent.id(), Some(crate::agent::AgentRef::local(parent)))
+                    .unwrap();
+            }
             app.agents()
-                .set_parent_agent(agent.id(), Some(crate::agent::AgentRef::local(&parent)))
+                .update_agent_config(
+                    agent.id(),
+                    None,
+                    Some(Some(AgentPermissionLevel::Yolo)),
+                    None,
+                    None,
+                )
                 .unwrap();
-            parent = agent.id().to_owned();
             ids.push(agent.id().to_owned());
             worktrees.push(worktree);
         }
         (ids[0].clone(), ids[1].clone(), worktrees)
     };
     let (gate, id) = acquire(&t, &t.p).await;
-    for answering in [&below, &deeper] {
-        let error = t
-            .runtime
-            .answer_owner_room_card(answering, &t.room, &id, "approve")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("cannot approve a machine acquisition"),
-            "an agent below the requester in another Room was let answer: {error}"
-        );
+    for agent in [&alone, &below] {
+        t.is_refused_with_room(agent, &id);
     }
-    assert!(
-        !gate.is_finished(),
-        "a cross-Room self-approval let the acquisition go on"
-    );
-    // An agent outside the requester's subtree still can.
-    let status = t
+    assert!(!gate.is_finished(), "an agent let the acquisition go on");
+    t.the_person_answers(&id, "deny").await;
+    let denied = tokio::time::timeout(Duration::from_secs(5), gate)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(denied.contains("denied"), "{denied}");
+}
+
+/// The kernel request path: an accepted outside agent, an agent of the owner driving the Room, and
+/// both of them and the Assistant from another machine of the owner.
+#[tokio::test]
+async fn no_kernel_request_of_an_agent_approves_an_acquisition() {
+    let t = tree(
+        "acquisition-request",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let (gate, id) = acquire(&t, &t.c).await;
+    let run = t
         .runtime
-        .answer_owner_room_card(&t.g, &t.room, &id, "approve")
+        .owned
+        .provider_store
+        .get_run_for_agent(&t.room, &t.g)
         .unwrap();
-    assert_eq!(status, ChildDecisionStatus::Answered);
+    let accepted = t.runtime.insert_access_grant_for_test(&t.room);
+    for choice in ["approve", "deny"] {
+        let answer = LocalDaemonRequest::RespondToInteraction(
+            serde_json::from_value(serde_json::json!({
+                "session_id": t.room, "interaction_id": id, "choice_id": choice
+            }))
+            .unwrap(),
+        );
+        for grant in [&accepted, &format!("reach:{}", run.id())] {
+            let refused = t
+                .runtime
+                .authorize_external_request(grant, &answer)
+                .expect_err("only the person answers a machine acquisition")
+                .to_string();
+            assert!(
+                refused.contains("The person keeps this card"),
+                "{grant} {choice}: {refused}"
+            );
+        }
+        for (grant, assistant) in [
+            ("grant-there", false),
+            ("reach:run", false),
+            ("reach:run", true),
+        ] {
+            let sender = crate::local::OnBehalfOf {
+                grant_id: grant.into(),
+                assistant,
+                ..crate::local::test_support::outside_agent_there(Some(true))
+            };
+            assert!(
+                t.runtime
+                    .authorize_on_behalf_of_request(&sender, &answer)
+                    .is_err(),
+                "from another machine: {grant}, Assistant {assistant}, {choice}"
+            );
+        }
+    }
+    assert!(!gate.is_finished(), "an agent let the acquisition go on");
+    t.the_person_answers(&id, "approve").await;
+    tokio::time::timeout(Duration::from_secs(5), gate)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -232,10 +301,7 @@ async fn many_pending_decisions_do_not_block_an_acquisition() {
         );
     }
     let (gate, id) = acquire(&t, &t.c).await;
-    t.runtime
-        .answer_child_decision(&t.room, &t.p, &id, "approve")
-        .await
-        .unwrap();
+    t.the_person_answers(&id, "approve").await;
     tokio::time::timeout(Duration::from_secs(5), gate)
         .await
         .unwrap()
@@ -245,15 +311,14 @@ async fn many_pending_decisions_do_not_block_an_acquisition() {
 }
 
 #[tokio::test]
-async fn sub_agent_retry_with_same_request_id_after_timeout_notifies_holder_with_fresh_card() {
+async fn a_retry_with_the_same_request_id_after_a_timeout_asks_the_person_with_a_fresh_card() {
     let t = tree(
-        "acquisition-retry-holder",
+        "acquisition-retry",
         AgentPermissionLevel::Yolo,
         AgentPermissionLevel::Yolo,
     )
     .await;
     let (first_gate, first_id) = acquire(&t, &t.c).await;
-    assert_eq!(t.decision_events(&t.p).len(), 1);
     t.runtime
         .timeout_runtime_interaction(&t.room, &first_id)
         .await
@@ -266,21 +331,16 @@ async fn sub_agent_retry_with_same_request_id_after_timeout_notifies_holder_with
         .to_string();
     assert!(first_err.contains("nobody answered"), "{first_err}");
 
-    // Retry with the exact same request_id must raise a fresh card and deliver a new child_decision event to the parent holder.
     let (second_gate, second_id) = acquire(&t, &t.c).await;
     assert_ne!(
         second_id, first_id,
-        "retry after timeout must raise a fresh card id so holder inbox does not deduplicate it"
+        "a retry after a timeout must raise a fresh card, or clients take it for the closed one"
     );
-    assert_eq!(
-        t.decision_events(&t.p).len(),
-        2,
-        "holder must receive a fresh child_decision event for the retried request"
+    assert!(
+        t.decision_events(&t.p).is_empty(),
+        "the parent was offered a payment to decide"
     );
-    t.runtime
-        .answer_child_decision(&t.room, &t.p, &second_id, "approve")
-        .await
-        .unwrap();
+    t.the_person_answers(&second_id, "approve").await;
     tokio::time::timeout(Duration::from_secs(5), second_gate)
         .await
         .unwrap()

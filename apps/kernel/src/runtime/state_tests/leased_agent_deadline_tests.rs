@@ -180,6 +180,7 @@ async fn a_leased_prompt_that_arrives_after_the_deadline_starts_nothing() {
         home_turn_id: "home-late-prompt".into(),
         source_attachment_id: None,
         workspace_live_sync_mode: None,
+        for_a_guest: None,
         prompt_origin: None,
         external_provider: None,
         external_provider_session_id: None,

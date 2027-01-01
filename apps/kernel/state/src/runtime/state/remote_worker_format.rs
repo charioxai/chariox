@@ -16,6 +16,38 @@ impl KernelRuntimeState {
         else {
             return Ok(());
         };
+        let Some(format) = self.ask_worker_format(binding).await? else {
+            return Ok(());
+        };
+        if Some(format) == binding.relay_peer_protocol_version {
+            return Ok(());
+        }
+        let _renewal = self.remote_binding_renewals.lock(agent_id).await;
+        if self.owned.agent_store.set_remote_worker_format(
+            agent_id,
+            &binding.leased_agent_id,
+            format,
+        )? {
+            crate::logging::info_with_fields(
+                "daemon.remote_prompt_dispatch",
+                "the worker of a leased agent speaks another connection format now",
+                serde_json::json!({
+                    "agent_id": agent_id,
+                    "worker_kernel_id": binding.worker_kernel_id,
+                    "leased_agent_id": binding.leased_agent_id,
+                    "before": binding.relay_peer_protocol_version,
+                    "now": format,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    /// The format the worker speaks now; `None` when its answer does not say it.
+    async fn ask_worker_format(
+        &self,
+        binding: &crate::agent::RemoteAgentBinding,
+    ) -> Result<Option<u32>, DaemonError> {
         super::worker_lease_trust::ensure_worker_machine_trusted(binding)?;
         let mut config = self.config_snapshot().await;
         if let (Some(url), Some(token)) = (binding.relay_url.clone(), binding.relay_token.clone()) {
@@ -38,29 +70,8 @@ impl KernelRuntimeState {
             ..
         } = answer
         else {
-            return Ok(());
+            return Ok(None);
         };
-        if received != value || Some(format) == binding.relay_peer_protocol_version {
-            return Ok(());
-        }
-        let _renewal = self.remote_binding_renewals.lock(agent_id).await;
-        if self.owned.agent_store.set_remote_worker_format(
-            agent_id,
-            &binding.leased_agent_id,
-            format,
-        )? {
-            crate::logging::info_with_fields(
-                "daemon.remote_prompt_dispatch",
-                "the worker of a leased agent speaks another connection format now",
-                serde_json::json!({
-                    "agent_id": agent_id,
-                    "worker_kernel_id": binding.worker_kernel_id,
-                    "leased_agent_id": binding.leased_agent_id,
-                    "before": binding.relay_peer_protocol_version,
-                    "now": format,
-                }),
-            );
-        }
-        Ok(())
+        Ok((received == value).then_some(format))
     }
 }

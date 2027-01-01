@@ -23,6 +23,7 @@ async fn supervise_keeps_the_runtime_running_while_cleanup_holds_the_registry() 
         cwd: dir.clone(),
         command: argv.clone(),
         timeout_ms: None,
+        for_a_guest: None,
     };
     let admission = LaunchAdmission::limited(512 << 20, u64::MAX);
     let permit = admission
@@ -93,6 +94,7 @@ async fn supervise_times_out_during_running_even_while_observe_is_blocked_on_reg
         cwd: dir.clone(),
         command: argv.clone(),
         timeout_ms: Some(350),
+        for_a_guest: None,
     };
     let admission = LaunchAdmission::limited(512 << 20, u64::MAX);
     let permit = admission
@@ -153,6 +155,7 @@ async fn exit_status_is_strictly_bounded_for_an_unkilled_child() {
         cwd: dir.clone(),
         command: argv.clone(),
         timeout_ms: None,
+        for_a_guest: None,
     };
     let admission = LaunchAdmission::limited(512 << 20, u64::MAX);
     let permit = admission

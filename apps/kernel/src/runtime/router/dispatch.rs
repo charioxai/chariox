@@ -91,6 +91,7 @@ impl CommandRouter {
                 let origin = crate::runtime::kernel_gateway::Origin {
                     grant_id,
                     harness: crate::runtime::kernel_gateway::harness_name(&grant),
+                    background_work: None,
                 };
                 if router
                     .kernel_gateway
@@ -293,6 +294,9 @@ impl CommandRouter {
             return match request {
                 LocalDaemonRequest::RequestVaultSecret(secret) => {
                     self.runtime_state
+                        .require_owners_consent(&command)
+                        .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
+                    self.runtime_state
                         .request_vault_secret(&command.caller.caller_id, secret)
                         .await
                 }
@@ -326,6 +330,7 @@ impl CommandRouter {
                 crate::runtime::kernel_gateway::Origin {
                     grant_id: grant.grant_id.clone(),
                     harness: crate::runtime::kernel_gateway::harness_name(&grant),
+                    background_work: None,
                 }
             } else {
                 return Err(crate::runtime::kernel_access::error(
@@ -369,22 +374,23 @@ impl CommandRouter {
         self.audit_access_terminal_attempt(&command, &request)?;
         if let LocalDaemonRequest::RespondToInteraction(answer) = &request {
             if answer.session_id == crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE {
-                // Row 2248: the owner's own agent may answer a Bluetooth device's own PIN or
-                // passkey confirmation card, while access/passkey/Vault/payment cards and
-                // outside-agent or guest callers stay terminal-only.
-                let owners_agent_bluetooth_pair = answer
+                // Row 2248: the owner's own agent, or an outside agent they accepted, may answer a
+                // Bluetooth device's own PIN or passkey confirmation card, while access/passkey/
+                // Vault/payment cards and everyone else stay terminal-only.
+                let bluetooth_pair_for_the_owner = answer
                     .interaction_id
                     .starts_with(crate::runtime::state::device_runtime::BLUETOOTH_PAIR_CARD_PREFIX)
                     && (command.reach_caller_id().is_some()
                         || matches!(
                             command.forwarded_for_agent,
                             Some(crate::runtime::command::ForwardedAgent::InChariox { .. })
-                        ))
+                        )
+                        || self.runtime_state.is_accepted_outside_agent(&command))
                     && self.runtime_state.carries_owners_consent(&command)
                     && !self.runtime_state.reach_answer_person_only(answer);
                 if command.caller.connection_class
                     != Some(crate::local::KernelConnectionClass::Terminal)
-                    && !owners_agent_bluetooth_pair
+                    && !bluetooth_pair_for_the_owner
                 {
                     return Err(crate::runtime::kernel_access::error(
                         "only a terminal can answer access decisions",
@@ -497,9 +503,23 @@ impl CommandRouter {
             log_command_completed(&command_trace, &result);
             return result;
         }
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        if let Err(error) = self
+            .runtime_state
+            .enforce_app_control_agent_rules(&command, &request)
+            .await
+        {
+            let result = Err(error);
+            log_command_completed(&command_trace, &result);
+            return result;
+        }
         if let Err(error) = self
             .runtime_state
             .ensure_vault_change_allowed(&command, &request)
+            .and_then(|()| {
+                self.runtime_state
+                    .ensure_cloud_sign_in_change_allowed(&command, &request)
+            })
         {
             let result = Err(error);
             log_command_completed(&command_trace, &result);
@@ -605,7 +625,22 @@ impl CommandRouter {
                         return result;
                     }
                 }
-                let result = Ok(response);
+                let result = if let Some(guest_room) =
+                    self.runtime_state.command_guest_room_scope(&command)
+                {
+                    self.redact_result_for_user(
+                        Ok(response),
+                        &view_user_id,
+                        &caller_user_id,
+                        crate::runtime::response_redaction::AnswerReader {
+                            for_agent: command.is_from_an_agent(),
+                            room_members: None,
+                            guest_room_scope: Some(guest_room),
+                        },
+                    )
+                } else {
+                    Ok(response)
+                };
                 log_command_completed(&command_trace, &result);
                 return result;
             }

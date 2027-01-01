@@ -7,7 +7,7 @@ use crate::local::{
     MachineAcquisitionRequest, MachineAcquisitionResult, MachineAllocationCapability,
 };
 use crate::runtime::command::KernelCommand;
-use crate::session::{MachineApprovalReceipt, MachineApprovalReceiptState, RuntimeInteraction};
+use crate::session::{MachineApprovalReceipt, MachineApprovalReceiptState};
 use sha2::Digest;
 
 /// Every machine acquisition decision's id starts with this; the rest is derived from the request.
@@ -19,10 +19,8 @@ pub const ACQUISITION_DECISION_SECONDS: u64 = 300;
 pub const ACQUISITION_SENT_PREFIX: &str = "machine-use-";
 pub const ACQUISITION_SENT_EVENT: &str = "compute.acquisition_sent";
 
-/// A machine acquisition decision is the one kernel operation an agent may answer for the person: the
-/// holder above the requester (`agent answer`) or an agent of the same owner in another Room
-/// (`agent answer --room`). The requester and its own sub-agents never may: see
-/// `refuse_self_approval`.
+/// A machine acquisition costs money, so its card is a payment: the person alone answers it, whichever
+/// agent asked (`decision_holder::user_only`, `PendingInteraction::person_only_for`).
 pub fn is_machine_acquisition_decision(id: &str) -> bool {
     id.starts_with(ACQUISITION_DECISION_PREFIX)
 }
@@ -67,35 +65,6 @@ impl KernelRuntimeOwnedState {
                     "The approval could not be recorded. Retry this request_id",
                 )
             })
-    }
-
-    /// A machine acquisition needs an OK from outside the subtree that asked for it, so an agent cannot
-    /// approve its own request or have a sub-agent do it. Checked by the answering agent's
-    /// authenticated identity at the kernel, never by what the answer claims.
-    pub fn refuse_self_approval(
-        &self,
-        interaction: &RuntimeInteraction,
-        answering: &crate::agent::AgentInstance,
-    ) -> Result<(), DaemonError> {
-        let Some(requester) = interaction
-            .related_agent_id()
-            .filter(|_| is_machine_acquisition_decision(interaction.id()))
-        else {
-            return Ok(());
-        };
-        // The whole agent tree, not the answering agent's Room: a sub-agent spawned into another
-        // Room keeps its spawner as its parent, so the requester can sit in a different Room.
-        let agents = self.agent_store.list_agents();
-        let own_subtree = answering.id() == requester
-            || crate::agent::authority_limit::ancestors(answering, &agents)
-                .iter()
-                .any(|ancestor| ancestor.id() == requester);
-        if own_subtree {
-            return Err(crate::runtime::room_tool_admission::denied(
-                "An agent cannot approve a machine acquisition it or its sub-agents asked for; another agent or the person must answer it",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -192,16 +161,24 @@ impl KernelRuntimeState {
                 &waiting,
             ));
         }
-        let outside_limits = match self.admit_without_asking(
-            &room,
-            agent.unwrap_or_default(),
-            request,
-            capability,
-            bound,
-        )? {
-            without_asking::Admission::Within(hold) => return Ok(Approval::WithoutAsking(hold)),
-            without_asking::Admission::Off => None,
-            without_asking::Admission::Outside(reason) => Some(reason),
+        // Point 3: a guest's words never spend the owner's no-ask daily budget silently;
+        // they always raise the existing owner payment card.
+        let outside_limits = if !self.owner_consent(command).carries_owners_consent() {
+            None
+        } else {
+            match self.admit_without_asking(
+                &room,
+                agent.unwrap_or_default(),
+                request,
+                capability,
+                bound,
+            )? {
+                without_asking::Admission::Within(hold) => {
+                    return Ok(Approval::WithoutAsking(hold))
+                }
+                without_asking::Admission::Off => None,
+                without_asking::Admission::Outside(reason) => Some(reason),
+            }
         };
         // A machine the account has no room for is refused before the person is asked: their yes would only be refused
         // after the card, and a request the service refused is closed. The service still decides; this is its own count. A retry of a request already sent or admitted never gets here: it replays.
@@ -1252,7 +1229,11 @@ impl KernelRuntimeState {
                                 purpose: pending::normalize_purpose(purpose.as_deref()),
                                 logins: logins.clone(),
                             };
-                            let join_in_flight = !self.no_ask_enabled();
+                            let join_in_flight = !self.no_ask_enabled()
+                                || caller
+                                    .agent
+                                    .as_deref()
+                                    .is_some_and(|agent_id| self.agent_is_in_guest_turn(agent_id));
                             let (request_id, service_request_id, guard) = self
                                 .owned
                                 .pending_machine_acquires
@@ -1365,11 +1346,22 @@ impl KernelRuntimeState {
                         "The service returned no allocation list",
                     ));
                 };
+                let guest_room = caller.as_ref().and_then(|c| {
+                    c.agent
+                        .as_deref()
+                        .is_some_and(|agent_id| self.agent_is_in_guest_turn(agent_id))
+                        .then_some(c.room.as_str())
+                });
                 Ok(MachineAcquisitionResult::Machine(
                     crate::local::ControlPlaneResponse::Machines {
                         machines: machines
                             .into_iter()
-                            .filter(|m| m.state != "deleted")
+                            .filter(|m| {
+                                m.state != "deleted"
+                                    && guest_room.is_none_or(|room| {
+                                        self.allocation_belongs_to_room(&m.allocation_ref, room)
+                                    })
+                            })
                             .collect(),
                         saved_states: Vec::new(),
                     },

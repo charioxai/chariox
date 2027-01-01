@@ -1167,6 +1167,7 @@ pub(super) async fn serve_gateway_subscription(
     let origin = crate::runtime::kernel_gateway::Origin {
         grant_id: request.grant_id.clone(),
         harness: "watch".into(),
+        background_work: None,
     };
     let task = tokio::spawn(async move {
         let send = |frame| {
@@ -1320,6 +1321,7 @@ pub(super) fn serve_gateway(
             return;
         }
     };
+    let background_work = caller.background_work.clone();
     let grant_id = caller.caller_id.clone();
     let harness = router
         .runtime_state()
@@ -1336,7 +1338,11 @@ pub(super) fn serve_gateway(
     tokio::spawn(async move {
         let _permit = permit;
         let command_id = command_id.unwrap_or_else(|| request_id.clone());
-        let origin = crate::runtime::kernel_gateway::Origin { grant_id, harness };
+        let origin = crate::runtime::kernel_gateway::Origin {
+            grant_id,
+            harness,
+            background_work,
+        };
         let echoed = match &route {
             GatewayRoute::Forward {
                 target: crate::local::KernelTarget::One(kernel),

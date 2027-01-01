@@ -95,6 +95,7 @@ async fn consent_round_trip(cleanup_failure: Option<bool>) {
         public_key_thumbprint: Some("test-client-key".into()),
         metaagent_id: None,
         connection_class: Some(crate::local::KernelConnectionClass::Terminal),
+        background_work: None,
     };
     let prepare = json!({"PrepareBrowserImport": {"selection": selection}});
     // Seed durable state directly to model a prior executor/kernel restart.
@@ -567,6 +568,7 @@ async fn enrolled_owner_import() {
         public_key_thumbprint: Some("test-client-key".into()),
         metaagent_id: None,
         connection_class: Some(crate::local::KernelConnectionClass::Terminal),
+        background_work: None,
     };
     let owner = caller("kernel-owner");
     let attached = dispatch(

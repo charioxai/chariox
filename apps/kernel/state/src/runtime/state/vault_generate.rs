@@ -127,6 +127,10 @@ impl KernelRuntimeState {
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let context = self.vault_leased_context(token).await?;
+        if context.home.is_none() {
+            self.require_owners_consent_of_agent(&context.agent_id)
+                .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
+        }
         // A file destination is this workspace's: check it here, where the home cannot.
         let args: GenerateArgs = serde_json::from_value(arguments.clone())
             .map_err(|e| error(format!("invalid Vault generation arguments: {e}")))?;

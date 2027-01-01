@@ -101,6 +101,7 @@ impl<'a> KernelAgentService<'a> {
             attachments,
             Default::default(),
             None,
+            false,
         )?;
         self.finish_compat_prompt_dispatch(dispatch)?;
         crate::app::KernelSessionReadService::new(self.app).session_snapshot(session_id)?;
@@ -123,6 +124,7 @@ impl<'a> KernelAgentService<'a> {
         attachments: Vec<PromptAttachment>,
         native_skills: crate::transport::relay_peer::LeasedNativeSkills,
         skill_context: Option<crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext>,
+        for_a_guest: bool,
     ) -> Result<(PromptSubmissionOutcome, Option<KernelPromptDispatch>), DaemonError> {
         crate::app::KernelSessionReadService::new(self.app)
             .ensure_attachment_in_session(session_id, attachment_id)?;
@@ -138,7 +140,7 @@ impl<'a> KernelAgentService<'a> {
                 })?
                 .to_string(),
         };
-        let prepared_prompt = PromptQueueItem::new(
+        let mut prepared_prompt = PromptQueueItem::new(
             "pending-draft:compat-submit",
             attachment_id,
             &target_agent_id,
@@ -149,6 +151,12 @@ impl<'a> KernelAgentService<'a> {
         .with_hidden_system_context(hidden_system_context)
         .with_prompt_origin(prompt_origin)
         .with_leased_skills(native_skills, skill_context);
+        if for_a_guest {
+            prepared_prompt.mark_written_by(
+                crate::session::PromptWriter::Guest,
+                crate::session::unix_epoch_ms(),
+            );
+        }
         let submitted = self.submit_prepared_prompt_for_kernel(KernelPreparedPromptSubmission {
             session_id: session_id.to_string(),
             prompt: prepared_prompt,

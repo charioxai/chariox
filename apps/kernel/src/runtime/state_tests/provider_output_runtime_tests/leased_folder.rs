@@ -15,7 +15,7 @@ async fn a_leased_agent_without_a_folder_runs_in_a_fresh_folder_of_its_own() {
     let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
     let runtime = owned_runtime_state(&app).await;
     let lease = runtime
-        .create_relay_execution_lease("home", "room", "agent-home-1", false, "owner")
+        .create_relay_execution_lease("home", "room", "agent-home-1", false, false, "owner")
         .await
         .unwrap();
     let spawn = |worktree: Option<String>| {
@@ -96,6 +96,7 @@ async fn a_spawn_that_finds_no_folder_does_not_use_up_the_lease_authorization() 
             "room",
             "agent-home-1",
             false,
+            false,
             "owner",
             caller(),
         )
@@ -132,6 +133,7 @@ async fn a_second_lease_of_one_home_agent_does_not_share_the_first_ones_folder()
                 "home",
                 "room",
                 "agent-home-1",
+                false,
                 false,
                 "owner",
                 caller(),
@@ -180,6 +182,7 @@ async fn a_refused_leased_spawn_removes_the_folder_it_made() {
             "room",
             "agent-home-1",
             false,
+            false,
             "owner",
             caller(),
         )
@@ -224,6 +227,7 @@ async fn spawn_folderless(
             "home",
             "room",
             "agent-home-1",
+            false,
             false,
             "owner",
             caller(),
@@ -319,6 +323,7 @@ async fn a_leased_agent_refuses_when_the_recorded_root_is_not_a_valid_root() {
             "home",
             "room",
             "agent-home-1",
+            false,
             false,
             "owner",
             caller(),

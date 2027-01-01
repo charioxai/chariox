@@ -329,6 +329,7 @@ mod tests {
         let origin = Origin {
             grant_id: "ended-grant".into(),
             harness: "claude".into(),
+            background_work: None,
         };
         let request = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
         FanOut {

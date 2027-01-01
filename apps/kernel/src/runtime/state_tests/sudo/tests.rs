@@ -823,16 +823,19 @@ async fn sudo_cannot_mint_authority_answer_sudo_popup_or_submit_passkeys() {
 async fn sudo_cannot_pair_invite_or_read_or_replace_relay_identity() {
     let f = fixture();
     let turn = running(&f);
-    for value in [
+    let pairing_requests = [
         serde_json::json!({"CreatePairingInvite":{"intent":"client"}}),
         serde_json::json!({"JoinPairingInvite":{"invite_token":"fixture"}}),
         serde_json::json!({"CreateTerminalPairingLink":{}}),
         serde_json::json!({"JoinTerminalPairingLink":{"pairing_link":"fixture"}}),
         serde_json::json!({"RecordPairedClient":{"client_id":"fixture","public_key_thumbprint":"fixture"}}),
+    ];
+    let invite_and_relay_requests = [
         serde_json::json!({"CreateSessionInvite":{"session_id":"fixture"}}),
         serde_json::json!({"JoinSessionInvite":{"invite_token":"fixture","user_id":"fixture"}}),
         serde_json::json!({"ConfigureRelay":{"relay_url":"wss://fixture.invalid","relay_token":"fixture"}}),
-    ] {
+    ];
+    for value in pairing_requests.iter().chain(&invite_and_relay_requests) {
         let request: LocalDaemonRequest = serde_json::from_value(value.clone()).unwrap();
         assert!(
             f.state
@@ -840,16 +843,123 @@ async fn sudo_cannot_pair_invite_or_read_or_replace_relay_identity() {
                 .is_err(),
             "sudo admitted {value}"
         );
-        // Exercise the actual runtime MCP router as well as the policy check.
-        assert!(f
-            .router
-            .dispatch_authenticated_runtime_tool_call(
-                "sudo-fixture-bearer",
-                "chariox_kernel_request",
-                serde_json::json!({"request": value}),
+    }
+    // Row 2823: on the owner's live agent turn asked directly by the person, session invites and
+    // relay reconfiguration remain refused through chariox_kernel_request.
+    for value in &invite_and_relay_requests {
+        assert!(
+            f.router
+                .dispatch_authenticated_runtime_tool_call(
+                    "sudo-fixture-bearer",
+                    "chariox_kernel_request",
+                    serde_json::json!({"request": value}),
+                )
+                .await
+                .is_err(),
+            "chariox_kernel_request admitted {value}"
+        );
+    }
+    // Row 2823 counter-tests: pairing via chariox_kernel_request is refused on another agent's
+    // words, as a helper, on a timer (unasked turn), or on a schedule / background job.
+    f.state
+        .note_someone_writes(
+            &turn.session_id,
+            &turn.agent_id,
+            Ok((crate::session::PromptWriter::Agent, None)),
+        )
+        .expect("turn is live");
+    for value in &pairing_requests {
+        assert!(
+            f.router
+                .dispatch_authenticated_runtime_tool_call(
+                    "sudo-fixture-bearer",
+                    "chariox_kernel_request",
+                    serde_json::json!({"request": value}),
+                )
+                .await
+                .is_err(),
+            "pairing must be refused on another agent's words: {value}"
+        );
+    }
+    // Helper (sub-agent) and background job / schedule: pairing is refused even when the owner
+    // wrote in the parent turn.
+    let helper_fixture = fixture();
+    let helper_room = helper_fixture.request.session_id.clone();
+    let parent_id = helper_fixture
+        .request
+        .target_agent_id
+        .as_deref()
+        .unwrap()
+        .to_string();
+    let (helper_bearer, helper_run_id) = {
+        let child = helper_fixture
+            .state
+            .owned
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&helper_room, "dev-stub")
+                    .with_parent_agent_id(&parent_id),
             )
-            .await
-            .is_err());
+            .unwrap();
+        let mut app = helper_fixture.app.lock().await;
+        let run = app
+            .launch_provider(
+                LaunchProviderRequest::new(
+                    &helper_room,
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "default",
+                )
+                .with_agent_id(child.id()),
+            )
+            .unwrap();
+        app.update_provider_run_projection(run.clone());
+        (
+            run.runtime_mcp_auth_token().unwrap().to_owned(),
+            run.id().to_owned(),
+        )
+    };
+    for value in &pairing_requests {
+        // Timer / unasked turn on the parent agent (no PromptWriter::Person in turn).
+        assert!(
+            helper_fixture
+                .router
+                .dispatch_authenticated_runtime_tool_call(
+                    "sudo-fixture-bearer",
+                    "chariox_kernel_request",
+                    serde_json::json!({"request": value}),
+                )
+                .await
+                .is_err(),
+            "pairing must be refused on a timer / unasked turn: {value}"
+        );
+        // Helper / sub-agent.
+        assert!(
+            helper_fixture
+                .router
+                .dispatch_authenticated_runtime_tool_call(
+                    &helper_bearer,
+                    "chariox_kernel_request",
+                    serde_json::json!({"request": value}),
+                )
+                .await
+                .is_err(),
+            "pairing must be refused for a helper: {value}"
+        );
+        // Schedule / background job.
+        let req: LocalDaemonRequest = serde_json::from_value(value.clone()).unwrap();
+        let job_caller = crate::runtime::command::KernelCaller {
+            caller_id: format!("reach:{helper_run_id}"),
+            background_work: Some("schedule-job-1".into()),
+            ..Default::default()
+        };
+        assert!(
+            helper_fixture
+                .state
+                .refuse_owners_rights_to_guests_work(&job_caller, &req)
+                .is_err(),
+            "pairing must be refused on a schedule / background job: {value}"
+        );
     }
     // Row #456: Cloud device sign-in/out are allowed under the single person-only rule; approval
     // happens separately in the person's browser session.
@@ -869,66 +979,155 @@ async fn sudo_cannot_pair_invite_or_read_or_replace_relay_identity() {
     }
 }
 
+/// Row 2776: with the Vault and with signing in and out, an outside agent that the owner accepted may
+/// do exactly what the owner's own agent may. Both are asked the same table, so that they cannot
+/// drift apart. A guest's outside agent and one whose acceptance ended change nothing.
 #[tokio::test]
-async fn row_456_an_external_agent_never_changes_the_cloud_identity() {
+async fn row_2776_an_accepted_outside_agent_has_the_vault_and_sign_in_rights_of_the_owners_agent() {
+    use crate::local::KernelConnectionClass;
     use crate::runtime::kernel_access::Refusal;
     let f = fixture();
-    let external = f.state.insert_access_grant_for_test(&f.request.session_id);
-    let reach = f.state.reach_caller_for_run(f.run.id()).unwrap();
-    let from = |grant_id: &str| crate::local::OnBehalfOf {
-        origin_kernel: "origin-kernel".into(),
-        origin_name: None,
-        grant_id: grant_id.into(),
-        harness: "fixture".into(),
-        assistant: false,
-        person_asked: false,
+    let own_agent = f.state.reach_caller_for_run(f.run.id()).unwrap().id;
+    let accepted = f.state.insert_access_grant_for_test(&f.request.session_id);
+    let guests_worktree = crate::test_support::TestWorktree::new("outside-agent-of-a-guest");
+    let guests_room = {
+        let mut app = f.app.lock().await;
+        crate::app::KernelSessionService::new(&mut app)
+            .create_session(
+                guests_worktree
+                    .session_request()
+                    .with_owner_user_id("a-guest"),
+            )
+            .unwrap()
+            .0
     };
+    let of_a_guest = f.state.insert_access_grant_for_test(guests_room.id());
+
+    // The whole answer of this kernel: the caller's rights, then the Vault, then signing in to Cloud.
+    let here = |caller_id: &str, user: &str, request: &LocalDaemonRequest| {
+        let mut command = crate::runtime::command::KernelCommand::from_local_request(
+            "row-2776", None, None, request,
+        );
+        command.caller.caller_id = caller_id.into();
+        command.caller.user_id = Some(user.into());
+        command.caller.connection_class = Some(if caller_id == own_agent {
+            KernelConnectionClass::KernelAgent
+        } else {
+            KernelConnectionClass::ExternalAgent
+        });
+        f.state.authorize_external_request(caller_id, request)?;
+        f.state.ensure_vault_change_allowed(&command, request)?;
+        f.state
+            .ensure_cloud_sign_in_change_allowed(&command, request)
+    };
+    let on_another_machine = |caller_id: &str, owners_consent, request: &LocalDaemonRequest| {
+        f.state.authorize_on_behalf_of_request(
+            &crate::local::OnBehalfOf {
+                origin_kernel: "origin-kernel".into(),
+                origin_name: None,
+                grant_id: caller_id.into(),
+                harness: "fixture".into(),
+                assistant: false,
+                person_asked: false,
+                owners_consent,
+                agent_id: None,
+            },
+            request,
+        )
+    };
+    let account = |name: &str| serde_json::json!({ name: { "provider": "opencode", "account_profile": "default" } });
+    let slice_account = |name: &str| {
+        serde_json::json!({
+            name: { "slice_ref": "a-slice", "provider": "opencode", "account_profile": "default" }
+        })
+    };
+    let request = |value: &serde_json::Value| {
+        serde_json::from_value::<LocalDaemonRequest>(value.clone())
+            .unwrap_or_else(|error| panic!("{value}: {error}"))
+    };
+
     for value in [
+        serde_json::json!({"DeleteCredentialSecret":{"key":"EXAMPLE_KEY"}}),
+        serde_json::json!({"RegisterCredential":{"source_path":"credential.toml"}}),
+        serde_json::json!({"RemoveCredential":{"id":"example"}}),
+        serde_json::json!({"SendProviderLoginVaultEntry":{"login_id":"login-1","credential_id":"example"}}),
+        account("StartProviderLogin"),
+        account("LogoutProvider"),
+        account("RemoveProviderAccountProfile"),
+        slice_account("StartSliceProviderLogin"),
+        slice_account("ImportSliceProviderAuth"),
+        slice_account("RemoveSliceProviderAuth"),
         serde_json::json!({"StartCloudRelayLogin":{"api_url":"https://fixture.invalid"}}),
         serde_json::json!({"PollCloudRelayLogin":{"api_url":"https://fixture.invalid","device_code":"fixture"}}),
         serde_json::json!({"LogoutCloudRelay":{}}),
         serde_json::json!({"ConnectCloudRelay":null}),
     ] {
-        let request: LocalDaemonRequest = serde_json::from_value(value.clone()).unwrap();
-        for (path, verdict) in [
-            (
-                "local socket",
-                f.state.authorize_external_request(&external, &request),
-            ),
-            (
-                "gateway origin",
-                f.state.authorize_gateway_request(&external, &request),
-            ),
-            (
-                "gateway target",
-                f.state
-                    .authorize_on_behalf_of_request(&from(&external), &request),
-            ),
-        ] {
-            let error = verdict.expect_err("an external agent must be refused");
-            assert_eq!(Refusal::of(&error), Refusal::HumanOnly, "{path}: {value}");
+        let request = request(&value);
+        for (who, id) in [("own agent", &own_agent), ("accepted", &accepted)] {
+            here(id, "local", &request).unwrap_or_else(|error| panic!("{who}: {value}: {error}"));
+            f.state
+                .authorize_gateway_request(id, &request)
+                .unwrap_or_else(|error| panic!("{who}, to another machine: {value}: {error}"));
         }
-        for (path, verdict) in [
-            (
-                "local socket",
-                f.state.authorize_external_request(&reach.id, &request),
-            ),
-            (
-                "gateway origin",
-                f.state.authorize_gateway_request(&reach.id, &request),
-            ),
-            (
-                "gateway target",
-                f.state
-                    .authorize_on_behalf_of_request(&from(&reach.id), &request),
-            ),
-        ] {
-            assert!(
-                verdict.is_ok(),
-                "{path}: the owner's agent is refused {value}"
-            );
+        on_another_machine(&own_agent, None, &request).unwrap();
+        on_another_machine(&accepted, Some(true), &request).unwrap();
+
+        assert!(here(&of_a_guest, "a-guest", &request).is_err(), "{value}");
+        assert!(here("ended-grant", "local", &request).is_err(), "{value}");
+    }
+
+    // Unlocking and showing the Vault and accepting others stay with the person, for both alike.
+    for value in [
+        serde_json::json!({"OwnerVault":{"action":"reveal","id":"example"}}),
+        serde_json::json!({"UnlockCredentialVault":{"passphrase":"dummy","duration":{"kind":"once"},"surface":"vault_window"}}),
+        serde_json::json!({"GetCredential":{"id":"example"}}),
+        serde_json::json!({"RequestKernelAccess":{}}),
+    ] {
+        let request = request(&value);
+        for (who, id) in [("own agent", &own_agent), ("accepted", &accepted)] {
+            for refusal in [
+                f.state.authorize_external_request(id, &request),
+                f.state.authorize_gateway_request(id, &request),
+                on_another_machine(id, Some(true), &request),
+            ] {
+                let error = refusal.expect_err("the person's own");
+                assert_eq!(Refusal::of(&error), Refusal::HumanOnly, "{who}: {value}");
+            }
         }
     }
+
+    // A value in plain text: the owner's own agent stores it with its tool, an outside agent has no
+    // such tool and sends the request.
+    let store = request(&serde_json::json!({
+        "SetCredentialSecret": { "key": "EXAMPLE_KEY", "value": "dummy" }
+    }));
+    here(&accepted, "local", &store).unwrap();
+    assert!(here(&of_a_guest, "a-guest", &store).is_err());
+
+    // Another machine that does not say whether the owner accepted the agent, or says that a guest
+    // did, signs nothing in or out here.
+    for value in [
+        slice_account("StartSliceProviderLogin"),
+        slice_account("RemoveSliceProviderAuth"),
+        serde_json::json!({"LogoutCloudRelay":{}}),
+    ] {
+        for owners_consent in [None, Some(false)] {
+            let error = on_another_machine("grant-there", owners_consent, &request(&value))
+                .expect_err("not known to act for the owner");
+            assert_eq!(Refusal::of(&error), Refusal::HumanOnly, "{value}");
+        }
+    }
+
+    f.state
+        .revoke_kernel_access(Some("local"), Some(&accepted), "test_done")
+        .unwrap();
+    assert!(here(&accepted, "local", &store).is_err());
+    assert!(here(
+        &accepted,
+        "local",
+        &request(&serde_json::json!({"LogoutCloudRelay":{}}))
+    )
+    .is_err());
 }
 
 #[tokio::test]
@@ -2042,6 +2241,8 @@ fn remote_origin() -> OnBehalfOf {
         harness: "codex".into(),
         assistant: false,
         person_asked: false,
+        owners_consent: None,
+        agent_id: None,
     }
 }
 

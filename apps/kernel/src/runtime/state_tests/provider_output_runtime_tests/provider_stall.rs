@@ -575,6 +575,8 @@ async fn row931_granted_external_agent_answers_provider_stall_and_keeps_human_on
         harness: "codex".into(),
         assistant: false,
         person_asked: false,
+        owners_consent: None,
+        agent_id: None,
     };
 
     assert!(
@@ -1347,6 +1349,8 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
             harness: "coordinator".into(),
             assistant: false,
             person_asked: false,
+            owners_consent: None,
+            agent_id: None,
         };
         team.runtime
             .authorize_on_behalf_of_request(&on_behalf_of, &request)
@@ -1441,6 +1445,8 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
         harness: "coordinator".into(),
         assistant: false,
         person_asked: false,
+        owners_consent: None,
+        agent_id: None,
     };
     let err = team
         .runtime

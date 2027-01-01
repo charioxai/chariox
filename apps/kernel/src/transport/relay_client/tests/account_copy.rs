@@ -1496,7 +1496,65 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
                 }
             }
             // The owner's own client choosing the offer is the consent; any
-            // other caller still gets the kernel decision.
+            // other live owner-agent caller still gets the kernel decision,
+            // while an unverified caller is refused before raising a card.
+            let (copy_agent_id, copy_run_id) = {
+                let target_state = target_router.runtime_state();
+                let mut app = target_state.app.lock().await;
+                let owner = app
+                    .config()
+                    .cloud_relay
+                    .as_ref()
+                    .map(|p| p.user_id.clone())
+                    .unwrap_or_else(|| crate::session::DEFAULT_LOCAL_USER_ID.to_string());
+                let workspace = target_vault
+                    .parent()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                let room = app
+                    .sessions_mut()
+                    .create_session(
+                        crate::session::CreateSessionRequest::new(&workspace, &workspace)
+                            .with_owner_user_id(&owner),
+                    )
+                    .unwrap();
+                let agent = crate::app::KernelSessionService::new(&mut app)
+                    .spawn_agent(
+                        crate::agent::CreateAgentRequest::new(room.id(), "dev-stub")
+                            .with_owner_user_id(&owner),
+                    )
+                    .unwrap();
+                let run = app
+                    .launch_provider(
+                        crate::provider::LaunchProviderRequest::new(
+                            room.id(),
+                            "dev-stub",
+                            "dev-stub",
+                            "default",
+                            "dev-stub",
+                        )
+                        .with_agent_id(agent.id()),
+                    )
+                    .unwrap();
+                app.update_provider_run_projection(run.clone());
+                (agent.id().to_string(), run.id().to_string())
+            };
+            assert_code(
+                request_as(
+                    &target_router,
+                    serde_json::json!({"CopyProviderAccountFromKernel":{
+                        "provider":"claude", "account_profile":profile.profile_id, "operation_id":"receive-unverified",
+                        "source_kernel_id":source.daemon_id,
+                        "source_key_thumbprint":crate::runtime::terminal_pairings::public_key_thumbprint(&source.relay_public_key),
+                        "replace":false
+                    }}),
+                    |caller| caller.metaagent_id = Some("unknown-copy-metaagent".into()),
+                )
+                .await,
+                "provider_account_copy_unauthorized",
+                canary,
+            );
             #[derive(Clone, Copy, PartialEq, Eq)]
             enum Asker {
                 KernelAgent,
@@ -1525,15 +1583,16 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
                 }});
                 let router = target_router.clone();
                 let request = receive.clone();
+                let copy_agent_id = copy_agent_id.clone();
+                let copy_run_id = copy_run_id.clone();
                 let pending = tokio::spawn(async move {
                     request_as(&router, request, |caller| match asker {
                         Asker::KernelAgent => {
+                            caller.caller_id = format!("reach:{copy_run_id}");
                             caller.connection_class =
-                                Some(crate::local::KernelConnectionClass::KernelAgent)
+                                Some(crate::local::KernelConnectionClass::KernelAgent);
                         }
-                        Asker::Metaagent => {
-                            caller.metaagent_id = Some("copy-test-metaagent".into())
-                        }
+                        Asker::Metaagent => caller.metaagent_id = Some(copy_agent_id),
                         Asker::OwnerClient => {}
                     })
                     .await

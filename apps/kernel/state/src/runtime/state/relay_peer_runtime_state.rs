@@ -225,6 +225,7 @@ impl KernelRuntimeState {
         home_session_id: &str,
         home_agent_id: &str,
         home_agent_metaagent: bool,
+        works_for_a_guest: bool,
         owner_user_id: &str,
     ) -> Result<ExecutionLease, DaemonError> {
         let home_kernel_id = home_kernel_id.to_string();
@@ -232,23 +233,33 @@ impl KernelRuntimeState {
         let home_agent_id = home_agent_id.to_string();
         let owner_user_id = owner_user_id.to_string();
         self.with_app_side_effect(move |app| {
-            RemoteLeaseRuntime::new(app).create_execution_lease(
+            let mut runtime = RemoteLeaseRuntime::new(app);
+            let lease = runtime.create_execution_lease(
                 &home_kernel_id,
                 &home_session_id,
                 &home_agent_id,
                 home_agent_metaagent,
                 &owner_user_id,
-            )
+            )?;
+            Ok(if works_for_a_guest {
+                runtime
+                    .mark_execution_lease_works_for_a_guest(&lease.id, true)
+                    .unwrap_or(lease)
+            } else {
+                lease
+            })
         })
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_bound_relay_execution_lease(
         &self,
         home_kernel_id: &str,
         home_session_id: &str,
         home_agent_id: &str,
         home_agent_metaagent: bool,
+        works_for_a_guest: bool,
         owner_user_id: &str,
         caller: crate::app::LeaseCallerBinding,
     ) -> Result<ExecutionLease, DaemonError> {
@@ -257,14 +268,22 @@ impl KernelRuntimeState {
         let home_agent_id = home_agent_id.to_string();
         let owner_user_id = owner_user_id.to_string();
         self.with_app_side_effect(move |app| {
-            RemoteLeaseRuntime::new(app).create_bound_execution_lease(
+            let mut runtime = RemoteLeaseRuntime::new(app);
+            let lease = runtime.create_bound_execution_lease(
                 &home_kernel_id,
                 &home_session_id,
                 &home_agent_id,
                 home_agent_metaagent,
                 &owner_user_id,
                 caller,
-            )
+            )?;
+            Ok(if works_for_a_guest {
+                runtime
+                    .mark_execution_lease_works_for_a_guest(&lease.id, true)
+                    .unwrap_or(lease)
+            } else {
+                lease
+            })
         })
         .await
     }
@@ -1294,6 +1313,7 @@ impl KernelRuntimeState {
         prompt: &str,
         hidden_system_context: &str,
         attachments: Vec<RelayPromptAttachment>,
+        for_a_guest: Option<bool>,
     ) -> Result<(String, bool), DaemonError> {
         let leased_agent_id = leased_agent_id.to_string();
         let steer_id = steer_id.to_string();
@@ -1318,6 +1338,38 @@ impl KernelRuntimeState {
                 })
                 .await?;
                 authorized = true;
+            }
+            // A guest's words never steer a running owner turn on a leased worker: reject before
+            // preparing so home keeps the guest's message queued for its own turn afterwards.
+            if for_a_guest == Some(true) {
+                let (session_id, agent_id) = self.leased_agent_backing(&leased_agent_id).await?;
+                let owner_turn_running = self
+                    .owned
+                    .session_store
+                    .get_session(&session_id)
+                    .ok()
+                    .is_some_and(|session| {
+                        self.owned
+                            .prompt_state_owner
+                            .active_prompt_for_agent(&session, &agent_id)
+                            .is_some()
+                            && !self.a_guest_wrote_in_the_turn(&session, &agent_id)
+                    });
+                if owner_turn_running {
+                    let _ = self
+                        .with_app_side_effect(|app| {
+                            RemoteLeaseRuntime::new(app).mark_leased_prompt_steer_rejected(
+                                &leased_agent_id,
+                                &steer_id,
+                                &target_home_prompt_id,
+                                &provider_run_id,
+                            )
+                        })
+                        .await;
+                    return Err(DaemonError::NoActivePrompt {
+                        session_id: format!("leased-agent:{leased_agent_id}"),
+                    });
+                }
             }
             let prepared_result = self
                 .with_app_side_effect(|app| {
@@ -1441,6 +1493,20 @@ impl KernelRuntimeState {
             }
             return Ok((provider_run_id, false));
         }
+    }
+
+    /// The Room and the agent here that a borrowed agent runs as.
+    async fn leased_agent_backing(
+        &self,
+        leased_agent_id: &str,
+    ) -> Result<(String, String), DaemonError> {
+        let leased_agent_id = leased_agent_id.to_string();
+        self.with_app_side_effect(move |app| {
+            RemoteLeaseRuntime::new(app)
+                .leased_agent_backing(&leased_agent_id)
+                .ok_or(DaemonError::LeasedAgentNotFound { leased_agent_id })
+        })
+        .await
     }
 
     pub async fn ensure_relay_remote_skill_packages(

@@ -23,16 +23,17 @@ impl KernelRuntimeState {
         caller: &crate::runtime::command::KernelCommand,
         command: NoteCommand,
     ) -> Result<NoteResult, DaemonError> {
-        let (user, actor) = if self.slice_kernel_id().is_none() && self.is_owner_assistant(caller) {
-            (
-                self.provider_account_authority_owner_user_id(
-                    &crate::runtime::command::command_caller_user_id(caller),
-                ),
-                caller.caller.caller_id.clone(),
-            )
-        } else {
-            self.kernel_browser_terminal_context(caller)?
-        };
+        let (user, actor) =
+            if self.slice_kernel_id().is_none() && self.acts_in_the_owners_place(caller) {
+                (
+                    self.provider_account_authority_owner_user_id(
+                        &crate::runtime::command::command_caller_user_id(caller),
+                    ),
+                    caller.caller.caller_id.clone(),
+                )
+            } else {
+                self.kernel_browser_terminal_context(caller)?
+            };
         Box::pin(self.notes_command(&user, &actor, None, command)).await
     }
     pub async fn notes_command(
