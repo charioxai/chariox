@@ -410,3 +410,105 @@ test("row 2925: clearing a window selection does not dismiss that anchor when th
       }
     },
   ))
+
+const windowText = `<section class="window-frame"><div class="window-body"><h2 id="heading">Contacts</h2></div></section>`
+const mark = async (doc: Document, selector: string) => {
+  selectNode(doc, selector)
+  doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"))
+  await new Promise(resolve => setTimeout(resolve, 10))
+}
+
+test("row 3404: text marked in a window offers a note while the prompt's target has no connection, and keeps it when the connection comes", () =>
+  withDom(windowText, async doc => {
+    const sent: unknown[] = []
+    const connection = { localDaemonProtocolVersion: 1160, send: async (request: { Notes: { command: { anchor: unknown; box_css: unknown } } }) => {
+      sent.push(request)
+      const { anchor, box_css } = request.Notes.command
+      return { Notes: { result: { event: "selection_changed", selection: { anchor, box_css } } } }
+    } }
+    let client: typeof connection | null = null
+    const deps = { client: () => client as never, binding: () => "nobody" }
+    const layer: NoteSelectionLayer = new NoteSelectionLayer({ ...deps, scope: () => "person", changed: invalidate => { if (invalidate) controller.clearSelection(); else void controller.refresh() } })
+    const controller = new NotesController({ ...deps, surface: () => layer.surface() })
+    const unmount = layer.mount(() => controller.composing)
+    try {
+      await mark(doc, "#heading")
+      assert.equal(controller.selection?.anchor.quote.exact, "Contacts", "the first mark offers the note")
+      assert.equal(controller.error, null)
+      client = connection
+      controller.syncTarget()
+      assert.equal(controller.selection?.anchor.quote.exact, "Contacts", "the connection that arrives is not another target")
+      await controller.refresh()
+      assert.equal(sent.length, 1, "and is used from then on")
+      await controller.compose()
+      assert.equal(controller.frozen()?.quote, "Contacts")
+    } finally { unmount(); controller.dispose() }
+  }))
+
+test("row 3404: the press that brings another window, Room and machine in front marks text there at once", () =>
+  withDom(windowText, async doc => {
+    let front = "workflow"
+    const clients: Record<string, object> = { workflow: {}, app: {} }
+    const layer = new NoteSelectionLayer({ binding: () => front, client: () => clients[front], sessionId: () => front, scope: () => "person", changed: () => {} })
+    const unmount = layer.mount(() => false)
+    try {
+      front = "app"
+      await mark(doc, "#heading")
+      assert.ok(layer.surface(), "the first mark after another window was in front is a note target")
+    } finally { unmount() }
+  }))
+
+test("row 3404: text that is still marked follows the prompt to its new target, never to another person", () =>
+  withDom(windowText, async doc => {
+    let binding = "nobody", person = "person"
+    const layer = new NoteSelectionLayer({ binding: () => binding, scope: () => person, changed: () => {} })
+    const unmount = layer.mount(() => false)
+    try {
+      await mark(doc, "#heading")
+      assert.ok(layer.surface())
+      binding = "assistant"
+      layer.retarget()
+      assert.equal((await layer.surface()?.selection?.())?.anchor.quote.exact, "Contacts", "the button stays while the words stay marked")
+      person = "another person"
+      layer.retarget()
+      assert.equal(layer.surface(), null, "somebody else's marked words are not offered")
+    } finally { unmount() }
+  }))
+
+test("row 3404: while nobody can receive a note there is no button and no error; it comes when somebody can", () =>
+  withDom(windowText, async doc => {
+    let nobody = true
+    const deps = { client: () => null, binding: () => "nobody", nobody: () => nobody }
+    const layer: NoteSelectionLayer = new NoteSelectionLayer({ ...deps, scope: () => "person", changed: invalidate => { if (invalidate) controller.clearSelection(); else void controller.refresh() } })
+    const controller = new NotesController({ ...deps, surface: () => layer.surface() })
+    const unmount = layer.mount(() => controller.composing), offered = () => controller.selection?.anchor.quote.exact ?? null
+    try {
+      await mark(doc, "#heading")
+      assert.equal(offered(), null, "no button while a Room loads")
+      assert.equal(controller.error, null)
+      nobody = false
+      layer.retarget()
+      await controller.refresh()
+      assert.equal(offered(), "Contacts", "the words are still marked: the button comes by itself")
+      nobody = true
+      await controller.refresh()
+      assert.equal(offered(), null, "and goes when nobody is left")
+    } finally { unmount(); controller.dispose() }
+  }))
+
+test("row 3404: a page's selection waits quietly for the connection of its target", async () => {
+  const requests: unknown[] = []
+  const window = { kind: "kernel_browser" as const, tab_id: "tab-1", generation: 1 }
+  const selection = { anchor: { window, url: "https://example.test/", document_id: "d", hint: null, quote: { exact: "Page words", prefix: "", suffix: "" } }, box_css: null }
+  const client = { localDaemonProtocolVersion: 1160, send: async (request: unknown) => { requests.push(request); return { Notes: { result: { event: "selection_changed", selection } } } } }
+  let connected = false
+  const surface = { window, client: client as never, page: { width: 100, height: 100 }, rendered: null }
+  const controller = new NotesController({ client: () => connected ? client as never : null, preparing: () => !connected, binding: () => "assistant", surface: () => surface })
+  await controller.refresh(true)
+  assert.equal(controller.error, null, "no refusal while the connection is on its way")
+  assert.equal(requests.length, 0)
+  connected = true
+  await controller.refresh()
+  assert.equal(controller.selection?.anchor.quote.exact, "Page words")
+  controller.dispose()
+})

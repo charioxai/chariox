@@ -38,6 +38,9 @@ function sameNativeSelection(a: NativeSelection, b: NativeSelection): boolean {
   return sameNoteAnchor(a.anchor, b.anchor) && sameNoteBox(a.box_css, b.box_css)
 }
 
+/** A target's connection that arrives later is still the same target; another connection is not (row 3404). */
+const sameClient = (before: unknown, now: unknown) => before === now || before === null
+
 /** Parent document selections and isolated stream selections share one target.
  * Focus must settle before a DOM receipt or draft can use the selected pane. */
 export class NoteSelectionLayer {
@@ -46,7 +49,8 @@ export class NoteSelectionLayer {
   private epoch = 0
   private pending: { readonly anchor: NoteAnchor; readonly binding: string } | null = null
   private focusFlight: {agentId:string;client:unknown;scope:string|undefined;session:string|null|undefined;promise:Promise<void>} | null = null
-  private interaction: {client: unknown; scope: string | undefined; session: string | null | undefined} | null = null
+  /** Whose input made the marked text. The press itself may bring another window, Room or machine in front, so only the person counts. */
+  private interaction: {scope: string | undefined} | null = null
   constructor(private readonly deps: {
     binding(): string; scope?(): string; client?(): unknown; sessionId?(): string | null
     focusAgent?(agentId: string): Promise<void>
@@ -64,7 +68,7 @@ export class NoteSelectionLayer {
     const focused = active?.tagName === "IFRAME" ? targets.find(t => t.element.contains(active)) : undefined
     if(focused) {this.native=null;this.preferred=focused.element}
     if (this.pending) return null
-    if (this.native && (this.native.binding !== this.deps.binding() || this.native.client !== this.deps.client?.()
+    if (this.native && (this.native.binding !== this.deps.binding() || !sameClient(this.native.client, this.deps.client?.())
       || this.native.scope !== this.deps.scope?.() || this.native.session !== this.deps.sessionId?.())) this.native = null
     if (this.native) {
       const element = this.native.target.element
@@ -76,8 +80,7 @@ export class NoteSelectionLayer {
     return (targets.find(t => t.element === this.preferred) ?? targets.at(-1))?.surface ?? null
   }
   private async select() {
-    if (!this.interaction || this.interaction.client !== this.deps.client?.()
-      || this.interaction.scope !== this.deps.scope?.() || this.interaction.session !== this.deps.sessionId?.()) return
+    if (!this.interaction || this.interaction.scope !== this.deps.scope?.()) return
     const target = readDomNoteTarget(this.deps.sessionId?.() ?? null)
     if (!target) {
       if (this.native || this.pending) {
@@ -108,18 +111,22 @@ export class NoteSelectionLayer {
         try { await focus.promise }
         finally { if (this.focusFlight === focus) this.focusFlight = null }
       }
-      if (epoch !== this.epoch || client !== this.deps.client?.() || scope !== this.deps.scope?.()
+      if (epoch !== this.epoch || !sameClient(client, this.deps.client?.()) || scope !== this.deps.scope?.()
         || sessionId !== this.deps.sessionId?.()) return
       const current = readDomNoteTarget(this.deps.sessionId?.() ?? null)
       if (!current || !sameNoteAnchor(current.native.anchor, target.native.anchor)) return
-      this.native = { target: current, binding: this.deps.binding(), client, scope, session: sessionId }
+      this.native = { target: current, binding: this.deps.binding(), client: this.deps.client?.(), scope, session: sessionId }
       this.preferred = null
     } finally {
       if (epoch === this.epoch) { this.pending = null; this.deps.changed() }
     }
   }
+  /** The prompt's target or its connection changed: text that is still marked belongs to the new target. */
+  retarget() {
+    void this.select().catch(error => this.deps.report?.(error instanceof Error ? error.message : "Note focus failed"))
+  }
   mount(composing: () => boolean): () => void {
-    const bindInteraction = () => { this.interaction = {client:this.deps.client?.(),scope:this.deps.scope?.(),session:this.deps.sessionId?.()} }
+    const bindInteraction = () => { this.interaction = {scope:this.deps.scope?.()} }
     bindInteraction()
     const gesture = (event: PointerEvent | KeyboardEvent) => {
       if (event.isTrusted && !(event.target as Element)?.closest(privateOverlaySelector)) bindInteraction()

@@ -13,6 +13,16 @@ export type PromptNotesMount = {
   sessionId?(): string | null
   focusAgent?(agentId: string): Promise<void>
   attach(note: PromptNote): Promise<void>
+  /** True while the target's connection is being opened. */
+  preparing?(): boolean
+  /** Where a note goes when the Prompt bar has nobody to send to, in words for the person; null when it goes to who the Prompt bar shows. */
+  recipient?(): string | null
+  /** The name of who the Prompt bar shows now. A note that is being written says it when that changed. */
+  shownName?(): string | null
+  /** True while nobody can receive a note: nothing is offered then, and nothing is attached. */
+  nobody?(): boolean
+  /** Tells the overlay that the target, who gets the note, or the connection changed. */
+  onTarget?(listener: () => void): () => void
 }
 
 /** A note already on the draft, reopened in the composer beside its tile; `submit` gets the new comment. */

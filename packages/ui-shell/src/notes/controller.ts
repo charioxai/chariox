@@ -57,6 +57,10 @@ export class NotesController {
 
   constructor(private readonly deps: {
     client(): UserAppKernelClient | null
+    /** True while the connection of the prompt's target is still being opened: a page's selection waits for it. */
+    preparing?(): boolean
+    /** True while nobody can receive a note: no button, and no error either, for somebody may still come (row 3404). */
+    nobody?(): boolean
     binding(): string
     surface(): NoteSurface | null
   }) {}
@@ -82,6 +86,10 @@ export class NotesController {
     const client = surface?.client ?? destinationClient
     const binding = this.deps.binding()
     const window = surface?.window
+    // Text of this page is read here, not by a machine: a target without a connection (yet) does not take the button away,
+    // and the connection arriving later is not another target (row 3404).
+    const local = Boolean(surface?.selection)
+    if (local && this.hasBound && this.boundClient === null) this.boundClient = client
     if (!this.hasBound || binding !== this.boundBinding || !sameNoteWindow(window, this.boundWindow) || client !== this.boundClient) {
       ++this.epoch
       ++this.refreshId
@@ -97,18 +105,20 @@ export class NotesController {
       this.dismissed = null
       this.changed()
     }
-    if (this.disposed || !client || !surface) throw new Error("Select a connected note window")
+    if (this.disposed || !surface || (!client && !local)) throw new Error("Select a connected note window")
     const epoch = this.epoch
     const snapshotWindow = this.boundWindow
     return { client, surface, check: () => {
       const latestSurface = this.deps.surface()
-      if (this.disposed || epoch !== this.epoch || destinationClient !== this.deps.client() || client !== (latestSurface?.client ?? this.deps.client())
+      const arrived = local && client === null
+      if (this.disposed || epoch !== this.epoch || (!arrived && (destinationClient !== this.deps.client() || client !== (latestSurface?.client ?? this.deps.client())))
         || binding !== this.deps.binding() || !sameNoteWindow(snapshotWindow, latestSurface?.window)) {
         throw new Error("Note target changed")
       }
     } }
   }
   private async send(command: Parameters<typeof notesRequest>[0], context = this.context()): Promise<NoteResult> {
+    if (!context.client) throw new Error("Select a connected note window")
     const version=context.client.localDaemonProtocolVersion ?? 0
     if(version<multidomainMinimumProtocol)throw new Error("Update the connected machine for private notes (protocol 443)")
     const request = notesRequest(command, version)
@@ -129,8 +139,18 @@ export class NotesController {
     try {
       c = this.context()
       id = this.refreshId
+      if (c.surface.selection && this.deps.nobody?.()) {
+        if (this.composing || this.composePending) return
+        ++this.refreshId
+        this.error = null
+        if (this.selection) { this.selection = null; this.changed() }
+        return
+      }
       // A note lands on the draft of an agent's Room: with no target there is nowhere to put it.
-      if (!this.deps.client()) throw new Error("Select a Room to leave a note")
+      if (!this.deps.client() && !c.surface.selection) {
+        if (this.deps.preparing?.()) return
+        throw new Error("Select a Room to leave a note")
+      }
       // The applied mirror is authoritative about an empty selection during idle polling,
       // not right after a local selection gesture whose mirror input may still be in flight (row 2925).
       if (!afterGesture && !this.composing && !this.composePending && c.surface.hasSelection === false) {
@@ -147,7 +167,7 @@ export class NotesController {
         const selection = await c.surface.selection()
         c.check()
         if (id !== this.refreshId || this.composing || this.composePending) return
-        result = selection ? await this.capture({ op: "report_selection", ...selection }, c) : { event: "selection_changed", selection: null }
+        result = selection && c.client ? await this.capture({ op: "report_selection", ...selection }, c) : { event: "selection_changed", selection }
       } else if (!afterGesture && c.surface.hasSelection === false) result = { event: "selection_changed", selection: null }
       else {
         // The gesture's own input may still be on its way to the page: read after it landed.

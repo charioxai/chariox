@@ -10,4 +10,5 @@ export const notesStyles = `.notes-overlay { position: fixed; inset: 0; margin: 
 .notes-composer-field textarea { box-sizing: border-box; flex: 1; min-width: 0; height: calc(var(--px)*36); min-height: calc(var(--px)*36); resize: none; padding: var(--density-gap); overflow: hidden; background: var(--panel); color: var(--text); border: var(--rule); border-radius: var(--tooltip-radius); font: inherit; font-size: var(--ui-text); line-height: calc(var(--px)*18); }
 .notes-send { flex: none; position: static; width: calc(var(--px)*30); height: calc(var(--px)*30); display: inline-flex; align-items: center; justify-content: center; }
 .notes-send:disabled { opacity: .5; cursor: var(--cursor-default); }
+.notes-recipient { margin: 0; color: var(--text); font-size: var(--ui-text-small); overflow-wrap: anywhere; }
 .notes-error { margin: 0; color: var(--danger); font-size: var(--ui-text-small); }`
