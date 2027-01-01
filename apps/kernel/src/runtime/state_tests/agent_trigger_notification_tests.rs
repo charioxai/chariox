@@ -4872,7 +4872,12 @@ async fn software_updates_wake_the_subscribed_agent_only_on_a_project_match() {
     let source = owned.software_updates_source("local", "garden").unwrap();
     rig.trigger_on(&source.source_id).await;
     let list = || {
-        serde_json::to_value(rig.runtime.list_notification_subscriptions("local").unwrap()).unwrap()
+        serde_json::to_value(
+            rig.runtime
+                .list_notification_subscriptions("local")
+                .unwrap(),
+        )
+        .unwrap()
     };
     let initial = list();
     let row = &initial["NotificationSubscriptions"]["subscriptions"][0];
