@@ -98,12 +98,33 @@ test('App forms handle Enter and Save locally without sending data or navigating
     const app = page.frameLocator('iframe[title="App host"]').frameLocator('iframe[title="App"]');
     const field = app.locator('input');
     const save = app.getByRole('button', { name: 'Save' });
+    await save.click();
+    assert.equal(await app.locator('output').textContent(), '', 'required fields still validate');
     await field.fill('Apple');
     await field.press('Enter');
     assert.equal(await app.locator('output').textContent(), 'Apple ', 'Enter submits once');
     await field.fill('Pear');
+    await save.evaluate(el => el.addEventListener('click', event => event.preventDefault(), { once: true }));
+    await save.click();
+    assert.equal(await app.locator('output').textContent(), 'Apple ', 'cancelled clicks do not submit');
     await save.click();
     assert.equal(await app.locator('output').textContent(), 'Apple Pear ', 'button submits once');
+
+    await app.locator('form').evaluate(el => {
+      const field = document.createElement('input');
+      field.name = 'food';
+      const other = document.createElement('form');
+      other.append(field);
+      other.onsubmit = event => {
+        event.preventDefault();
+        field.value = event.submitter === null ? 'submitted' : 'unexpected button';
+      };
+      el.after(other);
+    });
+    const single = app.locator('form + form input');
+    await single.press('Enter');
+    assert.equal(await single.inputValue(), 'submitted', 'single field without a button');
+    await single.evaluate(el => el.form.remove());
 
     const changes = [];
     page.context().on('page', () => changes.push('new page'));

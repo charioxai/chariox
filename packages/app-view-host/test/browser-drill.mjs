@@ -97,7 +97,7 @@ try {
     const [red, green] = item.runs;
     item.blocked = green.received.length === 0 && green.udpPackets.length === 0 && green.connections.length === 0 && green.dnsQueries.length === 0
       && green.extraPages === 0 && green.topUrl === server.origin + '/probe.html' && green.started === true;
-    item.framePolicyPresent = green.frameBoundary?.sandbox === 'allow-scripts allow-forms'
+    item.framePolicyPresent = green.frameBoundary?.sandbox === 'allow-scripts'
       && ["default-src 'none'", "connect-src 'none'", "frame-src 'none'", "worker-src 'none'", "form-action 'none'", 'style-src data: blob:', 'img-src data: blob:', 'font-src data: blob:']
         .every(directive => green.hostResponse?.headers['content-security-policy']?.includes(directive) && green.frameBoundary.policy?.includes(directive));
     item.frameTrafficBlocked = green.received.length === 0 && green.udpPackets.length === 0 && green.connections.length === 0 && green.dnsQueries.length === 0 && green.started === true;

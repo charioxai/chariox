@@ -380,7 +380,7 @@ run().catch(async error => {
   assert.equal(report.ok, true, `Browser harness failed: ${report.error ?? 'unknown'}`);
 
   // AV1 isolation invariants inside the real opaque srcdoc iframe.
-  assert.equal(report.sandboxAttr, 'allow-scripts allow-forms', 'iframe sandbox has no allow-same-origin');
+  assert.equal(report.sandboxAttr, 'allow-scripts', 'iframe sandbox has no allow-same-origin');
   assert.equal(report.gen1Report.origin, 'null', 'opaque srcdoc origin is null');
   assert.equal(report.gen1Report.parentAccess.ok, false);
   assert.equal(report.gen1Report.parentAccess.name, 'SecurityError');

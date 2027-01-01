@@ -18,7 +18,7 @@ export async function controlHost(build, boundary) {
         if (path.endsWith('/document.mjs')) {
           if (removePolicy) contents = contents.replace(/^  const csp = .+;$/m, '  const csp = "";')
             .replaceAll('<meta http-equiv="x-dns-prefetch-control" content="off">', '');
-          if (widenSandbox) contents = contents.replace("'allow-scripts allow-forms'", "'allow-scripts allow-same-origin allow-forms allow-popups allow-top-navigation'");
+          if (widenSandbox) contents = contents.replace("'allow-scripts'", "'allow-scripts allow-same-origin allow-forms allow-popups allow-top-navigation'");
           if (boundary === 'wasm') contents = contents.replaceAll("'wasm-unsafe-eval'", '');
         } else if (path.endsWith('/bootstrap.mjs')) {
           if (removeBootstrap) contents = contents.replace(/export function bootstrap\(\) \{[\s\S]*?\n\}\n/, 'export function bootstrap() {}\n');

@@ -331,6 +331,33 @@ export function bootstrap() {
     });
   }
 
+  // The sandbox blocks even the submit event. Granting form navigation and
+  // relying on CSP alone replaces the App with an error page in Chromium.
+  if (typeof HTMLFormElement !== 'undefined') {
+    const submitLocal = (event, form, submitter) => {
+      event.preventDefault();
+      if (!form.noValidate && !submitter?.formNoValidate && !HTMLFormElement.prototype.reportValidity.call(form)) return;
+      form.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter }));
+    };
+    // Enter on a text field already clicks the default submit button.
+    addEventListener('click', event => {
+      if (event.defaultPrevented) return;
+      const button = event.composedPath().find(el => el instanceof HTMLButtonElement || el instanceof HTMLInputElement);
+      if (!button?.form || !['submit', 'image'].includes(button.type) || button.matches(':disabled')) return;
+      submitLocal(event, button.form, button);
+    });
+    const blocksImplicitSubmission = el => el instanceof HTMLInputElement &&
+      ['text', 'search', 'url', 'tel', 'email', 'password', 'date', 'month', 'week', 'time', 'datetime-local', 'number'].includes(el.type);
+    addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.defaultPrevented || event.isComposing || !blocksImplicitSubmission(event.target)) return;
+      const form = event.target.form;
+      if (!form) return;
+      const controls = Array.from(form.elements);
+      if (controls.some(el => el.type === 'submit') || controls.filter(blocksImplicitSubmission).length !== 1) return;
+      submitLocal(event, form, null);
+    });
+  }
+
   const footerListeners = new Set();
   const dictationListeners = new Set();
   const externalFilesListeners = new Set();
