@@ -499,6 +499,8 @@ async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
     let instructions =
         include_str!("../../../../base/src/provider/assistant_runtime_instructions.md");
     for required in [
+        "app_create",
+        "app_build",
         "ToolSearch",
         "chariox.tools.find",
         "chariox.ui_catalog",
@@ -609,6 +611,8 @@ async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
         .as_array()
         .expect("tools/list should return tools");
     for tool_name in [
+        "app_create",
+        "app_build",
         "chariox.ui_catalog",
         "chariox.ui_invoke",
         "chariox.list_extensions",
@@ -623,18 +627,6 @@ async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
                 .iter()
                 .any(|tool| tool["name"].as_str() == Some(tool_name)),
             "assistant MCP catalog must expose `{tool_name}`"
-        );
-    }
-    // A new Assistant needs to know how to start a personal App before
-    // choosing a Browser and a local web server for the person's request.
-    for name in ["app_create", "app_build"] {
-        assert!(
-            tools.iter().any(|tool| tool["name"] == name),
-            "assistant MCP catalog must expose {name}"
-        );
-        assert!(
-            instructions.contains(&format!("`{name}`")),
-            "assistant instructions must name {name} for building Apps"
         );
     }
     for ui_tool in ["chariox.ui_catalog", "chariox.ui_invoke"] {
