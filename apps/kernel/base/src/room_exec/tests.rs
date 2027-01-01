@@ -132,9 +132,19 @@ async fn exec_early_output_and_interactive_input_are_not_staged() {
 async fn exec_slow_reader_keeps_output_below_the_shared_byte_ceiling() {
     let service = RoomExecService::default();
     let id = open(&service, "head -c 4194304 /dev/zero");
-    tokio::time::sleep(Duration::from_millis(200)).await;
     let record = service.record("room", &id).unwrap();
-    let retained = record.output.lock().unwrap().retained_bytes();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let retained = loop {
+        let retained = record.output.lock().unwrap().retained_bytes();
+        if retained > 0 {
+            break retained;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "exec output did not begin buffering"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert!(retained > 0 && retained <= buffer::OUTPUT_BYTES);
     let (stdout, stderr, outcome) =
         tokio::time::timeout(Duration::from_secs(10), collect(&service, &id))

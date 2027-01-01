@@ -334,6 +334,8 @@ mod tests {
             panic!("new operation");
         };
         let stop = crate::provider::UtilityStop::default();
+        let (seen_stop_tx, seen_stop_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let (ended_tx, ended_rx) = std::sync::mpsc::channel();
         // Blocking work like a provider utility: it sees Stop only through `stop`, and ends later.
         let work = {
@@ -344,7 +346,8 @@ mod tests {
                 while !stop.is_stopped() && std::time::Instant::now() < give_up {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                let _ = seen_stop_tx.send(stop.is_stopped());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
                 ended_tx.send(()).unwrap();
             })
         };
@@ -352,14 +355,21 @@ mod tests {
             let answered = handle.run_until_stopped(work, &stop).await;
             assert!(answered.is_none(), "Stop answers no result");
         });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
         operations.cancel("a").unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), seen_stop_rx)
+                .await
+                .expect("timed out waiting for work to observe cancel")
+                .expect("work exited before reporting cancel"),
+            "work should observe cancel"
+        );
         assert!(ended_rx.try_recv().is_err(), "the work is still running");
         assert!(
             lock(&operations.live).contains_key("a"),
             "the operation was released while its work still ran"
         );
+        release_tx.send(()).unwrap();
         task.await.unwrap();
         assert!(ended_rx.try_recv().is_ok());
         assert!(!lock(&operations.live).contains_key("a"));

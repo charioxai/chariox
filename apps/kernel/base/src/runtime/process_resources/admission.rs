@@ -2546,7 +2546,7 @@ mod launcher_pause_tests {
         }
     }
 
-    use super::super::pressure_tests::{domain, pool, settle, Workload};
+    use super::super::pressure_tests::{domain, pool, settle, until, Workload};
     use super::*;
 
     #[test]
@@ -2559,11 +2559,17 @@ mod launcher_pause_tests {
         std::fs::write(shell.dir.join("jobs.sh"),
             "sleep 3 &\necho $! > \"$1/first.pid\"\nwhile [ ! -e \"$1/second\" ]; do :; done\nsleep 4 &\necho $! > \"$1/second.pid\"\nwait\necho done > \"$1/done\"\n").unwrap();
         shell.go(&["jobs"]);
-        settle(1);
+        until("first.pid was not written", || {
+            shell.dir.join("first.pid").exists()
+        });
         let root = shell.domain.state.lock().unwrap().root;
         let launcher = shell.pid("jobs") as u32;
         let first = shell.pid("first") as u32;
         let mut tree = sampling::ProcessTree::new(root);
+        until("launcher did not resolve to first job", || {
+            tree.sample()
+                .is_ok_and(|samples| tree.effective(launcher, &samples) == first)
+        });
         let samples = tree.sample().unwrap();
         assert_eq!(tree.effective(launcher, &samples), first);
         let watched = Arc::new(Mutex::new(Observation::default()));

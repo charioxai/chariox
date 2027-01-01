@@ -446,14 +446,18 @@ mod tests {
         // Verify a short-threshold watch registered while parked still triggers promptly.
         let captured = crate::logging::capture::start();
         let short = progress_watch("test", "short_stall", Duration::from_millis(50));
-        std::thread::sleep(Duration::from_millis(200));
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while !captured
+            .records()
+            .iter()
+            .any(|line| line.contains("short_stall"))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "parked chariox-stalls thread must wake for a shorter watch deadline"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(short);
-        assert!(
-            captured
-                .records()
-                .iter()
-                .any(|line| line.contains("short_stall")),
-            "parked chariox-stalls thread must wake for a shorter watch deadline"
-        );
     }
 }

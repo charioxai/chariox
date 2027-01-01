@@ -1641,8 +1641,16 @@ async fn a_graceful_shutdown_stops_disowned_jobs_and_preserves_the_terminal() {
     let shell = root.path().join("shell.pid");
     std::fs::write(&shell, shell_pid.to_string()).unwrap();
     first.shutdown();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let stopped = !job_running(&background) && !job_running(&shell);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stopped = loop {
+        if !job_running(&background) && !job_running(&shell) {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     let second = service(root.path());
     let recovered = second.snapshot("room-1", &id);
     // Always clean up, including on the unfixed implementation.

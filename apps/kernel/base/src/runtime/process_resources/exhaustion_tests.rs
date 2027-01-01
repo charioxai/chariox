@@ -4,7 +4,7 @@
 //! they are told are real. The wait-event queue is global and other tests
 //! drain it, so what the room and the agent hear is checked where the events
 //! are delivered (state/outside_events/process_wait_tests.rs) and in the drill.
-use super::pressure_tests::{domain, settle, until, Workload};
+use super::pressure_tests::{domain, settle, until, until_continued, Workload};
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -97,17 +97,13 @@ fn turning_memory_protection_off_releases_a_paused_runaway() {
     let hot = Arc::new(AtomicBool::new(true));
     let pool = pool_reading(hot);
     let mut a = Workload::start(domain(&pool, "agent-a", false), &[("grow", 100, 160, 3000)]);
-    settle(10);
-    assert!(a.waiting("grow"));
+    until("the runaway was not paused", || a.waiting("grow"));
     pool.configure(crate::config::ResourceProtection {
         memory: false,
         ..Default::default()
     });
-    settle(3);
-    assert!(
-        a.alive("grow") && !a.waiting("grow"),
-        "protection off left it paused"
-    );
+    until_continued("protection off left it paused", || a.waiting("grow"));
+    assert!(a.alive("grow"), "protection off ended it");
 }
 
 /// A workload that is itself the runaway (a job is its own domain): its root
@@ -253,6 +249,9 @@ fn the_handover_release_waits_for_a_hold_in_flight_and_then_lets_it_go() {
         let pool = pool.clone();
         std::thread::spawn(move || pool.release_for_handover())
     };
+    wait_for(5, "the held process to stop", || {
+        process_state(pid).as_deref() == Some("T")
+    });
     settle(1);
     assert!(
         !releaser.is_finished(),
@@ -261,12 +260,9 @@ fn the_handover_release_waits_for_a_hold_in_flight_and_then_lets_it_go() {
     assert_eq!(process_state(pid).as_deref(), Some("T"));
     drop(gate);
     releaser.join().unwrap();
-    settle(1);
-    assert_ne!(
-        process_state(pid).as_deref(),
-        Some("T"),
-        "the hold in flight survived the release"
-    );
+    wait_for(5, "the hold in flight to continue after release", || {
+        process_state(pid).as_deref() != Some("T")
+    });
     assert!(!super::projection::states_for_key(&key).contains_key(&pid));
     drop(domain);
     let _ = child.kill();
