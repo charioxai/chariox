@@ -2051,11 +2051,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     &projected_provider_run_id,
                     &active_prompt,
                 )? {
-                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed => {}
+                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed
+                    | crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip => {}
                     crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::HoldAndRemind {
                         ..
-                    }
-                    | crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip => {
+                    } => {
                         return Ok(outcome);
                     }
                     crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Exhausted {

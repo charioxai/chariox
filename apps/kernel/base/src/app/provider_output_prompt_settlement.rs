@@ -412,14 +412,11 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                     provider_run_id,
                     &prompt,
                 )? {
-                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed => {}
+                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed
+                    | crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip => {}
                     crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::HoldAndRemind {
                         ..
                     } => {
-                        return Ok(());
-                    }
-                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip => {
-                        self.clear_active_turn(provider_run_id);
                         return Ok(());
                     }
                     crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Exhausted {

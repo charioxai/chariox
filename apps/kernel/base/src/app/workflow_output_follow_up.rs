@@ -26,7 +26,8 @@ pub enum ProofCheckFollowUpOutcome {
     },
     /// Proof failed after reaching the maximum non-improving rounds; step must fail with `reason`.
     Exhausted { reason: String },
-    /// Run/node was already paused, stopped, or supervised by an active wait; do not remind or fail.
+    /// Run/node was already paused, stopped, cancelling, or supervised by an active wait;
+    /// skip proof checks and reminders and continue normal prompt settlement.
     Skip,
 }
 
@@ -56,8 +57,29 @@ fn strip_prior_proof_reminder(hidden_context: &str) -> &str {
         .map_or(hidden_context, |(base, _)| base)
 }
 
+/// Returns true when the workflow step for `(run_id, node_run_id)` has configured proof checks.
+pub fn workflow_step_has_proof_checks(
+    sessions: &SessionStateStore,
+    session_id: &str,
+    run_id: &str,
+    node_run_id: &str,
+) -> Result<bool, DaemonError> {
+    let session = sessions.get_session(session_id)?;
+    let Some(run) = session.workflow_run(run_id) else {
+        return Ok(false);
+    };
+    let Some(node_run) = run.node_runs().iter().find(|node| node.id() == node_run_id) else {
+        return Ok(false);
+    };
+    Ok(session
+        .workflow(run.workflow_id())
+        .and_then(|workflow| workflow.node(node_run.node_id()))
+        .is_some_and(|node| !node.proof_checks().is_empty()))
+}
+
 /// Evaluates proof checks for a workflow prompt outside any `sessions` or `prompt_state_owner`
-/// lock, returning `None` if no checks are configured or all pass, or `Some(reason)` if any fail.
+/// lock, returning `None` if no checks are configured, the run/step is no longer active, or all
+/// pass, or `Some(reason)` if any fail.
 pub fn evaluate_proof_checks_read_only(
     sessions: &SessionStateStore,
     agents: &AgentServiceStore,
@@ -84,6 +106,15 @@ pub fn evaluate_proof_checks_read_only(
             .map(|node| node.proof_checks().to_vec())
             .unwrap_or_default();
         if checks.is_empty() {
+            return Ok(None);
+        }
+        if !matches!(
+            run.status(),
+            WorkflowRunStatus::Running | WorkflowRunStatus::Waiting
+        ) || !matches!(
+            node_run.status(),
+            WorkflowNodeRunStatus::Running | WorkflowNodeRunStatus::Waiting
+        ) {
             return Ok(None);
         }
         let step_label = node.map(|node| node.public_label().to_string());
@@ -137,30 +168,17 @@ pub fn prepare_proof_follow_up(
     else {
         return Ok(ProofCheckFollowUpOutcome::Passed);
     };
-    if previous.status() != PromptStatus::Running {
-        return Ok(ProofCheckFollowUpOutcome::Skip);
-    }
 
     // Step 1: Take a brief read snapshot and drop it before any disk I/O.
+    // Check whether the step has proof checks first so steps without checks never diverge
+    // from ordinary settlement, even when the run is stopped or the prompt is cancelling.
     let snapshot = {
         let session = sessions.get_session(session_id)?;
         let Some(run) = session.workflow_run(run_id) else {
-            return Ok(ProofCheckFollowUpOutcome::Skip);
+            return Ok(ProofCheckFollowUpOutcome::Passed);
         };
-        if !matches!(
-            run.status(),
-            WorkflowRunStatus::Running | WorkflowRunStatus::Waiting
-        ) {
-            return Ok(ProofCheckFollowUpOutcome::Skip);
-        }
-        let Some(node_run) = run.node_runs().iter().find(|node| {
-            node.id() == node_run_id
-                && matches!(
-                    node.status(),
-                    WorkflowNodeRunStatus::Running | WorkflowNodeRunStatus::Waiting
-                )
-        }) else {
-            return Ok(ProofCheckFollowUpOutcome::Skip);
+        let Some(node_run) = run.node_runs().iter().find(|node| node.id() == node_run_id) else {
+            return Ok(ProofCheckFollowUpOutcome::Passed);
         };
         let node = session
             .workflow(run.workflow_id())
@@ -170,6 +188,18 @@ pub fn prepare_proof_follow_up(
             .unwrap_or_default();
         if checks.is_empty() {
             return Ok(ProofCheckFollowUpOutcome::Passed);
+        }
+        if previous.status() != PromptStatus::Running
+            || !matches!(
+                run.status(),
+                WorkflowRunStatus::Running | WorkflowRunStatus::Waiting
+            )
+            || !matches!(
+                node_run.status(),
+                WorkflowNodeRunStatus::Running | WorkflowNodeRunStatus::Waiting
+            )
+        {
+            return Ok(ProofCheckFollowUpOutcome::Skip);
         }
         let step_label = node.map(|node| node.public_label().to_string());
         if agents
@@ -1684,6 +1714,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, ProofCheckFollowUpOutcome::Passed);
+
+        // Even after the run is stopped, a step without checks still takes the Passed path.
+        app.sessions_mut()
+            .stop_workflow_run_with_final_output(
+                &session,
+                prompt.workflow_run_id().unwrap(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let stopped_outcome = prepare_proof_follow_up(
+            &app.sessions,
+            &app.agents,
+            &app.prompt_state_owner,
+            &app.durable_state_store(),
+            &session,
+            &prompt,
+        )
+        .unwrap();
+        assert_eq!(stopped_outcome, ProofCheckFollowUpOutcome::Passed);
+    }
+
+    #[test]
+    fn workflow_proof_read_only_skips_stopped_run() {
+        let checks = vec![crate::session::WorkflowProofCheck {
+            label: Some("Missing file".to_string()),
+            check: crate::session::WorkflowProofCheckKind::FileExists {
+                path: "missing.txt".to_string(),
+                require_fresh: false,
+                referenced_extensions: Vec::new(),
+            },
+        }];
+        let (app, session, prompt, _worktree) = fixture_with_proof_checks(checks);
+        app.sessions_mut()
+            .stop_workflow_run_with_final_output(
+                &session,
+                prompt.workflow_run_id().unwrap(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let ro_reason =
+            evaluate_proof_checks_read_only(&app.sessions, &app.agents, &session, &prompt).unwrap();
+        assert_eq!(ro_reason, None);
     }
 
     #[test]
