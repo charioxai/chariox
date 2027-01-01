@@ -583,8 +583,8 @@ test("Location Quick Settings tiles surface failure notices and save/retry issue
   await act(async () => retry()!.click())
   assert.deepEqual(writes.at(-1), { op: "location", action: "set_agents", allowed: false })
   assert.equal(toast()?.textContent ?? null, toastBeforeRetry, "successful retry must not emit a new failure notice")
-  assert.equal(dialog().querySelector('[role="alert"]'), null)
-  assert.equal(retry(), null)
+  assert.ok(dialog().querySelector('[role="alert"]') === null)
+  assert.ok(retry() === null)
 })
 
 test("1365 Wave 10: edge swipes trigger on touchmove threshold without waiting for touchend", async t => {
@@ -602,7 +602,7 @@ test("1365 Wave 10: edge swipes trigger on touchmove threshold without waiting f
     fire(bar, "touchstart", 120, 8)
     fire(bar, "touchmove", 120, 32)
   })
-  assert.equal(panel(), null, "below 48px threshold does not open early")
+  assert.ok(panel() === null, "below 48px threshold does not open early")
   await act(async () => { fire(bar, "touchmove", 120, 70) })
   assert.ok(panel(), "crossing 48px in touchmove opens Quick settings before touchend")
   await act(async () => { fire(bar, "touchend", 120, 140) })
@@ -611,7 +611,7 @@ test("1365 Wave 10: edge swipes trigger on touchmove threshold without waiting f
     fire(panel()!, "touchstart", 120, 190)
     fire(panel()!, "touchmove", 120, 120)
   })
-  assert.equal(panel(), null, "crossing 48px upward in touchmove closes Quick settings before touchend")
+  assert.ok(panel() === null, "crossing 48px upward in touchmove closes Quick settings before touchend")
 })
 
 test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk when multiple Desks are retained", async t => {
@@ -792,7 +792,7 @@ test("row 2249: home bar stays visible when Terminal keeps focus with keyboard c
   await act(async () => {
     setPhoneKeyboardVisible(false)
   })
-  assert.equal(doc.activeElement, textarea, "Terminal still holds typing focus")
+  assert.ok(doc.activeElement === textarea, "Terminal still holds typing focus")
   assert.equal(edge.dataset.fieldFocused, undefined, "home bar stays available when keyboard is closed")
 
   // Same rule for any ordinary text field (e.g. Contacts search): bar follows keyboard open state, not focus alone.
@@ -804,13 +804,13 @@ test("row 2249: home bar stays visible when Terminal keeps focus with keyboard c
   await act(async () => {
     search.focus()
   })
-  assert.equal(doc.activeElement, search, "ordinary search input holds focus")
+  assert.ok(doc.activeElement === search, "ordinary search input holds focus")
   assert.equal(edge.dataset.fieldFocused, "true", "home bar hides while in-app keyboard opens for search input")
   // Closing the keyboard without blurring the input (e.g. Escape / hardware typing) restores the home bar while focus remains.
   await act(async () => {
     doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
   })
-  assert.equal(doc.activeElement, search, "search input still holds focus after keyboard closes")
+  assert.ok(doc.activeElement === search, "search input still holds focus after keyboard closes")
   assert.equal(edge.dataset.fieldFocused, undefined, "home bar returns when keyboard closes even while search input stays focused")
 
   // Prompt bar textarea: dismissing the in-app keyboard while the prompt keeps focus must clear data-phone-typing on .prompt-bar, .dock, and .phone-home-edge together.
@@ -824,7 +824,7 @@ test("row 2249: home bar stays visible when Terminal keeps focus with keyboard c
   await act(async () => {
     doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
   })
-  assert.equal(doc.activeElement, promptField, "prompt textarea still holds focus after Escape")
+  assert.ok(doc.activeElement === promptField, "prompt textarea still holds focus after Escape")
   assert.equal(edge.dataset.fieldFocused, undefined, "home bar clears fieldFocused after prompt keyboard closes")
   assert.equal(edge.dataset.phoneTyping, undefined, "home bar clears phoneTyping after prompt keyboard closes")
   assert.equal(dock.dataset.phoneTyping, undefined, "dock clears phoneTyping after prompt keyboard closes")

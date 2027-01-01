@@ -105,7 +105,7 @@ test("Row 1636: submitting VaultUnlockForm with an empty passphrase shows an ale
   assert.equal(createForm.getAttribute("data-has-alert"), "true", "empty submit marks form with alert")
   const createAlert = createForm.querySelector("[role='alert']")
   assert.ok(createAlert && createAlert.textContent?.trim().length, "empty submit shows a visible validation message")
-  assert.equal(document.activeElement, createInput, "empty submit focuses the passphrase input")
+  assert.ok(document.activeElement === createInput, "empty submit focuses the passphrase input")
 
   // Typing clears the alert.
   await act(async () => {
@@ -139,7 +139,7 @@ test("Row 1636: submitting VaultUnlockForm with an empty passphrase shows an ale
   assert.equal(unlockForm.getAttribute("data-has-alert"), "true", "unlock empty submit marks form with alert")
   const unlockAlert = unlockForm.querySelector("[role='alert']")
   assert.ok(unlockAlert && unlockAlert.textContent?.trim().length, "unlock empty submit shows a visible validation message")
-  assert.equal(document.activeElement, unlockInput, "unlock empty submit focuses the passphrase input")
+  assert.ok(document.activeElement === unlockInput, "unlock empty submit focuses the passphrase input")
 })
 
 test("Row 1636: a refused request of another button shows its reason after an empty submit", async t => {

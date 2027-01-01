@@ -134,8 +134,8 @@ test("row 2114: when the machine refuses an extensions list read, the Room Exten
 
   await view.clickRetry()
   assert.equal(view.panel()?.dataset.phase, "ready")
-  assert.equal(view.error(), null)
-  assert.equal(view.retry(), null)
+  assert.ok(view.error() === null)
+  assert.ok(view.retry() === null)
   assert.ok(view.apply(), "Apply button remains once the list loads")
   assert.deepEqual(
     view.rows().map(row => row.querySelector("[data-extension-label]")?.textContent),
@@ -163,7 +163,7 @@ test("row 2114: when the initial room snapshot read is refused, the view shows t
 
   await view.clickRetry()
   assert.equal(view.panel()?.dataset.phase, "ready")
-  assert.equal(view.error(), null)
+  assert.ok(view.error() === null)
   assert.equal(view.rows().length, 2)
 })
 
@@ -277,7 +277,7 @@ test("warm-cache slice 5 (Room Extensions): warm reopen (even with agentId=null)
       <RoomExtensions navigator={navigator} kernelId={kernelId} roomId="room-1" agentId={null} onChanged={() => {}} />
     </DataProvider>,
   ))
-  assert.equal(host.querySelector(".workflow-extensions-loading"), null, "warm reopen never flashes loading")
+  assert.ok(host.querySelector(".workflow-extensions-loading") === null, "warm reopen never flashes loading")
   assert.deepEqual(labels(), ["search", "mail"], "warm reopen with agentId=null paints remembered extensions on Frame 1")
 
   // 2. Condition 3: pointerdown holds background reorder until pointer lifts!
@@ -300,7 +300,7 @@ test("warm-cache slice 5 (Room Extensions): warm reopen (even with agentId=null)
   await act(async () => { applyBtn.click() })
   await flush()
   await flush()
-  assert.equal(host.querySelector("[data-extension-error]"), null, "no error alert when revoking an already-gone grant")
+  assert.ok(host.querySelector("[data-extension-error]") === null, "no error alert when revoking an already-gone grant")
   assert.equal(searchBox.checked, false, "already-gone grant unchecked cleanly")
   revokeGone = false
 
@@ -316,7 +316,7 @@ test("warm-cache slice 5 (Room Extensions): warm reopen (even with agentId=null)
   await flush()
   assert.deepEqual(labels(), ["mail", "search"], "offline keeps known extensions readable")
   assert.ok(host.querySelector("[data-room-extensions-stale='true']"), "offline shows explicit stale note")
-  assert.equal(host.querySelector("[data-extension-error]"), null, "offline with cached data does not wipe list to error")
+  assert.ok(host.querySelector("[data-extension-error]") === null, "offline with cached data does not wipe list to error")
   failOffline = false
 
   // 5. Condition 1a: switching machines never flashes k1's extensions for k2!

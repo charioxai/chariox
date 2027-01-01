@@ -149,7 +149,7 @@ test("row 2221: non-account create blockers explain the reason without an Accoun
   const status = document.querySelector<HTMLElement>('.new-room-popup [data-new-room-status="unready"]')
   assert.ok(status, "unready status renders for missing new project name")
   assert.match(status.textContent ?? "", /Name the new Project/)
-  assert.equal(status.querySelector("[data-new-room-accounts]"), null, "Accounts button is omitted for non-account blockers")
+  assert.ok(status.querySelector("[data-new-room-accounts]") === null, "Accounts button is omitted for non-account blockers")
 })
 
 test("row 2221: no-provider state explains why Create Room is disabled and offers Accounts", async t => {
@@ -196,5 +196,5 @@ test("row 2221: ready New Room hides the unready status and enables Create Room"
   await mountNewRoom(t, readyLaunch)
   const createBtn = document.querySelector<HTMLButtonElement>(".new-room-popup .create-room-button")!
   assert.equal(createBtn.disabled, false)
-  assert.equal(document.querySelector('.new-room-popup [data-new-room-status="unready"]'), null)
+  assert.ok(document.querySelector('.new-room-popup [data-new-room-status="unready"]') === null)
 })

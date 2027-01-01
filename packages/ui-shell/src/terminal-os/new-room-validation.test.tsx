@@ -177,8 +177,8 @@ test("row 3027: typing a Room name already used in the same workspace marks the 
   assert.match(errorEl.textContent ?? "", /already used/i)
   assert.equal(input().getAttribute("aria-invalid"), "true")
   assert.equal(createBtn().disabled, true, "Create Room must be disabled while Room name conflicts")
-  assert.equal(document.querySelector('.new-room-popup [data-new-room-status="unready"]'), null, "no separate unready notice below the form")
-  assert.equal(document.querySelector(".new-room-popup .machine-setup-error"), null, "no separate error banner below the form")
+  assert.ok(document.querySelector('.new-room-popup [data-new-room-status="unready"]') === null, "no separate unready notice below the form")
+  assert.ok(document.querySelector(".new-room-popup .machine-setup-error") === null, "no separate error banner below the form")
 
   // Invalid characters show inline validation on the Room name row while typing.
   await act(async () => { fireEvent.change(input(), { target: { value: "bad/name!" } }) })
@@ -189,7 +189,7 @@ test("row 3027: typing a Room name already used in the same workspace marks the 
   // A name used only in another workspace (/w2) is allowed in /w1.
   await act(async () => { fireEvent.change(input(), { target: { value: "other_ws" } }) })
   assert.equal(aliasRow().getAttribute("data-invalid"), null, "name taken in another workspace is valid in /w1")
-  assert.equal(aliasRow().querySelector('[data-row-error="alias"]'), null)
+  assert.ok(aliasRow().querySelector('[data-row-error="alias"]') === null)
   assert.equal(createBtn().disabled, false)
 
   await act(async () => { createBtn().click() })
@@ -243,7 +243,7 @@ test("row 3027: machine refusal on CreateSession marks the Room name row when re
   const errText = aliasRow().querySelector('[data-row-error="alias"]')?.textContent ?? ""
   assert.match(errText, /already used/i, "alias row explains the duplicate-name refusal in plain words")
   assert.doesNotMatch(errText, /session_id|room-9|session alias/i, "no raw kernel jargon shown")
-  assert.equal(shell.doc.querySelector(".new-room-popup .machine-setup-error"), null, "no separate notice below the form")
+  assert.ok(shell.doc.querySelector(".new-room-popup .machine-setup-error") === null, "no separate notice below the form")
   assert.equal(shell.doc.querySelector('[role="alert"][data-row-error="alias"]')?.textContent, errText)
 
   // Editing the Room name clears the refusal immediately.
@@ -253,7 +253,7 @@ test("row 3027: machine refusal on CreateSession marks the Room name row when re
     fireEvent.change(input, { target: { value: "release-2" } })
   })
   assert.equal(aliasRow().getAttribute("data-invalid"), null, "editing the refused row clears its refusal")
-  assert.equal(aliasRow().querySelector('[data-row-error="alias"]'), null)
+  assert.ok(aliasRow().querySelector('[data-row-error="alias"]') === null)
 })
 
 test("row 3027: machine refusal on workspace marks the Workspace row itself and clears when changed", async t => {
@@ -287,7 +287,7 @@ test("row 3027: machine refusal on workspace marks the Workspace row itself and 
   assert.equal(wsRow().getAttribute("data-invalid"), "true", "workspace refusal marks the Workspace row")
   assert.ok(wsRow().querySelector('[data-row-error="workspace"]'), "Workspace row carries the inline error")
   assert.equal(shell.doc.querySelector('.new-room-popup [data-row="alias"]')?.getAttribute("data-invalid"), null, "unrelated rows stay unmarked")
-  assert.equal(shell.doc.querySelector(".new-room-popup .machine-setup-error"), null, "no separate banner")
+  assert.ok(shell.doc.querySelector(".new-room-popup .machine-setup-error") === null, "no separate banner")
 
   // Editing Workspace clears the workspace refusal.
   await act(async () => { wsRow().click() })

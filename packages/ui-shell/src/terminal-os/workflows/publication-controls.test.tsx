@@ -49,7 +49,7 @@ test("row 3009: PublicationCard shows one plain sentence when Start fails and cl
   await act(async () => {
     root.render(<PublicationCard publication={{ ...(publication as object), status: "running", open_url: "http://127.0.0.1:4100/" } as never} roomId="room-1" controller={controller} run={fn => { void fn() }} />)
   })
-  assert.equal(host.querySelector("[data-publication-error]"), null, "error clears once running")
+  assert.ok(host.querySelector("[data-publication-error]") === null, "error clears once running")
 
   await act(async () => { root.unmount() })
   host.remove()

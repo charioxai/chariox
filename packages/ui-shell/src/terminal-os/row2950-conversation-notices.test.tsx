@@ -1037,7 +1037,7 @@ test("row 2979 (points 5 & 6): while a retry turn is running the old usage card 
 
   // Point 6 (03a): after two retries, hidden middle retry renders ZERO DOM articles and answer sits with 0px extra turn gap
   await renderTurns([turn1Failed, retry1Failed, retry2Answered], undefined)
-  assert.equal(dom.window.document.querySelector('[data-turn-id="usage-resume-a1-1"]'), null, "superseded hidden retry must render no empty <article> spacer")
+  assert.ok(dom.window.document.querySelector('[data-turn-id="usage-resume-a1-1"]') === null, "superseded hidden retry must render no empty <article> spacer")
   const articles03a = [...dom.window.document.querySelectorAll<HTMLElement>(".ap-turn")]
   assert.equal(articles03a.length, 2, "only Turn 1 (message) and Turn 3 (answer) render; zero empty retry articles")
   assert.equal(articles03a[1]!.dataset.usageContinuation, "true")

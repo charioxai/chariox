@@ -55,11 +55,11 @@ for (const [name, entries] of [["before its first answer", []], ["after a call t
     assert.doesNotMatch(turn().textContent ?? "", /cancelled/)
     assert.equal(turn().getAttribute("data-turn-outcome"), null)
     assert.match(turn().querySelector(".ap-clock-time")?.textContent ?? "", /^(19|2\d)s$/)
-    if (entries.length) assert.equal(turn().querySelector(".ap-steps .live"), null, "the stopped call does not run again")
+    if (entries.length) assert.ok(turn().querySelector(".ap-steps .live") === null, "the stopped call does not run again")
 
     await say({ running: false, goal: { state: "working", paused: true } })
     assert.match(turn().textContent ?? "", /cancelled after/)
-    assert.equal(turn().querySelector(".ap-clock"), null)
+    assert.ok(turn().querySelector(".ap-clock") === null)
   })
 }
 
@@ -69,7 +69,7 @@ test("Row 1790: when the resumed work ends, the message never shows its earlier 
   assert.ok(turn().classList.contains("live"), "the history still says cancelled")
   await say({ ended: "completed" })
   assert.match(turn().textContent ?? "", /worked for 20s/)
-  assert.equal(turn().querySelector(".ap-clock"), null)
+  assert.ok(turn().querySelector(".ap-clock") === null)
 })
 
 test("Row 1790: a message does not run on when the history keeps its earlier end", async t => {

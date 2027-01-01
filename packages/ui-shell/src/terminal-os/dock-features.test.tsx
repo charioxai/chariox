@@ -296,7 +296,7 @@ for (const compact of [true, false]) {
       assert.ok(idleWorking.classList.contains("zero"), "phone working item returns to .zero when nobody works")
       assert.equal(idleWorking.querySelector("strong")?.textContent, "0")
     } else {
-      assert.equal(start_.querySelector("[data-total='working']"), null, "desktop hides working spinner when nobody works")
+      assert.ok(start_.querySelector("[data-total='working']") === null, "desktop hides working spinner when nobody works")
     }
   })
 }

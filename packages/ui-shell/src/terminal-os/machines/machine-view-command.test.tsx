@@ -106,7 +106,7 @@ test("the Offline group and the disk order follow the same command", async t => 
   assert.ok(table.host.querySelector("[data-offline-machine='m-old']"))
   assert.equal(table.host.querySelector("th[aria-sort='descending']")?.textContent?.trim().startsWith("Disk"), true)
   await table.view({ sortByDisk: false }, () => table.host.querySelector("th[aria-sort='descending']") === null, "disk sort cleared")
-  assert.equal(table.host.querySelector("th[aria-sort='descending']"), null)
+  assert.ok(table.host.querySelector("th[aria-sort='descending']") === null)
 })
 
 test("a row that is not there, is not alone or holds nothing is refused with the reason", async t => {

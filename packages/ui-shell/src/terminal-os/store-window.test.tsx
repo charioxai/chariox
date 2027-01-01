@@ -287,7 +287,7 @@ test("row 2428: Store App page puts Uninstall beside Open (and Update) for insta
     await shell.click(`[data-store-card='${sysAppId}']`)
     for (let i = 0; i < 50 && !shell.doc.querySelector(`[data-store-detail='${sysAppId}']`); i++) await settle()
     assert.ok(shell.doc.querySelector("[data-store-action='open']") !== null, `${sysAppId} shows Open`)
-    assert.equal(shell.doc.querySelector("[data-store-action='uninstall']"), null, `${sysAppId} hides Uninstall`)
+    assert.ok(shell.doc.querySelector("[data-store-action='uninstall']") === null, `${sysAppId} hides Uninstall`)
     await shell.click("[data-store-back]")
     await settle()
   }
@@ -310,10 +310,10 @@ test("row 2428: Store App page puts Uninstall beside Open (and Update) for insta
 
   await shell.click("[data-store-action='uninstall']")
   for (let i = 0; i < 60 && !shell.doc.querySelector("[data-store-action='install']"); i++) await settle()
-  assert.equal(shell.doc.querySelector("[data-uninstall-app-confirm]"), null, "no confirmation barrier popup on Store Uninstall")
+  assert.ok(shell.doc.querySelector("[data-uninstall-app-confirm]") === null, "no confirmation barrier popup on Store Uninstall")
   assert.deepEqual(uninstallRequests, [{ installation_id: "inst-todo", expected_generation: "7" }])
   assert.ok(shell.doc.querySelector("[data-store-action='install']") !== null, "Store detail refreshed to Install after uninstall")
-  assert.equal(shell.doc.querySelector("[data-store-action='uninstall']"), null, "Uninstall button gone once App is removed")
+  assert.ok(shell.doc.querySelector("[data-store-action='uninstall']") === null, "Uninstall button gone once App is removed")
 })
 
 test("Store window reads remembered catalog from shared DataStore, refreshes when desktopAppsResource changes, and scopes machine/App selections against stale responses", async t => {
@@ -1749,7 +1749,7 @@ test("row 2575: Store explains a locked phone, keeps it selected, and reloads au
   })
   for (let i = 0; i < 25 && !shell.doc.querySelector("[data-store-card='com.chariox.sheets']"); i++) await settle()
   assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.sheets']"), "catalog loads automatically after unlock")
-  assert.equal(shell.doc.querySelector("[data-store-error]"), null, "lock error clears after unlock")
+  assert.ok(shell.doc.querySelector("[data-store-error]") === null, "lock error clears after unlock")
 
   // Locking again after catalog is cached and attempting Install explains the lock clearly and clears on unlock.
   deviceLocked = true
@@ -1767,7 +1767,7 @@ test("row 2575: Store explains a locked phone, keeps it selected, and reloads au
     shell.data.put(deviceLockResource, kernelId, undefined, lockState(false))
   })
   for (let i = 0; i < 20 && shell.doc.querySelector("[data-store-action-error]"); i++) await settle()
-  assert.equal(shell.doc.querySelector("[data-store-action-error]"), null, "lock install error clears automatically on unlock")
+  assert.ok(shell.doc.querySelector("[data-store-action-error]") === null, "lock install error clears automatically on unlock")
 })
 
 test("Store search shows an accessible Clear search button while non-empty and clears and refocuses on press", async t => {
@@ -1816,7 +1816,7 @@ test("Store search shows an accessible Clear search button while non-empty and c
   await openStore(shell)
   const input = shell.doc.querySelector<HTMLInputElement>("[data-store-search]")!
   assert.ok(input, "Store search input present")
-  assert.equal(shell.doc.querySelector("[data-store-search-clear]"), null, "Clear search button hidden when empty")
+  assert.ok(shell.doc.querySelector("[data-store-search-clear]") === null, "Clear search button hidden when empty")
   assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.mail']"))
   assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.calendar']"))
 
@@ -1829,13 +1829,13 @@ test("Store search shows an accessible Clear search button while non-empty and c
   assert.ok(clearBtn, "Clear search button appears when text is entered")
   assert.equal(clearBtn.getAttribute("aria-label"), "Clear search")
   assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.mail']"))
-  assert.equal(shell.doc.querySelector("[data-store-card='com.chariox.calendar']"), null, "filtered while query is set")
+  assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.calendar']") === null, "filtered while query is set")
 
   await act(async () => { clearBtn.click() })
   await settle()
   assert.equal(input.value, "", "query cleared")
-  assert.equal(shell.doc.querySelector("[data-store-search-clear]"), null, "Clear search button hidden after clearing")
-  assert.equal(shell.doc.activeElement, input, "focus returns to search input after clearing")
+  assert.ok(shell.doc.querySelector("[data-store-search-clear]") === null, "Clear search button hidden after clearing")
+  assert.ok(shell.doc.activeElement === input, "focus returns to search input after clearing")
   assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.calendar']"), "all apps restored after clearing")
 })
 
@@ -2286,12 +2286,12 @@ test("row 2584 (phone): standalone install failure sheet uses the App's human na
   assert.equal(sheet!.querySelector(".passkey-popup-meta")?.textContent, "Install Todo")
   assert.equal(sheet!.querySelector(".interaction-message")?.textContent, "The App couldn't start reliably. Check for an updated version or contact the publisher.")
   assert.doesNotMatch(dialog!.textContent ?? "", /com\.chariox\.todo/, "raw package id must never appear in the failure sheet")
-  assert.equal(dialog!.querySelector("[data-sheet-back]"), null, "failure alert sheet must not show a Back header button")
+  assert.ok(dialog!.querySelector("[data-sheet-back]") === null, "failure alert sheet must not show a Back header button")
   assert.ok(sheet!.querySelector("[data-app-install-failure-ok]"), "failure alert sheet keeps its OK button")
 
   await shell.click("[data-app-install-failure-ok]")
   await settle()
-  assert.equal(shell.doc.querySelector("[data-app-install-failure]"), null, "clicking OK dismisses the failure sheet")
+  assert.ok(shell.doc.querySelector("[data-app-install-failure]") === null, "clicking OK dismisses the failure sheet")
 })
 
 test("row 2584 (phone): suppressed install failure surfaces standalone when Store switches machines before showing it inline", async t => {
@@ -2474,7 +2474,7 @@ test("row 2584 (phone): suppressed install failure surfaces standalone when Stor
 
   for (let i = 0; i < 60 && !hubObservedFailure; i++) await settle()
   assert.equal(hubObservedFailure, true, "PasskeyHub observed install failure before Store's progress read settled")
-  assert.equal(shell.doc.querySelector("[data-app-install-failure]"), null, "suppressed while Store still holds the claim for Studio A")
+  assert.ok(shell.doc.querySelector("[data-app-install-failure]") === null, "suppressed while Store still holds the claim for Studio A")
 
   // Switch Store to Studio B before Store's progress read displays the error inline.
   await shell.click("[data-store-machine-picker]")
@@ -2491,7 +2491,7 @@ test("row 2584 (phone): suppressed install failure surfaces standalone when Stor
   assert.equal(dialog.getAttribute("aria-label"), "Install Todo")
   assert.equal(sheet!.querySelector(".passkey-popup-meta")?.textContent, "Install Todo")
   assert.equal(sheet!.querySelector(".interaction-message")?.textContent, "The App couldn't start reliably. Check for an updated version or contact the publisher.")
-  assert.equal(dialog.querySelector("[data-sheet-back]"), null)
+  assert.ok(dialog.querySelector("[data-sheet-back]") === null)
   assert.ok(sheet!.querySelector("[data-app-install-failure-ok]"))
 
   progressGate.release?.()

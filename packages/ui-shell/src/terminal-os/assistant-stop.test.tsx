@@ -89,7 +89,7 @@ for (const width of [1440, 390]) {
 
       const sender = await open(false)
       const viewer = scenario === "reload" ? null : await open(true)
-      assert.equal((viewer ?? sender).doc.querySelector(stop), null, "another working target does not enable Stop")
+      assert.ok((viewer ?? sender).doc.querySelector(stop) === null, "another working target does not enable Stop")
       const input = sender.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
       await act(async () => {
         fireEvent.focus(input)
@@ -117,7 +117,7 @@ for (const width of [1440, 390]) {
       }))
       assert.deepEqual(cancellations, [[host.kernelId, "hidden-1", "helper-1"]])
       assert.equal(host.assistants[0]?.activity, "idle")
-      assert.equal(page.doc.querySelector(spinner), null)
+      assert.ok(page.doc.querySelector(spinner) === null)
       assert.ok(page.doc.querySelector(send))
       if (scenario === "two working assistants") assert.ok(page.doc.querySelector('[data-assistant-item="k1/asst-2"] .agent-dot.working'))
       await page.dispose()

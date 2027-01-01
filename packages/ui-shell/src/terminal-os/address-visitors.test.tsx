@@ -102,7 +102,7 @@ test("where no people are answered there is nothing to switch, only the reason",
 test("a machine without this choice, and somebody who only reads, get no Visitors button", async t => {
   const own = await pane(t)
   await own.show(address())
-  assert.equal(query("[data-action=address-visitors]"), null)
+  assert.ok(query("[data-action=address-visitors]") === null)
   assert.ok(query("[data-action=toggle-trigger]"), "the rest of the row stays")
   const reading = await pane(t, { readOnly: true })
   await reading.show(address(off))
@@ -124,7 +124,7 @@ test("a menu whose button went away stays closed when the button comes back", as
 test("on a phone the switches lie in the address's own sheet", async t => {
   const { show, changes } = await pane(t, { phone: true })
   await show(address(off))
-  assert.equal(query("[data-action=address-visitors]"), null)
+  assert.ok(query("[data-action=address-visitors]") === null)
   await press("[data-action=inspect-work]")
   assert.deepEqual(Object.keys(states()), ["change_files", "apps", "browser"])
   assert.ok(query("[data-visitor-permission=apps]")!.closest("[data-work-detail]"), "no second sheet over the first")

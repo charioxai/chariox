@@ -82,7 +82,7 @@ test("the agent's voice in calls is sent, shown and still there after a reload, 
   const page = await show()
   assert.equal(page.shown(), "Live")
   assert.equal(page.note(), null)
-  assert.equal(page.host.querySelector("[data-call-agent-voice-scope]"), null, "calls and Talk have separate settings rows")
+  assert.ok(page.host.querySelector("[data-call-agent-voice-scope]") === null, "calls and Talk have separate settings rows")
   await page.choose("off")
   assert.equal(page.shown(), "Standard", "shown at once")
   await settle()
@@ -149,10 +149,10 @@ test("a machine that does not report the choice has no row", async t => {
   const { state, show } = machine(t)
   state.live = null
   const page = await show()
-  assert.equal(page.row(), null)
+  assert.ok(page.row() === null)
   await page.close()
   state.old = true
-  assert.equal((await show()).row(), null, "nor one that does not know the request")
+  assert.ok((await show()).row() === null, "nor one that does not know the request")
 })
 
 test("the row looks for the key that the machine would use", async t => {

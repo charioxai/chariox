@@ -31,9 +31,9 @@ test("Row 1657: deleting an open Room elsewhere releases an empty Prompt bar bac
   await act(async () => { shell.kernel.emit({ event: "room_list_rows_changed" }) })
   await settle()
 
-  assert.equal(shell.doc.querySelector("[data-window-id] [data-room-view]"), null, "deleted Room window should close")
+  assert.ok(shell.doc.querySelector("[data-window-id] [data-room-view]") === null, "deleted Room window should close")
   assert.notEqual(bar.dataset.composerRecipient, "room-removed", "empty Prompt bar must not stay pinned to a deleted Room")
-  assert.equal(shell.doc.querySelector("[data-recipient-removed]"), null, "empty Prompt bar must not show 'This Room was removed'")
+  assert.ok(shell.doc.querySelector("[data-recipient-removed]") === null, "empty Prompt bar must not show 'This Room was removed'")
   assert.equal(input.disabled, false, "empty Prompt bar must stay usable on Desktop")
 })
 

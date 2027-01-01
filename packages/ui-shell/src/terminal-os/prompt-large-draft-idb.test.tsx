@@ -177,7 +177,7 @@ test("Row 3024 + Row 3036: reload, then send in pieces (8 MB pasted file survive
   await until("8 MB attachment tile renders on page 1", () => first.doc.querySelectorAll("[data-attachment-tile]").length === 1)
   await typeText(first.doc, "please inspect this 8 MB file")
   assert.equal(fileReaderCalls, 0, "8 MB file must stay off FileReader")
-  assert.equal(first.doc.querySelector("[data-prompt-unsaved-note]"), null, "no replacement notice when IndexedDB keeps the file")
+  assert.ok(first.doc.querySelector("[data-prompt-unsaved-note]") === null, "no replacement notice when IndexedDB keeps the file")
   await until("IndexedDB stores the 8 MB draft attachment", () => idb.rows("attachments").size === 1)
   await first.dispose()
 
