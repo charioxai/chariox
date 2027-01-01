@@ -420,7 +420,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
         ? `agent:${front.window.room.kernelId}/${front.window.room.sessionId}/${front.window.activeAgentId}`
         : savedFocus?.kind === "room" && savedFocus.agent.kernelId === front.window.room.kernelId && savedFocus.agent.sessionId === front.window.room.sessionId
           ? `agent:${savedFocus.agent.kernelId}/${savedFocus.agent.sessionId}/${savedFocus.agent.agentId}`
-          : null
+          : `roomDefault:${front.window.room.kernelId}/${front.window.room.sessionId}`
       : savedFocus?.kind === "assistant"
         ? `assistant:${savedFocus.key}`
         : savedFocus?.kind === "room"

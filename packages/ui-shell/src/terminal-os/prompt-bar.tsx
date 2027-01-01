@@ -1826,8 +1826,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       return
     }
     const sendable = target.kind === "agent" || target.kind === "roomDefault" || target.kind === "workflowNode"
+    const matchesExpected = composerTargetId === pending.expectedRecipient
+      || (target.kind === "roomDefault" && pending.expectedRecipient === `roomDefault:${target.agent.kernelId}/${target.agent.sessionId}`)
     if (sendable) {
-      if (composerTargetId === pending.expectedRecipient) {
+      if (matchesExpected) {
         pendingEarlyEnterRef.current = null
         if (input.current && latest.current.id === pending.draftId) input.current.value = pending.text
         let followUpRestored = false
@@ -1854,7 +1856,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const stillLoading = heldAssistant?.kind === "pending"
       || directory.state === "loading"
       || (frontRoom !== null && roomAgentsOf(frontRoom.room) === "loading")
-    if (stillLoading && (composerTargetId === pending.expectedRecipient || composerTargetId === "")) return
+      || focusedAgents === "loading"
+    if (stillLoading && (matchesExpected || composerTargetId === "")) return
     leaveInBox()
   }, [earlyEnterSeq, composerTargetId, target.kind, heldAssistant?.kind, directory.state, roomsSig, kernelsSig, id, storage, principal])
   const syncAttachmentLoads = () => {
@@ -2071,6 +2074,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       resetPromptHeight(sourceWindowKey)
       closeFloatingAfterSend()
     }
+    // Capture the cleared edit count BEFORE onDraftCaptured restores any follow-up text typed after Enter,
+    // so a refused send combines rather than overwriting that follow-up text.
+    const cleared = draftEdits.current.get(key) ?? 0
     options?.onDraftCaptured?.()
     if (desktopHiddenRef.current && targetAgent && !turnAwaySinceEnterRef.current) {
       lastHiddenSentAgentRef.current = { kernelId: targetAgent.kernelId, sessionId: targetAgent.sessionId, agentId: targetAgent.agentId }
@@ -2084,7 +2090,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     } else if (!shouldClearDraft && readySent.attachments.length > 0 && loadedDraftBlobs) {
       loadedDraftBlobs.reconcileConcurrentDraft(blobCtx(key), readySent.attachments)
     }
-    const cleared = draftEdits.current.get(key) ?? 0
     const selections = options?.capturedSelections ?? skills.selections(key)
     const sentChips = options?.capturedChips ?? skills.take(key)
     // A typed question follows the single speaker button: if double-press deferred idle read_aloud so the kernel's

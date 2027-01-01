@@ -193,7 +193,9 @@ export function startEarlyPromptTyping(doc: Document | null | undefined, options
       discardEarlyPromptTyping(doc)
       return
     }
-    if (!existing.expectedRecipient && options.expectedRecipient && !existing.enterPressed) {
+    // Early bootstrap (start.ts) arms typing before startTerminalOs reads pre-reload saved shell/focus state;
+    // fill in that remembered recipient even if Enter was already pressed in the gap, without overwriting a first-paint recipient.
+    if (!existing.expectedRecipient && options.expectedRecipient) {
       existing.expectedRecipient = options.expectedRecipient
     }
     return

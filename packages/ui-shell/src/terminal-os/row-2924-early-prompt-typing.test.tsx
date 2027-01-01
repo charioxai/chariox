@@ -5,6 +5,7 @@ import test from "node:test"
 import { act } from "react"
 import { promptDraftId, readPromptDraft, savePromptDraft } from "@chariox/terminal-domain"
 import { activeTabForFrame, initialShellState, openWindow, saveShellState, selectWindowPromptTarget, shellStateStorageName, type ShellState } from "@chariox/terminal-os-model"
+import { startEarlyPromptTyping } from "../platform/early-prompt-typing.js"
 import { startOsViewFirstPaint } from "../platform/os-view-cache-page.js"
 import { terminalViewCacheInvalidatedEvent, terminalViewStorageEpoch } from "../terminal/terminal-view-cache-store.js"
 import { desktopPromptVisibilityKey, resetFloatingPromptRuntimeForTests } from "./floating-prompt-pref.js"
@@ -614,4 +615,132 @@ test("row 2924 (R8d): early Enter follow-up text is restored and persisted befor
   const submits = shell.kernel.requests.filter(r => "SubmitPrompt" in r)
   assert.equal(submits.length, 1)
   assert.equal((submits[0] as { SubmitPrompt: { prompt: string } }).SubmitPrompt.prompt, "hello")
+})
+
+test("row 2924 (R8e): early Enter pressed before startTerminalOs (when start.ts armed without expectedRecipient) still sends once to the remembered Room agent and keeps follow-up in box", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+  const agentRef = { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }
+  const draftId = promptDraftId({ kind: "agent", source: "window", agent: agentRef })
+  storage.write(focusKey("person-1"), { kind: "room", agent: agentRef })
+
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: false,
+    storage,
+    beforeStart: ({ doc }) => {
+      // Exact sequence from apps/ui/src/start.ts:59 on a slow empty-cache reload:
+      // early typing is armed with expectedPrincipal only (no expectedRecipient yet),
+      // and the user types + presses Enter + types follow-up before startTerminalOs runs.
+      startEarlyPromptTyping(doc, { expectedPrincipal: "person-1" })
+      browserType(doc, "early-send-msg-fix")
+      browserKey(doc, "Enter")
+      browserType(doc, "followup-draft-fix")
+    },
+  })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  await shell.resolvePrincipal("person-1")
+  await until(() => shell.kernel.requests.some(r => "SubmitPrompt" in r), "early Enter submitted once to remembered Room agent")
+  await until(() => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")?.value === "followup-draft-fix", "follow-up text alone in box")
+  const submits = shell.kernel.requests.filter(r => "SubmitPrompt" in r)
+  assert.equal(submits.length, 1, "sent exactly once")
+  const sent = (submits[0] as { SubmitPrompt: { session_id: string; target_agent_id: string; prompt: string } }).SubmitPrompt
+  assert.equal(sent.session_id, "room-1")
+  assert.equal(sent.target_agent_id, "agent-1")
+  assert.equal(sent.prompt, "early-send-msg-fix")
+  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(input.value, "followup-draft-fix")
+  assert.equal(readPromptDraft(storage, "person-1", draftId).text, "followup-draft-fix")
+  await until(() => doc.activeElement === input, "follow-up textarea focused")
+})
+
+test("row 2924 (R8f): early Enter pressed before startTerminalOs with an open Room window (no savedFocus / activeAgentId) sends once to that Room's default agent", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: false,
+    storage,
+    beforeStart: ({ doc }) => {
+      startEarlyPromptTyping(doc, { expectedPrincipal: "person-1" })
+      browserType(doc, "default-agent-msg")
+      browserKey(doc, "Enter")
+      browserType(doc, "after-default")
+    },
+  })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  await shell.resolvePrincipal("person-1")
+  await until(() => shell.kernel.requests.some(r => "SubmitPrompt" in r), "early Enter submitted once to open Room default agent")
+  await until(() => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")?.value === "after-default", "follow-up stays in box")
+  const submits = shell.kernel.requests.filter(r => "SubmitPrompt" in r)
+  assert.equal(submits.length, 1)
+  const sent = (submits[0] as { SubmitPrompt: { session_id: string; target_agent_id: string; prompt: string } }).SubmitPrompt
+  assert.equal(sent.session_id, "room-1")
+  assert.equal(sent.target_agent_id, "agent-1")
+  assert.equal(sent.prompt, "default-agent-msg")
+})
+
+test("row 2924 (R8g): early Enter pressed before startTerminalOs does NOT send to somebody else when the remembered agent is gone after loading", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneAgentTwo,
+    hidden: false,
+    storage,
+    // agent-2 is NOT in moreAgents, so after loading room-1 only has agent-1.
+    beforeStart: ({ doc }) => {
+      startEarlyPromptTyping(doc, { expectedPrincipal: "person-1" })
+      browserType(doc, "gone-target")
+      browserKey(doc, "Enter")
+      browserType(doc, "still-here")
+    },
+  })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  await shell.resolvePrincipal("person-1")
+  await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
+  await new Promise(resolve => setTimeout(resolve, 150))
+  const submits = shell.kernel.requests.filter(r => "SubmitPrompt" in r)
+  assert.equal(submits.length, 0, "must NOT send to agent-1 when remembered agent-2 is gone")
+  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(input.value, "gone-target\nstill-here")
+})
+
+test("row 2924 (R8h): if an early Enter send is refused by the kernel, both the refused message and the follow-up text are preserved in the box", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+  const agentRef = { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }
+  storage.write(focusKey("person-1"), { kind: "room", agent: agentRef })
+
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: roomOneOpen,
+    hidden: false,
+    storage,
+    beforeStart: ({ doc }) => {
+      startEarlyPromptTyping(doc, { expectedPrincipal: "person-1" })
+      browserType(doc, "early-send-msg-fix")
+      browserKey(doc, "Enter")
+      browserType(doc, "followup-draft-fix")
+    },
+  })
+  const origSend = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = (async request => {
+    if ("SubmitPrompt" in request) throw new Error("provider refused")
+    return origSend(request)
+  }) as typeof shell.kernel.send
+
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  await shell.resolvePrincipal("person-1")
+  await until(() => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")?.value === "early-send-msg-fix\n\nfollowup-draft-fix", "refused send preserves follow-up text")
+  const input = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(input.value, "early-send-msg-fix\n\nfollowup-draft-fix")
 })
