@@ -574,7 +574,7 @@ fn parse_settings(rest: &[String]) -> Result<Value, DaemonError> {
     }
     let op = match area {
         "power" | "battery" => "power",
-        "sound" | "volume" | "audio" => "sound",
+        "sound" | "volume" | "audio" | "vibration" => "sound",
         "display" | "brightness" | "screen" => "display",
         "bluetooth" => "bluetooth",
         "mobile" | "sim" => "mobile",

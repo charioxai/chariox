@@ -1332,6 +1332,7 @@ impl DeviceServices {
             self.environment.waits.call,
             self.environment.ringer_volume_path.as_deref(),
         )
+        .map(|sound| sound.with_input_class_dir(self.environment.input_class_dir.clone()))
     }
 
     /// Best-effort check of whether this machine's default PipeWire audio input is muted.
@@ -1407,6 +1408,7 @@ async fn follow_source(
                 environment.tool_path.as_deref(),
                 environment.waits.call,
                 environment.ringer_volume_path.as_deref(),
+                &environment.input_class_dir,
                 tell,
             )
             .await;

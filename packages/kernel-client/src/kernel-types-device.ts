@@ -47,7 +47,7 @@ export interface SoundDevice { readonly id: number; readonly name: string; reado
 /** Persisted incoming-call ringer volume, independent of media output and call routes. */
 export interface RingerState { readonly volume_percent: number; readonly muted: boolean }
 /** Each list has its default device first. */
-export interface SoundState { readonly outputs: readonly SoundDevice[]; readonly inputs: readonly SoundDevice[]; readonly ringer?: RingerState }
+export interface SoundState { readonly outputs: readonly SoundDevice[]; readonly inputs: readonly SoundDevice[]; readonly ringer?: RingerState; readonly vibration?: boolean; readonly vibration_error?: string }
 
 export interface DisplayState { readonly brightness_percent: number }
 
@@ -91,6 +91,7 @@ export type SoundCommand =
   | { readonly action: "set_volume"; readonly target: SoundTarget; readonly percent: number }
   | { readonly action: "set_muted"; readonly target: SoundTarget; readonly muted: boolean }
   | { readonly action: "set_default"; readonly target: SoundTarget; readonly id: number }
+  | { readonly action: "set_vibration"; readonly enabled: boolean }
 export type DisplayCommand = { readonly action: "status" } | { readonly action: "set_brightness"; readonly percent: number }
 export type PowerCommand = { readonly action: "status" } | { readonly action: "set_battery_saving"; readonly enabled: boolean }
 export interface AirplaneState { readonly enabled: boolean; readonly wifi: boolean; readonly mobile: boolean; readonly bluetooth: boolean }

@@ -139,7 +139,10 @@ how many tries are left and ask again; do not resend the same code.
 
 - `{"op": "sound", "action": "status"}`: the `outputs` (speakers and headphones) and the `inputs`
   (microphones), each list with its default device first. Each device has an `id`, the `name` the
-  phone's sound settings show, `default`, `volume_percent` (0 to 100) and `muted`.
+  phone's sound settings show, `default`, `volume_percent` (0 to 100) and `muted`. On a phone,
+  `ringer` gives the ringtone `volume_percent` and `muted`, and `vibration` tells whether
+  device-wide vibration is on (`true`) or off (`false`) (or `vibration_error` gives the reason
+  when a phone's vibration setting could not be read, leaving the rest of sound state intact).
 - `{"op": "sound", "action": "set_volume", "target": "output", "percent": 40}` sets the volume of
   the default output. With `"target": "input"` it sets the level of the default microphone.
 - `{"op": "sound", "action": "set_muted", "target": "output", "muted": true}` mutes or unmutes the
@@ -147,6 +150,10 @@ how many tries are left and ask again; do not resend the same code.
 - `{"op": "sound", "action": "set_default", "target": "output", "id": 46}` makes another output or
   input the default one: sound then plays through it, or is recorded from it. Take the `id` from a
   fresh `status`: ids change when a device is plugged in again.
+- `{"op": "sound", "action": "set_vibration", "enabled": false}` turns device-wide vibration on or
+  off for calls, notifications and touches (through feedbackd's `max-haptic-strength`), and stays
+  across restarts and updates. Through `chariox.room.run_command`, run
+  `settings sound set_vibration '{"enabled":false}'`.
 
 Volume and mute always go to the default device of the `target`. To change another device, make it
 the default first. They are two switches: raising the volume of a muted output leaves it muted, so

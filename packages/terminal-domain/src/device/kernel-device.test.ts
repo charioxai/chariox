@@ -382,6 +382,40 @@ test("soundStateOf decodes optional ringer state strictly and startKernelDevice.
   ])
 })
 
+test("Row 2666: soundStateOf preserves boolean vibration, rejects non-boolean values, and setVibration sends set_vibration", async () => {
+  const baseSound = {
+    outputs: [{ id: 1, name: "Speaker", default: true, volume_percent: 50, muted: false }],
+    inputs: [{ id: 2, name: "Mic", default: true, volume_percent: 80, muted: false }],
+    ringer: { volume_percent: 55, muted: false },
+  }
+  assert.equal(soundStateOf({ ...baseSound, vibration: false })?.vibration, false)
+  assert.equal(soundStateOf({ ...baseSound, vibration: true })?.vibration, true)
+  assert.equal("vibration" in (soundStateOf(baseSound) ?? {}), false)
+  assert.equal(soundStateOf({ ...baseSound, vibration: "off" }), undefined)
+  assert.equal(soundStateOf({ ...baseSound, vibration_error: "Couldn’t read the vibration setting." })?.vibration_error, "Couldn’t read the vibration setting.")
+  assert.equal(soundStateOf({ ...baseSound, vibration_error: 42 }), undefined)
+
+  const commands: unknown[] = []
+  let vibration = false
+  const device = startKernelDevice(async (_id, request) => {
+    const cmd = (request as { Device?: { command?: { op?: string; action?: string; enabled?: boolean } } }).Device?.command
+    commands.push(cmd)
+    if (cmd?.op === "sound" && cmd.action === "set_vibration" && typeof cmd.enabled === "boolean") {
+      vibration = cmd.enabled
+    }
+    return { Device: { result: { op: "sound", sound: { ...baseSound, vibration } } } }
+  })
+
+  const afterOn = await device.sound.setVibration(kernelId, true)
+  assert.equal(afterOn.vibration, true)
+  const afterOff = await device.sound.setVibration(kernelId, false)
+  assert.equal(afterOff.vibration, false)
+  assert.deepEqual(commands, [
+    { op: "sound", action: "set_vibration", enabled: true },
+    { op: "sound", action: "set_vibration", enabled: false },
+  ])
+})
+
 test("Location has two machine switches and the shared feed discards all positions", async () => {
   const state = { enabled: true, allow_agents: false, in_use: true, tracking: true, actor: "You", interval_s: 5, issue: null }
   const result = { op: "location", location: { ...state, points: [{ latitude_e7: 100 }], track: { point_count: 1 } } }

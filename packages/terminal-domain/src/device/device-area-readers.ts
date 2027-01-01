@@ -75,7 +75,9 @@ export const soundStateOf: Read<SoundState> = value => {
   if (!outputs || !inputs) return undefined
   const ringer = value.ringer === undefined ? undefined : ringerStateOf(value.ringer)
   if (value.ringer !== undefined && !ringer) return undefined
-  return { outputs, inputs, ...given("ringer", ringer) }
+  if (!optional(value.vibration, flag)) return undefined
+  if (!optional(value.vibration_error, words)) return undefined
+  return { outputs, inputs, ...given("ringer", ringer), ...given("vibration", value.vibration), ...given("vibration_error", value.vibration_error) }
 }
 
 export const airplaneStateOf: Read<AirplaneState> = value =>
