@@ -25,6 +25,8 @@ pub struct RetiringClaudeRuntime {
 #[derive(Clone, Default)]
 pub struct ProviderRunRuntimeRegistry {
     antigravity_runs: Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
+    antigravity_metadata_spawn_gates:
+        Arc<Mutex<BTreeMap<String, crate::provider::ProviderSpawnGate>>>,
     pub finished_output_polls: Arc<Mutex<Vec<super::finished_jobs::FinishedProviderOutputPollJob>>>,
     pub output_publications: super::finished_jobs::OutputPublications,
     claude_runs: Arc<Mutex<BTreeMap<String, ClaudeRuntimeSlot>>>,
@@ -145,6 +147,10 @@ impl ProviderRunRuntimeRegistry {
 
     pub fn insert_antigravity_runtime(&self, run_id: String, state: AntigravityRuntimeState) {
         self.clear_tombstone(&run_id);
+        self.antigravity_metadata_spawn_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run_id.clone(), state.spawn_gate().clone());
         self.antigravity_runs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -402,9 +408,29 @@ impl ProviderRunRuntimeRegistry {
             })
     }
 
+    pub fn antigravity_metadata_spawn_gate(
+        &self,
+        run_id: &str,
+    ) -> Result<crate::provider::ProviderSpawnGate, DaemonError> {
+        self.antigravity_metadata_spawn_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .cloned()
+            .ok_or_else(|| DaemonError::ProviderProtocol {
+                provider_run_id: run_id.to_string(),
+                operation: "antigravity_session_missing",
+                message: "no Antigravity session is bound to this provider run".to_string(),
+            })
+    }
+
     pub fn clear_runtime_state(&self, run_id: &str, stop_opencode: bool) {
         self.take_assessment_output(run_id);
         self.retire_claude_runtime(run_id);
+        self.antigravity_metadata_spawn_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id);
         clear_runtime_state(
             &self.antigravity_runs,
             &self.codex_runs,
