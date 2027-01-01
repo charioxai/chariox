@@ -361,20 +361,22 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                   {onClearDefault ? (
                     <ActionButton
                       kind="secondary" compact
+                      className="assistants-default-action" aria-label="Clear default" data-tooltip="Clear default"
                       data-action="clear-default-assistant"
                       onClick={() => onClearDefault(assistantKey(selectedAssistant))}
                     >
-                      Clear default
+                      <Icon name="star" /><span>Clear default</span>
                     </ActionButton>
                   ) : null}
                 </>
               ) : (
                 <ActionButton
                   kind="secondary" compact
+                  className="assistants-default-action" aria-label="Set as default" data-tooltip="Set as default"
                   data-action="set-default-assistant"
                   onClick={() => onSetDefault(assistantKey(selectedAssistant))}
                 >
-                  Set as default
+                  <Icon name="star" /><span>Set as default</span>
                 </ActionButton>
               )}
               {onRename ? (

@@ -43,17 +43,66 @@ function fastModel(kernel: FakeKernel, model: string) {
 }
 
 /** The phone shell's typing prompt, as a page a browser can lay out. */
-async function phonePage(t: test.TestContext, model: string) {
-  const shell = await mount(t, { compact: true, beforeStart: ({ kernel }) => fastModel(kernel, model) })
+async function phonePage(t: test.TestContext, model: string, assistant = false) {
+  const shell = await mount(t, { compact: true, beforeStart: ({ kernel }) => {
+    fastModel(kernel, model)
+    if (assistant) kernel.assistants = [{
+      assistant_id: "asst-1", name: "Release coordinator", provider: "codex", model, is_default: true,
+      default_since_ms: 1, created_at_ms: 1, activity: "idle", thread: { session_id: "assistant-room", agent_id: "assistant-agent" },
+    }]
+  } })
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1200 }) })
-  await shell.openRoom()
-  await appears(() => shell.doc.querySelector(".nav-row-count"), "the Room lists its counts")
+  if (assistant) {
+    await appears(() => shell.doc.querySelector('[data-composer-recipient^="assistant:"]'), "the default assistant is selected")
+  } else {
+    await shell.openRoom()
+    await appears(() => shell.doc.querySelector(".nav-row-count"), "the Room lists its counts")
+  }
   const sheets = () => [...shell.doc.querySelectorAll("head style")].map(style => style.textContent ?? "")
   for (let tries = 0; tries < 50 && !sheets().some(text => text.includes("--phone-prompt-reserve")); tries++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
   await act(async () => { shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.focus() })
   await appears(() => shell.doc.querySelector(".phone-model-trigger .prompt-speed-bolt"), "the chip says the variant and fast mode")
-  return `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${terminalOsStyles}</style>${[...shell.doc.head.querySelectorAll("style")].map(style => style.outerHTML).join("")}</head>${shell.doc.body.outerHTML}</html>`
+  const html = `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${terminalOsStyles}</style>${[...shell.doc.head.querySelectorAll("style")].map(style => style.outerHTML).join("")}</head>${shell.doc.body.outerHTML}</html>`
+  if (assistant) {
+    await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-phone-model-trigger]")!.click() })
+    await appears(() => shell.doc.querySelector('.phone-model-sheet'), "the Assistant model sheet opens")
+    assert.ok(shell.doc.querySelector('[data-sheet-setting="effort"]'), "assistant effort available")
+    assert.ok(shell.doc.querySelector('[data-sheet-setting="serviceTier"]'), "assistant speed available")
+  }
+  return html
 }
+
+test("row 3086: the phone Assistant keeps its whole model, effort and fast indicator", async t => {
+  const browser = await chrome(t)
+  if (!browser) return
+  const model = "Sonnet 5.5 Extended"
+  const html = await phonePage(t, model, true)
+  for (const width of [320, 360, 390, 680]) {
+    const page = await browser.newPage({ viewport: { width, height: 800 }, isMobile: true, hasTouch: true })
+    await page.setContent(html)
+    const seen = await page.locator(".prompt-controls").evaluate(controls => {
+      const shown = (selector: string) => {
+        const node = controls.querySelector<HTMLElement>(selector)!
+        const box = node.getBoundingClientRect()
+        const parent = node.closest("button")!.getBoundingClientRect()
+        return box.width > 0 && box.height > 0 && box.left >= parent.left && box.right <= parent.right + 0.5
+          && box.top >= parent.top && box.bottom <= parent.bottom + 0.5 && node.scrollWidth <= node.clientWidth + 1
+      }
+      const buttons = [...controls.querySelectorAll("button")].map(b => b.getBoundingClientRect()).filter(r => r.width)
+      return {
+        recipient: controls.querySelector<HTMLElement>(".prompt-recipient")!.clientWidth,
+        model: controls.querySelector(".phone-model-trigger-name")!.textContent,
+        whole: [".phone-model-trigger-name", ".phone-model-variant", ".prompt-speed-bolt", ".phone-model-trigger > .provider-icon"].every(shown),
+        targets: buttons.length >= 6 && buttons.every(r => r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= innerWidth),
+      }
+    })
+    if (width === 680) assert.ok(seen.recipient > 100, "assistant name has space on a wide phone")
+    assert.equal(seen.model, model)
+    assert.ok(seen.whole, `whole assistant model and details at ${width}`)
+    assert.ok(seen.targets, `all phone actions fit at ${width}`)
+    await page.close()
+  }
+})
 
 test("row 2992: from 320 to 375 px the phone button names the model above its variant, the icon only where both fit", async t => {
   const browser = await chrome(t)
