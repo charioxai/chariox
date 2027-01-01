@@ -77,6 +77,17 @@ async fn check(kind: Delete) {
                 "session_id": room.id(), "agent_id": lead.id(),
             }}));
             home.send("choose", focus).await.unwrap();
+            let state = home.router.runtime_state();
+            assert!(
+                state
+                    .prompt_state_owner_for_test()
+                    .is_fenced_for_deletion(far.id()),
+                "the borrowed agent must refuse new work while deletion waits"
+            );
+            let reparent = request(serde_json::json!({"SetAgentParent": {
+                "session_id": room.id(), "agent_id": far.id(), "parent_agent_id": lead.id(),
+            }}));
+            assert!(home.send("reparent", reparent).await.is_err());
         };
         let start = std::time::Instant::now();
         tokio::pin!(meanwhile);
@@ -115,4 +126,72 @@ async fn check(kind: Delete) {
     );
     connected.stop().await;
     assert!(!waited, "opening the Room waited for {kind:?}");
+}
+async fn after_a_failed_cleanup(connected: &Connected) -> crate::agent::AgentInstance {
+    let home = &connected.home;
+    let borrowed = home.send("stuck-borrow", connected.borrow("far")).await;
+    let Ok(LocalDaemonResponse::AgentSpawned { agent, .. }) = borrowed else {
+        panic!("the agent starts on the worker: {borrowed:?}");
+    };
+    let waits = {
+        let mut app = home.app.lock().await;
+        std::mem::replace(&mut app.config.relay_request_timeout_ms, 1_000)
+    };
+    let busy = home.worker.lock().await;
+    let failed = tokio::time::timeout(
+        Duration::from_secs(20),
+        home.send("stuck-delete", connected.delete_finished(&agent)),
+    )
+    .await
+    .expect("the deletion gives the silent machine up");
+    drop(busy);
+    home.app.lock().await.config.relay_request_timeout_ms = waits;
+    assert!(
+        matches!(failed, Err(DaemonError::AgentWorkerCleanup { .. })),
+        "the machine did not end the agent: {failed:?}"
+    );
+    let left = home.router.runtime_state().list_agents();
+    assert!(
+        left.iter().any(|left| left.id() == agent.id()),
+        "the agent stays"
+    );
+    agent
+}
+
+impl Connected {
+    fn delete_finished(&self, agent: &crate::agent::AgentInstance) -> LocalDaemonRequest {
+        serde_json::from_value(serde_json::json!({"DeleteFinishedAgents": {
+            "session_id": self.room.id(), "agent_id": agent.id(),
+        }}))
+        .unwrap()
+    }
+}
+
+#[test]
+fn row2793_a_refused_cleanup_reopens_the_agent_to_messages() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stuck-deletion-message", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let connected = connected().await;
+        let agent = after_a_failed_cleanup(&connected).await;
+        let state = connected.home.router.runtime_state();
+        let room = state
+            .owned
+            .session_store
+            .get_session(connected.room.id())
+            .unwrap();
+        let message = crate::session::PromptQueueItem::new(
+            "after-the-failed-cleanup",
+            "person",
+            agent.id(),
+            "are you still there?",
+            crate::session::PromptStatus::Queued,
+        );
+        let taken = state
+            .prompt_state_owner_for_test()
+            .submit_prepared_prompt(&room, message, false);
+        assert!(taken.is_ok(), "the agent takes a message: {taken:?}");
+        connected.stop().await;
+    });
 }

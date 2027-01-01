@@ -180,6 +180,14 @@ impl SessionRuntimeCommandExecutor {
             )
             .await
         };
+        self.publish_result(result, projection_action).await
+    }
+
+    pub(super) async fn publish_result(
+        &self,
+        result: Result<LocalDaemonResponse, DaemonError>,
+        projection_action: Option<SessionProjectionAction>,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
         let projected_session = match projection_action {
             Some(SessionProjectionAction::Update(session)) => {
                 publish_session_runtime_projection(
