@@ -521,3 +521,43 @@ fn promoting_peer_only_with_answer_does_not_conflict_or_notify_late_same_kernel_
         "late peer must not get prior promoted turn: {late:?}"
     );
 }
+
+#[test]
+fn a_followed_turn_can_end_before_its_work_does() {
+    let f = Fixture::new();
+    watch_child(&f, "reader");
+    f.apply(Operation::Begin {
+        room: "room".into(),
+        agent: "child".into(),
+        owner: "owner".into(),
+        prompt: "pick".into(),
+        run: Some("basket".into()),
+        now: 1,
+    });
+    let outcome = |occurrence: &str, success| Operation::PeerTurnEnded {
+        room: "room".into(),
+        agent: "child".into(),
+        occurrence: occurrence.into(),
+        success,
+        public_answer: Some(
+            serde_json::json!({"agent_id":"child","prompt_id":"pick","excerpt":"Same words"}),
+        ),
+        now: 10,
+    };
+    f.apply(outcome("task-terminal-turn-pick", true));
+    assert!(f
+        .store
+        .agent_delivery_front("other-room", "reader")
+        .unwrap()
+        .is_none());
+    f.apply(outcome("task-terminal-pick", false));
+    let failure = f
+        .store
+        .agent_delivery_front("other-room", "reader")
+        .unwrap()
+        .unwrap();
+    assert_eq!(failure.payload["success"], false);
+    let events = f.store.agent_inbox("other-room", "reader", 0).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].payload["public_answer"]["excerpt"], "Same words");
+}
