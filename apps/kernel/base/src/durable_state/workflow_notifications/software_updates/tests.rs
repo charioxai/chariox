@@ -230,3 +230,42 @@ fn npm_tree_lock_includes_nested_installed_versions() {
     assert!(inventory.matches(&advisory("pine-kit", "npm")).is_some());
     assert!(inventory.matches(&release("pine-kit", "2.4.0")).is_none());
 }
+
+#[test]
+fn overlapping_introductions_keep_the_earlier_affected_version() {
+    let entry = json!({"ranges":[{"type":"SEMVER","events":[
+        {"introduced":"0"},{"introduced":"1.5.0"},{"fixed":"1.6.0"}
+    ]}]});
+    assert_eq!(ranges::affected(&entry, &Version::new(1, 1, 0)), Some(true));
+    assert_eq!(
+        ranges::affected(&entry, &Version::new(1, 6, 0)),
+        Some(false)
+    );
+}
+
+#[test]
+fn build_metadata_does_not_change_advisory_boundaries() {
+    let entry = json!({"ranges":[{"type":"SEMVER","events":[
+        {"introduced":"1.0.0+build"},{"fixed":"1.1.0+build"}
+    ]}]});
+    assert_eq!(ranges::affected(&entry, &Version::new(1, 0, 0)), Some(true));
+    assert_eq!(
+        ranges::affected(&entry, &Version::new(1, 1, 0)),
+        Some(false)
+    );
+}
+
+#[test]
+fn withdrawal_skips_an_unaffected_project() {
+    let dir = crate::test_support::TestTempDir::new("feed");
+    write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"pine-kit":"2.4.1"}}"#,
+    )
+    .unwrap();
+    let inventory = Inventory::read(&dir).unwrap();
+    let mut fact = advisory("pine-kit", "npm");
+    assert!(inventory.matches(&fact).is_none());
+    fact["withdrawn"] = fact["modified"].clone();
+    assert!(inventory.matches(&fact).is_none());
+}

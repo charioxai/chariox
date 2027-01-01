@@ -11,10 +11,11 @@ pub(super) fn affected(entry: &Value, version: &Version) -> Option<bool> {
     if let Some(values) = entry["versions"].as_array() {
         if !values.is_empty() {
             known = true;
-            if values
-                .iter()
-                .any(|v| v.as_str().and_then(|s| Version::parse(s).ok()).as_ref() == Some(version))
-            {
+            if values.iter().any(|v| {
+                v.as_str()
+                    .and_then(|s| Version::parse(s).ok())
+                    .is_some_and(|v| v.cmp_precedence(version).is_eq())
+            }) {
                 return Some(true);
             }
         }
@@ -26,7 +27,7 @@ pub(super) fn affected(entry: &Value, version: &Version) -> Option<bool> {
                 return None;
             }
             let hit = if let Ok(exact) = Version::parse(clause) {
-                exact == *version
+                exact.cmp_precedence(version).is_eq()
             } else {
                 VersionReq::parse(clause).ok()?.matches(version)
             };
@@ -44,7 +45,8 @@ pub(super) fn affected(entry: &Value, version: &Version) -> Option<bool> {
         for event in range["events"].as_array()? {
             if let Some(start) = event["introduced"].as_str() {
                 known = true;
-                inside = start == "0" || version >= &Version::parse(start).ok()?;
+                inside |=
+                    start == "0" || version.cmp_precedence(&Version::parse(start).ok()?).is_ge();
             } else {
                 let end = event
                     .get("fixed")

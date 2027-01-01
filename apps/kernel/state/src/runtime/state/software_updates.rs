@@ -37,6 +37,7 @@ impl KernelRuntimeOwnedState {
         let (sources, subscriptions, _) = self.durable_state_store.notification_inventory(owner)?;
         let followed: std::collections::BTreeSet<_> =
             subscriptions.iter().map(|s| &s.source_id).collect();
+        let mut first_error = None;
         for source in sources {
             if source.kind != NotificationSourceKind::Feed
                 || source.kernel_id != home
@@ -45,11 +46,19 @@ impl KernelRuntimeOwnedState {
             {
                 continue;
             }
-            let project = self.session_store.get_project(&source.workflow_id)?;
+            let Ok(project) = self.session_store.get_project(&source.workflow_id) else {
+                // A subscription can outlive its project.
+                continue;
+            };
             if project.owner_user_id() == owner {
-                software_updates::apply_batch(&self.durable_state_store, &home, &project, facts)?;
+                if let Err(error) =
+                    software_updates::apply_batch(&self.durable_state_store, &home, &project, facts)
+                {
+                    // Healthy projects deduplicate the batch when the failed scan retries.
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }

@@ -156,21 +156,23 @@ impl Inventory {
             )
             .min_by_key(|s| (!s.starts_with("CVE-"), *s))?;
         let withdrawn = !fact["withdrawn"].is_null();
+        let affected = versions
+            .iter()
+            .find(|v| ranges::affected(entry, v) == Some(true));
+        if affected.is_none()
+            && !versions.is_empty()
+            && versions
+                .iter()
+                .all(|v| ranges::affected(entry, v) == Some(false))
+        {
+            return None;
+        }
         let message = if withdrawn {
             format!("Security warning {id} for {name} was withdrawn.")
-        } else if let Some(version) = versions
-            .iter()
-            .find(|v| ranges::affected(entry, v) == Some(true))
-        {
+        } else if let Some(version) = affected {
             format!("Security warning {id} affects {name} {version}.")
-        } else if versions.is_empty()
-            || versions
-                .iter()
-                .any(|v| ranges::affected(entry, v).is_none())
-        {
-            format!("Security warning {id} for {name}. Check whether the installed version is affected.")
         } else {
-            return None;
+            format!("Security warning {id} for {name}. Check whether the installed version is affected.")
         };
         Some(Update {
             security: true,
