@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, backendExecutionModeLabel, catalogModelDisplayName, defaultKernel, formatServiceTierLabel, launchCatalogScopeKey, launchOf, listedKernelIds, modelIdForBackend, normalizeBackendProviderId, selectConfiguredModel, kernelEntrySupportsServiceTier, type AccessMode, type BackendProviderId, type KernelId, type LaunchState, type Navigator, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
-import { accessModeIcon, renderAccessChoice } from "./agent-settings.js"
+import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, backendExecutionModeLabel, catalogModelDisplayName, defaultKernel, formatServiceTierLabel, launchCatalogScopeKey, launchOf, listedKernelIds, modelIdForBackend, normalizeBackendProviderId, selectConfiguredModel, serviceTierChoices, kernelEntrySupportsServiceTier, type AccessMode, type BackendProviderId, type KernelId, type LaunchState, type Navigator, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
+import { accessModeIcon, isFastTier, namedTier, renderAccessChoice } from "./agent-settings.js"
 import { FitName } from "./fit-name.js"
 import { Icon } from "./icon.js"
 import { ModelChooser, OptionChooser, VariantChooser } from "./lazy-surfaces.js"
@@ -18,7 +18,7 @@ const baseName = (path: string) => path.replace(/\/+$/, "").split("/").filter(Bo
 export interface NewRoomPromptSelection { readonly kernel: KernelId | null; readonly picks: NewRoomPicks }
 type NewRoomPromptField = "workspace" | "worktree" | "model" | "account" | "variant" | "access"
 const fields: readonly NewRoomPromptField[] = ["workspace", "worktree", "model", "account", "variant", "access"]
-const assistantFields: readonly NewRoomPromptField[] = ["model", "account"]
+const assistantFields: readonly NewRoomPromptField[] = ["model", "account", "variant"]
 
 /** The prototype's Prompt settings line, using exactly the choices New Room will submit. The machine itself is chosen in the top-bar chip. */
 export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navigator, preferred, selection, change, picked, openNewRoom, phone = false, assistantMode = false, onPhoneSheetChange }: { /** The directory is chosen in New Room, which edits the path in place. */ readonly openNewRoom: () => void; /** The person picked a setting of the line, on this kernel: the next page starts with it. */ readonly picked: (kernel: KernelId, picks: NewRoomPicks, field?: NewRoomPromptField | "serviceTier") => void; readonly navigator: Navigator; readonly preferred: KernelId | null; readonly selection: NewRoomPromptSelection; readonly change: (selection: NewRoomPromptSelection) => void; readonly phone?: boolean; readonly assistantMode?: boolean; readonly onPhoneSheetChange?: (open: boolean) => void }) {
@@ -66,7 +66,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   const visibleValueKeys: readonly NewRoomRowKey[] = phone
     ? ["model", "variant"]
     : assistantMode
-      ? ["model", "account"]
+      ? ["model", "account", "variant"]
       : ["workspace", "worktree", "model", "account", "variant"]
   const anyVisiblePending = visibleValueKeys.some(key => form.rows.find(row => row.key === key)?.display === null)
   const anyVisibleKnown = visibleValueKeys.some(key => form.rows.find(row => row.key === key)?.display !== null)
@@ -88,7 +88,16 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   const access = accessModeOf((modeRow.value || "build") as "build" | "plan", (permissionRow.value || "yolo") as "required" | "yolo")
   useEffect(() => { if (kernel && provider && account && selection.picks.account) navigator.warmLaunch(kernel, { provider, account }) }, [navigator, kernel, provider, account, selection.picks.account])
 
-  const activeServiceTier = form.create.ready ? form.create.options.serviceTier ?? "" : selection.picks.serviceTier ?? ""
+  const serviceTierRow = form.rows.find(row => row.key === "serviceTier")
+  const activeServiceTier = supportsServiceTier
+    ? (form.create.ready ? form.create.options.serviceTier ?? "" : serviceTierRow?.value ?? selection.picks.serviceTier ?? "")
+    : ""
+  const advertisedServiceTiers = supportsServiceTier && modelRow.value
+    ? serviceTierChoices(launch, { provider, accountProfile: account, model: modelRow.value })
+    : []
+  const fast = supportsServiceTier && isFastTier(activeServiceTier) && (advertisedServiceTiers.some(tier => isFastTier(tier.id)) || (launch.catalog === null && Boolean(selection.picks.serviceTier)))
+  const activeTier = namedTier(activeServiceTier, fast)
+  const activeSpeedLabel = activeTier ? formatServiceTierLabel(advertisedServiceTiers, activeTier) : null
   const variantOptions = useMemo(() => variantRow.options.filter(option => option.value !== ""), [variantRow.options])
   const openRow = open && open.key !== "access" ? form.rows.find(row => row.key === open.key) : null
 
@@ -170,9 +179,8 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       return <span className="prompt-settings prompt-settings-new-room prompt-settings-phone" aria-label="New Room prompt configuration" data-prompt-settings-state="offline" />
     }
     const modelLabel = modelRow.display === null ? (loading ? "Loading…" : modelRow.label) : (modelRow.value ? catalogModelDisplayName(launch.catalog?.catalog, modelRow.value, provider) : modelRow.display)
-    const effortSummary = variantRow.value || (variantOptions.length ? variantRow.display : null) || (activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null)
-    const summary = assistantMode ? "" : [accessModeLabel(access), effortSummary].filter(Boolean).join(" / ")
-    const fast = !assistantMode && supportsServiceTier && ["fast", "priority", "ultrafast"].includes(activeServiceTier)
+    const effortSummary = variantRow.value || (variantOptions.length ? variantRow.display : null) || activeSpeedLabel
+    const summary = [assistantMode ? null : accessModeLabel(access), effortSummary].filter(Boolean).join(" / ")
     const ariaDetails = [modeLabel, summary, fast ? "fast mode" : null].filter(Boolean).join(" · ")
 
     return <span className="prompt-settings prompt-settings-new-room prompt-settings-phone" aria-label="New Room prompt configuration">
@@ -188,7 +196,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       >
         {provider ? <ProviderIcon provider={provider} /> : null}
         <span className="phone-model-trigger-name">{modelLabel}</span>
-        <PhoneModelDetails modeLabel={modeLabel} access={assistantMode ? null : accessModeLabel(access)} variant={assistantMode ? null : effortSummary} fast={fast} />
+        <PhoneModelDetails modeLabel={modeLabel} access={assistantMode ? null : accessModeLabel(access)} variant={effortSummary} fast={fast} />
       </button>
       {phoneSheetOpen ? (
         <PhoneModelSheet
@@ -219,9 +227,10 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       const row = form.rows.find(item => item.key === key)!
       // Without Git there is no worktree to choose: the chip is not there and the rest moves left.
       if (key === "worktree" && row.display !== null && row.options.length === 0) return null
+      if (assistantMode && key === "variant" && row.display !== null && variantOptions.length === 0 && advertisedServiceTiers.length === 0 && !activeServiceTier) return null
       // An offline machine keeps only its known values; unknown fields stay quiet rather than showing bare field names.
       if (offlineWithValues && row.display === null) return null
-      const speedLabel = key === "variant" && activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null
+      const speedLabel = key === "variant" ? activeSpeedLabel : null
       const baseVariant = row.display === null ? (loading ? "Loading…" : row.label) : row.value || row.display
       const display = row.display === null ? (loading ? "Loading…" : row.label)
         : key === "model" ? (row.value ? catalogModelDisplayName(launch.catalog?.catalog, row.value, provider) : row.display)
@@ -235,11 +244,11 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       const tipDisplay = key === "model" && modeLabel ? `${display} (${modeLabel})` : (key === "workspace" ? row.display : display)
       return <button key={key} type="button" className={`prompt-setting prompt-setting-${key}`} data-new-room-config-field={key} aria-label={`${row.label}: ${key === "model" && modeLabel ? `${display} (${modeLabel})` : display}`} aria-busy={row.display === null && loading || undefined} aria-haspopup="menu" aria-expanded={open?.key === key} disabled={disabled} data-tooltip={`${row.label}: ${tipDisplay}`} onClick={event => { if (key === "workspace") openNewRoom(); else setOpen(open?.key === key ? null : { key, anchor: event.currentTarget }) }}>
         {key === "workspace" ? <Icon name="folder" /> : key === "worktree" ? <Icon name="branch" /> : key === "model" && provider ? <ProviderIcon provider={provider} /> : key === "account" ? <Icon name="agent" /> : key === "variant" ? <Icon name="sliders" /> : null}
-        {key === "variant" && speedLabel ? (
+        {key === "variant" && (fast || speedLabel !== null) ? (
           <>
             {row.value ? <span>{row.value}</span> : null}
-            <Icon name="bolt" className="prompt-speed-bolt" />
-            <FitName className="prompt-speed-word">{speedLabel}</FitName>
+            {fast ? <Icon name="bolt" className="prompt-speed-bolt" /> : null}
+            {speedLabel ? <FitName className="prompt-speed-word">{speedLabel}</FitName> : null}
           </>
         ) : (
           <>

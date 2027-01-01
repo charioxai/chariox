@@ -78,7 +78,7 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .send-button { width: var(--density-row); height: var(--density-row); border-radius: var(--radius-999); }
 .terminal-os .prompt-bar .send-button:disabled { border: var(--rule); background: color-mix(in srgb, var(--ink) 12%, var(--panel)); color: var(--muted); opacity: 1; }
 .terminal-os .prompt-bar .phone-model-trigger { max-width: 100%; min-width: 0; gap: var(--density-gap); height: var(--density-row); padding: 0 var(--density-pad-inline); border-radius: var(--radius-999); }
-.terminal-os .prompt-bar .phone-model-trigger-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .prompt-bar .phone-model-trigger-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .terminal-os .prompt-bar .phone-model-details { display: inline-flex; flex: 0 0 auto; align-items: center; gap: var(--density-gap); min-width: 0; max-width: 100%; }
 .terminal-os .prompt-bar .phone-model-effort { display: inline-flex; min-width: 0; }
 .terminal-os .prompt-bar .phone-model-summary { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: pre; flex: 0 1 auto; min-width: 0; }
@@ -127,12 +127,12 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) .phone-model-summary { display: none; }
 .terminal-os .prompt-bar .prompt-setting-workspace.editing { min-height: var(--touch-target); }
 .terminal-os .prompt-bar .prompt-setting-workspace.editing input { min-height: var(--touch-target); }
-/* A narrow phone gives the model's button the spaces between the buttons, and at the narrowest part of the box's side padding, which
+/* A narrow phone gives the model's button the spaces between the buttons, and part of the box's side padding, which
  * the line of text shares; every button keeps its touch size and none lies over another. */
-@media (max-width: 360px) {
+@media (max-width: 400px) {
 .terminal-os .prompt-bar .prompt-controls, .terminal-os .prompt-bar .prompt-controls > .prompt-toolbar { gap: 0; }
 }
-@media (max-width: 330px) {
+@media (max-width: 390px) {
 .terminal-os .prompt-bar[data-phone-expanded="true"]:not([data-dictating="true"], [data-unlocked-talk]) .prompt-box { padding-inline: var(--size-8) var(--size-4); }
 }
 /* No room for one line: the model above, its variant and fast mode below. A named recipient gives way before the model. */
@@ -145,13 +145,11 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-recipient { flex: 0 1000 auto; min-width: 2.5em; }
 .terminal-os .prompt-bar .prompt-controls-settings > .prompt-settings-phone { flex: 1 1 auto; }
 }
-@container (max-width: 120px) {
-.terminal-os .prompt-bar .phone-model-summary { display: none; }
-.terminal-os .prompt-bar .prompt-recipient { display: none; }
-}
 /* The model's name comes before the provider icon: the name on the first line, its variant and fast mode below. The icon stands beside
  * the name where both fit, and otherwise wraps to a line outside the button. A long variant reaches past the button, never losing letters. */
-@container (max-width: 110px) {
+@container (max-width: 160px) {
+.terminal-os .prompt-bar .phone-model-summary { display: none; }
+.terminal-os .prompt-bar .prompt-recipient { display: none; }
 .terminal-os .prompt-bar .prompt-settings-phone { overflow: visible; }
 .terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details) { display: flex; position: relative; flex-flow: row-reverse wrap; justify-content: center; align-content: flex-start; align-items: center; column-gap: calc(var(--density-gap) / 2); row-gap: 5em; width: 100%; height: var(--touch-target); min-height: var(--touch-target); padding: 0; overflow-x: visible; overflow-y: clip; }
 .terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details) > .phone-model-trigger-name { order: -2; flex: 0 1 auto; min-width: 0; max-width: 100%; line-height: calc(var(--touch-target) / 2); }

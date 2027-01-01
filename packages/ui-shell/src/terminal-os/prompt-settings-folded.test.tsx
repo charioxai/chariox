@@ -215,7 +215,7 @@ test("row 2992: in a row too narrow for every name, worktree and folder keep the
 test("row 2992: the narrowest rows keep the variant and fast mode", () => {
   const blocks = (width: string) => [...promptBarStyles.matchAll(new RegExp(`@container \\(max-width: ${width}\\) \\{\\n([\\s\\S]*?)\\n\\}`, "g"))].map(match => match[1]).join("\n")
   // A phone's Assistant line has no room for the recipient, which the placeholder names.
-  assert.match(blocks("120px"), /\.prompt-recipient \{ display: none; \}/)
+  assert.match(blocks("160px"), /\.prompt-recipient \{ display: none; \}/)
 })
 
 test("row 2992: no fixed width cuts a machine, folder, worktree or model name while the row has room", () => {
@@ -454,7 +454,7 @@ test("row 2992: the unfolded and folded lines work out the variant and fast mode
 
 test("row 2992: the narrowest phone trigger clips the wrapped icon vertically without clip-path", () => {
   assert.doesNotMatch(promptBarStyles, /clip-path:/)
-  assert.match(containerBlocks("110px"), /\.phone-model-trigger:has\(> \.phone-model-details\) \{[^}]*overflow-x: visible; overflow-y: clip;/)
+  assert.match(containerBlocks("160px"), /\.phone-model-trigger:has\(> \.phone-model-details\) \{[^}]*overflow-x: visible; overflow-y: clip;/)
 })
 
 test("row 2997: prompt bar recipient has no fixed max-width cap and exposes full name via overflow tooltip when shortened", async () => {

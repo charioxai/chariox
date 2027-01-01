@@ -17,7 +17,7 @@ const readOnlySettingFields = ["provider", "model", "effort", "mode", "permissio
 export const AgentSettingRows = memo(function AgentSettingRows({ settings, prompt = false, menu = false, assistantMode = false }: { readonly settings: AgentSettings; readonly prompt?: boolean; readonly menu?: boolean; readonly assistantMode?: boolean }) {
   if (!settings.config) return null
   const fields: readonly AgentMenuField[] = prompt
-    ? applicablePromptFields(settings.config, settings.launch, settings.supportsServiceTier).filter(field => !assistantMode || field === "model" || field === "account")
+    ? applicablePromptFields(settings.config, settings.launch, settings.supportsServiceTier).filter(field => !assistantMode || field === "model" || field === "account" || field === "effort")
     : profileFields
   const modeLabel = prompt && hasNamedProvider(settings.config.provider) ? backendExecutionModeLabel(settings.config.provider) : null
   return <>{fields.map(field => {

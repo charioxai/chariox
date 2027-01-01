@@ -210,7 +210,7 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
   return <span ref={root} className={`prompt-settings${compact ? " collapsed" : ""}`} aria-label="Prompt configuration">
     <span ref={full} className="prompt-settings-full">
       {kernel}{assistantMode ? null : place}
-      {settings.config ? applicablePromptFields(settings.config, settings.launch, settings.supportsServiceTier).filter(field => !assistantMode || field === "model" || field === "account").map(field => {
+      {settings.config ? applicablePromptFields(settings.config, settings.launch, settings.supportsServiceTier).filter(field => !assistantMode || field === "model" || field === "account" || field === "effort").map(field => {
         const config = settings.config!
         const access = accessModeOf(config.mode, config.permission)
         const text = field === "access" ? accessModeLabel(access) : settings.label(field)
@@ -245,7 +245,6 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
           </button></ActionControl>
         )
       }) : null}
-      {assistantMode && (variant || fast) ? <span className="prompt-setting prompt-setting-effort" data-prompt-config-field="effort" data-tooltip={`Variant: ${[variant, tierWord].filter(Boolean).join(" · ")}`}><Icon name="sliders" />{variant ? <span>{variant}</span> : null}{speed}</span> : null}
       {canConfigureSubstitutes && substitutesApplicable(settings.config!, settings.launch) ? <button type="button" className="prompt-setting prompt-setting-substitutes" data-action="open-substitutes" aria-haspopup="dialog" aria-expanded={substitutesOpen} data-tooltip="Fallback substitutes" onClick={() => { setKernelMenu(null); settings.close(); setSubstitutesOpen(true) }}><Icon name="return" /><span>{settings.config!.substitutes?.length ? `Substitutes (${settings.config!.substitutes.length})` : "Substitutes"}</span></button> : null}
     </span>
     {compact ? <span className="prompt-settings-collapsed">{kernel}{assistantMode ? null : place}{settings.config ? <span className="prompt-setting-slot prompt-compact-slot">

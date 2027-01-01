@@ -44,7 +44,7 @@ export function substitutesApplicable(config: PromptAgentConfiguration, launch: 
   const catalog = baseCatalogOf(launch, config.workerKernelId)
   return !catalog || catalog.catalog.connected.length > 0
 }
-const isFastTier = (tier: string | null | undefined): boolean => tier === "fast" || tier === "priority" || tier === "ultrafast"
+export const isFastTier = (tier: string | null | undefined): boolean => tier === "fast" || tier === "priority" || tier === "ultrafast"
 /** Fast mode is on for an agent: its machine takes speed choices, its model offers a fast one, and one is chosen. */
 export const fastModeOn = (launch: KernelLaunch, config: PromptAgentConfiguration, supportsServiceTier: boolean): boolean =>
   supportsServiceTier && isFastTier(config.serviceTier) && serviceTierChoices(launch, config).some(tier => isFastTier(tier.id))

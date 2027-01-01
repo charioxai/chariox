@@ -50,7 +50,7 @@ export interface NewRoomRetry extends NewRoomDraft {
   readonly refusal?: NewRoomRowError
 }
 
-export const NewRoom = memo(function NewRoom({ navigator, storage, principal, preferred, chooseMachine, initialPicks, restored, begin, close, openAccounts, openMachines, setupActions, autoCreate = false, landed, initialNames }: {readonly initialNames?: { readonly alias: string; readonly agentName: string };  readonly setupActions?: MachineSetupActions; readonly autoCreate?: boolean; /** The Project a Cloud machine launch carried to its kernel, which that kernel confirmed. */ readonly landed?: PreparedProject; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly preferred: KernelId | null; /** The machine the dialog shows is the prompt bar's too: it follows every change made here. */ readonly chooseMachine?: (kernel: KernelId) => void; readonly initialPicks?: NewRoomPicks; readonly restored: NewRoomRetry | null; readonly begin: (kernel: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft) => void; readonly close: () => void; readonly openAccounts: (kernel: KernelId) => void; readonly openMachines?: (() => void) | undefined }) {
+export const NewRoom = memo(function NewRoom({ navigator, storage, principal, preferred, chooseMachine, choosePicks, initialPicks, restored, begin, close, openAccounts, openMachines, setupActions, autoCreate = false, landed, initialNames }: {readonly initialNames?: { readonly alias: string; readonly agentName: string };  readonly setupActions?: MachineSetupActions; readonly autoCreate?: boolean; /** The Project a Cloud machine launch carried to its kernel, which that kernel confirmed. */ readonly landed?: PreparedProject; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly preferred: KernelId | null; /** The machine the dialog shows is the prompt bar's too: it follows every change made here. */ readonly chooseMachine?: (kernel: KernelId) => void; /** Choices made in the dialog stay in sync with the New Room prompt bar below. */ readonly choosePicks?: (kernel: KernelId, picks: NewRoomPicks) => void; readonly initialPicks?: NewRoomPicks; readonly restored: NewRoomRetry | null; readonly begin: (kernel: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft) => void; readonly close: () => void; readonly openAccounts: (kernel: KernelId) => void; readonly openMachines?: (() => void) | undefined }) {
   const compact = useCompact()
   const setupDescription = useContext(MachineContributionsContext)?.setupDescription
   const kernels = useKernelRoster(navigator.kernels)
@@ -102,17 +102,24 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const [people, setPeople] = useState<readonly Collaborator[]>([])
   const [person, setPerson] = useState<Collaborator | null>(null)
   const [peopleRead, setPeopleRead] = useState(false)
-  const commitEditor = (edit: NonNullable<typeof editor>, dismiss = true) => {
-    if (edit.key === "alias") setAlias(edit.value.trim())
-    else if (edit.key === "agentName") setAgentName(edit.value.trim())
-    else setPicks(current => ({ ...current, workspace: edit.value.trim(), worktree: undefined, slice: current.slice?.startsWith("existing:") ? undefined : current.slice }))
-    setEditor(null)
-    if (dismiss) setChoice(null)
-  }
   const [slices, setSlices] = useState<{ readonly kernel: string; readonly rows: readonly NewRoomSlice[] } | null>(null)
   const [choice, setChoice] = useState<{ readonly key: NewRoomRowKey; readonly trigger: HTMLElement } | null>(null)
   const menu = useRef<HTMLDivElement>(null)
   const kernel: string = selection.kernel ?? defaultKernel(kernels) ?? choices[0]?.id ?? ""
+  const applyPicks = (next: NewRoomPicks) => {
+    setPicks(next)
+    if (kernel) choosePicks?.(kernel as KernelId, next)
+  }
+  const commitEditor = (edit: NonNullable<typeof editor>, dismiss = true) => {
+    if (edit.key === "alias") setAlias(edit.value.trim())
+    else if (edit.key === "agentName") setAgentName(edit.value.trim())
+    else {
+      const next: NewRoomPicks = { ...selection.picks, workspace: edit.value.trim(), worktree: undefined, slice: selection.picks.slice?.startsWith("existing:") ? undefined : selection.picks.slice }
+      applyPicks(next)
+    }
+    setEditor(null)
+    if (dismiss) setChoice(null)
+  }
   // Once discovered, the default is a choice too: a later heartbeat must not retarget an open form.
   useLayoutEffect(() => {
     if (directory.state === "ready" && pickedKernel !== selection.kernel) { setPickedKernel(selection.kernel); setPicks(selection.picks) }
@@ -278,7 +285,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
     if (choice.key === "collaborations") {
       if (!person) { setPerson(people.find(person => person.userId === value) ?? null); return }
       const previous = picks.collaborators ?? []
-      setPicks({ ...picks, collaborators: [...previous.filter(item => item.userId !== person.userId), { ...person, level: value as CollaborationLevel }] })
+      applyPicks({ ...picks, collaborators: [...previous.filter(item => item.userId !== person.userId), { ...person, level: value as CollaborationLevel }] })
     }
     else if (choice.key === "machine" && value === newManagedMachine) { setChoice(null); setupActions?.openSheet?.({ kernel: (kernel || null) as KernelId | null, projectId: picks.project?.startsWith("existing:") ? picks.project.slice("existing:".length) : null, alias: currentAlias, agentName: currentAgentName, picks }) }
     else if (choice.key === "machine") {
@@ -286,9 +293,9 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
       const nextKernel = choices.find(item => machineOf(item) === value)?.id
       if (nextKernel) { navigator.reconnectKernel(nextKernel as KernelId); setPickedKernel(nextKernel); setPicks({}); clearDirectories() }
     }
-    else if (choice.key === "workspace") { cancelledEditor.current = true; setPicks({ ...picks, workspace: value === "create-directory" ? directoryPath.trim() : value, worktree: undefined, slice: picks.slice?.startsWith("existing:") ? undefined : picks.slice }); setEditor(null) }
-    else if (choice.key === "project") { setPicks(pickNewRoomOption(picks, choice.key, value, choiceRow?.value)); setEditor(null) }
-    else setPicks(pickNewRoomOption(picks, choice.key, value, choiceRow?.value))
+    else if (choice.key === "workspace") { cancelledEditor.current = true; applyPicks({ ...picks, workspace: value === "create-directory" ? directoryPath.trim() : value, worktree: undefined, slice: picks.slice?.startsWith("existing:") ? undefined : picks.slice }); setEditor(null) }
+    else if (choice.key === "project") { applyPicks(pickNewRoomOption(picks, choice.key, value, choiceRow?.value)); setEditor(null) }
+    else applyPicks(pickNewRoomOption(picks, choice.key, value, choiceRow?.value))
     choice.trigger.focus(); setChoice(null); setPerson(null)
   }
   const openAddMachine = () => {
@@ -376,7 +383,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
                 event.currentTarget.closest<HTMLElement>(".room-setup-row")?.focus()
               }} />{errorEl}{hasChoices ? <Icon name="chevron" /> : null}</div>
             const value = <strong {...(row.display === null && loading ? { "data-pending": "", "aria-busy": true } : {})}>{row.key === "provider" && row.value ? <ProviderIcon provider={row.value} /> : row.key === "permission" && row.value === "yolo" ? <Icon name="unlock" /> : null}{providerSetup ? "Set up a provider" : row.display ?? (loading ? "Loading…" : "—")}</strong>
-            if (row.checked !== undefined) return <div key={row.key} className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined}>{icon}{label}<label className="new-room-check"><input type="checkbox" aria-label={row.label} checked={row.checked} onChange={event => { clearRefusalFor(row.key); setPicks({ ...picks, publish: event.target.checked }) }} /></label>{errorEl}</div>
+            if (row.checked !== undefined) return <div key={row.key} className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined}>{icon}{label}<label className="new-room-check"><input type="checkbox" aria-label={row.label} checked={row.checked} onChange={event => { clearRefusalFor(row.key); applyPicks({ ...picks, publish: event.target.checked }) }} /></label>{errorEl}</div>
             if (row.key === "machine" && !hasChoices) return <div key={row.key} className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined}>{icon}{label}{value}{errorEl}</div>
             if (row.key === "alias" || row.key === "agentName" || row.key === "workspace") return <div key={row.key} role="button" tabIndex={0} className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined} aria-describedby={rowErrorId}
               onClick={event => { cancelledEditor.current = false; setEditor({ key: row.key as "alias" | "agentName" | "workspace", value: row.key === "alias" ? alias : row.key === "agentName" ? agentName : workspacePath }); if (row.key === "workspace") setChoice({ key: "workspace", trigger: event.currentTarget }); else setChoice(null) }}
@@ -396,7 +403,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
               className="room-setup-row"
               data-row="serviceTier"
               data-tooltip="This machine needs an update before speed tiers can be set. Click to clear to Standard."
-              onClick={() => setPicks(current => ({ ...current, serviceTier: undefined }))}
+              onClick={() => applyPicks({ ...picks, serviceTier: undefined })}
             >
               <Icon name="bolt" />
               <span className="room-setup-label">Speed</span>
@@ -404,7 +411,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
             </button>
           ) : null}
         </div>
-        {picks.project === "new" ? <label className="work-editor-field"><span>Name</span><input aria-label="Name" value={picks.projectName ?? ""} onChange={event => { setPicks({ ...picks, projectName: event.target.value }) }} onKeyDown={event => { if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur() } }} /></label> : null}
+        {picks.project === "new" ? <label className="work-editor-field"><span>Name</span><input aria-label="Name" value={picks.projectName ?? ""} onChange={event => { applyPicks({ ...picks, projectName: event.target.value }) }} onKeyDown={event => { if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur() } }} /></label> : null}
         </div>
         {choice?.trigger.closest(".shell-overlay") ? createPortal(<div data-new-room-choices ref={menu} className="provider-menu agent-option-submenu" role="menu" aria-label={person ? `Collaboration level for ${person.name}` : `Choose ${choiceRow?.label.toLowerCase()}`}>{!editingWorkspace && <PhoneSheet back={backChoice} opener={choice.trigger} deferFocus={compact} />}<div className="agent-option-choices">{choice.key === "collaborations" && navigator.prompts.canInviteByLink && !person && !people.length && peopleRead ? <button type="button" role="menuitem" className="agent-option-choice" disabled><span>No collaborators</span></button> : null}{choiceOptions.map(option => <button key={option.value} type="button" role="menuitemradio" aria-checked={option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value)} data-value={option.value} data-tooltip={option.label} data-tooltip-overflow="span"
           disabled={option.disabled === true} className={`agent-option-choice${option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value) ? " selected" : ""}`} onClick={() => selectChoice(option.value)}>{choice.key === "provider" ? <ProviderIcon provider={option.value} /> : choice.key === "permission" && option.value === "yolo" ? <Icon name="unlock" /> : "icon" in option && typeof option.icon === "string" ? <Icon name={option.icon} /> : null}{option.detail ? <span className="kernel-choice-name"><span>{option.label}</span><small>{option.detail}</small></span> : <span>{option.label}</span>}</button>)}{choice.key === "account" ? <ActionControl action="settings.open"><button type="button" role="menuitem" className="agent-option-choice" onClick={setupAccounts}><span>Link a new account</span></button></ActionControl> : null}</div></div>, (editingWorkspace && choice.trigger.closest("[data-phone-sheet]")) || choice.trigger.closest(".shell-overlay")!) : null}
