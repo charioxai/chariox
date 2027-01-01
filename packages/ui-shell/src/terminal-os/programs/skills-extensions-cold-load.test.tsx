@@ -5,8 +5,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import { createDataStore, type KernelId, type KernelLink, type Navigator, type RoomApp } from "@chariox/terminal-domain"
-import { initialShell } from "@chariox/terminal-os-model"
+import { createDataStore, type KernelId, type Navigator, type RoomApp } from "@chariox/terminal-domain"
+import { initialShellState } from "@chariox/terminal-os-model"
 import { DataProvider } from "../data/data-context.js"
 import { ExtensionsWindow } from "./extensions-window.js"
 import { SkillsWindow } from "./skills-window.js"
@@ -19,52 +19,43 @@ const flush = () => act(async () => { await new Promise(resolve => setTimeout(re
 test("SkillsWindow surfaces cold catalog failure with Try again and recovers on retry", async t => {
   let catalogAttempts = 0
   let failCatalog = true
-  const link = {
-    kernelId,
-    status: () => ({ state: "ready" }),
-    onStatus: () => () => {},
-    onEvent: () => () => {},
-    watchRoomList: async () => {},
-    watchResources: async () => {},
-    watchSession: async () => {},
-    unwatchSession: async () => {},
-    close: async () => {},
-    send: async (request: unknown) => {
+  const kernelsSnap = { order: [kernelId], byId: { [kernelId]: { link: { state: "ready" } } } }
+  const roomsSnap = { [kernelId]: { rooms: [], phase: { state: "ready" } } }
+  const agentsSnap = { byRoom: {} }
+  const navigator = {
+    kernels: {
+      get: () => kernelsSnap,
+      subscribe: () => () => {},
+    },
+    rooms: {
+      get: () => roomsSnap,
+      subscribe: () => () => {},
+    },
+    agents: {
+      get: () => agentsSnap,
+      subscribe: () => () => {},
+    },
+    requestKernel: async (_k: unknown, request: unknown) => {
       const name = typeof request === "string" ? request : Object.keys(request as object)[0]!
-      if (name === "ListServices") return { ServicesListed: { services: [{ service_id: "skills", status: "running" }] } }
-      if (name === "GetSkillCatalog") {
+      if (name === "RelayStatus") return { RelayStatus: { status: { capabilities: ["skills_v2_runtime"] } } }
+      if (name === "SkillsV2") {
         catalogAttempts += 1
         if (failCatalog) throw new Error("Skills catalog unavailable")
         return {
-          SkillCatalog: {
-            catalog: {
+          SkillsV2: {
+            result: {
+              kind: "catalog",
               revision: 1,
+              metadata_budget_percent: 0,
               skills: [],
               native: [],
               packages: [],
-              updates: [],
             },
           },
         }
       }
       throw new Error(`unexpected ${name}`)
     },
-  } as unknown as KernelLink
-
-  const navigator = {
-    kernels: {
-      get: () => ({ order: [kernelId], byId: { [kernelId]: { link: { state: "ready" } } } }),
-      subscribe: () => () => {},
-    },
-    rooms: {
-      get: () => ({ byKernel: { [kernelId]: { rooms: [], phase: { state: "ready" } } } }),
-      subscribe: () => () => {},
-    },
-    agents: {
-      get: () => ({ byRoom: {} }),
-      subscribe: () => () => {},
-    },
-    openViewLink: () => link,
     onSkillsChanged: () => () => {},
   } as unknown as Navigator
 
@@ -76,7 +67,7 @@ test("SkillsWindow surfaces cold catalog failure with Try again and recovers on 
   await act(async () => {
     root.render(
       <DataProvider store={store}>
-        <SkillsWindow navigator={navigator} shell={initialShell()} kernelId={kernelId} title="Skills" current />
+        <SkillsWindow navigator={navigator} shell={initialShellState()} kernelId={kernelId} title="Skills" current />
       </DataProvider>,
     )
   })
@@ -103,17 +94,16 @@ test("SkillsWindow surfaces cold catalog failure with Try again and recovers on 
 test("ExtensionsWindow stays quiet while room apps are loading instead of flashing No extensions yet", async t => {
   let deliverApps: ((apps: readonly RoomApp[]) => void) | null = null
   const store = createDataStore({ principal: "person", persistence: null })
+  const extRoomsSnap = {
+    [kernelId]: {
+      rooms: [{ id: "r1", title: "Room 1", projectId: null }],
+      phase: { state: "ready" },
+    },
+  }
   const navigator = {
     data: store,
     rooms: {
-      get: () => ({
-        byKernel: {
-          [kernelId]: {
-            rooms: [{ id: "r1", title: "Room 1", projectId: null }],
-            phase: { state: "ready" },
-          },
-        },
-      }),
+      get: () => extRoomsSnap,
       subscribe: () => () => {},
     },
     watchKernelResource: (_k: unknown, _r: unknown, _p: unknown, _o: unknown, onValue: (apps: readonly RoomApp[]) => void) => {
@@ -129,7 +119,7 @@ test("ExtensionsWindow stays quiet while room apps are loading instead of flashi
   await act(async () => {
     root.render(
       <DataProvider store={store}>
-        <ExtensionsWindow navigator={navigator} shell={initialShell()} kernelId={kernelId} title="Extensions" current open={() => {}} />
+        <ExtensionsWindow navigator={navigator} shell={initialShellState()} kernelId={kernelId} title="Extensions" current open={() => {}} />
       </DataProvider>,
     )
   })
@@ -137,7 +127,9 @@ test("ExtensionsWindow stays quiet while room apps are loading instead of flashi
 
   // Before the kernel answers, ExtensionsWindow must NOT flash "No extensions yet".
   assert.doesNotMatch(host.textContent ?? "", /No extensions yet/, "must not flash false empty state before roomApps settles")
-  assert.ok(host.querySelector(".loading-mark"), "renders DelayedLoadingMark while room apps load")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)) })
+  assert.doesNotMatch(host.textContent ?? "", /No extensions yet/, "still must not flash empty state after delay")
+  assert.ok(host.querySelector(".loading-mark"), "renders DelayedLoadingMark after delay while room apps load")
 
   // Once the kernel answers with an empty list, the real empty placeholder appears cleanly.
   assert.ok(deliverApps, "expected watchKernelResource listener")

@@ -246,11 +246,13 @@ function SubAgentMoveChoices({
     catch (error) { deps.reportError("sub-agent.move", error); setRefused(true) }
     finally { setBusy(false) }
   }
+  const title = `Move ${row.name} under another agent`
   const host = anchor.closest<HTMLElement>(".shell-overlay") ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
   return createPortal(
-    <div ref={panel} className="provider-menu agent-option-submenu" role="menu" aria-label={`Move ${row.name} under`} tabIndex={-1} data-sub-agent-move={row.id}>
+    <div ref={panel} className="provider-menu agent-option-submenu" role="menu" aria-label={title} tabIndex={-1} data-sub-agent-move={row.id}>
       <PhoneSheet back={done} opener={anchor} deferFocus={compact} />
       <div className="agent-option-choices">
+        <div className="choice-section-label" data-sub-agent-move-title>{title}</div>
         {choices.map(choice => <ActionControl key={choice.id ?? "room-agent"} action="agent.reparent"><MenuChoice role="menuitem" data-action="move-sub-agent-to" data-move-to={choice.id ?? "none"} disabled={busy} onClick={() => { void move(choice.id) }}><span>{choice.name}</span></MenuChoice></ActionControl>)}
       </div>
       {refused ? <p className="ap-error-final" role="alert" data-move-refused>Couldn’t move this agent; it stays where it is.</p> : null}
