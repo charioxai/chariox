@@ -878,7 +878,7 @@ const RoomSheet = memo(function RoomSheet(props: Extract<PhoneModelSheetProps, {
       selectedAccount={config.accountProfile}
       selectedModel={config.model}
       workerKernelId={config.workerKernelId}
-      settings={props.assistantMode ? rows.filter(row => row.key === "account" || row.key === "runtime") : rows}
+      settings={props.assistantMode ? rows.filter(row => row.key === "effort" || row.key === "serviceTier" || row.key === "account" || row.key === "runtime") : rows}
       onChooseModel={choice => { void settings.chooseModel(choice) }}
       onClose={onClose}
     />
