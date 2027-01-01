@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, backendExecutionModeLabel, catalogModelDisplayName, defaultKernel, formatServiceTierLabel, launchCatalogScopeKey, launchOf, listedKernelIds, modelIdForBackend, normalizeBackendProviderId, selectConfiguredModel, kernelEntrySupportsServiceTier, type AccessMode, type BackendProviderId, type KernelId, type LaunchState, type Navigator, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
+import { kernelIsListed, accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, backendExecutionModeLabel, catalogModelDisplayName, formatServiceTierLabel, launchCatalogScopeKey, launchOf, modelIdForBackend, normalizeBackendProviderId, selectConfiguredModel, kernelEntrySupportsServiceTier, type AccessMode, type BackendProviderId, type KernelId, type LaunchState, type Navigator, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
 import { accessModeIcon, renderAccessChoice } from "./agent-settings.js"
 import { FitName } from "./fit-name.js"
 import { Icon } from "./icon.js"
@@ -21,31 +21,21 @@ const fields: readonly NewRoomPromptField[] = ["workspace", "worktree", "model",
 const assistantFields: readonly NewRoomPromptField[] = ["model", "account"]
 
 /** The prototype's Prompt settings line, using exactly the choices New Room will submit. The machine itself is chosen in the top-bar chip. */
-export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navigator, preferred, selection, change, picked, openNewRoom, phone = false, assistantMode = false, onPhoneSheetChange }: { /** The directory is chosen in New Room, which edits the path in place. */ readonly openNewRoom: () => void; /** The person picked a setting of the line, on this kernel: the next page starts with it. */ readonly picked: (kernel: KernelId, picks: NewRoomPicks, field?: NewRoomPromptField | "serviceTier") => void; readonly navigator: Navigator; readonly preferred: KernelId | null; readonly selection: NewRoomPromptSelection; readonly change: (selection: NewRoomPromptSelection) => void; readonly phone?: boolean; readonly assistantMode?: boolean; readonly onPhoneSheetChange?: (open: boolean) => void }) {
+export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navigator, waiting, selection, change, picked, openNewRoom, phone = false, assistantMode = false, onPhoneSheetChange }: { /** The directory is chosen in New Room, which edits the path in place. */ readonly openNewRoom: () => void; /** The person picked a setting of the line, on this kernel: the next page starts with it. */ readonly picked: (kernel: KernelId, picks: NewRoomPicks, field?: NewRoomPromptField | "serviceTier") => void; readonly navigator: Navigator; readonly waiting?: boolean; readonly selection: NewRoomPromptSelection; readonly change: (selection: NewRoomPromptSelection) => void; readonly phone?: boolean; readonly assistantMode?: boolean; readonly onPhoneSheetChange?: (open: boolean) => void }) {
   const directoryReady = useSyncExternalStore(navigator.directoryPhase.subscribe, () => navigator.directoryPhase.get().state === "ready")
+  const hasAnyMachine = useSyncExternalStore(navigator.kernels.subscribe, () => navigator.kernels.get().order.length > 0)
+  const selectedKernel = selection.kernel
   const kernelSig = useSyncExternalStore(navigator.kernels.subscribe, () => {
-    const k = navigator.kernels.get()
-    const listed = (id: KernelId | null) => id !== null && (!directoryReady || listedKernelIds(k).includes(id)) ? id : null
-    const sel = listed(selection.kernel) ?? listed(preferred) ?? defaultKernel(k)
-    const known = (id: KernelId | null) => id !== null && Boolean(k.byId[id]) ? id : null
-    const display = sel ?? known(selection.kernel) ?? known(preferred) ?? (k.order[0] ?? null)
-    const present = display ? k.byId[display] : undefined
-    const selExists = selection.kernel !== null && Boolean(k.byId[selection.kernel])
-    return `${sel ?? ""}\0${display ?? ""}\0${present?.name ?? ""}\0${kernelEntrySupportsServiceTier(present) ? "1" : "0"}\0${selExists ? "1" : "0"}\0${k.order.length > 0 ? "1" : "0"}`
+    const present = selectedKernel ? navigator.kernels.get().byId[selectedKernel] : undefined
+    return `${present && kernelIsListed(present) ? 1 : 0}\0${present?.name ?? ""}\0${kernelEntrySupportsServiceTier(present) ? "1" : "0"}`
   })
-  const kernels = useMemo(() => { void kernelSig; return navigator.kernels.get() }, [navigator, kernelSig])
-  const [selectedKernelRaw, displayKernelRaw, , , selExistsFlag, hasMachinesFlag] = kernelSig.split("\0")
-  const selectedKernel = (selectedKernelRaw || null) as KernelId | null
-  const displayKernel = (displayKernelRaw || null) as KernelId | null
-  const selectionKernelExists = selExistsFlag === "1"
-  const hasAnyMachine = hasMachinesFlag === "1"
-  const selectedLaunch = useSyncExternalStore(navigator.launch.subscribe, () => launchOf(navigator.launch.get(), (displayKernel ?? "") as KernelId))
-  const launches = useMemo<LaunchState>(() => (displayKernel ? { byKernel: { [displayKernel]: selectedLaunch } } : { byKernel: {} }), [displayKernel, selectedLaunch])
+  const kernels = useMemo(() => { void kernelSig; return navigator.kernels.get() }, [navigator, kernelSig, selectedKernel])
+  const selectedLaunch = useSyncExternalStore(navigator.launch.subscribe, () => launchOf(navigator.launch.get(), (selectedKernel ?? "") as KernelId))
+  const launches = useMemo<LaunchState>(() => (selectedKernel ? { byKernel: { [selectedKernel]: selectedLaunch } } : { byKernel: {} }), [selectedKernel, selectedLaunch])
   const providerRegistry = useProviderRegistry()
-  // A kernel that is not connected is never kept as the selection once the directory is read: the last used one is preferred while it answers, else the first that does.
   const footer = useMemo(
-    () => { void providerRegistry; return resolveFooterNewRoom({ kernels, launches, directoryReady, selection, preferred, now: Date.now() }) },
-    [kernels, launches, directoryReady, selection, preferred, providerRegistry],
+    () => { void providerRegistry; return resolveFooterNewRoom({ kernels, launches, selection, now: Date.now() }) },
+    [kernels, launches, selection, providerRegistry],
   )
   const { kernel, launch, form, supportsServiceTier } = footer
   const [open, setOpen] = useState<{ readonly key: NewRoomPromptField; readonly anchor: HTMLElement } | null>(null)
@@ -60,7 +50,6 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   }, [phone, phoneSheetOpen])
   const workspace = footer.workspaceChanged && footer.workspaceId ? footer.workspaceId : undefined
   useEffect(() => { if (kernel) navigator.warmLaunch(kernel, undefined, workspace) }, [navigator, kernel, workspace])
-  useEffect(() => { if (directoryReady && selection.kernel !== kernel) change({ kernel, picks: selection.kernel !== null && !selectionKernelExists ? {} : selection.picks }) }, [selection, directoryReady, kernel, selectionKernelExists, change])
   // A control that waits longer than the patience settles into its own name, and fills in when the kernel answers.
   // Only a real connected/listed kernel waits for launch data; no-machine, loading-directory, and offline kernels never say Loading…
   const visibleValueKeys: readonly NewRoomRowKey[] = phone
@@ -70,15 +59,16 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       : ["workspace", "worktree", "model", "account", "variant"]
   const anyVisiblePending = visibleValueKeys.some(key => form.rows.find(row => row.key === key)?.display === null)
   const anyVisibleKnown = visibleValueKeys.some(key => form.rows.find(row => row.key === key)?.display !== null)
-  const loading = useStillLoading(directoryReady && kernel !== null && anyVisiblePending, kernel ?? "")
+  const listed = footer.present && kernelIsListed(footer.present)
+  const loading = useStillLoading(directoryReady && !!listed && anyVisiblePending, kernel ?? "")
   const settledKernelRef = useRef<KernelId | null>(null)
   if (kernel === null) settledKernelRef.current = null
   else if (!anyVisiblePending) settledKernelRef.current = kernel
   const holdingInitialLoad = kernel !== null && anyVisiblePending && loading && settledKernelRef.current !== kernel
   const noMachine = directoryReady && !hasAnyMachine
   const listComing = !directoryReady && !anyVisibleKnown
-  const offlineWithoutValues = hasAnyMachine && kernel === null && !anyVisibleKnown
-  const offlineWithValues = hasAnyMachine && kernel === null && anyVisibleKnown
+  const offlineWithoutValues = hasAnyMachine && !listed && !anyVisibleKnown
+  const offlineWithValues = hasAnyMachine && !listed && anyVisibleKnown
   const provider = form.rows.find(row => row.key === "provider")?.value ?? ""
   const account = form.rows.find(row => row.key === "account")?.value ?? ""
   const modelRow = form.rows.find(row => row.key === "model")!
@@ -145,6 +135,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   const modeLabel = provider ? backendExecutionModeLabel(provider) : null
   const stripLabel = assistantMode ? "Assistant prompt configuration" : "New Room prompt configuration"
 
+  if (waiting) return <span className="prompt-settings prompt-settings-new-room" aria-hidden="true" style={{ height: phone ? "var(--touch-target)" : "var(--density-row-compact)" }} />
   if (noMachine || listComing || offlineWithoutValues) {
     const state = noMachine ? "no-machine" : listComing ? "pending" : "offline"
     return <span className={`prompt-settings prompt-settings-new-room${phone ? " prompt-settings-phone" : ""}`} aria-label={phone ? "New Room prompt configuration" : stripLabel} data-prompt-settings-state={state} />

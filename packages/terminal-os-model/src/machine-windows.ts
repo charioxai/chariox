@@ -107,6 +107,21 @@ function stampUnownedMachineTabs(frame: WindowFrame, owner: string): WindowFrame
   return isMachineWindowTab(frame) && !tabMachineOwner(frame) ? { ...frame, kernel: owner } : frame
 }
 
+const isUnboundSettings = (tab: WindowTab): boolean =>
+  !tab.kernel && tab.kind === "feature" && typeof tab.feature === "object" && tab.feature !== null && (tab.feature as { id?: unknown }).id === "settings"
+
+/** Settings stays on screen for every machine, but shows the one it was opened for: pressed before a machine was known, it takes the first one shown. */
+export function bindSettingsMachine(state: ShellState, machineId: string): ShellState {
+  if (!state.desks.some(desk => desk.windows.some(frame => tabsForFrame(frame).some(isUnboundSettings)))) return state
+  const bind = <T extends WindowTab>(tab: T): T => isUnboundSettings(tab) ? { ...tab, kernel: machineId } : tab
+  return {
+    ...state,
+    desks: state.desks.map(desk => desk.windows.some(frame => tabsForFrame(frame).some(isUnboundSettings))
+      ? { ...desk, windows: desk.windows.map(frame => frame.tabs ? { ...frame, tabs: frame.tabs.map(bind) } : bind(frame)) }
+      : desk) as [Desk, ...Desk[]],
+  }
+}
+
 export function switchShellMachine(state: ShellState, machineId: string | null): ShellState {
   if (!machineId) return state
   const unowned = (desk: Desk) => desk.windows.some(f => tabsForFrame(f).some(t => isMachineWindowTab(t) && !tabMachineOwner(t)))

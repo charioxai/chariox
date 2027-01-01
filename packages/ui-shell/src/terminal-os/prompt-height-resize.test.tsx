@@ -133,7 +133,7 @@ test("Row 1479 (desktop): 40-line paste caps at ~10 lines with internal scroll, 
   assert.equal(Number.parseFloat(input.style.height), 4 * LINE_HEIGHT, "ArrowUp increases manual height by 1 line")
   assert.equal(handle!.getAttribute("aria-valuenow"), "4")
 
-  // Drag back to 3 lines, then send -> height resets back to default auto-grow!
+  // Drag back to 3 lines, then send while the machine is still connecting: the prompt waits with its text and height, then goes out once and the height resets.
   await act(async () => {
     handle!.dispatchEvent(new win.KeyboardEvent("keydown", { bubbles: true, key: "ArrowDown" }))
   })
@@ -145,6 +145,10 @@ test("Row 1479 (desktop): 40-line paste caps at ~10 lines with internal scroll, 
     else input.dispatchEvent(new win.KeyboardEvent("keydown", { bubbles: true, key: "Enter" }))
   })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(Number.parseFloat(input.style.height), 3 * LINE_HEIGHT, "while the machine is still connecting, Send waits and keeps the height and the text")
+
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
 
   // Paste 40 lines again -> must auto-grow to 10 lines (NOT stay stuck at 3 lines).
   await act(async () => { setTextareaValue(doc, input, fortyLines) })

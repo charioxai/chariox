@@ -4,13 +4,12 @@
 // Watches event-driven build announcements (and on-demand chunk 404s) without polling,
 // and reloads only at a moment that loses nothing.
 
-import { subscribeChunkLoadFailure } from "./deferred-chunk.js"
+import { preparePageReloadEvent, subscribeChunkLoadFailure } from "./deferred-chunk.js"
 
-export { notifyChunkLoadFailure, subscribeChunkLoadFailure } from "./deferred-chunk.js"
+export { notifyChunkLoadFailure, preparePageReloadEvent, subscribeChunkLoadFailure } from "./deferred-chunk.js"
 
 export const webBuildMetaName = "chariox-web-build"
 export const webBuildAnnouncedEvent = "chariox:web-build"
-export const preparePageReloadEvent = "chariox:prepare-page-reload"
 export const quietSettleMs = 3_000
 export const staleDraftIdleMs = 15 * 60_000
 

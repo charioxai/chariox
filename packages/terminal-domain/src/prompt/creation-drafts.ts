@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Random creation keys isolate concurrent pages; this principal-scoped index makes them recoverable.
 import type { ClientStorage, ClientStorageKey, ClientStorageWrite } from "../platform/client-storage.js"
-import { promptDraftId, readPromptDraft, savePromptDraft, type PromptDraft } from "./drafts.js"
+import { promptDraftId, readLastPromptDraft, readPromptDraft, savePromptDraft, type PromptDraft } from "./drafts.js"
 
 export function isCreationDraftId(id: string): boolean {
   try { const parts = JSON.parse(id); return Array.isArray(parts) && parts.length === 3 && parts[0] === null && parts[1] === "creatingRoom" && typeof parts[2] === "string" } catch { return false }
@@ -38,7 +38,7 @@ export function forgetCreationDraft(storage: ClientStorage, principal: string, i
 export function recoverCreationDrafts(storage: ClientStorage, principal: string): ClientStorageWrite & { readonly recovered: number } {
   const key = indexKey(principal), ids = storage.read(key) ?? []
   if (ids.length === 0) return { saved: true, recovered: 0 }
-  const idDrafts = ids.map(id => readPromptDraft(storage, principal, id))
+  const idDrafts = ids.map(id => readLastPromptDraft(storage, principal, id))
   const drafts = [readPromptDraft(storage, principal, newRoomDraftId), ...idDrafts]
   const merged: PromptDraft = {
     text: [...new Set(drafts.map(draft => draft.text).filter(Boolean))].join("\n\n"),

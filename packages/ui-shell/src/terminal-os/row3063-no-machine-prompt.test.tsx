@@ -5,7 +5,7 @@ import "./test-dom.js"
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 import assert from "node:assert/strict"
 import test from "node:test"
-import { act, useState } from "react"
+import { act, useState, useSyncExternalStore } from "react"
 import { createRoot } from "react-dom/client"
 import { fireEvent } from "@testing-library/react"
 import {
@@ -26,6 +26,7 @@ import { NewRoom } from "./new-room.js"
 import { loadingPatience } from "./loading-patience.js"
 import { NewRoomPromptSettings, type NewRoomPromptSelection } from "./new-room-prompt-settings.js"
 import { SelectedMachineContext } from "./selected-machine.js"
+import { listedRoomSelection } from "./new-room-selection.js"
 import { mount } from "./shell-test-support.js"
 
 const testRegistry: readonly ProviderRegistryEntry[] = [
@@ -136,12 +137,13 @@ async function renderSettings(
     host.remove()
   })
   function Harness() {
+    const kernels = useSyncExternalStore(navigator.kernels.subscribe, navigator.kernels.get)
+    const soleMachine = kernels.order.length === 1 ? kernels.order[0] : null
     const [selection, setSelection] = useState<NewRoomPromptSelection>(options.initialSelection ?? { kernel: null, picks: {} })
     return (
       <NewRoomPromptSettings
         navigator={navigator}
-        preferred={null}
-        selection={selection}
+        selection={listedRoomSelection(selection, kernels, soleMachine, null)}
         change={setSelection}
         picked={() => {}}
         openNewRoom={() => {}}

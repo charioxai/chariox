@@ -38,6 +38,7 @@ import type { FakePersonDocKernel } from "@chariox/terminal-domain/dist/person-d
 
 import { addDesk, addWindowTab, initialShellState, lookKit, openWindow, saveShellState, switchDesk, type ShellState } from "@chariox/terminal-os-model"
 
+import { browserClientStorage } from "@chariox/ui-web-platform/browser-client-storage"
 import { browserLook } from "@chariox/ui-web-platform/browser-look"
 import { navigatorPersonDocKernels, startPersonDoc } from "@chariox/ui-web-platform/person-doc-start"
 import { startTerminalOs } from "./index.js"
@@ -57,6 +58,22 @@ let browsers = 0
 /** A browser's storage, with its copy of person-1's person document. Unless `freshPanel`, the agents panel (pinned by default) is unpinned on
  * this browser only (the copy's device-only layer), so a shell test sees only what it opens and its document holds only what the test wrote;
  * the panel's own tests and the accessibility tests start from the default. */
+/** One more tab of the browser that holds `storage`: it shares the saved values and keeps its own of every key marked `perTab`, across reloads of that tab. */
+type BrowserTab = ReturnType<typeof memoryStorage> & { /** The same tab after a reload. */ readonly reloaded: () => BrowserTab; /** What the browser's Duplicate makes of it while it is open. */ readonly duplicated: () => BrowserTab }
+export function tabOf(storage: ReturnType<typeof memoryStorage>, tabValues = new Map<string, string>()): BrowserTab {
+  const web = (values: Map<string, string>): Storage => ({
+    get length() { return values.size },
+    clear: () => values.clear(),
+    getItem: name => values.get(name) ?? null,
+    key: index => [...values.keys()][index] ?? null,
+    removeItem: name => { values.delete(name) },
+    setItem: (name, value) => { values.set(name, value) },
+  })
+  const own = web(tabValues)
+  const open = (): BrowserTab => ({ ...storage, ...browserClientStorage(() => web(storage.values), () => own, null), reloaded: open, duplicated: () => tabOf(storage, new Map(tabValues)) })
+  return open()
+}
+
 export function memoryStorage({ freshPanel = false }: { readonly freshPanel?: boolean } = {}): ClientStorage & { values: Map<string, string>; local: Pick<Storage, "getItem" | "setItem" | "removeItem">; personDoc: PersonDocPersistence; remember(writes: readonly PersonDocWrite[]): void } {
   const values = new Map<string, string>()
   const personDoc = memoryPersonDocPersistence()

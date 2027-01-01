@@ -6,7 +6,6 @@ import {
   forgetCreationDraft,
   kernelEntrySupportsServiceTier,
   launchOf,
-  listedKernelIds,
   newRoomDraftId,
   PreparedRoomCreationError,
   promptDraftId,
@@ -351,7 +350,7 @@ export interface DispatchNewRoomSendDeps {
   readonly principal: string
   readonly restoreSkills: (key: string, chips: readonly unknown[]) => void
   readonly startFromFooter: (explicitPrompt?: PromptDraft) => "started" | "warming" | "blocked"
-  readonly setPendingNewRoomSend: (value: { readonly key: string; readonly edits: number } | null) => void
+  readonly setPendingNewRoomSend: (value: { readonly stage: "launch"; readonly kernel: KernelId | null; readonly key: string; readonly edits: number } | null) => void
   readonly draftEdits: Map<string, number>
   readonly setActiveReturnedDraftId: (value: string | null) => void
   readonly setSheet: (value: null) => void
@@ -374,7 +373,7 @@ export async function runDispatchNewRoomSend(deps: DispatchNewRoomSendDeps): Pro
     setPendingNewRoomSend, draftEdits, setActiveReturnedDraftId, setSheet, sendFirstPrompt, setPanel,
   } = deps
   const unfocusedDeskSend = deskMode?.unfocusedDeskSend ?? (latest.current.panel !== "newRoom" && currentRecipient.kind === "shell" && currentRecipient.pin === null)
-  const deskMachineId = deskMode?.deskMachineId ?? ((currentRecipient.kind === "initialAssistant" ? currentRecipient.kernelId : null) ?? footerNewRoomKernel ?? newRoomSelection.kernel ?? selectedMachine ?? listedKernelIds(kernels)[0] ?? null)
+  const deskMachineId = deskMode?.deskMachineId ?? ((currentRecipient.kind === "initialAssistant" ? currentRecipient.kernelId : null) ?? footerNewRoomKernel ?? newRoomSelection.kernel ?? selectedMachine ?? null)
   const deskDefault = deskMode ? deskMode.deskDefault : (unfocusedDeskSend ? recipientLive.defaultOn(deskMachineId) : null)
   const useFirstDefault = deskMode?.firstDefaultAssistantMode ?? firstDefaultAssistantMode
   if (unfocusedDeskSend && deskDefault?.session_id && deskDefault.agent_id) {
@@ -445,9 +444,7 @@ export async function runDispatchNewRoomSend(deps: DispatchNewRoomSendDeps): Pro
         const resolvedFooter = resolveFooterNewRoom({
           kernels: navigator.kernels.get(),
           launches: { byKernel: { [machineId]: currentLaunch } },
-          directoryReady: navigator.directoryPhase.get().state === "ready",
           selection: { kernel: machineId, picks },
-          preferred: machineId,
           now: Date.now(),
         })
         return actions.resolveAndEnsureDefaultAssistant({
@@ -521,7 +518,7 @@ export async function runDispatchNewRoomSend(deps: DispatchNewRoomSendDeps): Pro
     const empty = !now.text && now.attachments.length === 0
     put(restoreKey, empty ? draft : { text: [draft.text, now.text].filter(Boolean).join("\n\n"), attachments: [...draft.attachments, ...now.attachments] })
   }
-  if (outcome === "warming") { setPendingNewRoomSend({ key: draftKeyNow(sourceKey), edits: draftEdits.get(draftKeyNow(sourceKey)) ?? 0 }); return }
+  if (outcome === "warming") { setPendingNewRoomSend({ stage: "launch", kernel: deskMachineId, key: draftKeyNow(sourceKey), edits: draftEdits.get(draftKeyNow(sourceKey)) ?? 0 }); return }
   setPendingNewRoomSend(null)
   setActiveReturnedDraftId(null)
   setSheet(null)

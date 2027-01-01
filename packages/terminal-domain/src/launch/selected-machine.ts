@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// The machine the person picked in the top bar. One value per client and person: every machine service reads it, a Room follows its agent.
-// Kept in client storage with the person's other picks, so a reload shows the same machine; the default is never stored.
+// The machine chosen in the top bar, saved at once: a tab keeps its own across reloads, a new tab starts on the one chosen last.
 import type { ClientStorage, ClientStorageKey } from "../platform/client-storage.js"
 import type { KernelId } from "../platform/kernel-link.js"
 import { listedKernels, type KernelsState } from "../navigator/kernels-store.js"
@@ -9,47 +8,81 @@ import type { OutlineKernel } from "../navigator/outline.js"
 
 export const selectedMachineStoragePrefix = "chariox.os.v1.selected-machine."
 
-const key = (principal: string): ClientStorageKey<KernelId | null> => ({
+export interface StoredSelectedMachine {
+  readonly id: KernelId
+  readonly name?: string
+}
+
+const key = (principal: string): ClientStorageKey<StoredSelectedMachine | null> => ({
   name: selectedMachineStoragePrefix + principal,
-  serialize: value => JSON.stringify({ kernel: value }),
+  perTab: true,
+  serialize: value => JSON.stringify(value ? { kernel: value.id, ...(value.name ? { name: value.name } : {}) } : { kernel: null }),
   parse: stored => {
     try {
-      const kernel = (JSON.parse(stored) as { kernel?: unknown }).kernel
-      return typeof kernel === "string" && kernel !== "" ? kernel as KernelId : null
+      const parsed = JSON.parse(stored) as { kernel?: unknown; name?: unknown }
+      if (typeof parsed.kernel !== "string" || parsed.kernel === "") return null
+      return { id: parsed.kernel as KernelId, ...(typeof parsed.name === "string" && parsed.name !== "" ? { name: parsed.name } : {}) }
     } catch { return undefined }
   },
 })
 
-export const readSelectedMachine = (storage: ClientStorage, principal: string): KernelId | null => storage.read(key(principal)) ?? null
-export const saveSelectedMachine = (storage: ClientStorage, principal: string, kernel: KernelId): void => { storage.write(key(principal), kernel) }
+export const readSelectedMachineEntry = (storage: ClientStorage, principal: string): StoredSelectedMachine | null => storage.read(key(principal)) ?? null
+export const readSelectedMachine = (storage: ClientStorage, principal: string): KernelId | null => readSelectedMachineEntry(storage, principal)?.id ?? null
+export const saveSelectedMachine = (storage: ClientStorage, principal: string, kernel: KernelId, name?: string): void => {
+  const prev = name ? undefined : readSelectedMachineEntry(storage, principal)
+  const kept = name || (prev?.id === kernel ? prev.name : undefined)
+  storage.write(key(principal), { id: kernel, ...(kept ? { name: kept } : {}) })
+}
+
+function firstByName<T extends Pick<OutlineKernel, "id" | "name">>(kernels: readonly T[]): T | undefined {
+  let best: T | undefined
+  for (const kernel of kernels) {
+    if (!best || (kernel.name.localeCompare(best.name, undefined, { sensitivity: "base" }) || kernel.id.localeCompare(best.id)) < 0) best = kernel
+  }
+  return best
+}
 
 /**
- * The machine every service shows. The picked one stays while the person has it, even when a list no longer shows it (a machine given up as asleep): a machine that stops answering
- * keeps its place and the top bar's dot says so. Without a pick, or after the picked one was removed, the default is the machine
- * this client itself runs on (`own`, when the person has it), else a previously active session default while it remains connected or reconnecting, else the first connected machine, else the first listed one.
+ * The machine every service shows. A chosen or saved machine stays while it exists (including offline, connecting,
+ * reconnecting, or unlisted) and waits while the directory is still loading (`!directoryReady`). With no choice saved
+ * (or after the full directory confirms the saved machine was removed), picks `own`, else the default assistant's
+ * machine, else the first listed machine by name — never racing on which link connects first (row 3107).
+ * Only a machine a person can choose (`availability.listed`) is picked this way: never one a picker shows disabled.
  */
-export function resolveSelectedMachine<T extends Pick<OutlineKernel, "id" | "name" | "connectivity" | "availability">>(picked: KernelId | null, kernels: readonly T[], own: KernelId | null = null, remembered: KernelId | null = null, previousDefault: KernelId | null = null): T | null {
-  const listed = listedKernels(kernels)
+export function resolveSelectedMachine<T extends Pick<OutlineKernel, "id" | "name" | "connectivity" | "availability">>(picked: KernelId | null, kernels: readonly T[], own: KernelId | null = null, remembered: KernelId | null = null, directoryReady = true, defaultAssistantKernel: KernelId | null = null, defaultSettled = true): T | null {
   const has = (id: KernelId | null, list: readonly T[] = kernels) => id ? list.find(k => k.id === id) : undefined
-  const mem = has(remembered)
-  const prev = has(previousDefault, listed)
-  return has(picked)
-    ?? has(remembered, listed)
-    ?? (mem?.connectivity.state === "unreachable" ? mem : undefined)
-    ?? has(own)
-    ?? (prev && (prev.connectivity.state === "connected" || prev.connectivity.state === "reconnecting") ? prev : undefined)
-    ?? listed.find(k => k.connectivity.state === "connected")
-    ?? listed[0]
-    ?? null
+  const want = picked ?? remembered
+  if (want) {
+    const found = has(want)
+    if (found) return found
+    if (!directoryReady) return null
+  }
+  const usable = (kernel: T | undefined) => kernel?.availability.listed ? kernel : undefined
+  const ownFound = usable(has(own))
+  if (ownFound) return ownFound
+  // Another machine may still bring a newer default, or the news that it was cleared.
+  if (!defaultSettled) return null
+  const assistantFound = usable(has(defaultAssistantKernel))
+  if (assistantFound) return assistantFound
+  const open = listedKernels(kernels).filter(k => k.availability.listed)
+  return firstByName(open.filter(k => k.connectivity.state !== "unreachable" && k.connectivity.state !== "offline")) ?? firstByName(open) ?? null
 }
 
-/** Retains the session's active default machine across transient reconnects without persisting it to storage. */
-export function retainSelectedMachineDefault<T extends Pick<OutlineKernel, "id" | "connectivity">>(previous: KernelId | null, current: T | null): KernelId | null {
-  if (!current) return null
-  if (current.connectivity.state === "connected") return current.id
-  if (previous === current.id && current.connectivity.state === "reconnecting") return current.id
-  return null
-}
+/** A machine that proved to be one nobody can choose: too old for this page, or its sign-in ended. One that only stopped answering may come back. */
+export const machineProvedUnusable = (kernel: Pick<OutlineKernel, "connectivity"> | undefined): boolean =>
+  kernel?.connectivity.state === "needs-update" || kernel?.connectivity.state === "access-expired"
+
+/** Whether the machine has answered this page, so it is known to be one that can be used. */
+export const machineAnswered = (kernel: Pick<OutlineKernel, "connectivity">): boolean => kernel.connectivity.state === "connected"
+
+/** Whether every machine has said which assistants it has, or is not going to say it now: only then is "no default assistant" an answer. */
+export const assistantListsSettled = (kernels: readonly Pick<OutlineKernel, "id" | "connectivity" | "availability" | "roomList">[], assistantsByKernel: Readonly<Record<string, unknown>>): boolean =>
+  kernels.length > 0 && kernels.every(kernel => {
+    const { state } = kernel.connectivity
+    return (kernel.roomList.state === "ready" && kernel.id in assistantsByKernel)
+      || state === "offline" || state === "unreachable" || machineProvedUnusable(kernel)
+      || (!kernel.availability.listed && state !== "connecting" && state !== "unknown")
+  })
 
 /**
  * Default target machine for the Store window: prefer a connected own machine that has not failed

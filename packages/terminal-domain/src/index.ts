@@ -269,7 +269,7 @@ export type { AppFolderAccessMode, AppFolderGrant, AppFolderGrantRequest, AppFol
 export type { AppAgentPermission } from "./data/app-agent-permissions-resource.js"
 export { feedKey, startKernelResourceFeed, type FeedParams, type FeedWatcher, type KernelResourceFeed } from "./data/kernel-feed.js"
 export { applyToMachines, type MachineApplyOutcome } from "./launch/apply-to-machines.js"
-export { pickDefaultStoreKernel, readSelectedMachine, resolveSelectedMachine, retainSelectedMachineDefault, saveSelectedMachine, selectedMachineStoragePrefix } from "./launch/selected-machine.js"
+export { assistantListsSettled, machineAnswered, machineProvedUnusable, pickDefaultStoreKernel, readSelectedMachine, readSelectedMachineEntry, resolveSelectedMachine, saveSelectedMachine, selectedMachineStoragePrefix, type StoredSelectedMachine } from "./launch/selected-machine.js"
 export { newRoomPicksStoragePrefix, noRememberedPicks, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, saveNewRoomPicks, type RememberedPicks } from "./launch/new-room-picks.js"
 
 export { attachmentRetryPauses, holdRoomAttachment, type RoomAttachment, type RoomAttachmentOptions } from "./platform/room-attachment.js"

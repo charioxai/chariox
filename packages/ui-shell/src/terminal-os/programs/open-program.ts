@@ -44,6 +44,8 @@ export interface ProgramLaunch {
   readonly phoneCallId?: string
   readonly assistantKey?: string
   readonly unlockVault?: boolean
+  /** The press named `kernelId`: a Settings window already open moves to that machine. */
+  readonly showKernel?: boolean
 }
 
 /** The program a window tab shows, or null for a tab that is not a feature. */
@@ -145,6 +147,10 @@ export function openProgram(state: ShellState, launch: ProgramLaunch): ShellStat
       feature: { ...(tab.feature as object), id: "assistants", assistantKey: launch.assistantKey },
     }))
   }
+  if (launch.programId === "settings" && launch.showKernel && launch.kernelId) {
+    const kernel = launch.kernelId
+    return updateFocusedTab(opened, tab => tab.kernel === kernel ? tab : { ...tab, kernel })
+  }
   if (launch.programId !== "vault" || !launch.unlockVault) return opened
   return updateFocusedTab(opened, tab => ({
     ...tab,
@@ -156,7 +162,7 @@ function openProgramWindow(state: ShellState, launch: ProgramLaunch): ShellState
   const desk = activeDesk(state)
   const existing = visibleDeskWindows(desk).flatMap(frame =>
     visibleTabsForFrame(frame, desk.activeMachineId)
-      .filter(tab => featureId(tab) === launch.programId && (launch.kernelId === null || tab.kernel === launch.kernelId))
+      .filter(tab => featureId(tab) === launch.programId && (launch.programId === "settings" || launch.kernelId === null || tab.kernel === launch.kernelId))
       .map(tab => ({ windowId: frame.id, tabId: tab.id })),
   )[0]
   if (!existing) return openWindow(state, programTab(launch))

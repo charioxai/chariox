@@ -164,7 +164,7 @@ test("row 2992: the phone trigger shows the lightning when fast mode is on", asy
 test("row 2992: the New Room phone trigger shows the lightning when fast mode is picked", async t => {
   for (const [serviceTier, bolt] of [["priority", true], ["standard", false]] as const) {
     await t.test(serviceTier, async t => {
-      const host = await mountFolded(t, {}, <NewRoomPromptSettings phone navigator={newRoomNavigator()} preferred={"k1" as KernelId} selection={{ kernel: "k1" as KernelId, picks: { serviceTier } }} change={() => {}} picked={() => {}} openNewRoom={() => {}} />)
+      const host = await mountFolded(t, {}, <NewRoomPromptSettings phone navigator={newRoomNavigator()} selection={{ kernel: "k1" as KernelId, picks: { serviceTier } }} change={() => {}} picked={() => {}} openNewRoom={() => {}} />)
       const trigger = host.querySelector<HTMLElement>("[data-phone-model-trigger]")!
       assert.match(trigger.textContent ?? "", /GPT Fast/)
       assert.equal(trigger.querySelector(".prompt-speed-bolt") !== null, bolt)
@@ -190,7 +190,7 @@ test("row 2992: the phone trigger always writes the variant, typing or not", asy
 })
 
 test("row 2992: the New Room phone trigger writes the variant too", async t => {
-  const host = await mountFolded(t, {}, <NewRoomPromptSettings phone navigator={newRoomNavigator()} preferred={"k1" as KernelId} selection={{ kernel: "k1" as KernelId, picks: {} }} change={() => {}} picked={() => {}} openNewRoom={() => {}} />)
+  const host = await mountFolded(t, {}, <NewRoomPromptSettings phone navigator={newRoomNavigator()} selection={{ kernel: "k1" as KernelId, picks: {} }} change={() => {}} picked={() => {}} openNewRoom={() => {}} />)
   assert.equal(host.querySelector("[data-phone-model-trigger] .phone-model-variant")?.textContent, "high")
 })
 
@@ -261,7 +261,7 @@ test("row 2992: the New Room line gives up the worktree, folder, account, then t
 })
 
 test("row 2992: the New Room line marks the word Fast apart from the variant and the lightning", async t => {
-  const host = await mountFolded(t, {}, <NewRoomPromptSettings navigator={newRoomNavigator()} preferred={"k1" as KernelId} selection={{ kernel: "k1" as KernelId, picks: { serviceTier: "priority" } }} change={() => {}} picked={() => {}} openNewRoom={() => {}} />)
+  const host = await mountFolded(t, {}, <NewRoomPromptSettings navigator={newRoomNavigator()} selection={{ kernel: "k1" as KernelId, picks: { serviceTier: "priority" } }} change={() => {}} picked={() => {}} openNewRoom={() => {}} />)
   const chip = host.querySelector<HTMLElement>('[data-new-room-config-field="variant"]')!
   assert.equal(chip.querySelector(".prompt-speed-word")?.textContent, "Fast")
   assert.equal(chip.querySelector(".prompt-speed-bolt ~ .prompt-speed-word") !== null, true)

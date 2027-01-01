@@ -32,7 +32,11 @@ export interface StoredDraftAttachmentRow {
   readonly filename: string | null
   readonly mime: string
   readonly blob: Blob
+  readonly savedAt?: number
 }
+
+/** An unused file may still belong to the unsent text of another tab, which this tab cannot see: the sweep leaves it a week. */
+const sweepAfterMs = 7 * 24 * 60 * 60 * 1000
 
 export interface HydratedDraftAttachmentBlob {
   readonly blob: Blob
@@ -274,6 +278,7 @@ export async function putDraftAttachmentBlobs(
       filename: item.attachment.filename,
       mime: item.attachment.mime,
       blob,
+      savedAt: Date.now(),
     })
   }
   if (rows.length === 0) return true
@@ -335,7 +340,9 @@ export async function pruneDraftAttachmentBlobs(
   await runTransaction(factory, "readwrite", async store => {
     const keys = await settled(store.getAllKeys()) as [string, string][]
     for (const key of keys) {
-      if (Array.isArray(key) && key[0] === principal && !keepUrls.has(key[1]!)) store.delete(key)
+      if (!Array.isArray(key) || key[0] !== principal || keepUrls.has(key[1]!)) continue
+      const row = await settled(store.get(key)) as StoredDraftAttachmentRow | undefined
+      if (!row?.savedAt || Date.now() - row.savedAt > sweepAfterMs) store.delete(key)
     }
   }).catch(() => {})
 }

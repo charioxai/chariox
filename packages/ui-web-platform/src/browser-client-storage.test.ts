@@ -121,3 +121,81 @@ test("shell state read retains shared local value when tab sessionStorage is ful
   const crossRealmDenied = browserClientStorage(() => { throw { name: "SecurityError", message: "cross-realm blocked" } })
   assert.deepEqual(crossRealmDenied.write(key, "os"), { saved: false, reason: "cross-realm blocked", unavailable: true })
 })
+
+test("row 3107: a key marked perTab is the tab's own across its reload, and only starts a newly opened tab", () => {
+  const local = memoryStorage(), firstTab = memoryStorage(), secondTab = memoryStorage(), earlyTab = memoryStorage()
+  const own = { ...clientStorageChoiceKey("chariox.test.machine", ["birch", "cedar"]), perTab: true } as const
+  const open = (tab: Storage) => browserClientStorage(() => local, () => tab)
+  assert.equal(open(earlyTab).read(own), undefined, "nothing was chosen when this tab opened")
+  open(firstTab).write(own, "birch")
+  assert.equal(open(secondTab).read(own), "birch", "a new tab starts on the one chosen last")
+  open(secondTab).write(own, "cedar")
+  assert.equal(open(firstTab).read(own), "birch", "the first tab reloads on its own")
+  assert.equal(open(secondTab).read(own), "cedar")
+  assert.equal(open(memoryStorage()).read(own), "cedar")
+  assert.equal(open(earlyTab).read(own), undefined, "a tab that had none does not take another tab's")
+  const noTab = browserClientStorage(() => local, () => { throw new DOMException("denied", "SecurityError") })
+  assert.equal(noTab.read(own), "cedar", "a browser without tab storage still reads the last one")
+})
+
+test("row 3107: a full tab never falls back to its older value, and a failed write changes nothing", () => {
+  const local = memoryStorage(), tab = memoryStorage()
+  const own = { ...clientStorageChoiceKey("chariox.test.text", ["old", "new"]), perTab: true } as const
+  const client = browserClientStorage(() => local, () => tab)
+  client.write(own, "old")
+  const setItem = tab.setItem
+  tab.setItem = () => { throw new DOMException("quota exceeded", "QuotaExceededError") }
+  assert.deepEqual(client.write(own, "new"), { saved: true })
+  assert.equal(client.read(own), "new")
+  tab.setItem = setItem
+  client.write(own, "old")
+  local.setItem = () => { throw new DOMException("quota exceeded", "QuotaExceededError") }
+  assert.deepEqual(client.write(own, "new"), { saved: false, reason: "quota exceeded" })
+  assert.equal(client.read(own), "old", "what was not saved is not half saved")
+})
+
+/** A page that a tab shows: `leave` is its reload, its close, or the way into the back-forward cache. */
+function pageOf(wasDiscarded = false) {
+  const listeners = new Map<string, () => void>()
+  const page = { document: { wasDiscarded }, addEventListener: (name: string, listener: () => void) => { listeners.set(name, listener) } } as unknown as Pick<Window, "addEventListener" | "document">
+  return { page, leave: () => listeners.get("pagehide")!(), back: () => listeners.get("pageshow")!() }
+}
+/** What the browser does for Duplicate and for a page opened by another: the new tab gets a copy of the tab storage. */
+const copyOf = (tab: Storage) => {
+  const copy = memoryStorage()
+  for (let index = 0; index < tab.length; index += 1) copy.setItem(tab.key(index)!, tab.getItem(tab.key(index)!)!)
+  return copy
+}
+
+test("row 3107: a value that is the tab's alone outlives its reload, and no other tab and no duplicate reads it", () => {
+  const only = { ...clientStorageChoiceKey("chariox.test.only", ["mine"]), perTab: "only" } as const
+  const local = memoryStorage(), tab = memoryStorage()
+  const open = (storage: Storage, { page } = pageOf()) => browserClientStorage(() => local, () => storage, page)
+  const first = pageOf()
+  assert.deepEqual(open(tab, first).write(only, "mine"), { saved: true })
+  assert.equal(local.length, 0, "nothing of it is shared")
+  assert.equal(open(memoryStorage()).read(only), undefined)
+  assert.equal(open(copyOf(tab)).read(only), undefined, "a duplicate of an open tab starts without it")
+
+  first.leave()
+  // Another Storage object over the same entries: the page that comes after the reload.
+  const second = pageOf(), after = copyOf(tab)
+  assert.equal(open(after, second).read(only), "mine", "the tab itself has it after the reload")
+  assert.equal(open(copyOf(after)).read(only), undefined, "and a duplicate made after the reload does not")
+  second.leave(); second.back()
+  assert.equal(open(copyOf(after)).read(only), undefined, "a page that came back from the back-forward cache is open again")
+
+  assert.equal(open(copyOf(after), pageOf(true)).read(only), "mine", "a tab the browser discarded to save memory is the same tab")
+})
+
+test("row 3107: a tab that cannot be marked as open keeps nothing a duplicate could take for its own", () => {
+  const only = { ...clientStorageChoiceKey("chariox.test.only", ["mine"]), perTab: "only" } as const
+  const full = memoryStorage()
+  full.setItem = () => { throw new DOMException("quota exceeded", "QuotaExceededError") }
+  const client = browserClientStorage(() => memoryStorage(), () => full, pageOf().page)
+  assert.deepEqual(client.write(only, "mine"), { saved: false, reason: "quota exceeded" })
+  assert.equal(client.read(only), undefined)
+  const none = browserClientStorage(() => memoryStorage(), () => { throw new DOMException("denied", "SecurityError") }, pageOf().page)
+  assert.equal(none.read(only), undefined)
+  assert.equal(none.write(only, "mine").saved, false)
+})

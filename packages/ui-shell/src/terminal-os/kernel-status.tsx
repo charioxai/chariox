@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useMemo, useRef, useSyncExternalStore } from "react"
-import { connectivityLabel, defaultKernel, kernelConnectivity, kernelEntrySupportsServiceTier, kernelIsListed, listedKernelIds, shownKernelIds, type KernelConnectivity, type KernelId, type KernelsState, type OutlineKernel, type Store } from "@chariox/terminal-domain"
+import { connectivityLabel, kernelConnectivity, kernelEntrySupportsServiceTier, kernelIsListed, listedKernelIds, shownKernelIds, type KernelConnectivity, type KernelId, type KernelsState, type OutlineKernel, type Store } from "@chariox/terminal-domain"
 import { createContext, useContext } from "react"
 
 /** Plain-words phone connectivity status for transient reconnect, persistent offline, and restarted local session states. */
@@ -56,7 +56,6 @@ export function kernelRosterSignature(kernels: KernelsState): string {
     kernels.order.join("\x1f"),
     listedKernelIds(kernels).join("\x1f"),
     shownKernelIds(kernels).join("\x1f"),
-    defaultKernel(kernels) ?? "",
   ]
   for (const id of Object.keys(kernels.byId).sort()) {
     const entry = kernels.byId[id as KernelId]

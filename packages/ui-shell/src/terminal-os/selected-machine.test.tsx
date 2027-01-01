@@ -52,7 +52,7 @@ function Reader({ seen }: { readonly seen: { current: SelectedMachine | null } }
   return <span data-selected>{seen.current.kernel?.name ?? "none"}</span>
 }
 
-test("a default-selected machine stays selected across transient reconnect while another machine stays connected", async t => {
+test("a default-selected machine is saved at once and stays selected across reconnect and unreachable until removed", async t => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   const host = document.createElement("div")
   document.body.append(host)
@@ -67,20 +67,22 @@ test("a default-selected machine stays selected across transient reconnect while
 
   await render([machine("phone", "connected"), machine("studio", "connected")])
   assert.equal(seen.current?.kernel?.id, "phone")
-  assert.equal(storage.writes, 0, "default selection is never persisted")
+  assert.equal(readSelectedMachine(storage, "ada"), "phone", "row 3107: shown machine is saved at once")
 
   // Transient link loss (e.g. Wi-Fi switch) immediately enters reconnecting; selection must not flip to studio.
   await render([machine("phone", "reconnecting"), machine("studio", "connected")])
-  assert.equal(seen.current?.kernel?.id, "phone", "reconnecting default machine keeps its place instead of flipping to another connected machine")
-  assert.equal(storage.writes, 0, "retaining a reconnecting default still writes nothing to storage")
-  assert.equal(readSelectedMachine(storage, "ada"), null)
+  assert.equal(seen.current?.kernel?.id, "phone", "reconnecting machine keeps its place instead of flipping to another connected machine")
 
   // Reconnecting back to connected stays on phone.
   await render([machine("phone", "connected"), machine("studio", "connected")])
   assert.equal(seen.current?.kernel?.id, "phone")
 
-  // Falling all the way to unreachable (not picked) yields to the connected machine.
+  // Falling to unreachable still keeps phone (row 3107: waits for it, does not silently switch to studio).
   await render([machine("phone", "unreachable"), machine("studio", "connected")])
+  assert.equal(seen.current?.kernel?.id, "phone")
+
+  // Only when removed from the account does it yield to studio.
+  await render([machine("studio", "connected")])
   assert.equal(seen.current?.kernel?.id, "studio")
 
   // Explicit user selection still overrides immediately.

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-layer connectivity projections for the Prompt bar so prompt-bar.tsx never branches on raw kernel connectivity states.
 import {
-  defaultKernel,
   kernelConnectivity,
   kernelEntrySupportsServiceTier,
   kernelEntrySupportsUsageAlert,
@@ -25,7 +24,6 @@ export function promptKernelsSignature(kernels: KernelsState): string {
   const parts: string[] = [
     listedKernelIds(kernels).join("\x1f"),
     shownKernelIds(kernels).join("\x1f"),
-    defaultKernel(kernels) ?? "",
   ]
   for (const id of Object.keys(kernels.byId).sort()) {
     const entry = kernels.byId[id as KernelId]
@@ -43,7 +41,7 @@ export function footerNewRoomReadiness(
   footerNewRoom: FooterNewRoomState | null,
   directoryReady: boolean,
   picks: NewRoomPromptSelection["picks"],
-): { readonly canStart: boolean; readonly warming: boolean; readonly key: string } {
+): { readonly connected: boolean; readonly waiting: boolean; readonly canStart: boolean; readonly warming: boolean; readonly key: string } {
   const state = footerNewRoom?.present ? kernelConnectivity(footerNewRoom.present).state : null
   const canStart = Boolean(
     footerNewRoom
@@ -55,7 +53,8 @@ export function footerNewRoomReadiness(
     footerNewRoom
     && isFooterNewRoomWarming(footerNewRoom, directoryReady, picks, state),
   )
-  return { canStart, warming, key: `${canStart ? 1 : 0}:${warming ? 1 : 0}:${state ?? ""}` }
+  const waiting = !!footerNewRoom && (!directoryReady || (footerNewRoom.kernel !== null && (state === "connecting" || state === "unknown" || state === "reconnecting")))
+  return { connected: state === "connected", waiting, canStart, warming, key: `${canStart ? 1 : 0}:${warming ? 1 : 0}:${state ?? ""}` }
 }
 
 /** Non-null failure cause when a kernel is definitely out of reach and must refuse a prompt send immediately without leaving the draft. */

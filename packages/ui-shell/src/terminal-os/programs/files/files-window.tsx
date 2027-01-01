@@ -32,7 +32,7 @@ export const FilesWindow = memo(function FilesWindow({ files, kernel, initial = 
   const device = useDeviceTransfers()
   const targetId = kernel?.id ?? initial ?? place?.saved?.kernel ?? null
   const first = kernels.find(entry => entry.availability.listed)
-  const shown = kernel ?? kernels.find(entry => entry.id === targetId) ?? (targetId === null || directoryReady ? first : undefined)
+  const shown = kernel ?? kernels.find(entry => entry.id === targetId) ?? (targetId === null && directoryReady ? first : undefined)
   const machine = shown && state.machines[shown.id]
   useEffect(() => {
     if (!place || !shown || !machine) return
@@ -49,7 +49,7 @@ export const FilesWindow = memo(function FilesWindow({ files, kernel, initial = 
   const resolvePeer = useCallback((name: string) => peers.find(entry => entry.name === name)?.id ?? name, [peers])
   const names = useCallback((id: KernelId) => kernels.find(entry => entry.id === id)?.name ?? "", [kernels])
   if (!shown) return directoryReady
-    ? <div className="placeholder-view" {...cachedViewMarks("files", true)}><strong>No machines online</strong></div>
+    ? <div className="placeholder-view" {...cachedViewMarks("files", true)}><strong>{targetId !== null && first ? "This machine was removed" : "No machines online"}</strong></div>
     : <LoadingMark {...cachedViewMarks("files", false)} />
   return <FilesBrowserView registry={files} kernel={shown} picker={null} names={names} peerMachines={peerMachines} resolvePeer={resolvePeer} state={state} dispatch={dispatch} device={device} start={null} request={null} {...(split ? { split } : {})} ownWindow {...(detect ? { detect } : {})} />
 })

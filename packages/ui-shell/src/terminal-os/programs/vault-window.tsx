@@ -4,7 +4,7 @@
 import { memo, useEffect, useRef, useState } from "react"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 
-import type { OutlineKernel, ProviderAccountsRegistry } from "@chariox/terminal-domain"
+import type { KernelId, OutlineKernel, ProviderAccountsRegistry } from "@chariox/terminal-domain"
 import { filterVaultEntries, vaultLeaseLabel } from "@chariox/terminal-domain/vault"
 
 import { useCompact } from "../use-compact.js"
@@ -30,9 +30,13 @@ const VaultLease = memo(function VaultLease({ expiresAt, singleUse, unlockAtStar
   return <span className="vault-lease">· {vaultLeaseLabel(expiresAt, now, singleUse, unlockAtStart)}</span>
 })
 
-/** The Vault of the selected machine; choosing another machine in the top bar shows that machine's Vault in place. `kernels` are the other machines that can lend a passphrase. */
-export const VaultWindow = memo(function VaultWindow({ vaults, kernel, kernels, directoryReady = true, deskActive, requestedUnlock = false }: { readonly requestedUnlock?: boolean; readonly directoryReady?: boolean; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly deskActive: boolean }) {
-  if (!kernel) return directoryReady ? <div className="placeholder-view"><strong>No machines online</strong></div> : <LoadingMark data-vault-window />
+/** The Vault of the machine this window was opened for; stays bound to it and keeps its quiet loading look while it is away (row 3107). */
+export const VaultWindow = memo(function VaultWindow({ vaults, kernel, targetKernelId = null, kernels, directoryReady = true, deskActive, requestedUnlock = false }: { readonly requestedUnlock?: boolean; readonly directoryReady?: boolean; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel | null; readonly targetKernelId?: KernelId | null; readonly kernels: readonly OutlineKernel[]; readonly deskActive: boolean }) {
+  if (!kernel) {
+    if (!directoryReady) return <LoadingMark data-vault-window />
+    const message = targetKernelId && kernels.some(entry => entry.availability.listed) ? "This machine was removed" : "No machines online"
+    return <div className="placeholder-view" data-vault-window><strong>{message}</strong></div>
+  }
   return <VaultKernelView key={kernel.id} vaults={vaults} kernel={kernel} kernels={kernels} deskActive={deskActive} requestedUnlock={requestedUnlock} />
 })
 
