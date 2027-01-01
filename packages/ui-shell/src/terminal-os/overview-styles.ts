@@ -54,14 +54,15 @@ export const overviewStyles = `
 .terminal-os .desk-delete-actions .danger { border-color: var(--danger); background: var(--danger); color: var(--action-label); }
 .terminal-os .desk-new-card { min-height: var(--room-panel-w); }
 .terminal-os .shortcut-sheet { width: min(calc(var(--room-panel-w) * 3.5 - var(--density-gap) * 1.25), 94vw); }
+.terminal-os .shortcut-sheet:not([data-phone-sheet]) { height: min(calc(var(--room-panel-w) * 3.2), 78vh); }
 .terminal-os .shortcut-list { padding: calc(var(--density-pad-block) * 1.5) var(--nav-icon-size) var(--text-fade-width); flex: 1 1 auto; min-height: 0; overflow: auto; }
 .terminal-os .shortcut-row { display: flex; min-height: calc(var(--density-row) + var(--text-fade-width)); align-items: center; justify-content: space-between; gap: calc(var(--density-gap) * 2.5); border-bottom: var(--rule); margin-inline: calc(var(--density-pad-inline) * -1); padding-inline: var(--density-pad-inline); border-bottom-color: color-mix(in srgb, var(--line) 58%, transparent); border-radius: var(--density-radius); }
-.terminal-os .key-binding { min-width: calc(var(--prompt-h) + var(--text-fade-width)); height: var(--density-row-compact); padding: 0 var(--density-pad-inline); border: var(--rule); border-bottom-width: calc(var(--density-pad-block) / 2); border-radius: var(--tooltip-pad-inline); background: var(--panel); color: var(--muted); font-family: var(--mono-font); font-variant-numeric: tabular-nums; font-weight: 500; cursor: var(--cursor-pointer); }
+.terminal-os .key-binding { min-width: max(calc(var(--prompt-h) + var(--text-fade-width)), calc(11ch + var(--density-pad-inline) * 2 + var(--px) * 4)); height: var(--density-row-compact); padding: 0 var(--density-pad-inline); border: var(--rule); border-bottom-width: calc(var(--density-pad-block) / 2); border-radius: var(--tooltip-pad-inline); background: var(--panel); color: var(--muted); font-family: var(--mono-font); font-variant-numeric: tabular-nums; font-weight: 500; cursor: var(--cursor-pointer); }
 .terminal-os .shortcut-help { line-height: normal; margin: 0; padding: var(--text-fade-width) var(--nav-icon-size) var(--nav-icon-size); color: var(--muted); flex: none; border-top: var(--rule); }
 .terminal-os .shortcut-sheet [role="alert"] { color: var(--danger); }
 @media (max-width: 700px) {
   .terminal-os .shortcut-sheet .command-search input { min-height: var(--touch-target); }
-  .terminal-os .shortcut-sheet .key-binding { height: auto; min-height: var(--touch-target); }
+  .terminal-os .shortcut-sheet .key-binding { min-width: calc(var(--px) * 116); max-width: calc(var(--px) * 116); height: auto; min-height: var(--touch-target); }
   .terminal-os .shortcut-sheet[data-phone-sheet] .shortcut-help { padding-bottom: calc(var(--touch-target) + var(--density-gap) * 3 + env(safe-area-inset-bottom)); }
   .terminal-os .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .terminal-os .window-card-title { flex-wrap: wrap; row-gap: calc(var(--density-pad-block) / 2); }
