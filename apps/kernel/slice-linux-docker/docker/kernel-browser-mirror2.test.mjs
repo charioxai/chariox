@@ -6300,6 +6300,21 @@ test('row 1449: materialize prioritizes active loaded/loading fonts ahead of unl
     };
     const fallbackPass = await v2.materialize(world, stream, null, 3);
     assert.deepEqual(fallbackPass.map(r => r.key), ['r1', 'r3'], 'empty activeFontKeys preserves fonts-before-images');
+
+    // 4) When activeFontKeys reports `known`, fonts without a parsed descriptor are never falsely demoted behind images.
+    stream.resources.clear();
+    stream.nearStamp = null;
+    stream.resources.set('r1', { key: 'r1', kind: 'font', url: 'https://example.test/italic-unused.woff2', state: 'new', tries: 0, sent: false });
+    stream.resources.set('r2', { key: 'r2', kind: 'font', url: 'https://example.test/roman-loaded.woff2', state: 'new', tries: 0, sent: false });
+    stream.resources.set('r4', { key: 'r4', kind: 'font', url: 'https://example.test/roman-loaded.woff2', state: 'new', tries: 0, sent: false });
+    stream.resources.set('r3', { key: 'r3', kind: 'image', url: 'https://example.test/hero.png', state: 'new', tries: 0, sent: false });
+    v2.evaluate = async (_w, expr) => {
+      if (expr.includes('.activeFontKeys()')) return { active: ['r2'], known: ['r1', 'r2'] };
+      if (expr.includes('.nearImages(')) return { near: [['r3', 100, 100]], all: ['r3'] };
+      return null;
+    };
+    const unknownPass = await v2.materialize(world, stream, null, 4);
+    assert.deepEqual(unknownPass.map(r => r.key), ['r2', 'r4', 'r3', 'r1'], 'unknown-descriptor font stays ahead of images while known-inactive preload yields');
   } finally {
     service.clear();
     clearInterval(service.expiry);
@@ -6358,6 +6373,25 @@ test('row 1449: sanitizeMirrorCss and observer activeFontKeys map @font-face rul
     values: [],
   }]);
   assert.deepEqual([...obs.activeFontKeys().active], [keys[1], keys[2]], 'activeFontKeys must return only loaded/loading faces and exclude unloaded preloads and error faces');
+
+  // Quoted invalid unicode-range (browser ignores it -> U+0-10FFFF), wildcard ? unicode-range, and stretch keywords.
+  const extraFaces = [
+    { family: 'QuotedRange', style: 'normal', weight: '400', stretch: '100%', unicodeRange: 'U+0-10FFFF', status: 'loaded' },
+    { family: 'WildRange', style: 'normal', weight: '400', stretch: '75%', unicodeRange: 'U+400-4FF', status: 'loaded' },
+  ];
+  faces.push(...extraFaces);
+  const [extraKeys] = obs.sheetKeys([{
+    urls: [
+      ['/quoted.woff2', 'https://example.test/', 'font', { family: 'QuotedRange', style: 'normal', weight: '400', stretch: 'normal', unicodeRange: '"U+0000-00FF, U+0131"' }],
+      ['/wild.woff2', 'https://example.test/', 'font', { family: 'WildRange', style: 'normal', weight: '400', stretch: 'condensed', unicodeRange: 'U+04??' }],
+    ],
+    imageSets: '',
+    values: [],
+  }]);
+  const res = obs.activeFontKeys();
+  assert.ok(res.active.includes(extraKeys[0]), 'invalid quoted unicode-range must normalize to U+0-10FFFF and match loaded FontFace');
+  assert.ok(res.active.includes(extraKeys[1]), 'wildcard unicode-range and stretch keyword must normalize to match Chromium FontFace');
+  assert.ok(res.known.includes(keys[0]) && res.known.includes(extraKeys[0]), 'activeFontKeys reports known descriptor keys');
 });
 
 test('row 1449: continuous DOM animations without recent input must not starve tilesPending, 1 Hz tilesDue, or settled scrollTilesDue stills while interactive echoes still stay tile-free', async () => {

@@ -2845,6 +2845,7 @@ export class Mirror2 {
     // so unused italic/weight preloads never stall required fonts or visible above-the-fold images.
     // A jumbo font (over two quiet packets even after subsetting, e.g. Google Symbols) follows the images too.
     const activeFontsBySlot = new Map();
+    const knownFontsBySlot = new Map();
     const settled = this.host.browser?.responseBodies?.settled ?? 0;
     const now = Date.now();
     const isProvisionalDue = entry => entry.provisional === true && entry.provisionalSettled !== settled;
@@ -2861,9 +2862,14 @@ export class Mirror2 {
         if (!hasDueFont) continue;
         const reply = await this.evaluate(world, `${world.ref}.activeFontKeys()`).catch(() => null);
         const list = Array.isArray(reply?.active) ? reply.active : null;
+        const knownList = Array.isArray(reply?.known) ? reply.known : null;
         if (list?.length) {
-          const matched = list.map(key => slot ? `r${slot * 1e6 + Number(String(key).slice(1))}` : key).filter(key => fontKeys.has(key));
-          if (matched.length) activeFontsBySlot.set(slot, new Set(matched));
+          const rebase = key => slot ? `r${slot * 1e6 + Number(String(key).slice(1))}` : key;
+          const matched = list.map(rebase).filter(key => fontKeys.has(key));
+          if (matched.length) {
+            activeFontsBySlot.set(slot, new Set(matched));
+            if (knownList?.length) knownFontsBySlot.set(slot, new Set(knownList.map(rebase).filter(key => fontKeys.has(key))));
+          }
         }
       }
     }
@@ -2878,11 +2884,15 @@ export class Mirror2 {
     const room = () => this.packetBytes(stream) - out.reduce((n, r) => n + r.data_base64.length, 0);
     const dueFor = (slot, pass) => {
       const active = activeFontsBySlot.get(slot);
+      const known = knownFontsBySlot.get(slot);
+      // Only demote a font behind images when its descriptor is known and not active;
+      // fonts without a parsed descriptor stay prioritized alongside active fonts.
+      const isDeferredFont = entry => Boolean(active && !active.has(entry.key) && (!known || known.has(entry.key)));
       const matchPass = entry => {
         if (pass === 'font') return entry.kind === 'font' && !entry.jumbo;
-        if (pass === 'active-font') return entry.kind === 'font' && !entry.jumbo && (!active || active.has(entry.key));
-        if (pass === 'jumbo-font') return entry.kind === 'font' && Boolean(entry.jumbo) && (!active || active.has(entry.key));
-        if (pass === 'deferred-font') return entry.kind === 'font' && Boolean(active && !active.has(entry.key));
+        if (pass === 'active-font') return entry.kind === 'font' && !entry.jumbo && !isDeferredFont(entry);
+        if (pass === 'jumbo-font') return entry.kind === 'font' && Boolean(entry.jumbo) && !isDeferredFont(entry);
+        if (pass === 'deferred-font') return entry.kind === 'font' && isDeferredFont(entry);
         if (pass === null) return entry.kind !== 'font';
         return entry.kind === pass;
       };
