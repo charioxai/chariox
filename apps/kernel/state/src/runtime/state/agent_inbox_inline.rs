@@ -186,6 +186,95 @@ impl KernelRuntimeState {
         batch: &[InboxEvent],
         after: u64,
     ) -> Result<InlineWake, DaemonError> {
+        let mut wake = self.render_wake(room, agent, lead, batch, after)?;
+        if self.owned.sudo_work_task(room, agent).is_none() {
+            self.include_quiet_notices(
+                room,
+                agent,
+                lead.sequence,
+                &mut wake.text,
+                &mut wake.shown,
+            )?;
+        }
+        Ok(wake)
+    }
+
+    /// Summaries only mark the original notices shown after admission succeeds.
+    /// Keep each answer open for an explicit inbox read and acknowledgement.
+    pub(super) fn include_quiet_notices(
+        &self,
+        room: &str,
+        agent: &str,
+        before: u64,
+        text: &mut String,
+        shown: &mut Vec<u64>,
+    ) -> Result<(), DaemonError> {
+        let mut by_sender = std::collections::BTreeMap::<String, (String, Vec<u64>)>::new();
+        let mut after = 0;
+        while after < before.saturating_sub(1) {
+            let page = self.owned.durable_state_store.agent_unread_inbox(
+                room,
+                agent,
+                after,
+                before - 1,
+                None,
+            )?;
+            let full = page.len() == ledger::INBOX_PAGE;
+            for row in page {
+                after = row.sequence;
+                if !row.quiet_notice() {
+                    continue;
+                }
+                let (latest, sequences) = by_sender.entry(row.source_id.clone()).or_default();
+                *latest = row.payload["wake_summary"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{}: message delivered", row.source_id));
+                sequences.push(row.sequence);
+            }
+            if !full {
+                break;
+            }
+        }
+        if by_sender.is_empty() {
+            return Ok(());
+        }
+        text.push_str(
+            "
+
+Earlier notices in your inbox (quoted). Read each original with chariox.events.inbox.",
+        );
+        let mut remaining = BEGINNINGS_LIMIT;
+        for (latest, sequences) in by_sender.into_values() {
+            let n = sequences.len();
+            let noun = if n == 1 { "notice" } else { "notices" };
+            let line = format!(
+                "
+> {latest} ({n} {noun}, latest event {})",
+                sequences[n - 1]
+            );
+            if line.len() > remaining {
+                text.push_str(
+                    "
+More notices remain in the inbox.",
+                );
+                break;
+            }
+            remaining -= line.len();
+            text.push_str(&line);
+            shown.extend(sequences);
+        }
+        Ok(())
+    }
+
+    fn render_wake(
+        &self,
+        room: &str,
+        agent: &str,
+        lead: &InboxEvent,
+        batch: &[InboxEvent],
+        after: u64,
+    ) -> Result<InlineWake, DaemonError> {
         let reader = self.owned.agent_store.get_agent(agent)?;
         let events: Vec<&InboxEvent> = std::iter::once(lead).chain(batch).collect();
         let mut blocks = Vec::new();
@@ -208,6 +297,14 @@ impl KernelRuntimeState {
                 arrival_suffix(event.arrived_at_ms),
                 sender.relation.guidance(&sender.name)
             );
+            if matches!(
+                event.kind.as_str(),
+                "child_finished" | "peer_event" | "child_blocked"
+            ) {
+                if let Some(summary) = event.payload["wake_summary"].as_str() {
+                    block.push_str(&format!(" {summary}."));
+                }
+            }
             if event.kind == "message" && !event.reply_requested {
                 if let Some(route) = sender.reply_route(room, event) {
                     block.push_str(&format!(

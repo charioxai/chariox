@@ -2308,7 +2308,13 @@ impl KernelRuntimeState {
         prompt: Option<&str>,
     ) -> Result<WakeBatch, DaemonError> {
         let (text, shown) = match self.parent_brief(agent, lead, batch) {
-            Some(brief) => (brief, vec![lead.sequence]),
+            Some(mut brief) => {
+                let mut shown = vec![lead.sequence];
+                if work.is_none() {
+                    self.include_quiet_notices(room, agent, lead.sequence, &mut brief, &mut shown)?;
+                }
+                (brief, shown)
+            }
             None => {
                 let after = self
                     .owned
