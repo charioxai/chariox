@@ -2661,11 +2661,13 @@ fn codex_turn_across_a_hot_reload(
                         .unwrap(),
                 )
                 .unwrap();
+                let credentials_fd = captured["credentials_fd"].to_string();
                 assert!(
                     captured_fds
-                        .values()
-                        .any(|t| t.as_str().is_some_and(|s| s.contains("memfd:chariox-handover"))),
-                    "expected credentials_fd in captured handover descriptors: {captured_fds:?}"
+                        .get(&credentials_fd)
+                        .and_then(Value::as_str)
+                        .is_some_and(|target| target.contains("memfd:chariox-handover")),
+                    "expected credentials_fd {credentials_fd} in captured handover descriptors: {captured_fds:?}"
                 );
                 assert!(
                     captured_fds
