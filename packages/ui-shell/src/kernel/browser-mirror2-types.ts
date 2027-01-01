@@ -57,6 +57,8 @@ export type Mirror2Packet = {
   document_mode?: Exclude<Mirror2DocumentMode, 'no-quirks'>
   root?: string; nodes?: Mirror2Record[]; ops?: Mirror2Op[]; sheets?: Record<string, string>
   scroll: [number, number]; focused: string | null; selection: Mirror2Selection | null; fragment?: string | null
+  /** Monotonic count of root scroll_to actions already executed in the page before this packet's scroll position was read. */
+  scroll_ack?: number
   /** Whether the page's focused element matches :focus-visible (its browser draws a focus ring there); absent: no ring. */
   focus_visible?: boolean
   /** Y3-C1a: the page's own script takes the wheel (a non-passive wheel listener on window, document, html or body): every wheel goes to the kernel's page; absent: the viewer scrolls its copy. */
