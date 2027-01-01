@@ -625,6 +625,18 @@ async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
             "assistant MCP catalog must expose `{tool_name}`"
         );
     }
+    // A new Assistant needs to know how to start a personal App before
+    // choosing a Browser and a local web server for the person's request.
+    for name in ["app_create", "app_build"] {
+        assert!(
+            tools.iter().any(|tool| tool["name"] == name),
+            "assistant MCP catalog must expose {name}"
+        );
+        assert!(
+            instructions.contains(&format!("`{name}`")),
+            "assistant instructions must name {name} for building Apps"
+        );
+    }
     for ui_tool in ["chariox.ui_catalog", "chariox.ui_invoke"] {
         let description = tools
             .iter()
