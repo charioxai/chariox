@@ -411,7 +411,7 @@ fn row2774_a_batch_whose_agent_and_room_are_deleted_leaves_nothing() {
             worker_id,
             ..
         } = &connected;
-        let slice = a_slice(&home.app.lock().await);
+        let slice = a_slice(&*home.app.lock().await);
         let request = |alias: &str, worker: &str| {
             CreateAgentRequest::new(room.id(), "managed-dev-stub")
                 .with_owner_user_id(lead.owner_user_id())
@@ -475,7 +475,7 @@ fn row2774_a_deleted_agent_is_not_attached_to_a_slice() {
         let Connected {
             home, room, lead, ..
         } = &connected;
-        let slice = a_slice(&home.app.lock().await);
+        let slice = a_slice(&*home.app.lock().await);
         let state = home.router.runtime_state();
         let far = home
             .send("attach-deleted-spawn", connected.borrow("far"))
