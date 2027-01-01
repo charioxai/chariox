@@ -251,8 +251,10 @@ test("agent spawn with machine requires directory and does not launch local prov
   let launchCount = 0
   let providerRunStateSet: RuntimeProviderRun | null | "unset" = "unset"
   let flashedMessage = ""
+  let duringLookup = ""
   const handlers = createCommandActionHandlers(makeCommandDeps({
     listRemoteMachineKernels: async (machineRef: string) => {
+      duringLookup = flashedMessage
       kernelChecks.push(machineRef)
       return [{
         kernel_id: "kernel-worker",
@@ -296,6 +298,7 @@ test("agent spawn with machine requires directory and does not launch local prov
     args: ["spawn", "review", "openai/gpt-5", "--machine", "worker", "--dir", "/srv/project"],
   })
 
+  assert.equal(duringLookup, "Connecting to the machine…")
   assert.deepEqual(kernelChecks, ["worker"])
   assert.deepEqual(spawnCalls, [{ worktreeId: "/srv/project", machineRef: "worker", placement: undefined }])
   assert.equal(launchCount, 0)
