@@ -16,6 +16,16 @@ const args = process.argv.slice(2)
 const flag = name => args.includes(`--${name}`)
 const option = name => (args.includes(`--${name}`) ? args[args.indexOf(`--${name}`) + 1] : undefined)
 
+function parseOnly(argv) {
+  const index = argv.indexOf('--only')
+  if (index === -1) return undefined
+  const raw = argv[index + 1]
+  if (!raw || raw.startsWith('--')) throw new Error('--only requires at least one check name')
+  const names = raw.split(',').map(name => name.trim()).filter(Boolean)
+  if (names.length === 0) throw new Error('--only requires at least one check name')
+  return names
+}
+
 // What a check may look at: tracked files, their text, a line search, and the diff against the merge base.
 function context(root, baseline) {
   const files = trackedFiles(root)
@@ -79,6 +89,16 @@ async function loadChecks(root, only) {
       if (!only || only.includes(check.name)) checks.push(check)
     }
   }
+  if (only) {
+    const missing = [...new Set(only.filter(name => !seen.has(name)))]
+    if (missing.length) {
+      const hint = pinnedUiChecks !== here && !existsSync(pinnedUiChecks)
+        ? ' (oss-ui/scripts/checks is missing; refresh oss-ui first)'
+        : ''
+      throw new Error(`unknown check(s) in --only: ${missing.join(', ')}${hint}`)
+    }
+  }
+  if (checks.length === 0) throw new Error('no checks loaded')
   return checks.sort((a, b) => a.name.localeCompare(b.name))
 }
 
@@ -94,8 +114,11 @@ const listOf = check => {
 
 async function main() {
   const root = resolve(option('root') ?? resolve(here, '../..'))
-  const only = option('only')?.split(',')
-  const checks = await loadChecks(root, only)
+  let checks
+  try {
+    const only = parseOnly(args)
+    checks = await loadChecks(root, only)
+  } catch (error) { console.error(`lint:rules: ${error.message}`); process.exit(1) }
   const env = process.env
   const ratcheted = checks.filter(check => check.ratchet !== 'diff' && check.ratchet !== 'none')
   let accepted

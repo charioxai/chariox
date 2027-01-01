@@ -25,6 +25,7 @@ export function nodeTestGroups({ noBail = false } = {}) {
         "--test",
         ...listTests("scripts"),
         ...listTests("scripts/checks"),
+        ...listTests("scripts/codemods"),
         "scripts/drills/live-drill-record.test.mjs",
       ],
     },
