@@ -460,6 +460,14 @@ impl KernelRuntimeState {
     ) -> Result<(), DaemonError> {
         authorize_local_only_request(request)?;
         self.refuse_taken_back(on_behalf_of, request)?;
+        if matches!(
+            request,
+            LocalDaemonRequest::RespondToInteraction(_)
+                | LocalDaemonRequest::AnswerUserDomainInteraction(_)
+        ) && on_behalf_of.owners_consent == Some(false)
+        {
+            return Err(Refusal::GuestAsked.error());
+        }
         // An owner's agent: the same classification its origin applied, so a request kept
         // from agents is refused here too, whatever the origin decided.
         let kept_from_agents = on_behalf_of
@@ -484,6 +492,9 @@ impl KernelRuntimeState {
                     || kept_from_agents))
         {
             self.audit_human_only_denial(&subject, &on_behalf_of.harness);
+            if !carries_passkey(request) && on_behalf_of.owners_consent == Some(false) {
+                return Err(Refusal::GuestAsked.error());
+            }
             return Err(Refusal::HumanOnly.error());
         }
         // Only that kernel knows who wrote in its agent's turn.

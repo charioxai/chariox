@@ -116,29 +116,46 @@ impl KernelRuntimeState {
         let hold_guest = self.is_owner_turn_holding_guest_inbox(room, actor);
         let mut held_guest_sequences = std::collections::BTreeSet::new();
         // `after` only pages: a row at or below it that was never shown is returned again.
-        let raw_unread = store.agent_unread_inbox(room, actor, 0, after, work.as_deref())?;
-        let unread_full = raw_unread.len() >= ledger::INBOX_PAGE;
+        // Page through all unread rows up to `after` so >128 held guest messages never hide
+        // an owner-visible unread row behind them or keep `more` permanently true.
         let mut open = Vec::new();
-        for event in raw_unread {
-            if hold_guest && self.is_from_a_guests_agent(&event) {
-                held_guest_sequences.insert(event.sequence);
-            } else {
-                open.push(event);
+        let mut has_more_visible_unread = false;
+        let mut unread_cursor = 0u64;
+        if after > 0 {
+            loop {
+                let raw_unread =
+                    store.agent_unread_inbox(room, actor, unread_cursor, after, work.as_deref())?;
+                let batch_len = raw_unread.len();
+                let last_seq = raw_unread.last().map(|event| event.sequence);
+                for event in raw_unread {
+                    if hold_guest && self.is_from_a_guests_agent(&event) {
+                        held_guest_sequences.insert(event.sequence);
+                    } else if open.len() <= limit {
+                        open.push(event);
+                    } else {
+                        has_more_visible_unread = true;
+                    }
+                }
+                if batch_len < ledger::INBOX_PAGE {
+                    break;
+                }
+                let Some(last_seq) = last_seq.filter(|&seq| seq < after) else {
+                    break;
+                };
+                unread_cursor = last_seq;
             }
         }
         store.scan_agent_inbox_open(room, actor, after, work.as_deref(), |event| {
             if ledger::is_open(&event) {
                 if hold_guest && self.is_from_a_guests_agent(&event) {
                     held_guest_sequences.insert(event.sequence);
-                } else {
+                } else if open.len() <= limit {
                     open.push(event);
+                } else {
+                    return ControlFlow::Break(());
                 }
             }
-            if open.len() > limit {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
+            ControlFlow::Continue(())
         })?;
         let reader = self.owned.agent_store.get_agent(actor)?;
         let mut events = Vec::new();
@@ -157,7 +174,7 @@ impl KernelRuntimeState {
             events.push(row);
             shown.push(event.sequence);
         }
-        let more = shown.len() < open.len() || unread_full;
+        let more = shown.len() < open.len() || has_more_visible_unread;
         let next_after = shown.last().copied().unwrap_or(after);
         if !shown.is_empty() {
             let reader_task = turn.as_ref().map(|reader| reader.task.clone());

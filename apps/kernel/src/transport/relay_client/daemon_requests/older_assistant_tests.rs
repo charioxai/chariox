@@ -342,23 +342,16 @@ async fn a_card_on_another_machine_is_not_answered_while_a_guests_turn_runs() {
     crate::test_support::isolated_env_test!();
     let (origin, target) = (Target::new(), Target::new());
     let card_id = "cross-machine-guest-card-1";
-    let card = crate::runtime::interaction::RuntimeInteraction::new(
+    let card = crate::session::RuntimeInteraction::new(
         card_id,
         target.agent.as_str(),
-        crate::runtime::interaction::RuntimeInteractionKind::Permission,
-        crate::runtime::interaction::RuntimeInteractionLevel::Critical,
+        crate::session::RuntimeInteractionKind::Permission,
+        crate::session::RuntimeInteractionLevel::Warning,
         Some("Allow edit?".into()),
         "Edit the draft?",
         vec![
-            crate::runtime::interaction::RuntimeInteractionChoice::new(
-                "allow",
-                "Allow once",
-                "allow",
-                None,
-            ),
-            crate::runtime::interaction::RuntimeInteractionChoice::new(
-                "deny", "Deny", "deny", None,
-            ),
+            crate::session::RuntimeInteractionChoice::new("allow", "Allow once", "allow", None),
+            crate::session::RuntimeInteractionChoice::new("deny", "Deny", "deny", None),
         ],
         None,
         None,
@@ -391,6 +384,7 @@ async fn a_card_on_another_machine_is_not_answered_while_a_guests_turn_runs() {
         serde_json::from_value(respond.clone()).unwrap();
 
     // 1. While a guest's turn runs on origin, answering target's card is refused on both sides.
+    origin.the_owner_writes();
     origin.a_guest_writes();
     let guest_leaves = origin
         .router
@@ -432,5 +426,5 @@ async fn a_card_on_another_machine_is_not_answered_while_a_guests_turn_runs() {
     let resolution = reply
         .await
         .expect("card on target must resolve after owner turn answers");
-    assert_eq!(resolution.choice_id, "allow");
+    assert_eq!(resolution.choice_id.as_deref(), Some("allow"));
 }

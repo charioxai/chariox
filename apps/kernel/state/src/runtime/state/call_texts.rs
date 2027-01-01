@@ -520,6 +520,19 @@ impl KernelRuntimeState {
         wrote
     }
 
+    /// Reading a guest's agent's event by sequence marks the turn as having taken a guest's words.
+    pub fn note_events_read<'a>(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        mut events: impl Iterator<Item = &'a crate::durable_state::agent_lifecycle::InboxEvent>,
+    ) {
+        if events.any(|event| self.is_from_a_guests_agent(event)) {
+            let guest = crate::session::PromptWriter::Guest;
+            let _ = self.note_someone_writes(session_id, agent_id, Ok((guest, None)));
+        }
+    }
+
     /// How the delivery of their message ended: one that is not in the turn changes nothing there.
     pub fn note_how_it_ended(
         &self,

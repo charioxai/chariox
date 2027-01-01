@@ -383,6 +383,11 @@ impl KernelRuntimeState {
     ) -> Result<(), DaemonError> {
         if !vault_owner_gate::changes_vault(request)
             && !cloud_sign_in_gate::changes_cloud_sign_in(request)
+            && !matches!(
+                request,
+                crate::local::LocalDaemonRequest::RespondToInteraction(_)
+                    | crate::local::LocalDaemonRequest::AnswerUserDomainInteraction(_)
+            )
         {
             return Ok(());
         }

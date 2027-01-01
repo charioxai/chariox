@@ -6599,22 +6599,22 @@ async fn owner_turn_inbox_page_omits_guest_messages_and_ack_keeps_them_open_for_
     else {
         unreachable!()
     };
+    let mut guest_occ = crate::durable_state::agent_lifecycle::occurrence(
+        &f.room,
+        &f.agent,
+        guest_sender.id(),
+        "guest-msg-1",
+        "message",
+        serde_json::json!({
+            "message": "Guest note",
+            "sender_agent_id": guest_sender.id(),
+            "for_a_guest": true,
+        }),
+    );
+    guest_occ.urgent = true;
     let Outcome::Event(guest_ev) = f
         .store()
-        .agent_lifecycle(Operation::Occur(
-            crate::durable_state::agent_lifecycle::occurrence(
-                &f.room,
-                &f.agent,
-                guest_sender.id(),
-                "guest-msg-1",
-                "message",
-                serde_json::json!({
-                    "message": "Guest note",
-                    "sender_agent_id": guest_sender.id(),
-                    "for_a_guest": true,
-                }),
-            ),
-        ))
+        .agent_lifecycle(Operation::Occur(guest_occ))
         .unwrap()
     else {
         unreachable!()
@@ -6725,7 +6725,7 @@ async fn owner_turn_inbox_page_omits_guest_messages_and_ack_keeps_them_open_for_
     .expect("kept guest message must start its own turn after owner turn finishes");
     assert_eq!(
         f.runtime.owner_consent_of_agent(&f.agent),
-        OwnerConsent::Guest
+        crate::runtime::state::owner_consent::OwnerConsent::Guest
     );
 }
 
@@ -7804,13 +7804,15 @@ async fn urgent_guest_message_waits_for_running_owner_turn_and_starts_guest_turn
     owned
         .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
         .unwrap();
-    let owner_att = owned
+    let owner_att = f
+        .runtime
         .attach(crate::attachment::AttachRequest::for_user(
             &f.room,
             "owner-after-restart",
             crate::attachment::ClientCapabilityLevel::FullTerminal,
             crate::session::DEFAULT_LOCAL_USER_ID,
         ))
+        .await
         .unwrap();
     let owner_turn_2 = crate::session::PromptQueueItem::new(
         "owner-turn-2",
@@ -7898,6 +7900,8 @@ async fn urgent_guest_message_waits_for_running_owner_turn_and_starts_guest_turn
 
 #[tokio::test]
 async fn guest_helper_answer_waits_for_running_owner_turn_and_starts_guest_turn_after() {
+    use crate::runtime::state::owner_consent::OwnerConsent;
+
     let f = fixture("guest-helper-answer-turn", true).await;
     let owned = f.runtime.owned.clone();
     let session = || owned.session_store.get_session(&f.room).unwrap();
@@ -7977,4 +7981,201 @@ async fn guest_helper_answer_waits_for_running_owner_turn_and_starts_guest_turn_
         f.runtime.owner_consent_of_agent(&f.agent),
         OwnerConsent::Guest
     );
+}
+
+#[tokio::test]
+async fn owner_turn_inbox_page_past_130_guest_messages_shows_owner_message_with_more_false() {
+    let f = fixture("owner-inbox-130-guest", true).await;
+    let owned = f.runtime.owned.clone();
+    let session = || owned.session_store.get_session(&f.room).unwrap();
+
+    f.begin(&f.prompt_id);
+    let guest_sender = owned
+        .agent_store
+        .create_agent_for_session(
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub").with_owner_user_id("guest"),
+            &session(),
+        )
+        .unwrap();
+    let own_sender = owned
+        .agent_store
+        .create_agent_for_session(
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub"),
+            &session(),
+        )
+        .unwrap();
+
+    let mut last_guest_seq = 0u64;
+    for i in 0..130usize {
+        let Outcome::Event(ev) = f
+            .store()
+            .agent_lifecycle(Operation::Occur(
+                crate::durable_state::agent_lifecycle::occurrence(
+                    &f.room,
+                    &f.agent,
+                    guest_sender.id(),
+                    &format!("guest-msg-{i}"),
+                    "message",
+                    serde_json::json!({
+                        "message": format!("Guest note {i}"),
+                        "sender_agent_id": guest_sender.id(),
+                        "for_a_guest": true,
+                    }),
+                ),
+            ))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        last_guest_seq = ev.sequence;
+    }
+    let Outcome::Event(own_ev) = f
+        .store()
+        .agent_lifecycle(Operation::Occur(
+            crate::durable_state::agent_lifecycle::occurrence(
+                &f.room,
+                &f.agent,
+                own_sender.id(),
+                "own-after-130",
+                "message",
+                serde_json::json!({
+                    "message": "Owner note behind 130 guests",
+                    "sender_agent_id": own_sender.id(),
+                }),
+            ),
+        ))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+
+    // Paging with `after = last_guest_seq` exercises unread paging past >128 held guest rows.
+    let page = f
+        .runtime
+        .read_agent_inbox(
+            &f.room,
+            &f.agent,
+            None,
+            &serde_json::json!({ "after": last_guest_seq }),
+        )
+        .unwrap();
+    let events = page["events"].as_array().expect("events array");
+    assert_eq!(events.len(), 1, "{page}");
+    assert_eq!(events[0]["sequence"], own_ev.sequence);
+    assert_eq!(page["more"], false, "{page}");
+    assert_eq!(page["guest_messages_waiting"], 130, "{page}");
+}
+
+#[tokio::test]
+async fn opening_guest_message_by_sequence_restricts_rest_of_turn_and_next_owner_turn_restores() {
+    use crate::runtime::state::owner_consent::OwnerConsent;
+
+    let f = fixture("owner-seq-read-restricts-turn", true).await;
+    let owned = f.runtime.owned.clone();
+    let session = || owned.session_store.get_session(&f.room).unwrap();
+
+    f.begin(&f.prompt_id);
+    let guest_sender = owned
+        .agent_store
+        .create_agent_for_session(
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub").with_owner_user_id("guest"),
+            &session(),
+        )
+        .unwrap();
+    let Outcome::Event(guest_ev) = f
+        .store()
+        .agent_lifecycle(Operation::Occur(
+            crate::durable_state::agent_lifecycle::occurrence(
+                &f.room,
+                &f.agent,
+                guest_sender.id(),
+                "guest-seq-open-1",
+                "message",
+                serde_json::json!({
+                    "message": "Guest payload opened by sequence",
+                    "sender_agent_id": guest_sender.id(),
+                    "for_a_guest": true,
+                }),
+            ),
+        ))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+
+    // Opening the guest message by exact sequence marks the rest of this turn as guest.
+    let read = f
+        .runtime
+        .read_agent_inbox(
+            &f.room,
+            &f.agent,
+            None,
+            &serde_json::json!({ "sequence": guest_ev.sequence }),
+        )
+        .unwrap();
+    assert!(read
+        .to_string()
+        .contains("Guest payload opened by sequence"));
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::Guest
+    );
+    let list_req =
+        crate::local::LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+    let mut cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "cmd-owner-only-after-seq",
+        None,
+        None,
+        &list_req,
+    );
+    cmd.caller.connection_class = Some(crate::local::KernelConnectionClass::KernelAgent);
+    cmd.caller.metaagent_id = Some(f.agent.clone());
+    let err = f
+        .runtime
+        .authorize_guest_turn_command(&cmd, &list_req)
+        .expect_err("owner-only request must be refused after opening guest message by sequence");
+    assert!(
+        err.to_string()
+            .contains("A guest asked for this. Only the owner can have it done."),
+        "{err}"
+    );
+
+    // In the owner's next turn, full owner authority is restored.
+    owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    let owner_att = f
+        .runtime
+        .attach(crate::attachment::AttachRequest::for_user(
+            &f.room,
+            "owner-next-after-seq-att",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        ))
+        .await
+        .unwrap();
+    let next_owner = crate::session::PromptQueueItem::new(
+        "owner-next-after-seq",
+        owner_att.id(),
+        &f.agent,
+        "owner follow-up",
+        crate::session::PromptStatus::Queued,
+    );
+    owned
+        .prompt_state_owner
+        .submit_prepared_prompt(&session(), next_owner, false)
+        .unwrap();
+    f.begin("owner-next-after-seq");
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+    f.runtime
+        .authorize_guest_turn_command(&cmd, &list_req)
+        .expect("owner-only request must pass again in the owner's next turn");
 }
