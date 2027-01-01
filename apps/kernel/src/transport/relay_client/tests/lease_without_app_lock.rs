@@ -86,21 +86,11 @@ impl Connected {
         .unwrap()
     }
 
-    async fn restart_home(self, expected: &str, absent: Option<&str>) {
+    async fn into_restart(self, expected: &str) -> (DaemonConfig, String, String) {
         let config = self.home.app.lock().await.config().clone();
         let room = self.room.id().to_owned();
         self.stop().await;
-        let restarted = DaemonApp::bootstrap(config).expect("restart the home");
-        let agents = restarted.agents().get_session_agents(&room);
-        let restored: Vec<_> = agents
-            .iter()
-            .filter(|agent| agent.remote_execution().is_some())
-            .map(|agent| agent.id())
-            .collect();
-        assert_eq!(restored, [expected]);
-        if let Some(name) = absent {
-            assert!(!agents.iter().any(|agent| agent.alias() == Some(name)));
-        }
+        (config, room, expected.to_owned())
     }
 
     async fn stop(self) {
@@ -114,6 +104,34 @@ impl Connected {
             .unwrap();
         let _ = self.stop_relay.send(());
         self.relay_task.await.unwrap();
+    }
+}
+
+// Drop the first runtime, including outstanding actor tasks, before opening its database again.
+async fn check_after_restart(
+    absent: Option<&str>,
+    before: impl std::future::Future<Output = (DaemonConfig, String, String)> + Send + 'static,
+) {
+    let (config, room, expected) = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(32 * 1024 * 1024)
+            .build()
+            .unwrap()
+            .block_on(before)
+    })
+    .await
+    .unwrap();
+    let restarted = DaemonApp::bootstrap(config).expect("restart the home");
+    let agents = restarted.agents().get_session_agents(&room);
+    let restored: Vec<_> = agents
+        .iter()
+        .filter(|agent| agent.remote_execution().is_some())
+        .map(|agent| agent.id())
+        .collect();
+    assert_eq!(restored, [expected.as_str()]);
+    if let Some(name) = absent {
+        assert!(!agents.iter().any(|agent| agent.alias() == Some(name)));
     }
 }
 
@@ -367,30 +385,33 @@ fn row2774_repeating_a_borrow_by_its_command_key_makes_one_agent() {
     run_async_with_large_test_stack("borrow-repeat", || async {
         let _relay_guard = relay_client_test_guard().await;
         let _home = RelayTestHome::new();
-        let connected = connected().await;
-        let home = &connected.home;
-        let request = connected.borrow("once");
-        let send = |id: &'static str| {
-            let source = crate::runtime::command::KernelCommandSource::LocalCli;
-            let caller = crate::runtime::command::KernelCaller::for_source(&source)
-                .with_connection_class(crate::local::KernelConnectionClass::Terminal);
-            let mut command = KernelCommand::from_local_request_with_caller(
-                id, source, caller, None, None, &request,
-            );
-            command.idempotency_key = Some("same-borrow".into());
-            home.router.dispatch(command, request.clone())
-        };
-        let answers = tokio::join!(send("first"), send("retry"));
-        let (
-            Ok(LocalDaemonResponse::AgentSpawned { agent: one, .. }),
-            Ok(LocalDaemonResponse::AgentSpawned { agent: two, .. }),
-        ) = answers
-        else {
-            panic!("both commands receive the placed agent: {answers:?}");
-        };
-        assert_eq!(one.id(), two.id());
-        assert_eq!(home.agents_on_the_worker().await, 1);
-        connected.restart_home(one.id(), None).await;
+        check_after_restart(None, async {
+            let connected = connected().await;
+            let home = &connected.home;
+            let request = connected.borrow("once");
+            let send = |id: &'static str| {
+                let source = crate::runtime::command::KernelCommandSource::LocalCli;
+                let caller = crate::runtime::command::KernelCaller::for_source(&source)
+                    .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+                let mut command = KernelCommand::from_local_request_with_caller(
+                    id, source, caller, None, None, &request,
+                );
+                command.idempotency_key = Some("same-borrow".into());
+                home.router.dispatch(command, request.clone())
+            };
+            let answers = tokio::join!(send("first"), send("retry"));
+            let (
+                Ok(LocalDaemonResponse::AgentSpawned { agent: one, .. }),
+                Ok(LocalDaemonResponse::AgentSpawned { agent: two, .. }),
+            ) = answers
+            else {
+                panic!("both commands receive the placed agent: {answers:?}");
+            };
+            assert_eq!(one.id(), two.id());
+            assert_eq!(home.agents_on_the_worker().await, 1);
+            connected.into_restart(one.id()).await
+        })
+        .await;
     });
 }
 
@@ -554,31 +575,34 @@ fn row2774_cancelling_a_pending_borrow_releases_its_own_lease() {
     run_async_with_large_test_stack("cancel-pending-borrow", || async {
         let _relay_guard = relay_client_test_guard().await;
         let _home = RelayTestHome::new();
-        let connected = connected().await;
-        let home = &connected.home;
-        let busy = home.worker.lock().await;
-        let sender = home.clone();
-        let request = connected.borrow("withdrawn");
-        let borrowing = tokio::spawn(async move { sender.send("withdraw", request).await });
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(!borrowing.is_finished());
-        borrowing.abort();
-        assert!(borrowing.await.unwrap_err().is_cancelled());
-        drop(busy);
-        // A later borrow on the same worker completes after the first command has settled.
-        let result = home.send("kept", connected.borrow("kept")).await;
-        let Ok(LocalDaemonResponse::AgentSpawned { agent, .. }) = result else {
-            panic!("the next borrow must succeed: {result:?}");
-        };
-        let agents = home
-            .router
-            .runtime_state()
-            .owned
-            .agent_store
-            .get_session_agents(connected.room.id());
-        assert!(!agents.iter().any(|a| a.alias() == Some("withdrawn")));
-        assert_eq!(home.agents_on_the_worker().await, 1);
-        connected.restart_home(agent.id(), Some("withdrawn")).await;
+        check_after_restart(Some("withdrawn"), async {
+            let connected = connected().await;
+            let home = &connected.home;
+            let busy = home.worker.lock().await;
+            let sender = home.clone();
+            let request = connected.borrow("withdrawn");
+            let borrowing = tokio::spawn(async move { sender.send("withdraw", request).await });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!borrowing.is_finished());
+            borrowing.abort();
+            assert!(borrowing.await.unwrap_err().is_cancelled());
+            drop(busy);
+            // A later borrow on the same worker completes after the first command has settled.
+            let result = home.send("kept", connected.borrow("kept")).await;
+            let Ok(LocalDaemonResponse::AgentSpawned { agent, .. }) = result else {
+                panic!("the next borrow must succeed: {result:?}");
+            };
+            let agents = home
+                .router
+                .runtime_state()
+                .owned
+                .agent_store
+                .get_session_agents(connected.room.id());
+            assert!(!agents.iter().any(|a| a.alias() == Some("withdrawn")));
+            assert_eq!(home.agents_on_the_worker().await, 1);
+            connected.into_restart(agent.id()).await
+        })
+        .await;
     });
 }
 
