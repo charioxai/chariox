@@ -6,12 +6,18 @@ import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
 import test from "node:test"
 import { act } from "react"
-import type { KernelId } from "@chariox/terminal-domain"
+import type { AgentRef, KernelId, Navigator } from "@chariox/terminal-domain"
+import { clearProviderRegistry, createStore, registeredProviders, setProviderRegistry } from "@chariox/terminal-domain"
+import { createRoot } from "react-dom/client"
+import { JSDOM } from "jsdom"
 import { appears } from "./appears-test-support.js"
+import { PromptSettings } from "./prompt-settings.js"
 import { type FakeKernel, mount } from "./shell-test-support.js"
 import { phonePromptStyles } from "./phone-prompt-styles.js"
 import { promptBarStyles } from "./prompt-bar-styles.js"
+import { prototypeStyles } from "./prototype-styles.js"
 import { terminalOsStyles } from "./styles.js"
+import { stylesheet } from "../styles.js"
 
 const requireBrowser = process.env.REQUIRE_BROWSER_TESTS === "1" || process.env.CI === "true"
 const chromePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"]
@@ -252,4 +258,172 @@ test("row 2992: choosing Speed = Fast in the New Room popup immediately shows th
     () => shell.doc.querySelector('.prompt-settings-new-room .prompt-speed-bolt') === null ? {} : null,
     "switching Speed to Standard clears the lightning from the New Room prompt bar",
   )
+})
+
+test("row 2992: folded Room bar shortens machine first, keeps main and drill whole while space permits, and leaves zero empty gap when a word hides", async t => {
+  const browser = await chrome(t)
+  if (!browser) return
+  const dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chariox.test/" })
+  Object.defineProperty(dom.window.HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 300 })
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetWidth", { configurable: true, get: () => 900 })
+  const values: Record<string, unknown> = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true }
+  const before = new Map(Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
+  for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+  const previousRegistry = registeredProviders()
+  setProviderRegistry([{ id: "codex", display_name: "Codex", hosts_third_party_models: false, backends: [{ id: "codex", label: "Codex" }] }])
+  const host = dom.window.document.body.appendChild(dom.window.document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    if (previousRegistry.length > 0) setProviderRegistry(previousRegistry)
+    else clearProviderRegistry()
+    for (const [key, old] of before) {
+      if (old) Object.defineProperty(globalThis, key, old)
+      else delete (globalThis as Record<string, unknown>)[key]
+    }
+    dom.window.close()
+  })
+  const catalog = {
+    connected: ["codex"],
+    default: { codex: "sonnet-ext" },
+    all: [{
+      id: "codex",
+      name: "Codex",
+      models: {
+        "sonnet-ext": { id: "sonnet-ext", name: "Sonnet 5.5 Extended", status: "active", variants: { high: {} }, service_tiers: [{ id: "priority", name: "Fast" }] },
+      },
+    }],
+  }
+  const account = { owner_user_id: "u", provider: "codex", profile_id: "drill", label: "drill", origin: "default", is_default: true, auth_state: "authenticated" }
+  const config = { provider: "codex", accountProfile: "drill", model: "sonnet-ext", effort: "high", serviceTier: "priority", mode: "build", permission: "yolo", worktree: "/tmp/work", workspaceId: "/tmp/work" }
+  const empty = createStore(new Map())
+  const navigator = {
+    launch: createStore({ byKernel: { k1: { catalog: { catalog, accounts: [account], revisions: null } } } }),
+    kernels: createStore({ byId: { k1: { id: "k1", name: "studio-worker-eu-west (20A7)", link: { state: "ready", protocol: 9999 }, connectivity: { state: "connected", protocol: 9999 } } }, order: ["k1"] }),
+    warmLaunch: () => {},
+    rememberAgentConfiguration: () => {},
+    prompts: {
+      configurationSnapshot: () => config,
+      configuration: async () => config,
+      withPendingSettings: (_agent: AgentRef, value: unknown) => value,
+      pendingSettings: empty,
+      afterTurn: empty,
+      configurationChanges: createStore(null),
+      appliesAfterTurn: () => false,
+    },
+  } as unknown as Navigator
+  const agent: AgentRef = { kernelId: "k1" as KernelId, sessionId: "r1", agentId: "a1" }
+  await act(async () => {
+    root.render(
+      <div className="terminal-os">
+        <div className="shell">
+          <div className="prompt-bar">
+            <div className="prompt-controls">
+              <div className="prompt-controls-settings">
+                <PromptSettings navigator={navigator} agent={agent} kernelName="studio-worker-eu-west (20A7)" workspaceLocation={{ kind: "branch", label: "main" }} working={false} />
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>,
+    )
+  })
+  assert.ok(host.querySelector('.prompt-settings-collapsed [data-prompt-config-field="account"]'), "folded Room line includes account chip")
+  assert.ok(host.querySelector('.prompt-settings-collapsed [data-prompt-config-field="worktree"]'), "folded Room line includes branch chip")
+  assert.ok(host.querySelector('.prompt-settings-collapsed [data-prompt-config-field="workspace"]'), "folded Room line includes folder chip")
+  assert.ok(host.querySelector('.prompt-settings-collapsed .machine-name-split'), "folded Room line includes split machine chip")
+  const html = `<!doctype html><html data-theme="light"><head><style>${stylesheet}${terminalOsStyles}${prototypeStyles}${promptBarStyles}${phonePromptStyles}</style></head><body>${host.innerHTML}</body></html>`
+
+  const tab = await browser.newPage({ viewport: { width: 1200, height: 800 } })
+  await tab.setContent(html)
+  // Run across viewport-equivalent settings widths (820..1000 step 20 => ~430..610px settings row) plus narrower widths where account/branch hide.
+  let sawMachineShortened = false
+  let sawHiddenWithZeroGap = false
+  for (let rowW = 620; rowW >= 300; rowW -= 20) {
+    const measured = await tab.evaluate(width => {
+      const row = document.querySelector<HTMLElement>(".prompt-bar .prompt-controls-settings")!
+      row.style.flex = "0 0 auto"
+      row.style.width = `${width}px`
+      const line = row.querySelector<HTMLElement>(".prompt-settings-collapsed")!
+      // Mirror FitName and SplitMachineName runtime sync passes so hidden words collapse their empty box.
+      for (const split of line.querySelectorAll<HTMLElement>(".machine-name-split")) delete split.dataset.suffixOnly
+      for (const fit of line.querySelectorAll<HTMLElement>(".prompt-fit")) delete fit.dataset.hidden
+      const flexItemOf = (el: HTMLElement): HTMLElement => {
+        let cur: HTMLElement | null = el
+        while (cur && cur.parentElement && cur.parentElement !== line) cur = cur.parentElement
+        return cur ?? el
+      }
+      const shrinkOf = (el: HTMLElement) => {
+        const v = Number.parseFloat(getComputedStyle(flexItemOf(el)).flexShrink)
+        return Number.isFinite(v) ? v : 0
+      }
+      const orderedFits = [...line.querySelectorAll<HTMLElement>(".prompt-fit")].sort((a, b) => shrinkOf(b) - shrinkOf(a))
+      for (let pass = 0; pass < 3; pass += 1) {
+        for (const split of line.querySelectorAll<HTMLElement>(".machine-name-split")) {
+          const base = split.querySelector<HTMLElement>(".machine-name-base")
+          if (!base) continue
+          const sb = split.getBoundingClientRect(), bb = base.getBoundingClientRect()
+          if (sb.width > 0 && sb.height > 0 && bb.height > 0 && bb.top >= sb.bottom - 1) split.dataset.suffixOnly = "true"
+        }
+        for (const fit of orderedFits) {
+          const textEl = fit.firstElementChild as HTMLElement | null
+          const pb = fit.parentElement?.getBoundingClientRect()
+          if (!textEl || !pb || pb.width <= 0) continue
+          const fb = fit.getBoundingClientRect(), tb = textEl.getBoundingClientRect()
+          if (fb.height > 0 && tb.height > 0 && (fb.width <= 1 || tb.top >= fb.bottom - 1)) fit.dataset.hidden = "true"
+        }
+      }
+      const measureChip = (sel: string, textSel: string) => {
+        const btn = line.querySelector<HTMLElement>(sel)
+        if (!btn) return null
+        const br = btn.getBoundingClientRect()
+        const cs = getComputedStyle(btn)
+        const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight)
+        const icon = btn.querySelector<HTMLElement>(":scope > .icon, :scope > .kernel-status-dot")
+        const iconW = icon ? icon.getBoundingClientRect().width : 0
+        const fit = btn.querySelector<HTMLElement>(".prompt-fit")
+        const textEl = btn.querySelector<HTMLElement>(textSel)
+        const hiddenByAttr = fit?.dataset.hidden === "true" || textEl?.closest<HTMLElement>(".machine-name-split")?.dataset.suffixOnly === "true"
+        if (!textEl || hiddenByAttr) {
+          return { text: textEl?.textContent?.trim() ?? "", drawnW: 0, needsW: 0, truncated: false, gapPx: Math.round((br.width - (iconW + padX)) * 10) / 10 }
+        }
+        const clip = (fit ?? textEl.parentElement ?? btn).getBoundingClientRect()
+        const tr = textEl.getBoundingClientRect()
+        const onLine1 = tr.height > 0 && tr.top < clip.bottom - 1 && tr.bottom > clip.top + 1
+        const drawnW = onLine1 ? Math.max(0, Math.round((Math.min(tr.right, clip.right, br.right) - Math.max(tr.left, clip.left, br.left)) * 10) / 10) : 0
+        const needsW = Math.round(textEl.scrollWidth * 10) / 10
+        const truncated = onLine1 && textEl.scrollWidth > textEl.clientWidth + 1
+        const gapPx = drawnW === 0 ? Math.round((br.width - (iconW + padX)) * 10) / 10 : 0
+        return { text: textEl.textContent?.trim() ?? "", drawnW, needsW, truncated, gapPx }
+      }
+      return {
+        machine: measureChip('[data-prompt-config-field="kernel"]', ".machine-name-base, .prompt-fit > span"),
+        folder: measureChip('[data-prompt-config-field="workspace"]', ".prompt-fit > span"),
+        branch: measureChip('[data-prompt-config-field="worktree"]', ".prompt-fit > span"),
+        account: measureChip('[data-prompt-config-field="account"]', ".prompt-fit > span"),
+      }
+    }, rowW)
+    const { machine, folder, branch, account } = measured
+    assert.ok(machine && folder && branch && account, `all four chips present at rowW=${rowW}: ${JSON.stringify(measured)}`)
+    if (machine.truncated && machine.drawnW > 0) sawMachineShortened = true
+    // Machine must shorten/yield before account or branch drop their words.
+    if (machine.drawnW > 0 && !machine.truncated) {
+      assert.ok(branch.drawnW >= branch.needsW - 1 && branch.drawnW > 0, `branch "${branch.text}" dropped while machine unshortened at rowW=${rowW}: ${JSON.stringify(measured)}`)
+      assert.ok(account.drawnW >= account.needsW - 1 && account.drawnW > 0, `account "${account.text}" dropped while machine unshortened at rowW=${rowW}: ${JSON.stringify(measured)}`)
+    }
+    // Account must yield before branch drops.
+    if (account.drawnW > 0) {
+      assert.ok(branch.drawnW > 0, `branch dropped while account still shown at rowW=${rowW}: ${JSON.stringify(measured)}`)
+    }
+    // Any sign standing without its word must leave zero empty gap (<= 2px).
+    for (const [name, chip] of [["folder", folder], ["branch", branch], ["account", account]] as const) {
+      if (chip.drawnW === 0) {
+        sawHiddenWithZeroGap = true
+        assert.ok(chip.gapPx <= 2, `${name} left ${chip.gapPx}px empty gap when hidden at rowW=${rowW}: ${JSON.stringify(measured)}`)
+      }
+    }
+  }
+  assert.ok(sawMachineShortened, "sweep observed machine base shortened with ellipsis")
+  assert.ok(sawHiddenWithZeroGap, "sweep observed hidden word with zero empty gap")
+  await tab.close()
 })

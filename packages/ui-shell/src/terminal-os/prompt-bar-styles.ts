@@ -64,6 +64,7 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-settings-collapsed .prompt-setting-worktree { overflow: hidden; }
 /* A name is read or not shown (FitName): its box is one line high, and a name with room for fewer than about four letters wraps out of it. */
 .terminal-os :is(.prompt-bar .prompt-setting, .machine-chip) .prompt-fit { display: flex; flex-wrap: wrap; align-content: flex-start; min-width: 0; height: 1lh; line-height: inherit; overflow: hidden; }
+.terminal-os :is(.prompt-bar .prompt-setting, .machine-chip) .prompt-fit[data-hidden="true"] { display: none; }
 .terminal-os :is(.prompt-bar .prompt-setting, .machine-chip) .prompt-fit::before { content: ""; height: 100%; }
 .terminal-os :is(.prompt-bar .prompt-setting, .machine-chip) .prompt-fit > span { flex: 1 1 3.2em; max-width: max-content; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A machine's distinguishing end stands first on the line, so it is the rest of the name that wraps out. */
