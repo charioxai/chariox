@@ -659,7 +659,18 @@ mod tests {
 
         // 2. start_provider_launch_with_grant: while launch awaits hook-node lookup (5s hang),
         //    a reusable run starts for agent_b. The launch MUST check reuse after lookup and
-        //    reuse it rather than starting a second run that ends the first.
+        //    reuse it rather than starting a second run that ends the first. Use a distinct
+        //    hanging binary so Part 1's hook-probe cooldown does not skip the 5s wait.
+        let hang_dir_2 = dir.path().join("hang-bin-2");
+        std::fs::create_dir_all(&hang_dir_2).unwrap();
+        std::fs::set_permissions(&hang_dir_2, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hang_node_2 = hang_dir_2.join("node");
+        std::fs::copy(hang_dir.join("node"), &hang_node_2).unwrap();
+        std::fs::set_permissions(&hang_node_2, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths([&hang_dir_2, &node24_dir]).unwrap(),
+        );
         let local_req = crate::local::LaunchProviderRunRequest {
             session_id: session.id().to_string(),
             agent_id: Some(agent_b.id().to_string()),

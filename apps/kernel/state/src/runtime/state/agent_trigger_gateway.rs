@@ -327,9 +327,41 @@ fn resolve_agent_trigger_gateway_entry() -> Result<PathBuf, DaemonError> {
     )
 }
 
-async fn node_is_supported(node: &Path) -> bool {
+enum GatewayNodeProbe {
+    Supported,
+    Unsupported,
+    Transient,
+}
+
+fn is_deterministic_gateway_exec_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        match err.raw_os_error() {
+            Some(
+                libc::EACCES
+                | libc::EPERM
+                | libc::ENOEXEC
+                | libc::ENOENT
+                | libc::ENOTDIR
+                | libc::EISDIR
+                | libc::ELOOP
+                | libc::ENAMETOOLONG,
+            ) => true,
+            #[cfg(target_os = "linux")]
+            Some(libc::ELIBBAD) => true,
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+async fn probe_local_gateway_node(node: &Path) -> GatewayNodeProbe {
     use crate::runtime::bounded_process::AsyncBoundedCommandExt as _;
-    let Ok(Ok(output)) = tokio::time::timeout(
+    let output = match tokio::time::timeout(
         NODE_VERSION_PROBE_TIMEOUT,
         Command::new(node)
             .arg("--version")
@@ -339,14 +371,26 @@ async fn node_is_supported(node: &Path) -> bool {
             .bounded_output(),
     )
     .await
-    else {
-        return false;
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) if is_deterministic_gateway_exec_error(&error) => {
+            return GatewayNodeProbe::Unsupported;
+        }
+        Ok(Err(_)) | Err(_) => return GatewayNodeProbe::Transient,
     };
     if !output.status.success() {
-        return false;
+        return if output.status.code().is_some() {
+            GatewayNodeProbe::Unsupported
+        } else {
+            GatewayNodeProbe::Transient
+        };
     }
     let version = String::from_utf8_lossy(&output.stdout);
-    chariox_app_runtime::worker_process::node::NodeRuntime::is_supported_node_version(&version)
+    if chariox_app_runtime::worker_process::node::NodeRuntime::is_supported_node_version(&version) {
+        GatewayNodeProbe::Supported
+    } else {
+        GatewayNodeProbe::Unsupported
+    }
 }
 
 pub(super) async fn resolve_local_gateway_node(
@@ -359,10 +403,17 @@ pub(super) async fn resolve_local_gateway_node(
         .is_some_and(|value| !value.is_empty());
     let fail = |message: String| DaemonError::LocalTransport { operation, message };
     match NodeRuntime::trusted_node_candidates_for_kernel() {
-        Ok(NodeCandidateSource::Explicit(path)) => {
-            if node_is_supported(&path).await {
+        Ok(NodeCandidateSource::Explicit(path)) => match probe_local_gateway_node(&path).await {
+            GatewayNodeProbe::Supported => Ok(path),
+            GatewayNodeProbe::Transient => {
+                tracing::warn!(
+                    operation,
+                    candidate = %path.display(),
+                    "configured Node.js version probe did not finish in time; starting gateway with trusted candidate"
+                );
                 Ok(path)
-            } else {
+            }
+            GatewayNodeProbe::Unsupported => {
                 tracing::warn!(
                     operation,
                     candidate = %path.display(),
@@ -372,12 +423,27 @@ pub(super) async fn resolve_local_gateway_node(
                     "Node.js 22 or newer is needed to start the {server_label}. Update Node.js on this machine and try again."
                 )))
             }
-        }
+        },
         Ok(NodeCandidateSource::Discovered(candidates)) => {
+            let mut first_transient = None;
             for candidate in candidates {
-                if node_is_supported(&candidate).await {
-                    return Ok(candidate);
+                match probe_local_gateway_node(&candidate).await {
+                    GatewayNodeProbe::Supported => return Ok(candidate),
+                    GatewayNodeProbe::Transient => {
+                        if first_transient.is_none() {
+                            first_transient = Some(candidate);
+                        }
+                    }
+                    GatewayNodeProbe::Unsupported => {}
                 }
+            }
+            if let Some(candidate) = first_transient {
+                tracing::warn!(
+                    operation,
+                    candidate = %candidate.display(),
+                    "Node.js version probe did not finish in time; starting gateway with trusted candidate"
+                );
+                return Ok(candidate);
             }
             Err(fail(format!(
                 "Node.js 22 or newer is needed to start the {server_label}. Install Node.js on this machine and try again."

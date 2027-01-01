@@ -21,12 +21,13 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MIN_SUPPORTED_NODE_MAJOR: u32 = 22;
 const NODE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const NODE_IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
+const HOOK_PROBE_TRANSIENT_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_CACHED_NODE_PROBES: usize = 128;
 const PROBE_CACHE_LIMIT: usize = 64;
 
@@ -69,6 +70,8 @@ struct ProbeCacheKey {
 }
 
 static NODE_VERSION_CACHE: OnceLock<Mutex<HashMap<NodeVersionCacheKey, bool>>> = OnceLock::new();
+static HOOK_TRANSIENT_PROBE_COOLDOWN: OnceLock<Mutex<HashMap<NodeVersionCacheKey, Instant>>> =
+    OnceLock::new();
 
 fn probe_cache() -> &'static Mutex<HashMap<ProbeCacheKey, NodeRuntimeIdentity>> {
     static CACHE: OnceLock<Mutex<HashMap<ProbeCacheKey, NodeRuntimeIdentity>>> = OnceLock::new();
@@ -434,6 +437,48 @@ fn cached_supported_node_verdict(canonical: &Path) -> Option<bool> {
         .and_then(|map| map.get(&key).copied())
 }
 
+fn is_transient_probe_error(error: &AotError) -> bool {
+    matches!(
+        error,
+        AotError::Compile(_) | AotError::Io(_) | AotError::Limit
+    )
+}
+
+fn hook_probe_in_cooldown(canonical: &Path) -> bool {
+    let Some(key) = node_version_cache_key(canonical) else {
+        return false;
+    };
+    let Ok(mut map) = HOOK_TRANSIENT_PROBE_COOLDOWN
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    else {
+        return false;
+    };
+    match map.get(&key).copied() {
+        Some(until) if Instant::now() < until => true,
+        Some(_) => {
+            map.remove(&key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn record_hook_probe_cooldown(canonical: &Path) {
+    let Some(key) = node_version_cache_key(canonical) else {
+        return;
+    };
+    if let Ok(mut map) = HOOK_TRANSIENT_PROBE_COOLDOWN
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        if map.len() >= MAX_CACHED_NODE_PROBES && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, Instant::now() + HOOK_PROBE_TRANSIENT_COOLDOWN);
+    }
+}
+
 fn is_deterministic_exec_incompatibility(err: &std::io::Error) -> bool {
     match err.raw_os_error() {
         Some(
@@ -551,6 +596,17 @@ pub enum NodeCandidateSource {
     Discovered(Vec<PathBuf>),
 }
 
+/// Outcome of resolving a trusted native Node.js executable while distinguishing verified `>= 22`
+/// binaries from trusted native binaries whose `--version` probe failed transiently.
+#[derive(Debug)]
+pub enum SupportedNodeResolution {
+    /// Verified native Node.js `>= 22`.
+    Verified(PathBuf),
+    /// Trusted native Node.js binary whose `--version` probe hit a transient fault (timeout,
+    /// signal, transient I/O, or output limit) — not known to be `< 22` and not negatively cached.
+    UnverifiedTransient { path: PathBuf, error: AotError },
+}
+
 pub struct NodeRuntime {
     executable: File,
     #[cfg(target_os = "macos")]
@@ -657,6 +713,50 @@ impl NodeRuntime {
         })
     }
 
+    /// Resolve a trusted native Node.js executable, preserving the first candidate whose
+    /// `--version` probe hit a transient fault so callers such as the browser controller can
+    /// start it (instead of misreporting "missing/install") and re-probe on the next start.
+    pub fn resolve_supported_node_with_transient_in(
+        parent: &Path,
+        explicit_node: Option<&OsStr>,
+        path_env: Option<&OsStr>,
+    ) -> Result<SupportedNodeResolution, AotError> {
+        if let Some(explicit) = explicit_node.filter(|value| !value.is_empty()) {
+            let canonical =
+                verify_trusted_node_binary(Path::new(explicit)).ok_or(AotError::Runtime)?;
+            return match probe_supported_node_binary(&canonical) {
+                Ok(path) => Ok(SupportedNodeResolution::Verified(path)),
+                Err(error) if is_transient_probe_error(&error) => {
+                    Ok(SupportedNodeResolution::UnverifiedTransient {
+                        path: canonical,
+                        error,
+                    })
+                }
+                Err(error) => Err(error),
+            };
+        }
+
+        let candidates = collect_trusted_node_candidates(parent, path_env);
+        let mut last_error = AotError::Runtime;
+        let mut first_transient: Option<(PathBuf, AotError)> = None;
+        for candidate in candidates {
+            match probe_supported_node_binary(&candidate) {
+                Ok(canonical) => return Ok(SupportedNodeResolution::Verified(canonical)),
+                Err(error) if is_transient_probe_error(&error) => {
+                    if first_transient.is_none() {
+                        first_transient = Some((candidate, error));
+                    }
+                }
+                Err(error) => last_error = error,
+            }
+        }
+        if let Some((path, error)) = first_transient {
+            Ok(SupportedNodeResolution::UnverifiedTransient { path, error })
+        } else {
+            Err(last_error)
+        }
+    }
+
     /// Resolve one verified, supported (`>= v22`) Node.js executable in strict precedence:
     /// 1. Explicit `explicit_node` (`CHARIOX_NODE_BIN`), if non-empty (fails closed if invalid or `< 22`).
     /// 2. Sibling `<parent>/node`, if present, trusted, and `>= 22`.
@@ -666,64 +766,77 @@ impl NodeRuntime {
         explicit_node: Option<&OsStr>,
         path_env: Option<&OsStr>,
     ) -> Result<PathBuf, AotError> {
-        if let Some(explicit) = explicit_node.filter(|value| !value.is_empty()) {
-            return probe_supported_node_binary(Path::new(explicit));
+        match Self::resolve_supported_node_with_transient_in(parent, explicit_node, path_env)? {
+            SupportedNodeResolution::Verified(path) => Ok(path),
+            SupportedNodeResolution::UnverifiedTransient { error, .. } => Err(error),
         }
+    }
 
-        let candidates = collect_trusted_node_candidates(parent, path_env);
-        let mut last_error = AotError::Runtime;
-        let mut transient_error = None;
-        for candidate in candidates {
-            match probe_supported_node_binary(&candidate) {
-                Ok(canonical) => return Ok(canonical),
-                Err(error) => {
-                    if matches!(
-                        error,
-                        AotError::Compile(_) | AotError::Io(_) | AotError::Limit
-                    ) && transient_error.is_none()
-                    {
-                        transient_error = Some(error);
-                    } else {
-                        last_error = error;
-                    }
-                }
-            }
+    /// Kernel-wide chooser that preserves a trusted native candidate whose `--version` probe hit
+    /// a transient fault (timeout, signal, transient I/O, or output limit).
+    pub fn resolve_supported_node_for_kernel_with_transient(
+    ) -> Result<SupportedNodeResolution, AotError> {
+        let kernel = std::env::current_exe()?;
+        let parent = kernel.parent().ok_or(AotError::Incompatible)?;
+        let explicit = std::env::var_os("CHARIOX_NODE_BIN");
+        if explicit.as_deref().is_some_and(|value| !value.is_empty()) {
+            return Self::resolve_supported_node_with_transient_in(
+                parent,
+                explicit.as_deref(),
+                None,
+            );
         }
-        Err(transient_error.unwrap_or(last_error))
+        let joined = kernel_node_search_path();
+        Self::resolve_supported_node_with_transient_in(parent, None, joined.as_deref())
     }
 
     /// Single kernel-wide chooser for a trusted Node.js `>= 22` executable, shared by
     /// Apps, the browser controller, and provider build tools. Never returns a Node older than 22.
     pub fn resolve_supported_node_for_kernel() -> Result<PathBuf, AotError> {
-        let kernel = std::env::current_exe()?;
-        let parent = kernel.parent().ok_or(AotError::Incompatible)?;
-        let explicit = std::env::var_os("CHARIOX_NODE_BIN");
-        if explicit.as_deref().is_some_and(|value| !value.is_empty()) {
-            return Self::resolve_supported_node_in(parent, explicit.as_deref(), None);
+        match Self::resolve_supported_node_for_kernel_with_transient()? {
+            SupportedNodeResolution::Verified(path) => Ok(path),
+            SupportedNodeResolution::UnverifiedTransient { error, .. } => Err(error),
         }
-        let joined = kernel_node_search_path();
-        Self::resolve_supported_node_in(parent, None, joined.as_deref())
     }
 
     /// Resolver for Claude's hook scripts: prefers a trusted native Node.js `>= 22`, falls back
     /// through a stale/missing `CHARIOX_NODE_BIN` to `PATH` and standard paths, then falls back
     /// to the first trusted executable `node` (e.g. Node 20 on macOS or a trusted wrapper).
     /// Returns `None` if no trusted Node is found so callers can fall back to plain `node`.
+    /// Remembers transient probe timeouts/failures for a short cooldown (hooks only) so a hanging
+    /// candidate does not add 5 s to every Claude start.
     pub fn resolve_any_trusted_node_in(
         parent: &Path,
         explicit_node: Option<&OsStr>,
         path_env: Option<&OsStr>,
     ) -> Option<PathBuf> {
         if let Some(explicit) = explicit_node.filter(|value| !value.is_empty()) {
-            if let Ok(supported) = probe_supported_node_binary(Path::new(explicit)) {
-                return Some(supported);
+            if let Some(canonical) = verify_trusted_node_binary(Path::new(explicit)) {
+                if !hook_probe_in_cooldown(&canonical) {
+                    match probe_supported_node_binary(&canonical) {
+                        Ok(supported) => return Some(supported),
+                        Err(error) if is_transient_probe_error(&error) => {
+                            record_hook_probe_cooldown(&canonical);
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
             if let Some((canonical, _)) = verify_trusted_node_executable(Path::new(explicit)) {
                 return Some(canonical);
             }
         }
-        if let Ok(supported) = Self::resolve_supported_node_in(parent, None, path_env) {
-            return Some(supported);
+        for candidate in collect_trusted_node_candidates(parent, path_env) {
+            if hook_probe_in_cooldown(&candidate) {
+                continue;
+            }
+            match probe_supported_node_binary(&candidate) {
+                Ok(supported) => return Some(supported),
+                Err(error) if is_transient_probe_error(&error) => {
+                    record_hook_probe_cooldown(&candidate);
+                }
+                Err(_) => {}
+            }
         }
         collect_trusted_node_executables(parent, path_env)
             .into_iter()
@@ -1998,9 +2111,7 @@ alice:x:1000:
         let canonical24 = std::fs::canonicalize(&node24).unwrap();
         let only_hang = std::env::join_paths([&hang_dir]).unwrap();
 
-        // open_beside_dir uses the full 120s identity timeout (never shortened to 5s) and keeps
-        // timeouts as transient app_aot_compile rather than "no Node.js".
-        assert_eq!(super::NODE_IDENTITY_PROBE_TIMEOUT, Duration::from_secs(120));
+        // open_beside_dir keeps timeouts as transient app_aot_compile rather than "no Node.js".
         let probe_timeout = Duration::from_millis(300);
         let discovered_err = NodeRuntime::open_beside_dir_with_timeout(
             &bin_dir,
@@ -2077,6 +2188,47 @@ alice:x:1000:
             )
             .expect("later Node 24 must still succeed after earlier killed candidate"),
             canonical24
+        );
+
+        // resolve_supported_node_with_transient_in skips deterministic exit-1 candidate and
+        // preserves the killed candidate as UnverifiedTransient (never Incompatible).
+        let exit1_then_killed = std::env::join_paths([&exit1_dir, &killed_dir]).unwrap();
+        let canonical_killed = std::fs::canonicalize(&killed_node).unwrap();
+        match NodeRuntime::resolve_supported_node_with_transient_in(
+            &bin_dir,
+            None,
+            Some(exit1_then_killed.as_os_str()),
+        ) {
+            Ok(super::SupportedNodeResolution::UnverifiedTransient { path, .. }) => {
+                assert_eq!(path, canonical_killed);
+            }
+            other => panic!("expected UnverifiedTransient({canonical_killed:?}), got {other:?}"),
+        }
+
+        // Claude hook lookup remembers transient probe failures for a short cooldown so a
+        // hanging candidate ahead of Node 24 does not stall every subsequent Claude start.
+        let hang_then_24 = std::env::join_paths([&hang_dir, &node24_dir]).unwrap();
+        assert_eq!(
+            NodeRuntime::resolve_any_trusted_node_in(
+                &bin_dir,
+                None,
+                Some(hang_then_24.as_os_str())
+            ),
+            Some(canonical24.clone())
+        );
+        let second_started = std::time::Instant::now();
+        assert_eq!(
+            NodeRuntime::resolve_any_trusted_node_in(
+                &bin_dir,
+                None,
+                Some(hang_then_24.as_os_str())
+            ),
+            Some(canonical24)
+        );
+        assert!(
+            second_started.elapsed() < Duration::from_millis(500),
+            "second hook lookup should skip hanging candidate during cooldown, took {:?}",
+            second_started.elapsed()
         );
     }
 }

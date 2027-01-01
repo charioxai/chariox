@@ -282,6 +282,7 @@ fn resolve_node_from_source(
             ProbeOutcome::Version(_) | ProbeOutcome::Failed => Err(NODE_UNAVAILABLE_ERR.to_owned()),
         },
         NodeCandidateSource::Discovered(candidates) => {
+            let mut saw_timeout = false;
             for candidate in candidates {
                 match probe_node_version(
                     &candidate,
@@ -295,14 +296,20 @@ fn resolve_node_from_source(
                     {
                         return Ok(candidate);
                     }
-                    // Automatic candidate stalled or incompatible: BuildChild already killed and
-                    // reaped its process group; continue probing subsequent candidates within budget.
-                    ProbeOutcome::CandidateTimedOut
-                    | ProbeOutcome::Version(_)
-                    | ProbeOutcome::Failed => continue,
+                    // Automatic candidate stalled: BuildChild already killed and reaped its
+                    // process group; continue probing subsequent candidates within budget.
+                    ProbeOutcome::CandidateTimedOut => {
+                        saw_timeout = true;
+                        continue;
+                    }
+                    ProbeOutcome::Version(_) | ProbeOutcome::Failed => continue,
                 }
             }
-            Err(NODE_UNAVAILABLE_ERR.to_owned())
+            if saw_timeout {
+                Err("Timed out while probing Node.js version; retry the build.".into())
+            } else {
+                Err(NODE_UNAVAILABLE_ERR.to_owned())
+            }
         }
     }
 }
