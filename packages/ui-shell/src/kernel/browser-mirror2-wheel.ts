@@ -167,12 +167,14 @@ export class Mirror2Wheel {
   private glides = new Map<Element, Glide>()
   private steps = new WeakMap<Element, number>() // the previous step's time per scroller
   private movedEl: Element | null = null
+  private settledEls: Element[] = []
   private frame = 0
   private readonly onTick: FrameRequestCallback = () => this.tick()
   // `anchored`: Chrome itself keeps the place of this document's own scroller when its content changes (scroll anchoring).
   // `onWrite`: notifies the renderer synchronously whenever a wheel glide moves a scroller, closing the gap before the async scroll event.
   constructor(private request: (fn: FrameRequestCallback) => number, private cancelFrame: (handle: number) => void, private anchored: (doc: Document) => boolean = () => false, private onWrite?: (el: Element) => void) {}
   lastMoved(): Element | null { return this.movedEl }
+  lastSettled(): readonly Element[] { return this.settledEls }
   private write(glide: Glide, notify = true): void {
     const { el } = glide, [px, py] = position(el), options = { left: glide.x, top: glide.y, behavior: 'instant' as ScrollBehavior }
     if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
@@ -209,6 +211,7 @@ export class Mirror2Wheel {
   // applies; 'page': nothing scrolls, so only the kernel's page can react (the caller forwards it).
   take(event: WheelEvent, target: Element | null, now = performance.now(), topDoc?: Document): 'scrolled' | 'native' | 'page' {
     this.movedEl = null
+    this.settledEls = []
     if (!target || event.ctrlKey) return 'native'
     const rawDx = event.deltaX, rawDy = event.deltaY
     if (!rawDx && !rawDy) return 'native'
@@ -307,6 +310,7 @@ export class Mirror2Wheel {
       moved.push(el)
     }
     this.glides.clear()
+    this.settledEls = moved
     return moved
   }
   // A position the kernel set (or a reset) ends that scroller's glide.

@@ -1804,7 +1804,7 @@ export class Mirror2 {
       stream.prewarm = null;
     }
     const world = kept?.world ?? prewarmed ?? await this.world(tab, stream, patience), policy = this.host.protection;
-    stream.world = world;
+    if (stream.world !== world) { stream.world = world; stream.wheelObserveSent = false; this.syncWheelObserver(stream, world); }
     this.ensureResponseBodyWake();
     if (world.cssFailed) throw new Error('MP-11: mirror CSS observation unavailable');
     mark('world');
@@ -1854,7 +1854,7 @@ export class Mirror2 {
       // Observer copy numbers start at a random value in each document.
       stream.snapshotCopy = undefined;
       stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
-      stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Map(); stream.wheelEligible = new Set(); stream.rootDocId = null; stream.rootHtmlId = null; stream.wheelProbe = createWheelProbe();
+      stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Map(); stream.wheelEligible = new Set(); stream.rootDocId = null; stream.rootHtmlId = null; stream.wheelProbe = createWheelProbe(); stream.wheelObserveSent = false;
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false; stream.inkStills = new Set(); stream.dormantInkStills = new Set(); stream.videoReadyGen = 0; stream.videoStills = new Set(); stream.unreadableStills = new Map();
       stream.deferredFrames?.clear(); stream.scrollDirY = 0; stream.scrollDirX = 0; stream.lastScrollPos = null; stream.lastElementScrollPos?.clear(); stream.scrollRebalancePending = false;
@@ -2533,6 +2533,22 @@ export class Mirror2 {
     }
     return out;
   }
+  needsWheelObserve(stream) {
+    const probe = stream.wheelProbe;
+    if (stream.pageWheel === true && !probe?.pagePrevented) return true;
+    for (const id of stream.wheelNodes ?? []) {
+      if (!probe?.activeNodes?.has(id)) return true;
+    }
+    return false;
+  }
+  syncWheelObserver(stream, world = stream.world) {
+    const want = this.needsWheelObserve(stream);
+    if (Boolean(stream.wheelObserveSent) === want || !world) return;
+    stream.wheelObserveSent = want;
+    this.evaluate(world, `${world.ref}.setWheelObserve(${want})`).catch(() => {
+      if (stream.world === world) stream.wheelObserveSent = !want;
+    });
+  }
   rearmWheelProbe(stream) {
     const probe = stream.wheelProbe;
     if (!probe) return false;
@@ -2543,7 +2559,16 @@ export class Mirror2 {
     probe.pageUnprevented = 0;
     probe.passiveNodes.clear();
     probe.unpreventedCounts.clear();
+    this.syncWheelObserver(stream);
     return hadDemoted;
+  }
+  rearmTabWheelProbes(tabId) {
+    for (const peer of this.service.streams?.values?.() ?? []) {
+      if (peer.wire !== 2 || peer.tab_id !== tabId || peer.disposed) continue;
+      if (this.rearmWheelProbe(peer) && peer.world) {
+        this.evaluate(peer.world, `${peer.world.ref}.wake()`).catch(() => {});
+      }
+    }
   }
   updateWheelTargets(stream, next) {
     const probe = this.wheelProbeOf(stream);
@@ -2573,13 +2598,14 @@ export class Mirror2 {
       stream.wheelNodes = new Set();
     }
     stream.pageWheel = next.page;
+    this.syncWheelObserver(stream);
     return this.effectivePageWheel(stream) !== prevEffPage || !sameAttrMap(this.desiredWheelAttrs(stream), prevDesired);
   }
   recordWheelOutcomes(stream, outcomes) {
     if (!Array.isArray(outcomes) || !outcomes.length) return;
     const hasPage = stream.pageWheel === true;
     const nodes = stream.wheelNodes;
-    if (!hasPage && !nodes?.size) return;
+    if (!hasPage && !nodes?.size) { this.syncWheelObserver(stream); return; }
     const probe = this.wheelProbeOf(stream);
     for (const outcome of outcomes) {
       if (!outcome || typeof outcome.prevented !== 'boolean') continue;
@@ -2600,6 +2626,14 @@ export class Mirror2 {
             stream.ownScrolls?.delete(matchedInner);
             stream.ownScrolls?.delete(null);
             stream.ownRootTarget = null;
+            // If both a window listener and this inner element were demoted, a prevented wheel here may
+            // have come from the window listener: re-arm window probing without losing active-inner isolation.
+            if (hasPage && probe.pageDemoted) {
+              probe.pageDemoted = false;
+              probe.pageDemotePending = false;
+              probe.pageUnprevented = 0;
+              stream.reconciledScrolls?.clear();
+            }
           }
         }
         if (hasPage && !matchedInner) {
@@ -2639,6 +2673,7 @@ export class Mirror2 {
         }
       }
     }
+    this.syncWheelObserver(stream);
   }
   needsSubtreeWheelScan(stream) {
     const probe = stream.wheelProbe;
@@ -3937,7 +3972,7 @@ export class Mirror2 {
     // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
     if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) {
       stream.inputAt = inputNow;
-      if (this.rearmWheelProbe(stream) && stream.world) this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {});
+      this.rearmTabWheelProbes(stream.tab_id);
     }
     else if (action.kind === 'scroll' || action.kind === 'scroll_to') stream.scrollInputAt = inputNow;
     // Scroll inputs use scrollTilesPending (SETTLE_MS) instead of 24 ms inputTilesDue so wheel

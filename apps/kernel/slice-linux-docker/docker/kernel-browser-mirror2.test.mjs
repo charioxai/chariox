@@ -1643,7 +1643,7 @@ test('a first copy does not wait for the answer who takes the wheel; the answer 
  const credit=(command_id,after)=>mirror.next(stream,{subscription_id:'s',generation:1,command_id,after_sequence:after,wait_ms:0},'scope');
  const first=await credit('c1',0);assert.equal(first.reset,true);assert.equal(first.page_wheel,false);
  asked.length=0;answer();await new Promise(resolve=>setTimeout(resolve,10));
- assert.deepEqual(asked,['m.wake()']);assert.equal((await credit('c2',first.sequence)).page_wheel,true);
+ assert.deepEqual(asked,['m.setWheelObserve(true)','m.wake()']);assert.equal((await credit('c2',first.sequence)).page_wheel,true);
 });
 
 test('Row 487 protocol 1015: a layout_delta stream follows a page resize by a delta that carries the new size, never a reset', async () => {

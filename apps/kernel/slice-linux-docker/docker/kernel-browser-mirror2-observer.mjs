@@ -1208,7 +1208,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             // Defer the defaultPrevented read to a macrotask (setTimeout 0): for native browser input, microtask
             // checkpoints run between individual listeners before target/bubble handlers execute.
             root.defaultView?.addEventListener('wheel', event => {
-              if (event.ctrlKey) return;
+              if (!observeWheel || event.ctrlKey) return;
               const ids = [];
               const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
               for (const node of path) {
@@ -2879,11 +2879,19 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // The viewer keeps such a Tab warm. A video or audio is an opaque tile, so only those are looked at.
     let reportedPlaying = false;
     let videoReadyGen = 0, reportedVideoReadyGen = 0;
-    let wheelOutcomes = [], wheelCheckTimer = 0;
+    let observeWheel = false, wheelOutcomes = [], wheelCheckTimer = 0;
     const pendingWheelChecks = [];
+    const setWheelObserve = enabled => {
+      observeWheel = Boolean(enabled);
+      if (!observeWheel) {
+        pendingWheelChecks.length = 0;
+        wheelOutcomes.length = 0;
+        if (wheelCheckTimer) { clearTimeout(wheelCheckTimer); wheelCheckTimer = 0; }
+      }
+    };
     const flushWheelChecks = () => {
       wheelCheckTimer = 0;
-      if (!snapshotted || !pendingWheelChecks.length) { pendingWheelChecks.length = 0; return; }
+      if (!observeWheel || !snapshotted || !pendingWheelChecks.length) { pendingWheelChecks.length = 0; return; }
       for (const item of pendingWheelChecks.splice(0)) {
         wheelOutcomes.push({ prevented: item.event.defaultPrevented === true, ids: item.ids });
         if (wheelOutcomes.length > 16) wheelOutcomes.shift();
@@ -5061,6 +5069,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const node = nodes.get(id);
       return node?.isConnected && kindOf.get(id) === 'tile' && node.namespaceURI === HTML && node.localName === 'video' ? layersOver(node) : [];
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, waitBlockingSheets, waitPendingImports, wake: wakeWaiters, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, lossyRootNodes, applyConstructedSources, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, frameRects, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, emptyInk, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, focusedNode, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, waitBlockingSheets, waitPendingImports, wake: wakeWaiters, setWheelObserve, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, lossyRootNodes, applyConstructedSources, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, frameRects, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, emptyInk, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, focusedNode, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
   }
 }

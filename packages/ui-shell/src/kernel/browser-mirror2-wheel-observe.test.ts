@@ -406,3 +406,138 @@ test('observe-mode Shift+wheel and scroll-snap turns forward via scroll with pre
     env.cleanup()
   }
 })
+
+test('observe-mode coalescing does not merge different scrollers inside demoted <html chariox-wheel="2">', async () => {
+  const env = makeObserveEnv(25)
+  try {
+    // Make list (n6) an overflow scroll container without its own chariox-wheel attr (inherits html="2").
+    ;(env.list.removeAttribute as (name: string) => void)('chariox-wheel')
+    let listY = 0
+    Object.defineProperty(env.list, 'scrollTop', { get: () => listY, set: (v: number) => { listY = v } })
+    env.list.scrollHeight = 1200
+    env.list.clientHeight = 120
+    env.list.scrollTo = ({ top }: { top?: number }) => { if (typeof top === 'number') listY = top }
+    const origStyle = env.view.getComputedStyle
+    env.view.getComputedStyle = (el: unknown) => {
+      const base = origStyle(el) as Record<string, string>
+      if (el === env.list) {
+        const merged: Record<string, string> = { ...base, overflowY: 'auto' }
+        return new Proxy(merged, { get: (t, k) => (typeof k === 'string' && k in t ? t[k] : '') })
+      }
+      return base
+    }
+
+    // First wheel primes the 2-in-flight pump window; then back-to-back ticks queue over #list and outer #p1.
+    env.emit('wheel', env.wheelEvent(env.p1, [env.p1, env.body, env.docEl], 60))
+    env.emit('wheel', env.wheelEvent(env.p2, [env.p2, env.body, env.docEl], 60))
+    env.emit('wheel', env.wheelEvent(env.list, [env.list, env.body, env.docEl], 120))
+    env.emit('wheel', env.wheelEvent(env.p1, [env.p1, env.body, env.docEl], 100))
+    await pause(90)
+
+    const wheels = env.sent.filter(a => a.kind === 'scroll')
+    const listWheel = wheels.find(a => a.node_id === 'n6')
+    assert.ok(listWheel, 'overflow list wheel must not be merged away into outer page wheel')
+    assert.equal(listWheel!.delta_y, 120, 'overflow list delta must stay separate from outer page delta')
+    const outerTotal = wheels.filter(a => a.node_id !== 'n6').reduce((n, a) => n + Number(a.delta_y), 0)
+    assert.equal(outerTotal, 220, 'outer page deltas must preserve exact sum without absorbing #list delta')
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('in-flight observe-mode scroll prevents intermediate Chrome packets from snapping back on click handoff', async () => {
+  const env = makeObserveEnv(0)
+  // Replace send with a controllable gate so observe-mode scroll stays in flight past local glide end.
+  let releaseScroll!: () => void
+  const scrollGate = new Promise<void>(resolve => { releaseScroll = resolve })
+  const gatedSent: Array<Record<string, unknown>> = []
+  ;(env.internal as unknown as { send: (action: Record<string, unknown>) => Promise<void> }).send = async action => {
+    gatedSent.push(action)
+    if (action.kind === 'scroll') await scrollGate
+  }
+  try {
+    env.emit('wheel', env.wheelEvent(env.p1, [env.p1, env.body, env.docEl], 240))
+    await pause(25)
+    env.flushRafs(performance.now() + 300)
+    assert.ok(env.getScrollY() > 0, 'local glide advances scrollY')
+    const scrolledTo = env.getScrollY()
+
+    // While observe-mode scroll is still in flight, Chrome reports stale scroll [0, 0].
+    await env.internal.apply({
+      wire: 2,
+      subscription_id: 's1',
+      tab_id: 't1',
+      generation: 1,
+      document_id: 'd1',
+      sequence: 2,
+      base_sequence: 1,
+      reset: false,
+      css_width: 800,
+      css_height: 600,
+      device_scale_factor: 1,
+      scroll: [0, 0],
+      focused: null,
+      focus_visible: false,
+      page_wheel: false,
+      media_playing: false,
+      selection: null,
+      fragment: null,
+      nodes: [],
+      resources: [],
+      tiles: [],
+      ops: [],
+    })
+    // Trigger handoffScrollToKernel() via a click while the observe-mode scroll is still in flight.
+    ;(env.internal as unknown as { handoffScrollToKernel(): void }).handoffScrollToKernel()
+    assert.equal(env.getScrollY(), scrolledTo, 'click handoff must not snap back to stale [0,0] while observe-mode scroll is in flight')
+
+    releaseScroll()
+    await pause(10)
+    assert.equal(gatedSent.filter(a => a.kind === 'scroll').length, 1)
+  } finally {
+    releaseScroll()
+    env.cleanup()
+  }
+})
+
+test('observe-mode native Shift+wheel settling an active overflow list glide never emits trailing scroll_to', async () => {
+  const env = makeObserveEnv(0)
+  try {
+    let listY = 0
+    Object.defineProperty(env.list, 'scrollTop', { get: () => listY, set: (v: number) => { listY = v } })
+    env.list.scrollHeight = 1200
+    env.list.clientHeight = 120
+    env.list.scrollWidth = 1200
+    env.list.clientWidth = 400
+    env.list.scrollTo = ({ top }: { top?: number }) => { if (typeof top === 'number') listY = top }
+    const origStyle = env.view.getComputedStyle
+    env.view.getComputedStyle = (el: unknown) => {
+      const base = origStyle(el) as Record<string, string>
+      if (el === env.list) {
+        const merged: Record<string, string> = { ...base, overflowX: 'auto', overflowY: 'auto' }
+        return new Proxy(merged, { get: (t, k) => (typeof k === 'string' && k in t ? t[k] : '') })
+      }
+      return base
+    }
+
+    // Start an active glide on overflow #list (not yet finished), then interrupt with Shift+wheel (taken === 'native').
+    env.emit('wheel', env.wheelEvent(env.list, [env.list, env.body, env.docEl], 120))
+    await pause(5)
+    env.sent.length = 0
+
+    const shiftEv = env.wheelEvent(env.list, [env.list, env.body, env.docEl], 120, { shiftKey: true })
+    env.emit('wheel', shiftEv)
+    // Browser fires async scroll event for #list at the settled scrollTop written by Mirror2Wheel.settle().
+    env.emit('scroll', { target: env.list })
+    await pause(10)
+
+    assert.equal(shiftEv.defaultPrevented, true, 'Shift+wheel must preventDefault in observe mode')
+    assert.equal(env.sent.filter(a => a.kind === 'scroll_to').length, 0, 'settling active overflow list glide on Shift+wheel must not emit trailing scroll_to')
+    const wheels = env.sent.filter(a => a.kind === 'scroll')
+    assert.equal(wheels.length, 1)
+    assert.equal(wheels[0]!.node_id, 'n6')
+    assert.equal(wheels[0]!.delta_x, 120)
+  } finally {
+    env.cleanup()
+  }
+})

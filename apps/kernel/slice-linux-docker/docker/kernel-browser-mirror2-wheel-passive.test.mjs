@@ -393,6 +393,12 @@ test('observer reads wheel defaultPrevented after native dispatch macrotask even
     for (const fn of listeners.get('win:wheel:bub') ?? []) fn(ev);
   };
 
+  // Default observeWheel=false: wheel events are ignored with zero outcomes/wakes until kernel enables observation.
+  await dispatchWheelWithInterveningMicrotask({ preventInBubble: true });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(obs.drain().wheel_outcomes, undefined, 'observer must ignore wheel events when setWheelObserve is false');
+
+  obs.setWheelObserve(true);
   await dispatchWheelWithInterveningMicrotask({ preventInBubble: false });
   await dispatchWheelWithInterveningMicrotask({ preventInBubble: true });
   await dispatchWheelWithInterveningMicrotask({ preventInBubble: false, ctrlKey: true }); // ignored
@@ -405,6 +411,12 @@ test('observer reads wheel defaultPrevented after native dispatch macrotask even
   assert.ok(drained.wheel_outcomes[0].ids.includes(mainId));
   assert.equal(drained.wheel_outcomes[1].prevented, true, 'bubble preventDefault after microtask checkpoint must still be observed');
   assert.ok(drained.wheel_outcomes[1].ids.includes(mainId));
+
+  // Turning observation back off silences wheel collection again.
+  obs.setWheelObserve(false);
+  await dispatchWheelWithInterveningMicrotask({ preventInBubble: true });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(obs.drain().wheel_outcomes, undefined, 'turning setWheelObserve off must silence wheel outcomes');
   obs.dispose();
 });
 
@@ -535,4 +547,98 @@ test('demoted subtree list listener transitions chariox-wheel 1 -> 2 -> 1 and cl
   assert.deepEqual(mirror.applyWheelAttrs(stream, false, null, []), [
     { op: 'attr', id: 'n5', name: 'chariox-wheel', value: '1' },
   ]);
+});
+
+test('discrete input on one stream re-arms and wakes peer streams attached to the same tab', async () => {
+  const wakes = [];
+  const { mirror, stream, world } = makeHarness({
+    globalListeners: [{ type: 'wheel', passive: false }],
+  });
+  const world2 = { ...world, ref: 'm2' };
+  const stream2 = {
+    ...stream,
+    id: 'sub2',
+    world: world2,
+    wheelNodes: new Set(),
+    sentWheelNodes: new Map(),
+    wheelEligible: new Set(['n1', 'n2']),
+    wheelProbe: null,
+    wheelObserveSent: false,
+    ownScrolls: new Map(),
+    reconciledScrolls: new Map(),
+  };
+  mirror.service.streams.set('sub2', stream2);
+  world.connection.send = (orig => async (method, params) => {
+    if (method === 'Runtime.evaluate' && typeof params?.expression === 'string' && params.expression.endsWith('.wake()')) {
+      wakes.push(params.expression);
+      return { result: { value: null } };
+    }
+    return orig(method, params);
+  })(world.connection.send.bind(world.connection));
+
+  await mirror.askWheel(stream, world);
+  await mirror.askWheel(stream2, world2);
+  mirror.register(stream, { resources: [], ops: [], wheel_outcomes: [{ prevented: false, ids: ['n2'] }, { prevented: false, ids: ['n2'] }] });
+  mirror.register(stream2, { resources: [], ops: [], wheel_outcomes: [{ prevented: false, ids: ['n2'] }, { prevented: false, ids: ['n2'] }] });
+  await Promise.all([stream.wheelPending, stream2.wheelPending]);
+  assert.equal(mirror.effectivePageWheel(stream), false);
+  assert.equal(mirror.effectivePageWheel(stream2), false);
+
+  wakes.length = 0;
+  mirror.rearmTabWheelProbes(stream.tab_id);
+  assert.equal(mirror.effectivePageWheel(stream), true, 'acting stream re-arms');
+  assert.equal(mirror.effectivePageWheel(stream2), true, 'peer stream on same tab re-arms too');
+  assert.ok(wakes.includes('m.wake()') && wakes.includes('m2.wake()'), `both streams must wake (got ${JSON.stringify(wakes)})`);
+});
+
+test('wheel observer flag turns on only while unproven/demoted listeners exist and turns off once proven active', async () => {
+  const toggles = [];
+  const { mirror, stream, world, setEval } = makeHarness({
+    globalListeners: [{ type: 'wheel', passive: false }],
+  });
+  setEval(expr => {
+    const m = /^m\.setWheelObserve\((true|false)\)$/.exec(expr);
+    if (m) toggles.push(m[1] === 'true');
+    return null;
+  });
+
+  // Unproven page listener enables observer wheel tracking.
+  await mirror.askWheel(stream, world);
+  assert.deepEqual(toggles, [true], 'unproven page wheel listener must enable observer wheel tracking');
+
+  // Once a prevented wheel proves the page hijacks the wheel (e.g. Lenis), observer tracking turns OFF.
+  mirror.register(stream, { resources: [], ops: [], wheel_outcomes: [{ prevented: true, ids: ['n2'] }] });
+  assert.deepEqual(toggles, [true, false], 'proven active hijacker must disable observer wheel tracking to eliminate per-wheel overhead');
+
+  // Re-arming after a discrete click keeps observer off when pagePrevented was already proven true,
+  // whereas a page with zero wheel listeners never enables observation at all.
+  const noListenerToggles = [];
+  const empty = makeHarness({ globalListeners: [], docListeners: [] });
+  empty.setEval(expr => {
+    const m = /^m\.setWheelObserve\((true|false)\)$/.exec(expr);
+    if (m) noListenerToggles.push(m[1] === 'true');
+    return null;
+  });
+  await empty.mirror.askWheel(empty.stream, empty.world);
+  assert.deepEqual(noListenerToggles, [], 'pages with zero wheel listeners must never enable wheel observation');
+});
+
+test('prevented wheel over a demoted inner target also re-arms a demoted window listener without affecting active inner isolation', async () => {
+  const { mirror, stream, world } = makeHarness({
+    globalListeners: [{ type: 'wheel', passive: false }],
+    docListeners: [{ type: 'wheel', passive: false, backendNodeId: 100 }], // n5
+    resolveMap: new Map([[100, 'n5']]),
+  });
+  await mirror.askWheel(stream, world);
+  // Demote window listener (runs subtree discovery finding n5).
+  mirror.register(stream, { resources: [], ops: [], wheel_outcomes: [{ prevented: false, ids: ['n2'] }, { prevented: false, ids: ['n2'] }] });
+  await stream.wheelPending;
+  // Also demote n5.
+  mirror.register(stream, { resources: [], ops: [], wheel_outcomes: [{ prevented: false, ids: ['n5', 'n2'] }, { prevented: false, ids: ['n5', 'n2'] }] });
+  assert.equal(mirror.effectivePageWheel(stream), false);
+  assert.equal(mirror.desiredWheelAttrs(stream).get('n5'), '2');
+
+  // A prevented wheel over demoted n5 re-promotes n5 AND re-arms window probing.
+  mirror.register(stream, { resources: [], ops: [], wheel_outcomes: [{ prevented: true, ids: ['n5', 'n2'] }] });
+  assert.equal(mirror.effectivePageWheel(stream), true, 'demoted window listener must re-arm when a demoted inner target sees preventDefault');
 });
