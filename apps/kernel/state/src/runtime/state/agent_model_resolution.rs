@@ -154,6 +154,12 @@ impl KernelRuntimeState {
         } else {
             Source::Inherited
         };
+        let effort_source =
+            if stored_model.is_some() && stored_effort.is_some() && !agent.effort_inherited() {
+                Source::Kept
+            } else {
+                Source::Inherited
+            };
         let (resolved_model, resolved_effort, resolved_tier, pending_go_verify) = self
             .resolve_catalog_agent_selection(
                 agent.owner_user_id(),
@@ -162,7 +168,7 @@ impl KernelRuntimeState {
                 stored_model,
                 model_source,
                 stored_effort,
-                Source::Inherited,
+                effort_source,
                 agent.service_tier().map(str::to_string),
                 service_tier_source,
                 false,
@@ -481,6 +487,11 @@ impl KernelRuntimeState {
         let Some(catalog) = held.catalog else {
             return Ok(None);
         };
+        let effort_source = if agent.effort_inherited() {
+            Source::Inherited
+        } else {
+            Source::Kept
+        };
         let choice = choose_with_service_tier(
             &catalog,
             agent.provider(),
@@ -490,7 +501,7 @@ impl KernelRuntimeState {
             },
             Requested {
                 value: agent.effort(),
-                source: Source::Inherited,
+                source: effort_source,
             },
             Requested {
                 value: agent.service_tier(),

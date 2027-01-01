@@ -343,6 +343,9 @@ pub struct AgentInstance {
     provider: String,
     model: Option<String>,
     effort: Option<String>,
+    /// True while an inherited room/parent preset effort is awaiting first-prompt catalog resolution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    effort_inherited: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     service_tier: Option<String>,
     /// True while an inherited room-default tier is awaiting worker resolution during remote spawn.
@@ -446,6 +449,7 @@ impl AgentInstance {
             provider: provider.into(),
             model,
             effort,
+            effort_inherited: false,
             service_tier: None,
             service_tier_inherited: false,
             pending_profile: None,
@@ -606,6 +610,10 @@ impl AgentInstance {
 
     pub fn effort(&self) -> Option<&str> {
         self.effort.as_deref()
+    }
+
+    pub fn effort_inherited(&self) -> bool {
+        self.effort_inherited
     }
 
     pub fn service_tier(&self) -> Option<&str> {
@@ -939,6 +947,11 @@ impl AgentInstance {
 
     pub fn set_effort(&mut self, effort: Option<String>) {
         self.effort = effort;
+        self.effort_inherited = false;
+    }
+
+    pub fn set_effort_inherited(&mut self, inherited: bool) {
+        self.effort_inherited = inherited && self.effort.is_some();
     }
 
     pub fn set_service_tier(&mut self, service_tier: Option<String>) {
@@ -1353,6 +1366,8 @@ pub struct CreateAgentRequest {
     pub provider: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(skip)]
+    pub effort_inherited: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
     #[serde(skip)]
@@ -1384,6 +1399,7 @@ impl CreateAgentRequest {
             provider: provider.into(),
             model: None,
             effort: None,
+            effort_inherited: false,
             service_tier: None,
             service_tier_inherited: false,
             max_context_tokens: None,
@@ -1443,6 +1459,11 @@ impl CreateAgentRequest {
 
     pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
         self.effort = Some(effort.into());
+        self
+    }
+
+    pub fn with_effort_inherited(mut self, inherited: bool) -> Self {
+        self.effort_inherited = inherited;
         self
     }
 

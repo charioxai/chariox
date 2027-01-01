@@ -42,7 +42,6 @@ impl KernelRuntimeState {
         &self,
         defaults: &SessionAgentDefaults,
         clear_model_when_none: bool,
-        clear_effort_when_none: bool,
     ) -> Result<(), DaemonError> {
         let previous_provider = self
             .owned
@@ -72,7 +71,7 @@ impl KernelRuntimeState {
         if let Some(effort) = non_empty(defaults.effort.as_deref()) {
             self.set_user_config_value("providers.effort".to_string(), effort.to_string())
                 .await?;
-        } else if switched_provider || clear_effort_when_none {
+        } else if switched_provider {
             self.unset_user_config_value("providers.effort".to_string())
                 .await?;
         }

@@ -564,7 +564,12 @@ impl SessionRuntimeStore {
             create_request
         };
         let create_request = if let Some(effort) = effort {
-            create_request.with_effort(effort)
+            create_request
+                .with_effort(effort)
+                .with_effort_inherited(matches!(
+                    effort_source,
+                    crate::runtime::state::ModelSource::Inherited
+                ))
         } else {
             create_request
         };
@@ -992,7 +997,12 @@ impl SessionRuntimeStore {
                 create_request = create_request.with_model(model);
             }
             if let Some(effort) = effort {
-                create_request = create_request.with_effort(effort);
+                create_request = create_request
+                    .with_effort(effort)
+                    .with_effort_inherited(matches!(
+                        effort_source,
+                        crate::runtime::state::ModelSource::Inherited
+                    ));
             }
             if let Some(service_tier) = service_tier {
                 create_request = create_request

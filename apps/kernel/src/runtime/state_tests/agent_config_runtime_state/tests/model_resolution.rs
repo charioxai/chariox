@@ -1566,8 +1566,8 @@ async fn row_2974_new_room_preset_effort_falls_back_to_model_default_on_first_pr
         "must not raise a card"
     );
 
-    // Explicit Room switching to opencode/big-pickle without naming effort must also clear stale
-    // `providers.effort` in config.toml so the next plain Room does not inherit a broken pair.
+    // Explicit Room switching to opencode/big-pickle without naming effort must preserve the
+    // user's saved `providers.effort` preference rather than wiping it globally.
     let _ = dispatch_local_command(
         &router,
         crate::local::LocalDaemonRequest::CreateSession(
@@ -1615,8 +1615,9 @@ async fn row_2974_new_room_preset_effort_falls_back_to_model_default_on_first_pr
         panic!("expected UserConfig");
     };
     assert_eq!(
-        config.providers.effort, None,
-        "creating a Room on a variantless model without effort must clear stale providers.effort"
+        config.providers.effort.as_deref(),
+        Some("low"),
+        "creating one Room on a variantless model without effort must not wipe stored providers.effort"
     );
 }
 
@@ -1939,4 +1940,96 @@ async fn row_2974_helper_started_by_agent_with_preset_effort_uses_model_default(
         .unwrap()
         .active_interactions()
         .is_empty());
+}
+
+/// Row 2974: an explicitly named `SpawnAgent.effort` (even when absent from the held catalog's
+/// variants) must be preserved through first-prompt resolution, while an inherited preset effort
+/// still adapts to the model's default effort.
+#[tokio::test]
+async fn row_2974_explicit_spawn_effort_is_preserved_across_first_prompt_resolution() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-2974-explicit-effort-first-prompt");
+    let _opencode_bin = EnvVarGuard::set(
+        "CHARIOX_OPENCODE_BIN",
+        worktree.path().join("no-such-opencode"),
+    );
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile_id = seed_row_2974_opencode_account(&app, owner, "free-with-low").await;
+
+    let crate::local::LocalDaemonResponse::SessionCreated { session, .. } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile_id.clone()),
+                    effort: Some("low".to_string()),
+                    ..crate::session::SessionAgentDefaults::new("opencode")
+                        .with_model("opencode/free-with-low")
+                }),
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected SessionCreated");
+    };
+    seed_row_2974_catalog(&app, owner, &profile_id, "free-with-low").await;
+
+    // Explicitly spawn with effort `"low"` on `opencode/free-with-medium-high` (catalog lists
+    // medium/high only): must record `"low"` and keep `"low"` after first-prompt resolution.
+    let crate::local::LocalDaemonResponse::AgentSpawned {
+        agent: explicit_agent,
+        ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
+            instructions: None,
+            initial_task: None,
+            peer_spawn: None,
+            max_context_tokens: None,
+            no_subscribe: false,
+            account_profile: Some(profile_id.clone()),
+            session_id: session.id().to_string(),
+            alias: Some("explicit-low".to_string()),
+            provider: Some("opencode".to_string()),
+            model: Some("opencode/free-with-medium-high".to_string()),
+            effort: Some("low".to_string()),
+            service_tier: None,
+            execution_mode: None,
+            permission_level: None,
+            worktree_id: Some(worktree.path().display().to_string()),
+            kernel_ref: None,
+            slice_ref: None,
+            worktree_placement: None,
+            metaagent: false,
+        }),
+    )
+    .await
+    .expect("explicit SpawnAgent with effort low must succeed")
+    else {
+        panic!("expected AgentSpawned");
+    };
+    assert_eq!(explicit_agent.effort(), Some("low"));
+    assert!(!explicit_agent.effort_inherited());
+
+    let runtime = owned_runtime_state(&app).await;
+    runtime
+        .resolve_prompt_agent_selection(session.id(), explicit_agent.id())
+        .await
+        .expect("first-prompt resolution must succeed for explicit effort");
+    let after = runtime
+        .list_agents()
+        .into_iter()
+        .find(|a| a.id() == explicit_agent.id())
+        .expect("explicit agent still exists");
+    assert_eq!(
+        after.effort(),
+        Some("low"),
+        "explicit SpawnAgent.effort must not be overwritten on first prompt"
+    );
 }

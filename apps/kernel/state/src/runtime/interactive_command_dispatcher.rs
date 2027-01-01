@@ -258,11 +258,6 @@ async fn create_session(
                 .as_deref()
                 .map(str::trim)
                 .is_some_and(|value| value == "default");
-            let clear_effort_when_none = defaults.effort.is_none()
-                && inner
-                    .agent_defaults
-                    .as_ref()
-                    .is_some_and(|resolved| resolved.model.is_some() && resolved.effort.is_none());
             // The saved default is the catalog id the name resolved to, not the name typed.
             if defaults.model.is_some() {
                 defaults.model = inner
@@ -271,11 +266,7 @@ async fn create_session(
                     .and_then(|resolved| resolved.model.clone());
             }
             runtime_state
-                .persist_provider_launch_defaults(
-                    &defaults,
-                    requested_default_model,
-                    clear_effort_when_none,
-                )
+                .persist_provider_launch_defaults(&defaults, requested_default_model)
                 .await?;
         }
     }
