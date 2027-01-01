@@ -35,6 +35,7 @@ export function findInTranscript(root: HTMLElement, words: string): Range[] {
 const paneFindStyles = `
 .terminal-os ::highlight(pane-find) { background-color: var(--accent-soft); }
 .terminal-os ::highlight(pane-find-current) { background-color: color-mix(in srgb, var(--accent) 45%, var(--accent-soft)); }
+.terminal-os .pane-find-count { min-width: 6ch; text-align: right; }
 `
 
 // The page has one highlight registry, so every pane's matches are painted through one pair of highlights.
@@ -120,6 +121,6 @@ export const PaneFind = memo(function PaneFind({ scroll, request, initialQuery, 
       if (event.key === "Enter") { event.preventDefault(); step(event.shiftKey ? -1 : 1) }
       else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close() }
     }} />
-    {words ? <span className="pane-find-count" aria-live="polite">{found.ranges.length ? `${found.current + 1} of ${found.ranges.length}` : "0 of 0"}</span> : null}
+    <span className="pane-find-count" aria-live="polite" aria-hidden={!words || undefined}>{words ? (found.ranges.length ? `${found.current + 1} of ${found.ranges.length}` : "0 of 0") : ""}</span>
   </label>
 })

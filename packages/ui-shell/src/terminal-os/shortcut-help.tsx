@@ -34,15 +34,18 @@ export const ShortcutHelp = memo(function ShortcutHelp({ shortcuts, initialQuery
     onCapture(false)
     if (result && !result.rebound) reportUiError("shortcut.rebind", result.reason)
   }
+  const trimmed = query.trim().toLowerCase()
+  const matches = (Object.entries(shortcutLabels) as [ShortcutAction, string][]).filter(([action, label]) => `${label} ${bindingLabel(shortcuts.bindings[action])}`.toLowerCase().includes(trimmed))
   return (
     <Overlay label="Keyboard shortcuts" className="shortcut-sheet" onClose={onClose}>
       <label className="command-search"><Icon name="search" /><input data-autofocus aria-label="Search commands and windows" placeholder="Search commands and windows…" value={query} onInput={event => setQuery(event.currentTarget.value)} /></label>
       <div className="shortcut-list" aria-label="Shortcuts">
-        {(Object.entries(shortcutLabels) as [ShortcutAction, string][]).filter(([action, label]) => `${label} ${bindingLabel(shortcuts.bindings[action])}`.toLowerCase().includes(query.trim().toLowerCase())).map(([action, label]) => (
+        {matches.length ? matches.map(([action, label]) => (
           <div key={action} className="shortcut-row" data-action-name={action}>
             <span>{label}</span>
             <ActionControl action="shortcuts.rebind">
               <button type="button" className="key-binding" data-action="change-shortcut" aria-label={`Change ${label}`} data-tooltip="Click, then press a new shortcut"
+                data-binding={capturing === action ? bindingLabel(shortcuts.bindings[action]) : undefined}
                 onClick={() => { setCapturing(action); onCapture(true) }}
                 onKeyDown={event => {
                   if (capturing !== action) return
@@ -53,11 +56,11 @@ export const ShortcutHelp = memo(function ShortcutHelp({ shortcuts, initialQuery
                   if (binding !== null) stop(shortcuts.rebind(action, binding))
                 }}
                 onBlur={() => { if (capturing === action) stop() }}>
-                {capturing === action ? "Press the new keys…" : bindingLabel(shortcuts.bindings[action])}
+                <span>{capturing === action ? "Press keys…" : bindingLabel(shortcuts.bindings[action])}</span>
               </button>
             </ActionControl>
           </div>
-        ))}
+        )) : <p className="overview-empty" data-empty="search">No matching shortcuts.</p>}
       </div>
       <p className="shortcut-help">Select a key binding, then press the replacement. Shortcut preferences belong to the user, not a Room or Desk.</p>
     </Overlay>
