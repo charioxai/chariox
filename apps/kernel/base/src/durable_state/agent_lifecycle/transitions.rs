@@ -1057,7 +1057,8 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         | Operation::SettleInterruptedDelivery { .. }
         | Operation::StartFailed { .. }
         | Operation::Ack { .. }
-        | Operation::AckEach { .. }) => super::delivery::apply(tx, op),
+        | Operation::AckEach { .. }
+        | Operation::RevertUnclaimedSteer { .. }) => super::delivery::apply(tx, op),
         op @ (Operation::Progress { .. }
         | Operation::WorkerResultsReturned { .. }
         | Operation::ClaimTaskPublication { .. }

@@ -36,7 +36,8 @@ use super::state::{
     AntigravityRuntimeState, AntigravityTurnSegments,
 };
 use super::steer_hooks::{
-    strip_antigravity_steer_hook_args, AntigravitySteerChannel, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+    record_reclaimed_antigravity_steers, strip_antigravity_steer_hook_args,
+    AntigravitySteerChannel, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
 
 const ANTIGRAVITY_INIT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -435,6 +436,11 @@ pub fn abort_antigravity_turn(
     state: &mut AntigravityRuntimeState,
 ) -> Result<(), DaemonError> {
     clear_handed_over_timers(run.id());
+    if let Some(channel) = state.steer_channel.as_ref() {
+        channel.reclaim_pending_steers();
+        channel.clear_continuation_paused();
+        channel.clear_turn_pause_markers();
+    }
     let Some(active_req_id) = state.active_prompt_request_id else {
         return Ok(());
     };
@@ -443,11 +449,6 @@ pub fn abort_antigravity_turn(
         // Stopped before its prompt continued it here: its answer to the cancel must be read.
         #[cfg(unix)]
         state.output.release();
-    }
-    if let Some(channel) = state.steer_channel.as_ref() {
-        channel.clear_pending();
-        channel.clear_continuation_paused();
-        channel.clear_turn_pause_markers();
     }
     let cancel_result = match state.session_id.clone() {
         Some(session_id) => {
@@ -593,10 +594,11 @@ pub fn drain_antigravity_events(
                             .map(AntigravitySteerChannel::take_unclaimed_steers)
                             .unwrap_or_default();
                         if !unclaimed.is_empty() {
+                            record_reclaimed_antigravity_steers(&unclaimed);
                             report_undelivered_steers(&mut batch, unclaimed.len(), None);
                         }
                     } else if let Some(channel) = state.steer_channel.as_ref() {
-                        channel.clear_pending();
+                        channel.reclaim_pending_steers();
                     }
                 } else if !status.success() && !was_cancelling {
                     crate::logging::warn_with_fields(
@@ -614,6 +616,9 @@ pub fn drain_antigravity_events(
             Err(error) => {
                 state.exit_reported = true;
                 state.stdout_closed = true;
+                if let Some(channel) = state.steer_channel.as_ref() {
+                    channel.reclaim_pending_steers();
+                }
                 let had_active = state.active_prompt_request_id.is_some();
                 clear_active_antigravity_turn(state);
                 crate::logging::warn_with_fields(
@@ -648,6 +653,9 @@ pub fn drain_antigravity_events(
                 .as_ref()
                 .map(AntigravitySteerChannel::take_unclaimed_steers)
                 .unwrap_or_default();
+            if !unclaimed.is_empty() {
+                record_reclaimed_antigravity_steers(&unclaimed);
+            }
             crate::logging::warn_with_fields(
                 "daemon.provider.antigravity",
                 "Antigravity ACP closed its output stream before completing the active turn",
@@ -1493,6 +1501,7 @@ fn settle_schedule_paused_antigravity_turn(
     record_handed_over_timers(run.id(), timers);
     state.result_number = state.result_number.saturating_add(1);
     if !unclaimed.is_empty() {
+        record_reclaimed_antigravity_steers(&unclaimed);
         report_undelivered_steers(batch, unclaimed.len(), None);
     }
     if had_assistant_output {
@@ -1515,6 +1524,9 @@ fn settle_idle_stopped_antigravity_turn(
         .as_ref()
         .map(AntigravitySteerChannel::take_unclaimed_steers)
         .unwrap_or_default();
+    if !unclaimed.is_empty() {
+        record_reclaimed_antigravity_steers(&unclaimed);
+    }
     if let Some(banner) = state.turn_error_banner.take() {
         let message_id = state
             .session_id
@@ -1661,7 +1673,7 @@ fn release_antigravity_resources_for_restart(
 
 fn retire_antigravity_child(run: &RuntimeProviderRun, state: &mut AntigravityRuntimeState) {
     if let Some(channel) = state.steer_channel.as_ref() {
-        channel.clear_pending();
+        channel.reclaim_pending_steers();
         channel.clear_stop_allowed();
         channel.clear_continuation_paused();
         channel.clear_turn_pause_markers();
@@ -1748,6 +1760,8 @@ fn submit_antigravity_steer(
     let attachment_root = crate::provider::prompt_attachments::agent_attachment_root_for_run(run);
     channel.enqueue_steer_with_pause_fence(
         run.id(),
+        Some(run.session_id()),
+        run.agent_instance_id(),
         envelope,
         attachment_root.as_deref(),
         timer_only_candidate,
@@ -1758,6 +1772,9 @@ fn restart_antigravity_child(
     run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
 ) -> Result<(), DaemonError> {
+    if let Some(channel) = state.steer_channel.as_ref() {
+        channel.reclaim_pending_steers();
+    }
     if let Some(previous_session_id) = state.session_id.take() {
         state.pending_resume_session_id = Some(previous_session_id);
     }

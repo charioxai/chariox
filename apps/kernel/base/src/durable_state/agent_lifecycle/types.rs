@@ -1120,6 +1120,14 @@ pub enum Operation {
         now: u64,
         reader: Option<InboxReader>,
     },
+    /// A steered prompt that sat unclaimed in a provider hook directory was pulled back without
+    /// being claimed by a hook or sent via continuation: return any unread rows sharing `prompt_id`
+    /// back to `pending` so they arrive once with the next turn.
+    RevertUnclaimedSteer {
+        room: String,
+        agent: String,
+        prompt_id: String,
+    },
     Progress {
         task: String,
         prompt: String,

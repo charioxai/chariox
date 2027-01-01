@@ -587,6 +587,68 @@ impl KernelRuntimeOwnedState {
         self.end_failed_agent_task_with_reason(room, agent, prompt, run, &outcome.notice())
     }
 
+    pub fn reconcile_reclaimed_antigravity_steers(&self, room: &str, agent: &str) {
+        for prompt_id in
+            crate::provider::antigravity_runtime::take_reclaimed_antigravity_steers(room, agent)
+        {
+            if let Err(error) =
+                self.durable_state_store
+                    .agent_lifecycle(ledger::Operation::RevertUnclaimedSteer {
+                        room: room.to_string(),
+                        agent: agent.to_string(),
+                        prompt_id: prompt_id.clone(),
+                    })
+            {
+                crate::logging::warn_with_fields(
+                    "daemon.provider.antigravity",
+                    "failed to revert reclaimed Antigravity steer; will retry on next sweep",
+                    serde_json::json!({
+                        "room_id": room,
+                        "agent_id": agent,
+                        "prompt_id": &prompt_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                crate::provider::antigravity_runtime::restore_reclaimed_antigravity_steer(
+                    room.to_string(),
+                    agent.to_string(),
+                    prompt_id,
+                );
+            }
+        }
+    }
+
+    pub fn reconcile_all_reclaimed_antigravity_steers(&self) {
+        for reclaimed in
+            crate::provider::antigravity_runtime::take_all_reclaimed_antigravity_steers()
+        {
+            if let Err(error) =
+                self.durable_state_store
+                    .agent_lifecycle(ledger::Operation::RevertUnclaimedSteer {
+                        room: reclaimed.room_id.clone(),
+                        agent: reclaimed.agent_id.clone(),
+                        prompt_id: reclaimed.prompt_id.clone(),
+                    })
+            {
+                crate::logging::warn_with_fields(
+                    "daemon.provider.antigravity",
+                    "failed to revert reclaimed Antigravity steer; will retry on next sweep",
+                    serde_json::json!({
+                        "room_id": &reclaimed.room_id,
+                        "agent_id": &reclaimed.agent_id,
+                        "prompt_id": &reclaimed.prompt_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                crate::provider::antigravity_runtime::restore_reclaimed_antigravity_steer(
+                    reclaimed.room_id,
+                    reclaimed.agent_id,
+                    reclaimed.prompt_id,
+                );
+            }
+        }
+    }
+
     pub fn end_failed_agent_task_with_reason(
         &self,
         room: &str,
@@ -595,6 +657,7 @@ impl KernelRuntimeOwnedState {
         run: &str,
         reason: &str,
     ) -> Result<Option<(AgentTaskExecution, bool)>, DaemonError> {
+        self.reconcile_reclaimed_antigravity_steers(room, agent);
         if !self.config_projection.snapshot().room_agent_tools {
             return Ok(None);
         }
@@ -689,6 +752,7 @@ impl KernelRuntimeOwnedState {
         answer_run: &str,
         cancelled: bool,
     ) -> Result<Option<(AgentTaskExecution, bool)>, DaemonError> {
+        self.reconcile_reclaimed_antigravity_steers(room, agent);
         if !self.config_projection.snapshot().room_agent_tools
             || self.provider_run_projection.is_leased_provider_run(run)
         {

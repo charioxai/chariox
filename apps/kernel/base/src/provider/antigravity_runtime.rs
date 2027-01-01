@@ -28,8 +28,10 @@ pub use state::{
 pub use steer_hooks::AFTER_STEER_PUBLISH_BEFORE_FENCE;
 pub use steer_hooks::{
     attach_antigravity_steer_hooks, cleanup_antigravity_steer_hook_dir,
-    note_antigravity_yield_requested, strip_antigravity_steer_hook_args,
-    ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+    note_antigravity_yield_requested, record_reclaimed_antigravity_steers,
+    restore_reclaimed_antigravity_steer, strip_antigravity_steer_hook_args,
+    take_all_reclaimed_antigravity_steers, take_reclaimed_antigravity_steers,
+    ReclaimedAntigravitySteer, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
 
 #[cfg(test)]
@@ -6683,5 +6685,116 @@ for line in sys.stdin:
             "non-final pause with no real background work must never settle with 0 timers; newest entry must be handed over: {handed:?}"
         );
         assert_eq!(handed[0].prompt, "single past oneshot");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row3324_reclaim_pending_steers_on_abort_begin_turn_drop_and_not_when_hook_claimed() {
+        let dir = crate::test_temp_dir::TestTempDir::new("row3324-reclaim-unit");
+        let room_id = "room-r3324-unit";
+        let agent_id = "agent-r3324-unit";
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some("/bin/true".to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+
+        // Drain any leftover entries for this synthetic pair.
+        let _ = super::take_reclaimed_antigravity_steers(room_id, agent_id);
+
+        let mut channel = super::steer_hooks::AntigravitySteerChannel::from_env(
+            "run-r3324-unit",
+            &launch.pty_env,
+        )
+        .expect("steer channel");
+
+        // (1) Enqueue two steers: claim the first via PreInvocation hook, leave the second
+        // unclaimed -> begin_turn must reclaim ONLY the unclaimed prompt_id.
+        let env_claimed = PromptEnvelope::new("claimed steer", "", Vec::new(), Default::default())
+            .with_steering(true)
+            .with_prompt_id("prompt-claimed-1");
+        channel
+            .enqueue_steer(
+                "run-r3324-unit",
+                Some(room_id),
+                Some(agent_id),
+                &env_claimed,
+                None,
+            )
+            .expect("enqueue claimed");
+        let mut hook_child = std::process::Command::new("node")
+            .arg("./chariox-steer-hook.mjs")
+            .current_dir(hook_root.join(".agents"))
+            .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn hook");
+        {
+            use std::io::Write as _;
+            hook_child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(br#"{"hookEventName":"PreInvocation"}"#)
+                .unwrap();
+        }
+        let hook_out = hook_child.wait_with_output().expect("wait hook");
+        assert!(hook_out.status.success());
+        assert!(String::from_utf8_lossy(&hook_out.stdout).contains("claimed steer"));
+
+        let env_unclaimed =
+            PromptEnvelope::new("unclaimed steer", "", Vec::new(), Default::default())
+                .with_steering(true)
+                .with_prompt_id("prompt-unclaimed-2");
+        channel
+            .enqueue_steer(
+                "run-r3324-unit",
+                Some(room_id),
+                Some(agent_id),
+                &env_unclaimed,
+                None,
+            )
+            .expect("enqueue unclaimed");
+
+        channel.begin_turn();
+        assert_eq!(
+            super::take_reclaimed_antigravity_steers(room_id, agent_id),
+            vec!["prompt-unclaimed-2".to_string()],
+            "begin_turn must reclaim only unclaimed pending/ steers, never hook-claimed ones"
+        );
+
+        // (2) Drop (simulating provider restart / clear_runtime) must reclaim pending/ BEFORE
+        // cleaning up the hook directory.
+        let env_drop = PromptEnvelope::new("dropped steer", "", Vec::new(), Default::default())
+            .with_steering(true)
+            .with_prompt_id("prompt-dropped-3");
+        channel
+            .enqueue_steer(
+                "run-r3324-unit",
+                Some(room_id),
+                Some(agent_id),
+                &env_drop,
+                None,
+            )
+            .expect("enqueue dropped");
+        drop(channel);
+        assert_eq!(
+            super::take_reclaimed_antigravity_steers(room_id, agent_id),
+            vec!["prompt-dropped-3".to_string()],
+            "dropping AntigravitySteerChannel must reclaim pending/ steers before cleanup"
+        );
     }
 }

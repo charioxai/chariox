@@ -130,6 +130,10 @@ pub struct PromptEnvelope {
     pub skill_delivery: Option<crate::provider::skill_delivery::ProviderSkillDelivery>,
     #[serde(skip)]
     pub switch_skill_budget: Option<crate::provider::switch_turn::SwitchSkillBudget>,
+    /// Runtime-only Chariox prompt id bound to this envelope so an unclaimed provider steer
+    /// can be mapped back to its durable inbox batch without changing any serialized wire shape.
+    #[serde(skip)]
+    pub prompt_id: Option<String>,
 }
 
 impl PromptEnvelope {
@@ -150,7 +154,13 @@ impl PromptEnvelope {
             private_assessment_evidence: None,
             skill_delivery: None,
             switch_skill_budget: None,
+            prompt_id: None,
         }
+    }
+
+    pub fn with_prompt_id(mut self, prompt_id: impl Into<String>) -> Self {
+        self.prompt_id = Some(prompt_id.into());
+        self
     }
 
     pub fn with_skill_delivery(

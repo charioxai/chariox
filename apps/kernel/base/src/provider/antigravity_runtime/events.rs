@@ -23,7 +23,9 @@ use super::state::{
     AntigravityRuntimeState, AntigravityScheduleSpec, AntigravityScheduledTimer,
     AntigravityToolCallMeta,
 };
-use super::steer_hooks::{AntigravitySteerChannel, UnclaimedAntigravitySteer};
+use super::steer_hooks::{
+    record_reclaimed_antigravity_steers, AntigravitySteerChannel, UnclaimedAntigravitySteer,
+};
 
 const DEFAULT_SCHEDULE_FALLBACK_MS: u64 = 60_000;
 
@@ -270,7 +272,7 @@ fn apply_prompt_response(
 
     if was_cancelling {
         if let Some(channel) = state.steer_channel.as_ref() {
-            channel.clear_pending();
+            channel.reclaim_pending_steers();
         }
     } else {
         let unclaimed = state
@@ -344,6 +346,7 @@ fn apply_prompt_response(
                 // Handled below alongside the turn error / cancellation notice.
                 report_undelivered_steers(batch, unclaimed.len(), None);
             }
+            record_reclaimed_antigravity_steers(&unclaimed);
         }
     }
 
@@ -574,7 +577,13 @@ fn deliver_typed_question_answer(
     let attachment_root = crate::provider::prompt_attachments::agent_attachment_root_for_run(run);
     let delivered = state.steer_channel.as_mut().is_some_and(|channel| {
         channel
-            .enqueue_steer(run.id(), &envelope, attachment_root.as_deref())
+            .enqueue_steer(
+                run.id(),
+                Some(run.session_id()),
+                run.agent_instance_id(),
+                &envelope,
+                attachment_root.as_deref(),
+            )
             .is_ok()
     });
     if !delivered {

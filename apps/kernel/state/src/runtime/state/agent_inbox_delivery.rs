@@ -258,6 +258,8 @@ impl KernelRuntimeState {
             if target.archived() {
                 return Ok(InboxDeliveryOutcome::Settled);
             }
+            self.owned
+                .reconcile_reclaimed_antigravity_steers(room, agent);
             let leased = target.remote_execution().is_some();
             // Row 554: a queued message waits for a next turn that nothing will start for an idle agent
             // with nothing armed, so it starts that turn.

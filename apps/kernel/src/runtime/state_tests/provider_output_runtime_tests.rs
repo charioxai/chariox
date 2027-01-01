@@ -156,6 +156,8 @@ mod agent_wake_sources;
 mod answer_other_room;
 #[cfg(unix)]
 mod antigravity_schedule_pause;
+#[cfg(unix)]
+mod antigravity_unclaimed_steer;
 mod app_quiet_tool_guard;
 mod approval_lifetime;
 mod background_hold;

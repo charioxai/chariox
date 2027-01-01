@@ -795,6 +795,13 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         params![sql_integer(e.sequence)?, sql_integer(now)?],
                     ).map_err(sql)?;
                 }
+                // A refused delivery never reached the provider; clear its pre-send `shown`
+                // marker unless the agent actually read it from its inbox.
+                tx.execute(
+                    "DELETE FROM agent_inbox_shown WHERE sequence=?1 AND NOT EXISTS(SELECT 1 FROM agent_inbox_read WHERE sequence=?1)",
+                    [sql_integer(e.sequence)?],
+                )
+                .map_err(sql)?;
                 e.prompt_id = None;
                 e.target_prompt_id = None;
                 e.provider_run_id = None;
@@ -969,6 +976,14 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 }
             }
             Ok(Outcome::Event(e))
+        }
+        Operation::RevertUnclaimedSteer {
+            room,
+            agent,
+            prompt_id,
+        } => {
+            super::unread_steers::revert_unclaimed_steer(tx, &room, &agent, &prompt_id)?;
+            Ok(Outcome::Saved)
         }
         Operation::AckEach {
             room,

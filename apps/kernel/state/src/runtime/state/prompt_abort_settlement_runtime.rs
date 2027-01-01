@@ -792,6 +792,8 @@ impl KernelRuntimeState {
         prompt_id: &str,
         provider_run_id: Option<&str>,
     ) -> Result<OwnedPromptCancellation, DaemonError> {
+        self.owned
+            .reconcile_reclaimed_antigravity_steers(session_id, agent_id);
         let head_is_workflow_turn = self.queue_head_is_workflow_turn(session_id, agent_id).await;
         if head_is_workflow_turn {
             self.owned

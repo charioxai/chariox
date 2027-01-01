@@ -590,6 +590,9 @@ impl KernelRuntimeState {
     ) -> Result<crate::provider::ProviderPromptSignalBatch, DaemonError> {
         let owned = &self.owned;
         let provider_run = owned.ensure_provider_run_in_session(session_id, provider_run_id)?;
+        if let Some(agent_id) = provider_run.agent_instance_id() {
+            owned.reconcile_reclaimed_antigravity_steers(session_id, agent_id);
+        }
         let session = owned.session_store.get_session(session_id)?;
         reject_workflow_publication_opencode_model_substitution(
             session.is_hidden() && !session.workflow_publications().is_empty(),

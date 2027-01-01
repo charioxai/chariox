@@ -134,6 +134,7 @@ impl KernelRuntimeState {
             .ok_or_else(|| DaemonError::AgentNotFound {
                 agent_id: "provider run has no agent".to_string(),
             })?;
+        owned.reconcile_reclaimed_antigravity_steers(session_id, &agent_id);
         // MP-08/MP-10: liveness may already have replaced this run and
         // promoted its backlog before an asynchronous dispatch reports failure.
         let session = owned.session_store.get_session(session_id)?;

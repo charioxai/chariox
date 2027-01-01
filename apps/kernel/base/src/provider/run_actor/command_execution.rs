@@ -138,6 +138,8 @@ pub fn execute_submit_command(
         });
     }
     if run.adapter_key() == "antigravity" {
+        let mut envelope = envelope;
+        envelope.prompt_id = Some(prompt_id.to_string());
         let (slot, mut state) = runtime_registry
             .take_antigravity_runtime(&run_id)
             .map_err(|error| error.steer_not_submitted(envelope.steering))?;
