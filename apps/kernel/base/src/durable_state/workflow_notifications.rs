@@ -267,10 +267,7 @@ pub enum NotificationOperation {
         owner: String,
         hour: u64,
     },
-    AdvanceSoftwareArchive {
-        owner: String,
-        next_hour: u64,
-    },
+    AdvanceSoftwareArchive(software_updates::progress::Advance),
     Register(SourceAdmission),
     EmitOwnerAction {
         source_id: String,
@@ -617,10 +614,6 @@ impl DurableKernelStateStore {
         self.software_hour(owner, "software_updates_announced_hour")
     }
 
-    pub fn next_software_hour(&self, owner: &str) -> Result<Option<u64>, DaemonError> {
-        self.software_hour(owner, "software_updates_next_hour")
-    }
-
     fn software_hour(&self, owner: &str, key: &str) -> Result<Option<u64>, DaemonError> {
         self.lock_connection("software_updates.hour")?
             .query_row(
@@ -795,9 +788,7 @@ fn apply(
         NotificationOperation::AnnounceSoftwareHour { owner, hour } => {
             advance_hour(tx, &owner, "software_updates_announced_hour", hour)
         }
-        NotificationOperation::AdvanceSoftwareArchive { owner, next_hour } => {
-            advance_hour(tx, &owner, "software_updates_next_hour", next_hour)
-        }
+        NotificationOperation::AdvanceSoftwareArchive(change) => change.apply(tx),
         NotificationOperation::Watcher(operation) => watcher::apply(tx, operation),
         NotificationOperation::PublishOutgoingAppEvent {
             owner_id,
@@ -994,7 +985,11 @@ fn apply(
             if cycle {
                 return Err(error("workflow notification cycle"));
             }
-            save_subscription(tx, &mut subscription)?;
+            save_subscription(
+                tx,
+                &mut subscription,
+                source.kind == crate::local::NotificationSourceKind::Feed,
+            )?;
             Ok(NotificationOutcome::Subscription(subscription))
         }
         NotificationOperation::AttachToRemoteSource { subscription } => {
@@ -1078,7 +1073,9 @@ fn apply(
         }
         NotificationOperation::RemoteAttach { mut subscription } => {
             validate_subscription(&subscription)?;
+            let mut feed = false;
             if let Ok(source) = load_source(tx, &subscription.source_id) {
+                feed = source.kind == crate::local::NotificationSourceKind::Feed;
                 if source.owner_user_id != subscription.owner_user_id
                     || !source.enabled
                     || source.kernel_id != subscription.source_kernel_id
@@ -1087,7 +1084,7 @@ fn apply(
                 }
                 require_source_workflow(tx, &source, None)?;
             }
-            save_subscription(tx, &mut subscription)?;
+            save_subscription(tx, &mut subscription, feed)?;
             Ok(NotificationOutcome::Subscription(subscription))
         }
         NotificationOperation::SourceAttach {
@@ -1539,6 +1536,7 @@ fn validate_subscription(sub: &WorkflowNotificationSubscription) -> Result<(), D
 fn save_subscription(
     tx: &Transaction<'_>,
     sub: &mut WorkflowNotificationSubscription,
+    feed: bool,
 ) -> Result<(), DaemonError> {
     validate_subscription(sub)?;
     let existing:Option<(String,String)>=tx.query_row("SELECT status,notification_json FROM app_automations WHERE source_kind='workflow_completion' AND owner_id=?1 AND installation_id=?2 AND json_extract(notification_json,'$.target_kernel_id')=?3 AND session_id=?4 AND publication_id=?5",params![sub.owner_user_id,sub.source_id,sub.target_kernel_id,sub.session_id,sub.publication_id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?;
@@ -1557,6 +1555,9 @@ fn save_subscription(
         return Err(error("notification fanout limit"));
     }
     tx.execute("INSERT INTO app_automations(owner_id,installation_id,automation_id,revision,event_name,event_version,schema_digest,session_id,publication_id,endpoint_id,queue_id,status,source_kind,notification_json) VALUES(?1,?2,?3,1,'workflow_completion',1,'kernel',?4,?5,?6,?7,'active','workflow_completion',?8) ON CONFLICT(owner_id,installation_id,automation_id) DO UPDATE SET notification_json=excluded.notification_json,status='active'",params![sub.owner_user_id,sub.source_id,sub.subscription_id,sub.session_id,sub.publication_id,sub.endpoint_id,sub.queue_id,encode(sub)?]).map_err(sql)?;
+    if count == 0 && feed {
+        software_updates::progress::start(tx, sub)?;
+    }
     // The latest attach owns the row: an owner attach unbinds, a granted one rebinds.
     tx.execute(
         "DELETE FROM workflow_notification_grants WHERE owner_id=?1 AND subscription_id=?2",

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Each machine reads the same archive, even for a security-only subscription.
-use super::{KernelRuntimeState, NotificationOperation, GENERATOR};
+use super::{KernelRuntimeState, GENERATOR};
 use crate::config::EventGeneratorManagementTarget;
-use crate::durable_state::workflow_notifications::software_updates::archive;
+use crate::durable_state::workflow_notifications::software_updates::{archive, progress::Follow};
 use crate::runtime::event_catalog_control::{
     aegs_management_agent_builder, event_generator_detail,
 };
@@ -109,23 +109,36 @@ impl KernelRuntimeState {
     ) -> Result<(), String> {
         let owner = self.kernel_owner_user_id();
         let store = &self.owned.durable_state_store;
-        let next = store
-            .next_software_hour(&owner)
-            .map_err(|e| e.to_string())?;
+        let kernel = self.owned.config_projection.snapshot().daemon_id;
+        let mut projects = Vec::new();
+        for user in self.feed_owners()? {
+            for project in self
+                .owned
+                .followed_software_projects(&user)
+                .map_err(|e| e.to_string())?
+            {
+                projects.push(Follow::load(store, &kernel, project).map_err(|e| e.to_string())?);
+            }
+        }
+        let Some(start) = projects.iter().map(Follow::next_hour).min() else {
+            return Ok(());
+        };
         let announcement = store
             .announced_software_hour(&owner)
             .map_err(|e| e.to_string())?;
         let now = unix_epoch_ms() / 3_600_000;
         let refresh = &self.owned.software_archive_refresh;
         if !refresh.swap(false, Ordering::AcqRel)
-            && next.is_some_and(|hour| hour >= now && announcement.is_none_or(|a| a < hour))
+            && start >= now
+            && announcement.is_none_or(|a| a < start)
+            && !projects.iter().any(Follow::needs_refresh)
         {
             return Ok(());
         }
         // A reconnect also refreshes this hour's warnings, including after a
         // failed final download when all complete hours are already durable.
         let result = self
-            .download_software_hours(owner, connection, next.or(announcement).unwrap_or(now))
+            .download_software_hours(owner, connection, kernel, start, projects)
             .await;
         if result.is_err() {
             refresh.store(true, Ordering::Release);
@@ -137,7 +150,9 @@ impl KernelRuntimeState {
         &self,
         owner: String,
         connection: (String, String),
+        kernel: String,
         start: u64,
+        mut projects: Vec<Follow>,
     ) -> Result<(), String> {
         let target = self.archive_target().await?;
         let archive = std::sync::Arc::new(Archive::new(&target)?);
@@ -155,17 +170,23 @@ impl KernelRuntimeState {
         })
         .await
         .map_err(|e| e.to_string())??;
+        let behind = files
+            .last()
+            .is_some_and(|file| file.hour() < unix_epoch_ms() / 3_600_000);
+        let mut failure = None;
         // Never leave an entire week's catch-up running in a detached
         // blocking task if the delivery connector shuts down.
         for file in files {
             if !still_active()? {
                 return Ok(());
             }
-            let next_hour = file.completed_hour().map(|hour| hour + 1);
+            if !projects.iter().any(|project| project.needs(&file)) {
+                continue;
+            }
             let reader = archive.clone();
-            let facts = tokio::task::spawn_blocking(move || {
+            let (file, facts) = tokio::task::spawn_blocking(move || {
                 let bytes = reader.get(&file.name(), archive::MAX_DOWNLOAD_BYTES)?;
-                file.decode(&bytes)
+                file.decode(&bytes).map(|facts| (file, facts))
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -173,44 +194,29 @@ impl KernelRuntimeState {
                 return Ok(());
             }
             let state = self.clone();
-            let for_owner = owner.clone();
-            let expected = connection.clone();
-            tokio::task::spawn_blocking(move || {
-                if state.kernel_owner_user_id() != for_owner
-                    || state.feed_connection()?.as_ref() != Some(&expected)
-                {
-                    return Ok::<(), String>(());
-                }
-                let mut failure = None;
-                for user in state.feed_owners()? {
-                    if let Err(e) = state.owned.apply_software_updates(&user, &facts) {
-                        failure.get_or_insert(e.to_string());
-                    }
-                }
-                if let Some(error) = failure {
-                    return Err(error);
-                }
-                // A retry can replay an applied batch but never skip a failed one.
+            let home = kernel.clone();
+            // The archive is downloaded once. Only projects that accepted this
+            // file can progress to later files in the same pass.
+            (projects, failure) = tokio::task::spawn_blocking(move || {
                 let store = &state.owned.durable_state_store;
-                if next_hour.is_some()
-                    || store
-                        .next_software_hour(&for_owner)
-                        .map_err(|e| e.to_string())?
-                        .is_none()
-                {
-                    store
-                        .notify(NotificationOperation::AdvanceSoftwareArchive {
-                            owner: for_owner,
-                            next_hour: next_hour.unwrap_or(start),
-                        })
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok(())
+                projects.retain_mut(|project| match project.apply(store, &home, &file, &facts) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        failure.get_or_insert(error.to_string());
+                        false
+                    }
+                });
+                (projects, failure)
             })
             .await
-            .map_err(|e| e.to_string())??;
+            .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        if behind {
+            failure.get_or_insert_with(|| {
+                "Software updates is waiting for the next hourly file.".to_owned()
+            });
+        }
+        failure.map_or(Ok(()), Err)
     }
 }
 

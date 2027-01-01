@@ -58,6 +58,9 @@ pub fn catch_up(index: &[u8], next_hour: u64) -> Result<Vec<ArchiveFile>, String
     let Index { hours, warnings } = serde_json::from_slice(index)
         .map_err(|e| format!("Invalid Software updates index: {e}"))?;
     warnings.validate()?;
+    if warnings.hour > crate::session::unix_epoch_ms() / 3_600_000 {
+        return Err("Software updates index is ahead of this machine’s clock".into());
+    }
     if warnings.hour < next_hour {
         return Err("Software updates index is out of date. Retry shortly.".into());
     }
@@ -68,7 +71,9 @@ pub fn catch_up(index: &[u8], next_hour: u64) -> Result<Vec<ArchiveFile>, String
         .hour
         .checked_sub(hours.len() as u64)
         .ok_or("Invalid Software updates history")?;
-    if first > next_hour {
+    // A missing prefix outside the retention window is recoverable. The
+    // reader reports this loss before advancing each affected project.
+    if first > next_hour && warnings.hour - next_hour <= HISTORY_HOURS as u64 {
         return Err("Software updates history is incomplete. Check for missed warnings.".into());
     }
     let mut plan = Vec::new();
@@ -92,6 +97,14 @@ pub fn catch_up(index: &[u8], next_hour: u64) -> Result<Vec<ArchiveFile>, String
 }
 
 impl ArchiveFile {
+    pub fn hour(&self) -> u64 {
+        self.descriptor.hour
+    }
+
+    pub fn checksum(&self) -> &str {
+        &self.descriptor.sha256
+    }
+
     pub fn name(&self) -> String {
         let hour = self.descriptor.hour;
         if self.warnings_only {

@@ -5,6 +5,7 @@
 //! only used here, before the existing notification writer fans out to subscribers.
 pub mod archive;
 mod inventory;
+pub mod progress;
 mod ranges;
 #[cfg(test)]
 mod tests;
@@ -80,6 +81,24 @@ struct Update {
     message: String,
 }
 
+// The identifier appears verbatim in notifications. Advisory registries use
+// a registry prefix followed by hyphen-separated identifier components.
+pub fn advisory_id(id: &str) -> bool {
+    if id.len() > 128 {
+        return false;
+    }
+    let Some((prefix, suffix)) = id.split_once('-') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && suffix
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 impl Inventory {
     /// Apply one normalized fact from the archive or the immediate warning stream.
     fn publish(
@@ -95,21 +114,7 @@ impl Inventory {
         let Some(item) = self.matches(fact) else {
             return Ok(());
         };
-        let output =
-            WorkflowOutputPayload::new(format!("{}: {}", project.name(), item.message), Vec::new())
-                .with_data(
-                    [("security".into(), Value::Bool(item.security))]
-                        .into_iter()
-                        .collect(),
-                );
-        store.notify(NotificationOperation::EmitKernelEvent {
-            source_id: identity(kernel, project),
-            occurrence_id: format!("update_{:x}", Sha256::digest(item.key.as_bytes())),
-            after: None,
-            output,
-            at: unix_epoch_ms(),
-        })?;
-        Ok(())
+        item.send(store, kernel, project)
     }
 
     fn matches(&self, fact: &Value) -> Option<Update> {
@@ -148,7 +153,7 @@ impl Inventory {
         let name = entry["package"]["name"].as_str()?;
         let ecosystem = entry["package"]["ecosystem"].as_str()?;
         let versions = self.versions(ecosystem, name)?;
-        let id = fact["id"].as_str()?;
+        let id = fact["id"].as_str().filter(|id| advisory_id(id))?;
         let modified = fact["modified"].as_str()?;
         // A warning may span multiple version chunks. A chunk index is not a revision.
         let canonical = std::iter::once(id)
@@ -182,6 +187,31 @@ impl Inventory {
             key: format!("warning:{canonical}:{ecosystem}:{name}:{modified}:{withdrawn}"),
             message,
         })
+    }
+}
+
+impl Update {
+    fn send(
+        self,
+        store: &DurableKernelStateStore,
+        kernel: &str,
+        project: &RuntimeProject,
+    ) -> Result<(), DaemonError> {
+        let output =
+            WorkflowOutputPayload::new(format!("{}: {}", project.name(), self.message), Vec::new())
+                .with_data(
+                    [("security".into(), Value::Bool(self.security))]
+                        .into_iter()
+                        .collect(),
+                );
+        store.notify(NotificationOperation::EmitKernelEvent {
+            source_id: identity(kernel, project),
+            occurrence_id: format!("update_{:x}", Sha256::digest(self.key.as_bytes())),
+            after: None,
+            output,
+            at: unix_epoch_ms(),
+        })?;
+        Ok(())
     }
 }
 

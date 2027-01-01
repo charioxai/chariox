@@ -135,7 +135,9 @@ impl KernelRuntimeState {
         }
         if data["kind"] != "advisory"
             || !data["affected"].is_array()
-            || !data["id"].is_string()
+            || !data["id"].as_str().is_some_and(
+                crate::durable_state::workflow_notifications::software_updates::advisory_id,
+            )
             || !data["modified"].is_string()
         {
             return refused(&delivery, "invalid software security warning");

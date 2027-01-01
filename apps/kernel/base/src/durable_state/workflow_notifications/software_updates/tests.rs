@@ -230,3 +230,29 @@ fn npm_tree_lock_includes_nested_installed_versions() {
     assert!(inventory.matches(&advisory("pine-kit", "npm")).is_some());
     assert!(inventory.matches(&release("pine-kit", "2.4.0")).is_none());
 }
+
+#[test]
+fn software_updates_warning_id_must_be_a_bounded_advisory_identifier() {
+    let dir = crate::test_support::TestTempDir::new("feed");
+    write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"pine-kit":"2.4.0"}}"#,
+    )
+    .unwrap();
+    let inventory = Inventory::read(&dir).unwrap();
+    let mut item = advisory("pine-kit", "npm");
+    for id in ["GHSA-2345-6789-2345", "CVE-2026-1234", "RUSTSEC-2026-0001"] {
+        item["id"] = json!(id);
+        assert!(inventory.matches(&item).is_some());
+    }
+    for id in [
+        "",
+        "not an identifier",
+        "GHSA-1234\ntext",
+        "a-b:c",
+        &"X".repeat(513),
+    ] {
+        item["id"] = json!(id);
+        assert!(inventory.matches(&item).is_none());
+    }
+}
