@@ -220,7 +220,7 @@ impl AgentConversation {
             || packet.lines().any(|line| {
                 line.starts_with("- (")
                     && line.ends_with(
-                        " earlier turns omitted; find them with chariox.history.search.)",
+                        " earlier turns omitted; find them with chariox.history.search and chariox.history.read.)",
                     )
             })
         {
@@ -284,7 +284,7 @@ impl AgentConversation {
 
     pub fn render_switch_summary(&self, max_bytes: usize) -> Option<String> {
         let open = format!(
-            "{HANDOFF_OPEN}\n{HANDOFF_LEAD} {HANDOFF_COPY_RULES}\n\nThe switch shortened the handoff. Bulky tool output and older turns may be omitted. Use chariox.history.search for the original records.\n\n"
+            "{HANDOFF_OPEN}\n{HANDOFF_LEAD} {HANDOFF_COPY_RULES}\n\nThe switch shortened the handoff. Bulky tool output and older turns may be omitted. Use chariox.history.search and chariox.history.read for the original records.\n\n"
         );
         self.render_framed(max_bytes, &open, true)
     }
@@ -865,7 +865,9 @@ fn format_prior_turns(turns: &[HandoffTurn], budget: usize, include_details: boo
 }
 
 fn omitted_turns_line(count: usize) -> String {
-    format!("- ({count} earlier turns omitted; find them with chariox.history.search.)")
+    format!(
+        "- ({count} earlier turns omitted; find them with chariox.history.search and chariox.history.read.)"
+    )
 }
 
 fn format_latest_turn(turn: &HandoffTurn, max_bytes: usize, include_details: bool) -> String {
@@ -1133,7 +1135,7 @@ mod tests {
     // MP-08 / MP-10 / MP-11: source-code marker literals must not force a model fold.
     #[test]
     fn quoted_source_markers_are_not_renderer_clipping() {
-        let source = "The source spells [truncated] and earlier turns omitted.\n- (3 earlier turns omitted; find them with chariox.history.search.)";
+        let source = "The source spells [truncated] and earlier turns omitted.\n- (3 earlier turns omitted; find them with chariox.history.search and chariox.history.read.)";
         let events = vec![
             user_event(1, "s", "a", source),
             output_event(2, "s", "a", "r", "proposal=keep exact source"),
@@ -1233,7 +1235,9 @@ mod tests {
         assert!(handoff.contains("important latest prompt"));
         assert!(handoff.contains("prior prompt 79"));
         assert!(!handoff.contains("prior prompt 0 "));
-        assert!(handoff.contains("earlier turns omitted; find them with chariox.history.search"));
+        assert!(handoff.contains(
+            "earlier turns omitted; find them with chariox.history.search and chariox.history.read"
+        ));
     }
 
     #[test]
