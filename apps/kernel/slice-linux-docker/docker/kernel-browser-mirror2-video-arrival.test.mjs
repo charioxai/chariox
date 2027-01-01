@@ -1227,8 +1227,20 @@ test('Mirror2.tiles() yields viewport-crop screenshots to queued region operatio
   assert.equal(stream.tilesPending, true, 'grace-deferred screenshot stays pending');
   assert.equal(mirror.tilesDue(stream), false, 'tilesDue must stay false until grace window expires (no spin)');
 
-  // An unbacked tile (!realStills.has) MUST NOT wait for the 320ms grace window so first picture is never delayed.
+  // A tile already backed by a masked still (maskedVideoStills) ALSO defers its clean-still upgrade during
+  // the 320ms post-scroll grace window so live video resolve() is not delayed after overlay dismissal.
   stream.realStills.delete('n2');
+  stream.maskedVideoStills.add('n2');
+  stream.movedAt = Date.now() - 160;
+  stream.tilesAt = 0;
+  const outMaskedGrace = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outMaskedGrace.length, 0, 'post-scroll grace window must also defer screenshot upgrade for masked-still-backed tile');
+  assert.equal(screenshotCalls, 1, 'must not call screenshot() during post-scroll grace window for masked-still-backed tile');
+  assert.equal(stream.tilesPending, true, 'masked-still upgrade stays pending until grace expires');
+  assert.equal(mirror.tilesDue(stream), false, 'tilesDue must stay false until grace window expires for masked still');
+
+  // An unbacked tile (!realStills.has && !maskedVideoStills.has) MUST NOT wait for the 320ms grace window so first picture is never delayed.
+  stream.maskedVideoStills.delete('n2');
   stream.movedAt = Date.now() - 160;
   stream.tilesAt = 0;
   const outUnbacked = await mirror.tiles(world, tab, stream, false, true, false, true);

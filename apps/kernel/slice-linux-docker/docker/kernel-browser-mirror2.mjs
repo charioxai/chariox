@@ -3664,7 +3664,7 @@ export class Mirror2 {
     if (this.host.h264 !== false && this.host.chromium?.display && stream.movedAt > 0) {
       const graceUntil = stream.movedAt + POST_SCROLL_SHOT_GRACE_MS;
       if (Date.now() < graceUntil) {
-        const backedShots = shots.filter(b => stream.realStills.has(b.id));
+        const backedShots = shots.filter(b => stream.realStills.has(b.id) || stream.maskedVideoStills.has(b.id));
         if (backedShots.length) {
           stream.tilesAt = Math.min(stream.tilesAt, graceUntil - TILE_REFRESH_MS);
           stream.tilesPending = true;
