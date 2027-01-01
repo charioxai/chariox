@@ -25,9 +25,9 @@ impl PromptStateOwner {
             .contains(&PromptStateKey::new(session_id, agent_id))
     }
 
-    /// Refused while the agent's last turn waits for its settlement, before a provider is started
-    /// for the queue: that settlement promotes it once the turn's end is published. A removal
-    /// still being written does not refuse: one that finds no turn promotes nothing afterwards.
+    /// Refused while the agent's last turn is being removed or waits for its settlement, before a
+    /// provider is started for the queue: that settlement promotes it once the turn's end is
+    /// published (and a rolled-back removal restores the active turn).
     pub fn try_claim_idle_queue_promotion(
         &self,
         session: &RuntimeSession,
@@ -40,7 +40,7 @@ impl PromptStateOwner {
         if owner.execution_transition_pending(&key)
             || owner.agent_profile_waiting_for_settlement(agent_id)
             || owner.queue_promotions.contains(&key)
-            || self.held_ended_turn(session.id(), agent_id).is_some()
+            || self.holds_ended_turn(session.id(), agent_id)
         {
             return None;
         }
