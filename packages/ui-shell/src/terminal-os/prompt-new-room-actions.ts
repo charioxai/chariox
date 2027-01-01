@@ -63,6 +63,17 @@ export function syncRetryServiceTierPicks(params: {
   })
 }
 
+export function creatingProjectName(
+  projectName: string | null,
+  options: Pick<NewRoomOptions, "project" | "workspaceId" | "workspaceDirectory">,
+): string | null {
+  if (projectName !== null) return projectName
+  if (options.project.kind !== "default") return null
+  const workspace = (options.workspaceDirectory ?? options.workspaceId)?.trim().replace(/[\\/]+$/, "")
+  if (!workspace) return null
+  return workspace.split(/[\\/]/).filter(Boolean).at(-1) ?? null
+}
+
 export function beginNewRoomCreation(params: {
   readonly kernelId: KernelId
   readonly options: NewRoomOptions
@@ -117,7 +128,7 @@ export function beginNewRoomCreation(params: {
   const chosen = preparation && scope(preparation.requested) === scope(options)
     ? { ...options, workspaceId: preparation.ready.workspaceId, workspaceDirectory: undefined, worktree: preparation.ready.worktree, slice: preparation.ready.slice }
     : options
-  const creating: CreatingRoom = { id: `c${crypto.randomUUID()}`, provider: options.provider, model: options.model, effort: options.effort, mode: options.mode, permission: options.permission, project: projectName }
+  const creating: CreatingRoom = { id: `c${crypto.randomUUID()}`, provider: options.provider, model: options.model, effort: options.effort, mode: options.mode, permission: options.permission, project: creatingProjectName(projectName, chosen) }
   const draftId = JSON.stringify([null, "creatingRoom", creating.id])
   const remembered = rememberCreationDraft(storage, principal, draftId)
   if (!remembered.saved) reportUiError("prompt-bar.draft-index", remembered.reason)
