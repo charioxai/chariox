@@ -55,7 +55,7 @@ const SLICE_SUPPORT_ROOTS = ['apps/browser-session-import'];
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 // A release kernel opens its App workers only beside itself (WasmRuntime::beside_kernel, NodeRuntime::beside_kernel).
-const rustBinaries = ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'];
+const rustBinaries = ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'chariox-claude-hook'];
 const linuxDisplayCodecs = [
   'chariox/display-codecs/libavcodec.so.61',
   'chariox/display-codecs/libavutil.so.59',

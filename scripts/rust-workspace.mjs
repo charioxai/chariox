@@ -1,6 +1,7 @@
 import path from "node:path"
 
 const manifestByBinary = Object.freeze({
+  "chariox-claude-hook": "packages/claude-hook/Cargo.toml",
   "chariox-cli": "apps/kernel/Cargo.toml",
   "chariox-kernel": "apps/kernel/Cargo.toml",
   "chariox-relay": "apps/relay/Cargo.toml",

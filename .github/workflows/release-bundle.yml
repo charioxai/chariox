@@ -129,10 +129,10 @@ jobs:
           # The kernel opens its App workers only beside itself. One cargo invocation builds them with the
           # kernel, so they share the profile, the feature set and the dependency features (the workers'
           # seccomp filters are tested against the tokio the kernel enables).
-          bins=(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker chariox-app-node-worker)
-          cargo build --release --locked ${{ matrix.kernel_features }} -p chariox-kernel -p chariox-relay -p chariox-app-package -p chariox-app-wasm-worker -p chariox-app-node-worker "${bins[@]/#/--bin=}"
+          bins=(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker chariox-app-node-worker chariox-claude-hook)
+          cargo build --release --locked ${{ matrix.kernel_features }} -p chariox-kernel -p chariox-relay -p chariox-app-package -p chariox-app-wasm-worker -p chariox-app-node-worker -p chariox-claude-hook "${bins[@]/#/--bin=}"
           mkdir -p unsigned/bin unsigned/lib/chariox/display-codecs
-          cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker} unsigned/bin/
+          cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker,chariox-claude-hook} unsigned/bin/
           cp \
             "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" \
             "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" \

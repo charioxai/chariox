@@ -152,7 +152,7 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
   const hostElf = compilePortableProbe(root, 'chariox-kernel');
   const arch = process.arch === 'arm64' ? 'linux-arm64' : 'linux-x64';
   const executables = join(root, 'executables');
-  for (const name of ['chariox', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker']) {
+  for (const name of ['chariox', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'chariox-claude-hook']) {
     await put(join(executables, 'bin', name), createMinimalLinuxElfFixture(arch, 'executable', name), 0o755);
   }
   await copyFile(hostElf, join(executables, 'bin/chariox-kernel'));
