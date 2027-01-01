@@ -301,3 +301,61 @@ test("Row 2518: Voice in Talk unlock button opens the top-bar machine's Vault, n
   await act(async () => unlockBtn.click())
   assert.deepEqual(openedVaults, [machineB.id], "unlock button opens top-bar machine B's Vault, never dictationKernel A's")
 })
+
+test("row 3236: readLiveVoice sends Voice status, capabilities, and vault status in parallel in one RTT", async () => {
+  const seen: string[] = []
+  const releases: (() => void)[] = []
+  const hold = <T,>(label: string, value: T) => new Promise<T>(resolve => {
+    seen.push(label)
+    releases.push(() => resolve(value))
+  })
+  const nav = {
+    requestKernel: (_kernelId: KernelId, request: KernelRequest) => {
+      if ("Voice" in request) {
+        const op = (request.Voice as { command: { op: string } }).command.op
+        if (op === "status") {
+          return hold("voice.status", {
+            Voice: { result: { event: "status", status: { configured: false, talk_live_voice: { mode: "auto", provider: "openai", voice: null } } } },
+          })
+        }
+        return hold("voice.capabilities", {
+          Voice: { result: { event: "capabilities", providers: [{ id: "openai", display_name: "OpenAI", capabilities: ["duplex"], configured: false }] } },
+        })
+      }
+      if ("GetCredentialVaultStatus" in request) {
+        return hold("vault.status", { CredentialVaultStatus: { status: { unlocked: true, path: "/vault", awaiting_passphrase: false } } })
+      }
+      throw new Error(`unexpected request: ${JSON.stringify(request)}`)
+    },
+  } as unknown as Parameters<typeof readLiveVoice>[0]
+
+  const pending = readLiveVoice(nav, id("phone-k1"), "talk")
+  await Promise.resolve()
+  assert.deepEqual(seen, ["voice.status", "voice.capabilities", "vault.status"], "vault status must be requested in the same RTT as Voice status and capabilities")
+  for (const release of releases) release()
+  const result = await pending
+  assert.deepEqual(result, {
+    choice: { mode: "auto", provider: "openai", voice: null },
+    key: "missing",
+    service: "OpenAI",
+  })
+
+  // When a duplex key is already configured, a vault status error does not fail readLiveVoice.
+  const keyedNav = {
+    requestKernel: async (_kernelId: KernelId, request: KernelRequest) => {
+      if ("Voice" in request) {
+        const op = (request.Voice as { command: { op: string } }).command.op
+        if (op === "status") {
+          return { Voice: { result: { event: "status", status: { configured: true, talk_live_voice: { mode: "auto", provider: "openai", voice: null } } } } }
+        }
+        return { Voice: { result: { event: "capabilities", providers: [{ id: "openai", display_name: "OpenAI", capabilities: ["duplex"], configured: true }] } } }
+      }
+      throw new Error("vault status unavailable")
+    },
+  } as unknown as Parameters<typeof readLiveVoice>[0]
+  assert.deepEqual(await readLiveVoice(keyedNav, id("phone-k1"), "talk"), {
+    choice: { mode: "auto", provider: "openai", voice: null },
+    key: "saved",
+    service: "OpenAI",
+  })
+})

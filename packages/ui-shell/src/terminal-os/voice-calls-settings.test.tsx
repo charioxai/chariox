@@ -5,9 +5,10 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import type { KernelId, KernelLink, KernelRequest, OutlineKernel } from "@chariox/terminal-domain"
+import { createDataStore, decodeWindowResources, deviceLockResource, type DeviceLockState, type KernelId, type KernelLink, type KernelRequest, type OutlineKernel } from "@chariox/terminal-domain"
 import { startKernelCalls } from "@chariox/terminal-domain/voice/kernel-calls"
 
+import { DataProvider } from "./data/data-context.js"
 import { VoiceCallsSettings } from "./voice-calls-settings.js"
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -161,4 +162,163 @@ test("row 2434: quiet hours labels omit (HH:MM), align fields on one line, and m
   assert.equal(formatQuietHoursClock(7, 0, "en-GB"), "07:00")
   const summary = host.querySelector("[data-calls-quiet-hours-toggle] .nav-row-count")?.textContent ?? ""
   assert.equal(summary, `${formatQuietHoursClock(22, 0)}–${formatQuietHoursClock(7, 0)}`)
+})
+
+test("row 3236 / 3237: Phone calls keeps cached values across reopen, preserves stale state offline, and isolates lock and sign-out", async t => {
+  await decodeWindowResources()
+  const store = createDataStore({ principal: "person-a", persistence: null })
+  let stall = false
+  let fail = false
+  const policy = {
+    inbound_mode: "ask_owner",
+    allowed_numbers: ["+14155550101"],
+    blocked_numbers: [],
+    max_call_duration_secs: 600,
+    quiet_hours: null,
+  }
+  const link: KernelLink = {
+    kernelId,
+    async send<T>(_request: KernelRequest) {
+      if (fail) throw new Error("machine unreachable")
+      if (stall) return new Promise<T>(() => {})
+      return {
+        Call: {
+          result: {
+            event: "status",
+            status: {
+              modem: { state: "watching", modem_id: "0", model: "EG25-G" },
+              policy,
+              open_calls: [],
+            },
+          },
+        },
+      } as T
+    },
+    onEvent: () => () => {},
+    async watchRoomList() {},
+    async watchResources() { return [] },
+    async watchSession() {},
+    async unwatchSession() {},
+    status: () => ({ state: "ready", protocol: 1100 }),
+    onStatus: () => () => {},
+    async close() {},
+  }
+  const calls = startKernelCalls(() => link)
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => {
+    store.close()
+    await act(async () => { root.unmount() })
+    host.remove()
+    await calls.close()
+  })
+
+  // 1. Cold open loads Phone calls status.
+  await act(async () => {
+    root.render(<DataProvider store={store}><VoiceCallsSettings calls={calls} kernel={kernel} /></DataProvider>)
+  })
+  await settle()
+  assert.equal(host.querySelector("[data-calls-inbound-rule] .nav-row-count")?.textContent, "Ask me")
+  assert.match(host.querySelector('[data-calls-modem-status="present"]')?.textContent ?? "", /EG25-G/)
+
+  // 2. Close and reopen while reads stall -> cached Phone calls values appear immediately on Frame 1, never Loading….
+  await act(async () => { root.render(<DataProvider store={store}><div /></DataProvider>) })
+  stall = true
+  await act(async () => {
+    root.render(<DataProvider store={store}><VoiceCallsSettings calls={calls} kernel={kernel} /></DataProvider>)
+  })
+  assert.equal(host.querySelector("[data-calls-inbound-rule] .nav-row-count")?.textContent, "Ask me", "reopen paints cached Inbound calls immediately")
+  assert.equal(host.querySelector("[data-calls-quiet-hours-toggle] .nav-row-count")?.textContent, "Off", "reopen paints cached Quiet hours immediately")
+  assert.match(host.querySelector('[data-calls-modem-status="present"]')?.textContent ?? "", /EG25-G/, "reopen paints cached modem immediately")
+  assert.equal(host.querySelector('[data-setting-loading="true"]'), null, "reopen must not fall back to loading placeholders")
+
+  // 3. Screen lock hides Phone calls synchronously; unlock restores; sign-out clears cache synchronously.
+  const lockOf = (locked: boolean): DeviceLockState => ({
+    pin_configured: true,
+    locked,
+    chariox_locked: locked,
+    shell_locked: false,
+    screen_blanked: false,
+    auto_lock_secs: 300,
+    failed_attempts: 0,
+    retry_after_ms: 0,
+    enforced_for_client: true,
+  })
+  await act(async () => { store.put(deviceLockResource, kernelId, undefined, lockOf(true)) })
+  assert.equal(host.querySelector("[data-voice-calls-settings]"), null, "screen lock hides Phone calls synchronously")
+  await act(async () => { store.put(deviceLockResource, kernelId, undefined, lockOf(false)) })
+  assert.equal(host.querySelector("[data-calls-inbound-rule] .nav-row-count")?.textContent, "Ask me")
+  await act(async () => { await store.purge() })
+  assert.equal(host.querySelector("[data-voice-calls-settings]"), null, "sign-out/purge clears Phone calls synchronously")
+})
+
+test("row 3237: Phone calls recovers by itself after a failed first load once the machine reconnects", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const store = createDataStore({ principal: "person-b", persistence: null })
+  let fail = true
+  let openedLinks = 0
+  const openLink = (): KernelLink => {
+    openedLinks++
+    return {
+      kernelId,
+      async send<T>(_request: KernelRequest) {
+        if (fail) throw new Error("machine unreachable")
+        return {
+          Call: {
+            result: {
+              event: "status",
+              status: {
+                modem: { state: "no_modem" },
+                policy: {
+                  inbound_mode: "ask_owner",
+                  allowed_numbers: [],
+                  blocked_numbers: [],
+                  max_call_duration_secs: 600,
+                  quiet_hours: null,
+                },
+                open_calls: [],
+              },
+            },
+          },
+        } as T
+      },
+      onEvent: () => () => {},
+      async watchRoomList() {},
+      async watchResources() { return [] },
+      async watchSession() {},
+      async unwatchSession() {},
+      status: () => (fail ? { state: "reconnecting", reason: "offline" } : { state: "ready", protocol: 1100 }),
+      onStatus: () => () => {},
+      async close() {},
+    }
+  }
+  const calls = startKernelCalls(openLink)
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => {
+    store.close()
+    await act(async () => { root.unmount() })
+    host.remove()
+    await calls.close()
+  })
+
+  await act(async () => {
+    root.render(<DataProvider store={store}><VoiceCallsSettings calls={calls} kernel={kernel} /></DataProvider>)
+  })
+  await act(async () => { await Promise.resolve(); await Promise.resolve() })
+  assert.ok(host.querySelector("[data-calls-load-error]"), "failed first load shows error row")
+
+  // Machine reconnects — Phone calls must recover by itself without pressing Try again.
+  fail = false
+  for (let step = 0; step < 6; step++) {
+    await act(async () => {
+      t.mock.timers.tick(5_000)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    if (host.querySelector("[data-calls-inbound-rule]")) break
+  }
+  assert.equal(host.querySelector("[data-calls-load-error]"), null, "error clears automatically when machine reconnects")
+  assert.equal(host.querySelector("[data-calls-inbound-rule] .nav-row-count")?.textContent, "Ask me")
+  assert.ok(openedLinks >= 2, "dead link is replaced cleanly after unreachable failure")
 })

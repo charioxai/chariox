@@ -97,7 +97,7 @@ function resolveStore(contextStore: DataStore | null, owner: object): DataStore 
 export function useSpeechStatus<T extends { readonly model?: { readonly state: string } }>(
   source: { status(kernelId: KernelId): Promise<T> },
   kernelId: KernelId,
-  operation: "dictation.status" | "voice.status",
+  operation: "dictation.status" | "voice.status" | "calls.status",
   cacheOwner?: object,
   cacheKeySuffix?: string,
 ) {
@@ -225,8 +225,19 @@ export function useSpeechStatus<T extends { readonly model?: { readonly state: s
       const readGeneration = cached.generation
       try {
         const next = await source.status(kernelId)
-        if (currentLocal !== localGeneration.current || epochFor(store) !== startEpoch || isRetiredStore(store)) return pollDone
+        if (epochFor(store) !== startEpoch || isRetiredStore(store)) return pollDone
         if (cached.generation !== readGeneration) return
+        if (currentLocal !== localGeneration.current) {
+          // Keep a clean read that finished after unmount so reopening starts warm instead of flashing Loading….
+          const current = cached.hasValue ? (cached.value as T) : null
+          const resolved = JSON.stringify(current) === JSON.stringify(next) ? current : next
+          if (resolved !== null) {
+            cached.value = resolved
+            cached.hasValue = true
+            for (const listener of cached.listeners) listener(resolved)
+          }
+          return pollDone
+        }
         intervalMs = next.model?.state === "downloading" ? 500 : 1000
         commitStatus(previous => (JSON.stringify(previous) === JSON.stringify(next) ? previous : next), false, startEpoch)
         setUnreadable(false)

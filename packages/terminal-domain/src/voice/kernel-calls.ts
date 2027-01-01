@@ -408,7 +408,8 @@ export function startKernelCalls(open: (kernelId: KernelId) => KernelLink): Kern
   const use = async <T>(kernelId: KernelId, work: (port: CallsPort) => Promise<T>): Promise<T> => {
     if (closed) throw new CallServiceError("kernelUnreachable", "Calls client is closed. Reopen the terminal.")
     let link = links.get(kernelId)
-    if (link && (link.status().state === "unreachable" || link.status().state === "access-expired")) {
+    const linkState = link?.status().state
+    if (link && (linkState === "unreachable" || linkState === "access-expired" || linkState === "reconnecting")) {
       void link.close().catch(() => {})
       links.delete(kernelId)
       link = undefined
@@ -418,7 +419,15 @@ export function startKernelCalls(open: (kernelId: KernelId) => KernelLink): Kern
       links.set(kernelId, link)
     }
     const active = link
-    return work(callsPort((request, options) => active.send(request, options)))
+    try {
+      return await work(callsPort((request, options) => active.send(request, options)))
+    } catch (error) {
+      if (error instanceof CallServiceError && error.failure === "kernelUnreachable" && links.get(kernelId) === active) {
+        links.delete(kernelId)
+        void active.close().catch(() => {})
+      }
+      throw error
+    }
   }
   return {
     status: kernelId => use(kernelId, port => port.status()),

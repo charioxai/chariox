@@ -261,6 +261,8 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
   const root = useRef<HTMLDivElement>(null)
   const prevSitesStatusRef = useRef<Map<KernelId, BrowserSitesState["status"]>>(new Map())
   const selected = useSelectedMachine().kernel
+  const targetKernel = selected ? (kernels.find(kernel => kernel.id === selected.id) ?? selected) : null
+  const unreachable = !targetKernel || targetKernel.connectivity.state !== "connected"
   const selectedKernels = kernels.filter(kernel => kernel.id === selected?.id && !kernel.shared)
   const allRestartable = host ? kernels.filter(kernel => !kernel.shared && kernelSupportsBrowserRestart(kernel)) : []
   const restartable = allRestartable.filter(kernel => kernel.id === selected?.id)
@@ -313,7 +315,9 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
           <KernelInstalledApps key={`apps:${kernel.id}`} kernel={kernel} navigator={navigator} openApp={openApp} onUninstallApp={onUninstallApp} />
         ))}
         {restartable.length === 0
-          ? <small className="nav-row-count" data-empty-apps>This machine cannot restart its browser.</small>
+          ? unreachable
+            ? <p className="settings-accounts-note" role="alert" data-apps-unreachable>This machine cannot be reached right now. Apps will load when it is back.</p>
+            : <small className="nav-row-count" data-empty-apps>This machine cannot restart its browser.</small>
           : restartable.map(kernel => {
             const state = progress.get(kernel.id)
             const supportsSites = kernelSupportsBrowserSignedInSites(kernel)

@@ -52,18 +52,24 @@ function liveServicesOf(providers: unknown): readonly { readonly id: string; rea
       : [])
 }
 
+type VaultReply = { readonly CredentialVaultStatus?: { readonly status?: { readonly unlocked?: boolean; readonly path?: string; readonly awaiting_passphrase?: boolean } } }
+
 export async function readLiveVoice(navigator: Asks, kernelId: KernelId, scope: LiveVoiceScope = "call"): Promise<LiveVoiceStatus> {
-  const [status, capabilities] = await Promise.all([
+  const [status, capabilities, vaultReply] = await Promise.all([
     ask(navigator, kernelId, { op: "status" }),
     ask(navigator, kernelId, { op: "capabilities" }),
+    navigator.requestKernel(kernelId, { GetCredentialVaultStatus: null })
+      .then(reply => ({ ok: true as const, reply: reply as VaultReply }))
+      .catch(error => ({ ok: false as const, error })),
   ])
   const choice = choiceOf(status?.status?.[statusFieldOf(scope)]), services = liveServicesOf(capabilities?.providers)
   // As the machine picks: the chosen service, or with none chosen the first one whose key is saved.
   const service = choice?.provider ? services.find(entry => entry.id === choice.provider) : services.find(entry => entry.keyed) ?? services[0]
   const name = service?.name ?? "live voice"
   if (service?.keyed) return { choice, key: "saved", service: name }
+  if (!vaultReply.ok) throw vaultReply.error
   // A key in a locked Vault cannot be told from none; a Vault that nobody has set up yet holds none.
-  const vault = (await navigator.requestKernel(kernelId, { GetCredentialVaultStatus: null }) as { CredentialVaultStatus?: { status?: { unlocked?: boolean; path?: string; awaiting_passphrase?: boolean } } }).CredentialVaultStatus?.status
+  const vault = vaultReply.reply.CredentialVaultStatus?.status
   return { choice, key: vault?.unlocked === false && vault.path !== "" && vault.awaiting_passphrase !== true ? "locked" : "missing", service: name }
 }
 

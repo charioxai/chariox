@@ -224,3 +224,43 @@ test("warm-cache slice 3: CallVoiceRow keeps live voice & last failure warm on r
   await act(async () => { await store.purge() })
   assert.equal(el.textContent ?? "", "", "sign-out/purge clears CallVoiceRow synchronously")
 })
+
+test("row 3236: useSpeechStatus caches an in-flight read that completes after unmount so reopening starts warm", async t => {
+  const store = createDataStore({ principal: "user-early-close", persistence: null })
+  let releaseFirst: ((value: { readonly service: string; readonly model: { readonly state: string } }) => void) | null = null
+  let stallNext = false
+  const source = {
+    status(_id: KernelId) {
+      if (stallNext) return new Promise<{ readonly service: string; readonly model: { readonly state: string } }>(() => {})
+      return new Promise<{ readonly service: string; readonly model: { readonly state: string } }>(resolve => {
+        releaseFirst = resolve
+      })
+    },
+  }
+  let latest: ReturnType<typeof useSpeechStatus<{ readonly service: string; readonly model: { readonly state: string } }>> | null = null
+  const current = () => latest!
+  function Probe() {
+    latest = useSpeechStatus(source, k1, "voice.status")
+    return <div data-service={latest.status?.service ?? ""} />
+  }
+  const el = document.createElement("div")
+  document.body.append(el)
+  const root = createRoot(el)
+  t.after(async () => { store.close(); await act(async () => root.unmount()); el.remove() })
+
+  // Mount, then unmount before first read resolves.
+  await act(async () => root.render(<DataProvider store={store}><Probe /></DataProvider>))
+  assert.equal(current().status, null)
+  assert.ok(releaseFirst, "first read started")
+  await act(async () => root.render(<DataProvider store={store}><div /></DataProvider>))
+
+  // First read resolves after unmount; subsequent open with stalled reads must start warm on Frame 1.
+  stallNext = true
+  await act(async () => {
+    releaseFirst!({ service: "openai", model: { state: "ready" } })
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  await act(async () => root.render(<DataProvider store={store}><Probe /></DataProvider>))
+  assert.equal(current().status?.service, "openai", "in-flight read finished after close must warm the next open")
+})
