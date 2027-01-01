@@ -11,9 +11,10 @@ pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<A
         .agents()
         .iter()
         .find(|agent| room.is_assistant_agent(agent))?;
-    // One rule for Room agents and Assistants.
+    // One rule for Room agents and Assistants (Error beats Waiting, matching room list and pane).
     let activity = match room.agent_live_status(agent.id()) {
         AgentLiveStatus::Working => AssistantActivity::Working,
+        _ if agent.state() == crate::agent::AgentState::Error => AssistantActivity::Idle,
         AgentLiveStatus::Waiting => AssistantActivity::Waiting,
         AgentLiveStatus::Inactive => AssistantActivity::Idle,
     };
@@ -230,6 +231,34 @@ mod tests {
             assistant_view_of(&room, "mac").unwrap().activity,
             AssistantActivity::Waiting,
             "card interactions mark the Assistant as Waiting"
+        );
+    }
+
+    #[test]
+    fn errored_assistant_with_queued_prompt_or_pending_wake_stays_idle() {
+        let mut room = assistant_room_with_agent();
+        let mut agents = room.agents().to_vec();
+        agents[0].set_state(crate::agent::AgentState::Error);
+        room.set_agents(agents);
+        room.mirror_agent_prompt_state(
+            "agent-asst",
+            None,
+            std::collections::VecDeque::from([crate::session::PromptQueueItem::new(
+                "queued-after-err",
+                "att-1",
+                "agent-asst",
+                "follow-up",
+                crate::session::PromptStatus::Queued,
+            )]),
+        );
+        room.set_inbox_delivery_agents(
+            std::collections::BTreeSet::from(["agent-asst".to_string()]),
+            std::collections::BTreeSet::new(),
+        );
+        assert_eq!(
+            assistant_view_of(&room, "mac").unwrap().activity,
+            AssistantActivity::Idle,
+            "failed assistant with queued prompt or pending wake must not show Working or Waiting"
         );
     }
 }

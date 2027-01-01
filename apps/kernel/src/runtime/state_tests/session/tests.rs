@@ -1409,7 +1409,8 @@ async fn row2448_gap_b_try_attempt_working_task_and_queued_prompt_must_not_drop_
             );
         }
 
-        // Part 2: accepted queued prompt with no active prompt yet (cold start / between turns).
+        // Part 2: held queued prompt on an errored agent (`active_prompt == None`) must keep
+        // Error across page, totals, and pane (and Idle on assistant), never Working.
         let state2 = crate::test_support::allocation::runtime_with_rooms(1);
         let mut room2 = state2
             .owned
@@ -1426,19 +1427,25 @@ async fn row2448_gap_b_try_attempt_working_task_and_queued_prompt_must_not_drop_
                 .write()
                 .restore_session(room2.clone());
         }
-        let agent2 = state2
+        let mut agent2 = state2
             .owned
             .agent_store
             .get_session_agents(room2.id())
             .pop()
             .unwrap();
+        agent2.set_state(crate::agent::AgentState::Error);
+        state2
+            .owned
+            .agent_store
+            .write()
+            .restore_agent(agent2.clone());
         state2
             .owned
             .prompt_state_owner
             .submit_prepared_prompt(
                 &room2,
                 PromptQueueItem::new(
-                    "queued-cold-start",
+                    "queued-after-failure",
                     "att-1",
                     agent2.id(),
                     "hello",
@@ -1452,13 +1459,13 @@ async fn row2448_gap_b_try_attempt_working_task_and_queued_prompt_must_not_drop_
             observe_row2448_all_views(&state2, &snap_q, &agent2, &owner2, &[]);
         assert_eq!(
             page,
-            ObservedRow2448Status::Working,
-            "Gap B queued prompt (as_assistant={as_assistant}): page={page:?}"
+            ObservedRow2448Status::Error,
+            "failed agent with held queued prompt (as_assistant={as_assistant}): page={page:?}"
         );
-        assert_eq!(totals, ObservedRow2448Status::Working);
-        assert_eq!(pane, ObservedRow2448Status::Working);
+        assert_eq!(totals, ObservedRow2448Status::Error);
+        assert_eq!(pane, ObservedRow2448Status::Error);
         if as_assistant {
-            assert_eq!(assistant, Some(crate::local::AssistantActivity::Working));
+            assert_eq!(assistant, Some(crate::local::AssistantActivity::Idle));
         }
     }
 }

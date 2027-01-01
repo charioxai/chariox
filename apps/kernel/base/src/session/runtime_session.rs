@@ -139,6 +139,7 @@ struct LiveStateOrder {
     tasks: Option<u64>,
     messages: Option<u64>,
     wakes: Option<u64>,
+    workers: Option<u64>,
     processes: Option<u64>,
     /// The last change of the question cards, which the stored Room holds.
     cards: u64,
@@ -334,10 +335,12 @@ impl RuntimeSession {
         pending_wakes: BTreeSet<String>,
         submitting: BTreeSet<String>,
     ) {
+        self.order.messages = Some(next_read_order());
         self.agents_with_pending_wakes = Arc::new(pending_wakes);
         self.agents_with_submitting_inbox = Arc::new(submitting);
     }
     pub fn set_agents_waiting_on_workers(&mut self, waiting: BTreeSet<String>) {
+        self.order.workers = Some(next_read_order());
         self.agents_waiting_on_workers = Arc::new(waiting);
     }
     pub fn set_agents_waiting_on_processes(&mut self, waiting: BTreeSet<String>) {
@@ -426,6 +429,14 @@ impl RuntimeSession {
             self.agents_with_pending_wakes = Arc::clone(&published.agents_with_pending_wakes);
             self.agents_with_submitting_inbox = Arc::clone(&published.agents_with_submitting_inbox);
             self.order.messages = theirs.messages;
+        }
+        if stale(
+            self.order.workers,
+            theirs.workers,
+            self.agents_waiting_on_workers.is_empty(),
+        ) {
+            self.agents_waiting_on_workers = Arc::clone(&published.agents_waiting_on_workers);
+            self.order.workers = theirs.workers;
         }
         if stale(
             self.order.processes,
@@ -1045,29 +1056,48 @@ impl RuntimeSession {
     /// The one authoritative live status rule for an agent, shared by the Room list,
     /// Room totals, assistant view, agent pane, sub-agent tree, and app broker:
     /// - `Working`: a prompt runs, or its start is already accepted and on its way
-    ///   (queued prompt awaiting start, durable `Working` task with a pending prompt,
-    ///   or an inbox delivery in `submitting` state).
+    ///   (durable `Working` task with a pending prompt, or an inbox delivery in
+    ///   `submitting` state). Held queued prompts without an active prompt do NOT
+    ///   count as `Working` so failed/usage-limited agents keep their error and recovery banners.
     /// - `Waiting`: something stands that will start the agent by itself (running direct
     ///   children once its own turn ends, yielded task wait, scheduled/starting/running
-    ///   wake, pending non-quiet wake in the inbox, open question/approval card, held or
-    ///   paused command, or live awaited worker).
+    ///   wake, pending non-quiet wake in the inbox when not held by a blocked/paused/stopped/
+    ///   usage-limited/failed state, open question/approval card, held or paused command, or
+    ///   live awaited worker).
     /// - `Inactive`: neither working nor waiting (`done` when unread output exists, else `idle`).
     pub fn agent_live_status(&self, agent_id: &str) -> AgentLiveStatus {
-        let prompt_running_or_queued = self.active_prompt_for_agent(agent_id).is_some()
-            || self
-                .queued_prompts_for_agent(agent_id)
-                .is_some_and(|queued| !queued.is_empty());
+        let prompt_running = self.active_prompt_for_agent(agent_id).is_some();
         let turn_starting = self.agents_with_submitting_inbox.contains(agent_id)
             || self.agent_work.iter().any(|task| {
                 task.agent_id == agent_id
                     && task.state == crate::durable_state::agent_lifecycle::ExecutionState::Working
                     && task.pending_prompt_id.is_some()
             });
-        if prompt_running_or_queued || turn_starting {
+        if prompt_running || turn_starting {
             return AgentLiveStatus::Working;
         }
+        let pending_wake_held = self
+            .agents
+            .iter()
+            .find(|agent| agent.id() == agent_id)
+            .is_some_and(|agent| {
+                agent.state() == crate::agent::AgentState::Error
+                    || agent.usage_limit_wait().is_some()
+            })
+            || self.agent_work.iter().any(|task| {
+                task.agent_id == agent_id
+                    && (task.state
+                        == crate::durable_state::agent_lifecycle::ExecutionState::Blocked
+                        || task.goal.as_ref().is_some_and(|goal| goal.paused))
+            })
+            || self
+                .agent_work
+                .iter()
+                .rev()
+                .find(|task| task.agent_id == agent_id)
+                .is_some_and(|task| task.stopped_by_owner());
         if self.agents_waiting_on_children.contains(agent_id)
-            || self.agents_with_pending_wakes.contains(agent_id)
+            || (!pending_wake_held && self.agents_with_pending_wakes.contains(agent_id))
             || self.agents_waiting_on_workers.contains(agent_id)
             || self.agents_waiting_on_processes.contains(agent_id)
             || self.agent_work.iter().any(|task| {

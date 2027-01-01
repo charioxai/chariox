@@ -144,10 +144,9 @@ impl KernelRuntimeOwnedState {
             crate::runtime::projection::parents_with_running_child_waits(&yielded)
         };
         session.set_agents_waiting_on_children(waiting_on_children);
-        let (queued_messages, pending_wakes, submitting_inbox) =
-            self.room_inbox_snapshot_of(session_id)?;
-        session.set_queued_agent_messages(queued_messages);
-        session.set_inbox_delivery_agents(pending_wakes, submitting_inbox);
+        let inbox = self.room_inbox_snapshot_of(session_id)?;
+        session.set_queued_agent_messages(inbox.queued_messages);
+        session.set_inbox_delivery_agents(inbox.pending_wakes, inbox.submitting_inbox);
         let messages_read = self.durable_state_store.last_read_order();
         // Person-card wakes (`owner_wait` / `interaction`) whose card is active in this Room are
         // already rendered by `active_interactions`; omit them from client-facing `agent_wakes` so

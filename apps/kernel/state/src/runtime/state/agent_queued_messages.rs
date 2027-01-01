@@ -21,20 +21,24 @@ pub fn started_note(agent: &str) -> String {
     format!("{agent} was idle with nothing armed, so this message starts its turn now; no urgent flag needed")
 }
 
+/// Room-level inbox projection read in one query for session snapshots.
+pub struct RoomInboxProjection {
+    pub queued_messages: Vec<QueuedAgentMessage>,
+    pub pending_wakes: BTreeSet<String>,
+    pub submitting_inbox: BTreeSet<String>,
+}
+
 impl KernelRuntimeOwnedState {
     /// Reads the room's queued messages together with the sets of agents that have a pending
     /// non-quiet wake or an in-flight `submitting` inbox delivery in one single DB query.
-    pub fn room_inbox_snapshot_of(
-        &self,
-        room: &str,
-    ) -> Result<(Vec<QueuedAgentMessage>, BTreeSet<String>, BTreeSet<String>), DaemonError> {
+    pub fn room_inbox_snapshot_of(&self, room: &str) -> Result<RoomInboxProjection, DaemonError> {
         let raw = self.durable_state_store.agent_room_inbox_snapshot(room)?;
-        let messages = self.format_queued_agent_messages(&raw.queued_messages);
-        Ok((
-            messages,
-            raw.agents_with_pending_wakes,
-            raw.agents_with_submitting_inbox,
-        ))
+        let queued_messages = self.format_queued_agent_messages(&raw.queued_messages);
+        Ok(RoomInboxProjection {
+            queued_messages,
+            pending_wakes: raw.agents_with_pending_wakes,
+            submitting_inbox: raw.agents_with_submitting_inbox,
+        })
     }
 
     /// The room's queued messages as the person's queue shows them.

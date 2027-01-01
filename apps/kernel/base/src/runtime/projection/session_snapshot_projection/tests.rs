@@ -826,12 +826,49 @@ fn session_snapshot_projection_keeps_queued_only_prompts_idle() {
         .get(agent.id())
         .expect("agent activity should be projected");
 
-    assert_eq!(activity.status, AgentRuntimeStatus::Working);
+    assert_eq!(activity.status, AgentRuntimeStatus::Idle);
     assert_eq!(activity.prompt_status, AgentPromptRuntimeStatus::Queued);
-    assert!(activity.busy);
+    assert!(!activity.busy);
     assert_eq!(activity.active_prompt_count, 0);
     assert_eq!(activity.queued_prompt_count, 1);
     assert_eq!(activity.queued_prompt_controls.len(), 1);
+}
+
+#[test]
+fn session_snapshot_projection_keeps_failed_agent_with_queued_prompt_in_error() {
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let (session, mut agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("workspace", "worktree"))
+        .expect("session should be created");
+    agent.set_state(AgentState::Error);
+    app.agents.write().restore_agent(agent.clone());
+    let attachment_id = attach_cli(&mut app, session.id(), "cli-queued-after-error");
+    app.prompt_owner_submit_prepared_prompt(
+        session.id(),
+        crate::session::PromptQueueItem::new(
+            "queued-after-error",
+            &attachment_id,
+            agent.id(),
+            "follow-up prompt",
+            crate::session::PromptStatus::Queued,
+        ),
+        true,
+    )
+    .expect("prompt should queue");
+
+    let projection = SessionSnapshotProjection::from_daemon_app(&mut app, session.id(), 42)
+        .expect("projection should build");
+    let activity = projection
+        .agent_activity
+        .get(agent.id())
+        .expect("agent activity should be projected");
+
+    assert_eq!(activity.status, AgentRuntimeStatus::Error);
+    assert_eq!(activity.prompt_status, AgentPromptRuntimeStatus::Queued);
+    assert!(!activity.busy);
+    assert!(!activity.waiting);
+    assert_eq!(activity.active_prompt_count, 0);
+    assert_eq!(activity.queued_prompt_count, 1);
 }
 
 #[test]

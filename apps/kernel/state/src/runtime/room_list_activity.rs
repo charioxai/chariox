@@ -510,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_activity_treats_queued_prompt_state_as_working() {
+    fn agent_activity_treats_queued_prompt_state_as_queued_not_working() {
         let session = session_with_queued_prompt_state(
             "agent-1",
             agent("agent-1", AgentState::Working, true),
@@ -527,9 +527,39 @@ mod tests {
             crate::session::DEFAULT_LOCAL_USER_ID,
         );
 
-        assert!(summary.working);
+        assert!(!summary.working);
         assert_eq!(summary.active_prompt_count, 0);
         assert_eq!(summary.queued_prompt_count, 1);
+    }
+
+    #[test]
+    fn failed_agent_with_queued_prompt_reports_error_not_working_in_room_list_and_totals() {
+        let session = session_with_queued_prompt_state(
+            "worker-alpha",
+            agent("worker-alpha", AgentState::Error, false),
+        );
+        let failed = session
+            .agents()
+            .iter()
+            .find(|agent| agent.id() == "worker-alpha")
+            .expect("agent exists");
+
+        let item = room_list_agent_activity_summary(
+            &session,
+            failed,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        );
+        assert!(!item.working);
+        assert!(item.error);
+        assert!(!item.waiting);
+        assert_eq!(item.queued_prompt_count, 1);
+
+        let totals =
+            room_list_session_activity_summary(&session, crate::session::DEFAULT_LOCAL_USER_ID);
+        assert_eq!(totals.working_agent_count, 0);
+        assert_eq!(totals.error_agent_count, 1);
+        assert_eq!(totals.waiting_agent_count, 0);
+        assert_eq!(totals.queued_prompt_count, 1);
     }
 
     #[test]
@@ -583,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn session_activity_treats_queued_prompt_state_as_working() {
+    fn session_activity_treats_queued_prompt_state_as_queued_not_working() {
         let session = session_with_queued_prompt_state(
             "agent-1",
             agent("agent-1", AgentState::Working, true),
@@ -592,7 +622,7 @@ mod tests {
         let summary =
             room_list_session_activity_summary(&session, crate::session::DEFAULT_LOCAL_USER_ID);
 
-        assert_eq!(summary.working_agent_count, 1);
+        assert_eq!(summary.working_agent_count, 0);
         assert_eq!(summary.active_prompt_count, 0);
         assert_eq!(summary.queued_prompt_count, 1);
     }
